@@ -12,21 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::agentic::{AutoInjectedParamType, schema_graph_root};
+use crate::agentic::schema_graph_root;
 use crate::golem_agentic::golem::agent::common::AgentConfigDeclaration;
 use crate::golem_agentic::golem::agent::common::{
-    AgentConfigSource, AgentConstructor, AgentDependency, AgentMethod, AgentMode, AgentType,
-    AgentTypeKind, AutoInjectedKind, FieldSource, HttpEndpointDetails, HttpMountDetails,
-    InputSchema, NamedField, OutputSchema, ReadOnlyConfig, Snapshotting,
+    A2aDetails, AgentConfigSource, AgentConstructor, AgentDependency, AgentMethod, AgentMode,
+    AgentType, AgentTypeKind, FieldSource, HttpEndpointDetails, HttpMountDetails, InputSchema,
+    NamedField, OutputSchema, ReadOnlyConfig, Snapshotting,
 };
 use crate::schema::wit::GraphEncoder;
 use crate::schema::{MetadataEnvelope, SchemaGraph, merge_agent_graphs};
-use std::collections::HashSet;
 
-// An enriched representation is a different view of the agent type that will include
-// extra details such as auto-injected schemas such as Principal
-// The agent registry will hold this information for the generated `initiate` , `invoke` and rpc calls
-// to look up so that these parameters can be injected automatically by the platform
+// An enriched representation is a different view of the agent type that decodes each schema
+// graph once. The agent registry holds it for the generated `initiate`, `invoke` and rpc calls.
 #[derive(Clone)]
 pub struct ExtendedAgentType {
     pub type_name: String,
@@ -37,7 +34,9 @@ pub struct ExtendedAgentType {
     pub methods: Vec<EnrichedAgentMethod>,
     pub dependencies: Vec<AgentDependency>,
     pub mode: AgentMode,
+    pub serial: bool,
     pub http_mount: Option<HttpMountDetails>,
+    pub a2a: Option<A2aDetails>,
     pub snapshotting: Snapshotting,
     pub config: Vec<ExtendedAgentConfigDeclaration>,
     /// Maps from a name-sorted method index to the original index in `methods`.
@@ -76,11 +75,6 @@ impl ExtendedAgentType {
                         match field.source {
                             FieldSource::UserSupplied => {
                                 EnrichedParameterSchema::Value(graph(field.schema)?)
-                            }
-                            FieldSource::AutoInjected(AutoInjectedKind::Principal) => {
-                                EnrichedParameterSchema::AutoInject(
-                                    AutoInjectedParamType::Principal,
-                                )
                             }
                         },
                     ))
@@ -123,7 +117,9 @@ impl ExtendedAgentType {
             methods,
             dependencies: agent.dependencies,
             mode: agent.mode,
+            serial: agent.serial,
             http_mount: agent.http_mount,
+            a2a: agent.a2a,
             snapshotting: agent.snapshotting,
             config: agent
                 .config
@@ -138,18 +134,6 @@ impl ExtendedAgentType {
                 .collect::<Result<_, crate::schema::wit::DecodeError>>()?,
             sorted_method_indices,
         })
-    }
-
-    pub fn principal_params_in_constructor(&self) -> HashSet<String> {
-        let mut principal_params = HashSet::new();
-
-        for (name, schema) in &self.constructor.input_schema {
-            if let EnrichedParameterSchema::AutoInject(AutoInjectedParamType::Principal) = schema {
-                principal_params.insert(name.clone());
-            }
-        }
-
-        principal_params
     }
 
     pub fn to_agent_type(&self) -> AgentType {
@@ -176,7 +160,9 @@ impl ExtendedAgentType {
                 .collect(),
             dependencies: self.dependencies.clone(),
             mode: self.mode,
+            serial: self.serial,
             http_mount: self.http_mount.clone(),
+            a2a: self.a2a.clone(),
             snapshotting: self.snapshotting,
             config: self
                 .config
@@ -244,7 +230,6 @@ impl ExtendedAgentConstructor {
 #[derive(Clone)]
 pub enum EnrichedParameterSchema {
     Value(SchemaGraph),
-    AutoInject(AutoInjectedParamType),
 }
 
 struct AgentSchemaRoots {
@@ -304,9 +289,8 @@ fn collect_data_schema_graphs(
     graphs: &mut Vec<SchemaGraph>,
 ) {
     for (_, schema) in schema {
-        if let EnrichedParameterSchema::Value(schema) = schema {
-            collect_schema_graph(schema, graphs);
-        }
+        let EnrichedParameterSchema::Value(schema) = schema;
+        collect_schema_graph(schema, graphs);
     }
 }
 
@@ -331,10 +315,6 @@ fn encode_input_schema(
                 EnrichedParameterSchema::Value(schema) => (
                     FieldSource::UserSupplied,
                     encoder.encode_type(&schema_graph_root(schema))?,
-                ),
-                EnrichedParameterSchema::AutoInject(AutoInjectedParamType::Principal) => (
-                    FieldSource::AutoInjected(AutoInjectedKind::Principal),
-                    encoder.encode_type(&crate::schema::SchemaType::record(vec![]))?,
                 ),
             };
             Ok(NamedField {
@@ -376,9 +356,8 @@ fn encode_output_schema(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::golem_agentic::golem::agent::common::{
-        AuthDetails, CorsOptions, ExactFileMapping, FileMapping, HttpMethod, SubtreeFileMapping,
-    };
+    use crate::golem_agentic::golem::agent::common::{AuthDetails, CorsOptions, HttpMethod};
+    use golem_schema::http::wit::wire::{ExactFileMapping, FileMapping, SubtreeFileMapping};
     use test_r::test;
 
     #[test]
@@ -426,6 +405,7 @@ mod tests {
                     cors_options: CorsOptions {
                         allowed_patterns: vec![],
                     },
+                    mode: None,
                     durable_streams: None,
                 }],
                 prompt_hint: None,
@@ -435,11 +415,13 @@ mod tests {
             }],
             dependencies: vec![],
             mode: AgentMode::Ephemeral,
+            serial: true,
             http_mount: Some(HttpMountDetails {
                 path_prefix: vec![],
                 auth_details: Some(AuthDetails { required: false }),
                 phantom_agent: false,
-                phantom_id_binding: None,
+                agent_id_binding: None,
+                create_route: None,
                 cors_options: CorsOptions {
                     allowed_patterns: vec![],
                 },
@@ -452,6 +434,7 @@ mod tests {
             snapshotting: Snapshotting::Disabled,
             config: vec![],
             sorted_method_indices: vec![],
+            a2a: None,
         };
 
         let converted = extended.to_agent_type();

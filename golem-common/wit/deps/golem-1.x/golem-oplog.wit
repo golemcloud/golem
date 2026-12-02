@@ -59,7 +59,7 @@ interface oplog {
         right: state-node-index,
     }
 
-    record environment-plugin-grant-id {
+    record plugin-installation-id {
         uuid: uuid,
     }
 
@@ -76,7 +76,8 @@ interface oplog {
     }
 
     record plugin-installation-description {
-        environment-plugin-grant-id: environment-plugin-grant-id,
+        installation-id: plugin-installation-id,
+        installation-name: string,
         plugin-priority: s32,
         plugin-name: string,
         plugin-version: string,
@@ -96,6 +97,8 @@ interface oplog {
     record create-parameters {
         timestamp: datetime,
         agent-id: agent-id,
+        /// The name of the agent's type. Owners without an agent type have none.
+        agent-type-name: option<string>,
         owner-kind: owner-kind,
         agent-mode: agent-mode,
         component-revision: component-revision,
@@ -107,14 +110,25 @@ interface oplog {
         initial-total-linear-memory-size: u64,
         initial-active-plugins: list<plugin-installation-description>,
         local-agent-config: list<local-agent-config-entry>,
-        original-phantom-id: option<uuid>,
-        instance-id: uuid
+        instance-id: uuid,
+        /// Whether the agent is a never-live sandbox. A marked agent reports the
+        /// `sandboxed` status.
+        never-live: bool,
+        standalone-tool: option<standalone-tool-invocation>,
+    }
+
+    record standalone-tool-invocation {
+        tool-name: string,
+        command-path: list<string>,
+        invocation-id: uuid,
+        caller: public-caller,
     }
 
     enum owner-kind {
         component-agent,
         ephemeral-external-tool,
         oplog-processor,
+        standalone-tool,
     }
 
     /// Identifies a durable call by its place in a call order.
@@ -236,6 +250,17 @@ interface oplog {
         start-index: oplog-index,
     }
 
+    /// Parameters of a `filesystem-ordering-point` entry: the ordering point `point` of the
+    /// filesystem operation anchored at the `start` at `anchor` (its effect on the agent's
+    /// shared filesystem, or the delivery of its result) took place here. No file data is
+    /// recorded; replay runs the ordering point at this position, so effects on the shared
+    /// filesystem keep their recorded order across overlapping invocations.
+    record filesystem-ordering-point-parameters {
+        timestamp: datetime,
+        anchor: oplog-index,
+        point: u64,
+    }
+
     record local-span-data {
         span-id: span-id,
         start: datetime,
@@ -277,12 +302,34 @@ interface oplog {
         wallet-pin: public-invocation-wallet-pin,
     }
 
+    record agent-invocation-returned-parameters {
+        timestamp: datetime,
+        invocation-id: uuid,
+        %result: typed-schema-value,
+        method-name: option<string>,
+        component-revision: u64,
+    }
+
     record agent-invocation-finished-parameters {
         timestamp: datetime,
+        invocation-id: uuid,
         %result: agent-invocation-result,
         method-name: option<string>,
         consumed-fuel: s64,
         component-revision: u64,
+    }
+
+    record agent-invocation-failed-parameters {
+        timestamp: datetime,
+        invocation-id: uuid,
+        error: string,
+        start-index: oplog-index,
+    }
+
+    record agent-invocation-settled-parameters {
+        timestamp: datetime,
+        invocation-id: uuid,
+        consumed-fuel: s64,
     }
 
     enum oplog-error-kind {
@@ -293,10 +340,16 @@ interface oplog {
     record error-parameters {
         timestamp: datetime,
         kind: oplog-error-kind,
+        /// The invocation whose work failed; absent for a `recovery` error, and for an `invocation` error recorded while no invocation runs.
+        invocation-id: option<uuid>,
         error: string,
         retry-from: oplog-index,
         /// Persistent retry policy state, if a semantic retry policy is active.
         retry-policy-state: option<retry-policy-state>,
+        /// When the failed host call retries, for an in-function retry.
+        retry-at: option<datetime>,
+        /// The start of the host call that waits until `retry-at`.
+        retrying-start-index: option<oplog-index>,
     }
 
     record oplog-region {
@@ -304,20 +357,19 @@ interface oplog {
         end: oplog-index
     }
 
-    record jump-parameters {
-        timestamp: datetime,
-        jump: oplog-region
-    }
-
     /// Parameters for a set-retry-policy oplog entry.
     record set-retry-policy-parameters {
         timestamp: datetime,
+        /// The durable invocation id of the guest import that made the change
+        invocation-id: option<durable-invocation-id>,
         policy: named-retry-policy,
     }
 
     /// Parameters for a remove-retry-policy oplog entry.
     record remove-retry-policy-parameters {
         timestamp: datetime,
+        /// The durable invocation id of the guest import that made the change
+        invocation-id: option<durable-invocation-id>,
         name: string,
     }
 
@@ -423,50 +475,130 @@ interface oplog {
         %record: typed-schema-value,
     }
 
+    /// The (issuer, subject) pair of a principal. golem:agent imports golem:api, so this
+    /// interface cannot use golem:agent/common.principal-ref; this record has the same fields.
+    record public-principal-ref {
+        issuer: string,
+        subject: string,
+    }
+
+    enum public-account-authentication {
+        api-token,
+        bootstrap-token,
+        sign-in,
+    }
+
+    /// A user, authenticated by a sign-in provider: the provider's pair. The oplog never gives
+    /// a user's claims to a guest.
+    record public-user-principal {
+        pair: public-principal-ref,
+        authenticated-at: datetime,
+    }
+
+    /// An account: (Golem issuer, "account:<account-id>").
+    record public-account-principal {
+        pair: public-principal-ref,
+        account-id: account-id,
+        authentication: public-account-authentication,
+    }
+
+    /// An agent: (Golem issuer, "agent:<agent-id>/<fingerprint>").
+    record public-agent-principal {
+        pair: public-principal-ref,
+        agent-id: agent-id,
+        agent-type: string,
+        environment-id: environment-id,
+    }
+
+    /// A tool: (Golem issuer, "tool:<environment-id>/<tool-name>").
+    record public-tool-principal {
+        pair: public-principal-ref,
+        environment-id: environment-id,
+        tool-name: string,
+    }
+
+    /// One principal, as Golem verified it. Every kind except anonymous has a pair.
+    variant public-principal {
+        user(public-user-principal),
+        account(public-account-principal),
+        agent(public-agent-principal),
+        tool(public-tool-principal),
+        anonymous,
+    }
+
+    /// A token that the request presented, and the pair of its maker. It never holds the
+    /// token's value.
+    record public-token-provenance {
+        id: uuid,
+        maker: option<public-principal-ref>,
+    }
+
+    /// Who started the chain, who made this call, and the tokens presented at the entry point.
+    /// Both roles are always present, also when they are the same principal.
+    record public-caller {
+        original: public-principal,
+        immediate: public-principal,
+        tokens: list<public-token-provenance>,
+    }
+
     record agent-initialization-parameters {
-        idempotency-key: string,
+        invocation-id: uuid,
         constructor-parameters: typed-schema-value,
         trace-id: string,
         trace-states: list<string>,
         invocation-context: list<list<span-data>>,
+        caller: public-caller,
     }
 
     record agent-method-invocation-parameters {
-        idempotency-key: string,
+        invocation-id: uuid,
         method-name: string,
+        /// Component-independent original-method-input diagnostic envelope, not the
+        /// executed method's input schema. Includes rejected captured JSON fields;
+        /// native values are typed and host capabilities are redacted before encoding.
         function-input: typed-schema-value,
         trace-id: string,
         trace-states: list<string>,
         invocation-context: list<list<span-data>>,
+        caller: public-caller,
+    }
+
+    record save-snapshot-parameters {
+        caller: public-caller,
     }
 
     record load-snapshot-parameters {
         snapshot: snapshot-data,
+        caller: public-caller,
     }
 
     record process-oplog-entries-parameters {
-        idempotency-key: string,
+        invocation-id: uuid,
+        caller: public-caller,
     }
 
     record manual-update-parameters {
         target-revision: component-revision,
+        /// Who requested the update. It is not the caller of the update's snapshot save.
+        requester: public-caller,
     }
 
     record external-tool-invocation-parameters {
-        idempotency-key: string,
+        invocation-id: uuid,
         tool-name: string,
         command-path: list<string>,
         input: typed-schema-value,
         trace-id: string,
         trace-states: list<string>,
         invocation-context: list<list<span-data>>,
+        caller: public-caller,
     }
 
     variant agent-invocation {
         agent-initialization(agent-initialization-parameters),
         agent-method-invocation(agent-method-invocation-parameters),
         external-tool(external-tool-invocation-parameters),
-        save-snapshot,
+        save-snapshot(save-snapshot-parameters),
         load-snapshot(load-snapshot-parameters),
         process-oplog-entries(process-oplog-entries-parameters),
         manual-update(manual-update-parameters),
@@ -529,6 +661,8 @@ interface oplog {
         target-revision: component-revision,
         description: update-description,
         update-attempt-index: oplog-index,
+        /// Who requested the update. It is never the caller of the update's snapshot save or load.
+        requester: public-caller,
     }
 
     record successful-update-parameters {
@@ -536,7 +670,9 @@ interface oplog {
         target-revision: component-revision,
         new-component-size: u64,
         new-active-plugins: list<plugin-installation-description>,
-        snapshot-assisted-details: option<snapshot-assisted-update-details>
+        snapshot-assisted-details: option<snapshot-assisted-update-details>,
+        /// The entries of the durable calls that the target revision's initializer made, if any
+        bootstrap: option<oplog-region>,
     }
 
     record snapshot-assisted-update-details {
@@ -552,6 +688,96 @@ interface oplog {
         details: option<string>,
         snapshot-assisted-details: option<failed-snapshot-assisted-update-details>,
         update-attempt-index: option<oplog-index>,
+        /// Why the update failed
+        failure-class: update-failure-class,
+        /// The first divergence from the recorded history, when the replay of the target diverged
+        /// at a recorded entry
+        divergence: option<replay-divergence>,
+    }
+
+    /// Why an update failed
+    enum update-failure-class {
+        /// The history did not replay on the target
+        divergence,
+        /// The target code trapped, panicked or returned an agent error on recorded inputs
+        target-trap,
+        /// Replaying needs a peer effect
+        not-replayable,
+        /// The target revision was missing, refused or unsupported, or changes the agent's mode
+        target-rejected,
+        /// The replay was interrupted
+        interrupted,
+        /// An operational failure, such as storage, load or quota
+        operational,
+        /// Snapshot, restore and other failures
+        other,
+    }
+
+    /// The first entry at which a replay did not reproduce the recorded execution
+    record replay-divergence {
+        /// The oplog index of the first divergence
+        oplog-index: oplog-index,
+        /// What the oplog holds at the index
+        expected: replay-step,
+        /// What the replay did at the index
+        actual: replay-step,
+        /// The identity fields on which the two steps differ; empty when the steps differ in kind
+        mismatched: list<start-identity-field>,
+        /// Where the replay that diverged started; none for a divergence outside a recovery replay
+        replay-start: option<replay-start>,
+    }
+
+    /// Where a recovery replay started
+    variant replay-start {
+        /// From a loaded snapshot
+        snapshot(replay-snapshot-start),
+        /// Without a snapshot, after the recovery rejected the automatic snapshots at these oplog
+        /// indexes, in ascending order; empty when no snapshot was involved
+        full-replay(list<oplog-index>),
+    }
+
+    /// A recovery replay from a loaded snapshot
+    record replay-snapshot-start {
+        /// The oplog index of the loaded snapshot
+        snapshot-index: oplog-index,
+        /// The oplog indexes of the automatic snapshots that the recovery rejected before it, in
+        /// ascending order
+        rejected-snapshots: list<oplog-index>,
+    }
+
+    /// One step of a replay
+    variant replay-step {
+        /// A host call
+        host-call(replay-host-call),
+        /// The end of an invocation
+        invocation-end,
+        /// The end of the recorded history
+        end-of-history,
+        /// Another step, which the text describes
+        other(string),
+    }
+
+    /// The identity of a recorded `Start`, or of the call that a replay made in its place
+    record replay-host-call {
+        function-name: string,
+        durable-function-type: wrapped-function-type,
+        parent-start-index: option<oplog-index>,
+        invocation-id: option<durable-invocation-id>,
+        observational-owner: option<oplog-index>,
+        /// Whether the call carries a request: true for a durable call, false for a durable scope
+        carries-request: bool,
+        /// The request of the call, when it is known
+        request: option<typed-schema-value>,
+    }
+
+    /// An identity field of a recorded `Start`, which a replayed host call must match
+    enum start-identity-field {
+        function-name,
+        function-type,
+        invocation-id,
+        observational-owner,
+        request-presence,
+        parent,
     }
 
     record failed-snapshot-assisted-update-details {
@@ -564,6 +790,11 @@ interface oplog {
     record grow-memory-parameters {
         timestamp: datetime,
         delta: u64
+    }
+
+    record memory-size-reconciled-parameters {
+        timestamp: datetime,
+        bytes: u64
     }
 
     type agent-resource-id = u64;
@@ -623,7 +854,7 @@ interface oplog {
 
     record cancel-pending-invocation-parameters {
         timestamp: datetime,
-        idempotency-key: string
+        invocation-id: uuid
     }
 
     record begin-remote-transaction-parameters {
@@ -646,6 +877,8 @@ interface oplog {
         data: snapshot-data,
         /// The filesystem snapshot taken with the application snapshot, if any
         filesystem-snapshot: option<string>,
+        /// The entries of the durable calls that the running revision's initializer made, if any
+        bootstrap: option<oplog-region>,
     }
 
     /// The store holds the named filesystem snapshot from this point
@@ -665,6 +898,7 @@ interface oplog {
     record oplog-processor-checkpoint-parameters {
         timestamp: datetime,
         plugin: plugin-installation-description,
+        source-component-revision: component-revision,
         target-agent-id: agent-id,
         confirmed-up-to: oplog-index,
         sending-up-to: oplog-index,
@@ -733,6 +967,8 @@ interface oplog {
     record raw-create-parameters {
         timestamp: datetime,
         agent-id: agent-id,
+        /// The name of the agent's type. Owners without an agent type have none.
+        agent-type-name: option<string>,
         owner-kind: owner-kind,
         agent-mode: agent-mode,
         component-revision: component-revision,
@@ -742,10 +978,20 @@ interface oplog {
         parent: option<agent-id>,
         component-size: u64,
         initial-total-linear-memory-size: u64,
-        initial-active-plugins: list<environment-plugin-grant-id>,
+        initial-active-plugins: list<plugin-installation-id>,
         local-agent-config: list<raw-local-agent-config-entry>,
-        original-phantom-id: option<uuid>,
-        instance-id: uuid
+        instance-id: uuid,
+        /// Whether the agent is a never-live sandbox. A marked agent reports the
+        /// `sandboxed` status.
+        never-live: bool,
+        standalone-tool: option<raw-standalone-tool-invocation>,
+    }
+
+    record raw-standalone-tool-invocation {
+        tool-name: string,
+        command-path: list<string>,
+        invocation-id: uuid,
+        caller: list<u8>,
     }
 
     record raw-start-parameters {
@@ -784,6 +1030,12 @@ interface oplog {
     record raw-completion-delivered-parameters {
         timestamp: datetime,
         start-index: oplog-index,
+    }
+
+    record raw-filesystem-ordering-point-parameters {
+        timestamp: datetime,
+        anchor: oplog-index,
+        point: u64,
     }
 
     /// Parameters for a host-stream-frame oplog entry, with the frame payload in raw
@@ -831,20 +1083,54 @@ interface oplog {
         error,
     }
 
+    enum durable-stream-terminal-outcome {
+        finished,
+        failed,
+        consumer-cancelled,
+    }
+
+    enum stream-terminal-origin {
+        source,
+        control,
+    }
+
+    record durable-stream-terminal-summary {
+        outcome: durable-stream-terminal-outcome,
+        origin: stream-terminal-origin,
+    }
+
     variant durable-stream-event-summary {
         registered,
         items(u64),
-        end(durable-stream-outcome),
-        cancelled,
+        terminal(durable-stream-terminal-summary),
         session-result,
         session-finished(durable-stream-outcome),
         session-cancellation,
         session-expired,
     }
 
+    /// The command of an external tool that a request runs
+    record raw-external-tool-operation {
+        tool-name: string,
+        command-path: list<string>,
+    }
+
+    /// What an accepted request runs. The request entries store it next to the payload, which
+    /// does not repeat it.
+    variant raw-invocation-request-operation {
+        manual-update(component-revision),
+        agent-initialization,
+        agent-method(string),
+        external-tool(raw-external-tool-operation),
+        load-snapshot,
+        save-snapshot,
+        process-oplog-entries,
+    }
+
     record raw-agent-invocation-started-parameters {
         timestamp: datetime,
-        idempotency-key: string,
+        invocation-id: uuid,
+        operation: raw-invocation-request-operation,
         payload: oplog-payload,
         trace-id: string,
         trace-states: list<string>,
@@ -852,27 +1138,61 @@ interface oplog {
         wallet-pin: raw-invocation-wallet-pin,
     }
 
+    variant finished-result {
+        payload(oplog-payload),
+        returned(oplog-index),
+    }
+
+    record raw-agent-invocation-returned-parameters {
+        timestamp: datetime,
+        invocation-id: uuid,
+        %result: oplog-payload,
+        method-name: option<string>,
+        component-revision: u64,
+    }
+
     record raw-agent-invocation-finished-parameters {
         timestamp: datetime,
-        %result: oplog-payload,
+        invocation-id: uuid,
+        %result: finished-result,
         method-name: option<string>,
         consumed-fuel: s64,
         component-revision: u64,
     }
 
+    record raw-agent-invocation-failed-parameters {
+        timestamp: datetime,
+        invocation-id: uuid,
+        error: worker-error,
+        start-index: oplog-index,
+    }
+
+    record raw-agent-invocation-settled-parameters {
+        timestamp: datetime,
+        invocation-id: uuid,
+        consumed-fuel: s64,
+    }
+
     record raw-error-parameters {
         timestamp: datetime,
         kind: oplog-error-kind,
+        /// The invocation whose work failed; absent for a `recovery` error, and for an `invocation` error recorded while no invocation runs.
+        invocation-id: option<uuid>,
         error: worker-error,
         retry-from: oplog-index,
         /// Persistent retry policy state, if a semantic retry policy is active.
         retry-policy-state: option<retry-policy-state>,
+        /// When the failed host call retries, for an in-function retry.
+        retry-at: option<datetime>,
+        /// The start of the host call that waits until `retry-at`.
+        retrying-start-index: option<oplog-index>,
     }
 
     record raw-pending-agent-invocation-parameters {
         timestamp: datetime,
         not-before: option<datetime>,
-        idempotency-key: string,
+        invocation-id: uuid,
+        operation: raw-invocation-request-operation,
         payload: oplog-payload,
         trace-id: string,
         trace-states: list<string>,
@@ -897,6 +1217,8 @@ interface oplog {
         snapshot-revision: component-revision,
         /// The filesystem snapshot of the selected record, if it has one
         filesystem-snapshot: option<string>,
+        /// The bootstrap range of the selected record, if it has one
+        snapshot-bootstrap: option<oplog-region>,
     }
 
     record raw-snapshot-based-update {
@@ -910,14 +1232,20 @@ interface oplog {
         timestamp: datetime,
         description: raw-update-description,
         update-attempt-index: option<oplog-index>,
+        /// Who requested the update, in the oplog's binary encoding, as an `oplog-payload` holds the
+        /// caller of an invocation, without a user's verified claims. `enrich-oplog-entries` gives
+        /// it as a `public-caller`.
+        requester: list<u8>,
     }
 
     record raw-successful-update-parameters {
         timestamp: datetime,
         target-revision: component-revision,
         new-component-size: u64,
-        new-active-plugins: list<environment-plugin-grant-id>,
-        snapshot-assisted-details: option<snapshot-assisted-update-details>
+        new-active-plugins: list<plugin-installation-id>,
+        snapshot-assisted-details: option<snapshot-assisted-update-details>,
+        /// The entries of the durable calls that the target revision's initializer made, if any
+        bootstrap: option<oplog-region>,
     }
 
     record resource-type-id {
@@ -939,12 +1267,12 @@ interface oplog {
 
     record raw-activate-plugin-parameters {
         timestamp: datetime,
-        plugin-grant-id: environment-plugin-grant-id
+        installation-id: plugin-installation-id
     }
 
     record raw-deactivate-plugin-parameters {
         timestamp: datetime,
-        plugin-grant-id: environment-plugin-grant-id
+        installation-id: plugin-installation-id
     }
 
     record raw-begin-remote-transaction-parameters {
@@ -960,15 +1288,29 @@ interface oplog {
         active-cards: list<list<u8>>,
         wallet-generation: u64,
         filesystem-snapshot: option<string>,
+        /// The entries of the durable calls that the running revision's initializer made, if any
+        bootstrap: option<oplog-region>,
     }
 
     record raw-oplog-processor-checkpoint-parameters {
         timestamp: datetime,
-        plugin-grant-id: environment-plugin-grant-id,
+        installation-id: plugin-installation-id,
+        source-component-revision: component-revision,
         target-agent-id: agent-id,
         confirmed-up-to: oplog-index,
         sending-up-to: oplog-index,
         last-batch-start: oplog-index,
+        delivery: option<list<u8>>,
+    }
+
+    record raw-secret-stand-in-created-parameters {
+        timestamp: datetime,
+        mapping: list<u8>,
+    }
+
+    record secret-stand-in-created-parameters {
+        timestamp: datetime,
+        secret: string,
     }
 
     variant oplog-entry {
@@ -985,17 +1327,16 @@ interface oplog {
         agent-invocation-started(raw-agent-invocation-started-parameters),
         /// The agent has completed an invocation
         agent-invocation-finished(raw-agent-invocation-finished-parameters),
+        agent-invocation-returned(raw-agent-invocation-returned-parameters),
+        agent-invocation-failed(raw-agent-invocation-failed-parameters),
+        /// The background work of an agent invocation ended after its result was recorded
+        agent-invocation-settled(raw-agent-invocation-settled-parameters),
         /// Agent suspended
         suspend(timestamp),
         /// Agent failed
         error(raw-error-parameters),
         /// A previously failed startup or replay completed successfully.
         recovery-succeeded(timestamp),
-        /// The agent needs to recover up to the given target oplog index and continue running from
-        /// the source oplog index from there
-        /// `jump` is an oplog region representing that from the end of that region we want to go back to the start and
-        /// ignore all recorded operations in between.
-        jump(jump-parameters),
         /// Indicates that the agent has been interrupted at this point.
         /// Only used to recompute the agent's (cached) status, has no effect on execution.
         interrupted(timestamp),
@@ -1011,6 +1352,7 @@ interface oplog {
         failed-update(failed-update-parameters),
         /// Increased total linear memory size
         grow-memory(grow-memory-parameters),
+        memory-size-reconciled(memory-size-reconciled-parameters),
         /// Created a resource instance
         create-resource(raw-create-resource-parameters),
         /// Dropped a resource instance
@@ -1066,10 +1408,8 @@ interface oplog {
         stream-registered(raw-durable-stream-record-parameters),
         /// Records committed durable stream values or a packed-u8 batch
         stream-items(raw-durable-stream-record-parameters),
-        /// Records a durable stream end terminal
-        stream-end(raw-durable-stream-record-parameters),
-        /// Records a durable stream cancellation terminal
-        stream-cancel(raw-durable-stream-record-parameters),
+        /// Records the unique outcome or consumer cancellation of a durable stream
+        stream-terminal(raw-durable-stream-record-parameters),
         /// Records durable Stream Session state and consumer-journal facts
         stream-session(raw-durable-stream-record-parameters),
         /// The successful completion of the durable host call started by the matching `start`
@@ -1082,7 +1422,10 @@ interface oplog {
         /// The store holds the named filesystem snapshot; the `snapshot` entry with the same name is usable
         snapshot-confirmed(snapshot-confirmed-parameters),
         /// The agent released a host resource and its span closed; the release is not a durable call
-        span-closed(raw-span-closed-parameters)
+        span-closed(raw-span-closed-parameters),
+        /// An ordering point of a filesystem operation took place at this point in the recorded execution
+        filesystem-ordering-point(raw-filesystem-ordering-point-parameters),
+        secret-stand-in-created(raw-secret-stand-in-created-parameters)
     }
 
     variant public-oplog-entry {
@@ -1099,17 +1442,16 @@ interface oplog {
         agent-invocation-started(agent-invocation-started-parameters),
         /// The agent has completed an invocation
         agent-invocation-finished(agent-invocation-finished-parameters),
+        agent-invocation-returned(agent-invocation-returned-parameters),
+        agent-invocation-failed(agent-invocation-failed-parameters),
+        /// The background work of an agent invocation ended after its result was recorded
+        agent-invocation-settled(agent-invocation-settled-parameters),
         /// Agent suspended
         suspend(timestamp),
         /// Agent failed
         error(error-parameters),
         /// A previously failed startup or replay completed successfully.
         recovery-succeeded(timestamp),
-        /// The agent needs to recover up to the given target oplog index and continue running from
-        /// the source oplog index from there
-        /// `jump` is an oplog region representing that from the end of that region we want to go back to the start and
-        /// ignore all recorded operations in between.
-        jump(jump-parameters),
         /// Indicates that the agent has been interrupted at this point.
         /// Only used to recompute the agent's (cached) status, has no effect on execution.
         interrupted(timestamp),
@@ -1125,6 +1467,7 @@ interface oplog {
         failed-update(failed-update-parameters),
         /// Increased total linear memory size
         grow-memory(grow-memory-parameters),
+        memory-size-reconciled(memory-size-reconciled-parameters),
         /// Created a resource instance
         create-resource(create-resource-parameters),
         /// Dropped a resource instance
@@ -1180,10 +1523,8 @@ interface oplog {
         stream-registered(durable-stream-record-parameters),
         /// Records committed durable stream values or a packed-u8 batch
         stream-items(durable-stream-record-parameters),
-        /// Records a durable stream end terminal
-        stream-end(durable-stream-record-parameters),
-        /// Records a durable stream cancellation terminal
-        stream-cancel(durable-stream-record-parameters),
+        /// Records the unique outcome or consumer cancellation of a durable stream
+        stream-terminal(durable-stream-record-parameters),
         /// Records durable Stream Session state and consumer-journal facts
         stream-session(durable-stream-record-parameters),
         /// The successful completion of the durable host call started by the matching `start`
@@ -1196,7 +1537,10 @@ interface oplog {
         /// The store holds the named filesystem snapshot; the `snapshot` entry with the same name is usable
         snapshot-confirmed(snapshot-confirmed-parameters),
         /// The agent released a host resource and its span closed; the release is not a durable call
-        span-closed(span-closed-parameters)
+        span-closed(span-closed-parameters),
+        /// An ordering point of a filesystem operation took place at this point in the recorded execution
+        filesystem-ordering-point(filesystem-ordering-point-parameters),
+        secret-stand-in-created(secret-stand-in-created-parameters)
     }
 
     /// Enriches raw oplog entries into public oplog entries by resolving oplog payloads

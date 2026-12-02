@@ -19,7 +19,7 @@ use bytes::Bytes;
 use golem_common::model::oplog::{OplogIndex, PublicOplogEntry};
 use golem_common::model::{AgentStatus, IdempotencyKey};
 use golem_common::schema::SchemaValue;
-use golem_common::{agent_id, data_value};
+use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::TestDsl;
 use golem_worker_executor_test_utils::{
     LastUniqueId, PrecompiledComponent, TestContext, WorkerExecutorTestDependencies, start,
@@ -37,6 +37,7 @@ use tokio::time::{Duration, timeout};
 use tracing::Instrument;
 
 mod concurrent_recovery;
+mod sse_source_recovery;
 mod transition_probe;
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
@@ -89,7 +90,7 @@ async fn http_client(
     env.insert("PORT".to_string(), host_http_port.to_string());
     env.insert("RUST_BACKTRACE".to_string(), "full".to_string());
 
-    let agent_id = agent_id!("HttpClient");
+    let agent_id = agent_key!("HttpClient");
     let worker_id = executor
         .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
         .await?;
@@ -109,6 +110,378 @@ async fn http_client(
         result.into_typed::<String>()?,
         "200 response is test-header test-body"
     );
+    Ok(())
+}
+
+#[test]
+#[test_r::timeout("2m")]
+async fn outgoing_http_unsent_body_returns_to_the_guest_without_write_records(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, http_tests)
+        .store()
+        .await?;
+    let agent = agent_key!("HttpClient4");
+    let worker = executor.start_agent(&component.id, agent.clone()).await?;
+    for (write_first, cancel) in [(false, false), (true, false), (true, true)] {
+        let result = timeout(
+            Duration::from_secs(20),
+            executor.invoke_and_await_agent(
+                &component,
+                &agent,
+                "consume_unsent_request_body",
+                data_value!(write_first, cancel),
+            ),
+        )
+        .await??
+        .into_typed::<String>()?;
+        assert_eq!(result, "unsent");
+    }
+    let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    assert!(!oplog.iter().any(|entry| matches!(&entry.entry,
+        PublicOplogEntry::Start(start)
+            if matches!(start.function_name.as_str(),
+                "http::types::request::contents-write" | "http::types::request::trailers-write"))));
+    drop(executor);
+    let executor = start(deps, &context).await?;
+    let result = timeout(
+        Duration::from_secs(20),
+        executor.invoke_and_await_agent(&component, &agent, "stored_send_error", data_value!()),
+    )
+    .await??
+    .into_typed::<String>()?;
+    assert_eq!(result, "none");
+    Ok(())
+}
+
+#[test]
+#[test_r::timeout("2m")]
+async fn outgoing_http_retained_request_write_settles_and_replays_across_invocations(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    use golem_common::model::oplog::HostRequestP3HttpRequestBodyWrite;
+    use golem_common::model::oplog::payload::types::SerializableP3HttpWriteOutcome;
+    use golem_common::schema::FromSchema;
+
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let uploads = Arc::new(Mutex::new(Vec::new()));
+    let captured = uploads.clone();
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await?;
+    let port = listener.local_addr()?.port();
+    let server = spawn(async move {
+        let router = Router::new().route(
+            "/deferred",
+            post(move |body: Bytes| {
+                captured.lock().unwrap().push(body.to_vec());
+                async { "accepted" }
+            }),
+        );
+        axum::serve(listener, router).await.unwrap();
+    });
+    let component = executor
+        .component_dep(&context.default_environment_id, http_tests)
+        .store()
+        .await?;
+    let agent = agent_key!("HttpClient4");
+    let worker = executor
+        .start_agent_with(
+            &component.id,
+            agent.clone(),
+            HashMap::from([("PORT".to_string(), port.to_string())]),
+            Vec::new(),
+        )
+        .await?;
+    let result = timeout(
+        Duration::from_secs(20),
+        executor.invoke_and_await_agent(&component, &agent, "retain_unsent_request", data_value!()),
+    )
+    .await??
+    .into_typed::<String>()?;
+    assert_eq!(result, "unsent");
+    let idle = executor
+        .invoke_and_await_agent(&component, &agent, "stored_send_error", data_value!())
+        .await?
+        .into_typed::<String>()?;
+    assert_eq!(idle, "none");
+    let before = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    let settled_before_acceptance = before
+        .iter()
+        .filter_map(|entry| {
+            matches!(&entry.entry, PublicOplogEntry::AgentInvocationFinished(_))
+                .then_some(entry.oplog_index)
+        })
+        .max()
+        .expect("the invocations must settle while the native consumer is absent");
+    assert!(!before.iter().any(|entry| matches!(&entry.entry,
+        PublicOplogEntry::Start(start)
+            if start.function_name == "http::types::request::contents-write")));
+    assert!(uploads.lock().unwrap().is_empty());
+    let status = executor
+        .invoke_and_await_agent(&component, &agent, "send_retained_request", data_value!())
+        .await?
+        .into_typed::<u16>()?;
+    assert_eq!(status, 200);
+    let after = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    let writes: Vec<_> = after
+        .iter()
+        .filter(|entry| {
+            matches!(&entry.entry,
+            PublicOplogEntry::Start(start)
+                if start.function_name == "http::types::request::contents-write")
+        })
+        .collect();
+    assert!(!writes.is_empty());
+    let PublicOplogEntry::Start(first_write) = &writes[0].entry else {
+        unreachable!()
+    };
+    let cancelled = HostRequestP3HttpRequestBodyWrite::from_value(
+        first_write.request.as_ref().unwrap().value(),
+    )?;
+    assert_eq!(cancelled.sequence, 0);
+    assert_eq!(cancelled.offered, 8);
+    assert!(matches!(
+        cancelled.outcome,
+        SerializableP3HttpWriteOutcome::Cancelled(0) | SerializableP3HttpWriteOutcome::Completed(8)
+    ));
+    assert!(
+        writes
+            .iter()
+            .all(|entry| entry.oplog_index > settled_before_acceptance)
+    );
+    let write_ends: Vec<_> = after
+        .iter()
+        .filter(|entry| {
+            matches!(&entry.entry, PublicOplogEntry::End(end)
+                if writes.iter().any(|start| start.oplog_index == end.start_index))
+        })
+        .collect();
+    assert_eq!(write_ends.len(), writes.len());
+    assert_eq!(*uploads.lock().unwrap(), vec![b"deferred".to_vec()]);
+
+    drop(executor);
+    let executor = start(deps, &context).await?;
+    let result = timeout(
+        Duration::from_secs(20),
+        executor.invoke_and_await_agent(&component, &agent, "stored_send_error", data_value!()),
+    )
+    .await
+    .expect("replay must finish the retained writer before starting a fresh invocation")?
+    .into_typed::<String>()?;
+    assert_eq!(result, "none");
+    let replayed = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    let replayed_writes: Vec<_> = replayed
+        .iter()
+        .filter(|entry| {
+            matches!(&entry.entry, PublicOplogEntry::Start(start)
+                if start.function_name == "http::types::request::contents-write")
+        })
+        .collect();
+    assert_eq!(replayed_writes, writes);
+    let replayed_write_ends: Vec<_> = replayed
+        .iter()
+        .filter(|entry| {
+            matches!(&entry.entry, PublicOplogEntry::End(end)
+                if writes.iter().any(|start| start.oplog_index == end.start_index))
+        })
+        .collect();
+    assert_eq!(replayed_write_ends, write_ends);
+    assert_eq!(*uploads.lock().unwrap(), vec![b"deferred".to_vec()]);
+    server.abort();
+    Ok(())
+}
+
+#[test]
+#[test_r::timeout("4m")]
+async fn outgoing_http_queued_cancel_and_pending_contents_replay_without_duplicate_uploads(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    use golem_common::model::oplog::payload::types::SerializableP3HttpWriteOutcome;
+    use golem_common::model::oplog::{HostRequestP3HttpRequestBodyWrite, OplogEntry};
+    use golem_common::schema::FromSchema;
+    use golem_worker_executor_test_utils::ReplayAdmissionStage;
+
+    for scenario in [1u8, 2] {
+        let context = TestContext::new(last_unique_id);
+        let executor = start(deps, &context).await?;
+        let uploads = Arc::new(Mutex::new(Vec::new()));
+        let captured = uploads.clone();
+        let (checkpoints, mut arrived) = mpsc::unbounded_channel();
+        let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await?;
+        let port = listener.local_addr()?.port();
+        let server = spawn(async move {
+            let router = Router::new()
+                .route(
+                    "/deferred",
+                    post(move |body: Bytes| {
+                        captured.lock().unwrap().push(body.to_vec());
+                        async { "accepted" }
+                    }),
+                )
+                .route(
+                    "/release-write",
+                    axum::routing::get(move || {
+                        let (release, wait) = tokio::sync::oneshot::channel();
+                        checkpoints.send(release).unwrap();
+                        async move {
+                            wait.await.unwrap();
+                            "released"
+                        }
+                    }),
+                );
+            axum::serve(listener, router).await.unwrap();
+        });
+        let component = executor
+            .component_dep(&context.default_environment_id, http_tests)
+            .store()
+            .await?;
+        let agent = agent_key!("HttpClient4");
+        let worker = executor
+            .start_agent_with(
+                &component.id,
+                agent.clone(),
+                HashMap::from([("PORT".to_string(), port.to_string())]),
+                Vec::new(),
+            )
+            .await?;
+        assert_eq!(
+            executor
+                .invoke_and_await_agent(&component, &agent, "retain_unsent_request", data_value!())
+                .await?
+                .into_typed::<String>()?,
+            "unsent"
+        );
+        let mut acceptance = (scenario == 2).then(|| {
+            executor.gate_next_replay_access_admission(
+                &worker.agent_id,
+                "http::types::request::contents-write",
+                ReplayAdmissionStage::BeforeLiveStart,
+            )
+        });
+        let ready = executor.signal_next_http_contents_write_ready(&worker.agent_id);
+        let key = IdempotencyKey::fresh();
+        executor
+            .invoke_agent_with_key(
+                &component,
+                &agent,
+                &key,
+                "send_intercepted_request",
+                data_value!(scenario),
+            )
+            .await?;
+        if scenario == 1 {
+            let release = timeout(Duration::from_secs(20), arrived.recv())
+                .await?
+                .expect("the unrelated request must arrive");
+            timeout(Duration::from_secs(20), ready).await??;
+            release.send(()).unwrap();
+        } else {
+            timeout(
+                Duration::from_secs(20),
+                acceptance.as_mut().unwrap().entered(),
+            )
+            .await?;
+            executor.commit_oplog(&worker.agent_id).await?;
+            let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+            assert!(entries.iter().any(|entry| matches!(&entry.entry,
+                PublicOplogEntry::Start(start)
+                    if start.function_name == "http::types::request::trailers-write")));
+            assert!(!entries.iter().any(|entry| matches!(&entry.entry,
+                PublicOplogEntry::Start(start)
+                    if start.function_name == "http::types::request::contents-write")));
+        }
+        let executor = if scenario == 2 {
+            drop(executor);
+            context.wait_for_shut_down_executors().await?;
+            start(deps, &context).await?
+        } else {
+            executor
+        };
+        let status = timeout(
+            Duration::from_secs(30),
+            executor.invoke_and_await_agent_with_key(
+                &component,
+                &agent,
+                &key,
+                "send_intercepted_request",
+                data_value!(scenario),
+            ),
+        )
+        .await??
+        .into_typed::<u16>()?;
+        assert_eq!(status, 200);
+        let before = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+        let writes: Vec<_> = before
+            .iter()
+            .filter(|entry| {
+                matches!(&entry.entry,
+            PublicOplogEntry::Start(start)
+                if start.function_name == "http::types::request::contents-write")
+            })
+            .collect();
+        assert_eq!(writes.len(), 1);
+        let PublicOplogEntry::Start(write) = &writes[0].entry else {
+            unreachable!()
+        };
+        let accepted =
+            HostRequestP3HttpRequestBodyWrite::from_value(write.request.as_ref().unwrap().value())?;
+        assert_eq!(accepted.sequence, 0);
+        assert_eq!(accepted.offered, 8);
+        assert_eq!(
+            accepted.outcome,
+            SerializableP3HttpWriteOutcome::Completed(8)
+        );
+        assert_eq!(*uploads.lock().unwrap(), vec![b"deferred".to_vec()]);
+        executor.commit_oplog(&worker.agent_id).await?;
+        let stored_before = executor.stored_oplog(&worker.agent_id).await;
+        drop(executor);
+        let executor = start(deps, &context).await?;
+        assert_eq!(
+            timeout(
+                Duration::from_secs(30),
+                executor.invoke_and_await_agent(
+                    &component,
+                    &agent,
+                    "stored_send_error",
+                    data_value!()
+                ),
+            )
+            .await??
+            .into_typed::<String>()?,
+            "none"
+        );
+        let stored_after = executor.stored_oplog(&worker.agent_id).await;
+        assert_eq!(
+            &stored_after[..stored_before.len()],
+            stored_before.as_slice()
+        );
+        for entries in [&stored_before, &stored_after] {
+            assert_eq!(
+                entries
+                    .iter()
+                    .filter(|entry| matches!(entry,
+                        OplogEntry::CompletionDelivered { start_index, .. }
+                            if *start_index == writes[0].oplog_index))
+                    .count(),
+                1
+            );
+        }
+        assert_eq!(*uploads.lock().unwrap(), vec![b"deferred".to_vec()]);
+        assert!(arrived.try_recv().is_err());
+        server.abort();
+    }
     Ok(())
 }
 
@@ -161,7 +534,7 @@ async fn http_client_using_reqwest(
     let mut env = HashMap::new();
     env.insert("PORT".to_string(), host_http_port.to_string());
 
-    let agent_id = agent_id!("HttpClient2");
+    let agent_id = agent_key!("HttpClient2");
     let worker_id = executor
         .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
         .await?;
@@ -237,7 +610,7 @@ async fn http_client_using_reqwest_async(
     let mut env = HashMap::new();
     env.insert("PORT".to_string(), host_http_port.to_string());
 
-    let agent_id = agent_id!("HttpClient3");
+    let agent_id = agent_key!("HttpClient3");
     let worker_id = executor
         .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
         .await?;
@@ -312,7 +685,7 @@ async fn http_client_using_reqwest_async_parallel(
     let mut env = HashMap::new();
     env.insert("PORT".to_string(), host_http_port.to_string());
 
-    let agent_id = agent_id!("HttpClient3");
+    let agent_id = agent_key!("HttpClient3");
     let worker_id = executor
         .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
         .await?;
@@ -510,7 +883,7 @@ async fn http_client_using_reqwest_async_parallel_replay(
     let mut env = HashMap::new();
     env.insert("PORT".to_string(), host_http_port.to_string());
 
-    let agent_id = agent_id!("HttpClient3");
+    let agent_id = agent_key!("HttpClient3");
     let worker_id = executor
         .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
         .await?;
@@ -648,7 +1021,7 @@ async fn outgoing_http_contains_trace_context_headers(
     let mut env = HashMap::new();
     env.insert("PORT".to_string(), host_http_port.to_string());
 
-    let agent_id = agent_id!("HttpClient2");
+    let agent_id = agent_key!("HttpClient2");
     let worker_id = executor
         .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
         .await?;
@@ -728,7 +1101,7 @@ async fn outgoing_http_response_dropped_without_consuming_body_replays(
     let mut env = HashMap::new();
     env.insert("PORT".to_string(), host_http_port.to_string());
 
-    let agent_id = agent_id!("HttpClient4");
+    let agent_id = agent_key!("HttpClient4");
     let worker_id = executor
         .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
         .await?;
@@ -847,6 +1220,61 @@ impl std::fmt::Debug for PartitionedStarts {
             .field("incomplete", &self.incomplete)
             .finish()
     }
+}
+
+pub(crate) async fn wait_for_oplog(
+    executor: &golem_worker_executor_test_utils::TestWorkerExecutor,
+    worker_id: &golem_common::model::OwnedAgentId,
+    description: &str,
+    predicate: impl Fn(&[golem_common::model::oplog::PublicOplogEntryWithIndex]) -> bool,
+) -> anyhow::Result<Vec<golem_common::model::oplog::PublicOplogEntryWithIndex>> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        // A pending chunk's Start can follow the guest's last commit. Flush the resident
+        // buffer so this checkpoint observes a durable prefix, not the commit race.
+        executor.commit_oplog(&worker_id.agent_id).await?;
+        let oplog = executor.get_oplog(worker_id, OplogIndex::INITIAL).await?;
+        if predicate(&oplog) {
+            return Ok(oplog);
+        }
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for the oplog to show {description}: {oplog:#?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Every `Start` of the response-body recorder, which the host spawns for the guest's
+/// consume-body call, is numbered under the closest `AgentInvocationStarted` before it: the
+/// invocation that was running when the recorder recorded it.
+fn assert_body_recorders_numbered_under_their_invocations(
+    oplog: &[golem_common::model::oplog::PublicOplogEntryWithIndex],
+) {
+    use golem_common::model::oplog::PublicOplogEntry;
+
+    let mut invocation = None;
+    let mut recorded = 0;
+    for entry in oplog {
+        match &entry.entry {
+            PublicOplogEntry::AgentInvocationStarted(_) => invocation = Some(entry.oplog_index),
+            PublicOplogEntry::Start(params)
+                if params
+                    .function_name
+                    .starts_with("http::types::response::consume-body") =>
+            {
+                recorded += 1;
+                assert_eq!(
+                    params.invocation_id.map(|id| id.anchor),
+                    invocation,
+                    "the recorder Start at {} must be numbered under the invocation running before it",
+                    entry.oplog_index
+                );
+            }
+            _ => {}
+        }
+    }
+    assert!(recorded > 0, "the body recorder must record Starts");
 }
 
 fn partition_starts(
@@ -1058,7 +1486,7 @@ async fn outgoing_http_pending_body_read_can_be_cancelled(
     let mut env = HashMap::new();
     env.insert("PORT".to_string(), host_http_port.to_string());
 
-    let agent_id = agent_id!("HttpClient4");
+    let agent_id = agent_key!("HttpClient4");
     let worker_id = executor
         .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
         .await?;
@@ -1138,7 +1566,7 @@ async fn outgoing_http_pending_body_read_cancellation_replays(
     let mut env = HashMap::new();
     env.insert("PORT".to_string(), host_http_port.to_string());
 
-    let agent_id = agent_id!("HttpClient4");
+    let agent_id = agent_key!("HttpClient4");
     let worker_id = executor
         .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
         .await?;
@@ -1191,6 +1619,7 @@ async fn outgoing_http_pending_body_read_cancellation_replays(
         use golem_common::model::oplog::OplogIndex;
         let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
         assert_cancelled_body_read_entries(&oplog, 2);
+        assert_body_recorders_numbered_under_their_invocations(&oplog);
     }
 
     executor.check_oplog_is_queryable(&worker_id).await?;
@@ -1220,7 +1649,7 @@ struct DiscardedChunkEntries {
 /// `CompletionDiscarded` marker referencing it — never a delivered read, a
 /// `Cancelled` terminal, or an orphaned `Start` — and each run's marker must
 /// settle before its `consume-body` parent terminal, which must land before
-/// the run's `AgentInvocationFinished`.
+/// the run's `AgentInvocationSettled`.
 fn assert_discarded_body_chunk_entries(
     oplog: &[golem_common::model::oplog::PublicOplogEntryWithIndex],
     expected_runs: usize,
@@ -1346,10 +1775,20 @@ fn assert_discarded_body_chunk_entries(
                     "missing AgentInvocationFinished after the chunk read at {chunk_start_index}"
                 )
             });
+        let settled_index = oplog
+            .iter()
+            .find_map(|e| {
+                (e.oplog_index > finished_index
+                    && matches!(e.entry, PublicOplogEntry::AgentInvocationSettled(_)))
+                .then_some(e.oplog_index)
+            })
+            .unwrap_or_else(|| {
+                panic!("missing AgentInvocationSettled after the chunk read at {chunk_start_index}")
+            });
         assert!(
-            parent_end_index < finished_index,
+            parent_end_index < settled_index,
             "the consume-body parent End at {parent_end_index} must land before the \
-             invocation's AgentInvocationFinished at {finished_index}"
+             invocation's AgentInvocationSettled at {settled_index}"
         );
 
         runs.push(DiscardedChunkEntries {
@@ -1431,7 +1870,7 @@ async fn outgoing_http_opens_scope_after_primary_replay_tail(
         .await?;
     let mut env = HashMap::new();
     env.insert("PORT".to_string(), host_http_port.to_string());
-    let agent_id = agent_id!("HttpClient4");
+    let agent_id = agent_key!("HttpClient4");
     let worker_id = executor
         .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
         .await?;
@@ -1506,13 +1945,13 @@ async fn outgoing_http_recovers_missing_consume_body_scope_start(
         .await?;
     let mut env = HashMap::new();
     env.insert("PORT".to_string(), host_http_port.to_string());
-    let agent_id = agent_id!("HttpClient4");
+    let agent_id = agent_key!("HttpClient4");
     let worker_id = executor
         .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
         .await?;
     let key = IdempotencyKey::fresh();
     let mut gate = executor
-        .gate_next_consume_body_scope_start(&worker_id)
+        .gate_next_consume_body_scope_start(&worker_id.agent_id)
         .await;
 
     executor
@@ -1653,12 +2092,14 @@ async fn outgoing_http_recovers_incomplete_consume_body_scope_after_restart(
         .await?;
     let mut env = HashMap::new();
     env.insert("PORT".to_string(), host_http_port.to_string());
-    let agent_id = agent_id!("HttpClient4");
+    let agent_id = agent_key!("HttpClient4");
     let worker_id = executor
         .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
         .await?;
     let key = IdempotencyKey::fresh();
-    let mut gate = executor.gate_next_consume_body_scope_end(&worker_id).await;
+    let mut gate = executor
+        .gate_next_consume_body_scope_end(&worker_id.agent_id)
+        .await;
 
     executor
         .invoke_agent_with_key(&component, &agent_id, &key, "get_idempotent", data_value!())
@@ -1718,7 +2159,7 @@ async fn outgoing_http_recovers_incomplete_consume_body_scope_after_restart(
     assert!(
         !oplog.iter().any(|entry| matches!(
             entry.entry,
-            golem_common::model::oplog::PublicOplogEntry::Jump(_)
+            golem_common::model::oplog::PublicOplogEntry::Revert(_)
         )),
         "call-local consume-body recovery must not roll back any history"
     );
@@ -1794,13 +2235,13 @@ async fn outgoing_http_missing_consume_scope_refuses_full_duplex_body_cycle(
         .await?;
     let mut env = HashMap::new();
     env.insert("PORT".to_string(), host_http_port.to_string());
-    let agent_id = agent_id!("HttpClient4");
+    let agent_id = agent_key!("HttpClient4");
     let worker_id = executor
         .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
         .await?;
     let key = IdempotencyKey::fresh();
     let mut gate = executor
-        .gate_next_consume_body_scope_start(&worker_id)
+        .gate_next_consume_body_scope_start(&worker_id.agent_id)
         .await;
 
     executor
@@ -1862,7 +2303,7 @@ async fn outgoing_http_missing_consume_scope_refuses_full_duplex_body_cycle(
 /// window, and releases the producer only after the guest confirmed the drop:
 /// the delivery fails, the child records a `CompletionDiscarded` marker, no
 /// bytes reach the guest, and the parent still settles before
-/// `AgentInvocationFinished`. After an executor restart the recorded run
+/// `AgentInvocationSettled`. After an executor restart the recorded run
 /// replays (the replay-discarded chunk parks instead of being re-delivered)
 /// and a second gated live run lands on top with the same durable shape.
 #[test]
@@ -1873,8 +2314,6 @@ async fn outgoing_http_persisted_body_chunk_discarded_before_delivery(
     _tracing: &Tracing,
     #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use golem_common::model::oplog::OplogIndex;
-
     const GATED_CHUNK: &[u8] = b"gated-first-chunk";
 
     let context = TestContext::new(last_unique_id);
@@ -1952,13 +2391,15 @@ async fn outgoing_http_persisted_body_chunk_discarded_before_delivery(
     let mut env = HashMap::new();
     env.insert("PORT".to_string(), host_http_port.to_string());
 
-    let agent_id = agent_id!("HttpClient4");
+    let agent_id = agent_key!("HttpClient4");
     let worker_id = executor
         .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
         .await?;
 
     // Arm the gate before the invocation that performs the gated read.
-    let mut gate = executor.gate_first_consume_body_chunk_end(&worker_id).await;
+    let mut gate = executor
+        .gate_first_consume_body_chunk_end(&worker_id.agent_id)
+        .await;
 
     let invocation = timeout(
         Duration::from_secs(30),
@@ -1984,7 +2425,7 @@ async fn outgoing_http_persisted_body_chunk_discarded_before_delivery(
     assert_eq!(result, "cancelled-after-signal(200, 200) done=200");
 
     {
-        let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+        let oplog = settled_oplog(&executor, &worker_id).await?;
         assert_discarded_body_chunk_entries(&oplog, 1, GATED_CHUNK);
     }
     executor.check_oplog_is_queryable(&worker_id).await?;
@@ -1995,7 +2436,9 @@ async fn outgoing_http_persisted_body_chunk_discarded_before_delivery(
     // live round on top of it.
     drop(executor);
     let executor = start(deps, &context).await?;
-    let mut gate = executor.gate_first_consume_body_chunk_end(&worker_id).await;
+    let mut gate = executor
+        .gate_first_consume_body_chunk_end(&worker_id.agent_id)
+        .await;
 
     let invocation = timeout(
         Duration::from_secs(60),
@@ -2022,7 +2465,7 @@ async fn outgoing_http_persisted_body_chunk_discarded_before_delivery(
     // The replayed first run kept its durable shape (no re-delivery, no new
     // entries for it) and the second live run recorded the identical shape.
     {
-        let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+        let oplog = settled_oplog(&executor, &worker_id).await?;
         let runs = assert_discarded_body_chunk_entries(&oplog, 2, GATED_CHUNK);
         assert!(
             runs[0].finished_index < runs[1].chunk_start_index,
@@ -2038,6 +2481,32 @@ async fn outgoing_http_persisted_body_chunk_discarded_before_delivery(
     http_server.abort();
 
     Ok(())
+}
+
+/// The oplog of `worker_id` once every invocation with a recorded result settled. An invocation
+/// can settle after its caller got the result.
+pub(crate) async fn settled_oplog(
+    executor: &(impl TestDsl + Sync),
+    worker_id: &golem_common::model::OwnedAgentId,
+) -> anyhow::Result<Vec<golem_common::model::oplog::PublicOplogEntryWithIndex>> {
+    timeout(Duration::from_secs(30), async {
+        loop {
+            let oplog = executor.get_oplog(worker_id, OplogIndex::INITIAL).await?;
+            let finished = oplog
+                .iter()
+                .filter(|e| matches!(e.entry, PublicOplogEntry::AgentInvocationFinished(_)))
+                .count();
+            let settled = oplog
+                .iter()
+                .filter(|e| matches!(e.entry, PublicOplogEntry::AgentInvocationSettled(_)))
+                .count();
+            if finished == settled {
+                return Ok(oplog);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await?
 }
 
 fn completion_delivered_index(
@@ -2172,12 +2641,16 @@ async fn outgoing_http_replayed_cancelled_body_read_preserves_delivered_bytes(
     let mut env = HashMap::new();
     env.insert("PORT".to_string(), host_http_port.to_string());
 
-    let agent_id = agent_id!("HttpClient4");
+    let agent_id = agent_key!("HttpClient4");
     let worker_id = executor
         .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
         .await?;
-    let mut gate = executor.gate_first_consume_body_chunk_end(&worker_id).await;
-    let mut reply_gate = executor.defer_first_consume_body_reply(&worker_id).await;
+    let mut gate = executor
+        .gate_first_consume_body_chunk_end(&worker_id.agent_id)
+        .await;
+    let mut reply_gate = executor
+        .defer_first_consume_body_reply(&worker_id.agent_id)
+        .await;
 
     let invocation = timeout(
         Duration::from_secs(30),
@@ -2283,7 +2756,7 @@ async fn outgoing_http_response_future_cancel_aborts_request_and_replays(
     let mut env = HashMap::new();
     env.insert("PORT".to_string(), host_http_port.to_string());
 
-    let agent_id = agent_id!("HttpClient4");
+    let agent_id = agent_key!("HttpClient4");
     let worker_id = executor
         .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
         .await?;
@@ -2415,7 +2888,7 @@ async fn outgoing_http_post_cancel_before_replay_start_admission(
         .await?;
     let mut env = HashMap::new();
     env.insert("PORT".to_string(), host_http_port.to_string());
-    let agent_id = agent_id!("HttpClient4");
+    let agent_id = agent_key!("HttpClient4");
     let worker_id = executor
         .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
         .await?;
@@ -2435,10 +2908,13 @@ async fn outgoing_http_post_cancel_before_replay_start_admission(
     drop(executor);
     let executor = start(deps, &context).await?;
 
-    let mut send_admission =
-        executor.gate_next_replay_access_admission(&worker_id, "client::send", Stage::AfterScope);
+    let mut send_admission = executor.gate_next_replay_access_admission(
+        &worker_id.agent_id,
+        "client::send",
+        Stage::AfterScope,
+    );
     let mut cancel_timer = executor.gate_next_replay_access_admission(
-        &worker_id,
+        &worker_id.agent_id,
         "monotonic-clock::wait-for",
         Stage::BeforeScope,
     );
@@ -2456,7 +2932,7 @@ async fn outgoing_http_post_cancel_before_replay_start_admission(
         // wait only after the drop.
         tokio::join!(send_admission.entered(), cancel_timer.entered());
         let mut checkpoint = executor.gate_next_replay_access_admission(
-            &worker_id,
+            &worker_id.agent_id,
             "monotonic-clock::wait-for",
             Stage::BeforeScope,
         );
@@ -2553,7 +3029,7 @@ async fn outgoing_http_post_cancel_records_cancelled_and_replays(
     let mut env = HashMap::new();
     env.insert("PORT".to_string(), host_http_port.to_string());
 
-    let agent_id = agent_id!("HttpClient4");
+    let agent_id = agent_key!("HttpClient4");
     let worker_id = executor
         .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
         .await?;
@@ -2721,13 +3197,13 @@ async fn interrupt_while_parked_in_p3_http_response_wait(
     let mut env = HashMap::new();
     env.insert("PORT".to_string(), host_http_port.to_string());
 
-    let agent_id = agent_id!("HttpClient4");
+    let agent_id = agent_key!("HttpClient4");
     let worker_id = executor
         .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
         .await?;
     let before_invocation = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
-            executor.commit_oplog(&worker_id).await?;
+            executor.commit_oplog(&worker_id.agent_id).await?;
             let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
             if oplog
                 .iter()
@@ -2767,7 +3243,7 @@ async fn interrupt_while_parked_in_p3_http_response_wait(
     recv_request_event(&mut request_rx).await?;
     let (send_start, invocation_start) = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
-            executor.commit_oplog(&worker_id).await?;
+            executor.commit_oplog(&worker_id.agent_id).await?;
             let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
             let terminal_starts = oplog
                 .iter()
@@ -2939,10 +3415,10 @@ async fn interrupt_while_parked_in_p3_http_response_wait(
             _ => None,
         })
         .collect::<HashSet<_>>();
-    let jump_regions = after_resume
+    let revert_regions = after_resume
         .iter()
         .filter_map(|entry| match &entry.entry {
-            PublicOplogEntry::Jump(jump) => Some(jump.jump.clone()),
+            PublicOplogEntry::Revert(revert) => Some(revert.dropped_region.clone()),
             _ => None,
         })
         .collect::<Vec<_>>();
@@ -2957,10 +3433,10 @@ async fn interrupt_while_parked_in_p3_http_response_wait(
     );
     assert!(!cancelled_starts.contains(&send_start));
     assert!(
-        jump_regions
+        revert_regions
             .iter()
             .all(|region| !region.contains(send_start)),
-        "the settled retained send Start must lie outside every recovery Jump"
+        "the settled send Start must be in retained history"
     );
 
     let result2 = executor
@@ -3054,7 +3530,7 @@ async fn outgoing_http_body_stream_drop_releases_connection_permit(
     let mut env = HashMap::new();
     env.insert("PORT".to_string(), host_http_port.to_string());
 
-    let agent_id = agent_id!("HttpClient4");
+    let agent_id = agent_key!("HttpClient4");
     let worker_id = executor
         .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
         .await?;
@@ -3161,7 +3637,7 @@ async fn outgoing_http_request_body_transmission_error_is_recorded_and_replayed(
     let mut env = HashMap::new();
     env.insert("PORT".to_string(), host_http_port.to_string());
 
-    let agent_id = agent_id!("HttpClient4");
+    let agent_id = agent_key!("HttpClient4");
     let worker_id = executor
         .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
         .await?;
@@ -3268,7 +3744,7 @@ async fn outgoing_http_send_permanent_error_is_recorded_and_replayed(
     let mut env = HashMap::new();
     env.insert("PORT".to_string(), host_http_port.to_string());
 
-    let agent_id = agent_id!("HttpClient4");
+    let agent_id = agent_key!("HttpClient4");
     let worker_id = executor
         .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
         .await?;
@@ -3389,7 +3865,7 @@ async fn outgoing_http_full_response_is_replayed_without_network(
     let mut env = HashMap::new();
     env.insert("PORT".to_string(), host_http_port.to_string());
 
-    let agent_id = agent_id!("HttpClient4");
+    let agent_id = agent_key!("HttpClient4");
     let worker_id = executor
         .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
         .await?;
@@ -3515,7 +3991,7 @@ async fn ignored_trailers_replay(
         .component_dep(&context.default_environment_id, http_tests)
         .store()
         .await?;
-    let agent_id = agent_id!("HttpClient4");
+    let agent_id = agent_key!("HttpClient4");
     let worker_id = executor
         .start_agent_with(
             &component.id,
@@ -3530,7 +4006,40 @@ async fn ignored_trailers_replay(
         .into_typed::<String>()?;
     assert_eq!(result, "status=200;x-resp-test=;body=0-body");
 
-    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    // The invocation can settle after its caller got the result, so wait for the settlement.
+    let invocation_id = executor
+        .get_oplog(&worker_id, OplogIndex::INITIAL)
+        .await?
+        .iter()
+        .find_map(|entry| match &entry.entry {
+            PublicOplogEntry::AgentInvocationStarted(params) => match &params.invocation {
+                golem_common::model::oplog::PublicAgentInvocation::AgentMethodInvocation(m)
+                    if m.method_name.replace('-', "_") == method =>
+                {
+                    Some(m.invocation_id)
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("the method invocation started");
+    let settled = |oplog: &[golem_common::model::oplog::PublicOplogEntryWithIndex]| {
+        oplog.iter().position(|entry| {
+            matches!(&entry.entry,
+                PublicOplogEntry::AgentInvocationSettled(params)
+                    if params.invocation_id == invocation_id)
+        })
+    };
+    let (oplog, settled) = timeout(Duration::from_secs(30), async {
+        loop {
+            let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+            if let Some(settled) = settled(&oplog) {
+                return Ok::<_, anyhow::Error>((oplog, settled));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await??;
     let parents = partition_starts(&oplog, "http::types::response::consume-body");
     assert_eq!(parents.counts(), (0, 1, 0), "{parents:?}");
     let chunks = partition_starts(&oplog, "http::types::response::consume-body-chunk");
@@ -3577,9 +4086,8 @@ async fn ignored_trailers_replay(
         })
         .unwrap();
     assert!(
-        oplog[end + 1..]
-            .iter()
-            .any(|entry| matches!(&entry.entry, PublicOplogEntry::AgentInvocationFinished(_)))
+        end < settled,
+        "the parent End at {end} is recorded before the invocation settles at {settled}"
     );
     drop(executor);
 
@@ -3632,26 +4140,34 @@ async fn outgoing_http_contains_idempotency_key(
     _tracing: &Tracing,
     #[tagged_as("http_tests")] http_tests: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     let context = TestContext::new(last_unique_id);
     let executor = start(deps, &context).await?;
 
     let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
     let host_http_port = listener.local_addr().unwrap().port();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let server_requests = requests.clone();
 
     let http_server = spawn(
         async move {
             let route = Router::new().route(
                 "/post-example",
-                post(move |headers: HeaderMap| async move {
-                    let idempotency_key = headers
-                        .get("idempotency-key")
-                        .map(|h| h.to_str().unwrap().to_string());
-                    let idempotency_key_str = idempotency_key.map(|i| i.to_string());
-                    json!({
-                        "percentage": 0.0,
-                        "message": idempotency_key_str
-                    })
-                    .to_string()
+                post(move |headers: HeaderMap| {
+                    let requests = server_requests.clone();
+                    async move {
+                        requests.fetch_add(1, Ordering::SeqCst);
+                        let idempotency_key = headers
+                            .get("idempotency-key")
+                            .map(|h| h.to_str().unwrap().to_string());
+                        let idempotency_key_str = idempotency_key.map(|i| i.to_string());
+                        json!({
+                            "percentage": 0.0,
+                            "message": idempotency_key_str
+                        })
+                        .to_string()
+                    }
                 }),
             );
 
@@ -3667,7 +4183,7 @@ async fn outgoing_http_contains_idempotency_key(
     let mut env = HashMap::new();
     env.insert("PORT".to_string(), host_http_port.to_string());
 
-    let agent_id = agent_id!("HttpClient2");
+    let agent_id = agent_key!("HttpClient2");
     let worker_id = executor
         .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
         .await?;
@@ -3690,16 +4206,21 @@ async fn outgoing_http_contains_idempotency_key(
     // physical host-call `Start` index. Derive the expectation from that persisted index rather
     // than from a fixed position, because unrelated invocation bookkeeping may add or remove
     // entries before the send without changing this contract.
-    let expected_key = IdempotencyKey::derived(&key, sends.ended[0]);
+    let stored_key = executor
+        .external_invocation_key(&worker_id.agent_id, &key, "run")
+        .await?;
+    let expected_key =
+        IdempotencyKey::derived(&IdempotencyKey::new(stored_key.to_string()), sends.ended[0]);
     let expected_response = format!(
         "200 ExampleResponse {{ percentage: 0.0, message: Some(\"{}\") }}",
         expected_key.value
     );
     assert_eq!(result.into_typed::<String>()?, expected_response);
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
 
-    // Restart the executor to force a full oplog replay and repeat the invocation with the same
-    // idempotency key: the replayed invocation must observe the same injected key (recorded in
-    // the durable request), without re-sending the HTTP request.
+    // After restart, the same invocation key returns the recorded result, which contains the
+    // key echoed by the target, without another HTTP request. The fresh invocation below
+    // exercises reconstruction.
     drop(executor);
     let executor = start(deps, &context).await?;
 
@@ -3707,6 +4228,7 @@ async fn outgoing_http_contains_idempotency_key(
         .invoke_and_await_agent_with_key(&component, &agent_id, &key, "run", data_value!())
         .await?;
     assert_eq!(replayed_result.into_typed::<String>()?, expected_response);
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
 
     // A fresh invocation after the restart replays the first invocation (including the durable
     // send) and then performs a new live request, which derives a different key from its own
@@ -3720,6 +4242,7 @@ async fn outgoing_http_contains_idempotency_key(
         "unexpected response for the post-restart invocation: {fresh_result}"
     );
     assert_ne!(fresh_result, expected_response);
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
 
     executor.check_oplog_is_queryable(&worker_id).await?;
 
@@ -3785,7 +4308,7 @@ async fn outgoing_http_commits_random_key_before_dispatch(
             .component_dep(&context.default_environment_id, http_tests)
             .store()
             .await?;
-        let agent = agent_id!("HttpClient");
+        let agent = agent_key!("HttpClient");
         let worker = executor
             .start_agent_with(
                 &component.id,
@@ -3811,7 +4334,7 @@ async fn outgoing_http_commits_random_key_before_dispatch(
             assert_eq!(first.0, first.1);
         }
         // Read storage, not the live oplog handle, which also contains buffered entries.
-        let stored = executor.stored_oplog(&worker).await;
+        let stored = executor.stored_oplog(&worker.agent_id).await;
         let send = stored
             .iter()
             .position(|entry| {
@@ -3881,12 +4404,13 @@ async fn outgoing_http_commits_random_key_before_dispatch(
 }
 
 /// A guest task `spawn`ed during an invocation that performs its durable HTTP call only after
-/// the export has returned must be drained before the invocation completes: the durable
-/// `Start`/`End` entries of the spawned task's `http::client::send` land *before* the
-/// `AgentInvocationFinished` entry, and the recorded run replays successfully after a restart.
+/// the export has returned is drained before the invocation settles: the durable `Start`/`End`
+/// entries of the spawned task's `http::client::send` land *before* the invocation's
+/// `AgentInvocationSettled` entry, which follows its `AgentInvocationFinished`, and the recorded
+/// run replays successfully after a restart.
 #[test]
 #[tracing::instrument]
-async fn spawned_guest_task_durable_call_lands_before_invocation_finished(
+async fn spawned_guest_task_durable_call_lands_before_invocation_settled(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     _tracing: &Tracing,
@@ -3918,7 +4442,7 @@ async fn spawned_guest_task_durable_call_lands_before_invocation_finished(
     let mut env = HashMap::new();
     env.insert("PORT".to_string(), host_http_port.to_string());
 
-    let agent_id = agent_id!("HttpClient4");
+    let agent_id = agent_key!("HttpClient4");
     let worker_id = executor
         .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
         .await?;
@@ -3936,38 +4460,64 @@ async fn spawned_guest_task_durable_call_lands_before_invocation_finished(
 
     // The spawned task's durable send must be recorded *within* the method invocation: a
     // completed `Start`(http::client::send)/`End` pair between the method's
-    // `AgentInvocationStarted` and its `AgentInvocationFinished` entry (there is also an earlier
-    // agent-initialization invocation pair in the oplog, so anchor on the method's own window).
-    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    let started_index = oplog
+    // `AgentInvocationStarted` and its `AgentInvocationSettled` entry (there is also an earlier
+    // agent-initialization invocation in the oplog, so anchor on the method's own window). The
+    // invocation can settle after its caller got the result, so wait for the settlement.
+    let (started_index, invocation_id) = executor
+        .get_oplog(&worker_id, OplogIndex::INITIAL)
+        .await?
         .iter()
         .find_map(|e| match &e.entry {
             PublicOplogEntry::AgentInvocationStarted(params) => match &params.invocation {
                 golem_common::model::oplog::PublicAgentInvocation::AgentMethodInvocation(m)
                     if m.method_name.replace('-', "_") == "get_in_spawned_task_after_return" =>
                 {
-                    Some(e.oplog_index)
+                    Some((e.oplog_index, m.invocation_id))
                 }
                 _ => None,
             },
             _ => None,
         })
         .expect("expected an AgentInvocationStarted entry for the method invocation");
+    let settled_index = |oplog: &[golem_common::model::oplog::PublicOplogEntryWithIndex]| {
+        oplog.iter().find_map(|e| match &e.entry {
+            PublicOplogEntry::AgentInvocationSettled(params)
+                if params.invocation_id == invocation_id =>
+            {
+                Some(e.oplog_index)
+            }
+            _ => None,
+        })
+    };
+    let (oplog, settled_index) = timeout(Duration::from_secs(30), async {
+        loop {
+            let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+            if let Some(settled_index) = settled_index(&oplog) {
+                return Ok::<_, anyhow::Error>((oplog, settled_index));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await??;
     let finished_index = oplog
         .iter()
-        .find_map(|e| {
-            (e.oplog_index > started_index
-                && matches!(e.entry, PublicOplogEntry::AgentInvocationFinished(_)))
-            .then_some(e.oplog_index)
+        .find_map(|e| match &e.entry {
+            PublicOplogEntry::AgentInvocationFinished(params)
+                if params.invocation_id == invocation_id =>
+            {
+                Some(e.oplog_index)
+            }
+            _ => None,
         })
         .expect("expected an AgentInvocationFinished entry for the method invocation");
+    assert!(finished_index < settled_index);
     let send_start_index = oplog
         .iter()
         .find_map(|e| match &e.entry {
             PublicOplogEntry::Start(params)
                 if params.function_name == "http::client::send"
                     && e.oplog_index > started_index
-                    && e.oplog_index < finished_index =>
+                    && e.oplog_index < settled_index =>
             {
                 Some(e.oplog_index)
             }
@@ -3987,10 +4537,11 @@ async fn spawned_guest_task_durable_call_lands_before_invocation_finished(
         })
         .expect("expected a matching End entry for the spawned task's send");
     assert!(
-        send_end_index < finished_index,
+        send_end_index < settled_index,
         "the spawned task's durable send must complete within the method invocation \
          (AgentInvocationStarted at {started_index}, Start at {send_start_index}, End at \
-         {send_end_index}, AgentInvocationFinished at {finished_index})"
+         {send_end_index}, AgentInvocationFinished at {finished_index}, AgentInvocationSettled \
+         at {settled_index})"
     );
 
     // Restart the executor to force a full oplog replay of the recorded invocation (including

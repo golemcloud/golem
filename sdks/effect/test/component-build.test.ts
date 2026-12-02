@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from "node:fs"
 import { dirname, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
-import { rollup, type OutputChunk } from "rollup"
+import { rollup, type OutputChunk, type OutputOptions } from "rollup"
 import ts from "typescript"
 import { nodeResolve } from "@rollup/plugin-node-resolve"
 import { describe, expect, it, vi } from "vitest"
@@ -10,7 +10,6 @@ import { compile } from "../src/WitCodec.js"
 import { schemaValueFromWit, schemaValueToWit } from "../src/internal/schema-model/wit.js"
 import { v } from "../src/internal/schema-model/model.js"
 import {
-  __setParseAgentIdImpl,
   __setGetConfigValueImpl,
   __resetGetConfigValueImpl,
   __setRpcResponder,
@@ -20,6 +19,8 @@ import {
 import { __setEnvironment } from "./mocks/wasi-cli-environment.js"
 import { componentConfiguration } from "../build/component.mjs"
 import config from "../vitest.config.js"
+import { withCaller } from "./mocks/golem-agent-invocation-context.js"
+import { bundleSourcePath, writeBundleFixture } from "../../javascript/js-bundle-fixtures.mjs"
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..")
 const sdk = resolve(root, "dist/component")
@@ -71,12 +72,16 @@ const sourcePlugin = () => ({
   },
 })
 
-const build = async (fixture: string, execute = true) => {
+const build = async (fixture: string, execute = true, outputOptions: OutputOptions = {}) => {
   const source = resolve(root, `test/fixtures/capabilities/${fixture}`)
   const options = await componentConfiguration(rollup, () => ({
     input: existsSync(`${source}.ts`) ? `${source}.ts` : `${source}.mjs`,
     external: (id) =>
-      id === "effect" || id === "node:sqlite" || id.startsWith("golem:") || id.startsWith("wasi:"),
+      id === "effect" ||
+      id === "node:sqlite" ||
+      id.startsWith("golem:") ||
+      id.startsWith("wasi:") ||
+      id.startsWith("wasm-rquickjs:"),
     plugins: [sourcePlugin(), nodeResolve()],
     onwarn: (warning) => {
       if (warning.code !== "CIRCULAR_DEPENDENCY" && warning.code !== "EMPTY_BUNDLE")
@@ -89,6 +94,7 @@ const build = async (fixture: string, execute = true) => {
       format: "cjs",
       inlineDynamicImports: true,
       dynamicImportInCjs: false,
+      ...outputOptions,
     })
     const chunk = output.find((item): item is OutputChunk => item.type === "chunk")!
     const capabilities = output.find(
@@ -126,6 +132,21 @@ const build = async (fixture: string, execute = true) => {
     await bundle.close()
   }
 }
+
+it("builds JS guest bundle fixtures", async () => {
+  const { chunk } = await build("js-guest-smoke", false, {
+    format: "es",
+    file: resolve(process.env.GOLEM_JS_GUEST_BUNDLE_DIR ?? root, "effect/smoke/smoke.mjs"),
+    sourcemap: true,
+    sourcemapPathTransform: bundleSourcePath,
+  })
+  expect(chunk.code).toContain("JsGuestSmoke")
+  expect(chunk.map).not.toBeNull()
+  writeBundleFixture("effect", "smoke", {
+    "smoke.mjs": chunk.code,
+    "smoke.mjs.map": chunk.map!.toString() + "\n",
+  })
+}, 30000)
 
 describe("capability-sensitive component exports", () => {
   it("keeps supported public subpath imports inside the modular component graph", async () => {
@@ -169,7 +190,9 @@ describe("capability-sensitive component exports", () => {
       const principal = { tag: "anonymous" }
       const path = "revisions/release-17/file.txt"
       const input = schemaValueToWit(v.record([v.string(path)]))
-      await runtime.golemAgent200Guest.initialize("RuntimeMetadata", input, principal)
+      await withCaller(principal, () =>
+        runtime.golemAgent200Guest.initialize("RuntimeMetadata", input),
+      )
       __setGetConfigValueImpl((configPath, graph) => {
         if (configPath.join("/") === "apiUrl")
           return schemaValueToWit(v.string("https://example.test/api"))
@@ -179,33 +202,29 @@ describe("capability-sensitive component exports", () => {
       })
       expect(
         schemaValueFromWit(
-          await runtime.golemAgent200Guest.invoke(
-            "configured",
-            schemaValueToWit(v.record([])),
-            principal,
+          await withCaller(principal, () =>
+            runtime.golemAgent200Guest.invoke("configured", schemaValueToWit(v.record([]))),
           ),
         ),
       ).toEqual(v.record([v.string("https://example.test/api"), v.bool(true)]))
       const snapshot = await runtime.saveSnapshot.save()
-      __setEnvironment([["GOLEM_AGENT_ID", `RuntimeMetadata(${JSON.stringify(path)})`]])
-      __setParseAgentIdImpl(() => ["RuntimeMetadata", { value: input }, undefined])
+      __setEnvironment([["GOLEM_AGENT_TYPE", "RuntimeMetadata"]])
       const restored = instantiate()
-      await restored.loadSnapshot.load(snapshot)
+      await restored.loadSnapshot.load(snapshot, input)
       expect(
         schemaValueFromWit(
-          await restored.golemAgent200Guest.invoke(
-            "path",
-            schemaValueToWit(v.record([])),
-            principal,
+          await withCaller(principal, () =>
+            restored.golemAgent200Guest.invoke("path", schemaValueToWit(v.record([]))),
           ),
         ),
       ).toEqual(v.string(path))
       for (const invalid of ["workspace/", "other/file.txt"]) {
         const rejected = instantiate()
-        await rejected.golemAgent200Guest.initialize(
-          "RuntimeMetadata",
-          schemaValueToWit(v.record([v.string(invalid)])),
-          principal,
+        await withCaller(principal, () =>
+          rejected.golemAgent200Guest.initialize(
+            "RuntimeMetadata",
+            schemaValueToWit(v.record([v.string(invalid)])),
+          ),
         )
         await expect(rejected.saveSnapshot.save()).rejects.toBeDefined()
       }
@@ -223,12 +242,12 @@ describe("capability-sensitive component exports", () => {
       v.option(v.string("29")),
     ])
     const input = schemaValueToWit(v.record([payload]))
-    await runtime.golemAgent200Guest.initialize(
-      "ConcreteAgent",
-      schemaValueToWit(v.record([])),
-      principal,
+    await withCaller(principal, () =>
+      runtime.golemAgent200Guest.initialize("ConcreteAgent", schemaValueToWit(v.record([]))),
     )
-    const result = await runtime.golemAgent200Guest.invoke("echo", input, principal)
+    const result = await withCaller(principal, () =>
+      runtime.golemAgent200Guest.invoke("echo", input),
+    )
     expect(schemaValueFromWit(result)).toEqual(v.ok(payload))
     for (const optional of [
       v.record([v.option(undefined), v.option(undefined), v.option(undefined)]),
@@ -241,10 +260,11 @@ describe("capability-sensitive component exports", () => {
     ]) {
       expect(
         schemaValueFromWit(
-          await runtime.golemAgent200Guest.invoke(
-            "optionalFields",
-            schemaValueToWit(v.record([optional])),
-            principal,
+          await withCaller(principal, () =>
+            runtime.golemAgent200Guest.invoke(
+              "optionalFields",
+              schemaValueToWit(v.record([optional])),
+            ),
           ),
         ),
       ).toEqual(optional)
@@ -266,7 +286,9 @@ describe("capability-sensitive component exports", () => {
     })
     const invokeTool = async () =>
       schemaValueFromWit(
-        await runtime.golemAgent200Guest.invoke("tool", schemaValueToWit(v.record([])), principal),
+        await withCaller(principal, () =>
+          runtime.golemAgent200Guest.invoke("tool", schemaValueToWit(v.record([]))),
+        ),
       )
     try {
       expect(await invokeTool()).toEqual(v.ok(v.f64(71)))
@@ -292,20 +314,19 @@ describe("capability-sensitive component exports", () => {
     const text = v.variant(0, { tag: "text", text: "hello", language: "en" })
     expect(
       schemaValueFromWit(
-        await runtime.golemAgent200Guest.invoke(
-          "text",
-          schemaValueToWit(v.record([text])),
-          principal,
+        await withCaller(principal, () =>
+          runtime.golemAgent200Guest.invoke("text", schemaValueToWit(v.record([text]))),
         ),
       ),
     ).toEqual(text)
     await expect(
-      runtime.golemAgent200Guest.invoke(
-        "text",
-        schemaValueToWit(
-          v.record([v.variant(0, { tag: "text", text: "bonjour", language: "fr" })]),
+      withCaller(principal, () =>
+        runtime.golemAgent200Guest.invoke(
+          "text",
+          schemaValueToWit(
+            v.record([v.variant(0, { tag: "text", text: "bonjour", language: "fr" })]),
+          ),
         ),
-        principal,
       ),
     ).rejects.toBeDefined()
     const content = v.list([
@@ -318,31 +339,30 @@ describe("capability-sensitive component exports", () => {
     ])
     expect(
       schemaValueFromWit(
-        await runtime.golemAgent200Guest.invoke(
-          "content",
-          schemaValueToWit(v.record([content])),
-          principal,
+        await withCaller(principal, () =>
+          runtime.golemAgent200Guest.invoke("content", schemaValueToWit(v.record([content]))),
         ),
       ),
     ).toEqual(v.list([v.string("count:38"), v.string("text:5"), v.string("binary:2")]))
     await expect(
-      runtime.golemAgent200Guest.invoke(
-        "content",
-        schemaValueToWit(
-          v.record([
-            v.list([
-              v.variant(
-                1,
-                v.variant(0, {
-                  tag: "binary",
-                  bytes: new Uint8Array([3]),
-                  mimeType: "text/plain",
-                }),
-              ),
+      withCaller(principal, () =>
+        runtime.golemAgent200Guest.invoke(
+          "content",
+          schemaValueToWit(
+            v.record([
+              v.list([
+                v.variant(
+                  1,
+                  v.variant(0, {
+                    tag: "binary",
+                    bytes: new Uint8Array([3]),
+                    mimeType: "text/plain",
+                  }),
+                ),
+              ]),
             ]),
-          ]),
+          ),
         ),
-        principal,
       ),
     ).rejects.toBeDefined()
     __setRpcResponder((call) => {
@@ -354,16 +374,16 @@ describe("capability-sensitive component exports", () => {
     try {
       expect(
         schemaValueFromWit(
-          await runtime.golemAgent200Guest.invoke(
-            "remote",
-            schemaValueToWit(v.record([v.f64(17)])),
-            principal,
+          await withCaller(principal, () =>
+            runtime.golemAgent200Guest.invoke("remote", schemaValueToWit(v.record([v.f64(17)]))),
           ),
         ),
       ).toEqual(v.ok(v.f64(41)))
-      expect(schemaValueFromWit(__getRecordedRpcCalls()[0]!.constructorValue)).toEqual(
-        v.record([v.string("3")]),
-      )
+      const target = __getRecordedRpcCalls()[0]!.target
+      expect(target.kind).toBe("upsert")
+      expect(
+        schemaValueFromWit(target.kind === "upsert" ? target.constructorValue : undefined!),
+      ).toEqual(v.record([v.string("3")]))
     } finally {
       __resetRpc()
     }
@@ -376,14 +396,12 @@ describe("capability-sensitive component exports", () => {
       v.binary(new Uint8Array([9, 255])),
       v.flags([true, false, true]),
       v.duration(1500000001n),
-      v.variant(2, v.record([v.record([v.uuid({ highBits: 17n, lowBits: 31n })])])),
+      v.record([v.string("https://example.test"), v.string("alice")]),
     ])
     expect(
       schemaValueFromWit(
-        await runtime.golemAgent200Guest.invoke(
-          "rich",
-          schemaValueToWit(v.record([rich])),
-          principal,
+        await withCaller(principal, () =>
+          runtime.golemAgent200Guest.invoke("rich", schemaValueToWit(v.record([rich]))),
         ),
       ),
     ).toEqual(rich)
@@ -391,20 +409,22 @@ describe("capability-sensitive component exports", () => {
     const fixed = wrongListTag.valueNodes.findIndex((n) => n.tag === "fixed-list-value")
     wrongListTag.valueNodes[fixed] = { tag: "list-value", val: [0, 1] }
     await expect(
-      runtime.golemAgent200Guest.invoke("rich", wrongListTag, principal),
+      withCaller(principal, () => runtime.golemAgent200Guest.invoke("rich", wrongListTag)),
     ).rejects.toBeDefined()
-    const failure = await runtime.golemAgent200Guest.invoke(
-      "echo",
-      schemaValueToWit(
-        v.record([v.record([v.variant(0, v.record([v.string("denied")])), v.option(undefined)])]),
+    const failure = await withCaller(principal, () =>
+      runtime.golemAgent200Guest.invoke(
+        "echo",
+        schemaValueToWit(
+          v.record([v.record([v.variant(0, v.record([v.string("denied")])), v.option(undefined)])]),
+        ),
       ),
-      principal,
     )
     expect(schemaValueFromWit(failure)).toEqual(v.err(v.string("denied")))
 
     const closed = vi.fn(async () => ({ done: true, value: undefined }))
     const values = ["17", "41"]
     const stream = {
+      outcome: Promise.resolve({ tag: "ok", val: undefined }),
       source: {
         [Symbol.asyncIterator]: () => ({
           next: async () =>
@@ -415,24 +435,23 @@ describe("capability-sensitive component exports", () => {
         }),
       },
     }
-    const collected = await runtime.golemAgent200Guest.invoke(
-      "collect",
-      {
+    const collected = await withCaller(principal, () =>
+      runtime.golemAgent200Guest.invoke("collect", {
         root: 1,
         valueNodes: [
           { tag: "stream-value", val: stream },
           { tag: "record-value", val: [0] },
         ],
-      },
-      principal,
+      }),
     )
     expect(schemaValueFromWit(collected)).toEqual(v.list([v.f64(17), v.f64(41)]))
     expect(closed).not.toHaveBeenCalled()
     await expect(
-      runtime.golemAgent200Guest.invoke(
-        "echo",
-        schemaValueToWit(v.record([v.record([v.variant(0), v.option(undefined)])])),
-        principal,
+      withCaller(principal, () =>
+        runtime.golemAgent200Guest.invoke(
+          "echo",
+          schemaValueToWit(v.record([v.record([v.variant(0), v.option(undefined)])])),
+        ),
       ),
     ).rejects.toBeDefined()
     const reads: string[] = []
@@ -443,10 +462,8 @@ describe("capability-sensitive component exports", () => {
       return { root: 0, valueNodes: [{ tag: "secret-value", val: {} }] }
     })
     try {
-      const configured = await runtime.golemAgent200Guest.invoke(
-        "configured",
-        schemaValueToWit(v.record([])),
-        principal,
+      const configured = await withCaller(principal, () =>
+        runtime.golemAgent200Guest.invoke("configured", schemaValueToWit(v.record([]))),
       )
       expect(schemaValueFromWit(configured)).toEqual(v.record([v.f64(46), v.bool(true)]))
       expect(reads).toEqual(["nested/number", "token", "token"])
@@ -496,26 +513,34 @@ describe("capability-sensitive component exports", () => {
         await expect(runtime.loadSnapshot.load()).rejects.toThrow("no agent")
       } else {
         const input = schemaValueToWit(v.record([v.f64(17)]))
-        await runtime.golemAgent200Guest.initialize("CapabilityCounter", input, {
-          tag: "anonymous",
-        })
+        await withCaller(
+          {
+            tag: "anonymous",
+          },
+          () => runtime.golemAgent200Guest.initialize("CapabilityCounter", input),
+        )
         expect(
           schemaValueFromWit(
-            await runtime.golemAgent200Guest.invoke("get", schemaValueToWit(v.record([])), {
-              tag: "anonymous",
-            }),
+            await withCaller(
+              {
+                tag: "anonymous",
+              },
+              () => runtime.golemAgent200Guest.invoke("get", schemaValueToWit(v.record([]))),
+            ),
           ),
         ).toEqual(v.f64(17))
         const snapshot = await runtime.saveSnapshot.save()
-        __setEnvironment([["GOLEM_AGENT_ID", "CapabilityCounter(17)"]])
-        __setParseAgentIdImpl(() => ["CapabilityCounter", { value: input }, undefined])
+        __setEnvironment([["GOLEM_AGENT_TYPE", "CapabilityCounter"]])
         const restored = instantiate()
-        await restored.loadSnapshot.load(snapshot)
+        await restored.loadSnapshot.load(snapshot, input)
         expect(
           schemaValueFromWit(
-            await restored.golemAgent200Guest.invoke("get", schemaValueToWit(v.record([])), {
-              tag: "anonymous",
-            }),
+            await withCaller(
+              {
+                tag: "anonymous",
+              },
+              () => restored.golemAgent200Guest.invoke("get", schemaValueToWit(v.record([]))),
+            ),
           ),
         ).toEqual(v.f64(17))
       }
@@ -524,53 +549,57 @@ describe("capability-sensitive component exports", () => {
           compile(EffectRuntime.Schema.Struct({ value: EffectRuntime.Schema.Number })),
         )
         const value = EffectRuntime.Effect.runSync(codec.encode({ value: 19 }))
-        const result = await runtime.golemTool010Guest.invoke(
-          "double",
-          [],
-          { graph: codec.schemaGraph, value },
-          undefined,
-          undefined,
-          undefined,
-          { tag: "anonymous" },
+        const result = await withCaller({ tag: "anonymous" }, () =>
+          runtime.golemTool010Guest.invoke(
+            "double",
+            [],
+            { graph: codec.schemaGraph, value },
+            undefined,
+            undefined,
+            undefined,
+          ),
         )
         expect(schemaValueFromWit(result.result.value)).toEqual(v.f64(38))
         const asymmetric = EffectRuntime.Effect.runSync(
           compile(EffectRuntime.Schema.Struct({ value: EffectRuntime.Schema.String })),
         )
         await expect(
-          runtime.golemTool010Guest.invoke(
-            "double",
-            [],
-            { graph: asymmetric.schemaGraph, value },
-            undefined,
-            undefined,
-            undefined,
-            { tag: "anonymous" },
+          withCaller({ tag: "anonymous" }, () =>
+            runtime.golemTool010Guest.invoke(
+              "double",
+              [],
+              { graph: asymmetric.schemaGraph, value },
+              undefined,
+              undefined,
+              undefined,
+            ),
           ),
         ).rejects.toMatchObject({ tag: "invalid-input" })
         await expect(
-          runtime.golemTool010Guest.invoke(
-            "double",
-            [],
-            { graph: { typeNodes: [], defs: [], root: 99 }, value },
-            undefined,
-            undefined,
-            undefined,
-            { tag: "anonymous" },
+          withCaller({ tag: "anonymous" }, () =>
+            runtime.golemTool010Guest.invoke(
+              "double",
+              [],
+              { graph: { typeNodes: [], defs: [], root: 99 }, value },
+              undefined,
+              undefined,
+              undefined,
+            ),
           ),
         ).rejects.toMatchObject({ tag: "invalid-input" })
         await expect(
-          runtime.golemTool010Guest.invoke(
-            "double",
-            [],
-            {
-              graph: { typeNodes: [], defs: [], root: 99 },
-              value: { valueNodes: [{ tag: "record-value", val: [] }], root: 0 },
-            },
-            undefined,
-            undefined,
-            undefined,
-            { tag: "anonymous" },
+          withCaller({ tag: "anonymous" }, () =>
+            runtime.golemTool010Guest.invoke(
+              "double",
+              [],
+              {
+                graph: { typeNodes: [], defs: [], root: 99 },
+                value: { valueNodes: [{ tag: "record-value", val: [] }], root: 0 },
+              },
+              undefined,
+              undefined,
+              undefined,
+            ),
           ),
         ).rejects.toMatchObject({ tag: "invalid-input" })
       }
@@ -589,18 +618,19 @@ describe("capability-sensitive component exports", () => {
           { get: async () => input, cancel() {}, [Symbol.dispose]() {} },
           undefined,
         ])
-        const result = await runtime.toolMiddlewareGuest.invokeToolMiddleware(
-          "passthrough",
-          "target",
-          {},
-          input,
-          ["nested"],
-          input,
-          undefined,
-          undefined,
-          undefined,
-          { tag: "anonymous" },
-          { invoke },
+        const result = await withCaller({ tag: "anonymous" }, () =>
+          runtime.toolMiddlewareGuest.invokeToolMiddleware(
+            "passthrough",
+            "target",
+            {},
+            input,
+            ["nested"],
+            input,
+            undefined,
+            undefined,
+            undefined,
+            { invoke },
+          ),
         )
         expect(invoke).toHaveBeenCalledOnce()
         expect(invoke.mock.calls[0]).toEqual([["nested"], input, undefined])

@@ -81,9 +81,27 @@ trait CatalogAgent extends BaseAgent {
 
 Rules:
 - Path must start with `/`
-- Every constructor parameter must appear as a `{variable}` in the mount path
-- Every `{variable}` must exactly match a constructor parameter name (same casing)
+- On a key mount, every user-supplied constructor parameter must appear as a `{variable}` in the mount path
+- On a key mount, every ordinary `{variable}` must exactly match a constructor parameter name (same casing)
 - Catch-all `{*rest}` variables are **not** allowed in mount paths
+
+## Required Agent ID Mounts and Creation
+
+Use an ID mount to address an existing durable, non-router agent without constructor inputs in the URL:
+
+```scala
+@agentDefinition(
+  mount = "/tasks/{instance}",
+  agentIdPath = "instance",
+  createRoute = "/tasks/create"
+)
+```
+
+For query addressing, use `mount = "/tasks"` and `agentIdQuery = "instance"` instead of `agentIdPath`. The ID is required; there is no optional binding or keyed fallback. ID mounts cannot bind constructor fields or combine with `phantomAgent` or ephemeral mode. The query ID name is reserved from explicit and implicit method query bindings and protocol controls. Keep fresh-per-request `phantomAgent` and ephemeral lifecycle policies on key mounts.
+
+`createRoute` declares a full exact POST path, not a mount suffix, and requires an ID mount. Only literals and system variables are allowed in this path. Send a JSON object with one field per user-supplied constructor parameter, as an endpoint body has one field per method parameter, for example `{"name": "first"}`; an optional parameter may be left out. Other fields, such as `env`, `config` or `keyed`, are rejected with `400`. The new agent has no key. Route authentication does not grant configuration authority. Use authorized operator REST creation or SDK creation for overrides. Creation inherits mount authentication/CORS, waits for the constructor, and returns `201 Created` with `agentId`/`agentFingerprint` JSON and an ID-mounted `Location`. `Idempotency-Key` is scoped by the signed-in caller of the route: a retry with the same key from the same user returns the agent of the first attempt, and another user with the same key gets its own agent. An anonymous caller has no scope, so its key is ignored and each retry creates a new unkeyed agent.
+
+ID selection never creates an agent. File serving supports both key and ID mounts but is lookup-only: missing keys and unknown, deleted, wrong-type or wrong-environment IDs return terminal `404`, without creation or handler fallback. Missing files on an existing target retain normal mapping fallback.
 
 ## Endpoint Annotation
 
@@ -121,9 +139,6 @@ For a method with stream inputs or outputs, use `@durableStreamSlot` for each cu
   contentType = "application/vnd.example.events"
 )
 @durableStreams(
-  allowExternalWrites = true,
-  allowStreamDelete = false,
-  allowInvocationDelete = false,
   maxConcurrentReadersPerStream = 8,
   maxAppendRequestsPerSecondPerStream = 25
 )
@@ -137,8 +152,7 @@ Import `durableStreamSlot` and `durableStreams` from `golem.runtime.annotations`
 - `source` and `slot` select canonical top-level stream slots. `$result` is the only implicit result selector.
 - `name` changes the public URL and OpenAPI name; the canonical name is no longer accepted in the public URL.
 - `contentType` is allowed only for a direct `AgentStream[golem.UByte]` slot and must be a concrete non-text, non-JSON MIME type without parameters or wildcards. JSON-shaped streams stay `application/json`; do not use `text/plain` for `AgentStream[String]`. SSE still uses `text/event-stream` and base64 data.
-- The three `allow*` options default to `true`. Setting one to `false` removes that protocol operation and produces `405` with an exact `Allow` header.
-- Omit either numeric argument to use the worker-service default. An explicit live-reader limit must be 1 through 16 and applies to long-poll and SSE. An explicit append limit must be positive and cannot be set when external writes are disabled. A route-local limit rejection is `429` with `Retry-After: 1`.
+- Reader and append limits must be positive and no greater than the installation maximums. Omitted values use the registry installation defaults.
 - Limits are maintained per route and worker-service node, not as a cluster-wide quota.
 
 ## Phantom Agents
@@ -280,7 +294,7 @@ httpApi:
 ## Key Constraints
 
 - A `mount` path is required on `@agentDefinition` before any `@endpoint` annotations can be used
-- All constructor parameters (from `class Id`) must be provided via mount path variables
+- Key mounts bind user-supplied constructor parameters (from `class Id`) via mount path variables; ID mounts bind only the agent ID
 - Path/query variable names must exactly match method parameter names
 - Header parameters use `@header("Header-Name")` annotation on individual method parameters
 - Catch-all path variables `{*name}` can only appear as the last path segment

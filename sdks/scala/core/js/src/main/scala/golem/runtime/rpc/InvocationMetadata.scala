@@ -10,27 +10,9 @@
 
 package golem.runtime.rpc
 
-import scala.concurrent.Future
+import golem.{AgentId, InvocationId}
 
-final case class InvocationMetadata(agentId: String, idempotencyKey: String)
+final case class InvocationMetadata(agentId: AgentId, invocationId: InvocationId)
 
+/** The result of an awaited invocation together with its final identity. */
 final case class InvocationResult[+A](metadata: InvocationMetadata, value: A)
-
-final case class InvocationReceipt(metadata: InvocationMetadata)
-
-private[rpc] final case class AsyncInvocation[+A](
-  metadata: InvocationMetadata,
-  result: Future[A],
-  cancellationToken: CancellationToken
-)
-
-final case class CancelableAsyncInvocation[+A](
-  metadata: InvocationMetadata,
-  result: Future[A],
-  cancellationToken: CancellationToken
-)
-
-final case class CancelableInvocationReceipt(
-  metadata: InvocationMetadata,
-  cancellationToken: CancellationToken
-)

@@ -20,8 +20,10 @@
 //     wasi:config@0.2.0-draft
 //     wasi:logging
 //     golem:websocket@1.5.0
+//     golem:network@0.1.0
 //     wasi:http@0.3.0
 //     golem:agent-guest
+//     golem:file-lock@0.1.0
 //     wasi:io@0.2.6
 //     wasi:clocks@0.2.6
 //     wasi:filesystem@0.2.6
@@ -56,32 +58,16 @@ func SelfWallet() []golem_permissions_types.WalletCard {
 
 	returnArea := uintptr(witRuntime.Allocate(pinner, (2 * 4), 4))
 	wasm_import_self_wallet(returnArea)
-	result := make([]golem_permissions_types.WalletCard, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), 4)))
+	result0 := make([]golem_permissions_types.WalletCard, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), 4)))
 	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), 4))); index++ {
 		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), 0)))), index*8)
-		var variant golem_permissions_types.WalletCard
-		switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0))) {
-		case 0:
+		result := wasm_lift_1_t1020(unsafe.Add(unsafe.Pointer(base), 0))
 
-			variant = golem_permissions_types.MakeWalletCardConcrete(golem_core_types.PermissionCardFromOwnHandle(int32(uintptr(*(*int32)(unsafe.Add(unsafe.Pointer(base), 4))))))
-
-		case 1:
-
-			variant = golem_permissions_types.MakeWalletCardTemplate(golem_core_types.PermissionCardFromOwnHandle(int32(uintptr(*(*int32)(unsafe.Add(unsafe.Pointer(base), 4))))))
-
-		case 2:
-
-			variant = golem_permissions_types.MakeWalletCardScope(golem_core_types.PermissionCardFromOwnHandle(int32(uintptr(*(*int32)(unsafe.Add(unsafe.Pointer(base), 4))))))
-
-		default:
-			panic("unreachable")
-		}
-
-		result = append(result, variant)
+		result0 = append(result0, result)
 	}
 
-	result0 := result
-	return result0
+	result1 := result0
+	return result1
 
 }
 
@@ -94,14 +80,14 @@ func SelfVersion() golem_permissions_types.WalletVersionToken {
 
 	returnArea := uintptr(witRuntime.Allocate(pinner, (8 + 2*4), 8))
 	wasm_import_self_version(returnArea)
-	value := unsafe.Slice((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), 4)))
-	result := golem_permissions_types.WalletVersionToken{WalletIdHash: value, Generation: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(returnArea), (2 * 4))))}
-	return result
+	result := wasm_lift_1_t1016(unsafe.Add(unsafe.Pointer(returnArea), 0))
+	result0 := result
+	return result0
 
 }
 
 //go:wasmimport golem:permissions/wallet@0.1.0 install-card
-func wasm_import_install_card(arg0 int32, arg1 int32, arg2 int64, arg3 int64, arg4 uintptr, arg5 uint32, arg6 uintptr)
+func wasm_import_install_card(arg0 int32, arg1 int32, arg2 int64, arg3 int64, arg4 uintptr)
 
 func InstallCard(card *golem_core_types.PermissionCard, target golem_permissions_types.Holder) witTypes.Result[witTypes.Unit, golem_permissions_types.PermissionError] {
 	pinner := &runtime.Pinner{}
@@ -111,8 +97,6 @@ func InstallCard(card *golem_core_types.PermissionCard, target golem_permissions
 	var variant int32
 	var variant0 int64
 	var variant1 int64
-	var variant2 uintptr
-	var variant3 uint32
 	switch target.Tag() {
 	case golem_permissions_types.HolderAccount:
 		payload := target.Account()
@@ -120,8 +104,6 @@ func InstallCard(card *golem_core_types.PermissionCard, target golem_permissions
 		variant = int32(0)
 		variant0 = int64((payload).HighBits)
 		variant1 = int64((payload).LowBits)
-		variant2 = 0
-		variant3 = 0
 
 	case golem_permissions_types.HolderApp:
 		payload := target.App()
@@ -129,101 +111,132 @@ func InstallCard(card *golem_core_types.PermissionCard, target golem_permissions
 		variant = int32(1)
 		variant0 = int64((payload).HighBits)
 		variant1 = int64((payload).LowBits)
-		variant2 = 0
-		variant3 = 0
 
 	case golem_permissions_types.HolderAgent:
 		payload := target.Agent()
-		utf8 := unsafe.Pointer(unsafe.StringData((payload).AgentId))
-		pinner.Pin(utf8)
 
 		variant = int32(2)
-		variant0 = int64((((payload).ComponentId).Uuid).HighBits)
-		variant1 = int64((((payload).ComponentId).Uuid).LowBits)
-		variant2 = uintptr(utf8)
-		variant3 = uint32(len((payload).AgentId))
+		variant0 = int64(((payload).Uuid).HighBits)
+		variant1 = int64(((payload).Uuid).LowBits)
 
 	default:
 		panic("unreachable")
 	}
-	wasm_import_install_card((card).TakeHandle(), variant, variant0, variant1, variant2, variant3, returnArea)
-	var result witTypes.Result[witTypes.Unit, golem_permissions_types.PermissionError]
+	wasm_import_install_card((card).TakeHandle(), variant, variant0, variant1, returnArea)
+	var result2 witTypes.Result[witTypes.Unit, golem_permissions_types.PermissionError]
 	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), 0))) {
 	case 0:
 
-		result = witTypes.Ok[witTypes.Unit, golem_permissions_types.PermissionError](witTypes.Unit{})
+		result2 = witTypes.Ok[witTypes.Unit, golem_permissions_types.PermissionError](witTypes.Unit{})
 	case 1:
-		var variant15 golem_permissions_types.PermissionError
-		switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), 4))) {
-		case 0:
-			value := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (2 * 4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (3 * 4))))
+		result := wasm_lift_1_t1017(unsafe.Add(unsafe.Pointer(returnArea), 4))
 
-			variant15 = golem_permissions_types.MakePermissionErrorNotPermitted(value)
-
-		case 1:
-			value4 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (2 * 4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (3 * 4))))
-
-			variant15 = golem_permissions_types.MakePermissionErrorLowerBoundTooBroad(value4)
-
-		case 2:
-			value5 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (2 * 4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (3 * 4))))
-
-			variant15 = golem_permissions_types.MakePermissionErrorUpperBoundTooBroad(value5)
-
-		case 3:
-			value6 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (2 * 4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (3 * 4))))
-
-			variant15 = golem_permissions_types.MakePermissionErrorWalletMultiSourceRequired(value6)
-
-		case 4:
-			value7 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (2 * 4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (3 * 4))))
-
-			variant15 = golem_permissions_types.MakePermissionErrorCardRevoked(value7)
-
-		case 5:
-			value8 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (2 * 4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (3 * 4))))
-
-			variant15 = golem_permissions_types.MakePermissionErrorCardExpired(value8)
-
-		case 6:
-			value9 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (2 * 4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (3 * 4))))
-
-			variant15 = golem_permissions_types.MakePermissionErrorInstallRecipientMismatch(value9)
-
-		case 7:
-			value10 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (2 * 4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (3 * 4))))
-
-			variant15 = golem_permissions_types.MakePermissionErrorUnknownResourceClass(value10)
-
-		case 8:
-			value11 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (2 * 4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (3 * 4))))
-
-			variant15 = golem_permissions_types.MakePermissionErrorInvalidPattern(value11)
-
-		case 9:
-			value12 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (2 * 4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (3 * 4))))
-
-			variant15 = golem_permissions_types.MakePermissionErrorInvalidVerb(value12)
-
-		case 10:
-			value13 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (2 * 4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (3 * 4))))
-
-			variant15 = golem_permissions_types.MakePermissionErrorInvalidOwner(value13)
-
-		case 11:
-			value14 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (2 * 4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (3 * 4))))
-
-			variant15 = golem_permissions_types.MakePermissionErrorInvalidRecipient(value14)
-
-		default:
-			panic("unreachable")
-		}
-
-		result = witTypes.Err[witTypes.Unit, golem_permissions_types.PermissionError](variant15)
+		result2 = witTypes.Err[witTypes.Unit, golem_permissions_types.PermissionError](result)
 	default:
 		panic("unreachable")
 	}
-	result16 := result
-	return result16
+	result3 := result2
+	return result3
 
+}
+
+//go:noinline
+func wasm_lift_1_t1020(src unsafe.Pointer) golem_permissions_types.WalletCard {
+	var variant golem_permissions_types.WalletCard
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
+	case 0:
+
+		variant = golem_permissions_types.MakeWalletCardConcrete(golem_core_types.PermissionCardFromOwnHandle(int32(uintptr(*(*int32)(unsafe.Add(unsafe.Pointer(src), 4))))))
+
+	case 1:
+
+		variant = golem_permissions_types.MakeWalletCardTemplate(golem_core_types.PermissionCardFromOwnHandle(int32(uintptr(*(*int32)(unsafe.Add(unsafe.Pointer(src), 4))))))
+
+	case 2:
+
+		variant = golem_permissions_types.MakeWalletCardScope(golem_core_types.PermissionCardFromOwnHandle(int32(uintptr(*(*int32)(unsafe.Add(unsafe.Pointer(src), 4))))))
+
+	default:
+		panic("unreachable")
+	}
+
+	return variant
+}
+
+//go:noinline
+func wasm_lift_1_t1016(src unsafe.Pointer) golem_permissions_types.WalletVersionToken {
+	value0 := unsafe.Slice((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), 4)))
+
+	return golem_permissions_types.WalletVersionToken{WalletIdHash: value0, Generation: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(src), (2 * 4))))}
+}
+
+//go:noinline
+func wasm_lift_1_t1017(src unsafe.Pointer) golem_permissions_types.PermissionError {
+	var variant golem_permissions_types.PermissionError
+	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
+	case 0:
+		value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 4))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (2 * 4))))
+
+		variant = golem_permissions_types.MakePermissionErrorNotPermitted(value0)
+
+	case 1:
+		value1 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 4))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (2 * 4))))
+
+		variant = golem_permissions_types.MakePermissionErrorLowerBoundTooBroad(value1)
+
+	case 2:
+		value2 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 4))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (2 * 4))))
+
+		variant = golem_permissions_types.MakePermissionErrorUpperBoundTooBroad(value2)
+
+	case 3:
+		value3 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 4))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (2 * 4))))
+
+		variant = golem_permissions_types.MakePermissionErrorWalletMultiSourceRequired(value3)
+
+	case 4:
+		value4 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 4))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (2 * 4))))
+
+		variant = golem_permissions_types.MakePermissionErrorCardRevoked(value4)
+
+	case 5:
+		value5 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 4))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (2 * 4))))
+
+		variant = golem_permissions_types.MakePermissionErrorCardExpired(value5)
+
+	case 6:
+		value6 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 4))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (2 * 4))))
+
+		variant = golem_permissions_types.MakePermissionErrorInstallRecipientMismatch(value6)
+
+	case 7:
+		value7 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 4))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (2 * 4))))
+
+		variant = golem_permissions_types.MakePermissionErrorUnknownResourceClass(value7)
+
+	case 8:
+		value8 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 4))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (2 * 4))))
+
+		variant = golem_permissions_types.MakePermissionErrorInvalidPattern(value8)
+
+	case 9:
+		value9 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 4))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (2 * 4))))
+
+		variant = golem_permissions_types.MakePermissionErrorInvalidVerb(value9)
+
+	case 10:
+		value10 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 4))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (2 * 4))))
+
+		variant = golem_permissions_types.MakePermissionErrorInvalidOwner(value10)
+
+	case 11:
+		value11 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 4))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (2 * 4))))
+
+		variant = golem_permissions_types.MakePermissionErrorInvalidRecipient(value11)
+
+	default:
+		panic("unreachable")
+	}
+
+	return variant
 }

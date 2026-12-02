@@ -14,26 +14,32 @@
 
 #![recursion_limit = "256"]
 
+use crate::persistent_storage::PersistentStorage;
 use golem_common::tracing::{TracingConfig, init_tracing_returning_provider};
 use golem_worker_executor_test_utils::{
     LastUniqueId, LastUniqueIdOwner, PrecompiledComponent, WorkerExecutorTestDependencies,
     test_component,
 };
 use std::fmt::Debug;
-use std::sync::Once;
+use std::sync::{Arc, Once};
 use test_r::{sequential_suite, tag_suite, test_dep};
 
 pub mod active_agents;
 pub mod agent;
 pub mod agent_sdk_go;
+pub mod agent_sdk_moonbit;
 pub mod agent_sdk_ts;
 pub mod api;
+pub mod background_work;
 mod blob_mutation_storage;
 pub mod blobstore;
+mod cancel_rejection;
 pub mod compatibility;
 pub mod concurrent_delivery_order;
 pub mod concurrent_runtime_events;
+pub mod custom_durability_scala;
 pub mod durability;
+pub mod durability_effect;
 pub mod effect_permissions;
 mod entity_fence_waits;
 mod execution_observations;
@@ -42,27 +48,34 @@ pub mod filesystem_inspection;
 pub mod filesystem_snapshots;
 pub mod fork;
 pub mod fuel;
+pub mod gc_heap;
 pub mod hot_update;
 pub mod http;
 pub mod ignite_service;
 pub mod in_function_retry;
 pub mod indexed_storage;
 pub mod instance_layer;
+pub mod invocation_context;
+mod invocation_reads;
 mod invocation_waits;
 pub mod key_value_storage;
 pub mod keyvalue;
 pub mod mcp_stdout;
 pub mod namespace_routed_key_value_storage;
+pub mod non_serial;
 pub mod observability;
 pub mod oplog_archive_schedule;
 pub mod oplog_blob_archive;
 pub mod oplog_metrics;
 pub mod oplog_processor;
+pub mod oplog_retained_start;
 pub mod oplog_sweep;
 pub mod oplog_unreadable;
 pub mod owner_tool_isolation;
+mod panic_watch;
 pub mod permission_cards_scala;
-pub mod rdbms;
+mod persistent_storage;
+pub mod rdbms_guest;
 pub mod rdbms_service;
 pub mod readonly;
 pub mod resource_limits;
@@ -72,21 +85,42 @@ pub mod revert;
 pub mod revert_replay_tail;
 pub mod rpc;
 pub mod scalability;
+pub mod scan_budget;
 pub mod scheduled_durable;
 pub mod scheduled_ephemeral;
 pub mod scheduler_storage;
 mod scheduler_waits;
 pub mod scope_cards;
+pub mod socket_replay;
+pub mod stale_writer;
 pub mod suspension_races;
 pub mod tool_discovery;
 pub mod tool_runtime_bypass;
 pub mod tool_streaming;
 pub mod transactions;
+mod unreadable_call_paths;
 pub mod wasi;
 pub mod websocket;
 pub mod worker_initialization;
 
 test_r::enable!();
+
+#[test_dep(scope = Shared, tagged_as = "durable_sqlite")]
+fn durable_sqlite() -> Arc<PersistentStorage> {
+    Arc::new(persistent_storage::PersistentStorage::Sqlite)
+}
+
+#[test_dep(scope = Shared, tagged_as = "durable_postgres")]
+async fn durable_postgres() -> Arc<PersistentStorage> {
+    let postgres = golem_test_framework::components::rdb::docker_postgres::DockerPostgresRdb::new(
+        &uuid::Uuid::new_v4().to_string(),
+        false,
+    )
+    .await;
+    Arc::new(persistent_storage::PersistentStorage::Postgres(Box::new(
+        postgres,
+    )))
+}
 
 /// Build the schema-native invocation input carrier from already-encoded
 /// parameter [`SchemaValue`](golem_common::schema::SchemaValue)s.
@@ -114,6 +148,18 @@ pub fn raw_params(
     build_input_record(elements).expect("raw_params: build_input_record failed")
 }
 
+/// A fresh agent ID of type tag 7 in a fresh environment, for storage tests that need an agent
+/// namespace no other test shares.
+pub fn fresh_owned_agent_id() -> golem_common::model::OwnedAgentId {
+    use golem_common::model::environment::EnvironmentId;
+    use golem_common::model::type_id::TypeId;
+    use golem_common::model::{AgentId, OwnedAgentId};
+    OwnedAgentId::new(
+        EnvironmentId::new(),
+        &AgentId::random(TypeId::try_from(7u32).expect("7 is a valid type tag")),
+    )
+}
+
 tag_suite!(api, group1);
 tag_suite!(scheduled_durable, group1);
 tag_suite!(scheduled_ephemeral, group1);
@@ -124,7 +170,7 @@ tag_suite!(keyvalue, group1);
 tag_suite!(in_function_retry, in_function_retry);
 tag_suite!(http, group1);
 tag_suite!(external_durable_stream, group1);
-tag_suite!(rdbms, group1);
+tag_suite!(rdbms_guest, group1);
 
 tag_suite!(hot_update, group2);
 tag_suite!(instance_layer, group2);
@@ -132,11 +178,13 @@ tag_suite!(owner_tool_isolation, group2);
 tag_suite!(active_agents, group2);
 tag_suite!(transactions, group2);
 tag_suite!(observability, group2);
+tag_suite!(scan_budget, group2);
 tag_suite!(retry_policies, group2);
 tag_suite!(scope_cards, group2);
 
 tag_suite!(rpc, group3);
 tag_suite!(wasi, group3);
+tag_suite!(socket_replay, group3);
 tag_suite!(filesystem_inspection, group3);
 tag_suite!(revert, group3);
 tag_suite!(filesystem_snapshots, group3);
@@ -145,11 +193,14 @@ tag_suite!(websocket, group4);
 tag_suite!(agent, group4);
 tag_suite!(agent_sdk_ts, group4);
 tag_suite!(agent_sdk_go, group4);
+tag_suite!(agent_sdk_moonbit, group4);
 tag_suite!(durability, group4);
 tag_suite!(effect_permissions, group4);
 tag_suite!(permission_cards_scala, group4);
 tag_suite!(scalability, group4);
 tag_suite!(readonly, group4);
+tag_suite!(invocation_context, group4);
+tag_suite!(background_work, group4);
 
 tag_suite!(ignite_service, ignite_service);
 tag_suite!(rdbms_service, rdbms_service);
@@ -286,8 +337,8 @@ test_component!(
 test_component!(
     rate_limit_middleware,
     "rate_limit_middleware",
-    "golem_rate_limit_middleware_release",
-    "golem:rate-limit-middleware"
+    "golem_it_tool_streaming_rate_limit_middleware_release",
+    "golem-it:tool-streaming-rate-limit-middleware"
 );
 test_component!(
     tool_runtime_bypass_owner,
@@ -406,6 +457,12 @@ test_component!(
     "golem-it:permissions-effect"
 );
 test_component!(
+    custom_durability_effect,
+    "custom_durability_effect",
+    "golem_it_custom_durability_effect",
+    "golem-it:custom-durability-effect"
+);
+test_component!(
     snapshot_sqlite_effect,
     "snapshot_sqlite_effect",
     "golem_it_snapshot_sqlite_effect",
@@ -472,6 +529,18 @@ test_component!(
     "scalability:large-dynamic-memory"
 );
 test_component!(
+    gc_heap,
+    "gc_heap",
+    "golem_it_gc_heap_release",
+    "golem-it:gc-heap"
+);
+test_component!(
+    gc_initializer,
+    "gc_initializer",
+    "golem_it_gc_initializer_release",
+    "golem-it:gc-heap"
+);
+test_component!(
     large_initial_memory,
     "large_initial_memory",
     "scalability_large_initial_memory_release",
@@ -488,4 +557,16 @@ test_component!(
     "agent_sdk_go",
     "golem_it_agent_sdk_go",
     "golem-it:agent-sdk-go"
+);
+test_component!(
+    agent_sdk_moonbit,
+    "agent_sdk_moonbit",
+    "golem_it_agent_sdk_moonbit",
+    "golem-it:agent-sdk-moonbit"
+);
+test_component!(
+    agent_sdk_moonbit_gc,
+    "agent_sdk_moonbit_gc",
+    "golem_it_agent_sdk_moonbit_gc",
+    "golem-it:agent-sdk-moonbit"
 );

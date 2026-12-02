@@ -124,6 +124,7 @@ export type SchemaTypeBody =
   | { tag: "path"; spec: PathSpec }
   | { tag: "url"; restrictions: UrlRestrictions }
   | { tag: "uuid" }
+  | { tag: "json" }
   | { tag: "datetime" }
   | { tag: "duration" }
   | { tag: "quantity"; spec: QuantitySpec }
@@ -502,7 +503,48 @@ function schemaTypesMatch(
   }
 }
 
-function resolveShapeType(graph: SchemaGraph, type: SchemaType): SchemaTypeBody | undefined {
+/** Whether `root` (by default the graph's root) reaches a live stream, following refs once. */
+export function graphUsesStreams(graph: SchemaGraph, root: SchemaType = graph.root): boolean {
+  const visited = new Set<string>()
+  const visit = (type: SchemaType): boolean => {
+    const body = type.body
+    switch (body.tag) {
+      case "stream":
+        return true
+      case "ref": {
+        if (visited.has(body.id)) return false
+        visited.add(body.id)
+        const definition = graph.defs.get(body.id)
+        return definition !== undefined && visit(definition.body)
+      }
+      case "record":
+        return body.fields.some((field) => visit(field.body))
+      case "variant":
+        return body.cases.some((item) => item.payload !== undefined && visit(item.payload))
+      case "tuple":
+        return body.elements.some(visit)
+      case "list":
+      case "fixed-list":
+      case "option":
+        return visit(body.element)
+      case "map":
+        return visit(body.key) || visit(body.value)
+      case "result":
+        return (
+          (body.ok !== undefined && visit(body.ok)) || (body.err !== undefined && visit(body.err))
+        )
+      case "union":
+        return body.branches.some((branch) => visit(branch.body))
+      case "secret":
+        return visit(body.inner)
+      default:
+        return false
+    }
+  }
+  return visit(root)
+}
+
+export function resolveShapeType(graph: SchemaGraph, type: SchemaType): SchemaTypeBody | undefined {
   let current = type
   const seen = new Set<TypeId>()
   while (current.body.tag === "ref") {
@@ -585,6 +627,7 @@ export type SchemaValue =
   | { tag: "path"; value: string }
   | { tag: "url"; value: string }
   | { tag: "uuid"; value: Uuid }
+  | { tag: "json"; value: string }
   | { tag: "datetime"; value: Datetime }
   | { tag: "duration"; nanoseconds: bigint }
   | { tag: "quantity"; value: QuantityValue }
@@ -665,6 +708,7 @@ export const t = {
   path: (spec: PathSpec): SchemaType => schemaType({ tag: "path", spec }),
   url: (restrictions: UrlRestrictions): SchemaType => schemaType({ tag: "url", restrictions }),
   uuid: (): SchemaType => schemaType({ tag: "uuid" }),
+  json: (): SchemaType => schemaType({ tag: "json" }),
   datetime: (): SchemaType => schemaType({ tag: "datetime" }),
   duration: (): SchemaType => schemaType({ tag: "duration" }),
   quantity: (spec: QuantitySpec): SchemaType => schemaType({ tag: "quantity", spec }),
@@ -734,6 +778,7 @@ export const v = {
   path: (value: string): SchemaValue => ({ tag: "path", value }),
   url: (value: string): SchemaValue => ({ tag: "url", value }),
   uuid: (value: Uuid): SchemaValue => ({ tag: "uuid", value }),
+  json: (value: string): SchemaValue => ({ tag: "json", value }),
   datetime: (value: Datetime): SchemaValue => ({ tag: "datetime", value }),
   duration: (nanoseconds: bigint): SchemaValue => ({ tag: "duration", nanoseconds }),
   quantity: (value: QuantityValue): SchemaValue => ({ tag: "quantity", value }),

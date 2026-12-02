@@ -136,6 +136,31 @@ impl StreamSession {
         }
     }
 
+    /// Returns the attachment epoch that authors a consumer cancellation in this session.
+    ///
+    /// A session that no transport has prepared or attached, such as the internal session of a
+    /// tool invocation, has no attachment authority: its local owner holds the session itself,
+    /// so the epoch of this runtime is authoritative. Every other session cancels in the epoch of
+    /// its current attachment.
+    pub(super) async fn cancellation_epoch(&self) -> Result<u64, SessionError> {
+        let status = self
+            .oplog
+            .raw_durable_stream_session_status(&self.session_key)
+            .await
+            .status?;
+        match status {
+            None => Ok(self.attachment_epoch),
+            Some(status)
+                if status.lifecycle_error.is_none()
+                    && status.first_prepared.is_none()
+                    && status.attachment_epoch.is_none() =>
+            {
+                Ok(self.attachment_epoch)
+            }
+            Some(_) => Ok(self.authoritative_attachment_state().await?.epoch),
+        }
+    }
+
     /// Durably detaches the current transport without cancelling producer streams.
     pub async fn detach_current(&self) -> Result<bool, SessionError> {
         let session = self.clone();
@@ -171,7 +196,7 @@ impl StreamSession {
             context,
             StreamSessionRecord::Detached(StreamSessionDetachedRecord {
                 format_version: DURABLE_STREAM_FORMAT_VERSION,
-                session_key: self.session_key.idempotency_key.clone(),
+                session_key: self.session_key.idempotency_key,
                 attachment_id: golem_common::model::durable_stream::AttachmentId::primary(
                     self.session_key.callee_environment_id,
                     &self.session_key.callee,
@@ -207,15 +232,25 @@ impl StreamSession {
         let session = self.clone();
         self.producer
             .run_admitted(None, memory, true, move |_, admission| async move {
-                let _session_guard = session.session_lock.lock().await;
-                let session_for_write = session.clone();
-                admission
-                    .submit(move |_, context| async move {
-                        session_for_write
-                            .commit_resume_attempt_owned(&context, record)
-                            .await
-                    })
+                let guard = session.session_lock.clone().lock_owned().await;
+                session
+                    .commit_resume_attempt_locked(record, guard, &admission)
                     .await
+            })
+            .await
+    }
+
+    pub(crate) async fn commit_resume_attempt_locked(
+        &self,
+        record: StreamSessionResumeAttemptRecord,
+        guard: tokio::sync::OwnedMutexGuard<()>,
+        admission: &Arc<StreamWriteAdmission>,
+    ) -> Result<(), SessionError> {
+        let _session_guard = guard;
+        let session = self.clone();
+        admission
+            .submit(move |_, context| async move {
+                session.commit_resume_attempt_owned(&context, record).await
             })
             .await
     }
@@ -316,7 +351,7 @@ impl StreamSession {
                             })?
                         )
                         .await?,
-                    OplogEntry::PendingAgentInvocation { idempotency_key, .. }
+                    OplogEntry::PendingAgentInvocation { invocation_id: idempotency_key, .. }
                         if idempotency_key == self.session_key.idempotency_key
                 ))
         {
@@ -510,10 +545,10 @@ impl StreamSession {
             epoch,
             session_key: self.session_key.clone(),
             producer_environment_id: handle.producer_environment_id,
-            producer: handle.producer.clone(),
+            producer: handle.producer,
             expected_producer_fingerprint: handle.expected_producer_fingerprint,
             consumer_environment_id: self.producer.environment_id(),
-            consumer: self.producer.agent_id().clone(),
+            consumer: *self.producer.agent_id(),
             expected_consumer_fingerprint: self.producer.fingerprint(),
             consumer_invocation: self.consumer_invocation.clone(),
         })
@@ -610,6 +645,7 @@ impl StreamSession {
 }
 
 #[async_trait::async_trait]
+#[golem_async_trait::region_simple]
 impl StreamAttachmentConsumerProbe for StreamSession {
     async fn status(
         &self,

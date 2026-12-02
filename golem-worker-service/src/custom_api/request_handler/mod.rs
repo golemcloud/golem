@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::cache_headers::{CacheRouteKind, add_vary_headers, apply_response_cache_headers};
 use super::call_agent::CallAgentHandler;
 use super::cors::{
     apply_cors_outgoing_middleware, denied_preflight, handle_selected_preflight, is_cors_preflight,
@@ -32,8 +33,8 @@ use crate::custom_api::RichRequest;
 use anyhow::anyhow;
 use golem_schema::schema::render::json_value::to_json_value_redacted;
 use golem_service_base::body_limit::RequestBodyLimit;
-use golem_service_base::custom_api::OpenApiSpecBehaviour;
 use golem_service_base::custom_api::OpenApiSpecFormat;
+use golem_service_base::custom_api::{MountFileSource, OpenApiSpecBehaviour};
 use golem_service_base::service::initial_agent_files::InitialAgentFilesService;
 use http::StatusCode;
 use poem::{Request, Response};
@@ -55,14 +56,22 @@ pub struct RequestHandler {
 #[derive(Debug)]
 pub struct RequestFailure {
     pub error: RequestHandlerError,
-    pub cors_headers: http::HeaderMap,
+    pub response_headers: http::HeaderMap,
 }
 
 impl From<RequestHandlerError> for RequestFailure {
     fn from(error: RequestHandlerError) -> Self {
+        let mut response_headers = http::HeaderMap::new();
+        apply_response_cache_headers(
+            CacheRouteKind::Error,
+            &mut response_headers,
+            false,
+            false,
+            false,
+        );
         Self {
             error,
-            cors_headers: http::HeaderMap::new(),
+            response_headers,
         }
     }
 }
@@ -133,15 +142,17 @@ impl RequestHandler {
             return finish_selected_response(Ok(response), &request, &matching_route);
         }
 
-        if matches!(
-            matching_route.route.behavior,
-            RichRouteBehaviour::HttpRouter(_) | RichRouteBehaviour::AgentFilesystem(_)
-        ) && request
-            .underlying
-            .headers()
-            .contains_key(http::header::UPGRADE)
+        if matches!(matching_route.route.behavior, RichRouteBehaviour::Mount(_))
+            && request
+                .underlying
+                .headers()
+                .contains_key(http::header::UPGRADE)
         {
-            return Err(RequestHandlerError::RawRequest(StatusCode::NOT_IMPLEMENTED).into());
+            return finish_selected_response(
+                Err(RequestHandlerError::RawRequest(StatusCode::NOT_IMPLEMENTED)),
+                &request,
+                &matching_route,
+            );
         }
         let execute = require_available_security(&matching_route,
                 self.execute_route_and_middlewares(&mut request, &matching_route))
@@ -197,6 +208,11 @@ impl RequestHandler {
                     .handle_call_agent_behaviour(request, resolved_route, behaviour)
                     .await
             }
+            RichRouteBehaviour::CreateAgent(behaviour) => {
+                self.mounted_dispatch
+                    .create(request, resolved_route, behaviour)
+                    .await
+            }
 
             RichRouteBehaviour::CorsPreflight(_) => Err(RequestHandlerError::invariant_violated(
                 "OpenAPI preflight projection selected for dispatch",
@@ -236,12 +252,12 @@ impl RequestHandler {
                 })
             }
 
-            RichRouteBehaviour::WebhookCallback(behaviour) => {
+            RichRouteBehaviour::WebhookCallback(_) => {
                 self.webhook_callback_handler
-                    .handle_webhook_callback_behaviour(request, resolved_route, behaviour)
+                    .handle_webhook_callback_behaviour(request, resolved_route)
                     .await
             }
-            RichRouteBehaviour::HttpRouter(_) | RichRouteBehaviour::AgentFilesystem(_) => {
+            RichRouteBehaviour::Mount(_) => {
                 self.mounted_dispatch
                     .dispatch(&self.raw_handler, request, resolved_route)
                     .await
@@ -287,34 +303,81 @@ fn finish_selected_response(
     selected: &ResolvedRouteEntry,
 ) -> Result<Response, RequestFailure> {
     let live_files = matches!(
-        selected.route.behavior,
-        RichRouteBehaviour::AgentFilesystem(_)
+        &selected.route.behavior,
+        RichRouteBehaviour::Mount(mount) if matches!(mount.files, MountFileSource::Live { .. })
     );
-    match result {
-        Ok(mut response) => {
-            apply_cors_outgoing_middleware(&mut response, request, selected)?;
-            if live_files {
-                response.headers_mut().insert(
-                    http::header::CACHE_CONTROL,
-                    http::HeaderValue::from_static("no-store"),
-                );
+    let (mut response, mut error) = match result {
+        Ok(response) => (response, None),
+        Err(error) => (Response::default(), Some(error)),
+    };
+    if live_files {
+        response.headers_mut().insert(
+            http::header::CACHE_CONTROL,
+            http::HeaderValue::from_static("no-store"),
+        );
+    }
+    if let Err(cors_error) = apply_cors_outgoing_middleware(&mut response, request, selected) {
+        response = Response::default();
+        // Finalization can fail after an OAuth producer issued a credential.
+        // Discard its body and headers without weakening its privacy floor.
+        response.headers_mut().insert(
+            http::header::CACHE_CONTROL,
+            http::HeaderValue::from_static("private, no-store"),
+        );
+        error = Some(cors_error);
+    }
+    response.headers_mut().remove("golem-invocation-id");
+    response.headers_mut().remove("golem-environment-id");
+    if let Some(accepted) = &request.accepted_invocation {
+        response.headers_mut().insert(
+            "golem-invocation-id",
+            accepted
+                .id
+                .to_string()
+                .parse()
+                .expect("invocation IDs are ASCII"),
+        );
+        response.headers_mut().insert(
+            "golem-environment-id",
+            accepted
+                .environment_id
+                .to_string()
+                .parse()
+                .expect("environment IDs are ASCII"),
+        );
+    }
+    let kind = if error.is_some()
+        || response.status().is_client_error()
+        || response.status().is_server_error()
+    {
+        CacheRouteKind::Error
+    } else {
+        match &selected.route.behavior {
+            RichRouteBehaviour::CallAgent(_) => CacheRouteKind::Typed(None),
+            RichRouteBehaviour::Mount(mount) if mount.handler.is_some() => {
+                CacheRouteKind::RawHandler
             }
-            Ok(response)
+            RichRouteBehaviour::Mount(_) => CacheRouteKind::File,
+            RichRouteBehaviour::OpenApiSpec(_) => CacheRouteKind::OpenApi,
+            _ => CacheRouteKind::Protocol,
         }
-        Err(error) => {
-            let mut response = Response::default();
-            apply_cors_outgoing_middleware(&mut response, request, selected)?;
-            if live_files {
-                response.headers_mut().insert(
-                    http::header::CACHE_CONTROL,
-                    http::HeaderValue::from_static("no-store"),
-                );
-            }
-            Err(RequestFailure {
-                error,
-                cors_headers: response.headers().clone(),
-            })
-        }
+    };
+    apply_response_cache_headers(
+        kind,
+        response.headers_mut(),
+        request.authenticated_session().is_some(),
+        false,
+        false,
+    );
+    if let RichRouteSecurity::SessionFromHeader(security) = &selected.route.security {
+        add_vary_headers(response.headers_mut(), &[&security.header_name]);
+    }
+    match error {
+        Some(error) => Err(RequestFailure {
+            error,
+            response_headers: response.headers().clone(),
+        }),
+        None => Ok(response),
     }
 }
 
@@ -489,6 +552,7 @@ mod mounted_tests {
                 idempotency_key: None,
                 oplog_index: None,
                 agent_fingerprint: None,
+                background_failure: None,
             },
             AgentConstructorSchema {
                 name: None,
@@ -515,10 +579,10 @@ mod mounted_tests {
             route.security = RouteSecurity::SessionFromHeader(SessionFromHeaderRouteSecurity {
                 header_name: "x-session".into(),
             });
-            let RouteBehaviour::HttpRouter(router) = &mut route.behavior else {
+            let RouteBehaviour::Mount(router) = &mut route.behavior else {
                 unreachable!()
             };
-            router.static_bindings = golem_common::model::agent::FileMapping::compile_list(
+            router.file_bindings = golem_schema::http::FileMapping::compile_list(
                 mount["mappings"]
                     .as_array()
                     .unwrap()
@@ -527,9 +591,12 @@ mod mounted_tests {
             )
             .unwrap();
             if let Some(files) = input["files"].as_object() {
+                let MountFileSource::Router { file_index, .. } = &mut router.files else {
+                    unreachable!()
+                };
                 for (path, state) in files {
                     assert_eq!(state, "found", "{id}");
-                    router.file_index.push(RouterFileIndexEntry {
+                    file_index.push(RouterFileIndexEntry {
                         path: path.clone(),
                         blob_key: golem_common::model::agent::AgentFileContentHash(
                             golem_common::model::diff::Hash::empty(),
@@ -579,6 +646,7 @@ mod mounted_tests {
     struct UnknownSiteLookup;
 
     #[async_trait::async_trait]
+    #[golem_async_trait::region_simple]
     impl crate::custom_api::api_definition_lookup::HttpApiDefinitionsLookup for UnknownSiteLookup {
         async fn get(
             &self,
@@ -680,7 +748,11 @@ mod mounted_tests {
                     response.headers()[http::header::ACCESS_CONTROL_ALLOW_ORIGIN],
                     "https://client.example"
                 );
-                assert_eq!(response.headers()[http::header::VARY], "Origin");
+                assert_eq!(
+                    response.headers()[http::header::VARY],
+                    "Origin, Authorization, Cookie, Golem-Token"
+                );
+                assert_eq!(response.headers()[http::header::CACHE_CONTROL], "no-cache");
             }
         }
     }
@@ -767,7 +839,7 @@ mod mounted_tests {
             );
             let response = result.unwrap_or_else(|failure| {
                 let mut response = ApiEndpointError::from(failure.error).into_response();
-                response.headers_mut().extend(failure.cors_headers);
+                response.headers_mut().extend(failure.response_headers);
                 response
             });
             assert_eq!(response.status(), status);
@@ -798,6 +870,310 @@ mod mounted_tests {
                 );
                 assert_eq!(response.headers()["x-raw"].as_bytes(), &[0x80, 0xff]);
             }
+        }
+    }
+
+    #[test]
+    async fn selected_cache_policy_covers_authenticated_successes_errors_and_stream_heads() {
+        for kind in ["typed", "router", "filesystem"] {
+            for authenticated in [false, true] {
+                let mut route = test_route(
+                    1,
+                    "/",
+                    if kind == "typed" { Some("GET") } else { None },
+                    kind,
+                );
+                route.security = RouteSecurity::SessionFromHeader(SessionFromHeaderRouteSecurity {
+                    header_name: "x-session".into(),
+                });
+                let resolver = test_resolver(vec![route]);
+                let request = Request::builder()
+                    .uri("/".parse().unwrap())
+                    .header("host", "example.com")
+                    .header("x-session", "{}")
+                    .finish();
+                let selected = resolver.resolve_matching_route(&request).await.unwrap();
+                let mut request = RichRequest::new(request);
+                if authenticated {
+                    assert!(
+                        apply_session_from_header_security_middleware(&mut request, &selected)
+                            .unwrap()
+                            .is_none()
+                    );
+                }
+                for status in [
+                    StatusCode::OK,
+                    StatusCode::NOT_MODIFIED,
+                    StatusCode::BAD_REQUEST,
+                ] {
+                    let mut response =
+                        Response::builder()
+                            .status(status)
+                            .body(poem::Body::from_bytes_stream(futures::stream::poll_fn(
+                                |_| -> std::task::Poll<
+                                    Option<Result<bytes::Bytes, std::io::Error>>,
+                                > {
+                                    panic!("Cache finalization must not poll streaming bodies")
+                                },
+                            )));
+                    response.headers_mut().insert(
+                        http::header::CACHE_CONTROL,
+                        "public, max-age=60".parse().unwrap(),
+                    );
+                    response
+                        .headers_mut()
+                        .insert(http::header::VARY, "Accept-Language".parse().unwrap());
+                    let response =
+                        finish_selected_response(Ok(response), &request, &selected).unwrap();
+                    let expected = match (kind, authenticated) {
+                        ("filesystem", true) => "private, no-store",
+                        ("filesystem", false) => "no-store",
+                        (_, true) => "private, no-cache",
+                        (_, false) => "public, max-age=60",
+                    };
+                    assert_eq!(
+                        response.headers()[http::header::CACHE_CONTROL],
+                        expected,
+                        "{kind} {status}"
+                    );
+                    if !authenticated {
+                        assert_eq!(
+                            response.headers()[http::header::VARY],
+                            "Accept-Language, Authorization, Cookie, Golem-Token, x-session"
+                        );
+                    }
+                }
+                let failure = finish_selected_response(
+                    Err(anyhow!("storage failed").into()),
+                    &request,
+                    &selected,
+                )
+                .unwrap_err();
+                assert_eq!(
+                    failure.response_headers[http::header::CACHE_CONTROL],
+                    match (kind, authenticated) {
+                        ("filesystem", true) => "private, no-store",
+                        ("filesystem", false) => "no-store",
+                        (_, true) => "private, no-cache",
+                        (_, false) => "no-cache",
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    async fn admission_rejection_before_lazy_stream_creation_has_no_invocation_headers() {
+        use crate::config::DurableStreamsConfig;
+        use golem_common::model::agent::AgentMode;
+        use golem_service_base::custom_api::{
+            AgentRouteMode, DurableStreamRepresentation, DurableStreamRoutePolicy,
+            DurableStreamSlot, DurableStreamSlotDirection, RouteBehaviour,
+        };
+
+        let harness = crate::mcp::InvocationHarness::with_run_method(AgentMode::Durable);
+        let mut config = DurableStreamsConfig::default();
+        config.load.max_append_requests_per_second_per_stream = 0;
+        let handler = DurableStreamsHandler::new(
+            harness.worker_service.clone(),
+            Arc::new(CallAgentHandler::new(harness.worker_service.clone())),
+            &config,
+        );
+        let mut route = test_route(
+            1,
+            "/run/invocations/{session}/streams/{slot}",
+            Some("POST"),
+            "typed",
+        );
+        let RouteBehaviour::CallAgent(call) = &mut route.behavior else {
+            unreachable!()
+        };
+        call.component_id = harness.component_id;
+        call.agent_type = harness.agent_type.type_name.clone();
+        call.method_parameters.clear();
+        call.route_mode = AgentRouteMode::DurableStreams;
+        call.durable_streams = Some(DurableStreamRoutePolicy {
+            family_id: 1,
+            slots: vec![DurableStreamSlot {
+                canonical_name: "events".into(),
+                public_name: "events".into(),
+                direction: DurableStreamSlotDirection::Input,
+                content_type: "application/json".into(),
+                representation: DurableStreamRepresentation::Json,
+            }],
+            allow_external_writes: true,
+            allow_stream_delete: false,
+            allow_invocation_delete: false,
+            load: None,
+        });
+        let resolver = test_resolver(vec![route]);
+        let mut request = RichRequest::new(
+            Request::builder()
+                .method(http::Method::POST)
+                .uri(
+                    "/run/invocations/new-session/streams/events"
+                        .parse()
+                        .unwrap(),
+                )
+                .header("host", "example.com")
+                .finish(),
+        );
+        let selected = resolver
+            .resolve_matching_route(&request.underlying)
+            .await
+            .unwrap();
+        let RichRouteBehaviour::CallAgent(call) = &selected.route.behavior else {
+            unreachable!()
+        };
+        let result = handler.handle(&mut request, &selected, call).await;
+        assert!(request.accepted_invocation.is_none());
+        assert!(harness.contexts.lock().unwrap().is_empty());
+        let response = finish_selected_response(
+            result.and_then(route_execution_result_to_response),
+            &request,
+            &selected,
+        )
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers()[http::header::RETRY_AFTER], "1");
+        for name in ["Golem-Invocation-Id", "Golem-Environment-Id"] {
+            assert!(!response.headers().contains_key(name));
+        }
+    }
+
+    #[test]
+    async fn invocation_headers_require_acceptance_and_override_guest_values() {
+        use crate::service::worker::AcceptedInvocation;
+        use golem_common::model::environment::EnvironmentId;
+        use golem_common::model::{AgentId, InvocationId, OwnedInvocationId};
+        use golem_common::schema::{OutputSchema, SchemaGraph, SchemaType};
+        use golem_service_base::custom_api::{
+            CompiledOutputSchema, MountAgentMethod, MountTarget, RouteBehaviour, RouterMethod,
+        };
+
+        let receipt = AcceptedInvocation {
+            id: OwnedInvocationId::new(
+                AgentId::from_parts(7, 19),
+                InvocationId(uuid::Uuid::from_u128(91)),
+            ),
+            environment_id: EnvironmentId::new(),
+        };
+        for kind in ["typed", "router", "filesystem"] {
+            let mut route = test_route(1, "/", (kind == "typed").then_some("GET"), kind);
+            route.cors.allowed_patterns = vec![OriginPattern("https://client.example".into())];
+            if kind == "router" {
+                let RouteBehaviour::Mount(mount) = &mut route.behavior else {
+                    unreachable!()
+                };
+                mount.handler = Some(MountTarget::AgentMethod(MountAgentMethod {
+                    agent: mount.files.agent().clone(),
+                    method: RouterMethod {
+                        method_name: "handle".into(),
+                        input: mount.files.agent().constructor_input.clone(),
+                        output: CompiledOutputSchema {
+                            graph: SchemaGraph::anonymous(SchemaType::record(vec![])),
+                            output_schema: OutputSchema::Unit,
+                        },
+                    },
+                }));
+            }
+            let resolver = test_resolver(vec![route]);
+            for accepted in [false, true] {
+                if accepted && kind == "filesystem" {
+                    continue;
+                }
+                for outcome in 0..5 {
+                    let request = Request::builder()
+                        .uri("/".parse().unwrap())
+                        .header("host", "example.com")
+                        .header("origin", "https://client.example")
+                        .finish();
+                    let selected = resolver.resolve_matching_route(&request).await.unwrap();
+                    let mut request = RichRequest::new(request);
+                    request.accepted_invocation = accepted.then(|| receipt.clone());
+                    if outcome == 4 {
+                        request.underlying.headers_mut().insert(
+                            http::header::ORIGIN,
+                            http::HeaderValue::from_bytes(&[0xff]).unwrap(),
+                        );
+                    }
+                    let mut response = Response::builder()
+                        .status(match outcome {
+                            1 => StatusCode::BAD_REQUEST,
+                            2 => StatusCode::NOT_MODIFIED,
+                            _ => StatusCode::OK,
+                        })
+                        .finish();
+                    for name in ["golem-invocation-id", "golem-environment-id"] {
+                        response
+                            .headers_mut()
+                            .append(name, http::HeaderValue::from_static("spoofed"));
+                        response
+                            .headers_mut()
+                            .append(name, http::HeaderValue::from_static("also-spoofed"));
+                    }
+                    let result = if outcome == 3 {
+                        Err(RequestHandlerError::MissingValue { expected: "result" })
+                    } else {
+                        Ok(response)
+                    };
+                    let headers = match finish_selected_response(result, &request, &selected) {
+                        Ok(response) => response.headers().clone(),
+                        Err(failure) => failure.response_headers,
+                    };
+                    for (name, expected) in [
+                        ("golem-invocation-id", receipt.id.to_string()),
+                        ("golem-environment-id", receipt.environment_id.to_string()),
+                    ] {
+                        let values: Vec<_> = headers.get_all(name).iter().collect();
+                        if accepted {
+                            assert_eq!(
+                                values,
+                                vec![&http::HeaderValue::from_str(&expected).unwrap()]
+                            );
+                        } else {
+                            assert!(values.is_empty());
+                        }
+                    }
+                    if outcome != 4 && kind != "filesystem" {
+                        let exposed = headers[http::header::ACCESS_CONTROL_EXPOSE_HEADERS]
+                            .to_str()
+                            .unwrap();
+                        for name in ["Golem-Invocation-Id", "Golem-Environment-Id"] {
+                            assert!(exposed.split(", ").any(|value| value == name));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    async fn cors_finalization_failures_remain_private_without_original_response_headers() {
+        for kind in ["router", "filesystem"] {
+            let mut route = test_route(1, "/", None, kind);
+            route.cors.allowed_patterns = vec![OriginPattern("https://client.example".into())];
+            let resolver = test_resolver(vec![route]);
+            let request = Request::builder()
+                .uri("/".parse().unwrap())
+                .header("host", "example.com")
+                .finish();
+            let selected = resolver.resolve_matching_route(&request).await.unwrap();
+            let mut request = RichRequest::new(request);
+            request.underlying.headers_mut().insert(
+                http::header::ORIGIN,
+                http::HeaderValue::from_bytes(&[0xff]).unwrap(),
+            );
+            let response = Response::builder()
+                .header("x-application", "discard")
+                .header("cache-control", "private, no-store")
+                .finish();
+            let failure = finish_selected_response(Ok(response), &request, &selected).unwrap_err();
+            assert_eq!(
+                failure.response_headers[http::header::CACHE_CONTROL],
+                "private, no-store"
+            );
+            assert!(!failure.response_headers.contains_key("x-application"));
         }
     }
 }

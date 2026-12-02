@@ -1,8 +1,10 @@
 import { describe, it, expect, beforeEach } from "@effect/vitest"
-import { Cause, Effect, Option, Schema } from "effect"
-import { defineAgent, __resetAgents } from "../src/Agent.js"
+import { Cause, Effect, Option, Schema, Stream } from "effect"
+import { defineAgent, registerAgent, __resetAgents } from "../src/Agent.js"
 import { method } from "../src/Method.js"
-import { PrincipalSchema } from "../src/Principal.js"
+import { InvocationContext } from "../src/InvocationContext.js"
+import { AgentStream } from "../src/WitTypes.js"
+import * as Wit from "../src/WitTypes.js"
 import { guest } from "../src/internal/guest.js"
 import {
   agentType,
@@ -24,7 +26,7 @@ import {
   parseMountPath,
   patch,
   pathVar,
-  phantomId,
+  agentId,
   post,
   put,
   restVar,
@@ -303,15 +305,15 @@ describe("Http compileMount / compileEndpoint", () => {
     })
     const w = compileMount(m)
     expect(w.pathPrefix).toEqual([
-      { tag: "literal", val: "api" },
-      { tag: "path-variable", val: { variableName: "tenant" } },
+      { tag: "segment", val: { tag: "literal", val: "api" } },
+      { tag: "segment", val: { tag: "path-variable", val: { variableName: "tenant" } } },
     ])
     expect(w.authDetails).toEqual({ required: true })
     expect(w.phantomAgent).toBe(true)
     expect(w.corsOptions).toEqual({ allowedPatterns: ["*", "https://acme.com"] })
     expect(w.webhookSuffix).toEqual([
-      { tag: "literal", val: "hooks" },
-      { tag: "path-variable", val: { variableName: "tenant" } },
+      { tag: "segment", val: { tag: "literal", val: "hooks" } },
+      { tag: "segment", val: { tag: "path-variable", val: { variableName: "tenant" } } },
     ])
     expect(w.staticBindings).toEqual([])
     expect(w.filesystemBindings).toEqual([])
@@ -331,10 +333,10 @@ describe("Http compileMount / compileEndpoint", () => {
       cors: ["https://x"],
     })
     const w = compileEndpoint(e)
-    expect(w.httpMethod).toEqual({ tag: "get" })
+    expect(w.httpMethod).toEqual({ tag: "method", val: { tag: "get" } })
     expect(w.pathSuffix).toEqual([
-      { tag: "literal", val: "items" },
-      { tag: "path-variable", val: { variableName: "id" } },
+      { tag: "segment", val: { tag: "literal", val: "items" } },
+      { tag: "segment", val: { tag: "path-variable", val: { variableName: "id" } } },
     ])
     expect(w.queryVars).toEqual([{ queryParamName: "q", variableName: "query" }])
     expect(w.headerVars).toEqual([{ headerName: "X-Tenant", variableName: "tenant" }])
@@ -347,33 +349,45 @@ describe("Http compileMount / compileEndpoint", () => {
     expect(w.pathSuffix).toEqual([
       { tag: "system-variable", val: "agent-type" },
       { tag: "system-variable", val: "agent-version" },
-      { tag: "literal", val: "x" },
+      { tag: "segment", val: { tag: "literal", val: "x" } },
     ])
   })
 
   it("compiles catch-all segments", () => {
     const w = compileEndpoint(endpoint("GET", "/files/{*path}"))
     expect(w.pathSuffix).toEqual([
-      { tag: "literal", val: "files" },
-      { tag: "remaining-path-variable", val: { variableName: "path" } },
+      { tag: "segment", val: { tag: "literal", val: "files" } },
+      { tag: "segment", val: { tag: "remaining-path-variable", val: { variableName: "path" } } },
     ])
   })
 
   it("compiles a custom HTTP verb", () => {
     const w = compileEndpoint(custom("PROPFIND", "/x"))
-    expect(w.httpMethod).toEqual({ tag: "custom", val: "PROPFIND" })
+    expect(w.httpMethod).toEqual({ tag: "method", val: { tag: "custom", val: "PROPFIND" } })
   })
 
   it("maps each verb shorthand to the correct WIT tag", () => {
-    expect(compileEndpoint(get("/x")).httpMethod).toEqual({ tag: "get" })
-    expect(compileEndpoint(head("/x")).httpMethod).toEqual({ tag: "head" })
-    expect(compileEndpoint(post("/x")).httpMethod).toEqual({ tag: "post" })
-    expect(compileEndpoint(put("/x")).httpMethod).toEqual({ tag: "put" })
-    expect(compileEndpoint(del("/x")).httpMethod).toEqual({ tag: "delete" })
-    expect(compileEndpoint(patch("/x")).httpMethod).toEqual({ tag: "patch" })
-    expect(compileEndpoint(opt("/x")).httpMethod).toEqual({ tag: "options" })
-    expect(compileEndpoint(trace("/x")).httpMethod).toEqual({ tag: "trace" })
-    expect(compileEndpoint(connect("/x")).httpMethod).toEqual({ tag: "connect" })
+    expect(compileEndpoint(get("/x")).httpMethod).toEqual({ tag: "method", val: { tag: "get" } })
+    expect(compileEndpoint(head("/x")).httpMethod).toEqual({ tag: "method", val: { tag: "head" } })
+    expect(compileEndpoint(post("/x")).httpMethod).toEqual({ tag: "method", val: { tag: "post" } })
+    expect(compileEndpoint(put("/x")).httpMethod).toEqual({ tag: "method", val: { tag: "put" } })
+    expect(compileEndpoint(del("/x")).httpMethod).toEqual({ tag: "method", val: { tag: "delete" } })
+    expect(compileEndpoint(patch("/x")).httpMethod).toEqual({
+      tag: "method",
+      val: { tag: "patch" },
+    })
+    expect(compileEndpoint(opt("/x")).httpMethod).toEqual({
+      tag: "method",
+      val: { tag: "options" },
+    })
+    expect(compileEndpoint(trace("/x")).httpMethod).toEqual({
+      tag: "method",
+      val: { tag: "trace" },
+    })
+    expect(compileEndpoint(connect("/x")).httpMethod).toEqual({
+      tag: "method",
+      val: { tag: "connect" },
+    })
   })
 
   it("escape-hatch segment constructors round-trip", () => {
@@ -384,10 +398,27 @@ describe("Http compileMount / compileEndpoint", () => {
     expect(agentVersion()).toEqual({ _tag: "SystemVar", name: "agent-version" })
   })
 
+  it("validates public route mode spellings before emitting WIT metadata", () => {
+    for (const [mode, expected] of [
+      ["durableStreams", "durable-streams"],
+      ["plain", "plain"],
+      ["sse", "sse"],
+      ["webSocket", "web-socket"],
+      [undefined, undefined],
+    ] as const) {
+      expect(compileEndpoint(get("/events", { mode })).mode).toBe(expected)
+    }
+    for (const mode of ["websocket", "SSE", "durable-streams", "web-socket", "", null, 0, {}]) {
+      expect(() => compileEndpoint(get("/events", { mode: mode as never }))).toThrow(TypeError)
+    }
+  })
+
   it("endpoint with no auth option emits undefined authDetails (inherits)", () => {
     const w = compileEndpoint(get("/x"))
     expect(w.authDetails).toBeUndefined()
     expect(w.durableStreams).toBeUndefined()
+    expect(w.mode).toBeUndefined()
+    expect(compileEndpoint(get("/events", { mode: "sse" })).mode).toBe("sse")
   })
 
   it("compiles full durable-stream options to the WIT metadata shape", () => {
@@ -404,9 +435,6 @@ describe("Http compileMount / compileEndpoint", () => {
                 contentType: "application/vnd.golem.events",
               },
             ],
-            allowExternalWrites: true,
-            allowStreamDelete: false,
-            allowInvocationDelete: false,
             load: {
               maxConcurrentReadersPerStream: 8,
               maxAppendRequestsPerSecondPerStream: 25,
@@ -423,9 +451,6 @@ describe("Http compileMount / compileEndpoint", () => {
           contentType: "application/vnd.golem.events",
         },
       ],
-      allowExternalWrites: true,
-      allowStreamDelete: false,
-      allowInvocationDelete: false,
       load: {
         maxConcurrentReadersPerStream: 8,
         maxAppendRequestsPerSecondPerStream: 25,
@@ -494,28 +519,116 @@ describe("Http defineAgent integration", () => {
     await __resetAgents()
   })
 
-  it("publishes all selector variants through agent registration", async () => {
-    for (const source of ["path", "query"] as const) {
-      for (const optional of [false, true]) {
-        const name = `Selected_${source}_${optional}`
-        defineAgent({
-          name,
-          id: { customer: Schema.String },
-          http: mount(source === "path" ? "/c/{customer}/{instance}" : "/c/{customer}", {
-            phantomId: phantomId[source]("instance", { optional }),
-            phantomAgent: true,
-          }),
-          methods: { read: method({ input: {}, success: Schema.String, http: [get("/read")] }) },
-        }).implement({
-          init: () => Effect.void,
-          methods: () => Effect.succeed({ read: () => Effect.succeed("ok") }),
-        })
-        const types = await guest.discoverAgentTypes()
-        expect(types.find((t) => t.typeName === name)?.httpMount?.phantomIdBinding).toEqual({
-          tag: source,
-          val: { name: "instance", optional },
-        })
+  it("validates erased query schemas against their compiled wire shapes", async () => {
+    const cases = [
+      [Schema.Array(Schema.String), true],
+      [Schema.UndefinedOr(Schema.Array(Schema.Number)), true],
+      [Schema.Union([Schema.Null, Schema.String]), true],
+      [Schema.Union([Schema.Undefined, Schema.Array(Schema.Number)]), true],
+      [Wit.Map(Schema.String, Schema.Number), true],
+      [Schema.NullOr(Wit.Map(Schema.String, Schema.Boolean)), true],
+      [Schema.Tuple([Schema.String, Schema.Number]), false],
+      [Schema.Union([Schema.String, Schema.Number]), false],
+      [Schema.Array(Schema.Array(Schema.String)), false],
+      [Wit.Text(), false],
+      [Schema.Array(Wit.Text()), false],
+    ] as const
+    for (const [index, [schema, accepted]] of cases.entries()) {
+      for (const explicit of [false, true]) {
+        await __resetAgents()
+        const name = `QueryShapeCase${index}${explicit ? "Explicit" : "Implicit"}`
+        const register = () =>
+          defineAgent({
+            name,
+            id: {},
+            http: mount("/query-shapes"),
+            methods: {
+              read: method({
+                input: { value: schema as Schema.Top },
+                success: Schema.String,
+                http: [explicit ? post("/read?q={value}") : del("/read")],
+              }),
+            },
+          }).implement({
+            init: () => Effect.void,
+            methods: () => Effect.succeed({ read: () => Effect.succeed("ok") }),
+          })
+        if (accepted) {
+          register()
+          const types = await guest.discoverAgentTypes()
+          expect(
+            types.find((t) => t.typeName === name)!.methods[0]!.httpEndpoint[0]!.queryVars,
+          ).toHaveLength(explicit ? 1 : 0)
+        } else {
+          await expectRouteError(
+            register,
+            explicit ? /not bindable from a query/ : /cannot bind implicit query/,
+          )
+        }
       }
+    }
+  })
+
+  it("publishes declared modes without resolving streaming defaults", async () => {
+    defineAgent({
+      name: "DeclaredRouteModes",
+      id: {},
+      http: mount("/route-modes"),
+      methods: {
+        events: method({
+          input: {},
+          success: AgentStream(Schema.String),
+          http: [get("/events", { mode: "sse" })],
+        }),
+        inferred: method({
+          input: {},
+          success: AgentStream(Schema.String),
+          http: [get("/inferred")],
+        }),
+      },
+    }).implement({
+      init: () => Effect.void,
+      methods: () =>
+        Effect.succeed({
+          events: () => Effect.succeed(Stream.empty),
+          inferred: () => Effect.succeed(Stream.empty),
+        }),
+    })
+    const types = await guest.discoverAgentTypes()
+    const methods = types.find((type) => type.typeName === "DeclaredRouteModes")!.methods
+    expect(methods.find((method) => method.name === "events")!.httpEndpoint[0].mode).toBe("sse")
+    expect(
+      methods.find((method) => method.name === "inferred")!.httpEndpoint[0].mode,
+    ).toBeUndefined()
+  })
+
+  it("publishes required ID bindings, create paths and files without constructor URL inputs", async () => {
+    for (const source of ["path", "query"] as const) {
+      const name = `Selected_${source}`
+      defineAgent({
+        name,
+        id: { customer: Schema.Struct({ name: Schema.String }) },
+        http: mount(source === "path" ? "/c/{instance}" : "/c", {
+          agentIdBinding: agentId[source]("instance"),
+          createRoute: "/{agent-type}/create",
+          exposeFiles: [{ route: "/a", path: "/a" }],
+        }),
+        methods: { read: method({ input: {}, success: Schema.String, http: [get("/read")] }) },
+      }).implement({
+        init: () => Effect.void,
+        methods: () => Effect.succeed({ read: () => Effect.succeed("ok") }),
+      })
+      const types = await guest.discoverAgentTypes()
+      const metadata = types.find((t) => t.typeName === name)!.httpMount!
+      expect(metadata.agentIdBinding).toEqual({
+        tag: source,
+        val: { name: "instance" },
+      })
+      expect(metadata.createRoute).toEqual([
+        { tag: "system-variable", val: "agent-type" },
+        { tag: "segment", val: { tag: "literal", val: "create" } },
+      ])
+      expect(metadata.filesystemBindings).toHaveLength(1)
     }
   })
 
@@ -523,6 +636,7 @@ describe("Http defineAgent integration", () => {
     const check = (
       http: import("../src/Http.js").MountDef<string, string>,
       ep: import("../src/Http.js").EndpointDef<string> = post("/read"),
+      params: Record<string, typeof Schema.String> = {},
     ) =>
       Effect.runPromise(
         runFail(
@@ -535,50 +649,192 @@ describe("Http defineAgent integration", () => {
             methods: [
               {
                 name: "read",
-                params: {},
+                params,
                 endpoints: [ep],
                 nonStringBindableParams: new Set(),
                 stringBindableParams: new Set(),
                 queryOrHeaderBindableParams: new Set(),
+                queryBindableParams: new Set(),
+                streamParams: new Set(),
+                usesStreams: false,
               },
             ],
           }),
         ),
       ).then((error) => error.reason)
-    for (const source of ["path", "query"] as const) {
-      for (const optional of ['"false"', "null", "0"]) {
-        await expect(
-          check(
-            mount(source === "path" ? "/c/{instance}" : "/c", {
-              phantomId: phantomId[source]("instance", JSON.parse(`{"optional":${optional}}`)),
-            }),
-          ),
-        ).resolves.toMatch(/optionality must be a boolean/)
-      }
-    }
     await expect(
-      check(mount("/c" as string, { phantomId: phantomId.path("instance") })),
+      check(mount("/c" as string, { agentIdBinding: agentId.path("instance") })),
     ).resolves.toMatch(/ownership/)
     await expect(
-      check(mount("/c/{instance}/{other}", { phantomId: phantomId.path("instance") })),
+      check(mount("/c/{instance}/{other}" as string, { agentIdBinding: agentId.path("instance") })),
     ).resolves.toMatch(/other/)
     await expect(
-      check(mount("/c/{instance}", { phantomId: phantomId.query("instance") })),
+      check(mount("/c/{instance}" as string, { agentIdBinding: agentId.query("instance") })),
     ).resolves.toMatch(/constructor/)
     await expect(
-      check(
-        mount("/c", {
-          phantomId: phantomId.query("instance"),
-          exposeFiles: [{ route: "/a", path: "/a" }],
-        }),
-      ),
-    ).resolves.toMatch(/file exposure/)
+      check({ ...mount("/c", { agentIdBinding: agentId.query("instance") }), phantomAgent: true }),
+    ).resolves.toMatch(/phantomAgent/)
+    await expect(check({ ...mount("/c"), createRoute: [] })).resolves.toMatch(/create route/)
+    await expect(
+      check({
+        ...mount("/c", { agentIdBinding: agentId.query("instance") }),
+        createRoute: [pathVar("instance")],
+      }),
+    ).resolves.toMatch(/create route/)
     await expect(
       check(
-        mount("/c", { phantomId: phantomId.query("instance") }),
+        mount("/c", { agentIdBinding: agentId.query("instance") }),
         post("/read?instance={value}"),
       ),
     ).resolves.toMatch(/conflicts/)
+    for (const ep of [get("/read"), head("/read"), del("/read")]) {
+      await expect(
+        check(mount("/c", { agentIdBinding: agentId.query("instance") }), ep, {
+          instance: Schema.String,
+        }),
+      ).resolves.toMatch(/conflicts/)
+    }
+    await expect(
+      check(
+        mount("/c", { agentIdBinding: agentId.query("offset") }),
+        get("/read", { durableStreams: { slots: [] } }),
+      ),
+    ).resolves.toMatch(/conflicts/)
+  })
+
+  it("reserves query ID controls for inferred streams but not explicit SSE or plain routes", async () => {
+    for (const name of ["offset", "cursor", "live"]) {
+      for (const output of [false, true]) {
+        for (const mode of [undefined, "durableStreams", "sse"] as const) {
+          if (!output && mode === "sse") continue
+          const registration = registerAgent(
+            {
+              name: `StreamId_${name}_${output}_${mode}`,
+              id: {},
+              http: mount("/c", { agentIdBinding: agentId.query(name) }),
+              methods: {
+                events: method({
+                  input: output ? {} : { uploads: AgentStream(Schema.String) },
+                  success: output ? AgentStream(Schema.String) : Schema.String,
+                  http: [get("/events", { mode })],
+                }),
+              },
+            },
+            {
+              init: () => Effect.void,
+              methods: () => Effect.succeed({ events: () => Effect.die("not invoked") }),
+            },
+          )
+          if (mode === "sse") {
+            await Effect.runPromise(registration)
+          } else {
+            const error = await Effect.runPromise(runFail(registration))
+            expect((error as HttpRouteError).reason).toMatch(/conflicts/)
+          }
+        }
+      }
+      await Effect.runPromise(
+        registerAgent(
+          {
+            name: `PlainId_${name}`,
+            id: {},
+            http: mount("/c", { agentIdBinding: agentId.query(name) }),
+            methods: { read: method({ input: {}, success: Schema.String, http: [get("/read")] }) },
+          },
+          {
+            init: () => Effect.void,
+            methods: () => Effect.succeed({ read: () => Effect.succeed("ok") }),
+          },
+        ),
+      )
+    }
+  })
+
+  it("rejects ID selection on ephemeral agents during registration", async () => {
+    const error = await Effect.runPromise(
+      runFail(
+        registerAgent(
+          {
+            name: "EphemeralIdMount",
+            mode: "ephemeral",
+            id: {},
+            http: mount("/c", { agentIdBinding: agentId.query("instance") }),
+            methods: {},
+          },
+          {
+            init: () => Effect.void,
+            methods: () => Effect.succeed({}),
+          },
+        ),
+      ),
+    )
+    expect(error).toBeInstanceOf(HttpRouteError)
+    expect((error as HttpRouteError).reason).toMatch(/regular durable/)
+  })
+
+  it("reserves query IDs from implicit input but preserves body, header and distinct query inputs", async () => {
+    const http = mount("/c", { agentIdBinding: agentId.query("instance") })
+    const error = await Effect.runPromise(
+      runFail(
+        registerAgent(
+          {
+            name: "ConflictingImplicitId",
+            id: { customer: Schema.String },
+            http,
+            methods: {
+              read: method({
+                input: { instance: Schema.String },
+                success: Schema.String,
+                http: [get("/read")],
+              }),
+            },
+          },
+          {
+            init: () => Effect.void,
+            methods: () => Effect.succeed({ read: () => Effect.succeed("ok") }),
+          },
+        ),
+      ),
+    )
+    expect((error as HttpRouteError).reason).toMatch(/conflicts/)
+    await Effect.runPromise(
+      registerAgent(
+        {
+          name: "DistinctIdInputs",
+          id: { customer: Schema.String },
+          http,
+          methods: {
+            query: method({
+              input: { search: Schema.String },
+              success: Schema.String,
+              http: [get("/query")],
+            }),
+            body: method({
+              input: { instance: Schema.String },
+              success: Schema.String,
+              http: [post("/body")],
+            }),
+            header: method({
+              input: { instance: Schema.String },
+              success: Schema.String,
+              http: [get("/header").pipe(withHeader("X-Instance", "instance"))],
+            }),
+          },
+        },
+        {
+          init: () => Effect.void,
+          methods: () =>
+            Effect.succeed({
+              query: () => Effect.succeed("ok"),
+              body: () => Effect.succeed("ok"),
+              header: () => Effect.succeed("ok"),
+            }),
+        },
+      ),
+    )
+    expect(
+      (await guest.discoverAgentTypes()).find((t) => t.typeName === "DistinctIdInputs"),
+    ).toBeDefined()
   })
 
   it.effect("populates httpMount and httpEndpoint on the registered AgentType", () =>
@@ -617,8 +873,8 @@ describe("Http defineAgent integration", () => {
       expect(a.constructor.promptHint).toBe("use this counter")
       expect(a.httpMount).toBeDefined()
       expect(a.httpMount!.pathPrefix).toEqual([
-        { tag: "literal", val: "counters" },
-        { tag: "path-variable", val: { variableName: "name" } },
+        { tag: "segment", val: { tag: "literal", val: "counters" } },
+        { tag: "segment", val: { tag: "path-variable", val: { variableName: "name" } } },
       ])
       expect(a.httpMount!.corsOptions.allowedPatterns).toEqual(["*"])
       expect(a.httpMount!.authDetails).toEqual({ required: true })
@@ -626,12 +882,20 @@ describe("Http defineAgent integration", () => {
       const valueMethod = a.methods.find((m) => m.name === "value")!
       expect(valueMethod.description).toBe("current value")
       expect(valueMethod.httpEndpoint).toHaveLength(1)
-      expect(valueMethod.httpEndpoint[0]!.httpMethod).toEqual({ tag: "get" })
-      expect(valueMethod.httpEndpoint[0]!.pathSuffix).toEqual([{ tag: "literal", val: "value" }])
+      expect(valueMethod.httpEndpoint[0]!.httpMethod).toEqual({
+        tag: "method",
+        val: { tag: "get" },
+      })
+      expect(valueMethod.httpEndpoint[0]!.pathSuffix).toEqual([
+        { tag: "segment", val: { tag: "literal", val: "value" } },
+      ])
 
       const addMethod = a.methods.find((m) => m.name === "add")!
       expect(addMethod.httpEndpoint).toHaveLength(2)
-      expect(addMethod.httpEndpoint.map((e) => e.httpMethod.tag)).toEqual(["post", "get"])
+      expect(addMethod.httpEndpoint.map((e) => e.httpMethod)).toEqual([
+        { tag: "method", val: { tag: "post" } },
+        { tag: "method", val: { tag: "get" } },
+      ])
       expect(addMethod.httpEndpoint[1]!.queryVars).toEqual([
         { queryParamName: "by", variableName: "by" },
       ])
@@ -805,7 +1069,7 @@ describe("Http defineAgent integration", () => {
     )
   })
 
-  it("rejects a GET endpoint with an unbound (body) parameter", async () => {
+  it("rejects an implicit record query input on GET", async () => {
     await expectRouteError(
       () =>
         defineAgent({
@@ -814,21 +1078,17 @@ describe("Http defineAgent integration", () => {
           http: mount("/x"),
           methods: {
             op: method({
-              input: { payload: Schema.String },
+              input: { payload: Schema.Struct({ value: Schema.String }) },
               success: Schema.String,
-              // @ts-expect-error — bodyless `Http.get(...)` cannot have
-              // an unbound `payload` param. We silence the static error
-              // here to keep covering the runtime validator (defence in
-              // depth) — see `test/http-types.test-d.ts` for the
-              // type-level test.
+              // @ts-expect-error records need a body method
               http: [get("/op")],
             }),
           },
         }).implement({
           init: () => Effect.void,
-          methods: () => Effect.succeed({ op: ({ payload }) => Effect.succeed(payload) }),
+          methods: () => Effect.succeed({ op: ({ payload }) => Effect.succeed(payload.value) }),
         }),
-      /may not have unbound parameters/,
+      /cannot bind implicit query input 'payload'/,
     )
   })
 
@@ -1075,18 +1335,12 @@ describe("Http pipeable combinators — endpoints", () => {
   it("`.pipe(withDurableStreams(...))` matches literal endpoint options", () => {
     const durableStreams = {
       slots: [{ source: "output" as const, slot: "$result" }],
-      allowExternalWrites: false,
-      allowStreamDelete: false,
-      allowInvocationDelete: false,
       load: { maxConcurrentReadersPerStream: 0 },
     }
     const piped = post("/x").pipe(withDurableStreams(durableStreams))
     const literal = endpoint("POST", "/x", { durableStreams })
     expect(compileEndpoint(piped)).toEqual(compileEndpoint(literal))
     expect(compileEndpoint(piped).durableStreams).toMatchObject({
-      allowExternalWrites: false,
-      allowStreamDelete: false,
-      allowInvocationDelete: false,
       load: { maxConcurrentReadersPerStream: 0 },
     })
   })
@@ -1141,7 +1395,7 @@ describe("Http pipeable combinators — endpoints", () => {
     expect(compileEndpoint(piped)).toEqual(compileEndpoint(literal))
   })
 
-  it.effect("registers authenticated GET and HEAD with injected principal inputs", () =>
+  it.effect("registers authenticated GET and HEAD that read the invocation context", () =>
     Effect.gen(function* () {
       const AdminData = Schema.Struct({ secret: Schema.String })
       defineAgent({
@@ -1150,13 +1404,12 @@ describe("Http pipeable combinators — endpoints", () => {
         http: mount("/api"),
         methods: {
           admin: method({
-            input: { principal: PrincipalSchema },
+            input: {},
             success: AdminData,
             http: [get("/admin", { auth: true }), head("/admin", { auth: true })],
           }),
           mixed: method({
             input: {
-              principal: PrincipalSchema,
               id: Schema.String,
               q: Schema.String,
               token: Schema.String,
@@ -1171,9 +1424,14 @@ describe("Http pipeable combinators — endpoints", () => {
       }).implement({
         init: () => Effect.void,
         methods: () => ({
-          admin: ({ principal }) => Effect.succeed({ secret: principal.tag }),
-          mixed: ({ principal, id, q, token }) =>
-            Effect.succeed({ secret: `${principal.tag}:${id}:${q}:${token}` }),
+          admin: () =>
+            Effect.map(InvocationContext, (context) => ({
+              secret: context.caller.immediate.kind,
+            })),
+          mixed: ({ id, q, token }) =>
+            Effect.map(InvocationContext, (context) => ({
+              secret: `${context.caller.immediate.kind}:${id}:${q}:${token}`,
+            })),
         }),
       })
       const types = yield* Effect.sync(() => guest.discoverAgentTypes())
@@ -1184,9 +1442,8 @@ describe("Http pipeable combinators — endpoints", () => {
         if (method.inputSchema.tag !== "parameters") throw new Error("expected parameters")
         expect(method.inputSchema.val.map((field) => [field.name, field.source.tag])).toEqual(
           method.name === "admin"
-            ? [["principal", "auto-injected"]]
+            ? []
             : [
-                ["principal", "auto-injected"],
                 ["id", "user-supplied"],
                 ["q", "user-supplied"],
                 ["token", "user-supplied"],

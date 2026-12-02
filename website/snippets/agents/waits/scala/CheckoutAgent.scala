@@ -12,11 +12,11 @@ final class CheckoutAgentImpl(orderId: String)
     for
       _ <- createPaymentLink(orderId, amount, paid.url)
       // schedule a call on another agent for tomorrow:
-      reminder <- MailerAgentClient.get(orderId) //@
-        .remind.scheduleCancelableAt(inDays(1)) //@
+      reminder <- MailerAgentClient.upsert(orderId) //@
+        .remind.scheduleAt(inDays(1)) //@
       // it waits here for days if needed, using no CPU or memory:
       event <- paid.await().map(_.json[PaymentEvent]()) //@
-      _ = reminder.cancel()
+      _ <- reminder.cancel().recover(_ => false)
       _ <- if event.status != "succeeded" then Future.unit
            else
              // sleep for a week; its deadline survives restarts:

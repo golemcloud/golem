@@ -19,7 +19,6 @@ package golem.host.js.schema
 import golem.host.js.{
   JsAgentConfigSource,
   JsAgentMode,
-  JsComponentId,
   JsHttpEndpointDetails,
   JsHttpMountDetails,
   JsReadOnlyConfig,
@@ -46,19 +45,12 @@ import scala.scalajs.js
 //   - `agent-error.custom-error` carries a `typed-schema-value`.
 // ---------------------------------------------------------------------------
 
-/** `auto-injected-kind` is a plain string enum (`"principal"`). */
-object JsAutoInjectedKind {
-  val principal: String = "principal"
-}
-
 @js.native
 sealed trait JsFieldSource extends js.Object {
   def tag: String = js.native
 }
 object JsFieldSource {
-  def userSupplied: JsFieldSource               = JsShape.tagOnly[JsFieldSource]("user-supplied")
-  def autoInjected(kind: String): JsFieldSource = JsShape.tagged[JsFieldSource]("auto-injected", kind)
-  def autoInjectedPrincipal: JsFieldSource      = autoInjected(JsAutoInjectedKind.principal)
+  def userSupplied: JsFieldSource = JsShape.tagOnly[JsFieldSource]("user-supplied")
 }
 
 @js.native
@@ -199,9 +191,11 @@ sealed trait JsAgentType extends js.Object {
   def methods: js.Array[JsAgentMethod]           = js.native
   def dependencies: js.Array[JsAgentDependency]  = js.native
   def mode: JsAgentMode                          = js.native
+  def serial: Boolean                            = js.native
   def httpMount: js.UndefOr[JsHttpMountDetails]  = js.native
   def snapshotting: JsSnapshotting               = js.native
   def config: js.Array[JsAgentConfigDeclaration] = js.native
+  def a2a: js.UndefOr[JsA2aDetails]              = js.native
 }
 object JsAgentType {
   def apply(
@@ -214,9 +208,11 @@ object JsAgentType {
     methods: js.Array[JsAgentMethod],
     dependencies: js.Array[JsAgentDependency],
     mode: JsAgentMode,
+    serial: Boolean,
     snapshotting: JsSnapshotting,
     config: js.Array[JsAgentConfigDeclaration],
-    httpMount: js.UndefOr[JsHttpMountDetails] = js.undefined
+    httpMount: js.UndefOr[JsHttpMountDetails] = js.undefined,
+    a2a: js.UndefOr[JsA2aDetails] = js.undefined
   ): JsAgentType = {
     val obj = js.Dynamic.literal(
       "typeName"       -> typeName,
@@ -228,11 +224,58 @@ object JsAgentType {
       "methods"        -> methods,
       "dependencies"   -> dependencies,
       "mode"           -> mode,
+      "serial"         -> serial,
       "snapshotting"   -> snapshotting,
       "config"         -> config
     )
     httpMount.foreach(h => obj.updateDynamic("httpMount")(h))
+    a2a.foreach(a => obj.updateDynamic("a2a")(a))
     obj.asInstanceOf[JsAgentType]
+  }
+}
+
+/**
+ * `golem:agent@2.0.0` `a2a-details`: the A2A handler declaration of an agent
+ * type.
+ */
+@js.native
+sealed trait JsA2aDetails extends js.Object {
+  def handler: String              = js.native
+  def accepts: js.Array[String]    = js.native
+  def produces: js.Array[String]   = js.native
+  def skills: js.Array[JsA2aSkill] = js.native
+}
+object JsA2aDetails {
+  def apply(
+    handler: String,
+    accepts: js.Array[String],
+    produces: js.Array[String],
+    skills: js.Array[JsA2aSkill]
+  ): JsA2aDetails =
+    js.Dynamic
+      .literal("handler" -> handler, "accepts" -> accepts, "produces" -> produces, "skills" -> skills)
+      .asInstanceOf[JsA2aDetails]
+}
+
+@js.native
+sealed trait JsA2aSkill extends js.Object {
+  def id: String                      = js.native
+  def name: String                    = js.native
+  def description: js.UndefOr[String] = js.native
+  def tags: js.Array[String]          = js.native
+  def examples: js.Array[String]      = js.native
+}
+object JsA2aSkill {
+  def apply(
+    id: String,
+    name: String,
+    description: js.UndefOr[String],
+    tags: js.Array[String],
+    examples: js.Array[String]
+  ): JsA2aSkill = {
+    val obj = js.Dynamic.literal("id" -> id, "name" -> name, "tags" -> tags, "examples" -> examples)
+    description.foreach(d => obj.updateDynamic("description")(d))
+    obj.asInstanceOf[JsA2aSkill]
   }
 }
 
@@ -252,14 +295,11 @@ object JsTypedAgentConfigValue {
  */
 @js.native
 sealed trait JsRegisteredAgentType extends js.Object {
-  def agentType: JsAgentType       = js.native
-  def implementedBy: JsComponentId = js.native
+  def agentType: JsAgentType = js.native
 }
 object JsRegisteredAgentType {
-  def apply(agentType: JsAgentType, implementedBy: JsComponentId): JsRegisteredAgentType =
-    js.Dynamic
-      .literal("agentType" -> agentType, "implementedBy" -> implementedBy)
-      .asInstanceOf[JsRegisteredAgentType]
+  def apply(agentType: JsAgentType): JsRegisteredAgentType =
+    js.Dynamic.literal("agentType" -> agentType).asInstanceOf[JsRegisteredAgentType]
 }
 
 @js.native

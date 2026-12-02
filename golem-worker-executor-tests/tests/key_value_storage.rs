@@ -16,9 +16,8 @@ use crate::WorkerExecutorTestDependencies;
 use async_trait::async_trait;
 use golem_common::config::DbPostgresConfig;
 use golem_common::config::RedisConfig;
-use golem_common::model::component::ComponentId;
+use golem_common::model::AgentFingerprint;
 use golem_common::model::environment::EnvironmentId;
-use golem_common::model::{AgentFingerprint, AgentId};
 use golem_common::redis::RedisPool;
 use golem_test_framework::components::rdb::docker_postgres::DockerPostgresRdb;
 use golem_test_framework::components::redis::Redis;
@@ -68,54 +67,6 @@ async fn in_memory_storage(
     _deps: &WorkerExecutorTestDependencies,
 ) -> Arc<dyn GetKeyValueStorage + Send + Sync> {
     Arc::new(InMemoryKeyValueStorageWrapper)
-}
-
-struct RedisKeyValueStorageWrapper {
-    redis: Arc<dyn Redis + Send + Sync>,
-}
-
-impl Debug for RedisKeyValueStorageWrapper {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        f.write_str("RedisKeyValueStorageWrapper")
-    }
-}
-
-#[async_trait]
-impl GetKeyValueStorage for RedisKeyValueStorageWrapper {
-    async fn get_key_value_storage(&self) -> Arc<dyn KeyValueStorage + Send + Sync> {
-        let random_prefix = Uuid::new_v4();
-        let redis_pool = RedisPool::configured(&RedisConfig {
-            host: self.redis.public_host(),
-            port: self.redis.public_port(),
-            database: 0,
-            tracing: false,
-            pool_size: 1,
-            retries: Default::default(),
-            key_prefix: random_prefix.to_string(),
-            username: None,
-            password: None,
-            tls: false,
-        })
-        .await
-        .unwrap();
-        let kvs = RedisKeyValueStorage::new(redis_pool);
-        Arc::new(kvs)
-    }
-
-    fn observes_expiry(&self) -> bool {
-        true
-    }
-}
-
-#[test_dep(scope = Shared, tagged_as = "redis")]
-async fn redis_storage(
-    deps: &WorkerExecutorTestDependencies,
-) -> Arc<dyn GetKeyValueStorage + Send + Sync> {
-    let redis = deps.redis.clone();
-    let redis_monitor = deps.redis_monitor.clone();
-    redis.assert_valid();
-    redis_monitor.assert_valid();
-    Arc::new(RedisKeyValueStorageWrapper { redis })
 }
 
 struct SqliteKeyValueStorageWrapper {
@@ -354,10 +305,7 @@ struct Namespaces {
 fn ns() -> Namespaces {
     Namespaces {
         ns: KeyValueStorageNamespace::Worker {
-            agent_id: Arc::new(AgentId {
-                component_id: ComponentId::new(),
-                agent_id: "test".to_string(),
-            }),
+            owned_agent_id: crate::fresh_owned_agent_id(),
         },
         ns2: KeyValueStorageNamespace::UserDefined {
             environment_id: EnvironmentId(uuid!("296aa41a-ff44-4882-8f34-08b7fe431aa4")),
@@ -374,10 +322,7 @@ fn ns2() -> Namespaces {
             bucket: "test-bucket".into(),
         },
         ns2: KeyValueStorageNamespace::Worker {
-            agent_id: Arc::new(AgentId {
-                component_id: ComponentId::new(),
-                agent_id: "test".to_string(),
-            }),
+            owned_agent_id: crate::fresh_owned_agent_id(),
         },
     }
 }
@@ -388,10 +333,7 @@ fn ns2() -> Namespaces {
 fn ns3() -> Namespaces {
     Namespaces {
         ns: KeyValueStorageNamespace::AgentStatus {
-            agent_id: Arc::new(AgentId {
-                component_id: ComponentId::new(),
-                agent_id: "test".to_string(),
-            }),
+            owned_agent_id: crate::fresh_owned_agent_id(),
             fingerprint: AgentFingerprint(uuid!("00000000-0000-0000-0000-000000000001")),
         },
         ns2: KeyValueStorageNamespace::UserDefined {
@@ -405,10 +347,7 @@ fn ns3() -> Namespaces {
 fn ns4() -> Namespaces {
     Namespaces {
         ns: KeyValueStorageNamespace::AgentInvocationResultIndex {
-            agent_id: AgentId {
-                component_id: ComponentId::new(),
-                agent_id: "test".to_string(),
-            },
+            owned_agent_id: crate::fresh_owned_agent_id(),
             fingerprint: AgentFingerprint(uuid!("00000000-0000-0000-0000-000000000001")),
         },
         ns2: KeyValueStorageNamespace::UserDefined {
@@ -420,7 +359,7 @@ fn ns4() -> Namespaces {
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
 
-define_matrix_dimension!(kvs: Arc<dyn GetKeyValueStorage + Send + Sync> -> "in_memory", "redis", "sqlite", "multi_sqlite", "postgres", "namespace_routed");
+define_matrix_dimension!(kvs: Arc<dyn GetKeyValueStorage + Send + Sync> -> "in_memory", "sqlite", "multi_sqlite", "postgres", "namespace_routed");
 define_matrix_dimension!(nss: Namespaces -> "ns1", "ns2", "ns3", "ns4");
 
 #[test]
@@ -567,17 +506,14 @@ async fn get_all_returns_namespace_snapshot(
     #[dimension(kvs)] kvs: &Arc<dyn GetKeyValueStorage + Send + Sync>,
 ) {
     let kvs = kvs.get_key_value_storage().await;
-    let agent_id = AgentId {
-        component_id: ComponentId::new(),
-        agent_id: "test".to_string(),
-    };
+    let agent_id = crate::fresh_owned_agent_id();
     let other_agent_id = agent_id.clone();
     let ns = KeyValueStorageNamespace::AgentStatus {
-        agent_id: Arc::new(agent_id),
+        owned_agent_id: agent_id,
         fingerprint: AgentFingerprint(uuid!("00000000-0000-0000-0000-000000000001")),
     };
     let other_ns = KeyValueStorageNamespace::AgentStatus {
-        agent_id: Arc::new(other_agent_id),
+        owned_agent_id: other_agent_id,
         fingerprint: AgentFingerprint(uuid!("00000000-0000-0000-0000-000000000002")),
     };
 
@@ -613,20 +549,17 @@ async fn agent_invocation_result_index_is_separate_from_agent_status(
     #[dimension(kvs)] kvs: &Arc<dyn GetKeyValueStorage + Send + Sync>,
 ) {
     let kvs = kvs.get_key_value_storage().await;
-    let agent_id = AgentId {
-        component_id: ComponentId::new(),
-        agent_id: "test".to_string(),
-    };
+    let agent_id = crate::fresh_owned_agent_id();
     let status_ns = KeyValueStorageNamespace::AgentStatus {
-        agent_id: std::sync::Arc::new(agent_id.clone()),
+        owned_agent_id: agent_id.clone(),
         fingerprint: AgentFingerprint(uuid!("00000000-0000-0000-0000-000000000001")),
     };
     let result_index_ns = KeyValueStorageNamespace::AgentInvocationResultIndex {
-        agent_id: agent_id.clone(),
+        owned_agent_id: agent_id.clone(),
         fingerprint: AgentFingerprint(uuid!("00000000-0000-0000-0000-000000000001")),
     };
     let next_result_index_ns = KeyValueStorageNamespace::AgentInvocationResultIndex {
-        agent_id,
+        owned_agent_id: agent_id,
         fingerprint: AgentFingerprint(uuid!("00000000-0000-0000-0000-000000000002")),
     };
 
@@ -702,10 +635,7 @@ async fn set_if_not_exists(
 
 fn cas_namespace() -> KeyValueStorageNamespace {
     KeyValueStorageNamespace::AgentDurableStreamSessionIndex {
-        agent_id: AgentId {
-            component_id: ComponentId::new(),
-            agent_id: Uuid::new_v4().to_string(),
-        },
+        owned_agent_id: crate::fresh_owned_agent_id(),
         fingerprint: AgentFingerprint::new(),
     }
 }
@@ -957,12 +887,9 @@ async fn compare_and_delete_flat_key_contract(
     #[dimension(kvs)] kvs: &Arc<dyn GetKeyValueStorage + Send + Sync>,
 ) {
     let kvs = kvs.get_key_value_storage().await;
-    let agent_id = AgentId {
-        component_id: ComponentId::new(),
-        agent_id: Uuid::new_v4().to_string(),
-    };
+    let agent_id = crate::fresh_owned_agent_id();
     let namespace = KeyValueStorageNamespace::Worker {
-        agent_id: Arc::new(agent_id),
+        owned_agent_id: agent_id,
     };
     let key = format!("flat-cas-delete:{}", Uuid::new_v4());
     let expiry = Duration::from_secs(60);
@@ -1060,19 +987,16 @@ async fn set_with_expiry_contract(
     if kvs.observes_expiry() {
         assert_eq!(after_expiry, None);
 
-        let agent_id = AgentId {
-            component_id: ComponentId::new(),
-            agent_id: Uuid::new_v4().to_string(),
-        };
+        let agent_id = crate::fresh_owned_agent_id();
         let fingerprint = AgentFingerprint(uuid!("00000000-0000-0000-0000-000000000001"));
-        let physical_hash_key = format!("agent-status:{}:{fingerprint}", agent_id.to_redis_key());
+        let physical_hash_key = format!("agent-status:{}:{fingerprint}", agent_id.storage_key());
         storage
             .set(
                 "test",
                 "api",
                 "entity",
                 KeyValueStorageNamespace::Worker {
-                    agent_id: Arc::new(agent_id.clone()),
+                    owned_agent_id: agent_id.clone(),
                 },
                 &physical_hash_key,
                 b"wrong-type",
@@ -1086,7 +1010,7 @@ async fn set_with_expiry_contract(
                     "api",
                     "entity",
                     KeyValueStorageNamespace::AgentStatus {
-                        agent_id: Arc::new(agent_id),
+                        owned_agent_id: agent_id,
                         fingerprint,
                     },
                     "field",

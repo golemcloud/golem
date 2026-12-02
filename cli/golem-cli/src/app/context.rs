@@ -39,8 +39,9 @@ use crate::model::language::GuestLanguage;
 use crate::model::text_format::DecoratedIndent;
 use crate::model::tool_release::ResolvedToolGrants;
 use crate::validation::{ValidatedResult, ValidationBuilder};
-use anyhow::{anyhow, bail};
+use anyhow::{Context, anyhow, bail, ensure};
 use colored::Colorize;
+use golem_common::model::agent::AgentTypeName;
 use golem_common::model::application::ApplicationName;
 use golem_common::model::component::ComponentName;
 use golem_common::model::deployment::DeploymentPlanAmbientToolEntry;
@@ -325,7 +326,13 @@ pub struct ApplicationContext {
     loaded_with_warnings: bool,
     config: ApplicationConfig,
     application: Application,
+    pub(crate) js_compilation_cache_dir: PathBuf,
     component_metadata: crate::app::component_metadata::ComponentMetadataRegistry,
+    pub(crate) publisher_package: Option<golem_package::PackageIdentity>,
+    pub(crate) has_development_packages: bool,
+    pub(crate) installed_components: BTreeMap<ComponentName, golem_package::InstalledComponent>,
+    pub(crate) installed_package_calls: BTreeMap<String, BTreeSet<AgentTypeName>>,
+    _package_dir: Option<crate::package::UnpackRoot>,
     calling_working_dir: PathBuf,
     selected_component_names: BTreeSet<ComponentName>,
     builtin_local_url: url::Url,
@@ -338,6 +345,9 @@ impl ApplicationContext {
         Self {
             calling_working_dir: application.app_root_dir().to_path_buf(),
             selected_component_names: application.component_names().cloned().collect(),
+            js_compilation_cache_dir: application
+                .app_root_dir()
+                .join(".golem/js-compilation-cache"),
             application,
             loaded_with_warnings: false,
             config: ApplicationConfig {
@@ -349,6 +359,11 @@ impl ApplicationContext {
             component_metadata: crate::app::component_metadata::ComponentMetadataRegistry::new(
                 false,
             ),
+            publisher_package: None,
+            has_development_packages: false,
+            installed_components: BTreeMap::new(),
+            installed_package_calls: BTreeMap::new(),
+            _package_dir: None,
             builtin_local_url: "http://localhost:9881".parse().unwrap(),
             tools_with_ensured_common_deps: ToolsWithEnsuredCommonDeps::new(),
         }
@@ -428,13 +443,16 @@ impl ApplicationContext {
         Ok(())
     }
 
+    /// Finds and reads the application's manifests by `source_mode`, searching from
+    /// `calling_working_dir`, and makes the application's root the current directory.
     pub fn preload_application(
         source_mode: ApplicationSourceMode,
+        calling_working_dir: &Path,
         dev_mode: bool,
     ) -> anyhow::Result<ApplicationPreloadResult> {
         let _output = LogOutput::new(Output::None);
 
-        match preload_app(source_mode, dev_mode) {
+        match preload_app(source_mode, calling_working_dir, dev_mode) {
             Some(environments) => validated_to_anyhow(
                 "Failed to load application manifest environments, see problems above",
                 environments,
@@ -460,8 +478,76 @@ impl ApplicationContext {
         local_server: Option<WithSource<app_raw::LocalServer>>,
         component_presets: ComponentPresetSelector,
         builtin_local_url: url::Url,
-        file_download_client: reqwest::Client,
+        config_dir: &Path,
     ) -> anyhow::Result<Option<ApplicationContext>> {
+        let mut source_mode = source_mode;
+        let mut has_development_packages = false;
+        let mut package_agent_defaults = BTreeMap::new();
+        let (publisher_package, expanded, package_dir) = match &mut source_mode {
+            ApplicationSourceMode::Preloaded(loaded) => {
+                let (publisher_package, pins, lock) = package_pins(loaded)?;
+                has_development_packages = package_root(loaded).is_some_and(|root| {
+                    root.packages
+                        .values()
+                        .any(|entry| matches!(entry, crate::package::PackageEntry::Path { .. }))
+                });
+                let selected_tools = package_tool_selections(loaded, &pins)?;
+                if pins.is_empty() {
+                    (publisher_package, Default::default(), None)
+                } else {
+                    let dir = crate::package::UnpackRoot::new(&loaded.app_root_dir)?;
+                    let mut effects = crate::package::LocalEffects {
+                        app_root: &loaded.app_root_dir,
+                        cache_root: config_dir.join("package-cache"),
+                    };
+                    let mut expanded = golem_package::expand(
+                        &pins,
+                        &lock,
+                        &selected_tools,
+                        dir.path(),
+                        &mut effects,
+                    )
+                    .await?;
+                    check_package_tool_collisions(&loaded.raw_apps, &expanded.declarations)?;
+                    for installed in expanded.components.values_mut() {
+                        if let golem_package::PackageSource::File(path) =
+                            golem_package::PackageSource::parse(&installed.package_metadata.source)
+                        {
+                            // Do not send absolute local paths to the registry.
+                            let source = fs::absolute_lexical_path_from_base_dir(
+                                Path::new(path),
+                                &loaded.app_root_dir,
+                            );
+                            installed.package_metadata.source =
+                                match source.strip_prefix(&loaded.app_root_dir) {
+                                    Ok(relative) => fs::path_to_unix_str(relative)?,
+                                    Err(_) => fs::file_name_to_str(&source)?.to_owned(),
+                                };
+                        }
+                    }
+                    let mut package_app = package_manifest(dir.path(), &expanded.declarations)?;
+                    for app in &loaded.raw_apps {
+                        for (name, agent) in &app.application.agents {
+                            if agent.package.is_some()
+                                && let Some(defaults) =
+                                    package_app.application.agents.shift_remove(name)
+                            {
+                                package_agent_defaults.insert(
+                                    name.clone(),
+                                    WithSource::new(package_app.source.clone(), defaults),
+                                );
+                            }
+                        }
+                    }
+                    loaded.raw_apps.push(package_app);
+                    (publisher_package, expanded, Some(dir))
+                }
+            }
+            _ => (None, Default::default(), None),
+        };
+        if let ApplicationSourceMode::Preloaded(loaded) = &source_mode {
+            validate_agent_package_selectors(&loaded.raw_apps, &expanded.agent_packages)?;
+        }
         let Some(app_and_calling_working_dir) = load_app(
             application_name,
             environments,
@@ -472,20 +558,21 @@ impl ApplicationContext {
             return Ok(None);
         };
 
-        let ctx = validated_to_anyhow(
+        let mut ctx = validated_to_anyhow(
             "Failed to load application manifest, see problems above",
-            Self::create_context(
-                app_and_calling_working_dir,
-                config,
-                builtin_local_url,
-                file_download_client,
-            )
-            .await,
+            Self::create_context(app_and_calling_working_dir, config, builtin_local_url).await,
             Some(|mut app_ctx| {
                 app_ctx.loaded_with_warnings = true;
                 app_ctx
             }),
         )?;
+        ctx.publisher_package = publisher_package;
+        ctx.has_development_packages = has_development_packages;
+        ctx.installed_components = expanded.components;
+        ctx.installed_package_calls = expanded.calls;
+        ctx.application.package_agent_defaults = package_agent_defaults;
+        ctx._package_dir = package_dir;
+        ctx.js_compilation_cache_dir = config_dir.join("js-compilation-cache");
 
         if ctx.config.offline {
             log_action("Using", "offline mode");
@@ -520,7 +607,6 @@ impl ApplicationContext {
         app_and_calling_working_dir: ValidatedResult<(Application, PathBuf)>,
         config: ApplicationConfig,
         builtin_local_url: url::Url,
-        _file_download_client: reqwest::Client,
     ) -> ValidatedResult<ApplicationContext> {
         let tools_with_ensured_common_deps = ToolsWithEnsuredCommonDeps::new();
         app_and_calling_working_dir.map(|(application, calling_working_dir)| {
@@ -530,8 +616,16 @@ impl ApplicationContext {
             ApplicationContext {
                 loaded_with_warnings: false,
                 config,
+                js_compilation_cache_dir: application
+                    .app_root_dir()
+                    .join(".golem/js-compilation-cache"),
                 application,
                 component_metadata,
+                publisher_package: None,
+                has_development_packages: false,
+                installed_components: BTreeMap::new(),
+                installed_package_calls: BTreeMap::new(),
+                _package_dir: None,
                 calling_working_dir,
                 selected_component_names: BTreeSet::new(),
                 builtin_local_url,
@@ -666,6 +760,24 @@ impl ApplicationContext {
 
     pub fn selected_component_names(&self) -> &BTreeSet<ComponentName> {
         &self.selected_component_names
+    }
+
+    pub(crate) fn ensure_component_npm_common(&self, name: &ComponentName) -> anyhow::Result<()> {
+        let root = self.application.component_build_root(name);
+        if root != self.application.app_root_dir()
+            && let Some(language @ (GuestLanguage::TypeScript | GuestLanguage::Effect)) =
+                self.application.component(name).guest_language()
+            && let Some(template) =
+                AppTemplateRepo::get(self.config.dev_mode)?.common_on_demand_template(language)?
+        {
+            // Node resolves the Rollup config's imports from its file location.
+            template.generate(
+                self.application.application_name(),
+                root,
+                &root.join(Application::on_demand_common_dir_for_language(language)),
+            )?;
+        }
+        Ok(())
     }
 
     pub fn component_names(&self) -> BTreeSet<ComponentName> {
@@ -903,7 +1015,16 @@ fn load_app(
     component_presets: ComponentPresetSelector,
     source_mode: ApplicationSourceMode,
 ) -> Option<ValidatedResult<(Application, PathBuf)>> {
-    load_raw_apps(source_mode).map(|loaded_raw_apps| {
+    // The context loads the result of a preload, which needs no search. A mode that still needs
+    // one searches from the current directory, the application's root after the preload.
+    let loaded_raw_apps = match source_mode {
+        ApplicationSourceMode::Preloaded(loaded_raw_apps) => {
+            Some(ValidatedResult::Ok(loaded_raw_apps))
+        }
+        ApplicationSourceMode::None => None,
+        source_mode => load_raw_apps(source_mode, &fs::current_dir_lexical().unwrap()),
+    };
+    loaded_raw_apps.map(|loaded_raw_apps| {
         loaded_raw_apps.and_then(|loaded_raw_apps| {
             Application::from_raw_apps(
                 loaded_raw_apps.app_root_dir,
@@ -920,54 +1041,348 @@ fn load_app(
 
 fn preload_app(
     source_mode: ApplicationSourceMode,
+    calling_working_dir: &Path,
     dev_mode: bool,
 ) -> Option<ValidatedResult<ApplicationPreloadResult>> {
-    load_raw_apps(source_mode).map(|loaded_raw_apps| {
-        loaded_raw_apps.and_then(|loaded_raw_apps| {
-            let referenced_template_names =
-                Application::referenced_template_names_from_raw_apps(&loaded_raw_apps.raw_apps);
+    load_raw_apps(source_mode, calling_working_dir).map(|loaded_raw_apps| {
+        loaded_raw_apps.and_then(|mut loaded_raw_apps| {
+            ValidatedResult::from_result((|| -> anyhow::Result<()> {
+                package_pins(&loaded_raw_apps)?;
+                let development = development_manifests(&loaded_raw_apps)?;
+                loaded_raw_apps.raw_apps.extend(development);
+                Ok(())
+            })())
+            .and_then(|_| {
+                let referenced_template_names =
+                    Application::referenced_template_names_from_raw_apps(&loaded_raw_apps.raw_apps);
 
-            Application::preload_from_raw_apps(loaded_raw_apps.raw_apps.as_slice())
-                .and_then(|application_preload| {
-                    ValidatedResult::from_result(ensure_on_demand_commons(
-                        &application_preload.application_name.value,
-                        &referenced_template_names,
-                        dev_mode,
-                    ))
-                    .map(|on_demand_common_raw_apps| {
-                        (on_demand_common_raw_apps, application_preload)
+                Application::preload_from_raw_apps(loaded_raw_apps.raw_apps.as_slice())
+                    .and_then(|application_preload| {
+                        ValidatedResult::from_result(ensure_on_demand_commons(
+                            &application_preload.application_name.value,
+                            &referenced_template_names,
+                            dev_mode,
+                        ))
+                        .map(|on_demand_common_raw_apps| {
+                            (on_demand_common_raw_apps, application_preload)
+                        })
                     })
-                })
-                .map(|(on_demand_common_raw_apps, application_preload)| {
-                    let resolved_local_server =
-                        application_preload
-                            .local_server
-                            .as_ref()
-                            .map(|local_server| {
-                                ResolvedLocalServer::from_raw_with_source(
-                                    local_server,
-                                    &loaded_raw_apps.app_root_dir,
-                                )
-                            });
-                    let raw_apps = {
-                        let mut raw_apps = loaded_raw_apps.raw_apps;
-                        raw_apps.extend(on_demand_common_raw_apps);
-                        raw_apps
-                    };
+                    .map(|(on_demand_common_raw_apps, application_preload)| {
+                        let resolved_local_server =
+                            application_preload
+                                .local_server
+                                .as_ref()
+                                .map(|local_server| {
+                                    ResolvedLocalServer::from_raw_with_source(
+                                        local_server,
+                                        &loaded_raw_apps.app_root_dir,
+                                    )
+                                });
+                        let raw_apps = {
+                            let mut raw_apps = loaded_raw_apps.raw_apps;
+                            raw_apps.extend(on_demand_common_raw_apps);
+                            raw_apps
+                        };
 
-                    ApplicationPreloadResult {
-                        source_mode: ApplicationSourceMode::Preloaded(LoadedRawApps {
-                            app_root_dir: loaded_raw_apps.app_root_dir,
-                            calling_working_dir: loaded_raw_apps.calling_working_dir,
-                            raw_apps,
-                        }),
-                        loaded_with_warnings: false,
-                        application_preload: Some(application_preload),
-                        resolved_local_server,
-                    }
-                })
+                        ApplicationPreloadResult {
+                            source_mode: ApplicationSourceMode::Preloaded(LoadedRawApps {
+                                app_root_dir: loaded_raw_apps.app_root_dir,
+                                root_manifest: loaded_raw_apps.root_manifest,
+                                calling_working_dir: loaded_raw_apps.calling_working_dir,
+                                raw_apps,
+                            }),
+                            loaded_with_warnings: false,
+                            application_preload: Some(application_preload),
+                            resolved_local_server,
+                        }
+                    })
+            })
         })
     })
+}
+
+fn package_manifest(
+    root: &Path,
+    declarations: &golem_package::Declarations,
+) -> anyhow::Result<app_raw::ApplicationWithSource> {
+    let source = root.join("package-manifest.json");
+    let declarations = serde_json::to_string(declarations)?;
+    std::fs::write(&source, &declarations)?;
+    Ok(app_raw::ApplicationWithSource {
+        source,
+        application: serde_json::from_str(&declarations)?,
+        development_root: None,
+    })
+}
+
+fn check_package_tool_collisions(
+    apps: &[app_raw::ApplicationWithSource],
+    declarations: &golem_package::Declarations,
+) -> anyhow::Result<()> {
+    for app in apps {
+        let (tools, _) = app.application.tools.clone().into_tools_and_middleware();
+        for name in tools.keys() {
+            if let Some(package) = declarations.tool_package(name) {
+                bail!(
+                    "Tool {name:?} from package {package:?} conflicts with the local declaration tools.{name} in {}",
+                    app.source.display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_agent_package_selectors(
+    apps: &[app_raw::ApplicationWithSource],
+    agent_packages: &BTreeMap<AgentTypeName, String>,
+) -> anyhow::Result<()> {
+    for app in apps {
+        for (name, agent) in &app.application.agents {
+            if let Some(package) = &agent.package {
+                anyhow::ensure!(
+                    agent_packages.get(name) == Some(package),
+                    "Agent type {name} in {} is not exported by installed package {package:?}",
+                    app.source.display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn package_tool_selections(
+    loaded: &mut LoadedRawApps,
+    pins: &golem_package::Pins,
+) -> anyhow::Result<BTreeMap<String, Vec<golem_package::ToolSelection>>> {
+    use golem_package::ToolSelection;
+
+    let path_packages = package_root(loaded)
+        .into_iter()
+        .flat_map(|root| &root.packages)
+        .filter(|(_, entry)| matches!(entry, crate::package::PackageEntry::Path { .. }))
+        .map(|(name, _)| name.clone())
+        .collect::<BTreeSet<_>>();
+    let mut selections = BTreeMap::<String, Vec<ToolSelection>>::new();
+    let mut declarations = BTreeMap::new();
+    for app in &mut loaded.raw_apps {
+        for (name, value) in app.application.tools.extract_package_tools() {
+            let package = value["package"].as_str().with_context(|| {
+                format!(
+                    "tools.{name}.package in {} must name a file package",
+                    app.source.display()
+                )
+            })?;
+            ensure!(
+                !path_packages.contains(package),
+                "tools.{name} cannot select a tool from development package {package:?}; declare and bind its tools by their local names"
+            );
+            ensure!(
+                pins.contains_key(package),
+                "tools.{name} in {} selects unknown file package {package:?}",
+                app.source.display()
+            );
+            ensure!(
+                value.as_object().is_some_and(|fields| fields
+                    .keys()
+                    .all(|key| matches!(key.as_str(), "package" | "tool"))),
+                "tools.{name} in {} must use only package and tool selectors",
+                app.source.display()
+            );
+            if let Some((previous_package, source)) =
+                declarations.insert(name.clone(), (package.to_owned(), app.source.as_path()))
+            {
+                bail!(
+                    "Tool {name:?} from package {previous_package:?} in {} conflicts with package {package:?} in {}",
+                    source.display(),
+                    app.source.display()
+                );
+            }
+            let published = value
+                .get("tool")
+                .map(|tool| {
+                    tool.as_str()
+                        .context("Expected a published tool name")?
+                        .parse()
+                        .map_err(anyhow::Error::msg)
+                })
+                .transpose()
+                .with_context(|| format!("tools.{name}.tool in {}", app.source.display()))?;
+            selections
+                .entry(package.to_owned())
+                .or_default()
+                .push(ToolSelection {
+                    published,
+                    local: name.parse().map_err(anyhow::Error::msg)?,
+                });
+        }
+    }
+    Ok(selections)
+}
+
+fn package_pins(
+    loaded: &LoadedRawApps,
+) -> anyhow::Result<(
+    Option<golem_package::PackageIdentity>,
+    golem_package::Pins,
+    golem_package::Pins,
+)> {
+    let mut publisher = None;
+    let mut pins = golem_package::Pins::new();
+    for app in &loaded.raw_apps {
+        let raw = &app.application;
+        if app.source == loaded.root_manifest {
+            publisher = raw.package.clone();
+            pins.extend(raw.packages.iter().filter_map(|(name, entry)| match entry {
+                crate::package::PackageEntry::File {
+                    source,
+                    version,
+                    digest,
+                    ..
+                } => Some((
+                    name.clone(),
+                    golem_package::FilePin {
+                        source: source.clone(),
+                        version: version.clone(),
+                        digest: digest.clone(),
+                    },
+                )),
+                crate::package::PackageEntry::Path { .. } => None,
+            }));
+        } else if raw.package.is_some() || !raw.packages.is_empty() {
+            anyhow::bail!(
+                "Package declarations are only allowed in the root manifest, not {}",
+                app.source.display()
+            );
+        }
+    }
+    if let Some(identity) = &publisher {
+        golem_package::validate_identity(identity)?;
+    }
+    let lock = crate::package::load_lock(&loaded.app_root_dir)?;
+    if let Some(root) = package_root(loaded) {
+        for (name, entry) in &root.packages {
+            ensure!(
+                !matches!(entry, crate::package::PackageEntry::Path { .. })
+                    || !lock.contains_key(name),
+                "Development package {name:?} must not have a lock entry; remove packages.{name} from golem.lock"
+            );
+        }
+    }
+    golem_package::check_lock(&pins, &lock)?;
+    Ok((publisher, pins, lock))
+}
+
+fn package_root(loaded: &LoadedRawApps) -> Option<&app_raw::Application> {
+    loaded
+        .raw_apps
+        .iter()
+        .find(|app| app.source == loaded.root_manifest)
+        .map(|app| &app.application)
+}
+
+fn development_manifests(
+    loaded: &LoadedRawApps,
+) -> anyhow::Result<Vec<app_raw::ApplicationWithSource>> {
+    let Some(root) = package_root(loaded) else {
+        return Ok(Vec::new());
+    };
+    if !root
+        .packages
+        .values()
+        .any(|entry| matches!(entry, crate::package::PackageEntry::Path { .. }))
+    {
+        return Ok(Vec::new());
+    }
+    let mut sources = loaded
+        .raw_apps
+        .iter()
+        .map(|app| std::fs::canonicalize(&app.source))
+        .collect::<std::io::Result<BTreeSet<_>>>()?;
+    let mut manifests = Vec::new();
+    for (name, entry) in &root.packages {
+        let crate::package::PackageEntry::Path { path } = entry else {
+            continue;
+        };
+        let directory = loaded.app_root_dir.join(path);
+        let manifest = directory.join(DEFAULT_CONFIG_FILE_NAME);
+        (|| -> anyhow::Result<()> {
+            ensure!(
+                !path.as_os_str().is_empty() && manifest.is_file(),
+                "Expected a directory containing golem.yaml"
+            );
+            let collected = validated_to_anyhow(
+                "Failed to collect development package manifests",
+                collect_sources_from(&directory, Some(&manifest)).context("No package manifest")?,
+                None,
+            )?;
+            validated_to_anyhow(
+                "Invalid development package manifest version",
+                validate_manifest_versions(&collected.sources),
+                None,
+            )?;
+            let producer_name =
+                app_raw::ApplicationWithSource::from_yaml_file(&collected.root_manifest)?
+                    .application
+                    .app;
+            for source in collected.sources {
+                ensure!(
+                    sources.insert(std::fs::canonicalize(&source)?),
+                    "Manifest {} is already loaded",
+                    source.display()
+                );
+                let mut raw = app_raw::ApplicationWithSource::from_yaml_file(&source)?.application;
+                ensure!(
+                    raw.packages.is_empty(),
+                    "Development package dependencies are not supported ({})",
+                    source.display()
+                );
+                if let Some((tool, _)) = raw.tools.extract_package_tools().next() {
+                    bail!(
+                        "Development package tool {tool} cannot select a file package ({})",
+                        source.display()
+                    );
+                }
+                if let Some((agent, _)) =
+                    raw.agents.iter().find(|(_, agent)| agent.package.is_some())
+                {
+                    bail!(
+                        "Development package agent {agent} cannot select a file package ({})",
+                        source.display()
+                    );
+                }
+                if source == collected.root_manifest {
+                    let identity = raw
+                        .package
+                        .as_ref()
+                        .context("Declare package identity in golem.yaml")?;
+                    golem_package::validate_identity(identity)?;
+                    ensure!(
+                        identity.name == *name,
+                        "Package declares name {:?}, not {name:?}",
+                        identity.name
+                    );
+                }
+                manifests.push(app_raw::ApplicationWithSource {
+                    source,
+                    development_root: Some((
+                        fs::normalize_path_lexically(&directory),
+                        producer_name.clone(),
+                    )),
+                    application: app_raw::Application {
+                        component_templates: raw.component_templates,
+                        components: raw.components,
+                        agents: raw.agents,
+                        tools: raw.tools,
+                        ..Default::default()
+                    },
+                });
+            }
+            Ok(())
+        })()
+        .with_context(|| format!("Development package {name:?} at {}", directory.display()))?;
+    }
+    Ok(manifests)
 }
 
 fn ensure_on_demand_commons(
@@ -996,29 +1411,35 @@ fn ensure_on_demand_commons(
     Ok(on_demand_raw_apps)
 }
 
-fn load_raw_apps(source_mode: ApplicationSourceMode) -> Option<ValidatedResult<LoadedRawApps>> {
-    fn load(root_source: Option<&Path>) -> Option<ValidatedResult<LoadedRawApps>> {
-        collect_sources_and_switch_to_app_root(root_source).map(|collected_sources| {
-            collected_sources.and_then(|collected_sources| {
-                validate_manifest_versions(&collected_sources.sources).and_then(|()| {
-                    collected_sources
-                        .sources
-                        .into_iter()
-                        .map(|source| {
-                            ValidatedResult::from_result(
-                                app_raw::ApplicationWithSource::from_yaml_file(&source),
-                            )
-                        })
-                        .collect::<ValidatedResult<Vec<_>>>()
-                        .map(|raw_apps| LoadedRawApps {
-                            app_root_dir: collected_sources.app_root_dir,
-                            calling_working_dir: collected_sources.calling_working_dir,
-                            raw_apps,
-                        })
+fn load_raw_apps(
+    source_mode: ApplicationSourceMode,
+    calling_working_dir: &Path,
+) -> Option<ValidatedResult<LoadedRawApps>> {
+    let load = |root_source: Option<&Path>| -> Option<ValidatedResult<LoadedRawApps>> {
+        collect_sources_and_switch_to_app_root(calling_working_dir, root_source).map(
+            |collected_sources| {
+                collected_sources.and_then(|collected_sources| {
+                    validate_manifest_versions(&collected_sources.sources).and_then(|()| {
+                        collected_sources
+                            .sources
+                            .into_iter()
+                            .map(|source| {
+                                ValidatedResult::from_result(
+                                    app_raw::ApplicationWithSource::from_yaml_file(&source),
+                                )
+                            })
+                            .collect::<ValidatedResult<Vec<_>>>()
+                            .map(|raw_apps| LoadedRawApps {
+                                app_root_dir: collected_sources.app_root_dir,
+                                root_manifest: collected_sources.root_manifest,
+                                calling_working_dir: collected_sources.calling_working_dir,
+                                raw_apps,
+                            })
+                    })
                 })
-            })
-        })
-    }
+            },
+        )
+    };
 
     match source_mode {
         ApplicationSourceMode::Automatic => load(None),
@@ -1032,15 +1453,16 @@ fn load_raw_apps(source_mode: ApplicationSourceMode) -> Option<ValidatedResult<L
 
 struct CollectedSources {
     app_root_dir: PathBuf,
+    root_manifest: PathBuf,
     calling_working_dir: PathBuf,
     sources: BTreeSet<PathBuf>,
 }
 
 fn collect_sources_and_switch_to_app_root(
+    calling_working_dir: &Path,
     root_manifest: Option<&Path>,
 ) -> Option<ValidatedResult<CollectedSources>> {
-    let calling_working_dir = fs::current_dir_lexical().unwrap();
-    collect_sources_from(&calling_working_dir, root_manifest).map(|collected_sources| {
+    collect_sources_from(calling_working_dir, root_manifest).map(|collected_sources| {
         collected_sources.inspect(|collected_sources| {
             std::env::set_current_dir(&collected_sources.app_root_dir)
                 .expect("Failed to set current dir for config parent");
@@ -1057,7 +1479,7 @@ fn collect_sources_from(
 
     fn collect_by_main_source(
         source: &Path,
-    ) -> Option<ValidatedResult<(BTreeSet<PathBuf>, PathBuf)>> {
+    ) -> Option<ValidatedResult<(BTreeSet<PathBuf>, PathBuf, PathBuf)>> {
         let source_dir =
             fs::parent_or_err(source).expect("Failed to get parent dir for config parent");
 
@@ -1066,6 +1488,7 @@ fn collect_sources_from(
             Some(ValidatedResult::Ok((
                 BTreeSet::from([source.to_path_buf()]),
                 source_dir.to_path_buf(),
+                source.to_path_buf(),
             )))
         } else {
             Some(
@@ -1074,7 +1497,11 @@ fn collect_sources_from(
                 ))
                 .map(|mut sources| {
                     sources.insert(0, source.to_path_buf());
-                    (sources.into_iter().collect(), source_dir.to_path_buf())
+                    (
+                        sources.into_iter().collect(),
+                        source_dir.to_path_buf(),
+                        source.to_path_buf(),
+                    )
                 }),
             )
         }
@@ -1112,6 +1539,7 @@ fn collect_sources_from(
             })
             .map(|sources_and_root_dir| CollectedSources {
                 app_root_dir: sources_and_root_dir.1,
+                root_manifest: sources_and_root_dir.2,
                 calling_working_dir: calling_working_dir.to_path_buf(),
                 sources: sources_and_root_dir.0,
             })
@@ -1168,6 +1596,366 @@ mod tests {
     use super::ApplicationContext;
     use crate::model::app::{Application, ApplicationSourceMode, ResolvedLocalServer};
     use test_r::test;
+
+    #[test]
+    fn package_selection_is_manifest_only() {
+        use crate::model::app_raw::Application;
+
+        let pin = format!(
+            "source: tools.tar, version: 1.0.0, digest: sha256:{}",
+            "a".repeat(64)
+        );
+        for entry in [format!("{{{pin}}}"), "{path: ../tools}".into()] {
+            let manifest = format!("packages: {{tools: {entry}}}");
+            assert!(
+                Application::from_yaml_str(&manifest).is_ok_and(|app| app.packages.len() == 1),
+                "{manifest}"
+            );
+        }
+        for entry in [
+            format!("{{{pin}, path: ../tools}}"),
+            format!("{{{pin}, tool: echo}}"),
+            "{path: ../tools, digest: invalid}".into(),
+        ] {
+            let manifest = format!("packages: {{tools: {entry}}}");
+            assert!(Application::from_yaml_str(&manifest).is_err(), "{manifest}");
+        }
+    }
+
+    #[test]
+    async fn package_selection_reports_conflicting_and_unknown_tools() {
+        use crate::model::app_raw::ApplicationWithSource;
+        use golem_package::*;
+        use std::collections::BTreeMap;
+        use std::fs;
+
+        let app = tempfile::tempdir().unwrap();
+        let unpack = app.path().join("unpack");
+        let mut pins = Pins::new();
+        for (name, tools) in [
+            ("first", vec!["shared", "other"]),
+            ("second", vec!["shared"]),
+        ] {
+            let mut blobs = BTreeMap::new();
+            let wasm = add_blob(&mut blobs, WASM, vec![0]).digest;
+            let spec = PackageConfig {
+                application: name.into(),
+                package: PackageIdentity {
+                    name: name.into(),
+                    version: "1.0.0".into(),
+                    calls: Default::default(),
+                },
+                components: BTreeMap::from([(
+                    format!("{name}:tool").parse().unwrap(),
+                    PackageComponent {
+                        wasm,
+                        metadata:
+                            golem_common::model::agent::extraction::ExtractedComponentMetadata {
+                                agent_types: vec![],
+                                tools: vec![],
+                                tool_middlewares: vec![],
+                            },
+                        config_schema: Default::default(),
+                        provision: Default::default(),
+                        agents: BTreeMap::new(),
+                        tools: tools
+                            .into_iter()
+                            .map(|tool| (tool.parse().unwrap(), PackageProvision::default()))
+                            .collect(),
+                        tool_middlewares: BTreeMap::new(),
+                    },
+                )]),
+            };
+            let (digest, bytes) = pack(&spec, &blobs).unwrap();
+            let source = format!("{name}.tar");
+            fs::write(app.path().join(&source), bytes).unwrap();
+            pins.insert(
+                name.to_owned(),
+                FilePin {
+                    source,
+                    version: "1.0.0".into(),
+                    digest,
+                },
+            );
+        }
+        let mut effects = crate::package::LocalEffects {
+            app_root: app.path(),
+            cache_root: app.path().join("cache"),
+        };
+        let mut expected = BTreeMap::new();
+        for (first, fragments) in [
+            ("shared", ["shared", "first", "second"]),
+            ("missing", ["missing", "shared", "other"]),
+        ] {
+            expected.insert(
+                "first".into(),
+                vec![ToolSelection {
+                    published: Some(first.parse().unwrap()),
+                    local: first.parse().unwrap(),
+                }],
+            );
+            let unpack = app.path().join(first);
+            let error = expand(&pins, &pins, &expected, &unpack, &mut effects)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                fragments.iter().all(|fragment| error.contains(fragment)),
+                "{error}"
+            );
+        }
+        expected.insert(
+            "first".into(),
+            vec![ToolSelection {
+                published: Some("other".parse().unwrap()),
+                local: "other".parse().unwrap(),
+            }],
+        );
+        let expanded = expand(&pins, &pins, &expected, &unpack, &mut effects)
+            .await
+            .unwrap();
+        let manifest = ApplicationWithSource::from_yaml_string(
+            app.path().join("local.yaml"),
+            "tools: {shared: {}}",
+        )
+        .unwrap();
+        let error = super::check_package_tool_collisions(
+            std::slice::from_ref(&manifest),
+            &expanded.declarations,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            ["shared", "second", "local.yaml"]
+                .iter()
+                .all(|fragment| error.contains(fragment)),
+            "{error}"
+        );
+        expected.insert(
+            "second".into(),
+            vec![ToolSelection {
+                published: None,
+                local: "local-shared".parse().unwrap(),
+            }],
+        );
+        let expanded = expand(
+            &pins,
+            &pins,
+            &expected,
+            &app.path().join("renamed"),
+            &mut effects,
+        )
+        .await
+        .unwrap();
+        super::check_package_tool_collisions(&[manifest], &expanded.declarations).unwrap();
+        assert_eq!(
+            expanded.declarations.tool_package("local-shared"),
+            Some("second")
+        );
+        assert_eq!(expanded.declarations.tool_package("shared"), None);
+    }
+
+    #[test]
+    fn agent_package_selector_requires_the_published_type_in_that_package() {
+        use super::{AgentTypeName, BTreeMap, app_raw, validate_agent_package_selectors};
+
+        let packages = BTreeMap::from([(AgentTypeName("SupportCall".into()), "support".into())]);
+        for (agent, package, valid) in [
+            ("SupportCall", "support", true),
+            ("SupportCall", "unknown", false),
+            ("RenamedSupport", "support", false),
+        ] {
+            let app = app_raw::ApplicationWithSource {
+                source: "golem.yaml".into(),
+                application: app_raw::Application::from_yaml_str(&format!(
+                    "agents:\n  {agent}:\n    package: {package}\n"
+                ))
+                .unwrap(),
+                development_root: None,
+            };
+            let result = validate_agent_package_selectors(&[app], &packages);
+            if valid {
+                result.unwrap();
+            } else {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains(agent) && error.contains(package), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    async fn installed_declarations_resolve_like_local_declarations() {
+        use crate::model::app::ComponentPresetSelector;
+        use crate::model::app_raw::ApplicationWithSource;
+        use golem_common::model::agent::{AgentMode, Snapshotting};
+        use golem_common::schema::agent::{
+            AgentConstructorSchema, AgentTypeKind, AgentTypeSchema, InputSchema,
+        };
+        use golem_package::*;
+        use serde_json::json;
+        use std::collections::{BTreeMap, BTreeSet};
+        use std::fs;
+
+        let app = tempfile::tempdir().unwrap();
+        let unpack = app.path().join("unpack");
+        let mut blobs = BTreeMap::new();
+        let wasm = add_blob(&mut blobs, WASM, vec![0]).digest;
+        let file = add_blob(
+            &mut blobs,
+            INITIAL_FILES,
+            write_tar(&BTreeMap::from([("00000000".into(), b"sample")])).unwrap(),
+        )
+        .digest;
+        let component_name = "sample:shared".parse().unwrap();
+        let agent_name: super::AgentTypeName = "SampleAgent".parse().unwrap();
+        let tool_name = "example".parse().unwrap();
+        let middleware_name = "policy".parse().unwrap();
+        let spec = PackageConfig {
+            application: "publisher".into(),
+            package: PackageIdentity { name: "sample".into(), version: "1.0.0".into(), calls: BTreeSet::new() },
+            components: BTreeMap::from([(component_name, PackageComponent {
+                wasm: wasm.clone(),
+                metadata: golem_common::model::agent::extraction::ExtractedComponentMetadata {
+                    agent_types: vec![AgentTypeSchema {
+                        kind: AgentTypeKind::Regular,
+                        type_name: agent_name.clone(),
+                        description: String::new(),
+                        source_language: "rust".into(),
+                        schema: golem_common::schema::SchemaGraph::empty(),
+                        constructor: AgentConstructorSchema {
+                            name: None,
+                            description: String::new(),
+                            prompt_hint: None,
+                            input_schema: InputSchema::parameters(vec![]),
+                        },
+                        methods: vec![],
+                        dependencies: vec![],
+                        mode: AgentMode::Ephemeral,
+                        serial: true,
+                        http_mount: None,
+                        snapshotting: Snapshotting::Disabled(golem_schema::Empty {}),
+                        config: vec![],
+                        a2a: None,
+                    }],
+                    tools: vec![],
+                    tool_middlewares: vec![],
+                },
+                config_schema: Default::default(),
+                provision: PackageProvision {
+                    env: BTreeMap::from([("FROM_COMPONENT".into(), "default".into())]),
+                    files: Some(PackageInitialFiles {
+                        layer: file.clone(),
+                        entries: BTreeMap::from([("00000000".into(), PackageInitialFile {
+                            target: serde_json::from_value(json!("/hello.txt")).unwrap(),
+                            permissions: golem_common::model::component::AgentFilePermissions::ReadOnly,
+                        })]),
+                    }),
+                    ..Default::default()
+                },
+                agents: BTreeMap::from([(agent_name, PackageProvision { config: json!({"agentValue": 7}), ..Default::default() })]),
+                tools: BTreeMap::from([(tool_name, PackageProvision { config: json!({"toolValue": true}), ..Default::default() })]),
+                tool_middlewares: BTreeMap::from([(middleware_name, PackageProvision { config: json!({"middlewareValue": "strict"}), ..Default::default() })]),
+            })]),
+        };
+        let (digest, bytes) = pack(&spec, &blobs).unwrap();
+        fs::write(app.path().join("sample.tar"), bytes).unwrap();
+        let pins = Pins::from([(
+            "sample".into(),
+            FilePin {
+                source: "sample.tar".into(),
+                version: "1.0.0".into(),
+                digest,
+            },
+        )]);
+        let mut effects = crate::package::LocalEffects {
+            app_root: app.path(),
+            cache_root: app.path().join("cache"),
+        };
+        let expanded = expand(&pins, &pins, &BTreeMap::new(), &unpack, &mut effects)
+            .await
+            .unwrap();
+        let installed = super::package_manifest(&unpack, &expanded.declarations).unwrap();
+        let local_source = unpack.join("golem.yaml");
+        fs::write(
+            &local_source,
+            format!(
+                r#"
+components:
+  sample:shared:
+    componentWasm: sample/wasm/{}
+    env: {{ FROM_COMPONENT: default }}
+    files:
+      - sourcePath: sample/initial-files/{}/00000000
+        targetPath: /hello.txt
+agents:
+  SampleAgent:
+    config: {{ agentValue: 7 }}
+tools:
+  example:
+    component: sample:shared
+    config: {{ toolValue: true }}
+  middleware:
+    policy:
+      component: sample:shared
+      config: {{ middlewareValue: strict }}
+"#,
+                &wasm[7..],
+                &file[7..]
+            ),
+        )
+        .unwrap();
+        let local = ApplicationWithSource::from_yaml_file(&local_source).unwrap();
+        let root = app.path().join("golem.yaml");
+        fs::write(
+            &root,
+            "app: installer\nenvironments:\n  local: { server: local }\n",
+        )
+        .unwrap();
+        let resolve = |declarations| {
+            let apps = vec![
+                ApplicationWithSource::from_yaml_file(&root).unwrap(),
+                declarations,
+            ];
+            let (preload, _, errors) = Application::preload_from_raw_apps(&apps).into_product();
+            assert!(errors.is_empty(), "{errors:?}");
+            let preload = preload.unwrap();
+            let (app, _, errors) = Application::from_raw_apps(
+                app.path().into(),
+                preload.application_name,
+                preload.environments,
+                preload.local_server,
+                ComponentPresetSelector {
+                    environment: "local".parse().unwrap(),
+                    presets: vec![],
+                },
+                apps,
+            )
+            .into_product();
+            assert!(errors.is_empty(), "{errors:?}");
+            app.unwrap()
+        };
+        let installed = resolve(installed);
+        let local = resolve(local);
+        let component_name: golem_common::model::component::ComponentName =
+            "sample:shared".parse().unwrap();
+        let agent_name: golem_common::model::agent::AgentTypeName = "SampleAgent".parse().unwrap();
+        let snapshot = |app: Application| {
+            let component = app.component(&component_name);
+            let agents = app
+                .resolve_agents(&BTreeMap::from([(
+                    agent_name.clone(),
+                    component_name.clone(),
+                )]))
+                .unwrap();
+            json!({
+                "wasm": component.wasm(), "env": component.env(), "files": component.files(),
+                "agent": agents.agent(&agent_name).unwrap().config(),
+                "tools": app.tool_declarations().iter().map(|(name, decl)| (name, &decl.value)).collect::<BTreeMap<_, _>>(),
+                "middleware": app.tool_middleware_declarations().iter().map(|(name, decl)| (name, &decl.value)).collect::<BTreeMap<_, _>>(),
+            })
+        };
+        assert_eq!(snapshot(installed), snapshot(local));
+    }
 
     #[test]
     fn automatic_manifest_upgrade_applies_before_load_without_changing_cwd() {

@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::durable_host::replay_state::InvocationOverlap;
 use crate::durable_host::tool::operation::{OwnerFailureWinner, OwnerToolOperations};
 use crate::filesystem::sandbox::{SandboxFilesystem, SandboxFilesystemAdapter};
 use crate::filesystem_snapshot::AgentSnapshots;
@@ -20,7 +21,7 @@ use crate::services::agent_filesystem::{
     CaptureError, CaptureOutcome, DeleteFailure, InitialFilesCheck, LimitTransition,
     ResidentFilesystem, ResidentFilesystemActivity, SealedFilesystem, TreeMark, WholeCapture,
     capture, capture_whole, check_initial_files, drain_sealed_filesystem, filesystem_activity,
-    seal, set_limits,
+    resident_generation_handle, seal, set_limits,
 };
 use crate::services::agent_filesystem_snapshots::Confirm;
 use crate::services::golem_config::SnapshotPolicy;
@@ -33,48 +34,53 @@ use crate::services::{
     HasActiveAgents, HasAgentFilesystemSnapshots, HasConfig, HasExtraDeps, HasOplog,
     HasOplogService, HasShardService, HasWorker,
 };
+use crate::worker::external_reads::EndResidencyOnDrop;
 use crate::worker::filesystem_snapshots::{
     ConfirmedFilesystemSnapshot, PeriodicFailure, PeriodicResult, PeriodicSnapshotHost,
     SnapshotSlot, UpdateSnapshot, UpdateSnapshotHost, confirm_by, periodic_snapshot,
     update_snapshot,
 };
+use crate::worker::instance::PrimaryStore;
 use crate::worker::interrupt::Interrupts;
 use crate::worker::invocation::{
     InvokeResult, LoweredInvocation, invocation_uses_streams, invoke_live_observed_and_traced,
     invoke_observed_and_traced, lower_invocation,
 };
 use crate::worker::monthly_limits::ExecutionWindow;
+use crate::worker::resident_queue::ResidentQueue;
 use crate::worker::status_checkpointer;
 use crate::worker::{
     CreateWorkerInstanceError, FinalWorkerState, HydratedInvocation, InvocationFailureDecision,
     PendingLiveInvocationDisposition, PendingWorkerInterrupt, PreparedAgent,
     QueuedWorkerInvocation, RetryDecision, RunningAgent, RunningAgentRuntime, RunningWorker,
-    UnloadReason, UnloadRequest, Worker, WorkerCommand, WorkerDeletionHook, WorkerTrace,
+    StartupFailure, UnloadReason, UnloadRequest, Worker, WorkerCommand, WorkerDeletionHook,
+    WorkerTrace,
 };
-use crate::workerctx::{PublicWorkerIo, UpdateManagement, WorkerCtx};
+use crate::workerctx::{
+    PreparedInstance, PublicWorkerIo, ResultRecordedAt, UpdateManagement, WorkerCtx,
+};
 use async_lock::Mutex;
 use futures::FutureExt;
 use futures::channel::oneshot::{self, Sender};
 use futures::future::{BoxFuture, Shared};
-use golem_common::model::agent::{AgentMode, OwnerKind, ParsedAgentId};
-use golem_common::model::component::{CanonicalFilePath, ComponentRevision};
-use golem_common::model::filesystem::{FileByteSelection, FileReadError};
+use golem_common::model::InterruptKind;
+use golem_common::model::agent::{AgentMode, OwnerKind, ParsedAgentKey};
+use golem_common::model::component::ComponentRevision;
 use golem_common::model::oplog::{
     AgentError, EphemeralCannotSuspendError, EphemeralFuelExhaustedError, FilesystemSnapshotName,
     OplogEntry,
 };
 use golem_common::model::{
     AgentId, AgentInvocation, AgentInvocationKind, AgentInvocationOutput, AgentInvocationResult,
-    IdempotencyKey, OwnedAgentId,
+    OwnedAgentId,
 };
 use golem_common::model::{
     AgentStatus, AgentStatusRecord, OplogIndex, PendingInvocationRef, Timestamp,
     invocation_context::{AttributeValue, InvocationContextStack, SpanId},
 };
 use golem_common::retries::get_delay;
-use golem_service_base::error::worker_executor::{InterruptKind, WorkerExecutorError};
-use golem_service_base::model::FileReadResponse;
-use golem_service_base::model::GetFileSystemNodeResult;
+use golem_service_base::error::worker_executor::WorkerExecutorError;
+use uuid::Uuid;
 
 use golem_common::model::agent::structural_format::format_structural_typed;
 use golem_common::related_span;
@@ -90,8 +96,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::task::JoinHandle;
 use tracing::{Instrument, Level, debug, error, span, warn};
-use uuid::Uuid;
-use wasmtime::Store;
+
 use wasmtime::component::Instance;
 
 /// Span for one bounded phase of a worker's lifecycle.
@@ -113,15 +118,21 @@ macro_rules! agent_phase_span {
     };
 }
 
+mod admission;
+mod busy_period;
 mod commands;
 mod inner;
 mod invocation;
 mod permits;
 mod snapshots;
 mod startup;
+use invocation::BusyInvocation;
+pub use invocation::RecoveredInvocation;
 pub use startup::{EphemeralStart, ephemeral_inspection_may_start, ephemeral_start_decision};
 mod unload;
 
+use admission::{Admission, AdmissionPolicy, Occupancy};
+use busy_period::BusyPeriod;
 use commands::apply_delayed_retry_commands_after_unload;
 use commands::coalesce_delayed_retry_prefix;
 use commands::coalesce_filesystem_limit_update;
@@ -166,7 +177,7 @@ use unload::unload_sealed_agent_ownership;
 /// Context of a running worker's invocation loop
 pub struct InvocationLoop<Ctx: WorkerCtx> {
     pub receiver: UnboundedReceiver<WorkerCommand>,
-    pub active: Arc<tokio::sync::RwLock<VecDeque<QueuedWorkerInvocation>>>,
+    pub active: Arc<tokio::sync::RwLock<ResidentQueue>>,
     pub owned_agent_id: OwnedAgentId,
     pub parent: Arc<Worker<Ctx>>, // parent must not be dropped until the invocation_loop is running
     pub waiting_for_command: Arc<AtomicBool>,
@@ -204,7 +215,7 @@ enum CreateInstanceResult<Ctx: WorkerCtx> {
     Created {
         agent: Box<PreparedAgent<RunningAgentRuntime<Ctx>>>,
         window: ExecutionWindow,
-        recovery_decision: Option<RetryDecision>,
+        prepared_instance: PreparedInstance,
     },
     /// Instance creation was interrupted by a recoverable condition, such as fuel or filesystem
     /// quota exhaustion. The worker metadata remains valid and queued work must be preserved.
@@ -348,7 +359,7 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
     /// - Suspending the worker
     /// - Process the retry decision
     pub async fn run(&mut self) {
-        let agent_id = self.owned_agent_id.agent_id.clone();
+        let agent_id = self.owned_agent_id.agent_id;
         let mut deferred_wakeups = VecDeque::new();
         let worker = Arc::downgrade(&self.parent);
         let _filesystem_limit_registration = self
@@ -374,11 +385,7 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
 
         let mut retry_was_live = false;
         'outer: loop {
-            self.parent
-                .queue
-                .write()
-                .await
-                .retain(|invocation| !invocation.is_abandoned());
+            self.parent.queue.write().await.prune_abandoned();
             self.release_terminal_interrupt().await;
             // ADMISSION: gates the start of a generation, so
             // fencing refuses new generations and never interrupts a running one.
@@ -423,7 +430,7 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                     break;
                 }
                 let parent = self.parent.clone();
-                let permit_agent_id = self.owned_agent_id.agent_id().clone();
+                let permit_agent_id = self.owned_agent_id.agent_id();
                 let permit = parent
                     .registered_concurrent_account
                     .acquire(permit_agent_id)
@@ -500,13 +507,13 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                 .permit_state
                 .take_permit()
                 .expect("startup must hold a concurrent-agent permit");
-            let (mut prepared, window, recovery_decision) = match self.create_instance(permit).await
+            let (mut prepared, window, prepared_instance) = match self.create_instance(permit).await
             {
                 CreateInstanceResult::Created {
                     agent,
                     window,
-                    recovery_decision,
-                } => (*agent, window, recovery_decision),
+                    prepared_instance,
+                } => (*agent, window, prepared_instance),
                 CreateInstanceResult::ReacquireMemory => {
                     if let Some(interrupt) = self.pending_interrupt().await {
                         match self
@@ -520,7 +527,7 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                     let pending_startup_attempt = self.parent.pending_startup_attempt();
                     if let Err(error) = Worker::restart_with_memory_admission(
                         self.parent.clone(),
-                        true,
+                        crate::worker::StopOrigin::InvocationLoop,
                         None,
                         self.oom_retry_count,
                         pending_startup_attempt,
@@ -618,7 +625,10 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                 *self.filesystem_activity.lock().unwrap() =
                     Some(filesystem_activity(&agent.filesystem));
             }
-            let mut final_decision = recovery_decision;
+            let (mut recovered, mut final_decision) = match prepared_instance {
+                PreparedInstance::Ready(recovered) => (recovered, None),
+                PreparedInstance::Retry(decision) => (Vec::new(), Some(decision)),
+            };
             let mut recovery_failure = None;
             let mut cleanup_failure = None;
             let mut final_interrupt = None;
@@ -656,10 +666,42 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                 let PreparedAgent::Resident(mut agent) = prepared else {
                     unreachable!("aborted preparation must retain its retry decision");
                 };
+                let overlap = match &self.parent.parsed_agent_id {
+                    None => InvocationOverlap::of_agent_type(None),
+                    Some(agent_id) => InvocationOverlap::of_agent_type(
+                        agent
+                            .runtime
+                            .store
+                            .lock()
+                            .await
+                            .data()
+                            .component_metadata()
+                            .metadata
+                            .find_agent_type_by_name_ref(&agent_id.agent_type),
+                    ),
+                };
+                let admission_policy = AdmissionPolicy::new(
+                    self.parent
+                        .config()
+                        .limits
+                        .max_running_invocations_per_agent,
+                    overlap,
+                );
                 'resident: loop {
                     if !self.active.read().await.is_empty() {
                         Self::defer_wakeup(&mut deferred_wakeups, WorkerCommand::WorkAvailable);
                     }
+                    let last_state_change = match self.parent.snapshot_policy() {
+                        SnapshotPolicy::Periodic { .. } => agent
+                            .runtime
+                            .store
+                            .lock()
+                            .await
+                            .data()
+                            .durable_ctx()
+                            .last_state_change(),
+                        SnapshotPolicy::EveryNInvocation { .. } | SnapshotPolicy::Disabled => None,
+                    };
                     let mut inner_loop = InnerInvocationLoop {
                         start_attempt: self.start_attempt,
                         receiver: &mut self.receiver,
@@ -673,16 +715,27 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                         filesystem: &agent.filesystem,
                         filesystem_snapshot_slot: &self.filesystem_snapshot_slot,
                         last_periodic_attempt: &mut self.last_periodic_attempt,
+                        last_state_change,
                         invocations_since_snapshot: 0,
                         idle_snapshot_task: None,
-                        filesystem_turn_used: false,
+                        admission_policy,
+                        busy: BusyPeriod::recovered(
+                            recovered
+                                .drain(..)
+                                .map(|recovered| {
+                                    BusyInvocation::recovered(self.parent.clone(), recovered)
+                                })
+                                .collect(),
+                        ),
                         permit_state: &mut self.permit_state,
                         idle_since_millis: self.idle_since_millis.clone(),
                         worker_trace: self.worker_trace.clone(),
                         deferred_wakeups: &mut deferred_wakeups,
                     };
 
-                    let result = inner_loop.run().await;
+                    // Separate the resident loop's layout from the outer lifecycle future.
+                    // This allocation is per resident turn, not per invocation.
+                    let result = Box::pin(inner_loop.run()).await;
                     if let Some(update) = result.filesystem_limit_update {
                         let RunningAgent {
                             runtime,
@@ -1102,12 +1155,7 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                                     let decision = interrupt.retry_decision();
                                     debug!(%agent_id, ?decision, "Invocation queue loop interrupted during delayed retry");
                                     if !matches!(kind, InterruptKind::Restart) {
-                                        let current_idempotency_key = self
-                                            .parent
-                                            .get_last_known_status()
-                                            .await
-                                            .current_idempotency_key
-                                            .clone();
+                                        let status = self.parent.get_last_known_status().await;
                                         let recorded = match kind {
                                             InterruptKind::EntityCancellation => unreachable!("entity cancellation cannot interrupt the owner"),
                                             InterruptKind::Suspend(_) => {
@@ -1127,7 +1175,7 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                                             break 'outer;
                                         }
                                         if matches!(kind, InterruptKind::Interrupt(_))
-                                            && let Some(key) = current_idempotency_key
+                                            && let Some(key) = status.running.executing().next().map(|running| *running.key())
                                         {
                                             self.parent
                                                 .store_invocation_failure(
@@ -1135,11 +1183,25 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                                                     &TrapType::Interrupt(kind),
                                                 )
                                                 .await;
-                                            self.parent.event_service().emit_invocation_finished(
-                                                "interrupted during retry",
-                                                &key,
-                                                retry_was_live,
-                                            );
+                                            for running in status.running.executing() {
+                                                self.parent.event_service().emit_invocation_finished(
+                                                    "interrupted during retry",
+                                                    running.key(),
+                                                    retry_was_live,
+                                                );
+                                            }
+                                        } else if matches!(kind, InterruptKind::Interrupt(_))
+                                            && let Some(settling) = status.running.settling().next().map(|running| *running.key())
+                                        {
+                                            // Like an interrupt of the running drain, this fails
+                                            // the queued invocations and keeps the recorded
+                                            // result, which is no longer the current invocation.
+                                            self.parent
+                                                .store_queued_invocation_failures(
+                                                    Some(&settling),
+                                                    &TrapType::Interrupt(kind),
+                                                )
+                                                .await;
                                         }
                                     }
                                     match decision {
@@ -1196,7 +1258,7 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                     let pending_startup_attempt = self.parent.pending_startup_attempt();
                     if let Err(error) = Worker::restart_with_memory_admission(
                         self.parent.clone(),
-                        true,
+                        crate::worker::StopOrigin::InvocationLoop,
                         delay,
                         self.oom_retry_count + 1,
                         pending_startup_attempt,
@@ -1231,22 +1293,32 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
 struct InnerInvocationLoop<'a, Ctx: WorkerCtx> {
     start_attempt: Uuid,
     receiver: &'a mut UnboundedReceiver<WorkerCommand>,
-    active: Arc<tokio::sync::RwLock<VecDeque<QueuedWorkerInvocation>>>,
+    active: Arc<tokio::sync::RwLock<ResidentQueue>>,
     owned_agent_id: OwnedAgentId,
     parent: Arc<Worker<Ctx>>, // parent must not be dropped until the invocation_loop is running
     waiting_for_command: Arc<AtomicBool>,
     interrupts: Arc<Interrupts>,
     instance: &'a Instance,
-    store: &'a Mutex<Store<Ctx>>,
+    store: &'a Mutex<PrimaryStore<Ctx>>,
     filesystem: &'a ResidentFilesystem,
     filesystem_snapshot_slot: &'a SnapshotSlot,
     /// When the last `SaveSnapshot` ended. Every `SaveSnapshot` sets it, and only the `Periodic`
     /// policy reads it: the next periodic snapshot waits a period from it, whether the last one
     /// wrote a record or not, and however long it took.
     last_periodic_attempt: &'a mut Option<Timestamp>,
+    /// The index of the `AgentInvocationFinished` entry of the last invocation of the Store that
+    /// can change the state of the agent, replayed or live, as
+    /// `DurableWorkerCtx::last_state_change` gives it. Only the `Periodic` policy sets and reads
+    /// it: a periodic snapshot is needed only when it is after the automatic snapshot record that a
+    /// start would select.
+    last_state_change: Option<OplogIndex>,
     invocations_since_snapshot: u64,
     idle_snapshot_task: Option<JoinHandle<()>>,
-    filesystem_turn_used: bool,
+    /// Which pending invocation starts next, from the running bound and the agent type's
+    /// `serial` flag in the running component revision.
+    admission_policy: AdmissionPolicy,
+    /// The invocations in flight in the busy period of an agent that is not serial.
+    busy: BusyPeriod<Ctx>,
     /// Mutable reference to the concurrent-agent permit held by the outer
     /// `InvocationLoop`. Set to `None` when entering idle (releasing the
     /// permit back to the semaphore pool) and re-acquired on wake.
@@ -1316,7 +1388,7 @@ struct Invocation<'a, Ctx: WorkerCtx> {
     owned_agent_id: OwnedAgentId,
     parent: Arc<Worker<Ctx>>, // parent must not be dropped until the invocation_loop is running
     instance: &'a Instance,
-    store: &'a mut Store<Ctx>,
+    store: &'a mut PrimaryStore<Ctx>,
     filesystem: &'a ResidentFilesystem,
     filesystem_snapshot_slot: &'a SnapshotSlot,
     uses_streams: bool,

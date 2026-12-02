@@ -19,7 +19,6 @@ use super::resource_definition_fetcher::{FetchError, ResourceDefinitionFetcher};
 use crate::config::QuotaServiceConfig;
 use crate::sharding::persistence::{ExternalRevision, NO_REVISION};
 use anyhow::anyhow;
-use chrono::Utc;
 use golem_common::model::Pod;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::quota::LeaseEpoch;
@@ -228,7 +227,7 @@ impl QuotaService {
                         pod,
                         epoch: result.epoch,
                         allocated_amount: result.allocated_amount,
-                        expires_at: result.expires_at,
+                        lease_ttl: self.lease_duration,
                         resource_limit: state.definition.limit.clone(),
                         enforcement_action: state.definition.enforcement_action,
                         total_available_amount: result.total_available_amount,
@@ -280,7 +279,7 @@ impl QuotaService {
                 pod,
                 epoch: result.new_epoch,
                 allocated_amount: result.allocated_amount,
-                expires_at: result.expires_at,
+                lease_ttl: self.lease_duration,
                 resource_limit: state.definition.limit.clone(),
                 enforcement_action: state.definition.enforcement_action,
                 total_available_amount: result.total_available_amount,
@@ -369,7 +368,7 @@ impl QuotaService {
     fn unlimited_lease(&self, pod: Pod) -> QuotaLease {
         QuotaLease::Unlimited {
             pod,
-            expires_at: Utc::now() + self.lease_duration,
+            lease_ttl: self.lease_duration,
         }
     }
 
@@ -648,6 +647,7 @@ fn state_from_store(
     Ok(QuotaState::from_persisted(
         record.definition.into_value(),
         record.remaining.into(),
+        record.deficit.into(),
         record.last_refilled_at.into(),
         record.last_refreshed_at.into(),
         pod_leases,

@@ -52,6 +52,9 @@ use golem_common::schema::{
 use tempfile::TempDir;
 use test_r::{test, test_dep};
 
+#[path = "moonbit_recovery.rs"]
+mod recovery;
+
 /// Builds the structural multimodal schema type `list<variant<…> Role::Multimodal>`
 /// from `(case_name, payload)` modalities.
 fn multimodal(cases: Vec<(&str, SchemaType)>) -> SchemaType {
@@ -115,10 +118,17 @@ impl GeneratedPackage {
     }
 
     fn test_native(&self) {
+        self.test_native_paths(&[]);
+    }
+
+    /// Runs the native tests of `paths` in the module, or of the whole module
+    /// when `paths` is empty.
+    fn test_native_paths(&self, paths: &[&str]) {
         let output = std::process::Command::new("moon")
             .arg("test")
             .arg("--target")
             .arg("native")
+            .args(paths)
             .current_dir(self.module_dir())
             .output()
             .expect("failed to run moon; is it installed?");
@@ -139,39 +149,6 @@ fn generate_without_check(agent_type: AgentTypeSchema, mode: MoonBitBridgeMode) 
         MoonBitBridgeGenerator::new_with_mode(agent_type, target_dir, true, mode).unwrap();
     generator.generate().unwrap();
     dir
-}
-
-fn generate_with_default_mode_without_check(agent_type: AgentTypeSchema) -> TempDir {
-    let dir = TempDir::new().unwrap();
-    let target_dir = Utf8Path::from_path(dir.path()).unwrap();
-    let mut generator = MoonBitBridgeGenerator::new(agent_type, target_dir, true).unwrap();
-    generator.generate().unwrap();
-    dir
-}
-
-fn generated_files(root: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
-    fn visit(
-        root: &std::path::Path,
-        current: &std::path::Path,
-        files: &mut Vec<(std::path::PathBuf, Vec<u8>)>,
-    ) {
-        for entry in std::fs::read_dir(current).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                visit(root, &path, files);
-            } else {
-                files.push((
-                    path.strip_prefix(root).unwrap().to_path_buf(),
-                    std::fs::read(&path).unwrap(),
-                ));
-            }
-        }
-    }
-
-    let mut files = Vec::new();
-    visit(root, root, &mut files);
-    files.sort_by(|(left, _), (right, _)| left.cmp(right));
-    files
 }
 
 fn moon_check_wasm(path: &std::path::Path) {
@@ -230,7 +207,7 @@ fn guest_streams_compile_and_run_occurrence_codecs() {
     ] {
         assert!(!source.contains(&format!("::trigger_{name}(")));
         assert!(!source.contains(&format!("::schedule_{name}(")));
-        assert!(!source.contains(&format!("::schedule_cancelable_{name}(")));
+        assert!(!source.contains(&format!("::get_{name}_invocation(")));
     }
     assert!(source.contains("::trigger_status("));
     assert!(source.contains("@agents.encode_invocation_input_async"));
@@ -279,12 +256,12 @@ test "erased schemas keep their occurrence codecs" {
     let narrow = produce_shapes_input_0_stream(async fn(writer) {
       assert_true(writer.write_one(12) is @schema.Accepted)
     })
-    assert_eq(narrow.read(), Some(12))
+    assert_eq(narrow.read(), Some(Ok(12)))
     assert_true(narrow.read() is None)
     let single = produce_shapes_input_5_stream(async fn(writer) {
       assert_true(writer.write_one("tuple") is @schema.Accepted)
     })
-    assert_eq(single.read(), Some("tuple"))
+    assert_eq(single.read(), Some(Ok("tuple")))
     assert_true(single.read() is None)
   })
 }
@@ -307,7 +284,10 @@ test "native custom streams are lazy recursive and directly forwardable" {
       assert_true(writer.write_one({ label: "root", children: [{ label: "child", children: [] }] }) is @schema.Accepted)
     })
     let inner = stream_decode_nested_input_0(stream_encode_nested_input_0(inner))
-    let item = inner.read().unwrap()
+    let item = match inner.read().unwrap() {
+      Ok(item) => item
+      Err(error) => raise error
+    }
     assert_eq(item.label, "root")
     assert_eq(item.children[0].label, "child")
     assert_true(inner.read() is None)
@@ -427,16 +407,17 @@ fn tool_node(name: &str) -> CommandNode {
         name: name.to_string(),
         aliases: vec![],
         doc: tool_doc(name),
+        http: None,
         globals: Globals::default(),
         subcommands: vec![],
         body: None,
     }
 }
 
-fn phase_eight_tool() -> Tool {
-    let recursive_id = TypeId::new("phase-eight.Recursive");
-    let outer_alias_id = TypeId::new("phase-eight.OuterAlias");
-    let inner_alias_id = TypeId::new("phase-eight.InnerAlias");
+fn schema_complete_tool() -> Tool {
+    let recursive_id = TypeId::new("schema-complete.Recursive");
+    let outer_alias_id = TypeId::new("schema-complete.OuterAlias");
+    let inner_alias_id = TypeId::new("schema-complete.InnerAlias");
     let tuple_8 = SchemaType::tuple(vec![SchemaType::string(); 8]);
     let tuple_9 = SchemaType::tuple(vec![SchemaType::string(); 9]);
 
@@ -584,6 +565,7 @@ fn phase_eight_tool() -> Tool {
     Tool {
         version: "1".into(),
         requires_filesystem: false,
+        http_mount: None,
         commands: CommandTree {
             nodes: vec![
                 root,
@@ -631,17 +613,6 @@ fn counter_agent() -> AgentTypeSchema {
 }
 
 #[test]
-fn explicit_external_mode_is_byte_identical_to_the_default() {
-    let default = generate_with_default_mode_without_check(counter_agent());
-    let explicit = generate_without_check(counter_agent(), MoonBitBridgeMode::ExternalRest);
-
-    assert_eq!(
-        generated_files(default.path()),
-        generated_files(explicit.path())
-    );
-}
-
-#[test]
 fn guest_mode_generates_wasm_rpc_project_layout() {
     let guest = generate_without_check(counter_agent(), MoonBitBridgeMode::GuestWasmRpc);
     let module = std::fs::read_to_string(guest.path().join("moon.mod")).unwrap();
@@ -675,7 +646,8 @@ fn guest_mode_generates_wasm_rpc_project_layout() {
 fn guest_tool_mode_generates_schema_complete_buildable_consumer_module() {
     let dir = TempDir::new().unwrap();
     let target = Utf8Path::from_path(dir.path()).unwrap();
-    let mut generator = MoonBitToolBridgeGenerator::new(phase_eight_tool(), target, true).unwrap();
+    let mut generator =
+        MoonBitToolBridgeGenerator::new(schema_complete_tool(), target, true).unwrap();
     generator.generate().unwrap();
 
     let module = std::fs::read_to_string(target.join("moon.mod")).unwrap();
@@ -709,9 +681,8 @@ fn guest_tool_mode_generates_schema_complete_buildable_consumer_module() {
         "body: @model.Url",
         "body: @model.Datetime",
         "body: @model.Duration",
-        "\"phase-eight.Recursive\"",
+        "\"schema-complete.Recursive\"",
         "[\"en\", \"de\"]",
-        "[\"fr\"]",
     ] {
         assert!(source.contains(expected), "missing {expected}:\n{source}");
     }
@@ -755,7 +726,7 @@ fn guest_tool_mode_generates_schema_complete_buildable_consumer_module() {
 fn guest_tool_mode_moon_checks_fixed_codec_type_name_collision() {
     let dir = TempDir::new().unwrap();
     let target = Utf8Path::from_path(dir.path()).unwrap();
-    let mut tool = phase_eight_tool();
+    let mut tool = schema_complete_tool();
     tool.commands.nodes[0].name = "codec".into();
     let mut generator = MoonBitToolBridgeGenerator::new(tool, target, true).unwrap();
     generator.generate().unwrap();
@@ -769,7 +740,7 @@ fn guest_tool_mode_moon_checks_fixed_codec_type_name_collision() {
 fn guest_tool_mode_generates_name_aware_error_decoder() {
     let dir = TempDir::new().unwrap();
     let target = Utf8Path::from_path(dir.path()).unwrap();
-    let mut tool = phase_eight_tool();
+    let mut tool = schema_complete_tool();
     let errors = &mut tool.commands.nodes[0].body.as_mut().unwrap().errors;
     errors[0].name = "first-text".into();
     errors[1].name = "restricted-text".into();
@@ -809,7 +780,7 @@ fn guest_tool_mode_generates_name_aware_error_decoder() {
 fn guest_tool_mode_marks_substring_collision_parameter_used() {
     let dir = TempDir::new().unwrap();
     let target = Utf8Path::from_path(dir.path()).unwrap();
-    let mut tool = phase_eight_tool();
+    let mut tool = schema_complete_tool();
     tool.commands.nodes[0]
         .body
         .as_mut()
@@ -994,13 +965,20 @@ fn guest_mode_emits_native_agent_client_and_exact_config_graph() {
     let source = std::fs::read_to_string(guest.path().join("client/client.mbt")).unwrap();
 
     assert!(source.contains("pub(all) struct ConfiguredCounterClient"));
-    assert!(source.contains("@rpc.AgentClient::get(\"ConfiguredCounter\", constructor_input)"));
-    assert!(source.contains("@rpc.AgentClient::new_phantom("));
-    assert!(source.contains("@rpc.AgentClient::get_phantom("));
+    assert!(source.contains("@rpc.AgentClient::upsert(\"ConfiguredCounter\", constructor_input)"));
+    assert!(source.contains(
+        "@rpc.AgentClient::create(\"ConfiguredCounter\", constructor_input, keyed~, config=agent_config, env~)"
+    ));
+    assert!(source.contains("@rpc.AgentClient::get_by_id(\"ConfiguredCounter\", agent_id)"));
+    assert!(source.contains(
+        "pub fn ConfiguredCounterClient::get_by_id(agent_id : @schema.AgentId) -> ConfiguredCounterClient raise {"
+    ));
     assert!(source.contains("pub async fn[T] ConfiguredCounterClient::scoped("));
+    assert!(source.contains("let client = ConfiguredCounterClient::upsert("));
     assert!(source.contains("scheduled_at : @systemClock.Instant"));
-    assert!(source.contains("pub fn ConfiguredCounterClient::get_agent_id("));
-    assert!(source.contains("pub fn ConfiguredCounterClient::phantom_id("));
+    assert!(source.contains(
+        "pub async fn ConfiguredCounterClient::agent_id(self : ConfiguredCounterClient) -> @schema.AgentId {"
+    ));
     assert!(source.contains("pub fn ConfiguredCounterClient::drop("));
     assert!(source.contains("self.client.invoke_and_await(\"read\", input, scope_card?).value"));
     assert!(source.contains(
@@ -1019,15 +997,21 @@ fn guest_mode_emits_native_agent_client_and_exact_config_graph() {
     let encode = read_body.find("@agents.encode_invocation_input").unwrap();
     assert!(check < encode);
     assert!(!source.contains("self.client.invoke(\"read\", input, scope_card"));
-    assert!(source.contains("let _ = self.client.invoke(\"read\", input)"));
-    assert!(
-        source.contains("let _ = self.client.schedule_invocation(scheduled_at, \"read\", input)")
-    );
-    assert!(
-        source.contains(
-            "self.client.schedule_cancelable_invocation(scheduled_at, \"read\", input).cancellation_token"
-        )
-    );
+    assert!(source.contains(
+        "pub async fn ConfiguredCounterClient::trigger_read(self : ConfiguredCounterClient, delta : Int) -> @rpc.Invocation[Int64] {"
+    ));
+    assert!(source.contains(
+        "pub async fn ConfiguredCounterClient::schedule_read(self : ConfiguredCounterClient, scheduled_at : @systemClock.Instant, delta : Int) -> @rpc.Invocation[Int64] {"
+    ));
+    assert!(source.contains(
+        "pub fn ConfiguredCounterClient::get_read_invocation(id : @rpc.InvocationId) -> @rpc.Invocation[Int64] {"
+    ));
+    assert!(source.contains("self.client.trigger(\"read\", input,"));
+    assert!(source.contains("self.client.schedule(scheduled_at, \"read\", input,"));
+    assert!(source.contains("@rpc.Invocation::get(id,"));
+    assert!(!source.contains("self.client.invoke("));
+    assert!(!source.contains("schedule_invocation"));
+    assert!(!source.contains("schedule_cancelable"));
     assert!(source.contains("@types.Signed(1L)"));
     assert!(source.contains("@types.Signed(9L)"));
     assert!(source.contains("Some(\"attempts\")"));
@@ -1115,7 +1099,7 @@ fn guest_mode_attaches_scope_cards_to_awaited_calls_only() {
   scope : @permissions.ScopeCard,
   card : @permissions.PermissionCard,
 ) -> @permissions.PermissionCard {
-  let client = @client.DelegateClient::get()
+  let client = @client.DelegateClient::upsert()
   defer client.drop()
   client.set_default_scope_card(Some(scope))
   client.set_default_scope_card_2(scope_card=scope)
@@ -1171,7 +1155,7 @@ fn guest_mode_maps_polymorphic_permission_cards_to_template_cards() {
   template : @permissions.PolymorphicPermissionCard,
   card : @permissions.PermissionCard,
 ) -> @permissions.PermissionCard? {
-  let client = @client.TemplateHolderClient::get()
+  let client = @client.TemplateHolderClient::upsert()
   defer client.drop()
   let returned = client.exchange(template, card)
   client.templates([returned])
@@ -1187,7 +1171,7 @@ fn guest_mode_maps_polymorphic_permission_cards_to_template_cards() {
   template : @permissions.PolymorphicPermissionCard,
   card : @permissions.PermissionCard,
 ) -> Unit {
-  ignore(@client.TemplateHolderClient::get().exchange(card, template))
+  ignore(@client.TemplateHolderClient::upsert().exchange(card, template))
 }
 "#,
     )
@@ -1417,7 +1401,7 @@ fn guest_mode_consumers_cannot_forge_or_serialize_permission_cards() {
     assert_rejected(
         "  \"golemcloud/golem_sdk/permissions\",\n  \"card-holder-guest-client/client\" @client,",
         r#"pub async fn pass(card : @permissions.ScopeCard) -> Unit {
-  @client.CardHolderClient::get().keep(card)
+  @client.CardHolderClient::upsert().keep(card)
 }
 "#,
         "Expr Type Mismatch",
@@ -1425,7 +1409,7 @@ fn guest_mode_consumers_cannot_forge_or_serialize_permission_cards() {
     assert_rejected(
         "  \"golemcloud/golem_sdk/permissions\",\n  \"card-holder-guest-client/client\" @client,",
         r#"pub fn attach(card : @permissions.PermissionCard) -> Unit {
-  @client.CardHolderClient::get().set_default_scope_card(Some(card))
+  @client.CardHolderClient::upsert().set_default_scope_card(Some(card))
 }
 "#,
         "Expr Type Mismatch",
@@ -1450,8 +1434,9 @@ fn guest_mode_handles_helper_wrapper_and_local_name_collisions() {
                 ],
                 None,
             ),
-            method("schedule-cancelable-drop", vec![], None),
-            method("phantom-id", vec![], Some(SchemaType::string())),
+            method("get-drop-2-invocation", vec![], None),
+            method("agent-id", vec![], Some(SchemaType::string())),
+            method("get-by-id", vec![], None),
         ],
         vec![],
         AgentMode::Durable,
@@ -1460,8 +1445,13 @@ fn guest_mode_handles_helper_wrapper_and_local_name_collisions() {
     let source = std::fs::read_to_string(guest.path().join("client/client.mbt")).unwrap();
 
     assert!(source.contains("pub async fn CollisionAgentClient::drop_2("));
-    assert!(source.contains("pub async fn CollisionAgentClient::phantom_id_2("));
-    assert!(source.contains("pub fn CollisionAgentClient::schedule_cancelable_drop_2("));
+    assert!(source.contains("pub async fn CollisionAgentClient::agent_id_2("));
+    assert!(source.contains("pub async fn CollisionAgentClient::get_by_id_2("));
+    assert!(
+        source
+            .contains("pub fn CollisionAgentClient::get_drop_2_invocation(id : @rpc.InvocationId)")
+    );
+    assert!(source.contains("pub async fn CollisionAgentClient::get_drop_2_invocation_2("));
     assert!(source.contains("client_2 : String"));
     assert!(source.contains("constructor_input_2 : String"));
     assert!(source.contains("input_2 : String"));
@@ -1558,7 +1548,7 @@ fn guest_mode_accepts_numeric_agent_type_names() {
 }
 
 #[test]
-fn ephemeral_guest_client_omits_get_and_scoped() {
+fn ephemeral_guest_client_offers_only_upsert() {
     let mut agent_type = agent(
         "EphemeralAgent",
         "moonbit",
@@ -1578,19 +1568,22 @@ fn ephemeral_guest_client_omits_get_and_scoped() {
     let guest = generate_without_check(agent_type, MoonBitBridgeMode::GuestWasmRpc);
     let source = std::fs::read_to_string(guest.path().join("client/client.mbt")).unwrap();
 
-    assert!(!source.contains("pub fn EphemeralAgentClient::get("));
-    assert!(!source.contains("pub fn[T] EphemeralAgentClient::scoped("));
-    assert!(source.contains("pub fn EphemeralAgentClient::new_phantom("));
-    assert!(!source.contains("pub fn EphemeralAgentClient::get_phantom("));
-    assert!(!source.contains("pub fn EphemeralAgentClient::get_agent_id("));
-    assert!(!source.contains("pub fn EphemeralAgentClient::phantom_id("));
-    assert!(source.contains("@rpc.AgentClient::ephemeral("));
-    assert!(source.contains("@rpc.AgentClient::ephemeral_with_config("));
+    assert!(
+        source.contains("pub fn EphemeralAgentClient::upsert() -> EphemeralAgentClient raise {")
+    );
+    assert!(source.contains("@rpc.AgentClient::upsert(\"EphemeralAgent\", constructor_input)"));
+    assert!(!source.contains("EphemeralAgentClient::create("));
+    assert!(!source.contains("EphemeralAgentClient::get_by_id("));
+    assert!(!source.contains("EphemeralAgentClient::agent_id("));
+    assert!(!source.contains("pub async fn[T] EphemeralAgentClient::scoped("));
+    assert!(!source.contains("@rpc.AgentClient::create("));
+    assert!(!source.contains("@rpc.AgentClient::get_by_id("));
     assert!(source.contains("-> @rpc.InvocationResult[Unit]"));
     assert!(source.contains("-> @rpc.InvocationResult[String]"));
-    assert!(source.contains("-> @rpc.InvocationMetadata"));
-    assert!(source.contains("-> @rpc.ScheduledInvocationReceipt"));
-    assert!(source.contains("-> @rpc.CancelableScheduledInvocationReceipt"));
+    assert!(source.contains("-> @rpc.Invocation[Unit]"));
+    assert!(source.contains("-> @rpc.Invocation[String]"));
+    assert!(!source.contains("@rpc.InvocationMetadata"));
+    assert!(!source.contains("Receipt"));
     assert!(source.contains("{ metadata: response.metadata, value: () }"));
     assert!(source.contains("let decoded ="));
     assert!(source.contains("{ metadata: response.metadata, value: decoded }"));
@@ -1619,8 +1612,9 @@ fn ephemeral_guest_methods_keep_names_of_absent_lifecycle_helpers() {
         "moonbit",
         vec![],
         vec![
-            method("get", vec![], None),
-            method("get_with_config", vec![], None),
+            method("create", vec![], None),
+            method("get-by-id", vec![], None),
+            method("agent-id", vec![], None),
             method("scoped", vec![], None),
         ],
         vec![],
@@ -1634,8 +1628,9 @@ fn ephemeral_guest_methods_keep_names_of_absent_lifecycle_helpers() {
     let guest = generate_without_check(agent_type, MoonBitBridgeMode::GuestWasmRpc);
     let source = std::fs::read_to_string(guest.path().join("client/client.mbt")).unwrap();
     let expected_methods = [
-        "pub async fn EphemeralCollisionAgentClient::get(self : EphemeralCollisionAgentClient, scope_card? : @permissions.ScopeCard)",
-        "pub async fn EphemeralCollisionAgentClient::get_with_config(self : EphemeralCollisionAgentClient, scope_card? : @permissions.ScopeCard)",
+        "pub async fn EphemeralCollisionAgentClient::create(self : EphemeralCollisionAgentClient, scope_card? : @permissions.ScopeCard)",
+        "pub async fn EphemeralCollisionAgentClient::get_by_id(self : EphemeralCollisionAgentClient, scope_card? : @permissions.ScopeCard)",
+        "pub async fn EphemeralCollisionAgentClient::agent_id(self : EphemeralCollisionAgentClient, scope_card? : @permissions.ScopeCard)",
         "pub async fn EphemeralCollisionAgentClient::scoped(self : EphemeralCollisionAgentClient, scope_card? : @permissions.ScopeCard)",
     ];
     let missing = expected_methods
@@ -1751,6 +1746,24 @@ fn guest_mode_moon_checks_result_nested_in_list() {
     );
 }
 
+#[test]
+fn native_json_clients_compile_in_both_modes() {
+    let agent = crate::bridge_gen::fixtures::json_agent("moonbit");
+    let external = GeneratedPackage::new(agent.clone());
+    external.test_native();
+    let guest = generate_without_check(agent, MoonBitBridgeMode::GuestWasmRpc);
+    moon_check_wasm(guest.path());
+}
+
+#[test]
+fn a2a_handler_clients_compile_in_both_modes() {
+    let agent = crate::bridge_gen::fixtures::a2a_handler_agent("moonbit");
+    let external = GeneratedPackage::new(agent.clone());
+    external.test_native();
+    let guest = generate_without_check(agent, MoonBitBridgeMode::GuestWasmRpc);
+    moon_check_wasm(guest.path());
+}
+
 fn uuid_agent() -> AgentTypeSchema {
     let ids = def(
         "ids",
@@ -1789,8 +1802,7 @@ fn external_uuid_agent_compiles_and_uses_the_runtime_uuid_type() {
     assert!(client.contains("primary : @runtime.Uuid"));
     assert!(client.contains("secondary : @runtime.Uuid?"));
     assert!(client.contains("all : Array[@runtime.Uuid]"));
-    assert!(client.contains("phantom : @runtime.Uuid"));
-    assert!(client.contains("@runtime.Uuid::random()"));
+    assert!(client.contains("get_by_id(agent_id : @runtime.AgentId)"));
     pkg.test_native();
 }
 
@@ -1801,7 +1813,7 @@ fn guest_uuid_agent_compiles_and_uses_the_sdk_uuid_type() {
     assert!(client.contains("owner : @schema.Uuid"));
     assert!(client.contains("id : @schema.Uuid"));
     assert!(client.contains("primary : @schema.Uuid"));
-    assert!(client.contains("phantom_id : @schema.Uuid"));
+    assert!(client.contains("get_by_id(agent_id : @schema.AgentId)"));
     assert!(client.contains("-> @schema.Uuid? {"));
     assert!(client.contains(".to_wit())"));
     assert!(client.contains("@schema.Uuid::from_wit(match "));
@@ -1847,7 +1859,7 @@ fn guest_mode_moon_checks_unstructured_text_codec() {
 }
 
 #[test]
-fn guest_mode_unstructured_text_encoder_rejects_disallowed_language() {
+fn guest_mode_unstructured_text_encoder_leaves_language_restrictions_to_the_server() {
     let media = def(
         "media",
         SchemaType::record(vec![named_field(
@@ -1869,13 +1881,8 @@ fn guest_mode_unstructured_text_encoder_rejects_disallowed_language() {
     let guest = generate_without_check(agent, MoonBitBridgeMode::GuestWasmRpc);
     std::fs::write(
         guest.path().join("client/unstructured_wbtest.mbt"),
-        r#"test "unstructured text encoder enforces language restrictions" {
-  try encode_Media({ body: Inline("bonjour", Some("fr")) }) catch {
-    CodecError(_) => ()
-    _ => fail("expected CodecError for a disallowed language")
-  } noraise {
-    _ => fail("expected CodecError for a disallowed language")
-  }
+        r#"test "unstructured text encoder leaves language restrictions to the server" {
+  ignore(encode_Media({ body: Inline("bonjour", Some("fr")) }))
 }
 "#,
     )
@@ -1992,8 +1999,8 @@ fn guest_mode_moon_checks_referenced_unstructured_codecs_with_distinct_restricti
     );
     let guest = generate_without_check(agent, MoonBitBridgeMode::GuestWasmRpc);
     let source = std::fs::read_to_string(guest.path().join("client/client.mbt")).unwrap();
-    assert!(source.contains("guest_decode_unstructured_text(fields[0], [\"en\", \"de\"])"));
-    assert!(source.contains("guest_decode_unstructured_binary(fields[1], [\"image/png\"])"));
+    assert!(source.contains("guest_decode_unstructured_text(fields[0])"));
+    assert!(source.contains("guest_decode_unstructured_binary(fields[1])"));
 
     let output = std::process::Command::new("moon")
         .arg("-C")
@@ -2414,14 +2421,28 @@ fn generates_client_surface(#[tagged_as("multi_agent_1")] pkg: &GeneratedPackage
         "pub fn Agent1::configure(server : @runtime.GolemServer, app_name : String, env_name : String, reconnect? : @runtime.ReconnectPolicy = @runtime.default_reconnect_policy) -> Unit {"
     ));
     assert!(client.contains("@runtime.configure(server, app_name, env_name, reconnect~)"));
-    assert!(client.contains("pub fn Agent1::agent_id(self : Agent1) -> @runtime.AgentId {"));
+    assert!(
+        client.contains("pub async fn Agent1::agent_id(self : Agent1) -> @runtime.AgentId raise {")
+    );
+    assert!(client.contains("@runtime.agent_id(self.resolved)"));
 
     // Durable constructors.
-    assert!(client.contains("pub async fn Agent1::get("));
-    assert!(client.contains("pub async fn Agent1::get_phantom("));
-    assert!(client.contains("pub async fn Agent1::new_phantom("));
-    assert!(client.contains("@runtime.create_agent(configuration, \"agent1\", parameters,"));
-    assert!(client.contains("@runtime.Uuid::random()"));
+    assert!(client.contains("pub fn Agent1::upsert("));
+    assert!(client.contains(
+        "@runtime.ResolvedAgent::new(configuration, \"agent1\", parameters=Some(parameters), target=None)"
+    ));
+    assert!(client.contains("pub async fn Agent1::create("));
+    assert!(client.contains("keyed? : Bool = false"));
+    assert!(client.contains("env? : Array[(String, String)] = []"));
+    assert!(client.contains(
+        "@runtime.create_agent(configuration, \"agent1\", parameters, keyed~, config=agent_config, env~)"
+    ));
+    assert!(
+        client.contains(
+            "pub async fn Agent1::get_by_id(agent_id : @runtime.AgentId) -> Agent1 raise {"
+        )
+    );
+    assert!(client.contains("@runtime.get_agent(configuration, \"agent1\", agent_id)"));
 
     // Per-method await / trigger / schedule wrappers, with the await result
     // decoded through the named-type codec.
@@ -2450,7 +2471,7 @@ fn generates_client_surface(#[tagged_as("multi_agent_1")] pkg: &GeneratedPackage
 }
 
 #[test]
-fn ephemeral_agent_omits_get_constructor() {
+fn ephemeral_agent_offers_only_upsert() {
     let pkg = GeneratedPackage::new(agent(
         "EphemeralAgent",
         "moonbit",
@@ -2462,13 +2483,13 @@ fn ephemeral_agent_omits_get_constructor() {
     let client = pkg.client_source();
 
     assert!(
-        !client.contains("pub async fn EphemeralAgent::get("),
-        "ephemeral agent must not expose a parameter-addressable get"
+        client.contains("pub fn EphemeralAgent::upsert(name : String) -> EphemeralAgent raise {")
     );
-    assert!(!client.contains("pub async fn EphemeralAgent::get_phantom("));
-    assert!(client.contains("pub async fn EphemeralAgent::new_phantom("));
-    assert!(!client.contains("pub fn EphemeralAgent::agent_id("));
+    assert!(!client.contains("EphemeralAgent::create("));
+    assert!(!client.contains("EphemeralAgent::get_by_id("));
+    assert!(!client.contains("EphemeralAgent::agent_id("));
     assert!(!client.contains("@runtime.create_agent("));
+    assert!(!client.contains("@runtime.get_agent("));
     assert!(client.contains("-> @runtime.InvocationResponse[Unit] raise"));
     assert!(client.contains("-> @runtime.InvocationReceipt raise"));
     assert!(client.contains("idempotency_key: result.idempotency_key"));
@@ -2655,32 +2676,27 @@ fn config_constructors_are_generated() {
     let pkg = GeneratedPackage::new(agent_type);
     let client = pkg.client_source();
 
-    // All three with-config variants (durable -> get_with_config too).
-    assert!(client.contains("pub async fn ConfigAgent::get_with_config("));
-    assert!(client.contains("pub async fn ConfigAgent::get_phantom_with_config("));
-    assert!(client.contains("pub async fn ConfigAgent::new_phantom_with_config("));
-    // One Option parameter per *local* config, named config_<path_snake>.
-    assert!(client.contains("config_api_key : String?"));
-    assert!(client.contains("config_max_retries : UInt?"));
-    // The secret-sourced config is not exposed.
-    assert!(!client.contains("config_secret"));
-    // phantom precedes the config overrides in get_phantom_with_config.
+    // `create` takes the constructor parameters, `keyed`, one optional label
+    // per *local* config named config_<path_snake>, and `env`. The
+    // secret-sourced config is not exposed.
     assert!(client.contains(
-        "pub async fn ConfigAgent::get_phantom_with_config(name : String, phantom : @runtime.Uuid, config_api_key : String?, config_max_retries : UInt?)"
+        "pub async fn ConfigAgent::create(name : String, keyed? : Bool = false, config_api_key? : String, config_max_retries? : UInt, env? : Array[(String, String)] = []) -> ConfigAgent raise {"
     ));
+    assert!(!client.contains("config_secret"));
+    // `upsert` takes no config overrides.
+    assert!(client.contains("pub fn ConfigAgent::upsert(name : String) -> ConfigAgent raise {"));
     // Config entries are built from Some values, preserving the original path.
     assert!(client.contains("let agent_config : Array[@runtime.AgentConfigEntry] = []"));
     assert!(client.contains("agent_config.push(@runtime.AgentConfigEntry::{ path: [\"api-key\"]"));
     assert!(client.contains(".encode_application(cfg0)"));
     assert!(client.contains("path: [\"max\", \"retries\"]"));
     assert!(client.contains("None => ()"));
-    // create_agent receives the built config array.
-    assert!(client.contains("parameters, None, agent_config)"));
-    assert!(client.contains("parameters, Some(phantom), agent_config)"));
-    // new_phantom_with_config delegates to get_phantom_with_config with a fresh id.
+    // create_agent receives the built config array, `keyed` and `env`.
     assert!(client.contains(
-        "ConfigAgent::get_phantom_with_config(name, @runtime.Uuid::random(), config_api_key, config_max_retries)"
+        "@runtime.create_agent(configuration, \"ConfigAgent\", parameters, keyed~, config=agent_config, env~)"
     ));
+    // Every create pins its ID and fingerprint without retaining the constructor.
+    assert!(client.contains("parameters=None, target=Some(response)"));
 }
 
 #[test]
@@ -2705,7 +2721,7 @@ fn reflection_corpus_drives_generated_runtime_wire_regressions() {
     let binary_expected = case("canonical/binary-mime")["expected"].to_string();
     let config_expected = case("config/canonical-entry")["expected"].to_string();
     let request_expected = format!(
-        "{{\"appName\":\"app\",\"envName\":\"env\",\"agentTypeName\":\"ConfigAgent\",\"parameters\":{{\"kind\":\"tuple\",\"value\":{{\"elements\":[]}}}},\"config\":[{config_expected},{{\"path\":[\"optional\"],\"value\":\"west\"}}]}}"
+        "{{\"parameters\":{{\"kind\":\"tuple\",\"value\":{{\"elements\":[]}}}},\"config\":[{config_expected},{{\"path\":[\"optional\"],\"value\":\"west\"}}],\"env\":{{\"REGION\":\"west\"}},\"keyed\":true}}"
     );
 
     let mut agent_type = agent(
@@ -2779,15 +2795,13 @@ fn reflection_corpus_drives_generated_runtime_wire_regressions() {
     path: ["optional"],
     value: option_codec.encode_application(option_value),
   }
-  let request = encode_create_agent_request(
-    "app",
-    "env",
-    "ConfigAgent",
+  let request = render_create_agent_request(
     TupleValue([]),
-    None,
     [entry, option_entry],
+    [("REGION", "west")],
+    true,
   )
-  assert_eq(request.stringify(), __REQUEST_EXPECTED__)
+  assert_eq(request, __REQUEST_EXPECTED__)
 }
 "#
     .replace(
@@ -2806,10 +2820,10 @@ fn reflection_corpus_drives_generated_runtime_wire_regressions() {
     pkg.test_native();
 }
 
-/// An ephemeral agent must not get a `get_with_config` (no parameter-addressable
-/// `get`), but still gets the phantom config variants.
+/// An ephemeral agent gets only `upsert`, so its local config declarations
+/// produce no override parameters.
 #[test]
-fn ephemeral_config_constructors_omit_get_with_config() {
+fn ephemeral_config_agent_offers_only_upsert() {
     let mut agent_type = agent(
         "EphemeralConfigAgent",
         "moonbit",
@@ -2826,9 +2840,11 @@ fn ephemeral_config_constructors_omit_get_with_config() {
     let pkg = GeneratedPackage::new(agent_type);
     let client = pkg.client_source();
 
-    assert!(!client.contains("pub async fn EphemeralConfigAgent::get_with_config("));
-    assert!(!client.contains("pub async fn EphemeralConfigAgent::get_phantom_with_config("));
-    assert!(client.contains("pub async fn EphemeralConfigAgent::new_phantom_with_config("));
+    assert!(
+        client.contains("pub fn EphemeralConfigAgent::upsert() -> EphemeralConfigAgent raise {")
+    );
+    assert!(!client.contains("EphemeralConfigAgent::create("));
+    assert!(!client.contains("config_region"));
     assert!(!client.contains("@runtime.create_agent("));
 }
 
@@ -2854,7 +2870,7 @@ fn config_param_names_are_deconflicted() {
     let pkg = GeneratedPackage::new(agent_type);
     let client = pkg.client_source();
     // The override param is bumped away from the constructor param.
-    assert!(client.contains("config_api_key_2 : String?"));
+    assert!(client.contains("config_api_key_2? : String"));
 }
 
 // --- Multimodal input / output ---------------------------------------------
@@ -2883,7 +2899,7 @@ fn constructor_multimodal_is_precomputed() {
 
     assert!(client.contains("pub(all) enum Multimodal0 {"));
     assert!(client.contains(
-        "pub async fn VisionSession::get(input : Array[Multimodal0]) -> VisionSession raise {"
+        "pub fn VisionSession::upsert(input : Array[Multimodal0]) -> VisionSession raise {"
     ));
     assert!(client.contains("let f0 = encode_Multimodal0(input)"));
 }
@@ -2985,7 +3001,7 @@ fn multimodal_enums_are_deduplicated() {
 // --- Unstructured text / binary restrictions -------------------------------
 
 #[test]
-fn unstructured_text_and_binary_restrictions_are_enforced() {
+fn unstructured_text_and_binary_decoders_leave_restrictions_to_the_server() {
     let agent_type = agent(
         "MediaAgent",
         "moonbit",
@@ -3017,13 +3033,9 @@ fn unstructured_text_and_binary_restrictions_are_enforced() {
     // Ergonomic wrapper return types.
     assert!(client.contains("-> @runtime.UnstructuredText raise {"));
     assert!(client.contains("-> @runtime.UnstructuredBinary raise {"));
-    // Decode validates against the allowed language / MIME lists.
-    assert!(client.contains(
-        "@runtime.unstructured_text_from_schema_value(\"output\", value, [\"en\", \"de\"])"
-    ));
-    assert!(client.contains(
-        "@runtime.unstructured_binary_from_schema_value(\"output\", value, [\"image/png\"])"
-    ));
+    // Decode leaves the allowed language / MIME lists to the server.
+    assert!(client.contains("@runtime.unstructured_text_from_schema_value(\"output\", value)"));
+    assert!(client.contains("@runtime.unstructured_binary_from_schema_value(\"output\", value)"));
 }
 
 #[test]
@@ -3276,8 +3288,23 @@ test "native value codec directly rejects the frozen malformed schema-value fixt
 test "text codec directly consumes frozen canonical and malformed fixtures" {
   let messages = expect_object(parse_strict_json(@fs.read_file_to_string("json-messages.json")))
   for vector in expect_array(get_field(messages, "vectors")) {
-    let canonical = expect_string(get_field(expect_object(vector), "canonical"))
+    let vector = expect_object(vector)
+    let canonical = expect_string(get_field(vector, "canonical"))
     assert_eq(parse_strict_json(canonical).stringify(), canonical)
+    if expect_string(get_field(vector, "direction")) == "server" {
+      let message = expect_object(parse_strict_json(canonical))
+      let kind = expect_string(get_field(vector, "type"))
+      validate_message_fields(message, kind)
+      if kind == "stream-end" {
+        ignore(validate_server_stream_end(message))
+      }
+      if kind == "invocationFinished" {
+        let outcome = expect_object(get_field(message, "outcome"))
+        if expect_string(get_field(outcome, "kind")) == "failure" {
+          ignore(failure_outcome(outcome))
+        }
+      }
+    }
   }
   let malformed = expect_object(parse_strict_json(@fs.read_file_to_string("malformed.json")))
   for vector in expect_array(get_field(malformed, "vectors")) {
@@ -3289,6 +3316,51 @@ test "text codec directly consumes frozen canonical and malformed fixtures" {
     }
   }
 }
+
+///|
+fn fixture_message(name : String) -> Map[String, Json] raise {
+  let messages = expect_object(parse_strict_json(@fs.read_file_to_string("json-messages.json")))
+  for vector in expect_array(get_field(messages, "vectors")) {
+    let vector = expect_object(vector)
+    if expect_string(get_field(vector, "name")) == name {
+      return expect_object(parse_strict_json(expect_string(get_field(vector, "canonical"))))
+    }
+  }
+  fail("missing vector \{name}")
+}
+
+///|
+test "agent failures surface stderr and still reject unknown members" {
+  let rejection = fixture_message("invocation-rejected-previous-invocation-failed")
+  validate_message_fields(rejection, "invocationRejected")
+  assert_eq(
+    reported_failure(rejection),
+    InvocationFailed(
+      code="previous-invocation-failed",
+      message="intentional invocation failure",
+      stderr=Some("intentional failure stderr\n"),
+    ),
+  )
+  let finished = fixture_message("invocation-finished-failure-with-stderr")
+  validate_message_fields(finished, "invocationFinished")
+  let outcome = expect_object(get_field(finished, "outcome"))
+  assert_eq(
+    failure_outcome(outcome),
+    InvocationFailed(
+      code="invocation-failed",
+      message="intentional invocation failure",
+      stderr=Some("intentional failure stderr\n"),
+    ),
+  )
+  let without_stderr = expect_object(get_field(fixture_message("invocation-finished-failure"), "outcome"))
+  assert_true(failure_outcome(without_stderr) is InvocationFailed(stderr=None, ..))
+  rejection["extra"] = Json::string("x")
+  assert_true(raises(() => validate_message_fields(rejection, "invocationRejected")))
+  outcome["extra"] = Json::string("x")
+  assert_true(raises(() => ignore(failure_outcome(outcome))))
+  finished["stderr"] = Json::string("misplaced")
+  assert_true(raises(() => validate_message_fields(finished, "invocationFinished")))
+}
 "#,
     )
     .unwrap();
@@ -3298,7 +3370,6 @@ test "text codec directly consumes frozen canonical and malformed fixtures" {
 #[test]
 #[test_r::timeout("300s")]
 async fn accepted_streaming_invocation_recovers_with_takeover() {
-    use std::io::BufRead;
     let pkg = GeneratedPackage::new(agent(
         "RecoveryAgent",
         "rust",
@@ -3315,6 +3386,8 @@ async fn accepted_streaming_invocation_recovers_with_takeover() {
     const STABLE: &str = "5000";
     for (mode, expected_error, reconnect, stable) in [
         ("success", "", window, STABLE),
+        ("success-id", "", window, STABLE),
+        ("success-key-known", "", window, STABLE),
         ("resume-retryable", "", window, STABLE),
         ("initial", "terminal rejection", window, STABLE),
         ("other", "terminal rejection", window, STABLE),
@@ -3344,26 +3417,62 @@ async fn accepted_streaming_invocation_recovers_with_takeover() {
         ("resume-routing-miss", "", window, STABLE),
         ("accept-drop", "unreachable", "Within(800)", "400"),
         ("stable-reset", "", "Within(1000)", "300"),
+        ("input-failure-replay", "", window, STABLE),
+        ("input-eof-replay", "", window, STABLE),
+        ("input-server-failure", "", window, STABLE),
+        ("input-server-outcome-resume", "", window, STABLE),
+        ("input-queued-ready", "", window, STABLE),
+        ("queued-ready", "", window, STABLE),
+        (
+            "ready-twice",
+            "protocol-error: unexpected invocation readiness",
+            window,
+            STABLE,
+        ),
+        (
+            "ready-mismatch",
+            "attempt-conflict: acceptance attempt does not match",
+            window,
+            STABLE,
+        ),
+        ("output-failed", "typed-failure", window, STABLE),
+        ("output-cancel-race", "", window, STABLE),
+        ("output-cancel-after-resume-head", "", window, STABLE),
+        ("output-cancel-partial-packed", "", window, STABLE),
+        ("terminal-accounting", "", window, STABLE),
+        ("output-admission-cancel", "", window, STABLE),
+        ("input-prefetch-delayed", "", window, STABLE),
+        ("input-prefetch-before-attachment", "", window, STABLE),
+        (
+            "output-consumer-cancelled",
+            "consumer-cancelled",
+            window,
+            STABLE,
+        ),
     ] {
-        let mut server = std::process::Command::new("python3")
-            .arg("-u")
-            .arg(
-                workspace_root()
-                    .unwrap()
-                    .join("cli/golem-cli/tests/bridge_gen/moonbit_recovery.py"),
-            )
-            .arg(mode)
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut port = String::new();
-        std::io::BufReader::new(server.stdout.take().unwrap())
-            .read_line(&mut port)
-            .unwrap();
+        eprintln!("MoonBit recovery mode: {mode}");
+        let server = recovery::RecoveryServer::start(mode);
         std::fs::write(
             pkg.module_dir().join("runtime/recovery_wbtest.mbt"),
             include_str!("moonbit_recovery.mbt")
-                .replace("__PORT__", port.trim())
+                .replace(
+                    "parameters=Some(TupleValue([])),\n    target=None,",
+                    if mode == "success-id" {
+                        "parameters=None,\n    target=Some({ agent_id: try! AgentId::parse(\"00000000-0000-8000-8000-000000000abc\"), agent_fingerprint: \"pinned\" }),"
+                    } else {
+                        "parameters=Some(TupleValue([])),\n    target=None,"
+                    },
+                )
+                .replace(
+                    "let resolved = recovery_agent()",
+                    if mode == "success-key-known" {
+                        "let resolved = recovery_agent()\n  resolved.known_agent_id = Some(AgentId::parse(\"00000000-0000-8000-8000-000000000abc\"))"
+                    } else {
+                        "let resolved = recovery_agent()"
+                    },
+                )
+                .replace("__PORT__", &server.port.to_string())
+                .replace("__MODE__", mode)
                 .replace("__ERROR__", expected_error)
                 .replace("__RECONNECT__", reconnect)
                 .replace("__STABLE__", stable)
@@ -3378,22 +3487,17 @@ async fn accepted_streaming_invocation_recovers_with_takeover() {
                 ),
         )
         .unwrap();
-        let result = std::panic::catch_unwind(|| pkg.test_native());
-        if result.is_err() {
-            let _ = server.kill();
-        }
-        let status = server.wait().unwrap();
-        if let Err(error) = result {
-            std::panic::resume_unwind(error);
-        }
-        assert!(status.success(), "WebSocket recovery assertions failed");
+        // The runtime's own tests run with the other generated modules; each
+        // mode runs only its recovery test against its peer.
+        pkg.test_native_paths(&["runtime/recovery_wbtest.mbt"]);
+        server.finish();
     }
 }
 
-// GOL-100 requires input ownership to move into an invocation, so a stream
-// already consumed directly must not subsequently be registered as an input.
+// Input ownership moves into an invocation, so a stream already consumed
+// directly must not subsequently be registered as an input.
 #[test]
-fn provisional_consumed_stream_cannot_be_registered_as_invocation_input() {
+fn consumed_stream_cannot_be_registered_as_invocation_input() {
     let pkg = GeneratedPackage::new(agent(
         "AffineStreamAgent",
         "rust",
@@ -3407,8 +3511,7 @@ fn provisional_consumed_stream_cannot_be_registered_as_invocation_input() {
         AgentMode::Durable,
     ));
     std::fs::write(
-        pkg.module_dir()
-            .join("runtime/provisional_affine_wbtest.mbt"),
+        pkg.module_dir().join("runtime/consumed_input_wbtest.mbt"),
         r#"///|
 async test "consumed stream cannot move into an invocation" {
   let stream = AgentStream::from_next(async fn() { None })
@@ -3430,10 +3533,10 @@ async test "consumed stream cannot move into an invocation" {
     pkg.test_native();
 }
 
-// GOL-100 requires input ownership to move into an invocation, so application
-// code must not retain cancellation or drop authority after registration.
+// Input ownership moves into an invocation, so application code must not
+// retain cancellation or drop authority after registration.
 #[test]
-fn provisional_invocation_owned_stream_rejects_application_cancel_and_drop() {
+fn invocation_owned_stream_rejects_application_cancel_and_drop() {
     let pkg = GeneratedPackage::new(agent(
         "MovedStreamAgent",
         "rust",
@@ -3448,7 +3551,7 @@ fn provisional_invocation_owned_stream_rejects_application_cancel_and_drop() {
     ));
     std::fs::write(
         pkg.module_dir()
-            .join("runtime/provisional_moved_cancel_wbtest.mbt"),
+            .join("runtime/moved_input_cancel_wbtest.mbt"),
         r#"///|
 async test "invocation-owned stream rejects application cancellation" {
   let mut cancellations = 0
@@ -3563,7 +3666,7 @@ fn rich_agent() -> AgentTypeSchema {
 }
 
 #[test]
-fn external_rich_kinds_round_trip_and_check_units_and_languages() {
+fn external_rich_kinds_round_trip_check_units_and_leave_languages_to_the_server() {
     let pkg = GeneratedPackage::new(rich_agent());
     let client = pkg.client_source();
     for expected in [
@@ -3662,11 +3765,10 @@ test "quantity unit outside the schema is rejected on encode and decode" {
 }
 
 ///|
-test "text language outside the schema is rejected on encode and decode" {
+test "text language outside the schema is left to the server" {
   let codec = rich_codec()
-  assert_true(client_rejects(() => ignore(codec.encode(sample_value("kg", "fr")))))
-  let foreign = @runtime.schema_value_to_json(sample_value("kg", "fr"))
-  assert_true(client_rejects(() => ignore(codec.decode(foreign))))
+  let foreign = sample_value("kg", "fr")
+  assert_true(codec.decode(codec.encode(foreign)) == foreign)
 }
 "#
         .replace("__GRAPH__", &graph_json),
@@ -3676,7 +3778,7 @@ test "text language outside the schema is rejected on encode and decode" {
 }
 
 #[test]
-fn guest_rich_kinds_use_sdk_types_and_check_units_and_languages() {
+fn guest_rich_kinds_use_sdk_types_check_units_and_leave_restrictions_to_the_server() {
     let guest = generate_without_check(rich_agent(), MoonBitBridgeMode::GuestWasmRpc);
     let client = std::fs::read_to_string(guest.path().join("client/client.mbt")).unwrap();
     for expected in [
@@ -3748,16 +3850,9 @@ test "rich kinds round trip through the guest codec" {
 }
 
 ///|
-test "binary MIME type outside the schema is rejected on encode and decode" {
-  try encode_Rich(sample("en", image_mime="image/gif")) catch {
-    CodecError(_) => ()
-    _ => fail("expected CodecError for a disallowed MIME type")
-  } noraise {
-    _ => fail("expected CodecError for a disallowed MIME type")
-  }
-  assert_decode_rejected(
-    sample_value("kg", "en", image_mime=Some("image/gif")),
-  )
+test "binary MIME type outside the schema is left to the server" {
+  let value = sample("en", image_mime="image/gif")
+  assert_true(decode_Rich(encode_Rich(value)) == value)
 }
 
 ///|
@@ -3766,15 +3861,9 @@ test "quantity unit outside the schema is rejected on decode" {
 }
 
 ///|
-test "text language outside the schema is rejected on encode and decode" {
+test "text language outside the schema is left to the server" {
   let value = sample("fr")
-  try encode_Rich(value) catch {
-    CodecError(_) => ()
-    _ => fail("expected CodecError for a disallowed language")
-  } noraise {
-    _ => fail("expected CodecError for a disallowed language")
-  }
-  assert_decode_rejected(sample_value("kg", "fr"))
+  assert_true(decode_Rich(encode_Rich(value)) == value)
 }
 "#,
     )
@@ -3801,7 +3890,7 @@ test "text language outside the schema is rejected on encode and decode" {
 fn guest_tool_mode_moon_checks_rich_kinds() {
     let dir = TempDir::new().unwrap();
     let target = Utf8Path::from_path(dir.path()).unwrap();
-    let mut tool = phase_eight_tool();
+    let mut tool = schema_complete_tool();
     let body = tool.commands.nodes[0].body.as_mut().unwrap();
     body.positionals
         .fixed

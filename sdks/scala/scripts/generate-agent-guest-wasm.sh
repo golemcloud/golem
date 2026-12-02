@@ -145,12 +145,12 @@ for role_spec in "${roles[@]}"; do
   echo "[agent-guest] Building $role guest runtime..." >&2
   (
     cd "$wrapper_dir"
-    env -u ARGV0 rustup run stable cargo build \
+    env -u ARGV0 rustup run "$(rustup default | cut -d' ' -f1)" cargo build \
       --target wasm32-wasip2 \
       --target-dir "$target_dir" \
       --release \
       --no-default-features \
-      --features full-p3,golem,typescript-transform-runtime
+      --features full-p3,golem,typescript-transform-runtime,post-return-drain
   )
   if [[ ! -f "$out_wasm" ]]; then
     echo "[agent-guest] ERROR: build did not produce $out_wasm" >&2

@@ -1,7 +1,7 @@
 use super::*;
 use anyhow::Context as _;
+use golem_common::model::InterruptKind;
 use golem_common::model::oplog::OplogEntry;
-use golem_service_base::error::worker_executor::InterruptKind;
 use golem_worker_executor::services::HasOplog;
 use pretty_assertions::assert_eq;
 use test_r::test;
@@ -59,7 +59,7 @@ async fn monthly_stop_queued_after_reconstruction_suspends_the_pending_invocatio
         .component_dep(&context.default_environment_id, agent_counters)
         .store()
         .await?;
-    let name = agent_id!("Counter", "monthly-after-reconstruction");
+    let name = agent_key!("Counter", "monthly-after-reconstruction");
     let id = executor.start_agent(&component.id, name.clone()).await?;
     assert_eq!(
         executor
@@ -74,11 +74,7 @@ async fn monthly_stop_queued_after_reconstruction_suspends_the_pending_invocatio
             .into_typed::<u32>()?,
         1
     );
-    let worker = executor
-        .active_agent(&OwnedAgentId::new(context.default_environment_id, &id))
-        .await
-        .unwrap()
-        .primary();
+    let worker = executor.active_agent(&id.clone()).await.unwrap().primary();
     tokio::time::timeout(Duration::from_secs(10), async {
         while !worker.stop_if_idle().await {
             tokio::task::yield_now().await;
@@ -88,7 +84,7 @@ async fn monthly_stop_queued_after_reconstruction_suspends_the_pending_invocatio
     .context("idle unload")?;
     // The next invocation reconstructs the agent. The monthly stop arrives after the replay
     // has run, before the invocation loop takes queued interrupts.
-    let (reconstructed, release) = executor.gate_next_prepared_instance(&id);
+    let (reconstructed, release) = executor.gate_next_prepared_instance(&id.agent_id);
     let key = IdempotencyKey::fresh();
     let invocation = tokio::spawn({
         let executor = executor.clone();
@@ -184,9 +180,12 @@ async fn same_cached_worker_reconstructs_and_enforces_current_quota(
         .component_dep(&context.default_environment_id, agent_counters)
         .store()
         .await?;
-    let name = agent_id!("Counter", "monthly-stale-target");
+    let name = agent_key!("Counter", "monthly-stale-target");
     let id = executor.start_agent(&component.id, name.clone()).await?;
     let key = IdempotencyKey::fresh();
+    let stored_key = executor
+        .external_invocation_key(&id.agent_id, &key, "increment")
+        .await?;
     assert_eq!(
         executor
             .invoke_and_await_agent_with_key(&component, &name, &key, "increment", data_value!())
@@ -194,7 +193,7 @@ async fn same_cached_worker_reconstructs_and_enforces_current_quota(
             .into_typed::<u32>()?,
         1
     );
-    let owned = OwnedAgentId::new(context.default_environment_id, &id);
+    let owned = id.clone();
     let active = executor.production_active_agent(&owned).await.unwrap();
     let worker = active.primary();
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -209,10 +208,10 @@ async fn same_cached_worker_reconstructs_and_enforces_current_quota(
         .oplog()
         .read_exact(OplogIndex::INITIAL, original_tip.as_u64())
         .await?;
-    let original_raw = executor.stored_oplog(&id).await;
-    let (_, _, payload) = completed_invocation_payload(&original, &key)?;
+    let original_raw = executor.stored_oplog(&id.agent_id).await;
+    let (_, _, payload) = completed_invocation_payload(&original, &stored_key)?;
     let (old_replay, release_old_replay) =
-        executor.gate_next_oplog_payload_read(&id, payload.clone());
+        executor.gate_next_oplog_payload_read(&id.agent_id, payload.clone());
     worker.set_interrupting(InterruptKind::Restart).await?;
     tokio::time::timeout(Duration::from_secs(10), old_replay)
         .await
@@ -275,13 +274,14 @@ async fn same_cached_worker_reconstructs_and_enforces_current_quota(
     })
     .await
     .context("old window physical cleanup")??;
-    let old_raw = executor.stored_oplog(&id).await;
+    let old_raw = executor.stored_oplog(&id.agent_id).await;
     assert!(old_raw.len() >= original_raw.len());
     assert_eq!(&old_raw[..original_raw.len()], original_raw.as_slice());
     tokio::time::timeout(Duration::from_secs(10), old_refresh).await??;
     tokio::time::timeout(Duration::from_secs(10), restored_refresh).await??;
 
-    let (new_replay, release_new_replay) = executor.gate_next_oplog_payload_read(&id, payload);
+    let (new_replay, release_new_replay) =
+        executor.gate_next_oplog_payload_read(&id.agent_id, payload);
     let resume = tokio::spawn({
         let executor = executor.clone();
         let id = id.clone();
@@ -366,13 +366,13 @@ async fn same_cached_worker_reconstructs_and_enforces_current_quota(
             worker.oplog().current_oplog_index().await.as_u64(),
         )
         .await?;
-    let stopped_raw = executor.stored_oplog(&id).await;
+    let stopped_raw = executor.stored_oplog(&id.agent_id).await;
     assert!(stopped_raw.len() >= old_raw.len());
     assert_eq!(&stopped_raw[..old_raw.len()], old_raw.as_slice());
     assert!(
         !stopped
             .values()
-            .any(|entry| matches!(entry, OplogEntry::Jump { .. }))
+            .any(|entry| matches!(entry, OplogEntry::Revert { .. }))
     );
     assert_eq!(
         stopped
@@ -409,9 +409,9 @@ async fn same_cached_worker_reconstructs_and_enforces_current_quota(
 
 mod activation {
     use super::*;
+    use golem_common::model::InterruptKind;
     use golem_common::model::Timestamp;
     use golem_common::model::oplog::OplogEntry;
-    use golem_service_base::error::worker_executor::InterruptKind;
     use golem_worker_executor::services::HasOplog;
     use pretty_assertions::assert_eq;
     use test_r::test;
@@ -442,14 +442,18 @@ mod activation {
             deps,
             &context,
             limits,
-            Arc::new(move |config| config.resource_usage_metering = metering),
+            Arc::new(move |config| {
+                config.resource_usage_metering = metering;
+                // The stop must find the invocation in its promise wait, not suspended by it.
+                config.suspend.wait_suspend_grace = Duration::from_secs(3600);
+            }),
         )
         .await?;
         let component = executor
             .component_dep(&context.default_environment_id, agent_counters)
             .store()
             .await?;
-        let name = agent_id!("Counter", "consumed-suspend");
+        let name = agent_key!("Counter", "consumed-suspend");
         let id = executor.start_agent(&component.id, name.clone()).await?;
         assert_eq!(
             executor
@@ -458,7 +462,7 @@ mod activation {
                 .into_typed::<u32>()?,
             1
         );
-        let owned = OwnedAgentId::new(context.default_environment_id, &id);
+        let owned = id.clone();
         let active = executor.production_active_agent(&owned).await.unwrap();
         let worker = active.primary();
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -470,43 +474,40 @@ mod activation {
         assert!(worker.is_loaded().await);
         let fingerprint = worker.get_initial_worker_metadata().fingerprint;
         let key = IdempotencyKey::fresh();
-        let lane = worker.owner_execution().lane();
-        let prebody = lane.acquire_exclusive().await;
+        let stored_key = executor
+            .external_invocation_key(&id.agent_id, &key, "increment_after_promise")
+            .await?;
         // Finish scheduling before suspending so an outstanding caller or retry
         // cannot issue a startup request during teardown.
         executor
-            .invoke_agent_with_key(&component, &name, &key, "increment", data_value!())
+            .invoke_agent_with_key(
+                &component,
+                &name,
+                &key,
+                "increment_after_promise",
+                data_value!(),
+            )
             .await?;
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while lane.metadata().active_invocation_count == 0 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await?;
+        let promise = wait_for_promise_wait(&executor, &id.agent_id).await?;
         assert!(matches!(
             &*worker
                 .owner_runtime_resources()
                 .execution_status()
                 .read()
                 .unwrap(),
-            golem_worker_executor::model::ExecutionStatus::Suspended { .. }
+            golem_worker_executor::model::ExecutionStatus::Running { .. }
         ));
         let accepted = InterruptKind::Suspend(Timestamp::now_utc());
-        assert!(
-            worker.set_interrupting(accepted).await?.is_none(),
-            "Started persistence precedes Running and promises no public stop receipt"
-        );
+        let mut receipt = worker
+            .set_interrupting(accepted)
+            .await?
+            .context("a stop of a started invocation has a receipt")?;
         worker.join_accepted_stops_for_test().await?;
         assert_eq!(
             worker.selected_owner_failure_for_test().await,
             Some(ToolOwnerFailureMetadata::Lifecycle)
         );
-        drop(prebody);
-        assert_eq!(
-            worker.selected_owner_failure_for_test().await,
-            Some(ToolOwnerFailureMetadata::Lifecycle)
-        );
-        worker.join_accepted_stops_for_test().await?;
+        tokio::time::timeout(Duration::from_secs(10), receipt.recv()).await??;
         tokio::time::timeout(Duration::from_secs(10), async {
             while worker.is_loaded().await {
                 tokio::task::yield_now().await;
@@ -514,8 +515,6 @@ mod activation {
         })
         .await?;
         worker.retained_cleanup_for_test().await?;
-        // The exact internal no-Store acknowledgement is proved by the publication body
-        // matrix. Do not subscribe to a private receipt after this completed driver.
         let before_resume = worker
             .oplog()
             .read_exact(
@@ -529,17 +528,20 @@ mod activation {
             .count();
         assert_eq!(suspends_before, 1);
         assert!(matches!(
-            worker.lookup_invocation_result(&key).await,
+            worker.lookup_invocation_result(&stored_key).await?,
             golem_worker_executor::model::LookupResult::Pending
         ));
         executor.resume(&id, false).await?;
+        executor
+            .complete_promise(&context.default_environment_id, &promise, Vec::new())
+            .await?;
         let result = tokio::time::timeout(
             Duration::from_secs(10),
             executor.invoke_and_await_agent_with_key(
                 &component,
                 &name,
                 &key,
-                "increment",
+                "increment_after_promise",
                 data_value!(),
             ),
         )
@@ -563,7 +565,7 @@ mod activation {
             "one accepted stop must produce only one Suspend across reconstruction"
         );
         assert_eq!(result??.into_typed::<u32>()?, 2);
-        assert_eq!(entries.values().filter(|e| matches!(e, OplogEntry::AgentInvocationStarted { idempotency_key, .. } if idempotency_key == &key)).count(), 1);
+        assert_eq!(entries.values().filter(|e| matches!(e, OplogEntry::AgentInvocationStarted { invocation_id: idempotency_key, .. } if idempotency_key == &stored_key)).count(), 1);
         assert_eq!(
             entries
                 .values()
@@ -631,9 +633,9 @@ mod activation {
             .component_dep(&context.default_environment_id, agent_counters)
             .store()
             .await?;
-        let name = agent_id!("Counter", "frozen-interrupt-admission");
+        let name = agent_key!("Counter", "frozen-interrupt-admission");
         let id = executor.start_agent(&component.id, name.clone()).await?;
-        let owned = OwnedAgentId::new(context.default_environment_id, &id);
+        let owned = id.clone();
         let active = executor.production_active_agent(&owned).await.unwrap();
         let worker = active.primary();
         let mut events = worker.events().subscribe();
@@ -648,12 +650,13 @@ mod activation {
             .values()
             .find_map(|entry| match entry {
                 OplogEntry::PendingAgentInvocation {
-                    idempotency_key, ..
-                } => Some(idempotency_key.clone()),
+                    invocation_id: idempotency_key,
+                    ..
+                } => Some(*idempotency_key),
                 _ => None,
             })
             .context("reserved constructor invocation")?;
-        match worker.lookup_invocation_result(&constructor_key).await {
+        match worker.lookup_invocation_result(&constructor_key).await? {
             LookupResult::Complete(result) => {
                 result?;
             }
@@ -664,7 +667,7 @@ mod activation {
                             agent_id,
                             idempotency_key,
                             result,
-                        } if agent_id == &id && idempotency_key == &constructor_key => {
+                        } if agent_id == &id.agent_id && idempotency_key == &constructor_key => {
                             Some(*result.clone())
                         }
                         _ => None,
@@ -674,8 +677,13 @@ mod activation {
             result => anyhow::bail!("constructor has no successful completion: {result:?}"),
         }
         let fingerprint = worker.get_initial_worker_metadata().fingerprint;
-        let (selected, release_selected) = executor.gate_next_invocation_outcome_append(&id).await;
+        let (selected, release_selected) = executor
+            .gate_next_invocation_outcome_append(&id.agent_id)
+            .await;
         let completed_key = IdempotencyKey::fresh();
+        let stored_completed_key = executor
+            .external_invocation_key(&id.agent_id, &completed_key, "increment")
+            .await?;
         let first = tokio::spawn({
             let executor = executor.clone();
             let component = component.clone();
@@ -696,6 +704,9 @@ mod activation {
         selected.await?;
         // The selected result's terminal append keeps later work queued.
         let key = IdempotencyKey::fresh();
+        let stored_key = executor
+            .external_invocation_key(&id.agent_id, &key, "increment")
+            .await?;
         executor
             .invoke_agent_with_key(&component, &name, &key, "increment", data_value!())
             .await?;
@@ -742,7 +753,7 @@ mod activation {
                 worker.oplog().current_oplog_index().await.as_u64(),
             )
             .await?;
-        assert_eq!(blocked.values().filter(|e| matches!(e, OplogEntry::AgentInvocationStarted { idempotency_key, .. } if idempotency_key == &completed_key)).count(), 1);
+        assert_eq!(blocked.values().filter(|e| matches!(e, OplogEntry::AgentInvocationStarted { invocation_id: idempotency_key, .. } if idempotency_key == &stored_completed_key)).count(), 1);
         assert_eq!(
             blocked
                 .values()
@@ -751,8 +762,8 @@ mod activation {
             1,
             "only the constructor has finished before the selected writer append"
         );
-        assert_eq!(blocked.values().filter(|e| matches!(e, OplogEntry::PendingAgentInvocation { idempotency_key, .. } if idempotency_key == &key)).count(), 1);
-        assert_eq!(blocked.values().filter(|e| matches!(e, OplogEntry::AgentInvocationStarted { idempotency_key, .. } if idempotency_key == &key)).count(), 0);
+        assert_eq!(blocked.values().filter(|e| matches!(e, OplogEntry::PendingAgentInvocation { invocation_id: idempotency_key, .. } if idempotency_key == &stored_key)).count(), 1);
+        assert_eq!(blocked.values().filter(|e| matches!(e, OplogEntry::AgentInvocationStarted { invocation_id: idempotency_key, .. } if idempotency_key == &stored_key)).count(), 0);
         assert!(!blocked.values().any(|e| matches!(
             e,
             OplogEntry::Interrupted { .. } | OplogEntry::Suspend { .. } | OplogEntry::Error { .. }
@@ -811,8 +822,8 @@ mod activation {
             (1, 0),
             "the explicit Interrupt owns the invocation terminal"
         );
-        assert_eq!(entries.values().filter(|e| matches!(e, OplogEntry::AgentInvocationStarted { idempotency_key, .. } if idempotency_key == &key)).count(), 0);
-        assert_eq!(entries.values().filter(|e| matches!(e, OplogEntry::PendingAgentInvocation { idempotency_key, .. } if idempotency_key == &key)).count(), 1);
+        assert_eq!(entries.values().filter(|e| matches!(e, OplogEntry::AgentInvocationStarted { invocation_id: idempotency_key, .. } if idempotency_key == &stored_key)).count(), 0);
+        assert_eq!(entries.values().filter(|e| matches!(e, OplogEntry::PendingAgentInvocation { invocation_id: idempotency_key, .. } if idempotency_key == &stored_key)).count(), 1);
         assert_eq!(
             entries
                 .values()
@@ -848,9 +859,9 @@ mod activation {
                 worker.oplog().current_oplog_index().await.as_u64(),
             )
             .await?;
-        assert_eq!(recovered.values().filter(|e| matches!(e, OplogEntry::AgentInvocationStarted { idempotency_key, .. } if idempotency_key == &key)).count(), 1);
-        assert_eq!(recovered.values().filter(|e| matches!(e, OplogEntry::PendingAgentInvocation { idempotency_key, .. } if idempotency_key == &key)).count(), 1);
-        assert_eq!(recovered.values().filter(|e| matches!(e, OplogEntry::AgentInvocationStarted { idempotency_key, .. } if idempotency_key == &completed_key)).count(), 1);
+        assert_eq!(recovered.values().filter(|e| matches!(e, OplogEntry::AgentInvocationStarted { invocation_id: idempotency_key, .. } if idempotency_key == &stored_key)).count(), 1);
+        assert_eq!(recovered.values().filter(|e| matches!(e, OplogEntry::PendingAgentInvocation { invocation_id: idempotency_key, .. } if idempotency_key == &stored_key)).count(), 1);
+        assert_eq!(recovered.values().filter(|e| matches!(e, OplogEntry::AgentInvocationStarted { invocation_id: idempotency_key, .. } if idempotency_key == &stored_completed_key)).count(), 1);
         assert_eq!(
             recovered
                 .values()

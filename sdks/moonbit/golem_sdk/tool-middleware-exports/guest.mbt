@@ -29,15 +29,26 @@ pub async fn invoke_tool_middleware(
   ]?,
   stdout : @streams.ToolOutputWriter?,
   stderr : @streams.ToolOutputWriter?,
-  principal : @common0.Principal,
   wrapped : @underlying.UnderlyingTool,
   background_group : @async-core.TaskGroup[Unit],
 ) -> Result[@common.InvocationResult, @types.ToolError] {
   let underlying = @toolMiddleware.UnderlyingTool::from_wit(
     wrapped, background_group,
   )
-  @toolMiddleware.invoke_registered_tool_middleware_wire(
+  let context = @caller.InvocationContext::current()
+  defer context.end()
+  let result = @toolMiddleware.invoke_registered_tool_middleware_wire(
     middleware_name, tool_name, tool_metadata, parameters, command_path, input, stdin,
-    stdout, stderr, principal, underlying,
+    stdout, stderr, context, underlying,
   )
+  // A result that holds a stream keeps the caller for its producer.
+  context.end(
+    returned_stream=result is Ok(invocation) &&
+      (
+        invocation.stdout is Some(_) ||
+        invocation.stderr is Some(_) ||
+        (invocation.result is Some(typed) && @caller.holds_stream(typed.value))
+      ),
+  )
+  result
 }

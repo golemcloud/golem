@@ -107,7 +107,7 @@ declare module 'golem:api/oplog@1.5.0' {
   export type RetryPolicyState = {
     nodes: StateNode[];
   };
-  export type EnvironmentPluginGrantId = {
+  export type PluginInstallationId = {
     uuid: Uuid;
   };
   export type WrappedFunctionType =
@@ -131,7 +131,8 @@ declare module 'golem:api/oplog@1.5.0' {
     tag: 'write-remote'
   };
   export type PluginInstallationDescription = {
-    environmentPluginGrantId: EnvironmentPluginGrantId;
+    installationId: PluginInstallationId;
+    installationName: string;
     pluginPriority: number;
     pluginName: string;
     pluginVersion: string;
@@ -145,24 +146,7 @@ declare module 'golem:api/oplog@1.5.0' {
     path: string[];
     value: TypedSchemaValue;
   };
-  export type OwnerKind = "component-agent" | "ephemeral-external-tool" | "oplog-processor";
-  export type CreateParameters = {
-    timestamp: Datetime;
-    agentId: AgentId;
-    ownerKind: OwnerKind;
-    agentMode: AgentMode;
-    componentRevision: ComponentRevision;
-    env: [string, string][];
-    createdBy: AccountId;
-    environmentId: EnvironmentId;
-    parent?: AgentId;
-    componentSize: bigint;
-    initialTotalLinearMemorySize: bigint;
-    initialActivePlugins: PluginInstallationDescription[];
-    localAgentConfig: LocalAgentConfigEntry[];
-    originalPhantomId?: Uuid;
-    instanceId: Uuid;
-  };
+  export type OwnerKind = "component-agent" | "ephemeral-external-tool" | "oplog-processor" | "standalone-tool";
   /**
    * Identifies a durable call by its place in a call order.
    * `anchor` is the oplog index of the record that numbers the call: the agent invocation, the
@@ -275,6 +259,18 @@ declare module 'golem:api/oplog@1.5.0' {
     timestamp: Datetime;
     startIndex: OplogIndex;
   };
+  /**
+   * Parameters of a `filesystem-ordering-point` entry: the ordering point `point` of the
+   * filesystem operation anchored at the `start` at `anchor` (its effect on the agent's
+   * shared filesystem, or the delivery of its result) took place here. No file data is
+   * recorded; replay runs the ordering point at this position, so effects on the shared
+   * filesystem keep their recorded order across overlapping invocations.
+   */
+  export type FilesystemOrderingPointParameters = {
+    timestamp: Datetime;
+    anchor: OplogIndex;
+    point: bigint;
+  };
   export type LocalSpanData = {
     spanId: SpanId;
     start: Datetime;
@@ -309,28 +305,50 @@ declare module 'golem:api/oplog@1.5.0' {
     pinnedCardIds: CardId[];
     scopeCardId?: CardId;
   };
+  export type AgentInvocationReturnedParameters = {
+    timestamp: Datetime;
+    invocationId: Uuid;
+    result: TypedSchemaValue;
+    methodName?: string;
+    componentRevision: bigint;
+  };
+  export type AgentInvocationFailedParameters = {
+    timestamp: Datetime;
+    invocationId: Uuid;
+    error: string;
+    startIndex: OplogIndex;
+  };
+  export type AgentInvocationSettledParameters = {
+    timestamp: Datetime;
+    invocationId: Uuid;
+    consumedFuel: bigint;
+  };
   export type OplogErrorKind = "invocation" | "recovery";
   export type ErrorParameters = {
     timestamp: Datetime;
     kind: OplogErrorKind;
+    /** The invocation whose work failed; absent for a `recovery` error, and for an `invocation` error recorded while no invocation runs. */
+    invocationId?: Uuid;
     error: string;
     retryFrom: OplogIndex;
     /** Persistent retry policy state, if a semantic retry policy is active. */
     retryPolicyState?: RetryPolicyState;
+    /** When the failed host call retries, for an in-function retry. */
+    retryAt?: Datetime;
+    /** The start of the host call that waits until `retry-at`. */
+    retryingStartIndex?: OplogIndex;
   };
   export type OplogRegion = {
     start: OplogIndex;
     end: OplogIndex;
-  };
-  export type JumpParameters = {
-    timestamp: Datetime;
-    jump: OplogRegion;
   };
   /**
    * Parameters for a set-retry-policy oplog entry.
    */
   export type SetRetryPolicyParameters = {
     timestamp: Datetime;
+    /** The durable invocation id of the guest import that made the change */
+    invocationId?: DurableInvocationId;
     policy: NamedRetryPolicy;
   };
   /**
@@ -338,6 +356,8 @@ declare module 'golem:api/oplog@1.5.0' {
    */
   export type RemoveRetryPolicyParameters = {
     timestamp: Datetime;
+    /** The durable invocation id of the guest import that made the change */
+    invocationId?: DurableInvocationId;
     name: string;
   };
   export type QueuedCardEventInstall = {
@@ -446,35 +466,161 @@ declare module 'golem:api/oplog@1.5.0' {
     timestamp: Datetime;
     record: TypedSchemaValue;
   };
+  /**
+   * The (issuer, subject) pair of a principal. golem:agent imports golem:api, so this
+   * interface cannot use golem:agent/common.principal-ref; this record has the same fields.
+   */
+  export type PublicPrincipalRef = {
+    issuer: string;
+    subject: string;
+  };
+  export type PublicAccountAuthentication = "api-token" | "bootstrap-token" | "sign-in";
+  /**
+   * A user, authenticated by a sign-in provider: the provider's pair. The oplog never gives
+   * a user's claims to a guest.
+   */
+  export type PublicUserPrincipal = {
+    pair: PublicPrincipalRef;
+    authenticatedAt: Datetime;
+  };
+  /**
+   * An account: (Golem issuer, "account:<account-id>").
+   */
+  export type PublicAccountPrincipal = {
+    pair: PublicPrincipalRef;
+    accountId: AccountId;
+    authentication: PublicAccountAuthentication;
+  };
+  /**
+   * An agent: (Golem issuer, "agent:<agent-id>/<fingerprint>").
+   */
+  export type PublicAgentPrincipal = {
+    pair: PublicPrincipalRef;
+    agentId: AgentId;
+    agentType: string;
+    environmentId: EnvironmentId;
+  };
+  /**
+   * A tool: (Golem issuer, "tool:<environment-id>/<tool-name>").
+   */
+  export type PublicToolPrincipal = {
+    pair: PublicPrincipalRef;
+    environmentId: EnvironmentId;
+    toolName: string;
+  };
+  /**
+   * One principal, as Golem verified it. Every kind except anonymous has a pair.
+   */
+  export type PublicPrincipal =
+  {
+    tag: 'user'
+    val: PublicUserPrincipal
+  } |
+  {
+    tag: 'account'
+    val: PublicAccountPrincipal
+  } |
+  {
+    tag: 'agent'
+    val: PublicAgentPrincipal
+  } |
+  {
+    tag: 'tool'
+    val: PublicToolPrincipal
+  } |
+  {
+    tag: 'anonymous'
+  };
+  /**
+   * A token that the request presented, and the pair of its maker. It never holds the
+   * token's value.
+   */
+  export type PublicTokenProvenance = {
+    id: Uuid;
+    maker?: PublicPrincipalRef;
+  };
+  /**
+   * Who started the chain, who made this call, and the tokens presented at the entry point.
+   * Both roles are always present, also when they are the same principal.
+   */
+  export type PublicCaller = {
+    original: PublicPrincipal;
+    immediate: PublicPrincipal;
+    tokens: PublicTokenProvenance[];
+  };
+  export type StandaloneToolInvocation = {
+    toolName: string;
+    commandPath: string[];
+    invocationId: Uuid;
+    caller: PublicCaller;
+  };
+  export type CreateParameters = {
+    timestamp: Datetime;
+    agentId: AgentId;
+    /** The name of the agent's type. Owners without an agent type have none. */
+    agentTypeName?: string;
+    ownerKind: OwnerKind;
+    agentMode: AgentMode;
+    componentRevision: ComponentRevision;
+    env: [string, string][];
+    createdBy: AccountId;
+    environmentId: EnvironmentId;
+    parent?: AgentId;
+    componentSize: bigint;
+    initialTotalLinearMemorySize: bigint;
+    initialActivePlugins: PluginInstallationDescription[];
+    localAgentConfig: LocalAgentConfigEntry[];
+    instanceId: Uuid;
+    /**
+     * Whether the agent is a never-live sandbox. A marked agent reports the
+     * `sandboxed` status.
+     */
+    neverLive: boolean;
+    standaloneTool?: StandaloneToolInvocation;
+  };
   export type AgentInitializationParameters = {
-    idempotencyKey: string;
+    invocationId: Uuid;
     constructorParameters: TypedSchemaValue;
     traceId: string;
     traceStates: string[];
     invocationContext: SpanData[][];
+    caller: PublicCaller;
   };
   export type AgentMethodInvocationParameters = {
-    idempotencyKey: string;
+    invocationId: Uuid;
     methodName: string;
+    /**
+     * Component-independent original-method-input diagnostic envelope, not the
+     * executed method's input schema. Includes rejected captured JSON fields;
+     * native values are typed and host capabilities are redacted before encoding.
+     */
     functionInput: TypedSchemaValue;
     traceId: string;
     traceStates: string[];
     invocationContext: SpanData[][];
+    caller: PublicCaller;
+  };
+  export type SaveSnapshotParameters = {
+    caller: PublicCaller;
   };
   export type ProcessOplogEntriesParameters = {
-    idempotencyKey: string;
+    invocationId: Uuid;
+    caller: PublicCaller;
   };
   export type ManualUpdateParameters = {
     targetRevision: ComponentRevision;
+    /** Who requested the update. It is not the caller of the update's snapshot save. */
+    requester: PublicCaller;
   };
   export type ExternalToolInvocationParameters = {
-    idempotencyKey: string;
+    invocationId: Uuid;
     toolName: string;
     commandPath: string[];
     input: TypedSchemaValue;
     traceId: string;
     traceStates: string[];
     invocationContext: SpanData[][];
+    caller: PublicCaller;
   };
   export type ToolInvocationResult = {
     result?: TypedSchemaValue;
@@ -513,6 +659,8 @@ declare module 'golem:api/oplog@1.5.0' {
     targetRevision: ComponentRevision;
     description: UpdateDescription;
     updateAttemptIndex: OplogIndex;
+    /** Who requested the update. It is never the caller of the update's snapshot save or load. */
+    requester: PublicCaller;
   };
   export type SnapshotAssistedUpdateDetails = {
     pendingUpdateIndex: OplogIndex;
@@ -526,6 +674,96 @@ declare module 'golem:api/oplog@1.5.0' {
     newComponentSize: bigint;
     newActivePlugins: PluginInstallationDescription[];
     snapshotAssistedDetails?: SnapshotAssistedUpdateDetails;
+    /** The entries of the durable calls that the target revision's initializer made, if any */
+    bootstrap?: OplogRegion;
+  };
+  /**
+   * Why an update failed
+   */
+  export type UpdateFailureClass = "divergence" | "target-trap" | "not-replayable" | "target-rejected" | "interrupted" | "operational" | "other";
+  /**
+   * A recovery replay from a loaded snapshot
+   */
+  export type ReplaySnapshotStart = {
+    /** The oplog index of the loaded snapshot */
+    snapshotIndex: OplogIndex;
+    /**
+     * The oplog indexes of the automatic snapshots that the recovery rejected before it, in
+     * ascending order
+     */
+    rejectedSnapshots: OplogIndex[];
+  };
+  /**
+   * Where a recovery replay started
+   */
+  export type ReplayStart =
+  /** From a loaded snapshot */
+  {
+    tag: 'snapshot'
+    val: ReplaySnapshotStart
+  } |
+  /**
+   * Without a snapshot, after the recovery rejected the automatic snapshots at these oplog
+   * indexes, in ascending order; empty when no snapshot was involved
+   */
+  {
+    tag: 'full-replay'
+    val: OplogIndex[]
+  };
+  /**
+   * The identity of a recorded `Start`, or of the call that a replay made in its place
+   */
+  export type ReplayHostCall = {
+    functionName: string;
+    durableFunctionType: WrappedFunctionType;
+    parentStartIndex?: OplogIndex;
+    invocationId?: DurableInvocationId;
+    observationalOwner?: OplogIndex;
+    /** Whether the call carries a request: true for a durable call, false for a durable scope */
+    carriesRequest: boolean;
+    /** The request of the call, when it is known */
+    request?: TypedSchemaValue;
+  };
+  /**
+   * One step of a replay
+   */
+  export type ReplayStep =
+  /** A host call */
+  {
+    tag: 'host-call'
+    val: ReplayHostCall
+  } |
+  /** The end of an invocation */
+  {
+    tag: 'invocation-end'
+  } |
+  /** The end of the recorded history */
+  {
+    tag: 'end-of-history'
+  } |
+  /** Another step, which the text describes */
+  {
+    tag: 'other'
+    val: string
+  };
+  /**
+   * An identity field of a recorded `Start`, which a replayed host call must match
+   */
+  export type StartIdentityField = "function-name" | "function-type" | "invocation-id" | "observational-owner" | "request-presence" | "parent";
+  /**
+   * The first entry at which a replay did not reproduce the recorded execution
+   */
+  export type ReplayDivergence = {
+    /** The oplog index of the first divergence */
+    oplogIndex: OplogIndex;
+    /** What the oplog holds at the index */
+    expected: ReplayStep;
+    /** What the replay did at the index */
+    actual: ReplayStep;
+    /** The identity fields on which the two steps differ; empty when the steps differ in kind */
+    mismatched: StartIdentityField[];
+    /** Where the replay that diverged started; none for a divergence outside a recovery replay */
+    replayStart?: ReplayStart;
   };
   export type FailedSnapshotAssistedUpdateDetails = {
     pendingUpdateIndex: OplogIndex;
@@ -539,10 +777,21 @@ declare module 'golem:api/oplog@1.5.0' {
     details?: string;
     snapshotAssistedDetails?: FailedSnapshotAssistedUpdateDetails;
     updateAttemptIndex?: OplogIndex;
+    /** Why the update failed */
+    failureClass: UpdateFailureClass;
+    /**
+     * The first divergence from the recorded history, when the replay of the target diverged
+     * at a recorded entry
+     */
+    divergence?: ReplayDivergence;
   };
   export type GrowMemoryParameters = {
     timestamp: Datetime;
     delta: bigint;
+  };
+  export type MemorySizeReconciledParameters = {
+    timestamp: Datetime;
+    bytes: bigint;
   };
   export type AgentResourceId = bigint;
   export type CreateResourceParameters = {
@@ -583,7 +832,7 @@ declare module 'golem:api/oplog@1.5.0' {
   };
   export type CancelPendingInvocationParameters = {
     timestamp: Datetime;
-    idempotencyKey: string;
+    invocationId: Uuid;
   };
   export type BeginRemoteTransactionParameters = {
     timestamp: Datetime;
@@ -599,6 +848,7 @@ declare module 'golem:api/oplog@1.5.0' {
   };
   export type LoadSnapshotParameters = {
     snapshot: SnapshotData;
+    caller: PublicCaller;
   };
   export type AgentInvocation =
   {
@@ -615,6 +865,7 @@ declare module 'golem:api/oplog@1.5.0' {
   } |
   {
     tag: 'save-snapshot'
+    val: SaveSnapshotParameters
   } |
   {
     tag: 'load-snapshot'
@@ -666,6 +917,7 @@ declare module 'golem:api/oplog@1.5.0' {
   };
   export type AgentInvocationFinishedParameters = {
     timestamp: Datetime;
+    invocationId: Uuid;
     result: AgentInvocationResult;
     methodName?: string;
     consumedFuel: bigint;
@@ -681,6 +933,8 @@ declare module 'golem:api/oplog@1.5.0' {
     data: SnapshotData;
     /** The filesystem snapshot taken with the application snapshot, if any */
     filesystemSnapshot?: string;
+    /** The entries of the durable calls that the running revision's initializer made, if any */
+    bootstrap?: OplogRegion;
   };
   /**
    * The store holds the named filesystem snapshot from this point
@@ -701,6 +955,7 @@ declare module 'golem:api/oplog@1.5.0' {
   export type OplogProcessorCheckpointParameters = {
     timestamp: Datetime;
     plugin: PluginInstallationDescription;
+    sourceComponentRevision: ComponentRevision;
     targetAgentId: AgentId;
     confirmedUpTo: OplogIndex;
     sendingUpTo: OplogIndex;
@@ -809,9 +1064,17 @@ declare module 'golem:api/oplog@1.5.0' {
     tag: 'read-only-violation'
     val: ReadOnlyViolation
   };
+  export type RawStandaloneToolInvocation = {
+    toolName: string;
+    commandPath: string[];
+    invocationId: Uuid;
+    caller: Uint8Array;
+  };
   export type RawCreateParameters = {
     timestamp: Datetime;
     agentId: AgentId;
+    /** The name of the agent's type. Owners without an agent type have none. */
+    agentTypeName?: string;
     ownerKind: OwnerKind;
     agentMode: AgentMode;
     componentRevision: ComponentRevision;
@@ -821,10 +1084,15 @@ declare module 'golem:api/oplog@1.5.0' {
     parent?: AgentId;
     componentSize: bigint;
     initialTotalLinearMemorySize: bigint;
-    initialActivePlugins: EnvironmentPluginGrantId[];
+    initialActivePlugins: PluginInstallationId[];
     localAgentConfig: RawLocalAgentConfigEntry[];
-    originalPhantomId?: Uuid;
     instanceId: Uuid;
+    /**
+     * Whether the agent is a never-live sandbox. A marked agent reports the
+     * `sandboxed` status.
+     */
+    neverLive: boolean;
+    standaloneTool?: RawStandaloneToolInvocation;
   };
   export type RawStartParameters = {
     timestamp: Datetime;
@@ -858,6 +1126,11 @@ declare module 'golem:api/oplog@1.5.0' {
   export type RawCompletionDeliveredParameters = {
     timestamp: Datetime;
     startIndex: OplogIndex;
+  };
+  export type RawFilesystemOrderingPointParameters = {
+    timestamp: Datetime;
+    anchor: OplogIndex;
+    point: bigint;
   };
   /**
    * Parameters for a host-stream-frame oplog entry, with the frame payload in raw
@@ -897,6 +1170,12 @@ declare module 'golem:api/oplog@1.5.0' {
     transition: TypedSchemaValue;
   };
   export type DurableStreamOutcome = "success" | "error";
+  export type DurableStreamTerminalOutcome = "finished" | "failed" | "consumer-cancelled";
+  export type StreamTerminalOrigin = "source" | "control";
+  export type DurableStreamTerminalSummary = {
+    outcome: DurableStreamTerminalOutcome;
+    origin: StreamTerminalOrigin;
+  };
   export type DurableStreamEventSummary =
   {
     tag: 'registered'
@@ -906,11 +1185,8 @@ declare module 'golem:api/oplog@1.5.0' {
     val: bigint
   } |
   {
-    tag: 'end'
-    val: DurableStreamOutcome
-  } |
-  {
-    tag: 'cancelled'
+    tag: 'terminal'
+    val: DurableStreamTerminalSummary
   } |
   {
     tag: 'session-result'
@@ -933,34 +1209,106 @@ declare module 'golem:api/oplog@1.5.0' {
     record: OplogPayload;
     summary?: DurableStreamEventSummary;
   };
+  /**
+   * The command of an external tool that a request runs
+   */
+  export type RawExternalToolOperation = {
+    toolName: string;
+    commandPath: string[];
+  };
+  /**
+   * What an accepted request runs. The request entries store it next to the payload, which
+   * does not repeat it.
+   */
+  export type RawInvocationRequestOperation =
+  {
+    tag: 'manual-update'
+    val: ComponentRevision
+  } |
+  {
+    tag: 'agent-initialization'
+  } |
+  {
+    tag: 'agent-method'
+    val: string
+  } |
+  {
+    tag: 'external-tool'
+    val: RawExternalToolOperation
+  } |
+  {
+    tag: 'load-snapshot'
+  } |
+  {
+    tag: 'save-snapshot'
+  } |
+  {
+    tag: 'process-oplog-entries'
+  };
   export type RawAgentInvocationStartedParameters = {
     timestamp: Datetime;
-    idempotencyKey: string;
+    invocationId: Uuid;
+    operation: RawInvocationRequestOperation;
     payload: OplogPayload;
     traceId: string;
     traceStates: string[];
     invocationContext: SpanData[];
     walletPin: RawInvocationWalletPin;
   };
+  export type FinishedResult =
+  {
+    tag: 'payload'
+    val: OplogPayload
+  } |
+  {
+    tag: 'returned'
+    val: OplogIndex
+  };
+  export type RawAgentInvocationReturnedParameters = {
+    timestamp: Datetime;
+    invocationId: Uuid;
+    result: OplogPayload;
+    methodName?: string;
+    componentRevision: bigint;
+  };
   export type RawAgentInvocationFinishedParameters = {
     timestamp: Datetime;
-    result: OplogPayload;
+    invocationId: Uuid;
+    result: FinishedResult;
     methodName?: string;
     consumedFuel: bigint;
     componentRevision: bigint;
   };
+  export type RawAgentInvocationFailedParameters = {
+    timestamp: Datetime;
+    invocationId: Uuid;
+    error: WorkerError;
+    startIndex: OplogIndex;
+  };
+  export type RawAgentInvocationSettledParameters = {
+    timestamp: Datetime;
+    invocationId: Uuid;
+    consumedFuel: bigint;
+  };
   export type RawErrorParameters = {
     timestamp: Datetime;
     kind: OplogErrorKind;
+    /** The invocation whose work failed; absent for a `recovery` error, and for an `invocation` error recorded while no invocation runs. */
+    invocationId?: Uuid;
     error: WorkerError;
     retryFrom: OplogIndex;
     /** Persistent retry policy state, if a semantic retry policy is active. */
     retryPolicyState?: RetryPolicyState;
+    /** When the failed host call retries, for an in-function retry. */
+    retryAt?: Datetime;
+    /** The start of the host call that waits until `retry-at`. */
+    retryingStartIndex?: OplogIndex;
   };
   export type RawPendingAgentInvocationParameters = {
     timestamp: Datetime;
     notBefore?: Datetime;
-    idempotencyKey: string;
+    invocationId: Uuid;
+    operation: RawInvocationRequestOperation;
     payload: OplogPayload;
     traceId: string;
     traceStates: string[];
@@ -974,6 +1322,8 @@ declare module 'golem:api/oplog@1.5.0' {
     snapshotRevision: ComponentRevision;
     /** The filesystem snapshot of the selected record, if it has one */
     filesystemSnapshot?: string;
+    /** The bootstrap range of the selected record, if it has one */
+    snapshotBootstrap?: OplogRegion;
   };
   export type RawSnapshotBasedUpdate = {
     targetRevision: ComponentRevision;
@@ -1004,13 +1354,21 @@ declare module 'golem:api/oplog@1.5.0' {
     timestamp: Datetime;
     description: RawUpdateDescription;
     updateAttemptIndex?: OplogIndex;
+    /**
+     * Who requested the update, in the oplog's binary encoding, as an `oplog-payload` holds the
+     * caller of an invocation, without a user's verified claims. `enrich-oplog-entries` gives
+     * it as a `public-caller`.
+     */
+    requester: Uint8Array;
   };
   export type RawSuccessfulUpdateParameters = {
     timestamp: Datetime;
     targetRevision: ComponentRevision;
     newComponentSize: bigint;
-    newActivePlugins: EnvironmentPluginGrantId[];
+    newActivePlugins: PluginInstallationId[];
     snapshotAssistedDetails?: SnapshotAssistedUpdateDetails;
+    /** The entries of the durable calls that the target revision's initializer made, if any */
+    bootstrap?: OplogRegion;
   };
   export type ResourceTypeId = {
     name: string;
@@ -1028,11 +1386,11 @@ declare module 'golem:api/oplog@1.5.0' {
   };
   export type RawActivatePluginParameters = {
     timestamp: Datetime;
-    pluginGrantId: EnvironmentPluginGrantId;
+    installationId: PluginInstallationId;
   };
   export type RawDeactivatePluginParameters = {
     timestamp: Datetime;
-    pluginGrantId: EnvironmentPluginGrantId;
+    installationId: PluginInstallationId;
   };
   export type RawBeginRemoteTransactionParameters = {
     timestamp: Datetime;
@@ -1046,14 +1404,26 @@ declare module 'golem:api/oplog@1.5.0' {
     activeCards: Uint8Array[];
     walletGeneration: bigint;
     filesystemSnapshot?: string;
+    /** The entries of the durable calls that the running revision's initializer made, if any */
+    bootstrap?: OplogRegion;
   };
   export type RawOplogProcessorCheckpointParameters = {
     timestamp: Datetime;
-    pluginGrantId: EnvironmentPluginGrantId;
+    installationId: PluginInstallationId;
+    sourceComponentRevision: ComponentRevision;
     targetAgentId: AgentId;
     confirmedUpTo: OplogIndex;
     sendingUpTo: OplogIndex;
     lastBatchStart: OplogIndex;
+    delivery?: Uint8Array;
+  };
+  export type RawSecretStandInCreatedParameters = {
+    timestamp: Datetime;
+    mapping: Uint8Array;
+  };
+  export type SecretStandInCreatedParameters = {
+    timestamp: Datetime;
+    secret: string;
   };
   export type OplogEntry =
   /** The initial agent oplog entry */
@@ -1089,6 +1459,19 @@ declare module 'golem:api/oplog@1.5.0' {
     tag: 'agent-invocation-finished'
     val: RawAgentInvocationFinishedParameters
   } |
+  {
+    tag: 'agent-invocation-returned'
+    val: RawAgentInvocationReturnedParameters
+  } |
+  {
+    tag: 'agent-invocation-failed'
+    val: RawAgentInvocationFailedParameters
+  } |
+  /** The background work of an agent invocation ended after its result was recorded */
+  {
+    tag: 'agent-invocation-settled'
+    val: RawAgentInvocationSettledParameters
+  } |
   /** Agent suspended */
   {
     tag: 'suspend'
@@ -1103,16 +1486,6 @@ declare module 'golem:api/oplog@1.5.0' {
   {
     tag: 'recovery-succeeded'
     val: Timestamp
-  } |
-  /**
-   * The agent needs to recover up to the given target oplog index and continue running from
-   * the source oplog index from there
-   * `jump` is an oplog region representing that from the end of that region we want to go back to the start and
-   * ignore all recorded operations in between.
-   */
-  {
-    tag: 'jump'
-    val: JumpParameters
   } |
   /**
    * Indicates that the agent has been interrupted at this point.
@@ -1151,6 +1524,10 @@ declare module 'golem:api/oplog@1.5.0' {
   {
     tag: 'grow-memory'
     val: GrowMemoryParameters
+  } |
+  {
+    tag: 'memory-size-reconciled'
+    val: MemorySizeReconciledParameters
   } |
   /** Created a resource instance */
   {
@@ -1293,14 +1670,9 @@ declare module 'golem:api/oplog@1.5.0' {
     tag: 'stream-items'
     val: RawDurableStreamRecordParameters
   } |
-  /** Records a durable stream end terminal */
+  /** Records the unique outcome or consumer cancellation of a durable stream */
   {
-    tag: 'stream-end'
-    val: RawDurableStreamRecordParameters
-  } |
-  /** Records a durable stream cancellation terminal */
-  {
-    tag: 'stream-cancel'
+    tag: 'stream-terminal'
     val: RawDurableStreamRecordParameters
   } |
   /** Records durable Stream Session state and consumer-journal facts */
@@ -1334,6 +1706,15 @@ declare module 'golem:api/oplog@1.5.0' {
   {
     tag: 'span-closed'
     val: RawSpanClosedParameters
+  } |
+  /** An ordering point of a filesystem operation took place at this point in the recorded execution */
+  {
+    tag: 'filesystem-ordering-point'
+    val: RawFilesystemOrderingPointParameters
+  } |
+  {
+    tag: 'secret-stand-in-created'
+    val: RawSecretStandInCreatedParameters
   };
   export type PublicOplogEntry =
   /** The initial agent oplog entry */
@@ -1369,6 +1750,19 @@ declare module 'golem:api/oplog@1.5.0' {
     tag: 'agent-invocation-finished'
     val: AgentInvocationFinishedParameters
   } |
+  {
+    tag: 'agent-invocation-returned'
+    val: AgentInvocationReturnedParameters
+  } |
+  {
+    tag: 'agent-invocation-failed'
+    val: AgentInvocationFailedParameters
+  } |
+  /** The background work of an agent invocation ended after its result was recorded */
+  {
+    tag: 'agent-invocation-settled'
+    val: AgentInvocationSettledParameters
+  } |
   /** Agent suspended */
   {
     tag: 'suspend'
@@ -1383,16 +1777,6 @@ declare module 'golem:api/oplog@1.5.0' {
   {
     tag: 'recovery-succeeded'
     val: Timestamp
-  } |
-  /**
-   * The agent needs to recover up to the given target oplog index and continue running from
-   * the source oplog index from there
-   * `jump` is an oplog region representing that from the end of that region we want to go back to the start and
-   * ignore all recorded operations in between.
-   */
-  {
-    tag: 'jump'
-    val: JumpParameters
   } |
   /**
    * Indicates that the agent has been interrupted at this point.
@@ -1431,6 +1815,10 @@ declare module 'golem:api/oplog@1.5.0' {
   {
     tag: 'grow-memory'
     val: GrowMemoryParameters
+  } |
+  {
+    tag: 'memory-size-reconciled'
+    val: MemorySizeReconciledParameters
   } |
   /** Created a resource instance */
   {
@@ -1573,14 +1961,9 @@ declare module 'golem:api/oplog@1.5.0' {
     tag: 'stream-items'
     val: DurableStreamRecordParameters
   } |
-  /** Records a durable stream end terminal */
+  /** Records the unique outcome or consumer cancellation of a durable stream */
   {
-    tag: 'stream-end'
-    val: DurableStreamRecordParameters
-  } |
-  /** Records a durable stream cancellation terminal */
-  {
-    tag: 'stream-cancel'
+    tag: 'stream-terminal'
     val: DurableStreamRecordParameters
   } |
   /** Records durable Stream Session state and consumer-journal facts */
@@ -1614,6 +1997,15 @@ declare module 'golem:api/oplog@1.5.0' {
   {
     tag: 'span-closed'
     val: SpanClosedParameters
+  } |
+  /** An ordering point of a filesystem operation took place at this point in the recorded execution */
+  {
+    tag: 'filesystem-ordering-point'
+    val: FilesystemOrderingPointParameters
+  } |
+  {
+    tag: 'secret-stand-in-created'
+    val: SecretStandInCreatedParameters
   };
   export type OplogReadError =
   {

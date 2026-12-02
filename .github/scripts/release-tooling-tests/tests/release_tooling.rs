@@ -14,6 +14,172 @@ fn workspace_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..")
 }
 
+fn copy_makefiles(repo: &Path) {
+    for name in [
+        "Makefile.toml",
+        "Makefile.main-validation.toml",
+        "Makefile.sdk-validation.toml",
+    ] {
+        fs::copy(workspace_path().join(name), repo.join(name)).unwrap();
+    }
+}
+
+#[test]
+fn managed_xfs_reuses_downloads_without_reusing_vm_state() {
+    let output = Command::new("python3")
+        .args([
+            "-B",
+            "integration-tests/scripts/managed-filesystem/test-run-lima.py",
+        ])
+        .current_dir(workspace_path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn main_validation_typescript_fixtures() {
+    let output = Command::new("bun")
+        .args(["test", "--timeout", "180000", "."])
+        .current_dir(workspace_path().join(".github/main-validation"))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn release_preparation_requires_exact_validation_and_release_prerequisites() {
+    let workflow: serde_yaml::Value = serde_yaml::from_str(
+        &fs::read_to_string(workspace_path().join(".github/workflows/prepare-golem-release.yaml"))
+            .unwrap(),
+    )
+    .unwrap();
+    let jobs = &workflow["jobs"];
+    assert!(jobs.get("preflight").is_none());
+    assert!(jobs["validate"].get("outputs").is_none());
+    assert!(jobs["release-prerequisites"].get("if").is_none());
+    assert_eq!(jobs["release-prerequisites"]["needs"], "validate");
+    assert_eq!(
+        jobs["publish-builtins"]["needs"],
+        serde_yaml::to_value(["validate", "release-prerequisites"]).unwrap()
+    );
+    let condition = jobs["publish-builtins"]["if"].as_str().unwrap();
+    let states = ["success", "failure", "cancelled", "skipped"];
+    let mut cases = Vec::new();
+    for validate in states {
+        for prerequisites in states {
+            for cancelled in [false, true] {
+                cases.push(json!({
+                    "needs": {
+                        "validate": {"result": validate},
+                        "release-prerequisites": {"result": prerequisites}
+                    },
+                    "cancelled": cancelled,
+                    "expected": !cancelled && validate == "success" && prerequisites == "success"
+                }));
+            }
+        }
+    }
+    let output = Command::new("node")
+        .args([
+            "--input-type=module",
+            "-e",
+            r#"
+import assert from 'node:assert/strict';
+const [condition, cases] = JSON.parse(process.argv[1]);
+for (const value of cases) {
+    const expression = condition.replace(/^\s*\$\{\{([\s\S]*)\}\}\s*$/, '$1');
+    const code = expression.replace(/\.([A-Za-z_][A-Za-z0-9_-]*)/g, "['$1']");
+    const result = Boolean(Function('needs', 'cancelled', `return (${code});`)(value.needs, () => value.cancelled));
+    assert.equal(result, value.expected, JSON.stringify(value));
+}
+"#,
+            &serde_json::to_string(&(condition, cases)).unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn main_uses_main_validation_without_legacy_workflows() {
+    let load = |name: &str| -> serde_yaml::Value {
+        serde_yaml::from_str(
+            &fs::read_to_string(workspace_path().join(".github/workflows").join(name)).unwrap(),
+        )
+        .unwrap()
+    };
+    for path in [
+        ".github/workflows/ci.yaml",
+        ".github/workflows/builtin-bash.yaml",
+        ".github/actions/publish-native-binaries/action.yml",
+        ".github/actions/restore-binaries/action.yml",
+        ".github/actions/restore-binary-publication/action.yml",
+        ".github/actions/restore-builtin-artifacts/action.yml",
+        ".github/actions/restore-cli-test-binary/action.yml",
+        ".github/actions/restore-test-components/action.yml",
+    ] {
+        assert!(
+            !workspace_path().join(path).exists(),
+            "{path} remains on main"
+        );
+    }
+    let validation = load("main-validation.yaml");
+    assert!(validation["on"].get("schedule").is_some());
+    assert!(validation["on"].get("workflow_dispatch").is_some());
+    assert!(validation["on"].get("push").is_none());
+    assert!(validation["on"].get("pull_request").is_none());
+    assert!(
+        !workspace_path()
+            .join(".github/workflows/skill-harness-pr.yaml")
+            .exists()
+    );
+    for name in ["builtin-bash-oracle-drift.yaml", "golem-cloud-billing.yaml"] {
+        let workflow = load(name);
+        assert_eq!(
+            workflow["on"]["pull_request"]["branches"],
+            serde_yaml::to_value(["[0-9]+.[0-9]+.x"]).unwrap()
+        );
+        assert!(
+            workflow["on"]["push"]["branches"]
+                .as_sequence()
+                .unwrap()
+                .iter()
+                .any(|branch| branch == "main")
+        );
+    }
+}
+
+#[test]
+fn main_validation_typescript_checks() {
+    let output = Command::new("npm")
+        .args(["run", "check"])
+        .current_dir(workspace_path().join(".github/main-validation"))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[test]
 fn draft_notes_start_at_the_previous_stable_golem_release() {
     let fixture = TempDir::new().unwrap();
@@ -449,11 +615,7 @@ fn release_source_requires_the_exact_merged_pr_head() {
     let response = fixture.path().join("pulls.json");
     fs::create_dir(&repo).unwrap();
     fs::create_dir(&bin).unwrap();
-    fs::copy(
-        crate::workspace_path().join("Makefile.toml"),
-        repo.join("Makefile.toml"),
-    )
-    .unwrap();
+    copy_makefiles(&repo);
     fs::write(repo.join("Cargo.toml"), "[workspace]\nmembers = []\n").unwrap();
     git(&repo, &["init", "--initial-branch=main"]);
     git(&repo, &["config", "user.name", "release-test"]);
@@ -610,11 +772,7 @@ exit 1
 fn release_publication_requires_successful_preparation_of_the_exact_tag() {
     let fixture = TempDir::new().unwrap();
     let repo = fixture.path();
-    fs::copy(
-        crate::workspace_path().join("Makefile.toml"),
-        repo.join("Makefile.toml"),
-    )
-    .unwrap();
+    copy_makefiles(repo);
     fs::write(repo.join("Cargo.toml"), "[workspace]\nmembers = []\n").unwrap();
     git(repo, &["init"]);
     git(repo, &["config", "user.name", "release-test"]);
@@ -687,8 +845,8 @@ fn release_publication_requires_successful_preparation_of_the_exact_tag() {
 fn builtin_packaging_failure_precedes_every_publication() {
     let fixture = TempDir::new().unwrap();
     let repo = fixture.path();
-    let makefile = fs::read_to_string(crate::workspace_path().join("Makefile.toml")).unwrap();
-    fs::write(repo.join("Release.toml"), makefile).unwrap();
+    copy_makefiles(repo);
+    fs::rename(repo.join("Makefile.toml"), repo.join("Release.toml")).unwrap();
     // Replace source validation and expensive compilation, not packaging or publication.
     fs::write(repo.join("Makefile.toml"), "extend = 'Release.toml'\n[tasks.validate-builtin-release]\nclear = true\nscript_runner = '@duckscript'\nscript = 'echo validated'\n[tasks.ensure-builtin-artifacts]\nclear = true\nscript_runner = '@duckscript'\nscript = '''\nmkdir plugins\nmkdir builtin-tools\nwritefile plugins/otlp-exporter.wasm plugin\nwritefile builtin-tools/filesystem-tools.wasm tools\n'''\n").unwrap();
     fs::write(repo.join("Cargo.toml"), "[workspace]\nmembers = []\n").unwrap();

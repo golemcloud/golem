@@ -20,6 +20,8 @@ package link
 import (
 	"io"
 
+	"github.com/golemcloud/golem/sdks/go/core/schema"
+	"github.com/golemcloud/golem/sdks/go/core/values"
 	"github.com/golemcloud/golem/sdks/go/golem/internal/engine"
 	common "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_agent_common"
 	host "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_agent_host"
@@ -59,8 +61,11 @@ var (
 	TypedValue func(types.TypedSchemaValue) any
 	// TypedValueWit unwraps a golem.TypedValue.
 	TypedValueWit func(any) types.TypedSchemaValue
-	// Principal converts a host principal into a golem.Principal.
-	Principal func(common.Principal) any
+	// Caller returns a function that reads the caller of the running invocation
+	// as a golem.Caller on its first call (a func() golem.Caller, as any), and a
+	// function that ends the call, after which a first read panics. A call that
+	// returned a stream ends with true: the end reads the caller for its producer.
+	Caller func() (read any, end func(returnedStream bool))
 	// AgentError converts a host agent-error into a *golem.AgentError.
 	AgentError func(common.AgentError) error
 	// RemoteCallError converts a host rpc-error into a *golem.RemoteCallError.
@@ -68,8 +73,19 @@ var (
 	// LocalAgentTypes derives the agent types this component defines, as
 	// discovery publishes them.
 	LocalAgentTypes func() ([]common.AgentType, error)
-	// ScheduledInvocation builds a *golem.ScheduledInvocation.
-	ScheduledInvocation func(agentID, idempotencyKey string, token *host.CancellationToken) any
+	// InvocationMetadata converts host invocation metadata into a
+	// golem.InvocationMetadata.
+	InvocationMetadata func(host.InvocationMetadata) any
+	// AnyInvocation builds the *golem.Invocation[any] of a reflected client,
+	// whose result decode reads.
+	AnyInvocation func(ops InvocationOps, method string, decode func(witTypes.Option[types.SchemaValueTree]) (any, error)) any
+	// ValueInvocation builds the
+	// *golem.Invocation[golem.Option[schema.SchemaValue]] of a dynamic client,
+	// whose result decode reads.
+	ValueInvocation func(
+		ops InvocationOps, method string,
+		decode func(witTypes.Option[types.SchemaValueTree]) (values.Option[schema.SchemaValue], error),
+	) any
 	// ScopeCardHandle borrows the handle of a golem.ScopeCard attached to an
 	// awaited call; nil and the zero ScopeCard are no scope card. It panics
 	// with golem.ErrPermissionCardMoved on a released card.
@@ -77,6 +93,21 @@ var (
 	// ReleaseCard gives a permission-card handle back to the host.
 	ReleaseCard func(*types.PermissionCard)
 )
+
+// InvocationOps are the operations of the handle of one accepted agent
+// invocation, as the host answers them. A handle calls through these functions
+// rather than the generated resource, so that it links and tests off the wasm
+// target; [HostInvocationOps] builds them for a host resource.
+type InvocationOps struct {
+	// ID is the ID of the invocation.
+	ID types.InvocationId
+	// Status reads the invocation's lifecycle state.
+	Status func() witTypes.Result[host.InvocationStatus, host.RpcError]
+	// Await waits for the invocation's result.
+	Await func() witTypes.Result[witTypes.Option[types.SchemaValueTree], host.RpcError]
+	// Cancel withdraws the invocation if it has not started.
+	Cancel func() witTypes.Result[bool, host.RpcError]
+}
 
 // Tools, set by the tool package when a component uses it.
 var (

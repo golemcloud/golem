@@ -47,8 +47,9 @@ type definitions struct {
 }
 
 func newDefinitions() *definitions {
-	e := engine.New(principalType, sdkComposites...)
+	e := engine.New(isLiveValueType, misplacedCaller, sdkComposites...)
 	e.PinTypeID(reflect.TypeFor[ProcessExitStatus](), processExitStatusID)
+	e.PinTypeID(reflect.TypeFor[PrincipalRef](), principalRefTypeID)
 	return &definitions{
 		Engine:    e,
 		agents:    map[string]*agentEntry{},
@@ -75,7 +76,10 @@ func init() {
 	link.TypedValueWit = func(v any) types.TypedSchemaValue { return v.(TypedValue).wit }
 	link.AgentError = agentErrorToGo
 	link.TrapPanic = trapRegionPanic
-	link.Principal = func(p common.Principal) any { return principalFromWit(p) }
+	link.Caller = func() (any, func(bool)) {
+		read, end := lazyCaller()
+		return read, end
+	}
 	link.LocalAgentTypes = func() ([]common.AgentType, error) {
 		found, errs := defs.discover()
 		if len(errs) > 0 {
@@ -91,9 +95,7 @@ func init() {
 		}
 		return scopeCardHandle(card.(ScopeCard))
 	}
-	link.ScheduledInvocation = func(agentID, idempotencyKey string, token *host.CancellationToken) any {
-		return &ScheduledInvocation{ID: InvocationID{AgentID: agentID, IdempotencyKey: idempotencyKey}, token: token}
-	}
+	link.InvocationMetadata = func(m host.InvocationMetadata) any { return invocationMetadataFrom(m) }
 }
 
 // discover derives every agent type and collects every problem, purely: it reads
@@ -118,6 +120,9 @@ func (d *definitions) discover() ([]common.AgentType, []engine.DefError) {
 		if err != nil {
 			errs = append(errs, engine.DefError{Agent: name, Detail: err.Error()})
 			continue
+		}
+		if problem := e.a2aProblem(); problem != "" {
+			errs = append(errs, engine.DefError{Agent: name, Detail: problem})
 		}
 		for _, reason := range invalids {
 			// reason already names the offending type (e.g. "int has a

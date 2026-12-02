@@ -23,6 +23,7 @@ use crate::repo::account_resource_override::{
 use crate::repo::account_usage::{AccountUsageRepo, DbAccountUsageRepo};
 use crate::repo::agent_secret::{AgentSecretRepo, DbAgentSecretRepo};
 use crate::repo::application::{ApplicationRepo, DbApplicationRepo};
+use crate::repo::audit_staging::{AuditStagingRepo, DbAuditStagingRepo};
 use crate::repo::card::{CardRepo, DbCardRepo};
 use crate::repo::component::{ComponentRepo, DbComponentRepo};
 use crate::repo::deployment::{DbDeploymentRepo, DeploymentRepo};
@@ -36,6 +37,7 @@ use crate::repo::environment_tool_middleware_grant::{
     DbEnvironmentToolMiddlewareGrantRepo, EnvironmentToolMiddlewareGrantRepo,
 };
 use crate::repo::http_api_deployment::{DbHttpApiDeploymentRepo, HttpApiDeploymentRepo};
+use crate::repo::installation::{DbInstallationRepo, InstallationRepo};
 use crate::repo::mcp_deployment::{DbMcpDeploymentRepo, McpDeploymentRepo};
 use crate::repo::mcp_oauth::{DbMcpOAuthGrantRepo, McpOAuthGrantRepo};
 use crate::repo::oauth2_token::{DbOAuth2TokenRepo, OAuth2TokenRepo};
@@ -58,6 +60,7 @@ use crate::services::account_resource_override::AccountResourceOverrideService;
 use crate::services::account_usage::AccountUsageService;
 use crate::services::agent_secret::AgentSecretService;
 use crate::services::application::ApplicationService;
+use crate::services::audit_sink::RegistryAuditSink;
 use crate::services::auth::AuthService;
 use crate::services::card::CardService;
 use crate::services::component::{ComponentService, ComponentWriteService};
@@ -95,13 +98,18 @@ use crate::startup::StartupProgress;
 use anyhow::{Context, anyhow};
 use golem_common::IntoAnyhow;
 use golem_common::config::DbConfig;
+use golem_common::model::golem_issuer::GolemIssuer;
 use golem_service_base::config::BlobStorageConfig;
 use golem_service_base::db;
 use golem_service_base::db::postgres::PostgresPool;
 use golem_service_base::db::sqlite::SqlitePool;
 use golem_service_base::migration::{IncludedMigrationsDir, Migrations};
+use golem_service_base::model::auth::audit::{AuditSink, DecisionAudit};
 use golem_service_base::service::initial_agent_files::InitialAgentFilesService;
 use golem_service_base::storage::blob::BlobStorage;
+use golem_service_base::storage::blob::s3::{
+    ConfiguredS3BlobStorageFactory, S3BlobStorageFactory, S3StartupNamespace,
+};
 use golem_service_base::storage::blob::sqlite::SqliteBlobStorage;
 use include_dir::include_dir;
 use std::sync::Arc;
@@ -134,6 +142,9 @@ pub struct Services {
     pub environment_service: Arc<EnvironmentService>,
     pub environment_state_service: Arc<EnvironmentStateService>,
     pub http_api_deployment_service: Arc<HttpApiDeploymentService>,
+    /// The installation's Golem issuer: configured, stored, or generated and stored.
+    pub golem_issuer: GolemIssuer,
+    pub audit_sink: Arc<dyn AuditSink>,
     pub mcp_deployment_service: Arc<McpDeploymentService>,
     pub mcp_oauth_service: Arc<McpOAuthService>,
     pub mcp_import_resolver: Arc<McpImportResolver>,
@@ -167,6 +178,8 @@ struct Repos {
     environment_tool_middleware_grant_repo: Arc<dyn EnvironmentToolMiddlewareGrantRepo>,
     environment_repo: Arc<dyn EnvironmentRepo>,
     http_api_deployment_repo: Arc<dyn HttpApiDeploymentRepo>,
+    audit_staging_repo: Arc<dyn AuditStagingRepo>,
+    installation_repo: Arc<dyn InstallationRepo>,
     mcp_deployment_repo: Arc<dyn McpDeploymentRepo>,
     mcp_oauth_grant_repo: Arc<dyn McpOAuthGrantRepo>,
     oauth2_token_repo: Arc<dyn OAuth2TokenRepo>,
@@ -184,12 +197,23 @@ struct Repos {
 }
 
 impl Services {
+    /// `builtin_artifact_shutdown` lets the caller stop built-in artifact resolution and wait
+    /// for it to actually stop before proceeding to drop the owning Tokio runtime, such as when
+    /// a server shutdown signal arrives during startup; see
+    /// [`crate::services::builtin_artifact::BuiltinArtifactShutdown`].
     pub async fn new(
         config: &RegistryServiceConfig,
         join_set: &mut tokio::task::JoinSet<Result<(), anyhow::Error>>,
         startup_progress: &StartupProgress,
+        builtin_artifact_shutdown: crate::services::builtin_artifact::BuiltinArtifactShutdown,
     ) -> anyhow::Result<Self> {
-        Self::new_inner(config, join_set, Some(startup_progress)).await
+        Self::new_inner(
+            config,
+            join_set,
+            Some((startup_progress, builtin_artifact_shutdown)),
+            ConfiguredS3BlobStorageFactory::default(),
+        )
+        .await
     }
 
     #[doc(hidden)]
@@ -197,21 +221,50 @@ impl Services {
         config: &RegistryServiceConfig,
         join_set: &mut tokio::task::JoinSet<Result<(), anyhow::Error>>,
     ) -> anyhow::Result<Self> {
-        Self::new_inner(config, join_set, None).await
+        Self::new_inner(
+            config,
+            join_set,
+            None,
+            ConfiguredS3BlobStorageFactory::default(),
+        )
+        .await
     }
 
     async fn new_inner(
         config: &RegistryServiceConfig,
         join_set: &mut tokio::task::JoinSet<Result<(), anyhow::Error>>,
-        component_builtins_startup_progress: Option<&StartupProgress>,
+        component_builtins: Option<(
+            &StartupProgress,
+            crate::services::builtin_artifact::BuiltinArtifactShutdown,
+        )>,
+        blob_storage_factory: impl S3BlobStorageFactory,
     ) -> anyhow::Result<Self> {
         config.validate()?;
         let repos = make_repos(&config.db, join_set).await?;
+        let golem_issuer = crate::services::installation::resolve_golem_issuer(
+            repos.installation_repo.as_ref(),
+            config.golem_issuer.clone(),
+        )
+        .await?;
+        let audit_sink: Arc<dyn AuditSink> =
+            Arc::new(RegistryAuditSink::new(repos.audit_staging_repo.clone()));
+        let decisions = crate::services::decision::Decisions::new(
+            golem_issuer.clone(),
+            DecisionAudit::new(audit_sink.clone(), config.audit.retry_after),
+        );
 
-        let blob_storage = make_blob_storage(&config.blob_storage).await?;
+        let blob_storage = make_blob_storage(&config.blob_storage, blob_storage_factory).await?;
 
         let initial_agent_files = Arc::new(InitialAgentFilesService::new(blob_storage.clone()));
         let component_object_store = Arc::new(ComponentObjectStore::new(blob_storage.clone()));
+        {
+            let store = component_object_store.clone();
+            let repo = repos.component_repo.clone();
+            join_set.spawn(async move {
+                store.run_upload_cleanup(repo.as_ref()).await;
+                Ok(())
+            });
+        }
 
         let component_compilation_service =
             crate::services::component_compilation::configured(&config.component_compilation);
@@ -245,6 +298,7 @@ impl Services {
             plan_service.clone(),
             default_plan_id,
             registry_change_notifier.clone(),
+            decisions.clone(),
         ));
         account_service
             .create_initial_accounts(&config.initial_accounts)
@@ -273,6 +327,7 @@ impl Services {
             repos.token_repo,
             account_service.clone(),
             registry_change_notifier.clone(),
+            decisions.clone(),
         ));
         {
             let initial_tokens = config
@@ -307,6 +362,7 @@ impl Services {
             account_service.clone(),
             account_usage_service.clone(),
             registry_change_notifier.clone(),
+            decisions.clone(),
         ));
 
         let environment_service = Arc::new(EnvironmentService::new(
@@ -316,6 +372,7 @@ impl Services {
             repos.plugin_repo.clone(),
             builtin_plugin_owner_account_id,
             registry_change_notifier.clone(),
+            decisions.clone(),
         ));
 
         let permission_share_service = Arc::new(PermissionShareService::new(
@@ -353,6 +410,7 @@ impl Services {
             component_service.clone(),
             environment_service.clone(),
             registry_change_notifier.clone(),
+            decisions.clone(),
         ));
 
         let plugin_registration_service = Arc::new(PluginRegistrationService::new(
@@ -416,7 +474,10 @@ impl Services {
             repos.oauth2_webflow_state_repo.clone(),
         )?;
 
-        let reports_service = Arc::new(ReportsService::new(repos.reports_repo.clone()));
+        let reports_service = Arc::new(ReportsService::new(
+            repos.reports_repo.clone(),
+            decisions.clone(),
+        ));
 
         let component_resolver_service = Arc::new(ComponentResolverService::new(
             account_service.clone(),
@@ -430,6 +491,7 @@ impl Services {
             environment_service.clone(),
             registry_change_notifier.clone(),
             config.domain_registration.clone(),
+            decisions.clone(),
         )?);
 
         let security_scheme_service = Arc::new(SecuritySchemeService::new(
@@ -480,6 +542,7 @@ impl Services {
             repos.agent_secret_repo.clone(),
             environment_service.clone(),
             registry_change_notifier.clone(),
+            decisions.clone(),
         ));
 
         let retry_policy_service = Arc::new(RetryPolicyService::new(
@@ -505,6 +568,8 @@ impl Services {
             tool_middleware_release_service.clone(),
             native_tool_catalog.clone(),
             mcp_import_resolver.clone(),
+            config.durable_stream_routes.clone(),
+            decisions.clone(),
         ));
 
         let deployed_routes_service =
@@ -544,11 +609,12 @@ impl Services {
             });
         }
 
-        if let Some(startup_progress) = component_builtins_startup_progress {
+        if let Some((startup_progress, builtin_artifact_shutdown)) = component_builtins {
             let artifact_resolver =
                 crate::services::builtin_artifact::BuiltinArtifactResolver::new(
                     &config.builtin_artifacts,
                     startup_progress.clone(),
+                    builtin_artifact_shutdown,
                 )?;
             crate::services::builtin_plugin_provisioner::provision_builtin_plugins(
                 &config.builtin_plugins,
@@ -601,6 +667,8 @@ impl Services {
             .map_err(|error| anyhow::anyhow!("Failed to provision native tools: {error}"))?;
 
         Ok(Self {
+            golem_issuer,
+            audit_sink,
             account_service,
             account_usage_service,
             account_resource_override_service,
@@ -694,6 +762,8 @@ async fn make_repos(
             let security_scheme_repo = Arc::new(DbSecuritySchemeRepo::logged(db_pool.clone()));
             let http_api_deployment_repo =
                 Arc::new(DbHttpApiDeploymentRepo::logged(db_pool.clone()));
+            let audit_staging_repo = Arc::new(DbAuditStagingRepo::logged(db_pool.clone()));
+            let installation_repo = Arc::new(DbInstallationRepo::logged(db_pool.clone()));
             let mcp_deployment_repo = Arc::new(DbMcpDeploymentRepo::logged(db_pool.clone()));
             let mcp_oauth_grant_repo = Arc::new(DbMcpOAuthGrantRepo::new(db_pool.clone()));
             let registry_change_repo = Arc::new(DbRegistryChangeRepo::new(db_pool.clone()));
@@ -717,6 +787,8 @@ async fn make_repos(
                 environment_tool_middleware_grant_repo,
                 environment_repo,
                 http_api_deployment_repo,
+                audit_staging_repo,
+                installation_repo,
                 mcp_deployment_repo,
                 mcp_oauth_grant_repo,
                 oauth2_token_repo,
@@ -773,6 +845,8 @@ async fn make_repos(
             let security_scheme_repo = Arc::new(DbSecuritySchemeRepo::logged(db_pool.clone()));
             let http_api_deployment_repo =
                 Arc::new(DbHttpApiDeploymentRepo::logged(db_pool.clone()));
+            let audit_staging_repo = Arc::new(DbAuditStagingRepo::logged(db_pool.clone()));
+            let installation_repo = Arc::new(DbInstallationRepo::logged(db_pool.clone()));
             let mcp_deployment_repo = Arc::new(DbMcpDeploymentRepo::logged(db_pool.clone()));
             let mcp_oauth_grant_repo = Arc::new(DbMcpOAuthGrantRepo::new(db_pool.clone()));
             let registry_change_repo = Arc::new(DbRegistryChangeRepo::new(db_pool.clone()));
@@ -796,6 +870,8 @@ async fn make_repos(
                 environment_tool_middleware_grant_repo,
                 environment_repo,
                 http_api_deployment_repo,
+                audit_staging_repo,
+                installation_repo,
                 mcp_deployment_repo,
                 mcp_oauth_grant_repo,
                 oauth2_token_repo,
@@ -817,12 +893,19 @@ async fn make_repos(
 
 async fn make_blob_storage(
     blob_storage_config: &BlobStorageConfig,
+    blob_storage_factory: impl S3BlobStorageFactory,
 ) -> anyhow::Result<Arc<dyn BlobStorage>> {
     match blob_storage_config {
         BlobStorageConfig::S3(config) => {
-            let blob_storage =
-                golem_service_base::storage::blob::s3::S3BlobStorage::new(config.clone()).await;
-            Ok(Arc::new(blob_storage))
+            blob_storage_factory
+                .create(
+                    config.clone(),
+                    &[
+                        S3StartupNamespace::Components,
+                        S3StartupNamespace::InitialAgentFiles,
+                    ],
+                )
+                .await
         }
         BlobStorageConfig::LocalFileSystem(config) => {
             let blob_storage =
@@ -843,3 +926,6 @@ async fn make_blob_storage(
         _ => Err(anyhow!("Unsupported blob storage configuration")),
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -13,19 +13,19 @@
 // limitations under the License.
 
 use super::*;
-use crate::durable_host::replay_to_live::store_is_live;
+use crate::durable_host::call_coordinator::process_pending_replay_events_initiation;
+use crate::durable_host::concurrent::initiation::{InitiationAccess, InlineInitiationAccess};
 use crate::durable_host::tail_work::TailActivity;
 use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
-use golem_common::model::entity::{InvocationExecutionMode, OwnerRuntime};
+use golem_common::model::entity::OwnerRuntime;
 
 /// Store-independent inputs captured before a synchronous HTTP resource/terminal drop.
 #[derive(Clone, Debug)]
 pub(crate) struct HttpSpanCleanupRecorder {
     oplog: Arc<dyn Oplog>,
     replay: ReplayState,
-    entity_execution_mode: Option<InvocationExecutionMode>,
-    local_live_tail: Arc<std::sync::atomic::AtomicBool>,
+    store_replay_state: StoreReplayState,
     persisted: bool,
     parent: Option<OplogIndex>,
     send_start_index: OplogIndex,
@@ -41,8 +41,7 @@ impl HttpSpanCleanupRecorder {
         Self {
             oplog: ctx.state.oplog.clone(),
             replay: ctx.state.replay_state.clone(),
-            entity_execution_mode: ctx.state.entity_execution_mode,
-            local_live_tail: ctx.state.local_live_tail(),
+            store_replay_state: ctx.state.store_replay_state.clone(),
             persisted: persisted && !ctx.state.snapshotting_mode,
             parent: ctx.entity_parent_start_index(),
             send_start_index,
@@ -60,12 +59,9 @@ impl HttpSpanCleanupRecorder {
 
     pub(crate) fn record(self, finished: golem_common::model::oplog::SpanFinished) {
         // Sample this Store at abandonment, then retain that decision across delayed drains.
-        let live = store_is_live(
-            self.entity_execution_mode,
-            self.local_live_tail
-                .load(std::sync::atomic::Ordering::Acquire),
-            self.replay.is_live_published(),
-        );
+        let live = self
+            .store_replay_state
+            .is_live(self.replay.is_live_published());
         let recorder = self.clone();
         let closed = finished.clone();
         let progress = async move {
@@ -126,6 +122,10 @@ pub struct DroppedCall {
     pub(super) function_type: DurableFunctionType,
     pub(super) request_upload: PendingUpload,
     pub(super) entity_admission: bool,
+    /// The guest dropped the call before its host function registered the span it closes on
+    /// cancellation, and no span observer owns the span that its `Start` opened. The
+    /// `Cancelled` closes that span.
+    pub(super) close_start_span: bool,
     pub(super) span_finished: Option<golem_common::model::oplog::SpanFinished>,
     pub(super) span_observer: Option<Arc<dyn CallSpanObserver>>,
     /// The dropped call's own trap classification, captured from its execution scope at drop time.
@@ -201,25 +201,28 @@ impl DroppedCall {
         } else {
             partial
         };
-        let span_finished = if self.entity_admission && self.span_finished.is_none() {
-            let entry = oplog.read(self.start_idx).await?;
-            let OplogEntry::Start {
-                span_started: Some(span),
-                ..
-            } = entry
-            else {
-                return Err(WorkerExecutorError::runtime(
-                    "accepted entity admission has no opening span",
-                ));
+        let span_finished =
+            if (self.entity_admission || self.close_start_span) && self.span_finished.is_none() {
+                let span = match oplog.read(self.start_idx).await? {
+                    OplogEntry::Start { span_started, .. } => span_started,
+                    _ => None,
+                };
+                match span {
+                    Some(span) => Some(golem_common::model::oplog::SpanFinished {
+                        span_id: span.span_id,
+                        finished_at: Timestamp::now_utc(),
+                        outcome: golem_common::model::oplog::SpanOutcome::Cancelled,
+                    }),
+                    None if self.entity_admission => {
+                        return Err(WorkerExecutorError::runtime(
+                            "accepted entity admission has no opening span",
+                        ));
+                    }
+                    None => None,
+                }
+            } else {
+                self.span_finished.clone()
             };
-            Some(golem_common::model::oplog::SpanFinished {
-                span_id: span.span_id,
-                finished_at: Timestamp::now_utc(),
-                outcome: golem_common::model::oplog::SpanOutcome::Cancelled,
-            })
-        } else {
-            self.span_finished.clone()
-        };
         let cancelled = OplogEntry::Cancelled {
             timestamp: Timestamp::now_utc(),
             start_index: self.start_idx,
@@ -281,6 +284,8 @@ pub enum DropEvent {
     SettleCustomInvocationBegin {
         lifecycle: Arc<CustomBeginLifecycle>,
         terminal: Option<tokio::task::JoinHandle<Result<Option<OplogIndex>, WorkerExecutorError>>>,
+        /// Retained after the join so a torn removal window can requeue the cleanup.
+        cancelled_start: Option<OplogIndex>,
     },
     /// An invocation-context span whose owning resource was dropped from a synchronous host
     /// context (e.g. a p3 HTTP response dropped before its body was consumed). Finish it from the
@@ -446,6 +451,7 @@ async fn record_dropped_call_event<Ctx: WorkerCtx>(
         DropEvent::SettleCustomInvocationBegin {
             lifecycle,
             terminal,
+            cancelled_start,
         } => {
             let cancelled_start = if let Some(terminal) = terminal {
                 terminal
@@ -460,7 +466,7 @@ async fn record_dropped_call_event<Ctx: WorkerCtx>(
                     })?
                     .map_err(|err| TerminalCallError::new(err, ambient_trap_context(ctx)))?
             } else {
-                None
+                cancelled_start
             };
             if let Some(start_index) = cancelled_start {
                 ctx.state.active_custom_invocations.remove(&start_index);
@@ -501,16 +507,10 @@ async fn record_dropped_call_event<Ctx: WorkerCtx>(
                 .map_err(|error| TerminalCallError::new(error, trap_context))?;
         }
         DropEvent::CancelDroppedDurableInput { cancellation } => {
-            let result = async {
-                if cancellation.defer_if_replaying(ctx)? {
-                    return Ok(());
-                }
-                ctx.process_pending_replay_events().await?;
-                cancellation
-                    .cancel()
-                    .await
-                    .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))
-            }
+            let result = cancel_dropped_durable_input_initiation(
+                &mut InlineInitiationAccess::new(ctx),
+                &cancellation,
+            )
             .await;
             result.map_err(|error| TerminalCallError::new(error, ambient_trap_context(ctx)))?;
         }
@@ -532,18 +532,34 @@ where
     D: HasData + ?Sized,
     Ctx: WorkerCtx,
 {
-    if store.with(|mut access| cancellation.defer_if_replaying(get_ctx(access.data_mut())))? {
+    cancel_dropped_durable_input_initiation(
+        &mut InlineInitiationAccess::new(&mut AccessorContext::new(store, get_ctx)),
+        cancellation,
+    )
+    .await
+}
+
+pub(crate) async fn cancel_dropped_durable_input_initiation<Ctx: WorkerCtx>(
+    access: &mut impl InitiationAccess<Ctx>,
+    cancellation: &DroppedDurableInput,
+) -> Result<(), WorkerExecutorError> {
+    let deferred = cancellation.clone();
+    if access
+        .window(move |ctx| deferred.defer_if_replaying(ctx))
+        .await??
+    {
         return Ok(());
     }
-    process_pending_replay_events_access(store, get_ctx).await?;
+    process_pending_replay_events_initiation(access).await?;
     cancellation
         .cancel()
         .await
         .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))
 }
 
-/// Waits for the natural end of replay and switches the Store to live there, so a guest drop
-/// whose cancellation the recorded run never persisted can record it live.
+/// Waits for the natural end of replay and for an invocation that the recorded history did not
+/// close ([`ReplayState::await_unclosed_invocation`]), and switches the Store to live there, so a
+/// guest drop whose cancellation the recorded run never persisted can record it live.
 pub(crate) async fn continue_live_at_natural_tail_end_access<T, D, Ctx>(
     store: &(impl DurableAccess<T, D> + ?Sized),
     get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
@@ -557,14 +573,16 @@ where
     D: HasData + ?Sized,
     Ctx: WorkerCtx,
 {
+    let primary =
+        store.with(|mut access| get_ctx(access.data_mut()).runtime == OwnerRuntime::Agent);
     loop {
         replay.await_natural_tail_end(Some(activity)).await?;
-        let (transition, primary) = store.with(|mut access| {
-            let ctx = get_ctx(access.data_mut());
-            (
-                ctx.prepare_live_continuation_at_replay_tail(true, operation.to_string()),
-                ctx.runtime == OwnerRuntime::Agent,
-            )
+        if primary {
+            replay.await_unclosed_invocation(activity).await;
+        }
+        let transition = store.with(|mut access| {
+            get_ctx(access.data_mut())
+                .prepare_live_continuation_at_replay_tail(true, operation.to_string())
         });
         match transition.await? {
             BeginReplayToLive::ReplayResumed => continue,
@@ -608,17 +626,32 @@ where
     D: HasData + ?Sized,
     Ctx: WorkerCtx,
 {
-    let (oplog, sink, events) = store.with(|mut access| {
-        let ctx = get_ctx(access.data_mut());
-        (
-            ctx.state.oplog.clone(),
-            ctx.state
+    let context = store.with(|mut access| ambient_trap_context(get_ctx(access.data_mut())));
+    drain_dropped_call_events_initiation(&mut InlineInitiationAccess::new(
+        &mut AccessorContext::new(store, get_ctx),
+    ))
+    .await
+    .map_err(|error| TerminalCallError::new(error, context))?
+}
+
+/// The outer error is a transport failure before the queue and its trap context were captured.
+pub(in crate::durable_host) async fn drain_dropped_call_events_initiation<Ctx: WorkerCtx>(
+    access: &mut impl InitiationAccess<Ctx>,
+) -> Result<Result<usize, TerminalCallError>, WorkerExecutorError> {
+    let (oplog, mut drain, context) = access
+        .window(|ctx| {
+            let sink = ctx
+                .state
                 .dropped_call_event_sender()
-                .expect("dropped-call event sender is always available"),
-            ctx.state.take_dropped_call_events(),
-        )
-    });
-    let mut drain = AccessDropEventDrainGuard::new(sink, events);
+                .expect("dropped-call event sender is always available");
+            let events = ctx.state.take_dropped_call_events();
+            (
+                ctx.state.oplog.clone(),
+                AccessDropEventDrainGuard::new(sink, events),
+                ambient_trap_context(ctx),
+            )
+        })
+        .await?;
     let mut recorded = 0;
     let mut first_error = None;
     while drain.start_next() {
@@ -643,7 +676,7 @@ where
                             live_call_permit,
                         });
                         if let Err(err) =
-                            end_durable_function_access(store, get_ctx, function_type, false).await
+                            end_durable_function_initiation(access, function_type, false).await
                             && first_error.is_none()
                         {
                             first_error = Some(TerminalCallError::new(err, context));
@@ -700,7 +733,7 @@ where
                 }
                 if terminal_recorded {
                     if let Err(err) =
-                        end_durable_function_access(store, get_ctx, function_type, false).await
+                        end_durable_function_initiation(access, function_type, false).await
                     {
                         if first_error.is_none() {
                             first_error = Some(TerminalCallError::new(err, trap_context));
@@ -738,8 +771,8 @@ where
             DropEvent::SettleCustomInvocationBegin {
                 lifecycle,
                 terminal,
+                cancelled_start,
             } => {
-                let mut cancelled_start = None;
                 if let Some(handle) = terminal {
                     match handle.await.map_err(|err| {
                         WorkerExecutorError::runtime(format!(
@@ -748,49 +781,41 @@ where
                     }) {
                         Ok(Ok(start_index)) => {
                             *terminal = None;
-                            cancelled_start = start_index;
+                            *cancelled_start = start_index;
                             recorded += 1;
                         }
                         Ok(Err(err)) | Err(err) => {
                             if first_error.is_none() {
-                                first_error = Some(TerminalCallError::new(
-                                    err,
-                                    store.with(|mut access| {
-                                        let ctx = get_ctx(access.data_mut());
-                                        ambient_trap_context(ctx)
-                                    }),
-                                ));
+                                first_error = Some(TerminalCallError::new(err, context));
                             }
                         }
                     }
                 }
                 if terminal.is_none() {
-                    if let Some(start_index) = cancelled_start {
-                        store.with(|mut access| {
-                            get_ctx(access.data_mut())
-                                .state
-                                .active_custom_invocations
-                                .remove(&start_index);
-                        });
+                    if let Some(start_index) = *cancelled_start {
+                        if let Err(error) = access
+                            .window(move |ctx| {
+                                ctx.state.active_custom_invocations.remove(&start_index);
+                            })
+                            .await
+                        {
+                            return Ok(Err(first_error
+                                .unwrap_or_else(|| TerminalCallError::new(error, context))));
+                        }
+                        *cancelled_start = None;
                     }
                     lifecycle.release_initiation();
                 }
             }
             DropEvent::FinishSpan { span_id } => {
                 let span_id = span_id.clone();
-                let finish_result = store.with(|mut access| {
-                    let ctx = get_ctx(access.data_mut());
-                    finish_span_in_memory(ctx, &span_id)
-                });
+                let finish_result = access
+                    .window(move |ctx| finish_span_in_memory(ctx, &span_id))
+                    .await
+                    .and_then(|result| result);
                 if let Err(err) = finish_result {
                     if first_error.is_none() {
-                        first_error = Some(TerminalCallError::new(
-                            err,
-                            store.with(|mut access| {
-                                let ctx = get_ctx(access.data_mut());
-                                ambient_trap_context(ctx)
-                            }),
-                        ));
+                        first_error = Some(TerminalCallError::new(err, context));
                     }
                 } else {
                     recorded += 1;
@@ -799,19 +824,15 @@ where
             DropEvent::FinishP3HttpSpan { cleanup } => {
                 let result = async {
                     cleanup.progress.clone().await?;
-                    store.with(|mut access| {
-                        finish_span_in_memory(get_ctx(access.data_mut()), &cleanup.finished.span_id)
-                    })
+                    let span_id = cleanup.finished.span_id.clone();
+                    access
+                        .window(move |ctx| finish_span_in_memory(ctx, &span_id))
+                        .await?
                 }
                 .await;
                 if let Err(error) = result {
                     if first_error.is_none() {
-                        first_error = Some(TerminalCallError::new(
-                            error,
-                            store.with(|mut access| {
-                                ambient_trap_context(get_ctx(access.data_mut()))
-                            }),
-                        ));
+                        first_error = Some(TerminalCallError::new(error, context));
                     }
                 } else {
                     recorded += 1;
@@ -821,8 +842,7 @@ where
                 disposal,
                 trap_context,
             } => {
-                let mut access = AccessorContext::new(store, get_ctx);
-                if let Err(error) = disposal.finish(&mut access).await {
+                if let Err(error) = disposal.finish_initiation(access).await {
                     if first_error.is_none() {
                         first_error = Some(TerminalCallError::new(error, *trap_context));
                     }
@@ -832,16 +852,10 @@ where
             }
             DropEvent::CancelDroppedDurableInput { cancellation } => {
                 if let Err(error) =
-                    cancel_dropped_durable_input_access(store, get_ctx, cancellation).await
+                    cancel_dropped_durable_input_initiation(access, cancellation).await
                 {
                     if first_error.is_none() {
-                        first_error = Some(TerminalCallError::new(
-                            error,
-                            store.with(|mut access| {
-                                let ctx = get_ctx(access.data_mut());
-                                ambient_trap_context(ctx)
-                            }),
-                        ));
+                        first_error = Some(TerminalCallError::new(error, context));
                     }
                 } else {
                     recorded += 1;
@@ -859,17 +873,16 @@ where
         drain.finish_current();
     }
     if let Some(err) = first_error {
-        return Err(err);
+        return Ok(Err(err));
     }
     drain.disarm();
-    Ok(recorded)
+    Ok(Ok(recorded))
 }
 
 #[cfg(test)]
 pub(super) mod tests {
     use super::super::tests::InMemoryOplog;
     use super::*;
-    use golem_common::model::component::ComponentId;
     use golem_common::model::environment::EnvironmentId;
     use golem_common::model::oplog::{SpanFinished, SpanOutcome};
     use golem_common::model::regions::DeletedRegions;
@@ -881,6 +894,7 @@ pub(super) mod tests {
             timestamp: Timestamp::now_utc(),
             entity_parent_start_index: None,
             name: "test-policy".to_string(),
+            invocation_id: None,
         }
     }
 
@@ -903,10 +917,7 @@ pub(super) mod tests {
         let replay = ReplayState::new_for_owner(
             OwnedAgentId {
                 environment_id: EnvironmentId::new(),
-                agent_id: AgentId {
-                    component_id: ComponentId::new(),
-                    agent_id: "cleanup-test".to_string(),
-                },
+                agent_id: AgentId::from_parts(7, 1),
             },
             oplog.clone(),
             DeletedRegions::default(),
@@ -914,23 +925,24 @@ pub(super) mod tests {
             crate::durable_host::tool::operation::OwnerToolOperations::new(),
             oplog.current_oplog_index().await,
             None,
+            crate::durable_host::replay_state::ReplayOverlap::SERIAL,
         )
         .await
         .unwrap();
         cleanup_recorder_for_store(
             oplog,
             replay,
-            Some(InvocationExecutionMode::Live),
-            Arc::new(std::sync::atomic::AtomicBool::new(live)),
+            StoreReplayState::incomplete_entity_for_test(Arc::new(
+                std::sync::atomic::AtomicBool::new(live),
+            )),
             persisted,
         )
     }
 
-    pub(crate) fn cleanup_recorder_for_store(
+    pub(in crate::durable_host) fn cleanup_recorder_for_store(
         oplog: Arc<dyn Oplog>,
         replay: ReplayState,
-        entity_execution_mode: Option<InvocationExecutionMode>,
-        local_live_tail: Arc<std::sync::atomic::AtomicBool>,
+        store_replay_state: StoreReplayState,
         persisted: bool,
     ) -> (
         HttpSpanCleanupRecorder,
@@ -941,8 +953,7 @@ pub(super) mod tests {
             HttpSpanCleanupRecorder {
                 oplog,
                 replay,
-                entity_execution_mode,
-                local_live_tail,
+                store_replay_state,
                 persisted,
                 parent: None,
                 send_start_index: OplogIndex::from_u64(17),
@@ -1014,8 +1025,11 @@ pub(super) mod tests {
         for live_at_drop in [true, false] {
             let oplog = Arc::new(InMemoryOplog::new());
             oplog.add(noop()).await.unwrap();
-            let (recorder, mut events) = cleanup_recorder(oplog.clone(), live_at_drop, true).await;
-            let local_live_tail = recorder.local_live_tail.clone();
+            let (mut recorder, mut events) =
+                cleanup_recorder(oplog.clone(), live_at_drop, true).await;
+            let local_live_tail = Arc::new(std::sync::atomic::AtomicBool::new(live_at_drop));
+            recorder.store_replay_state =
+                StoreReplayState::incomplete_entity_for_test(local_live_tail.clone());
             recorder.record(finished());
             local_live_tail.store(!live_at_drop, std::sync::atomic::Ordering::Release);
             let DropEvent::FinishP3HttpSpan { cleanup } = events.try_recv().unwrap() else {

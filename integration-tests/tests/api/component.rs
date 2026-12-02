@@ -16,7 +16,6 @@ use golem_client::api::{
     RegistryServiceClient, RegistryServiceCreateComponentError, RegistryServiceGetComponentError,
     RegistryServiceGetEnvironmentComponentError, RegistryServiceUpdateComponentError,
 };
-use golem_common::model::Empty;
 use golem_common::model::account::AccountEmail;
 use golem_common::model::agent::AgentConfigEntryDto;
 use golem_common::model::agent::{
@@ -40,15 +39,183 @@ use golem_common::schema::{
     AgentConstructorSchema, AgentMethodSchema, AgentTypeSchema, FieldSource, InputSchema,
     MetadataEnvelope, NamedField, OutputSchema, SchemaGraph, SchemaType, SchemaValue,
 };
+use golem_schema::Empty;
+use golem_service_base::clients::registry::{
+    GrpcRegistryService, GrpcRegistryServiceConfig, RegistryService as _,
+};
+use golem_service_base::storage::blob::fs::FileSystemBlobStorage;
+use golem_service_base::storage::blob::{BlobStorageLabelledApi, BlobStorageNamespace};
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::{TestDsl, TestDslExtended};
 use pretty_assertions::{assert_eq, assert_matches, assert_ne};
 use serde_json::json;
 use std::collections::BTreeMap;
+use std::path::Path;
 use test_r::{inherit_test_dep, test};
 use tokio::fs::File;
 
 inherit_test_dep!(EnvBasedTestDependencies);
+
+#[test]
+async fn component_upload_deduplication_is_account_scoped(
+    deps: &EnvBasedTestDependencies,
+) -> anyhow::Result<()> {
+    let owner = deps.user().await?;
+    let other = deps.user().await?;
+    let (app, first) = owner.app_and_env().await?;
+    let second = owner.env(&app.id).await?;
+    let (_, separate) = other.app_and_env().await?;
+    // Spawned registry and compilation services share this store, not the DSL's fixture store.
+    let blob_storage = FileSystemBlobStorage::attach_existing(
+        &std::env::temp_dir().join("ittest-local-object-store/golem"),
+    )?;
+    let blobs = blob_storage.with("component_upload_deduplication", "list");
+    let namespace = |account_id| BlobStorageNamespace::ComponentUploads { account_id };
+    let root = Path::new("");
+
+    let fresh = owner
+        .component(&first.id, "it_agent_counters_release")
+        .name("it:agent-counters")
+        .store()
+        .await?;
+    let owner_namespace = namespace(*owner.account_id());
+    let owner_objects = blobs.list_dir(owner_namespace.clone(), root).await?;
+    assert_eq!(owner_objects.len(), 1);
+    let reused = owner
+        .component(&second.id, "it_agent_counters_release")
+        .name("it:agent-counters")
+        .store()
+        .await?;
+    let isolated = other
+        .component(&separate.id, "it_agent_counters_release")
+        .name("it:agent-counters")
+        .store()
+        .await?;
+    let separate_namespace = namespace(*other.account_id());
+    let separate_objects = blobs.list_dir(separate_namespace.clone(), root).await?;
+    assert_eq!(separate_objects.len(), 1);
+    assert_eq!(fresh.wasm_hash, isolated.wasm_hash);
+    let response_contract = |component| -> anyhow::Result<_> {
+        let mut response = serde_json::to_value(component)?;
+        let fields = response.as_object_mut().unwrap();
+        for field in ["id", "environmentId", "createdAt"] {
+            fields.remove(field).unwrap();
+        }
+        // Provisioning creates fresh card identities and reflection can reorder schema definitions.
+        let metadata = fields.get_mut("metadata").unwrap().as_object_mut().unwrap();
+        metadata.remove("agentTypes").unwrap();
+        let normalize_permissions = |config: &mut serde_json::Value| {
+            let permissions = config["initialPermissions"].as_object_mut().unwrap();
+            permissions.remove("cardId");
+            permissions.remove("createdAt");
+        };
+        normalize_permissions(metadata.get_mut("componentProvisionConfig").unwrap());
+        for config in metadata["agentTypeProvisionConfigs"]
+            .as_object_mut()
+            .unwrap()
+            .values_mut()
+        {
+            normalize_permissions(config);
+        }
+        Ok(response)
+    };
+    assert_eq!(response_contract(&fresh)?, response_contract(&reused)?);
+
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while blobs.list_dir(owner_namespace.clone(), root).await?.len() > 1 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    assert_eq!(
+        blobs.list_dir(owner_namespace.clone(), root).await?,
+        owner_objects
+    );
+
+    let client = owner.registry_service_client().await;
+    let sentinel = serde_json::from_value(json!({"componentName": "probe:collection"}))?;
+    client
+        .create_component(
+            &first.id.0,
+            &sentinel,
+            vec![0, b'a', b's', b'm', 0x0d, 0, 1, 0],
+            None::<Vec<u8>>,
+        )
+        .await?;
+    let sentinel_key = blobs
+        .list_dir(owner_namespace.clone(), root)
+        .await?
+        .into_iter()
+        .find(|key| !owner_objects.contains(key))
+        .expect("the first environment's unshared upload exists before deletion");
+    client
+        .delete_environment(&first.id.0, first.revision.into())
+        .await?;
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while blobs
+            .list_dir(owner_namespace.clone(), root)
+            .await?
+            .contains(&sentinel_key)
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    let registry = deps.registry_service();
+    let grpc = GrpcRegistryService::new(&GrpcRegistryServiceConfig {
+        host: registry.grpc_host().to_string(),
+        port: registry.grpc_port(),
+        ..Default::default()
+    });
+    let expected = tokio::fs::read(
+        deps.component_directory()
+            .join("it_agent_counters_release.wasm"),
+    )
+    .await?;
+    assert_eq!(
+        grpc.download_component(reused.id, reused.revision).await?,
+        expected
+    );
+    blob_storage
+        .with("component_upload_deduplication", "clear_compiled_cache")
+        .delete_dir(
+            BlobStorageNamespace::CompilationCache,
+            Path::new(&reused.wasm_hash.to_string()),
+        )
+        .await?;
+    let agent = golem_common::agent_key!("Counter", "first-start-after-peer-deletion");
+    owner.start_agent(&reused.id, agent.clone()).await?;
+    let result = owner
+        .invoke_and_await_agent(&reused, &agent, "increment", golem_common::data_value!())
+        .await?;
+    assert_eq!(result.into_return_value(), Some(SchemaValue::U32(1)));
+    assert_eq!(
+        blobs.list_dir(owner_namespace.clone(), root).await?,
+        owner_objects
+    );
+
+    client
+        .delete_environment(&second.id.0, second.revision.into())
+        .await?;
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while !blobs
+            .list_dir(owner_namespace.clone(), root)
+            .await?
+            .is_empty()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    assert_eq!(
+        blobs.list_dir(separate_namespace, root).await?,
+        separate_objects
+    );
+    Ok(())
+}
 
 fn default_agent_type_provision_config_creation(
     account_email: AccountEmail,
@@ -96,6 +263,95 @@ async fn create_and_get_component(deps: &EnvBasedTestDependencies) -> anyhow::Re
         assert_eq!(fetched_components.values, vec![component]);
     }
 
+    Ok(())
+}
+
+#[test]
+async fn component_upload_checks_package_layer_digest(
+    deps: &EnvBasedTestDependencies,
+) -> anyhow::Result<()> {
+    let user = deps.user().await?.with_auto_deploy(false);
+    let client = deps.registry_service().client(&user.token).await;
+    let (_, env) = user.app_and_env().await?;
+    let wasm = vec![0, b'a', b's', b'm', 0x0d, 0, 1, 0]; // Empty Wasm component.
+    let package_metadata = json!({
+        "source": "./fixture.tar",
+        "packageDigest": format!("sha256:{}", "12".repeat(32)),
+        "layerDigest": "sha256:24eaf3439a60c96764c4f2c92a0a81b52bd4fe5d5b91f090184a0f6486b1bf29",
+    });
+    let mut invalid = package_metadata.clone();
+    invalid["layerDigest"] = json!(format!("sha256:{}", "34".repeat(32)));
+    let bad = serde_json::from_value(json!({
+        "componentName": "probe:bad-layer",
+        "packageMetadata": invalid,
+    }))?;
+    let result = client
+        .create_component(&env.id.0, &bad, wasm.clone(), None::<Vec<u8>>)
+        .await;
+    assert_matches!(result, Err(golem_client::Error::Item(
+        RegistryServiceCreateComponentError::Error400(body)
+    )) if body.errors.iter().any(|error| error.contains("bad-layer") && error.contains("digest")));
+    assert!(
+        client
+            .list_environment_components(&env.id.0)
+            .await?
+            .values
+            .is_empty()
+    );
+
+    for (name, metadata) in [
+        ("probe:packaged", package_metadata),
+        ("probe:local", json!(null)),
+    ] {
+        let mut request = json!({ "componentName": name });
+        if !metadata.is_null() {
+            request["packageMetadata"] = metadata.clone();
+        }
+        let request = serde_json::from_value(request)?;
+        let created = client
+            .create_component(&env.id.0, &request, wasm.clone(), None::<Vec<u8>>)
+            .await?;
+        assert_eq!(serde_json::to_value(&created)?["packageMetadata"], metadata);
+        let fetched = client.get_component(&created.id.0).await?;
+        assert_eq!(serde_json::to_value(&fetched)?["packageMetadata"], metadata);
+
+        if name == "probe:packaged" {
+            let revision = json!({ "currentRevision": created.revision });
+            let mut invalid_update = revision.clone();
+            invalid_update["packageMetadata"] = invalid.clone();
+            let result = client
+                .update_component(
+                    &created.id.0,
+                    &serde_json::from_value(invalid_update)?,
+                    Some(wasm.clone()),
+                    None::<Vec<u8>>,
+                )
+                .await;
+            assert_matches!(result, Err(golem_client::Error::Item(
+                RegistryServiceUpdateComponentError::Error400(body)
+            )) if body.errors.iter().any(|error| error.contains("packaged") && error.contains("digest")));
+            assert_eq!(client.get_component(&created.id.0).await?, fetched);
+
+            let config_only = client
+                .update_component(
+                    &created.id.0,
+                    &serde_json::from_value(revision)?,
+                    None::<Vec<u8>>,
+                    None::<Vec<u8>>,
+                )
+                .await?;
+            assert_eq!(config_only.package_metadata, fetched.package_metadata);
+            let ordinary_upload = client
+                .update_component(
+                    &created.id.0,
+                    &serde_json::from_value(json!({ "currentRevision": config_only.revision }))?,
+                    Some(wasm.clone()),
+                    None::<Vec<u8>>,
+                )
+                .await?;
+            assert!(ordinary_upload.package_metadata.is_none());
+        }
+    }
     Ok(())
 }
 
@@ -264,6 +520,7 @@ async fn component_update_removes_provision_configs_for_removed_agent_types(
         .update_component(
             &component.id.0,
             &ComponentUpdate {
+                package_metadata: None,
                 current_revision: component.revision,
                 config_schema: None,
                 component_provision_config: None,
@@ -339,6 +596,7 @@ async fn component_update_rejects_new_agent_type_without_initial_permissions(
         .update_component(
             &component.id.0,
             &ComponentUpdate {
+                package_metadata: None,
                 current_revision: component.revision,
                 config_schema: None,
                 component_provision_config: None,
@@ -396,6 +654,7 @@ async fn component_update_preserves_existing_provision_config_when_omitted(
         .update_component(
             &component.id.0,
             &ComponentUpdate {
+                package_metadata: None,
                 current_revision: component.revision,
                 config_schema: None,
                 component_provision_config: None,
@@ -467,6 +726,7 @@ async fn component_update_with_wrong_revision_is_rejected(
         .update_component(
             &component.id.0,
             &ComponentUpdate {
+                package_metadata: None,
                 current_revision: component.revision.next()?,
                 config_schema: None,
                 component_provision_config: None,
@@ -525,6 +785,7 @@ async fn component_update_rejects_reset_override_when_compatibility_check_enable
         .update_component(
             &component.id.0,
             &ComponentUpdate {
+                package_metadata: None,
                 current_revision: component.revision,
                 config_schema: None,
                 component_provision_config: None,
@@ -583,6 +844,7 @@ async fn component_update_allows_reset_override_when_compatibility_check_disable
         .update_component(
             &component.id.0,
             &ComponentUpdate {
+                package_metadata: None,
                 current_revision: component.revision,
                 config_schema: None,
                 component_provision_config: None,
@@ -719,6 +981,7 @@ async fn create_component_with_plugins_and_update_installations(
         .update_component(
             &component.id.0,
             &ComponentUpdate {
+                package_metadata: None,
                 current_revision: component.revision,
                 config_schema: None,
                 component_provision_config: None,
@@ -728,8 +991,7 @@ async fn create_component_with_plugins_and_update_installations(
                     AgentTypeProvisionConfigUpdate {
                         plugin_updates: vec![PluginInstallationAction::Update(
                             PluginInstallationUpdate {
-                                environment_plugin_grant_id: installed_plugin
-                                    .environment_plugin_grant_id,
+                                installation_name: installed_plugin.installation_name.clone(),
                                 new_priority: Some(PluginPriority(1)),
                                 new_parameters: None,
                             },
@@ -765,6 +1027,7 @@ async fn create_component_with_plugins_and_update_installations(
         .update_component(
             &component.id.0,
             &ComponentUpdate {
+                package_metadata: None,
                 current_revision: component_v2.revision,
                 config_schema: None,
                 component_provision_config: None,
@@ -774,8 +1037,7 @@ async fn create_component_with_plugins_and_update_installations(
                     AgentTypeProvisionConfigUpdate {
                         plugin_updates: vec![PluginInstallationAction::Uninstall(
                             PluginUninstallation {
-                                environment_plugin_grant_id: installed_plugin
-                                    .environment_plugin_grant_id,
+                                installation_name: installed_plugin.installation_name.clone(),
                             },
                         )],
                         ..Default::default()
@@ -852,6 +1114,7 @@ async fn update_component_with_plugin(deps: &EnvBasedTestDependencies) -> anyhow
         .update_component(
             &component.id.0,
             &ComponentUpdate {
+                package_metadata: None,
                 current_revision: component.revision,
                 config_schema: None,
                 component_provision_config: None,
@@ -861,6 +1124,7 @@ async fn update_component_with_plugin(deps: &EnvBasedTestDependencies) -> anyhow
                     AgentTypeProvisionConfigUpdate {
                         plugin_updates: vec![PluginInstallationAction::Install(
                             PluginInstallation {
+                                installation_name: "processor".to_string(),
                                 environment_plugin_grant_id: oplog_plugin_grant.id,
                                 priority: PluginPriority(0),
                                 parameters: plugin_parameters.clone(),
@@ -1002,15 +1266,18 @@ async fn list_agent_types(deps: &EnvBasedTestDependencies) -> anyhow::Result<()>
         }],
         dependencies: vec![],
         mode: AgentMode::Durable,
+        serial: true,
         http_mount: None,
         snapshotting: Snapshotting::Disabled(Empty {}),
         config: Vec::new(),
+        a2a: None,
     };
 
     let component = client
         .create_component(
             &env.id.0,
             &ComponentCreation {
+                package_metadata: None,
                 component_name: ComponentName("it:agent-counters".to_string()),
                 config_schema: Default::default(),
                 component_provision_config: Default::default(),
@@ -1138,6 +1405,7 @@ async fn create_component_with_duplicate_plugin_priorities_fails(
         .create_component(
             &env.id.0,
             &ComponentCreation {
+                package_metadata: None,
                 component_name: ComponentName("duplicate-priority".to_string()),
                 config_schema: Default::default(),
                 component_provision_config: Default::default(),
@@ -1150,11 +1418,13 @@ async fn create_component_with_duplicate_plugin_priorities_fails(
                         ),
                         plugin_installations: vec![
                             PluginInstallation {
+                                installation_name: "processor".to_string(),
                                 environment_plugin_grant_id: grant_1.id,
                                 priority: PluginPriority(0),
                                 parameters: BTreeMap::new(),
                             },
                             PluginInstallation {
+                                installation_name: "other-processor".to_string(),
                                 environment_plugin_grant_id: grant_2.id,
                                 priority: PluginPriority(0),
                                 parameters: BTreeMap::new(),
@@ -1194,7 +1464,7 @@ async fn create_component_with_duplicate_plugin_priorities_fails(
 
 #[test]
 #[tracing::instrument]
-async fn create_component_with_duplicate_plugin_grant_ids_fails(
+async fn create_component_with_duplicate_plugin_installation_names_fails(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
     let user = deps.user().await?.with_auto_deploy(false);
@@ -1236,6 +1506,7 @@ async fn create_component_with_duplicate_plugin_grant_ids_fails(
         .create_component(
             &env.id.0,
             &ComponentCreation {
+                package_metadata: None,
                 component_name: ComponentName("duplicate-grant".to_string()),
                 config_schema: Default::default(),
                 component_provision_config: Default::default(),
@@ -1248,11 +1519,13 @@ async fn create_component_with_duplicate_plugin_grant_ids_fails(
                         ),
                         plugin_installations: vec![
                             PluginInstallation {
+                                installation_name: "processor".to_string(),
                                 environment_plugin_grant_id: grant.id,
                                 priority: PluginPriority(0),
                                 parameters: BTreeMap::new(),
                             },
                             PluginInstallation {
+                                installation_name: "processor".to_string(),
                                 environment_plugin_grant_id: grant.id,
                                 priority: PluginPriority(1),
                                 parameters: BTreeMap::new(),
@@ -1365,6 +1638,7 @@ async fn update_component_with_duplicate_plugin_priorities_fails(
         .update_component(
             &component.id.0,
             &ComponentUpdate {
+                package_metadata: None,
                 current_revision: component.revision,
                 config_schema: None,
                 component_provision_config: None,
@@ -1374,11 +1648,13 @@ async fn update_component_with_duplicate_plugin_priorities_fails(
                     AgentTypeProvisionConfigUpdate {
                         plugin_updates: vec![
                             PluginInstallationAction::Install(PluginInstallation {
+                                installation_name: "processor".to_string(),
                                 environment_plugin_grant_id: grant_1.id,
                                 priority: PluginPriority(0),
                                 parameters: BTreeMap::new(),
                             }),
                             PluginInstallationAction::Install(PluginInstallation {
+                                installation_name: "other-processor".to_string(),
                                 environment_plugin_grant_id: grant_2.id,
                                 priority: PluginPriority(0),
                                 parameters: BTreeMap::new(),
@@ -1410,7 +1686,7 @@ async fn update_component_with_duplicate_plugin_priorities_fails(
 
 #[test]
 #[tracing::instrument]
-async fn update_component_with_duplicate_plugin_grant_ids_fails(
+async fn update_component_with_duplicate_plugin_installation_names_fails(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
     let user = deps.user().await?.with_auto_deploy(false);
@@ -1457,6 +1733,7 @@ async fn update_component_with_duplicate_plugin_grant_ids_fails(
         .update_component(
             &component.id.0,
             &ComponentUpdate {
+                package_metadata: None,
                 current_revision: component.revision,
                 config_schema: None,
                 component_provision_config: None,
@@ -1466,11 +1743,13 @@ async fn update_component_with_duplicate_plugin_grant_ids_fails(
                     AgentTypeProvisionConfigUpdate {
                         plugin_updates: vec![
                             PluginInstallationAction::Install(PluginInstallation {
+                                installation_name: "processor".to_string(),
                                 environment_plugin_grant_id: grant.id,
                                 priority: PluginPriority(0),
                                 parameters: BTreeMap::new(),
                             }),
                             PluginInstallationAction::Install(PluginInstallation {
+                                installation_name: "processor".to_string(),
                                 environment_plugin_grant_id: grant.id,
                                 priority: PluginPriority(1),
                                 parameters: BTreeMap::new(),

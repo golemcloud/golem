@@ -19,6 +19,7 @@ import {
 } from "../../src/internal/schema-model/wit.js"
 import { compile, type CompiledWitCodec } from "../../src/WitCodec.js"
 import { Uint64 } from "../../src/WitTypes.js"
+import { withCaller } from "../mocks/golem-agent-invocation-context.js"
 
 const Request = Schema.Struct({
   source: Schema.String,
@@ -70,7 +71,7 @@ export const artifactDefinition = toolDefinition("artifact").command(
 
 export interface ProviderObservation {
   readonly path: string
-  readonly principal: unknown
+  readonly caller: string
   readonly input: unknown
   readonly stdinClosed: boolean
 }
@@ -94,7 +95,7 @@ export const installArtifactProvider = (observations: ProviderObservation[]) =>
           yield* context.stderr!(Stream.succeed(Uint8Array.of(0, 1, 2)))
           observations.push({
             path: "render/execute",
-            principal: context.principal,
+            caller: context.caller.immediate.toString(),
             input,
             stdinClosed,
           })
@@ -116,7 +117,7 @@ export const installArtifactProvider = (observations: ProviderObservation[]) =>
         Effect.sync(() => {
           observations.push({
             path: "render/status",
-            principal: context.principal,
+            caller: context.caller.immediate.toString(),
             input: { artifactId },
             stdinClosed: true,
           })
@@ -181,14 +182,15 @@ export const loopbackTransport = (principal: unknown): ToolTransport => ({
       return {
         result: Effect.tryPromise({
           try: () =>
-            invokeRegistered(
-              tool,
-              [...path],
-              input,
-              stdin,
-              stdout?.writer as Streams.ToolOutputWriter | undefined,
-              stderr?.writer as Streams.ToolOutputWriter | undefined,
-              principal,
+            withCaller(principal, () =>
+              invokeRegistered(
+                tool,
+                [...path],
+                input,
+                stdin,
+                stdout?.writer as Streams.ToolOutputWriter | undefined,
+                stderr?.writer as Streams.ToolOutputWriter | undefined,
+              ),
             ),
           catch: (error) => error,
         }),

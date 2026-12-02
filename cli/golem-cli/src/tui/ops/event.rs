@@ -21,13 +21,13 @@ use super::stream::StreamMessage;
 use crate::command_handler::{
     EmbeddedSshResult, SshCompletionCandidate, SshEditorServices, SshSession,
 };
-use crate::model::agent::{AgentListPageCursor, AgentsMetadataResponseView};
+use crate::model::agent::{AgentListCursor, AgentsMetadataResponseView};
 use crate::tui::context_executor::TuiContextTaskResult;
 use golem_common::model::agent::DeployedRegisteredAgentType;
 
 pub(in crate::tui) struct AgentRefreshPayload {
     pub(in crate::tui) agents: AgentsMetadataResponseView,
-    pub(in crate::tui) cursor: AgentListPageCursor,
+    pub(in crate::tui) cursor: Option<AgentListCursor>,
     pub(in crate::tui) agent_types: Option<Result<Vec<DeployedRegisteredAgentType>, String>>,
 }
 

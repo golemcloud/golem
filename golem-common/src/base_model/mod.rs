@@ -13,13 +13,17 @@
 // limitations under the License.
 
 pub mod account;
+pub mod account_path;
 pub mod account_usage;
+pub mod address_class;
 pub mod agent;
 pub mod agent_config;
+pub(crate) mod agent_id;
 pub mod agent_secret;
 pub mod api;
 pub mod application;
 pub mod auth;
+pub mod authority;
 pub mod base64;
 pub mod caller;
 pub mod card;
@@ -39,7 +43,9 @@ pub mod environment_tool_middleware_grant;
 pub mod error;
 pub mod external_agent_secret;
 pub mod http_api_deployment;
+pub mod interrupt;
 pub mod invocation_context;
+pub mod invocation_id;
 pub mod json;
 pub mod login;
 pub mod mcp_deployment;
@@ -49,6 +55,7 @@ pub mod optional_field_update;
 pub mod path;
 pub mod permission_share;
 pub mod plan;
+pub mod plan_dimension;
 pub mod plugin_registration;
 pub mod quota;
 pub mod regions;
@@ -65,9 +72,13 @@ pub mod worker;
 pub mod worker_filter;
 
 pub use durable_stream::*;
+pub use interrupt::InterruptKind;
+pub use invocation_id::{
+    IdempotencyScope, InvocationOwner, InvocationRequestKey, OwnedInvocationId,
+    StandaloneToolInvocation,
+};
 pub use worker_filter::*;
 
-use crate::base_model::component::ComponentId;
 use crate::{declare_structs, newtype_uuid};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::cmp::Ordering;
@@ -104,6 +115,32 @@ impl FromStr for Timestamp {
             Some(ts) => Ok(Self(ts)),
             None => Err("Invalid timestamp".to_string()),
         }
+    }
+}
+
+impl golem_schema::schema::IntoSchema for Timestamp {
+    fn type_id() -> golem_schema::schema::TypeId {
+        golem_schema::schema::TypeId::new("golem_common.base_model.Timestamp")
+    }
+
+    fn register_in(
+        builder: &mut golem_schema::schema::SchemaBuilder,
+    ) -> golem_schema::schema::SchemaType {
+        <String as golem_schema::schema::IntoSchema>::register_in(builder)
+    }
+
+    fn to_value(&self) -> golem_schema::schema::SchemaValue {
+        golem_schema::schema::IntoSchema::to_value(&self.0.format_nanoseconds().to_string())
+    }
+}
+
+impl golem_schema::schema::FromSchema for Timestamp {
+    fn from_value(
+        value: &golem_schema::schema::SchemaValue,
+    ) -> Result<Self, golem_schema::schema::FromSchemaError> {
+        <String as golem_schema::schema::FromSchema>::from_value(value)?
+            .parse()
+            .map_err(golem_schema::schema::FromSchemaError::custom)
     }
 }
 
@@ -148,6 +185,9 @@ newtype_uuid!(
     wit_owner: "golem:core@2.0.0/types"
 );
 
+// The unique part of an accepted invocation identity, without its owning agent.
+newtype_uuid!(InvocationId);
+
 #[cfg(feature = "full")]
 impl From<Timestamp> for wasmtime_wasi::p3::bindings::clocks::system_clock::Instant {
     fn from(value: Timestamp) -> Self {
@@ -158,28 +198,6 @@ impl From<Timestamp> for wasmtime_wasi::p3::bindings::clocks::system_clock::Inst
         }
     }
 }
-
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Eq,
-    Hash,
-    PartialOrd,
-    Ord,
-    Serialize,
-    Deserialize,
-    Default,
-    golem_schema_derive::IntoSchema,
-    golem_schema_derive::FromSchema,
-)]
-#[cfg_attr(
-    feature = "full",
-    derive(desert_rust::BinaryCodec, poem_openapi::Object,)
-)]
-#[cfg_attr(feature = "full", oai(rename_all = "camelCase"))]
-#[serde(rename_all = "camelCase")]
-pub struct Empty {}
 
 #[derive(
     Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
@@ -217,25 +235,7 @@ impl ShardId {
     }
 
     pub fn hash_agent_id(agent_id: &AgentId) -> i64 {
-        let (high_bits, low_bits) = (
-            (agent_id.component_id.0.as_u128() >> 64) as i64,
-            agent_id.component_id.0.as_u128() as i64,
-        );
-        let high = Self::hash_string(&high_bits.to_string());
-        let agent_name = &agent_id.agent_id;
-        let component_agent_name = format!("{low_bits}{agent_name}");
-        let low = Self::hash_string(&component_agent_name);
-        ((high as i64) << 32) | ((low as i64) & 0xFFFFFFFF)
-    }
-
-    fn hash_string(string: &str) -> i32 {
-        let mut hash = 0;
-        if hash == 0 && !string.is_empty() {
-            for val in &mut string.bytes() {
-                hash = 31_i32.wrapping_mul(hash).wrapping_add(val as i32);
-            }
-        }
-        hash
+        agent_id.routing_hash()
     }
 
     pub fn is_left_neighbor(&self, other: &ShardId) -> bool {
@@ -249,95 +249,11 @@ impl Display for ShardId {
     }
 }
 
-#[derive(
-    Clone,
-    Debug,
-    Eq,
-    PartialEq,
-    Ord,
-    PartialOrd,
-    Hash,
-    serde::Serialize,
-    serde::Deserialize,
-    golem_schema_derive::IntoSchema,
-    golem_schema_derive::FromSchema,
-)]
-#[cfg_attr(
-    feature = "full",
-    derive(desert_rust::BinaryCodec, poem_openapi::Object)
-)]
-#[cfg_attr(feature = "full", desert(evolution()))]
-#[cfg_attr(feature = "full", oai(rename_all = "camelCase"))]
-#[serde(rename_all = "camelCase")]
-#[schema(named = "agent-id")]
-pub struct AgentId {
-    pub component_id: ComponentId,
-    pub agent_id: String,
-}
+pub use agent_id::{AgentId, RESERVED_TYPE_TAG};
 
-impl AgentId {
-    pub fn to_redis_key(&self) -> String {
-        format!("{}:{}", self.component_id.0, self.agent_id)
-    }
-
-    pub fn to_agent_urn(&self) -> String {
-        format!("urn:worker:{}/{}", self.component_id, self.agent_id)
-    }
-
-    /// Gives the agent name in percent-encoding. The function encodes each character that is not
-    /// an unreserved URL character, so the result is one segment of a URL path.
-    ///
-    /// The result can be longer than a file name can be, so it is not a directory name.
-    pub fn agent_name_encoded(&self) -> String {
-        urlencoding::encode(&self.agent_id).into_owned()
-    }
-}
-
-impl FromStr for AgentId {
-    type Err = String;
-
-    /// Reads `<component_id>:<agent_name>`. The function splits the text at its first `:`,
-    /// because a component id holds no `:` and an agent name can hold one.
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        if let Some((component_id, agent_name)) = s.split_once(':') {
-            let component_id_uuid = Uuid::from_str(component_id)
-                .map_err(|_| format!("invalid component id: {s} - expected uuid"))?;
-            let component_id = ComponentId(component_id_uuid);
-            Ok(Self {
-                component_id,
-                agent_id: agent_name.to_string(),
-            })
-        } else {
-            Err(format!(
-                "invalid agent id: {s} - expected format: <component_id>:<agent_name>"
-            ))
-        }
-    }
-}
-
-impl Display for AgentId {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&format!("{}/{}", self.component_id, self.agent_id))
-    }
-}
-
-impl AsRef<AgentId> for &AgentId {
-    fn as_ref(&self) -> &AgentId {
-        self
-    }
-}
-
-#[derive(
-    Clone,
-    Debug,
-    Eq,
-    PartialEq,
-    Hash,
-    serde::Serialize,
-    serde::Deserialize,
-    golem_schema_derive::IntoSchema,
-    golem_schema_derive::FromSchema,
-)]
+// The schema of `PromiseId` is implemented in `schema::common_impls`: it follows the WIT
+// `promise-id` record, whose `fingerprint` is a plain `uuid`.
+#[derive(Clone, Debug, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(
     feature = "full",
     derive(desert_rust::BinaryCodec, poem_openapi::Object)
@@ -347,18 +263,30 @@ impl AsRef<AgentId> for &AgentId {
 #[serde(rename_all = "camelCase")]
 pub struct PromiseId {
     pub agent_id: AgentId,
+    /// The incarnation of the agent that created the promise. A re-created agent keeps its
+    /// agent ID but gets a new fingerprint, so this tells apart the promises of the two.
+    pub fingerprint: AgentFingerprint,
     pub oplog_idx: OplogIndex,
 }
 
 impl PromiseId {
-    pub fn to_redis_key(&self) -> String {
-        format!("{}:{}", self.agent_id.to_redis_key(), self.oplog_idx)
+    /// The storage key of the promise of an agent in the environment:
+    /// `{env-uuid}/{agent-uuid}:{fingerprint}:{oplog-index}`.
+    pub fn storage_key(&self, environment_id: environment::EnvironmentId) -> String {
+        format!(
+            "{environment_id}/{}:{}:{}",
+            self.agent_id, self.fingerprint, self.oplog_idx
+        )
     }
 }
 
 impl Display for PromiseId {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}/{}", self.agent_id, self.oplog_idx)
+        write!(
+            f,
+            "{}/{}/{}",
+            self.agent_id, self.fingerprint, self.oplog_idx
+        )
     }
 }
 
@@ -587,12 +515,14 @@ impl IdempotencyKey {
 
     /// Generates a deterministic idempotency key in the namespace of `base` from arbitrary bytes.
     pub fn derived_from_bytes(base: &IdempotencyKey, name: &[u8]) -> Self {
-        let namespace = if let Ok(base_uuid) = Uuid::parse_str(&base.value) {
-            base_uuid
-        } else {
-            Uuid::new_v5(&Self::ROOT_NS, base.value.as_bytes())
-        };
-        Self::from_uuid(Uuid::new_v5(&namespace, name))
+        Self::from_uuid(Uuid::new_v5(&base.to_uuid(), name))
+    }
+
+    /// The UUID of this key: the key itself when it is a UUID, otherwise a UUIDv5 of the key in
+    /// the ROOT_NS namespace.
+    pub fn to_uuid(&self) -> Uuid {
+        Uuid::parse_str(&self.value)
+            .unwrap_or_else(|_| Uuid::new_v5(&Self::ROOT_NS, self.value.as_bytes()))
     }
 }
 
@@ -692,6 +622,9 @@ pub enum AgentStatus {
     Failed,
     /// The worker exited after a successful invocation and can no longer be invoked
     Exited,
+    /// The worker is a never-live sandbox: it replays its history and never runs live.
+    /// The folded status underneath is kept as the underlying status.
+    Sandboxed,
 }
 
 impl PartialOrd for AgentStatus {
@@ -720,6 +653,7 @@ impl FromStr for AgentStatus {
             "retrying" => Ok(AgentStatus::Retrying),
             "failed" => Ok(AgentStatus::Failed),
             "exited" => Ok(AgentStatus::Exited),
+            "sandboxed" => Ok(AgentStatus::Sandboxed),
             _ => Err(format!("Unknown worker status: {s}")),
         }
     }
@@ -735,6 +669,7 @@ impl Display for AgentStatus {
             AgentStatus::Retrying => write!(f, "Retrying"),
             AgentStatus::Failed => write!(f, "Failed"),
             AgentStatus::Exited => write!(f, "Exited"),
+            AgentStatus::Sandboxed => write!(f, "Sandboxed"),
         }
     }
 }
@@ -751,6 +686,7 @@ impl TryFrom<i32> for AgentStatus {
             4 => Ok(AgentStatus::Retrying),
             5 => Ok(AgentStatus::Failed),
             6 => Ok(AgentStatus::Exited),
+            7 => Ok(AgentStatus::Sandboxed),
             _ => Err(format!("Unknown worker status: {value}")),
         }
     }
@@ -766,6 +702,7 @@ impl From<AgentStatus> for i32 {
             AgentStatus::Retrying => 4,
             AgentStatus::Failed => 5,
             AgentStatus::Exited => 6,
+            AgentStatus::Sandboxed => 7,
         }
     }
 }
@@ -806,6 +743,39 @@ impl ScanCursor {
     pub fn into_option(self) -> Option<Self> {
         if self.is_finished() { None } else { Some(self) }
     }
+}
+
+/// The key share and the time that a call of an agent listing page asks for. The executor scans
+/// at most the smaller of these and of its own page share and scan time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "full", derive(poem_openapi::Object))]
+#[cfg_attr(feature = "full", oai(rename_all = "camelCase"))]
+#[serde(rename_all = "camelCase")]
+pub struct PageScanRequest {
+    pub keys: u64,
+    pub millis: u64,
+}
+
+impl PageScanRequest {
+    /// The request of the first call of a page, which takes the executor's own share and time.
+    pub const FIRST: Self = Self {
+        keys: u64::MAX,
+        millis: u64::MAX,
+    };
+}
+
+/// What the executor granted a call of an agent listing page: the most scanning calls of one
+/// page, the most keys that this call scans apart from its last storage batch, and the time that
+/// it may scan. It holds only configured values and the request clamped to them, never a
+/// measurement of the scan, so it says nothing about the agents that the scan examined.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "full", derive(poem_openapi::Object))]
+#[cfg_attr(feature = "full", oai(rename_all = "camelCase"))]
+#[serde(rename_all = "camelCase")]
+pub struct PageScanGrant {
+    pub calls: u64,
+    pub keys: u64,
+    pub millis: u64,
 }
 
 impl Display for ScanCursor {
@@ -956,27 +926,30 @@ fn canonicalize_agent_path(path: &[String]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{AgentId, ComponentId};
+    use super::AgentId;
     use std::str::FromStr;
     use test_r::test;
-    use uuid::Uuid;
 
     #[test]
-    fn an_agent_id_text_splits_at_its_first_colon() {
-        let component_id = Uuid::from_u128(0x0d9f6c1e2b8a4f3d9e7c5a4b3c2d1e0f);
-
+    fn an_agent_id_round_trips_through_every_encoding() {
+        let id = AgentId::from_parts(7, 0x2AA_AAAA_AAAA_AAAA_AAAA_AAAA);
+        let text = "00000007-aaaa-8aaa-aaaa-aaaaaaaaaaaa";
+        assert_eq!(id.to_string(), text);
+        assert_eq!(AgentId::from_str(text), Ok(id));
         assert_eq!(
-            (
-                AgentId::from_str(&format!(r#"{component_id}:counter("a:b")"#)),
-                AgentId::from_str(r#"counter("a")"#).is_err(),
-            ),
-            (
-                Ok(AgentId {
-                    component_id: ComponentId(component_id),
-                    agent_id: r#"counter("a:b")"#.to_string(),
-                }),
-                true,
-            )
+            AgentId::from_str("00000007-AAAA-8AAA-AAAA-AAAAAAAAAAAA"),
+            Ok(id)
         );
+        assert!(AgentId::from_str(r#"counter("a")"#).is_err());
+        assert_eq!(serde_json::to_string(&id).unwrap(), format!("\"{text}\""));
+        assert_eq!(
+            serde_json::from_str::<AgentId>(&format!("\"{text}\"")).unwrap(),
+            id
+        );
+        let bytes = desert_rust::serialize_to_byte_vec(&id).unwrap();
+        assert_eq!(bytes.len(), 16);
+        assert_eq!(desert_rust::deserialize::<AgentId>(&bytes).unwrap(), id);
+        let proto: golem_api_grpc::proto::golem::worker::AgentId = id.into();
+        assert_eq!(AgentId::try_from(proto), Ok(id));
     }
 }

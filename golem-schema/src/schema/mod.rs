@@ -17,12 +17,14 @@
 pub mod canonical;
 pub mod conversion;
 pub mod derive;
+mod file;
 pub mod fingerprint;
 pub mod graph;
 pub mod host_managed;
+pub mod json;
 pub mod metadata;
 pub mod multimodal;
-#[cfg(feature = "full")]
+#[cfg(feature = "protobuf")]
 pub mod protobuf;
 pub mod render;
 pub mod schema_type;
@@ -45,6 +47,7 @@ pub use conversion::{
     Quantity, QuantityUnit, SchemaBuilder, merge_agent_graphs, try_into_schema_graph,
     try_into_typed_schema_value,
 };
+pub use file::File;
 pub use fingerprint::{
     SchemaFingerprintError, SchemaFingerprintV1, resolve_stream_element_schema_v1,
     schema_fingerprint_v1,
@@ -68,6 +71,6 @@ pub use schema_value::{
     ResultValuePayload, SchemaValue, SecretValuePayload, TextValuePayload, UnionValuePayload,
     VariantValuePayload,
 };
-pub use stream::SchemaValueStream;
 #[cfg(all(feature = "host", not(feature = "guest")))]
 pub use stream::SchemaValueStreamHandleRep;
+pub use stream::{SchemaValueStream, StreamError};

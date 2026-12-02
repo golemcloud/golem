@@ -18,7 +18,7 @@ use crate::durable_host::authorization::targets::dns_target;
 use crate::durable_host::concurrent::{
     CallReplayOutcome, DurableCallSession, NotCancellable, ResolvedCall,
 };
-use crate::durable_host::durability::{HostFailureKind, InternalRetryResult};
+use crate::durable_host::durability::{GuestTaskContext, HostFailureKind, InternalRetryResult};
 use crate::durable_host::{DurabilityHost, DurableWorkerCtx};
 use crate::workerctx::WorkerCtx;
 use golem_common::model::oplog::host_functions::SocketsIpNameLookupResolveAddresses;
@@ -69,6 +69,9 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
         network: Resource<Network>,
         name: String,
     ) -> Result<Resource<ResolveAddressStream>, SocketError> {
+        let custom_invocation =
+            wasmtime::component::current_guest_task_context::<GuestTaskContext>()
+                .map_err(SocketError::trap)?;
         // `ReadRemote` with a one-shot/loop in-function retry. The eager `Start` captures the
         // request name; on replay a committed `Start` without its `End` is re-executable (read), so
         // the live side effect runs from a single shared block for both the live and
@@ -81,6 +84,8 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
             .await
             .map_err(SocketError::trap)?;
 
+        // Whether this call records its `End` now, which is where a P2 lookup links.
+        let mut recorded = true;
         let result = 'resp: {
             let mut handle = match begun.resolve(self).await? {
                 ResolvedCall::Live(begun) => {
@@ -103,7 +108,10 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
                 }
                 ResolvedCall::Replay(mut handle) => {
                     match handle.replay(self).await? {
-                        CallReplayOutcome::Replayed(response) => break 'resp response,
+                        CallReplayOutcome::Replayed(response) => {
+                            recorded = false;
+                            break 'resp response;
+                        }
                         CallReplayOutcome::Incomplete(live) => handle = live,
                     }
                     handle
@@ -146,6 +154,13 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
 
         match result.result {
             Ok(addresses) => {
+                self.link_resolved_addresses(
+                    custom_invocation.as_deref(),
+                    &name,
+                    addresses.0.iter().cloned().map(std::net::IpAddr::from),
+                    recorded,
+                )
+                .map_err(|error| SocketError::trap(wasmtime::Error::from(error)))?;
                 let addresses = addresses.0.into_iter().map(|a| a.into()).collect();
                 let stream = ResolveAddressStream::from_addresses(addresses);
                 Ok(self.table().push(stream)?)

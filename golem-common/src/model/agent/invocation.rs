@@ -14,7 +14,8 @@
 
 use desert_rust::BinaryCodec;
 
-use super::{InvocationStatus, Principal};
+use super::{AgentMethodInput, InvocationOperation, InvocationStatus};
+use crate::base_model::caller::Caller;
 use crate::model::account::AccountId;
 use crate::model::card::ScopeCard;
 use crate::model::component::ComponentRevision;
@@ -25,8 +26,9 @@ use crate::model::oplog::payload::types::{
 use crate::model::oplog::types::AgentMetadataForGuests;
 use crate::model::oplog::{OplogEntry, OplogIndex, RawSnapshotData};
 use crate::model::tool::{ToolActivationSnapshot, ToolName};
-use crate::model::{AgentFingerprint, AgentId, IdempotencyKey, Timestamp};
+use crate::model::{AgentFingerprint, AgentId, InvocationId, Timestamp};
 use crate::schema::{ResultValuePayload, SchemaValue, TypedSchemaValue};
+use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentInvocationKind {
@@ -44,23 +46,27 @@ pub enum AgentInvocationKind {
 pub enum AgentInvocation {
     ManualUpdate {
         target_revision: ComponentRevision,
+        /// Who asked for the update. It is not a caller: the update's snapshot save runs as the
+        /// agent itself, never as the requester.
+        requester: Caller,
     },
     AgentInitialization {
-        idempotency_key: IdempotencyKey,
+        idempotency_key: InvocationId,
         input: SchemaValue,
         invocation_context: InvocationContextStack,
-        principal: Principal,
+        caller: Caller,
     },
     AgentMethod {
-        idempotency_key: IdempotencyKey,
+        idempotency_key: InvocationId,
         method_name: String,
-        input: SchemaValue,
+        input: AgentMethodInput,
+        allow_streams: bool,
         invocation_context: InvocationContextStack,
-        principal: Principal,
+        caller: Caller,
         scope_card: Option<ScopeCard>,
     },
     ExternalTool {
-        idempotency_key: IdempotencyKey,
+        idempotency_key: InvocationId,
         tool_name: ToolName,
         command_path: Vec<String>,
         input: Box<TypedSchemaValue>,
@@ -69,24 +75,26 @@ pub enum AgentInvocation {
         stderr: bool,
         activation: Box<ToolActivationSnapshot>,
         invocation_context: InvocationContextStack,
-        principal: Principal,
+        caller: Caller,
         scope_card: Option<ScopeCard>,
     },
     LoadSnapshot {
-        idempotency_key: IdempotencyKey,
+        idempotency_key: InvocationId,
         snapshot: RawSnapshotData, // TODO
+        caller: Caller,
     },
     SaveSnapshot {
-        idempotency_key: IdempotencyKey,
-        // TODO
+        idempotency_key: InvocationId,
+        caller: Caller,
     },
     ProcessOplogEntries {
-        idempotency_key: IdempotencyKey,
+        idempotency_key: InvocationId,
         account_id: AccountId,
         config: Vec<(String, String)>,
         metadata: AgentMetadataForGuests,
         first_entry_index: OplogIndex,
         entries: Vec<OplogEntry>,
+        caller: Caller,
     },
 }
 
@@ -95,15 +103,18 @@ pub enum AgentInvocation {
 pub enum AgentInvocationPayload {
     ManualUpdate {
         target_revision: ComponentRevision,
+        /// Who asked for the update.
+        requester: Caller,
     },
     AgentInitialization {
         input: SchemaValue,
-        principal: Principal,
+        caller: Caller,
     },
     AgentMethod {
         method_name: String,
-        input: SchemaValue,
-        principal: Principal,
+        input: AgentMethodInput,
+        allow_streams: bool,
+        caller: Caller,
         scope_card: Option<ScopeCard>,
     },
     ExternalTool {
@@ -114,20 +125,479 @@ pub enum AgentInvocationPayload {
         stdout: bool,
         stderr: bool,
         activation: Box<ToolActivationSnapshot>,
-        principal: Principal,
+        caller: Caller,
         scope_card: Option<ScopeCard>,
     },
     LoadSnapshot {
         snapshot: RawSnapshotData,
+        caller: Caller,
     },
-    SaveSnapshot,
+    SaveSnapshot {
+        caller: Caller,
+    },
     ProcessOplogEntries {
         account_id: AccountId,
         config: Vec<(String, String)>,
         metadata: AgentMetadataForGuests,
         first_entry_index: OplogIndex,
         entries: Vec<crate::model::oplog::OplogEntry>,
+        caller: Caller,
     },
+}
+
+/// What an accepted request runs. The request entries of the oplog hold it next to the
+/// [`StoredAgentInvocationPayload`], so a reader learns it without decoding or downloading the
+/// payload. Each variant names the [`AgentInvocationPayload`] variant it rebuilds.
+#[derive(Clone, Debug, PartialEq, Eq, BinaryCodec)]
+#[desert(evolution())]
+pub enum InvocationRequestOperation {
+    ManualUpdate {
+        target_revision: ComponentRevision,
+    },
+    AgentInitialization,
+    AgentMethod {
+        method_name: String,
+    },
+    ExternalTool {
+        tool_name: ToolName,
+        command_path: Vec<String>,
+    },
+    LoadSnapshot,
+    SaveSnapshot,
+    ProcessOplogEntries,
+}
+
+impl InvocationRequestOperation {
+    /// What this invocation runs. `None` for a manual update, which is not an invocation of the
+    /// agent.
+    pub fn operation(&self) -> Option<InvocationOperation> {
+        match self {
+            Self::ManualUpdate { .. } => None,
+            Self::AgentInitialization => Some(InvocationOperation::Constructor),
+            Self::AgentMethod { method_name } => {
+                Some(InvocationOperation::Method(method_name.clone()))
+            }
+            Self::ExternalTool {
+                tool_name,
+                command_path,
+            } => Some(InvocationOperation::tool(tool_name, command_path)),
+            Self::LoadSnapshot | Self::SaveSnapshot | Self::ProcessOplogEntries => {
+                Some(InvocationOperation::Internal)
+            }
+        }
+    }
+
+    pub fn manual_update_target(&self) -> Option<ComponentRevision> {
+        match self {
+            Self::ManualUpdate { target_revision } => Some(*target_revision),
+            _ => None,
+        }
+    }
+}
+
+/// An [`AgentInvocationPayload`] without its [`InvocationRequestOperation`], as the request
+/// entries of the oplog store it.
+#[derive(Clone, Debug, PartialEq, BinaryCodec)]
+#[desert(evolution())]
+pub enum StoredAgentInvocationPayload {
+    ManualUpdate {
+        /// Who asked for the update.
+        requester: Caller,
+    },
+    AgentInitialization {
+        input: SchemaValue,
+        caller: Caller,
+    },
+    AgentMethod {
+        input: AgentMethodInput,
+        allow_streams: bool,
+        caller: Caller,
+        scope_card: Option<ScopeCard>,
+    },
+    ExternalTool {
+        input: Box<TypedSchemaValue>,
+        stdin: bool,
+        stdout: bool,
+        stderr: bool,
+        activation: Box<ToolActivationSnapshot>,
+        caller: Caller,
+        scope_card: Option<ScopeCard>,
+    },
+    LoadSnapshot {
+        snapshot: RawSnapshotData,
+        caller: Caller,
+    },
+    SaveSnapshot {
+        caller: Caller,
+    },
+    ProcessOplogEntries {
+        account_id: AccountId,
+        config: Vec<(String, String)>,
+        metadata: AgentMetadataForGuests,
+        first_entry_index: OplogIndex,
+        entries: Vec<crate::model::oplog::OplogEntry>,
+        caller: Caller,
+    },
+}
+
+impl StoredAgentInvocationPayload {
+    /// The full payload of the request whose entry holds `operation`.
+    pub fn with_operation(
+        self,
+        operation: InvocationRequestOperation,
+    ) -> Result<AgentInvocationPayload, String> {
+        type Op = InvocationRequestOperation;
+        Ok(match (self, operation) {
+            (Self::ManualUpdate { requester }, Op::ManualUpdate { target_revision }) => {
+                AgentInvocationPayload::ManualUpdate {
+                    target_revision,
+                    requester,
+                }
+            }
+            (Self::AgentInitialization { input, caller }, Op::AgentInitialization) => {
+                AgentInvocationPayload::AgentInitialization { input, caller }
+            }
+            (
+                Self::AgentMethod {
+                    input,
+                    allow_streams,
+                    caller,
+                    scope_card,
+                },
+                Op::AgentMethod { method_name },
+            ) => AgentInvocationPayload::AgentMethod {
+                method_name,
+                input,
+                allow_streams,
+                caller,
+                scope_card,
+            },
+            (
+                Self::ExternalTool {
+                    input,
+                    stdin,
+                    stdout,
+                    stderr,
+                    activation,
+                    caller,
+                    scope_card,
+                },
+                Op::ExternalTool {
+                    tool_name,
+                    command_path,
+                },
+            ) => AgentInvocationPayload::ExternalTool {
+                tool_name,
+                command_path,
+                input,
+                stdin,
+                stdout,
+                stderr,
+                activation,
+                caller,
+                scope_card,
+            },
+            (Self::LoadSnapshot { snapshot, caller }, Op::LoadSnapshot) => {
+                AgentInvocationPayload::LoadSnapshot { snapshot, caller }
+            }
+            (Self::SaveSnapshot { caller }, Op::SaveSnapshot) => {
+                AgentInvocationPayload::SaveSnapshot { caller }
+            }
+            (
+                Self::ProcessOplogEntries {
+                    account_id,
+                    config,
+                    metadata,
+                    first_entry_index,
+                    entries,
+                    caller,
+                },
+                Op::ProcessOplogEntries,
+            ) => AgentInvocationPayload::ProcessOplogEntries {
+                account_id,
+                config,
+                metadata,
+                first_entry_index,
+                entries,
+                caller,
+            },
+            (payload, operation) => {
+                return Err(format!(
+                    "the stored invocation payload {} does not match the operation {operation:?}",
+                    payload.variant_name()
+                ));
+            }
+        })
+    }
+
+    fn variant_name(&self) -> &'static str {
+        match self {
+            Self::ManualUpdate { .. } => "ManualUpdate",
+            Self::AgentInitialization { .. } => "AgentInitialization",
+            Self::AgentMethod { .. } => "AgentMethod",
+            Self::ExternalTool { .. } => "ExternalTool",
+            Self::LoadSnapshot { .. } => "LoadSnapshot",
+            Self::SaveSnapshot { .. } => "SaveSnapshot",
+            Self::ProcessOplogEntries { .. } => "ProcessOplogEntries",
+        }
+    }
+}
+
+impl AgentInvocationPayload {
+    /// What this invocation runs. `None` for a manual update, which is not an invocation of the
+    /// agent.
+    pub fn operation(&self) -> Option<InvocationOperation> {
+        self.request_operation().operation()
+    }
+
+    pub fn request_operation(&self) -> InvocationRequestOperation {
+        match self {
+            Self::ManualUpdate {
+                target_revision, ..
+            } => InvocationRequestOperation::ManualUpdate {
+                target_revision: *target_revision,
+            },
+            Self::AgentInitialization { .. } => InvocationRequestOperation::AgentInitialization,
+            Self::AgentMethod { method_name, .. } => InvocationRequestOperation::AgentMethod {
+                method_name: method_name.clone(),
+            },
+            Self::ExternalTool {
+                tool_name,
+                command_path,
+                ..
+            } => InvocationRequestOperation::ExternalTool {
+                tool_name: tool_name.clone(),
+                command_path: command_path.clone(),
+            },
+            Self::LoadSnapshot { .. } => InvocationRequestOperation::LoadSnapshot,
+            Self::SaveSnapshot { .. } => InvocationRequestOperation::SaveSnapshot,
+            Self::ProcessOplogEntries { .. } => InvocationRequestOperation::ProcessOplogEntries,
+        }
+    }
+
+    /// Splits the payload into the operation its request entry holds and the payload it stores.
+    pub fn into_stored(self) -> (InvocationRequestOperation, StoredAgentInvocationPayload) {
+        type Op = InvocationRequestOperation;
+        type Stored = StoredAgentInvocationPayload;
+        match self {
+            Self::ManualUpdate {
+                target_revision,
+                requester,
+            } => (
+                Op::ManualUpdate { target_revision },
+                Stored::ManualUpdate { requester },
+            ),
+            Self::AgentInitialization { input, caller } => (
+                Op::AgentInitialization,
+                Stored::AgentInitialization { input, caller },
+            ),
+            Self::AgentMethod {
+                method_name,
+                input,
+                allow_streams,
+                caller,
+                scope_card,
+            } => (
+                Op::AgentMethod { method_name },
+                Stored::AgentMethod {
+                    input,
+                    allow_streams,
+                    caller,
+                    scope_card,
+                },
+            ),
+            Self::ExternalTool {
+                tool_name,
+                command_path,
+                input,
+                stdin,
+                stdout,
+                stderr,
+                activation,
+                caller,
+                scope_card,
+            } => (
+                Op::ExternalTool {
+                    tool_name,
+                    command_path,
+                },
+                Stored::ExternalTool {
+                    input,
+                    stdin,
+                    stdout,
+                    stderr,
+                    activation,
+                    caller,
+                    scope_card,
+                },
+            ),
+            Self::LoadSnapshot { snapshot, caller } => {
+                (Op::LoadSnapshot, Stored::LoadSnapshot { snapshot, caller })
+            }
+            Self::SaveSnapshot { caller } => (Op::SaveSnapshot, Stored::SaveSnapshot { caller }),
+            Self::ProcessOplogEntries {
+                account_id,
+                config,
+                metadata,
+                first_entry_index,
+                entries,
+                caller,
+            } => (
+                Op::ProcessOplogEntries,
+                Stored::ProcessOplogEntries {
+                    account_id,
+                    config,
+                    metadata,
+                    first_entry_index,
+                    entries,
+                    caller,
+                },
+            ),
+        }
+    }
+
+    /// Compares the caller's execution contract, not deployment-time tool resolution.
+    /// Tracing and scheduling metadata are stored outside the payload.
+    pub fn same_caller_request(&self, other: &Self) -> bool {
+        self.same_caller_request_decoding(other, |_| None, false)
+    }
+
+    /// Like [`Self::same_caller_request`], but compares method inputs captured in different
+    /// representations, such as native REST input and public session JSON, by the values
+    /// `decode` gives for them. The stream permission of a request belongs to its transport,
+    /// not to its identity, so a trigger and a later awaited call with one key match.
+    ///
+    /// `self` is the accepted request and `other` the repeated one. External REST input forbids
+    /// host-managed capabilities in the result, so a repeated external REST request matches by
+    /// value an accepted request of another representation only when `result_admits_external_rest`
+    /// says that the method's result type has no host-managed capability.
+    pub fn same_caller_request_decoding(
+        &self,
+        other: &Self,
+        decode: impl Fn(&AgentMethodInput) -> Option<SchemaValue>,
+        result_admits_external_rest: bool,
+    ) -> bool {
+        match (self, other) {
+            (
+                Self::AgentInitialization { input, caller },
+                Self::AgentInitialization {
+                    input: other_input,
+                    caller: other_caller,
+                },
+            ) => caller == other_caller && schema_value_same_request(input, other_input),
+            (
+                Self::AgentMethod {
+                    method_name,
+                    input,
+                    caller,
+                    scope_card,
+                    ..
+                },
+                Self::AgentMethod {
+                    method_name: other_method,
+                    input: other_input,
+                    caller: other_caller,
+                    scope_card: other_card,
+                    ..
+                },
+            ) => {
+                method_name == other_method
+                    && caller == other_caller
+                    && scope_card == other_card
+                    && (input == other_input
+                        || (input.is_external_rest()
+                            || !other_input.is_external_rest()
+                            || result_admits_external_rest)
+                            && decode(input).zip(decode(other_input)).is_some_and(
+                                |(input, other_input)| {
+                                    schema_value_same_request(&input, &other_input)
+                                },
+                            ))
+            }
+            (
+                Self::ExternalTool {
+                    tool_name,
+                    command_path,
+                    input,
+                    stdin,
+                    stdout,
+                    stderr,
+                    caller,
+                    scope_card,
+                    ..
+                },
+                Self::ExternalTool {
+                    tool_name: other_tool,
+                    command_path: other_path,
+                    input: other_input,
+                    stdin: other_stdin,
+                    stdout: other_stdout,
+                    stderr: other_stderr,
+                    caller: other_caller,
+                    scope_card: other_card,
+                    ..
+                },
+            ) => {
+                tool_name == other_tool
+                    && command_path == other_path
+                    && input.graph() == other_input.graph()
+                    && schema_value_same_request(input.value(), other_input.value())
+                    && stdin == other_stdin
+                    && stdout == other_stdout
+                    && stderr == other_stderr
+                    && caller == other_caller
+                    && scope_card == other_card
+            }
+            _ => self == other,
+        }
+    }
+}
+
+/// Compares stored request values without losing NaN payloads or the sign of zero.
+/// Non-float leaves, including stream identities and capabilities, retain their equality.
+fn schema_value_same_request(a: &SchemaValue, b: &SchemaValue) -> bool {
+    fn opt_same(a: &Option<Box<SchemaValue>>, b: &Option<Box<SchemaValue>>) -> bool {
+        match (a, b) {
+            (Some(a), Some(b)) => schema_value_same_request(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
+    match (a, b) {
+        (SchemaValue::F32(a), SchemaValue::F32(b)) => a.to_bits() == b.to_bits(),
+        (SchemaValue::F64(a), SchemaValue::F64(b)) => a.to_bits() == b.to_bits(),
+        (SchemaValue::Record { fields: a }, SchemaValue::Record { fields: b })
+        | (SchemaValue::Tuple { elements: a }, SchemaValue::Tuple { elements: b })
+        | (SchemaValue::List { elements: a }, SchemaValue::List { elements: b })
+        | (SchemaValue::FixedList { elements: a }, SchemaValue::FixedList { elements: b }) => {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b)
+                    .all(|(a, b)| schema_value_same_request(a, b))
+        }
+        (SchemaValue::Map { entries: a }, SchemaValue::Map { entries: b }) => {
+            a.len() == b.len()
+                && a.iter().zip(b).all(|((ak, av), (bk, bv))| {
+                    schema_value_same_request(ak, bk) && schema_value_same_request(av, bv)
+                })
+        }
+        (SchemaValue::Variant(a), SchemaValue::Variant(b)) => {
+            a.case == b.case && opt_same(&a.payload, &b.payload)
+        }
+        (SchemaValue::Option { inner: a }, SchemaValue::Option { inner: b }) => opt_same(a, b),
+        (SchemaValue::Result(a), SchemaValue::Result(b)) => match (a, b) {
+            (ResultValuePayload::Ok { value: a }, ResultValuePayload::Ok { value: b })
+            | (ResultValuePayload::Err { value: a }, ResultValuePayload::Err { value: b }) => {
+                opt_same(a, b)
+            }
+            _ => false,
+        },
+        (SchemaValue::Union(a), SchemaValue::Union(b)) => {
+            a.tag == b.tag && schema_value_same_request(&a.body, &b.body)
+        }
+        _ => a == b,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, BinaryCodec)]
@@ -165,7 +635,7 @@ pub struct AgentInvocationOutput {
     /// Final idempotency key for this invocation. `None` when produced by a
     /// legacy executor or within the worker runtime before transport metadata
     /// is attached.
-    pub idempotency_key: Option<IdempotencyKey>,
+    pub idempotency_key: Option<InvocationId>,
     /// Oplog index of the agent right after this invocation completed. `None`
     /// for synthetic outputs (e.g. lookup-only status responses) or for legacy
     /// executors that did not report it.
@@ -174,6 +644,22 @@ pub struct AgentInvocationOutput {
     /// result. `None` for synthetic outputs (e.g. lookup-only status responses)
     /// or for legacy executors that did not report it.
     pub agent_fingerprint: Option<AgentFingerprint>,
+    /// The failure that made the agent give up during the background work of this invocation,
+    /// after its result was recorded. Only a result lookup sets it.
+    pub background_failure: Option<BackgroundFailure>,
+}
+
+/// How the agent gave up during the background work of an invocation whose result it had
+/// recorded.
+#[derive(Clone, Debug, PartialEq)]
+pub enum BackgroundFailure {
+    /// The background work trapped and the retry policy gave up.
+    Trapped {
+        error: crate::model::oplog::AgentError,
+        stderr: String,
+    },
+    /// The background work exited the agent.
+    Exited,
 }
 
 /// Compares two schema-native values for replay equivalence. This is the same
@@ -347,33 +833,39 @@ impl std::fmt::Debug for RedactedAgentInvocationResult<'_> {
 
 impl AgentInvocation {
     pub fn from_parts(
-        idempotency_key: IdempotencyKey,
+        idempotency_key: InvocationId,
         payload: AgentInvocationPayload,
         invocation_context: InvocationContextStack,
     ) -> Self {
         match payload {
-            AgentInvocationPayload::ManualUpdate { target_revision } => {
-                Self::ManualUpdate { target_revision }
-            }
-            AgentInvocationPayload::AgentInitialization { input, principal } => {
+            AgentInvocationPayload::ManualUpdate {
+                target_revision,
+                requester,
+            } => Self::ManualUpdate {
+                target_revision,
+                requester,
+            },
+            AgentInvocationPayload::AgentInitialization { input, caller } => {
                 Self::AgentInitialization {
                     idempotency_key,
                     input,
                     invocation_context,
-                    principal,
+                    caller,
                 }
             }
             AgentInvocationPayload::AgentMethod {
                 method_name,
                 input,
-                principal,
+                allow_streams,
+                caller,
                 scope_card,
             } => Self::AgentMethod {
                 idempotency_key,
                 method_name,
                 input,
+                allow_streams,
                 invocation_context,
-                principal,
+                caller,
                 scope_card,
             },
             AgentInvocationPayload::ExternalTool {
@@ -384,7 +876,7 @@ impl AgentInvocation {
                 stdout,
                 stderr,
                 activation,
-                principal,
+                caller,
                 scope_card,
             } => Self::ExternalTool {
                 idempotency_key,
@@ -396,20 +888,25 @@ impl AgentInvocation {
                 stderr,
                 activation,
                 invocation_context,
-                principal,
+                caller,
                 scope_card,
             },
-            AgentInvocationPayload::LoadSnapshot { snapshot } => Self::LoadSnapshot {
+            AgentInvocationPayload::LoadSnapshot { snapshot, caller } => Self::LoadSnapshot {
                 idempotency_key,
                 snapshot,
+                caller,
             },
-            AgentInvocationPayload::SaveSnapshot => Self::SaveSnapshot { idempotency_key },
+            AgentInvocationPayload::SaveSnapshot { caller } => Self::SaveSnapshot {
+                idempotency_key,
+                caller,
+            },
             AgentInvocationPayload::ProcessOplogEntries {
                 account_id,
                 config,
                 metadata,
                 first_entry_index,
                 entries,
+                caller,
             } => Self::ProcessOplogEntries {
                 idempotency_key,
                 account_id,
@@ -417,46 +914,49 @@ impl AgentInvocation {
                 metadata,
                 first_entry_index,
                 entries,
+                caller,
             },
         }
     }
 
-    pub fn into_parts(
-        self,
-    ) -> (
-        IdempotencyKey,
-        AgentInvocationPayload,
-        InvocationContextStack,
-    ) {
+    pub fn into_parts(self) -> (InvocationId, AgentInvocationPayload, InvocationContextStack) {
         match self {
-            Self::ManualUpdate { target_revision } => (
-                IdempotencyKey::fresh(),
-                AgentInvocationPayload::ManualUpdate { target_revision },
+            Self::ManualUpdate {
+                target_revision,
+                requester,
+            } => (
+                InvocationId(Uuid::new_v4()),
+                AgentInvocationPayload::ManualUpdate {
+                    target_revision,
+                    requester,
+                },
                 InvocationContextStack::fresh(),
             ),
             Self::AgentInitialization {
                 idempotency_key,
                 input,
                 invocation_context,
-                principal,
+                caller,
             } => (
                 idempotency_key,
-                AgentInvocationPayload::AgentInitialization { input, principal },
+                AgentInvocationPayload::AgentInitialization { input, caller },
                 invocation_context,
             ),
             Self::AgentMethod {
                 idempotency_key,
                 method_name,
                 input,
+                allow_streams,
                 invocation_context,
-                principal,
+                caller,
                 scope_card,
             } => (
                 idempotency_key,
                 AgentInvocationPayload::AgentMethod {
                     method_name,
                     input,
-                    principal,
+                    allow_streams,
+                    caller,
                     scope_card,
                 },
                 invocation_context,
@@ -471,7 +971,7 @@ impl AgentInvocation {
                 stderr,
                 activation,
                 invocation_context,
-                principal,
+                caller,
                 scope_card,
                 ..
             } => (
@@ -484,7 +984,7 @@ impl AgentInvocation {
                     stdout,
                     stderr,
                     activation,
-                    principal,
+                    caller,
                     scope_card,
                 },
                 invocation_context,
@@ -492,14 +992,18 @@ impl AgentInvocation {
             Self::LoadSnapshot {
                 idempotency_key,
                 snapshot,
+                caller,
             } => (
                 idempotency_key,
-                AgentInvocationPayload::LoadSnapshot { snapshot },
+                AgentInvocationPayload::LoadSnapshot { snapshot, caller },
                 InvocationContextStack::fresh(),
             ),
-            Self::SaveSnapshot { idempotency_key } => (
+            Self::SaveSnapshot {
                 idempotency_key,
-                AgentInvocationPayload::SaveSnapshot,
+                caller,
+            } => (
+                idempotency_key,
+                AgentInvocationPayload::SaveSnapshot { caller },
                 InvocationContextStack::fresh(),
             ),
             Self::ProcessOplogEntries {
@@ -509,6 +1013,7 @@ impl AgentInvocation {
                 metadata,
                 first_entry_index,
                 entries,
+                caller,
             } => (
                 idempotency_key,
                 AgentInvocationPayload::ProcessOplogEntries {
@@ -517,17 +1022,18 @@ impl AgentInvocation {
                     metadata,
                     first_entry_index,
                     entries,
+                    caller,
                 },
                 InvocationContextStack::fresh(),
             ),
         }
     }
 
-    pub fn has_idempotency_key(&self, key: &IdempotencyKey) -> bool {
+    pub fn has_idempotency_key(&self, key: &InvocationId) -> bool {
         self.idempotency_key() == Some(key)
     }
 
-    pub fn idempotency_key(&self) -> Option<&IdempotencyKey> {
+    pub fn idempotency_key(&self) -> Option<&InvocationId> {
         match self {
             Self::AgentMethod {
                 idempotency_key, ..
@@ -541,7 +1047,9 @@ impl AgentInvocation {
             Self::ProcessOplogEntries {
                 idempotency_key, ..
             } => Some(idempotency_key),
-            Self::SaveSnapshot { idempotency_key } => Some(idempotency_key),
+            Self::SaveSnapshot {
+                idempotency_key, ..
+            } => Some(idempotency_key),
             Self::LoadSnapshot {
                 idempotency_key, ..
             } => Some(idempotency_key),
@@ -592,11 +1100,14 @@ impl AgentInvocation {
         }
     }
 
-    pub fn principal(&self) -> Option<&Principal> {
+    pub fn caller(&self) -> Option<&Caller> {
         match self {
-            Self::AgentInitialization { principal, .. }
-            | Self::AgentMethod { principal, .. }
-            | Self::ExternalTool { principal, .. } => Some(principal),
+            Self::AgentInitialization { caller, .. }
+            | Self::AgentMethod { caller, .. }
+            | Self::ExternalTool { caller, .. }
+            | Self::LoadSnapshot { caller, .. }
+            | Self::SaveSnapshot { caller, .. }
+            | Self::ProcessOplogEntries { caller, .. } => Some(caller),
             _ => None,
         }
     }
@@ -634,9 +1145,11 @@ pub struct PendingInvocationRef {
     /// Index of the `PendingAgentInvocation` oplog entry holding the full payload.
     pub oplog_index: OplogIndex,
     /// Semantic idempotency key of the invocation. `None` for manual updates.
-    pub idempotency_key: Option<IdempotencyKey>,
+    pub idempotency_key: Option<InvocationId>,
     /// Target revision of the manual update. `Some` only for manual update invocations.
     pub manual_update_target_revision: Option<ComponentRevision>,
+    /// What the invocation runs. `None` for a manual update.
+    pub operation: Option<InvocationOperation>,
 }
 
 impl PendingInvocationRef {
@@ -644,15 +1157,408 @@ impl PendingInvocationRef {
         self.not_before.is_none_or(|deadline| deadline <= now)
     }
 
-    pub fn idempotency_key(&self) -> Option<&IdempotencyKey> {
+    pub fn idempotency_key(&self) -> Option<&InvocationId> {
         self.idempotency_key.as_ref()
     }
 
-    pub fn has_idempotency_key(&self, key: &IdempotencyKey) -> bool {
+    pub fn has_idempotency_key(&self, key: &InvocationId) -> bool {
         self.idempotency_key.as_ref() == Some(key)
     }
 
     pub fn is_manual_update(&self) -> bool {
         self.manual_update_target_revision.is_some()
+    }
+}
+
+#[cfg(test)]
+mod request_equality_tests {
+    use super::*;
+    use crate::model::deployment::DeploymentRevision;
+    use crate::model::entity::FilesystemCapability;
+    use crate::model::json::NormalizedJsonValue;
+    use crate::model::tool::{
+        CompiledToolBinding, ToolBindingOwner, ToolFilesystemAccess, ToolRegistration, ToolSource,
+    };
+    use crate::schema::tool::{CommandTree, Tool};
+    use crate::schema::{SchemaGraph, SchemaType, UnionValuePayload, VariantValuePayload};
+    use test_r::test;
+
+    fn tool_request(input: TypedSchemaValue) -> AgentInvocationPayload {
+        let source = ToolSource::Component {
+            component_id: Default::default(),
+            component_revision: ComponentRevision::INITIAL,
+            component_name: "test:tool".try_into().unwrap(),
+        };
+        let tool_name = ToolName::try_from("test").unwrap();
+        AgentInvocationPayload::ExternalTool {
+            tool_name: tool_name.clone(),
+            command_path: vec!["run".to_string()],
+            input: Box::new(input),
+            stdin: false,
+            stdout: false,
+            stderr: false,
+            activation: Box::new(ToolActivationSnapshot {
+                registered_tool: ToolRegistration {
+                    deployment_revision: DeploymentRevision::INITIAL,
+                    release_id: None,
+                    definition: Tool {
+                        version: "1.0.0".to_string(),
+                        requires_filesystem: false,
+                        http_mount: None,
+                        commands: CommandTree { nodes: Vec::new() },
+                        schema: SchemaGraph::empty(),
+                    },
+                    provision: Default::default(),
+                    source: source.clone(),
+                    owner_account_id: Default::default(),
+                    owner_account_email: "owner@example.com".into(),
+                    metadata_version: String::new(),
+                    metadata_digest: Default::default(),
+                    component_bindings: Default::default(),
+                },
+                binding: CompiledToolBinding {
+                    deployment_revision: DeploymentRevision::INITIAL,
+                    release_id: None,
+                    owner: ToolBindingOwner::AgentType {
+                        agent_type_name: "Test".parse().unwrap(),
+                    },
+                    tool_name,
+                    version: "1.0.0".to_string(),
+                    metadata_version: String::new(),
+                    metadata_digest: Default::default(),
+                    account_id: Default::default(),
+                    account_email: "owner@example.com".into(),
+                    parameters: NormalizedJsonValue::new(serde_json::Value::Null),
+                    config_keys_readable: Default::default(),
+                    secret_keys_readable: Default::default(),
+                    secret_keys_revealable: Default::default(),
+                    filesystem_access: ToolFilesystemAccess::Denied,
+                    source,
+                    shell: false,
+                },
+                filesystem: FilesystemCapability::Incapable,
+                middleware_chain: None,
+                mcp_import: None,
+            }),
+            caller: Caller::anonymous(),
+            scope_card: None,
+        }
+    }
+
+    fn requests(value: SchemaValue, schema: SchemaType) -> Vec<AgentInvocationPayload> {
+        vec![
+            AgentInvocationPayload::AgentInitialization {
+                input: value.clone(),
+                caller: Caller::anonymous(),
+            },
+            AgentInvocationPayload::AgentMethod {
+                method_name: "run".to_string(),
+                input: value.clone().try_into().unwrap(),
+                allow_streams: true,
+                caller: Caller::anonymous(),
+                scope_card: None,
+            },
+            tool_request(TypedSchemaValue::new(SchemaGraph::anonymous(schema), value)),
+        ]
+    }
+
+    #[test]
+    fn same_caller_request_compares_the_whole_caller() {
+        use crate::base_model::caller::test_support::sample_caller;
+
+        let mut other_tokens = sample_caller();
+        other_tokens.tokens.clear();
+        let callers = [Caller::anonymous(), sample_caller(), other_tokens];
+        for (index, caller) in callers.iter().enumerate() {
+            let payloads = |caller: &Caller| {
+                vec![
+                    AgentInvocationPayload::AgentInitialization {
+                        input: SchemaValue::Tuple {
+                            elements: Vec::new(),
+                        },
+                        caller: caller.clone(),
+                    },
+                    AgentInvocationPayload::AgentMethod {
+                        method_name: "run".to_string(),
+                        allow_streams: false,
+                        input: SchemaValue::Tuple {
+                            elements: Vec::new(),
+                        }
+                        .try_into()
+                        .unwrap(),
+                        caller: caller.clone(),
+                        scope_card: None,
+                    },
+                    AgentInvocationPayload::SaveSnapshot {
+                        caller: caller.clone(),
+                    },
+                ]
+            };
+            for (other_index, other) in callers.iter().enumerate() {
+                for (a, b) in payloads(caller).iter().zip(payloads(other)) {
+                    assert_eq!(a.same_caller_request(&b), index == other_index, "{a:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stored_method_request_retains_original_input_and_stream_policy() {
+        for input in [
+            SchemaValue::Record {
+                fields: vec![SchemaValue::U32(7)],
+            }
+            .try_into()
+            .unwrap(),
+            AgentMethodInput::PublicJson(
+                crate::model::invocation_session_public::JsonMethodInput::capture(
+                    br#"{"amount": 7}"#,
+                )
+                .unwrap(),
+            ),
+        ] {
+            for allow_streams in [false, true] {
+                let request = AgentInvocationPayload::AgentMethod {
+                    method_name: "increment".into(),
+                    input: input.clone(),
+                    allow_streams,
+                    caller: Caller::anonymous(),
+                    scope_card: None,
+                };
+                let (operation, payload) = request.clone().into_stored();
+                let bytes = desert_rust::serialize_to_byte_vec(&payload).unwrap();
+                let stored: super::StoredAgentInvocationPayload =
+                    desert_rust::deserialize(&bytes).unwrap();
+                assert_eq!(stored.with_operation(operation).unwrap(), request);
+            }
+        }
+    }
+
+    #[test]
+    fn same_caller_request_decoding_matches_representations_but_keeps_the_rest_restriction() {
+        let value = || SchemaValue::Record {
+            fields: vec![SchemaValue::U32(7)],
+        };
+        let internal: AgentMethodInput = value().try_into().unwrap();
+        let AgentMethodInput::Native(native) = internal.clone() else {
+            unreachable!()
+        };
+        let rest = AgentMethodInput::Native(native.for_external_rest());
+        let json = AgentMethodInput::PublicJson(
+            crate::model::invocation_session_public::JsonMethodInput::capture(br#"{"amount": 7}"#)
+                .unwrap(),
+        );
+        let request =
+            |input: &AgentMethodInput, allow_streams| AgentInvocationPayload::AgentMethod {
+                method_name: "start".into(),
+                input: input.clone(),
+                allow_streams,
+                caller: Caller::anonymous(),
+                scope_card: None,
+            };
+        let decode = |amount| {
+            move |_: &AgentMethodInput| {
+                Some(SchemaValue::Record {
+                    fields: vec![SchemaValue::U32(amount)],
+                })
+            }
+        };
+        for (accepted, repeated, result_admits_external_rest, matches) in [
+            (&rest, &json, false, true),
+            (&rest, &internal, false, true),
+            (&json, &internal, false, true),
+            (&internal, &json, false, true),
+            (&json, &rest, false, false),
+            (&internal, &rest, false, false),
+            (&json, &rest, true, true),
+            (&internal, &rest, true, true),
+        ] {
+            assert_eq!(
+                request(accepted, false).same_caller_request_decoding(
+                    &request(repeated, true),
+                    decode(7),
+                    result_admits_external_rest
+                ),
+                matches,
+                "{accepted:?} then {repeated:?}, result admits REST: {result_admits_external_rest}"
+            );
+        }
+        assert!(request(&rest, false).same_caller_request_decoding(
+            &request(&rest, true),
+            |_| None,
+            false
+        ));
+        for result_admits_external_rest in [false, true] {
+            assert!(!request(&json, false).same_caller_request_decoding(
+                &request(&rest, true),
+                |input| {
+                    decode(if matches!(input, AgentMethodInput::PublicJson(_)) {
+                        8
+                    } else {
+                        7
+                    })(input)
+                },
+                result_admits_external_rest
+            ));
+        }
+        assert!(!request(&rest, false).same_caller_request_decoding(
+            &request(&json, true),
+            |input| {
+                decode(if matches!(input, AgentMethodInput::PublicJson(_)) {
+                    8
+                } else {
+                    7
+                })(input)
+            },
+            false
+        ));
+    }
+
+    #[test]
+    fn same_caller_request_float_bits() {
+        for (a, b, schema) in [
+            (
+                SchemaValue::F32(f32::from_bits(0x7fc0_0001)),
+                SchemaValue::F32(f32::from_bits(0x7fc0_0002)),
+                SchemaType::f32(),
+            ),
+            (
+                SchemaValue::F64(f64::from_bits(0x7ff8_0000_0000_0001)),
+                SchemaValue::F64(f64::from_bits(0x7ff8_0000_0000_0002)),
+                SchemaType::f64(),
+            ),
+            (
+                SchemaValue::F32(0.0),
+                SchemaValue::F32(-0.0),
+                SchemaType::f32(),
+            ),
+            (
+                SchemaValue::F64(0.0),
+                SchemaValue::F64(-0.0),
+                SchemaType::f64(),
+            ),
+        ] {
+            for (a, b) in requests(a, schema.clone()).iter().zip(requests(b, schema)) {
+                assert!(a.same_caller_request(&a.clone()), "{a:?}");
+                assert!(!a.same_caller_request(&b), "{a:?} vs {b:?}");
+                assert!(!b.same_caller_request(a), "{b:?} vs {a:?}");
+                let bytes = desert_rust::serialize_to_byte_vec(a).unwrap();
+                let stored: AgentInvocationPayload = desert_rust::deserialize(&bytes).unwrap();
+                assert!(stored.same_caller_request(a));
+                assert!(!stored.same_caller_request(&b));
+            }
+        }
+    }
+
+    #[test]
+    fn same_caller_request_nested_float_bits() {
+        fn containers(value: SchemaValue) -> Vec<SchemaValue> {
+            vec![
+                SchemaValue::Record {
+                    fields: vec![value.clone()],
+                },
+                SchemaValue::Tuple {
+                    elements: vec![value.clone()],
+                },
+                SchemaValue::List {
+                    elements: vec![value.clone()],
+                },
+                SchemaValue::FixedList {
+                    elements: vec![value.clone()],
+                },
+                SchemaValue::Map {
+                    entries: vec![(value.clone(), SchemaValue::Bool(true))],
+                },
+                SchemaValue::Map {
+                    entries: vec![(SchemaValue::Bool(true), value.clone())],
+                },
+                SchemaValue::Variant(VariantValuePayload {
+                    case: 1,
+                    payload: Some(Box::new(value.clone())),
+                }),
+                SchemaValue::Option {
+                    inner: Some(Box::new(value.clone())),
+                },
+                SchemaValue::Result(ResultValuePayload::Ok {
+                    value: Some(Box::new(value.clone())),
+                }),
+                SchemaValue::Result(ResultValuePayload::Err {
+                    value: Some(Box::new(value.clone())),
+                }),
+                SchemaValue::Union(UnionValuePayload {
+                    tag: "float".to_string(),
+                    body: Box::new(value),
+                }),
+            ]
+        }
+
+        for (a, b) in [
+            (
+                SchemaValue::F32(f32::from_bits(0x7fc0_0001)),
+                SchemaValue::F32(f32::from_bits(0x7fc0_0002)),
+            ),
+            (
+                SchemaValue::F64(f64::from_bits(0x7ff8_0000_0000_0001)),
+                SchemaValue::F64(f64::from_bits(0x7ff8_0000_0000_0002)),
+            ),
+            (SchemaValue::F32(0.0), SchemaValue::F32(-0.0)),
+            (SchemaValue::F64(0.0), SchemaValue::F64(-0.0)),
+        ] {
+            for (a, b) in containers(a).into_iter().zip(containers(b)) {
+                let a = SchemaValue::Option {
+                    inner: Some(Box::new(a)),
+                };
+                let b = SchemaValue::Option {
+                    inner: Some(Box::new(b)),
+                };
+                assert!(schema_value_same_request(&a, &a.clone()), "{a:?}");
+                assert!(!schema_value_same_request(&a, &b), "{a:?} vs {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn same_caller_request_nested_typed_inputs() {
+        let schema = SchemaType::option(SchemaType::list(SchemaType::tuple(vec![
+            SchemaType::f32(),
+            SchemaType::f64(),
+        ])));
+        let nested = |a, b| SchemaValue::Option {
+            inner: Some(Box::new(SchemaValue::List {
+                elements: vec![SchemaValue::Tuple {
+                    elements: vec![SchemaValue::F32(a), SchemaValue::F64(b)],
+                }],
+            })),
+        };
+        for (a, b, changed_a, changed_b) in [
+            (
+                f32::from_bits(0x7fc0_0001),
+                f64::from_bits(0x7ff8_0000_0000_0001),
+                f32::from_bits(0x7fc0_0002),
+                f64::from_bits(0x7ff8_0000_0000_0002),
+            ),
+            (0.0, 0.0, -0.0, -0.0),
+        ] {
+            let original = requests(nested(a, b), schema.clone());
+            for changed in [nested(changed_a, b), nested(a, changed_b)] {
+                for (original, changed) in original.iter().zip(requests(changed, schema.clone())) {
+                    assert!(original.same_caller_request(&original.clone()));
+                    assert!(!original.same_caller_request(&changed));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn same_caller_request_tool_schema_is_part_of_identity() {
+        let a = tool_request(TypedSchemaValue::new(
+            SchemaGraph::anonymous(SchemaType::f32()),
+            SchemaValue::F32(0.0),
+        ));
+        let b = tool_request(TypedSchemaValue::new(
+            SchemaGraph::anonymous(SchemaType::f64()),
+            SchemaValue::F32(0.0),
+        ));
+        assert!(!a.same_caller_request(&b));
     }
 }

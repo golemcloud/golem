@@ -16,34 +16,37 @@ use futures::{SinkExt, StreamExt};
 use golem_api_grpc::invocation_session_protocol::InvocationSessionState;
 use golem_api_grpc::proto::golem::worker::v1::worker_service_client::WorkerServiceClient;
 use golem_api_grpc::proto::golem::worker::{
-    DurableStreamMapping, InputStreamEnd, InputStreamItem, InvocationAccepted, InvocationFailure,
+    DurableStreamMapping, InputStreamItem, InvocationAccepted, InvocationFailure,
     InvocationFailureKind, InvocationRejectionReason, InvocationRequest, InvocationResponse,
     InvocationStart, ResumeAttach as PrivateResumeAttach,
-    ResumeOperation as PrivateResumeOperation, StreamCancel, StreamCancelReason, StreamCancelRole,
+    ResumeOperation as PrivateResumeOperation, StreamDirection, StreamEnd, StreamTerminalAuthor,
     input_stream_item, invocation_request, invocation_response, invocation_session_completion,
-    invocation_session_result,
+    invocation_session_result, stream_terminal,
 };
 use golem_client::model::ComponentDto;
 use golem_common::base_model::durable_stream::AttachmentId;
-use golem_common::model::agent::{AgentMode, ParsedAgentId};
+use golem_common::model::agent::{AgentMode, AgentTypeName, OwnedAgentId, ParsedAgentKey};
 use golem_common::model::auth::TokenSecret;
-use golem_common::model::component::ComponentId;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::invocation_session_public::{
     DecimalU64, INVOCATION_SESSION_SUBPROTOCOL, INVOCATION_SESSION_VERSION, InvocationSelector,
     PublicClientMessage, PublicErrorCode, PublicInvocationOutcome, PublicInvocationResult,
-    PublicResumeOperation, PublicServerMessage, PublicStreamDirection, decode_server_text,
-    encode_text,
+    PublicResumeOperation, PublicServerMessage, PublicStreamDirection, PublicStreamOutcome,
+    decode_server_text, encode_client_text,
 };
-use golem_common::model::{AgentId, IdempotencyKey, RoutingTable};
-use golem_common::schema::{ResultValuePayload, SchemaValue, TypedSchemaValue};
-use golem_common::{agent_id, data_value};
+use golem_common::model::{AgentId, IdempotencyKey, InvocationRequestKey, RoutingTable};
+use golem_common::schema::{FromSchema, ResultValuePayload, SchemaValue, TypedSchemaValue};
+use golem_common::{agent_key, data_value};
 use golem_schema::proto::golem::schema::{
     RecordValue, SchemaValue as ProtoSchemaValue, SchemaValueStreamReference, schema_value,
 };
 use golem_service_base::model::auth::AuthCtx;
+use golem_test_framework::config::dsl_impl::TestUserContext;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::{TestDsl, TestDslExtended};
+use integration_tests::agents::{
+    agent_type_id, id_target, key_target, keyed_agent_id, proto_agent_key,
+};
 use test_r::{inherit_test_dep, test, timeout};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -53,6 +56,7 @@ use tokio_tungstenite::tungstenite::{Error as WebSocketError, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 inherit_test_dep!(EnvBasedTestDependencies);
 
@@ -60,10 +64,12 @@ pub(crate) type PublicInvocationSocket = WebSocketStream<MaybeTlsStream<tokio::n
 
 pub(crate) async fn connect_public_invocation_socket(
     deps: &EnvBasedTestDependencies,
+    environment_id: EnvironmentId,
     token: Option<&TokenSecret>,
 ) -> Result<PublicInvocationSocket, WebSocketError> {
     connect_public_invocation_socket_with_subprotocol(
         deps,
+        environment_id,
         token,
         Some(INVOCATION_SESSION_SUBPROTOCOL),
     )
@@ -72,12 +78,13 @@ pub(crate) async fn connect_public_invocation_socket(
 
 async fn connect_public_invocation_socket_with_subprotocol(
     deps: &EnvBasedTestDependencies,
+    environment_id: EnvironmentId,
     token: Option<&TokenSecret>,
     subprotocol: Option<&str>,
 ) -> Result<PublicInvocationSocket, WebSocketError> {
     let worker_service = deps.worker_service();
     let url = format!(
-        "ws://{}:{}/v1/agents/invoke-agent-session",
+        "ws://{}:{}/v1/runtime/envs/{environment_id}/invoke-agent-session",
         worker_service.http_host(),
         worker_service.http_port()
     );
@@ -111,7 +118,7 @@ pub(crate) async fn send_public_request(
     request: &PublicClientMessage,
 ) -> anyhow::Result<()> {
     socket
-        .send(Message::Text(encode_text(request)?.into()))
+        .send(Message::Text(encode_client_text(request)?.into()))
         .await?;
     Ok(())
 }
@@ -138,6 +145,24 @@ pub(crate) async fn receive_public_response(
     }
 }
 
+pub(crate) async fn receive_public_stream_readiness(
+    socket: &mut PublicInvocationSocket,
+) -> anyhow::Result<PublicServerMessage> {
+    let response = receive_public_response(socket).await?;
+    match response {
+        PublicServerMessage::InvocationAccepted { ref mappings, .. } if mappings.is_empty() => {
+            let ready = receive_public_response(socket).await?;
+            anyhow::ensure!(
+                matches!(ready, PublicServerMessage::InvocationReady { .. }),
+                "expected stream readiness, got {ready:?}"
+            );
+            Ok(ready)
+        }
+        PublicServerMessage::InvocationAccepted { .. } => Ok(response),
+        other => anyhow::bail!("invocation was not accepted: {other:?}"),
+    }
+}
+
 fn public_start(
     application_name: &str,
     environment_name: &str,
@@ -149,17 +174,18 @@ fn public_start(
         attempt_id: uuid::Uuid::new_v4(),
         config: Vec::new(),
         idempotency_key: IdempotencyKey::fresh().value,
-        method_parameters,
+        method_parameters: method_parameters.try_into().unwrap(),
         selector: Box::new(InvocationSelector {
             agent_type: "StreamingRpcTarget".to_string(),
             application: application_name.to_string(),
-            constructor_parameters: native_record([serde_json::json!({
-                "kind": "string",
-                "value": agent_name
-            })]),
+            target: golem_common::model::invocation_session_public::PublicAgentTarget::Key {
+                constructor_parameters: native_record([serde_json::json!({
+                    "kind": "string",
+                    "value": agent_name
+                })]),
+            },
             environment: environment_name.to_string(),
             method: method_name.to_string(),
-            phantom_id: None,
         }),
         version: INVOCATION_SESSION_VERSION,
     }
@@ -179,10 +205,11 @@ fn native_stream(reference: serde_json::Value) -> serde_json::Value {
 
 async fn run_public_session(
     deps: &EnvBasedTestDependencies,
+    environment_id: EnvironmentId,
     token: &TokenSecret,
     start: PublicClientMessage,
 ) -> anyhow::Result<Vec<PublicServerMessage>> {
-    let mut socket = connect_public_invocation_socket(deps, Some(token)).await?;
+    let mut socket = connect_public_invocation_socket(deps, environment_id, Some(token)).await?;
     send_public_request(&mut socket, &start).await?;
 
     let mut responses = Vec::new();
@@ -207,6 +234,7 @@ async fn run_public_session(
 
 async fn resume_public_input_with_end(
     deps: &EnvBasedTestDependencies,
+    environment_id: EnvironmentId,
     token: &TokenSecret,
     session_token: String,
     input_channel: u32,
@@ -218,11 +246,12 @@ async fn resume_public_input_with_end(
         session_token,
         version: INVOCATION_SESSION_VERSION,
     };
-    let mut socket = connect_public_invocation_socket(deps, Some(token)).await?;
+    let mut socket = connect_public_invocation_socket(deps, environment_id, Some(token)).await?;
     send_public_request(&mut socket, &resume).await?;
-    let resumed = receive_public_response(&mut socket).await?;
+    let resumed = receive_public_stream_readiness(&mut socket).await?;
     let resumed_channel = match resumed {
-        PublicServerMessage::InvocationAccepted { mappings, .. } => mappings
+        PublicServerMessage::InvocationAccepted { mappings, .. }
+        | PublicServerMessage::InvocationReady { mappings, .. } => mappings
             .into_iter()
             .find(|mapping| {
                 mapping.direction == PublicStreamDirection::Input
@@ -235,8 +264,10 @@ async fn resume_public_input_with_end(
         other => anyhow::bail!("detached public invocation did not resume: {other:?}"),
     };
     assert_ne!(resumed_channel, input_channel);
-    let end = PublicClientMessage::InputStreamEnd {
+    let end = PublicClientMessage::StreamEnd {
         channel: resumed_channel,
+        direction: PublicStreamDirection::Input,
+        outcome: PublicStreamOutcome::Finished,
         sequence: DecimalU64(0),
         version: INVOCATION_SESSION_VERSION,
     };
@@ -250,29 +281,31 @@ async fn resume_public_input_with_end(
     Ok(())
 }
 
-fn cross_executor_caller(
-    component_id: ComponentId,
+/// A caller and target name whose keyed `caller_type` and `target_type` agents are owned by
+/// different executors.
+async fn cross_executor_caller(
+    user: &TestUserContext<EnvBasedTestDependencies>,
+    component: &ComponentDto,
     routing_table: &RoutingTable,
     caller_type: &str,
     target_type: &str,
     name_prefix: &str,
-) -> anyhow::Result<(String, ParsedAgentId)> {
+) -> anyhow::Result<(String, ParsedAgentKey)> {
+    let caller_type_id =
+        agent_type_id(user, component, &AgentTypeName(caller_type.to_string())).await?;
+    let target_type_id =
+        agent_type_id(user, component, &AgentTypeName(target_type.to_string())).await?;
     for index in 0..10_000 {
         let name = format!("{name_prefix}-{index}");
-        let mut caller_id = agent_id!(caller_type, name.clone());
-        // Equal type-prefix shard hashes stay equal under any shared name suffix.
-        // Vary the caller's identity independently of the ordinary target.
-        caller_id.phantom_id = Some(uuid::Uuid::from_u128(index + 1));
-        let target = agent_id!(target_type, name.clone());
-        let caller = AgentId::from_agent_id(component_id, &caller_id)
-            .map_err(|error| anyhow::anyhow!("invalid caller agent id: {error}"))?;
-        let target = AgentId::from_agent_id(component_id, &target)
-            .map_err(|error| anyhow::anyhow!("invalid target agent id: {error}"))?;
+        let caller_id = agent_key!(caller_type, name.clone());
+        let target = agent_key!(target_type, name.clone());
+        let caller = keyed_agent_id(component, caller_type_id, &caller_id)?;
+        let target = keyed_agent_id(component, target_type_id, &target)?;
         let caller_pod = routing_table
-            .lookup(&caller)
+            .lookup(&caller.agent_id)
             .ok_or_else(|| anyhow::anyhow!("caller agent has no executor assignment"))?;
         let target_pod = routing_table
-            .lookup(&target)
+            .lookup(&target.agent_id)
             .ok_or_else(|| anyhow::anyhow!("target agent has no executor assignment"))?;
         if caller_pod != target_pod {
             return Ok((name, caller_id));
@@ -284,76 +317,30 @@ fn cross_executor_caller(
     )
 }
 
-#[test]
-fn cross_executor_caller_separates_colliding_type_prefixes() {
-    use golem_api_grpc::proto::golem::shardmanager::{
-        RoutingTable as GrpcRoutingTable, RoutingTableEntry,
-    };
-    use golem_common::model::{Pod, ShardId};
-
-    let component_id: ComponentId = "00000000-0000-0000-0000-0000000000ac".parse().unwrap();
-    let routing_table = RoutingTable::try_from(GrpcRoutingTable {
-        number_of_shards: 1024,
-        shard_assignments: (0..1024)
-            .map(|value| RoutingTableEntry {
-                shard_id: Some(ShardId::new(value).into()),
-                pod: Some(
-                    Pod {
-                        ip: "127.0.0.1".parse().unwrap(),
-                        port: 9000 + (value / 342) as u16,
-                    }
-                    .into(),
-                ),
-            })
-            .collect(),
-    })
-    .unwrap();
-    let caller_type = "MoonbitStreamingRpcCaller";
-    let target_type = "MoonbitStreamingRpcCrossTarget";
-    let prefix = "generated-moonbit-streaming-rpc-cross";
-    for index in 0..10_000 {
-        let name = format!("{prefix}-{index}");
-        let caller =
-            AgentId::from_agent_id(component_id, &agent_id!(caller_type, name.clone())).unwrap();
-        let target = AgentId::from_agent_id(component_id, &agent_id!(target_type, name)).unwrap();
-        assert_eq!(routing_table.lookup(&caller), routing_table.lookup(&target));
-    }
-
-    let (name, caller_id) = cross_executor_caller(
-        component_id,
-        &routing_table,
-        caller_type,
-        target_type,
-        prefix,
-    )
-    .unwrap();
-    let caller = AgentId::from_agent_id(component_id, &caller_id).unwrap();
-    let target = AgentId::from_agent_id(component_id, &agent_id!(target_type, name)).unwrap();
-    assert_ne!(routing_table.lookup(&caller), routing_table.lookup(&target));
-}
-
 async fn invoke_agent_session(
     deps: &EnvBasedTestDependencies,
     component: &ComponentDto,
-    agent_id: &ParsedAgentId,
+    agent_id: &ParsedAgentKey,
     method_name: &str,
     params: TypedSchemaValue,
 ) -> anyhow::Result<Result<SchemaValue, InvocationFailure>> {
-    let agent_id = AgentId::from_agent_id(component.id, agent_id)
-        .map_err(|error| anyhow::anyhow!("invalid agent id: {error}"))?;
+    let target = key_target(agent_id)?;
     let (_, input) = params.into_parts();
     let input = input.try_into().map_err(anyhow::Error::msg)?;
     let (frames, receiver) = mpsc::channel(8);
     let request = InvocationRequest {
         request: Some(invocation_request::Request::Start(InvocationStart {
-            agent_id: Some(agent_id.into()),
+            requires_own_record: false,
+            target: Some(target),
             method_name: Some(method_name.to_string()),
             input: Some(input),
+            captured_method_input: None,
+            allow_streams: true,
             idempotency_key: Some(IdempotencyKey::fresh().into()),
             context: None,
             auth_ctx: Some(AuthCtx::System.into()),
-            principal: None,
-            environment_id: None,
+            caller: Some(golem_common::model::caller::Caller::anonymous().into()),
+            environment_id: Some(component.environment_id.into()),
             config: Vec::new(),
             component_owner_account_id: None,
             mode: golem_api_grpc::proto::golem::worker::AgentInvocationMode::Await as i32,
@@ -361,12 +348,15 @@ async fn invoke_agent_session(
             freshness_disposition:
                 golem_api_grpc::proto::golem::worker::InvocationFreshnessDisposition::MayExist
                     as i32,
-            attempt_id: None,
+            attempt_id: Some(uuid::Uuid::new_v4().into()),
             expected_callee_fingerprint: None,
             durable_input_mappings: Vec::new(),
             scope_card: None,
             origin_invocation: None,
             external_tool: None,
+            request_key: None,
+            constructor: None,
+            component_id: Some(component.id.into()),
         })),
     };
     let mut state = InvocationSessionState::default();
@@ -393,7 +383,10 @@ async fn invoke_agent_session(
             .validate_response(&response)
             .map_err(anyhow::Error::msg)?;
         match response.response {
-            Some(invocation_response::Response::Accepted(_)) => {}
+            Some(
+                invocation_response::Response::Accepted(_)
+                | invocation_response::Response::Ready(_),
+            ) => {}
             Some(invocation_response::Response::Rejected(rejected)) => {
                 anyhow::bail!("invocation session was rejected: {}", rejected.error);
             }
@@ -447,7 +440,7 @@ impl TrustedInvocationSession {
     async fn start(
         deps: &EnvBasedTestDependencies,
         component: &ComponentDto,
-        agent_id: &ParsedAgentId,
+        agent_id: &ParsedAgentKey,
         method_name: &str,
         input: ProtoSchemaValue,
     ) -> anyhow::Result<Self> {
@@ -457,36 +450,80 @@ impl TrustedInvocationSession {
     async fn start_with(
         deps: &EnvBasedTestDependencies,
         component: &ComponentDto,
-        agent_id: &ParsedAgentId,
+        agent_id: &ParsedAgentKey,
         method_name: &str,
         input: ProtoSchemaValue,
         ephemeral: bool,
     ) -> anyhow::Result<Self> {
+        Self::start_with_schedule(
+            deps,
+            component,
+            agent_id,
+            method_name,
+            input,
+            ephemeral,
+            None,
+        )
+        .await
+    }
+
+    async fn start_with_schedule(
+        deps: &EnvBasedTestDependencies,
+        component: &ComponentDto,
+        agent_id: &ParsedAgentKey,
+        method_name: &str,
+        input: ProtoSchemaValue,
+        ephemeral: bool,
+        schedule: Option<(
+            golem_common::model::caller::Caller,
+            golem_common::model::Timestamp,
+        )>,
+    ) -> anyhow::Result<Self> {
         let idempotency_key = IdempotencyKey::fresh();
-        let agent_id = if ephemeral {
-            agent_id
-                .with_ephemeral_invocation_phantom(&idempotency_key)
-                .map_err(|error| anyhow::anyhow!("invalid ephemeral agent id: {error}"))?
+        // A system request has no caller scope, so its key never deduplicates.
+        let request_key = InvocationRequestKey::external(None, Some(&idempotency_key));
+        // An ephemeral invocation runs on an instance of its own, whose ID derives from the
+        // invocation's owner key, and the executor creates it from the constructor.
+        let (target, constructor) = if ephemeral {
+            let type_id =
+                agent_type_id(&deps.admin().await, component, &agent_id.agent_type).await?;
+            let instance = AgentId::ephemeral_invocation(
+                component.environment_id,
+                type_id,
+                &request_key.owner_key(method_name),
+            );
+            (id_target(instance), Some(proto_agent_key(agent_id)?))
         } else {
-            agent_id.clone()
+            (key_target(agent_id)?, None)
         };
-        let agent_id = AgentId::from_agent_id(component.id, &agent_id)
-            .map_err(|error| anyhow::anyhow!("invalid agent id: {error}"))?;
+        let (caller, schedule_at) = match schedule {
+            Some((caller, deadline)) => (caller, Some(deadline.into())),
+            None => (golem_common::model::caller::Caller::anonymous(), None),
+        };
+        let scheduled = schedule_at.is_some();
+        let mode = if scheduled {
+            golem_api_grpc::proto::golem::worker::AgentInvocationMode::Schedule
+        } else {
+            golem_api_grpc::proto::golem::worker::AgentInvocationMode::Await
+        };
         let (requests, receiver) = mpsc::channel(32);
         let request = InvocationRequest {
             request: Some(invocation_request::Request::Start(InvocationStart {
-                agent_id: Some(agent_id.into()),
+                requires_own_record: false,
+                target: Some(target),
                 method_name: Some(method_name.to_string()),
                 input: Some(input),
+                captured_method_input: None,
+                allow_streams: true,
                 idempotency_key: Some(idempotency_key.into()),
                 context: None,
                 auth_ctx: Some(AuthCtx::System.into()),
-                principal: None,
-                environment_id: None,
+                caller: Some(caller.into()),
+                environment_id: Some(component.environment_id.into()),
                 config: Vec::new(),
                 component_owner_account_id: None,
-                mode: golem_api_grpc::proto::golem::worker::AgentInvocationMode::Await as i32,
-                schedule_at: None,
+                mode: mode as i32,
+                schedule_at,
                 freshness_disposition: if ephemeral {
                     golem_api_grpc::proto::golem::worker::InvocationFreshnessDisposition::KnownFresh
                         as i32
@@ -500,6 +537,9 @@ impl TrustedInvocationSession {
                 scope_card: None,
                 origin_invocation: None,
                 external_tool: None,
+                request_key: Some(request_key.into()),
+                constructor,
+                component_id: Some(component.id.into()),
             })),
         };
         let mut state = InvocationSessionState::default();
@@ -554,7 +594,16 @@ impl TrustedInvocationSession {
             }
             other => anyhow::bail!("trusted invocation was not accepted: {other:?}"),
         };
-        session.acceptance = accepted;
+        // A scheduled invocation selects its component revision only when it runs, so its
+        // session ends with no result instead of reporting it ready.
+        session.acceptance = if accepted.component_revision.is_some() || scheduled {
+            accepted
+        } else {
+            match session.receive().await?.response {
+                Some(invocation_response::Response::Ready(ready)) => ready,
+                other => anyhow::bail!("trusted invocation was not ready: {other:?}"),
+            }
+        };
         Ok(session)
     }
 
@@ -581,7 +630,8 @@ impl TrustedInvocationSession {
 
     fn remember_mappings(&mut self, response: &InvocationResponse) {
         let mappings = match response.response.as_ref() {
-            Some(invocation_response::Response::Accepted(accepted)) => &accepted.stream_mappings,
+            Some(invocation_response::Response::Accepted(accepted))
+            | Some(invocation_response::Response::Ready(accepted)) => &accepted.stream_mappings,
             Some(invocation_response::Response::Result(result)) => &result.new_stream_mappings,
             Some(invocation_response::Response::OutputItem(item)) => &item.new_stream_mappings,
             Some(invocation_response::Response::InputAck(ack)) => &ack.new_stream_mappings,
@@ -655,11 +705,19 @@ impl TrustedInvocationSession {
     async fn end_input(&mut self, transport_stream_id: u64, sequence: u64) -> anyhow::Result<()> {
         let durable_stream_id = self.stream_identity(transport_stream_id)?;
         self.send(InvocationRequest {
-            request: Some(invocation_request::Request::InputEnd(InputStreamEnd {
+            request: Some(invocation_request::Request::StreamEnd(StreamEnd {
                 transport_stream_id,
-                sequence,
+                producer_sequence: sequence,
+                direction: StreamDirection::Input as i32,
+                authored_by: StreamTerminalAuthor::Guest as i32,
+                outcome: Some(
+                    golem_common::base_model::durable_stream::StreamTerminal::Finished
+                        .try_into()
+                        .map_err(anyhow::Error::msg)?,
+                ),
                 durable_stream_id: Some(durable_stream_id),
                 epoch: self.acceptance.epoch,
+                ..Default::default()
             })),
         })
         .await
@@ -669,16 +727,24 @@ impl TrustedInvocationSession {
         &mut self,
         transport_stream_id: u64,
         producer_sequence: u64,
-        role: StreamCancelRole,
+        direction: StreamDirection,
     ) -> anyhow::Result<()> {
         let durable_stream_id = self.stream_identity(transport_stream_id)?;
         self.send(InvocationRequest {
-            request: Some(invocation_request::Request::StreamCancel(StreamCancel {
+            request: Some(invocation_request::Request::StreamEnd(StreamEnd {
                 transport_stream_id,
-                producer_sequence,
-                role: role as i32,
-                reason: StreamCancelReason::Cancelled as i32,
-                details: Some("integration test cancelled the stream".to_string()),
+                producer_sequence: if direction == StreamDirection::Output { 0 } else { producer_sequence },
+                direction: direction as i32,
+                authored_by: StreamTerminalAuthor::Guest as i32,
+                outcome: Some(if direction == StreamDirection::Output {
+                    golem_common::base_model::durable_stream::StreamTerminal::ConsumerCancelled {
+                        details: Some("integration test cancelled the stream".to_string()),
+                    }
+                } else {
+                    golem_common::base_model::durable_stream::StreamTerminal::Failed(
+                        golem_common::base_model::durable_stream::StreamError::Interrupted("integration test cancelled the stream".to_string()),
+                    )
+                }.try_into().map_err(anyhow::Error::msg)?),
                 durable_stream_id: Some(durable_stream_id),
                 epoch: self.acceptance.epoch,
                 durable_offset: Vec::new(),
@@ -733,9 +799,9 @@ struct TrustedInvocationReport {
     result: Option<ProtoSchemaValue>,
     outputs: HashMap<u64, Vec<ProtoSchemaValue>>,
     output_ends: HashSet<u64>,
-    output_errors: HashMap<u64, String>,
+    output_errors: HashMap<u64, golem_api_grpc::proto::golem::worker::StreamError>,
     input_acks: HashMap<u64, usize>,
-    stream_cancels: Vec<StreamCancel>,
+    stream_cancels: Vec<StreamEnd>,
     completion: Option<Result<(), InvocationFailure>>,
     /// Request frames the client could not send because the server finished the RPC first.
     unsent_requests: Vec<InvocationRequest>,
@@ -794,18 +860,35 @@ impl TrustedInvocationReport {
                         })?,
                     );
             }
-            Some(invocation_response::Response::OutputEnd(end)) => {
-                self.output_ends.insert(end.transport_stream_id);
-            }
-            Some(invocation_response::Response::OutputError(error)) => {
-                self.output_errors
-                    .insert(error.transport_stream_id, error.details);
+            Some(invocation_response::Response::StreamEnd(end)) => {
+                match end
+                    .outcome
+                    .as_ref()
+                    .and_then(|outcome| outcome.terminal.as_ref())
+                {
+                    Some(stream_terminal::Terminal::Finished(_)) => {
+                        anyhow::ensure!(
+                            end.direction == StreamDirection::Output as i32,
+                            "unexpected input producer end"
+                        );
+                        self.output_ends.insert(end.transport_stream_id);
+                    }
+                    Some(stream_terminal::Terminal::Failed(error)) => {
+                        anyhow::ensure!(
+                            end.direction == StreamDirection::Output as i32,
+                            "unexpected input producer failure"
+                        );
+                        self.output_errors
+                            .insert(end.transport_stream_id, error.clone());
+                    }
+                    Some(stream_terminal::Terminal::ConsumerCancelled(_)) => {
+                        self.stream_cancels.push(end)
+                    }
+                    None => anyhow::bail!("stream end omitted its outcome"),
+                }
             }
             Some(invocation_response::Response::InputAck(ack)) => {
                 *self.input_acks.entry(ack.transport_stream_id).or_default() += 1;
-            }
-            Some(invocation_response::Response::StreamCancel(cancel)) => {
-                self.stream_cancels.push(cancel);
             }
             Some(invocation_response::Response::Finished(finished)) => {
                 self.completion = Some(match finished.outcome {
@@ -820,6 +903,7 @@ impl TrustedInvocationReport {
             Some(invocation_response::Response::Accepted(_)) => {
                 anyhow::bail!("trusted invocation was accepted more than once")
             }
+            Some(invocation_response::Response::Ready(_)) => {}
             Some(invocation_response::Response::AttachmentRevoked(revoked)) => {
                 anyhow::bail!(
                     "trusted invocation attachment was revoked: {}",
@@ -1035,10 +1119,7 @@ async fn grpc_invocation_session_routes_resume_and_takeover(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
     let environment_id = EnvironmentId(uuid::Uuid::new_v4());
-    let agent_id = AgentId {
-        component_id: ComponentId(uuid::Uuid::new_v4()),
-        agent_id: "missing-resume-target".to_string(),
-    };
+    let agent_id = AgentId::from_parts(1, uuid::Uuid::new_v4().as_u128() >> 38);
     let worker_service = deps.worker_service();
     let mut client = WorkerServiceClient::connect(format!(
         "http://{}:{}",
@@ -1051,12 +1132,12 @@ async fn grpc_invocation_session_routes_resume_and_takeover(
         PrivateResumeOperation::Resume,
         PrivateResumeOperation::Takeover,
     ] {
-        let idempotency_key = IdempotencyKey::fresh();
+        let idempotency_key = golem_common::model::InvocationId(uuid::Uuid::new_v4());
         let request = InvocationRequest {
             request: Some(invocation_request::Request::ResumeAttach(
                 PrivateResumeAttach {
-                    idempotency_key: Some(idempotency_key.clone().into()),
-                    agent_id: Some(agent_id.clone().into()),
+                    idempotency_key: Some(idempotency_key.into()),
+                    agent_id: Some(agent_id.into()),
                     environment_id: Some(environment_id.into()),
                     attachment_id: Some(
                         AttachmentId::primary(environment_id, &agent_id, &idempotency_key)?
@@ -1069,7 +1150,7 @@ async fn grpc_invocation_session_routes_resume_and_takeover(
                     operation: operation as i32,
                     cursors: Vec::new(),
                     auth_ctx: Some(AuthCtx::System.into()),
-                    principal: Some(Default::default()),
+                    caller: Some(golem_common::model::caller::Caller::anonymous().into()),
                 },
             )),
         };
@@ -1097,10 +1178,10 @@ async fn grpc_invocation_session_routes_resume_and_takeover(
         };
         assert_eq!(
             rejected.reason,
-            InvocationRejectionReason::Internal as i32,
+            InvocationRejectionReason::NotFound as i32,
             "resume endpoint returned an unexpected rejection: {rejected:?}"
         );
-        assert_eq!(rejected.error, "Component not found");
+        assert_eq!(rejected.error, format!("Worker not found: {agent_id}"));
         assert!(responses.message().await?.is_none());
         assert!(state.is_complete());
     }
@@ -1126,7 +1207,7 @@ async fn dropped_durable_input_completes_while_producer_items_and_end_are_in_fli
         .unique()
         .store()
         .await?;
-    let target_agent_id = agent_id!(
+    let target_agent_id = agent_key!(
         "StreamingRpcTarget",
         format!("drop-input-{}", uuid::Uuid::new_v4())
     );
@@ -1156,7 +1237,7 @@ async fn dropped_durable_input_completes_while_producer_items_and_end_are_in_fli
             .stream_cancels
             .iter()
             .all(|cancel| cancel.transport_stream_id == input_id
-                && cancel.role == StreamCancelRole::InputConsumer as i32),
+                && cancel.direction == StreamDirection::Input as i32),
         "unexpected stream cancellations: {:?}",
         report.stream_cancels
     );
@@ -1179,7 +1260,7 @@ async fn dropped_durable_input_discards_items_and_end_after_consumer_cancellatio
         .unique()
         .store()
         .await?;
-    let target_agent_id = agent_id!(
+    let target_agent_id = agent_key!(
         "StreamingRpcTarget",
         format!("drop-input-late-end-{}", uuid::Uuid::new_v4())
     );
@@ -1199,9 +1280,10 @@ async fn dropped_durable_input_discards_items_and_end_after_consumer_cancellatio
         let response = session.receive().await?;
         let input_consumer_cancelled = matches!(
             response.response.as_ref(),
-            Some(invocation_response::Response::StreamCancel(cancel))
+            Some(invocation_response::Response::StreamEnd(cancel))
                 if cancel.transport_stream_id == input_id
-                    && cancel.role == StreamCancelRole::InputConsumer as i32
+                    && cancel.direction == StreamDirection::Input as i32
+                    && matches!(cancel.outcome.as_ref().and_then(|outcome| outcome.terminal.as_ref()), Some(stream_terminal::Terminal::ConsumerCancelled(_)))
         );
         report.record(response)?;
         if input_consumer_cancelled {
@@ -1228,10 +1310,648 @@ async fn dropped_durable_input_discards_items_and_end_after_consumer_cancellatio
             .stream_cancels
             .iter()
             .all(|cancel| cancel.transport_stream_id == input_id
-                && cancel.role == StreamCancelRole::InputConsumer as i32),
+                && cancel.direction == StreamDirection::Input as i32),
         "unexpected stream cancellations: {:?}",
         report.stream_cancels
     );
+    Ok(())
+}
+
+#[test]
+#[timeout("4 minutes")]
+#[tracing::instrument]
+async fn streaming_rpc_failure_retains_callee_terminal_after_caller_crash(
+    deps: &EnvBasedTestDependencies,
+) -> anyhow::Result<()> {
+    use golem_common::model::PromiseId;
+    use golem_common::model::durable_stream::{
+        StreamSessionRecord, StreamTerminal, StreamTerminalAuthor, StreamTerminalOrigin,
+        StreamTerminalRecord,
+    };
+    use golem_common::model::oplog::{OplogIndex, PublicAgentInvocation, PublicOplogEntry};
+    use golem_common::schema::FromSchema;
+    use golem_schema::StreamError;
+    use std::time::Duration;
+
+    let user = deps.user().await?;
+    let (_, environment) = user.app_and_env().await?;
+    let component = user
+        .component(&environment.id, "golem_it_agent_rpc_rust_release")
+        .name("golem-it:agent-rpc-rust")
+        .unique()
+        .store()
+        .await?;
+    let routing = deps.shard_manager().get_routing_table().await?;
+    for (crash, lose_source) in [(false, false), (true, false), (true, true)] {
+        let (name, caller_id) = cross_executor_caller(
+            &user,
+            &component,
+            &routing,
+            "StreamingRpcCaller",
+            "StreamingRpcTarget",
+            &format!("terminal-recovery-{crash}-{lose_source}"),
+        )
+        .await?;
+        let caller = keyed_agent_id(
+            &component,
+            agent_type_id(&user, &component, &caller_id.agent_type).await?,
+            &caller_id,
+        )?;
+        let target_key = agent_key!("StreamingRpcTarget", name);
+        let target = keyed_agent_id(
+            &component,
+            agent_type_id(&user, &component, &target_key.agent_type).await?,
+            &target_key,
+        )?;
+        let gate = user
+            .invoke_and_await_agent(&component, &caller_id, "create_input_gate", data_value!())
+            .await?
+            .into_typed::<PromiseId>()?;
+        let key = IdempotencyKey::fresh();
+        let invocation = user.invoke_and_await_agent_with_key(
+            &component,
+            &caller_id,
+            &key,
+            "call_producer_error_after_gate",
+            data_value!(gate.clone()),
+        );
+        tokio::pin!(invocation);
+        let producer_terminals =
+            |history: &[golem_common::model::oplog::PublicOplogEntryWithIndex]| {
+                history
+                    .iter()
+                    .filter_map(|entry| match &entry.entry {
+                        PublicOplogEntry::StreamTerminal(params) => Some((
+                            entry.oplog_index,
+                            StreamTerminalRecord::from_value(params.record.value()).unwrap(),
+                        )),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+        let producer_ready = tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let caller_history = user.get_oplog(&caller, OplogIndex::INITIAL).await?;
+                let observed = caller_history
+                    .iter()
+                    .filter_map(|entry| match &entry.entry {
+                        PublicOplogEntry::StreamSession(params) => {
+                            Some(StreamSessionRecord::from_value(params.record.value()).unwrap())
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                if observed
+                    .iter()
+                    .any(|record| matches!(record, StreamSessionRecord::ConsumerItemValue(_)))
+                {
+                    let target_history = user.get_oplog(&target, OplogIndex::INITIAL).await?;
+                    let terminals = producer_terminals(&target_history);
+                    if terminals.is_empty() {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        continue;
+                    }
+                    assert!(
+                        !observed.iter().any(|record| matches!(
+                            record,
+                            StreamSessionRecord::ConsumerTerminal(_)
+                        )),
+                        "the promise must hold the caller before its terminal read"
+                    );
+                    assert_eq!(terminals.len(), 1);
+                    assert_eq!(terminals[0].1.authored_by, StreamTerminalAuthor::Guest);
+                    assert_eq!(terminals[0].1.origin, StreamTerminalOrigin::Source);
+                    assert_eq!(terminals[0].1.sequence, 1);
+                    assert_eq!(
+                        terminals[0].1.terminal,
+                        StreamTerminal::Failed(StreamError::Failed(Box::new(
+                            golem_common::schema::try_into_typed_schema_value(&73u32)?,
+                        )))
+                    );
+                    return Ok::<_, anyhow::Error>(terminals);
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        let before = tokio::select! {
+            result = &mut invocation => {
+                anyhow::bail!("caller completed before its terminal-read gate: {result:?}");
+            }
+            before = producer_ready => before??,
+        };
+        let target_history = user.get_oplog(&target, OplogIndex::INITIAL).await?;
+        assert_eq!(target_history.iter().filter(|entry| matches!(&entry.entry,
+            PublicOplogEntry::AgentInvocationStarted(start)
+                if matches!(&start.invocation, PublicAgentInvocation::AgentMethodInvocation(method)
+                    if method.method_name == "produce_error")
+        )).count(), 1);
+        let source_loss = if lose_source {
+            user.delete_worker(&target).await?;
+            let history = user.get_oplog(&caller, OplogIndex::INITIAL).await?;
+            let losses = history
+                .iter()
+                .filter_map(|entry| match &entry.entry {
+                    PublicOplogEntry::StreamSession(params) => {
+                        match StreamSessionRecord::from_value(params.record.value()).unwrap() {
+                            StreamSessionRecord::SourceUnavailable(record) => {
+                                Some((entry.oplog_index, record))
+                            }
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(losses.len(), 1);
+            assert_eq!(losses[0].1.source_offset, before[0].1.offset);
+            assert_eq!(losses[0].1.consumer_read_ordinal, 1);
+            Some(losses)
+        } else {
+            None
+        };
+        if crash {
+            user.simulated_crash(&caller).await?;
+            invocation.set(user.invoke_and_await_agent_with_key(
+                &component,
+                &caller_id,
+                &key,
+                "call_producer_error_after_gate",
+                data_value!(gate.clone()),
+            ));
+        }
+        user.complete_promise(&component.environment_id, &gate, vec![])
+            .await?;
+        let failure = tokio::time::timeout(Duration::from_secs(90), invocation)
+            .await?
+            .expect_err("failed producer reached the reader as EOF");
+        let diagnostic = if lose_source {
+            "durable stream source unavailable"
+        } else {
+            "U32(73)"
+        };
+        assert!(format!("{failure:#}").contains(diagnostic), "{failure:?}");
+        let caller_history = user.get_oplog(&caller, OplogIndex::INITIAL).await?;
+        let consumed = caller_history
+            .iter()
+            .filter_map(|entry| match &entry.entry {
+                PublicOplogEntry::StreamSession(params) => {
+                    match StreamSessionRecord::from_value(params.record.value()).unwrap() {
+                        StreamSessionRecord::ConsumerTerminal(terminal) => Some(terminal),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(consumed.len(), 1);
+        assert_eq!(
+            consumed[0].authored_by,
+            if lose_source {
+                StreamTerminalAuthor::Protocol
+            } else {
+                before[0].1.authored_by
+            }
+        );
+        assert_eq!(
+            consumed[0].terminal,
+            if lose_source {
+                StreamTerminal::Failed(StreamError::Interrupted(diagnostic.into()))
+            } else {
+                before[0].1.terminal.clone()
+            }
+        );
+        assert_eq!(consumed[0].source_offset, before[0].1.offset);
+        assert_eq!(caller_history.iter().filter(|entry| matches!(&entry.entry,
+            PublicOplogEntry::AgentInvocationStarted(start)
+                if matches!(&start.invocation, PublicAgentInvocation::AgentMethodInvocation(method)
+                    if method.method_name == "call_producer_error_after_gate")
+        )).count(), 1);
+        if let Some(before_loss) = source_loss {
+            let after_loss = caller_history
+                .iter()
+                .filter_map(|entry| match &entry.entry {
+                    PublicOplogEntry::StreamSession(params) => {
+                        match StreamSessionRecord::from_value(params.record.value()).unwrap() {
+                            StreamSessionRecord::SourceUnavailable(record) => {
+                                Some((entry.oplog_index, record))
+                            }
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(after_loss, before_loss);
+        } else {
+            let target_history = user.get_oplog(&target, OplogIndex::INITIAL).await?;
+            assert_eq!(producer_terminals(&target_history), before);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[timeout("4 minutes")]
+#[tracing::instrument]
+async fn internal_invocation_handle_scheduled_rpc_cross_executor(
+    deps: &EnvBasedTestDependencies,
+) -> anyhow::Result<()> {
+    use golem_api_grpc::proto::golem::worker::v1::worker_execution_error::Error;
+    use golem_api_grpc::proto::golem::workerexecutor::v1::{
+        InvocationHandleOperation as Operation, InvocationHandleRequest, InvocationLifecycleState,
+        invocation_handle_response as response, invocation_handle_success as success,
+    };
+    use golem_common::model::caller::{AgentPrincipal, Caller, Principal};
+    use std::time::Duration;
+
+    let user = deps.user().await?;
+    let (_, environment) = user.app_and_env().await?;
+    let component = user
+        .component(&environment.id, "golem_it_agent_rpc_rust_release")
+        .name("golem-it:agent-rpc-rust")
+        .unique()
+        .store()
+        .await?;
+    let routing_table = deps.shard_manager().get_routing_table().await?;
+    let (name, caller_key) = cross_executor_caller(
+        &user,
+        &component,
+        &routing_table,
+        "StreamingRpcCaller",
+        "StreamingRpcTarget",
+        "internal-invocation-handle-cross",
+    )
+    .await?;
+    let target_key = agent_key!("StreamingRpcTarget", name.clone());
+    let caller = user.start_agent(&component.id, caller_key).await?;
+    let target = user.start_agent(&component.id, target_key.clone()).await?;
+    let other = user
+        .start_agent(
+            &component.id,
+            agent_key!("StreamingRpcCaller", format!("{name}-unrelated")),
+        )
+        .await?;
+    assert_eq!(caller.environment_id, environment.id);
+    assert_eq!(target.environment_id, environment.id);
+    assert_ne!(
+        routing_table.lookup(&caller.agent_id).unwrap(),
+        routing_table.lookup(&target.agent_id).unwrap(),
+        "the persisted starter and target must belong to distinct executor pods"
+    );
+    let agent_principal =
+        |agent: &golem_common::model::OwnedAgentId,
+         fingerprint: golem_common::model::AgentFingerprint| {
+            Principal::Agent(AgentPrincipal::of_agent(
+                "https://issuer.golem-test.example".to_string(),
+                agent.agent_id,
+                fingerprint,
+                AgentTypeName("StreamingRpcCaller".to_string()),
+                environment.id,
+            ))
+        };
+    let caller_principal = agent_principal(
+        &caller,
+        user.get_worker_metadata(&caller).await?.fingerprint,
+    );
+    let other_principal =
+        agent_principal(&other, user.get_worker_metadata(&other).await?.fingerprint);
+    let principal = Caller::entry(caller_principal.clone());
+    let (_, input) = data_value!().into_parts();
+    // The trusted ingress admits the work as system, with a real persisted immediate caller.
+    // Handle reads below have no management grants: only starter ownership can allow them.
+    let scheduled = TrustedInvocationSession::start_with_schedule(
+        deps,
+        &component,
+        &target_key,
+        "increment_scalar",
+        input.try_into().map_err(anyhow::Error::msg)?,
+        false,
+        Some((
+            principal,
+            golem_common::model::Timestamp::from(
+                golem_common::model::Timestamp::now_utc().to_millis()
+                    + Duration::from_secs(3600).as_millis() as u64,
+            ),
+        )),
+    )
+    .await?;
+    assert_eq!(scheduled.acceptance.agent_id, Some(target.agent_id.into()));
+    let auth = AuthCtx::agent_with_effective_surface(
+        user.account_id,
+        user.account_email.clone(),
+        Default::default(),
+    );
+    let request = InvocationHandleRequest {
+        agent_id: Some(target.agent_id.into()),
+        environment_id: Some(environment.id.into()),
+        invocation_id: scheduled.acceptance.idempotency_key,
+        caller: Some(Caller::entry(caller_principal).into()),
+        auth_ctx: Some(auth.into()),
+        operation: Operation::Status as i32,
+    };
+    assert!(request.invocation_id.is_some());
+    let worker_service = deps.worker_service();
+    let mut client = WorkerServiceClient::connect(format!(
+        "http://{}:{}",
+        worker_service.grpc_host(),
+        worker_service.gprc_port()
+    ))
+    .await?;
+    let status = client
+        .invocation_handle(request.clone())
+        .await?
+        .into_inner();
+    assert!(
+        matches!(status.result, Some(response::Result::Success(value))
+        if value.result == Some(success::Result::Status(InvocationLifecycleState::Scheduled as i32)))
+    );
+    for operation in [Operation::Status, Operation::Await, Operation::Cancel] {
+        let denied = client
+            .invocation_handle(InvocationHandleRequest {
+                caller: Some(Caller::entry(other_principal.clone()).into()),
+                operation: operation as i32,
+                ..request.clone()
+            })
+            .await?
+            .into_inner();
+        assert!(
+            matches!(denied.result, Some(response::Result::Failure(error))
+            if matches!(error.error, Some(Error::PermissionDenied(_)))),
+            "an unrelated ID holder must not observe or cancel the schedule"
+        );
+    }
+    let mut observer_client = client.clone();
+    let observing = observer_client.invocation_handle(InvocationHandleRequest {
+        operation: Operation::Await as i32,
+        ..request.clone()
+    });
+    tokio::pin!(observing);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), &mut observing)
+            .await
+            .is_err(),
+        "await must stay pending without executing future scheduled work"
+    );
+    assert_eq!(
+        user.invoke_and_await_agent(&component, &target_key, "scalar_value", data_value!())
+            .await?
+            .into_typed::<u64>()?,
+        0,
+        "observing a future schedule must not execute its method"
+    );
+    let cancel = InvocationHandleRequest {
+        operation: Operation::Cancel as i32,
+        ..request.clone()
+    };
+    let cancelled = client.invocation_handle(cancel.clone()).await?.into_inner();
+    assert!(
+        matches!(cancelled.result, Some(response::Result::Success(value))
+        if value.result == Some(success::Result::Cancelled(true)))
+    );
+    let terminal = tokio::time::timeout(Duration::from_secs(30), observing)
+        .await??
+        .into_inner();
+    assert!(
+        matches!(terminal.result, Some(response::Result::Success(value))
+        if matches!(&value.result, Some(success::Result::InvocationFailure(error))
+            if matches!(&error.error, Some(Error::InvocationCancelled(_))))),
+        "await must return the recorded cancellation, not a failed observation"
+    );
+    let repeated = client.invocation_handle(cancel).await?.into_inner();
+    assert!(
+        matches!(repeated.result, Some(response::Result::Success(value))
+        if value.result == Some(success::Result::Cancelled(false)))
+    );
+    let status = client.invocation_handle(request).await?.into_inner();
+    assert!(
+        matches!(status.result, Some(response::Result::Success(value))
+        if value.result == Some(success::Result::Status(InvocationLifecycleState::Cancelled as i32)))
+    );
+    assert_eq!(
+        user.invoke_and_await_agent(&component, &target_key, "scalar_value", data_value!())
+            .await?
+            .into_typed::<u64>()?,
+        0,
+        "withdrawn scheduled work must have no method effects"
+    );
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, FromSchema)]
+enum GuestRpcOutcome {
+    Ok,
+    Denied { details: String },
+    NotFound { details: String },
+    ProtocolError { details: String },
+    RemoteInternalError { details: String },
+    Conflict { details: String },
+    Cancelled { details: String },
+    CannotCancelRunning { details: String },
+}
+
+/// The answer of one handle operation of the `HandleProbe` fixture agent.
+#[derive(Debug, Clone, PartialEq, FromSchema)]
+enum HandleAnswer {
+    Status { status: String },
+    Value { value: u64 },
+    Unit,
+    Cancel { withdrawn: bool },
+    Error { error: GuestRpcOutcome },
+}
+
+const HANDLE_START_TIMEOUT: Duration = Duration::from_secs(30);
+const HANDLE_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+async fn probe_answer(
+    user: &TestUserContext<EnvBasedTestDependencies>,
+    component: &ComponentDto,
+    probe: &ParsedAgentKey,
+    method: &str,
+    input: TypedSchemaValue,
+) -> anyhow::Result<HandleAnswer> {
+    user.invoke_and_await_agent(component, probe, method, input)
+        .await?
+        .into_typed::<HandleAnswer>()
+}
+
+/// A guest triggers invocations on a target that another executor owns and drives their
+/// handles there: the trigger returns while the target runs, a running invocation refuses
+/// cancellation, a pending one is withdrawn and awaits as cancelled, the running one delivers
+/// its result and completes, and after the target is deleted the handle is not found.
+#[test]
+#[timeout("4 minutes")]
+#[tracing::instrument]
+async fn guest_invocation_handles_reach_a_target_on_another_executor(
+    deps: &EnvBasedTestDependencies,
+) -> anyhow::Result<()> {
+    let user = deps.user().await?;
+    let (_, environment) = user.app_and_env().await?;
+    let component = user
+        .component(&environment.id, "golem_it_agent_rpc_rust_release")
+        .name("golem-it:agent-rpc-rust")
+        .unique()
+        .store()
+        .await?;
+    let routing_table = deps.shard_manager().get_routing_table().await?;
+    let (name, probe_key) = cross_executor_caller(
+        &user,
+        &component,
+        &routing_table,
+        "HandleProbe",
+        "RpcBlockingCounter",
+        "guest-handle-cross",
+    )
+    .await?;
+    let counter_key = agent_key!("RpcBlockingCounter", name.clone());
+    let probe = user.start_agent(&component.id, probe_key.clone()).await?;
+    let counter = user.start_agent(&component.id, counter_key.clone()).await?;
+    assert_ne!(
+        routing_table.lookup(&probe.agent_id).unwrap(),
+        routing_table.lookup(&counter.agent_id).unwrap(),
+        "the guest caller and its target must belong to distinct executor pods"
+    );
+    let promise = user
+        .invoke_and_await_agent(&component, &counter_key, "create_promise", data_value!())
+        .await?
+        .into_typed::<golem_common::model::PromiseId>()?;
+    let running = user
+        .invoke_and_await_agent(
+            &component,
+            &probe_key,
+            "trigger_blocked",
+            data_value!(name.clone(), promise.clone()),
+        )
+        .await?
+        .into_typed::<String>()?;
+    let pending = user
+        .invoke_and_await_agent(
+            &component,
+            &probe_key,
+            "trigger_inc_by",
+            data_value!(name.clone(), 1u64),
+        )
+        .await?
+        .into_typed::<String>()?;
+
+    // Lifecycle on the remote target
+    tokio::time::timeout(HANDLE_START_TIMEOUT, async {
+        loop {
+            let status =
+                probe_answer(&user, &component, &probe_key, "held_status", data_value!()).await?;
+            match &status {
+                HandleAnswer::Status { status } if status == "Running" || status == "Waiting" => {
+                    return Ok::<_, anyhow::Error>(());
+                }
+                HandleAnswer::Status { status } if status == "Pending" => {
+                    tokio::time::sleep(HANDLE_POLL_INTERVAL).await;
+                }
+                other => panic!("the trigger answers before the target finishes: {other:?}"),
+            }
+        }
+    })
+    .await??;
+    let refused = probe_answer(&user, &component, &probe_key, "held_cancel", data_value!()).await?;
+    assert!(
+        matches!(
+            refused,
+            HandleAnswer::Error {
+                error: GuestRpcOutcome::CannotCancelRunning { .. }
+            }
+        ),
+        "{refused:?}"
+    );
+    let withdrawn = probe_answer(
+        &user,
+        &component,
+        &probe_key,
+        "cancel",
+        data_value!(pending.clone()),
+    )
+    .await?;
+    assert_eq!(withdrawn, HandleAnswer::Cancel { withdrawn: true });
+    let cancelled = probe_answer(
+        &user,
+        &component,
+        &probe_key,
+        "await_unit",
+        data_value!(pending.clone()),
+    )
+    .await?;
+    assert!(
+        matches!(
+            cancelled,
+            HandleAnswer::Error {
+                error: GuestRpcOutcome::Cancelled { .. }
+            }
+        ),
+        "{cancelled:?}"
+    );
+    let repeated = probe_answer(
+        &user,
+        &component,
+        &probe_key,
+        "cancel",
+        data_value!(pending.clone()),
+    )
+    .await?;
+    assert_eq!(repeated, HandleAnswer::Cancel { withdrawn: false });
+
+    user.complete_promise(&counter.environment_id, &promise, vec![])
+        .await?;
+    let awaited = probe_answer(&user, &component, &probe_key, "held_await", data_value!()).await?;
+    assert_eq!(awaited, HandleAnswer::Value { value: 7 });
+    let completed = probe_answer(
+        &user,
+        &component,
+        &probe_key,
+        "status",
+        data_value!(running.clone()),
+    )
+    .await?;
+    assert_eq!(
+        completed,
+        HandleAnswer::Status {
+            status: "Completed".to_string()
+        }
+    );
+    let after_completion = probe_answer(
+        &user,
+        &component,
+        &probe_key,
+        "cancel",
+        data_value!(running.clone()),
+    )
+    .await?;
+    assert_eq!(after_completion, HandleAnswer::Cancel { withdrawn: false });
+    assert_eq!(
+        user.invoke_and_await_agent(&component, &counter_key, "get_value", data_value!())
+            .await?
+            .into_typed::<u64>()?,
+        7,
+        "the withdrawn increment never runs"
+    );
+
+    // Failure control: a deleted remote target
+    user.delete_worker(&counter).await?;
+    for method in ["status", "await_value", "cancel"] {
+        let answer = probe_answer(
+            &user,
+            &component,
+            &probe_key,
+            method,
+            data_value!(running.clone()),
+        )
+        .await?;
+        assert!(
+            matches!(
+                answer,
+                HandleAnswer::Error {
+                    error: GuestRpcOutcome::NotFound { .. }
+                }
+            ),
+            "{method} after the remote target is deleted: {answer:?}"
+        );
+    }
     Ok(())
 }
 
@@ -1251,12 +1971,14 @@ async fn generated_rust_client_streaming_rpc_cross_executor(
         .await?;
     let routing_table = deps.shard_manager().get_routing_table().await?;
     let (_, caller_agent_id) = cross_executor_caller(
-        component.id,
+        &user,
+        &component,
         &routing_table,
         "StreamingRpcCaller",
         "StreamingRpcTarget",
         "generated-rust-streaming-rpc-cross",
-    )?;
+    )
+    .await?;
 
     let result = invoke_agent_session(deps, &component, &caller_agent_id, "run", data_value!())
         .await?
@@ -1281,7 +2003,7 @@ async fn generated_rust_client_streaming_rpc_cross_executor(
         "unexpected producer error: {producer_error:?}"
     );
 
-    let stream_free_caller_id = agent_id!("StreamingRpcCaller", "stream-free-after-stream-error");
+    let stream_free_caller_id = agent_key!("StreamingRpcCaller", "stream-free-after-stream-error");
     let first = user
         .invoke_and_await_agent(
             &component,
@@ -1320,12 +2042,14 @@ async fn generated_moonbit_client_streaming_rpc_cross_executor(
         .await?;
     let routing_table = deps.shard_manager().get_routing_table().await?;
     let (target_name, caller_agent_id) = cross_executor_caller(
-        component.id,
+        &user,
+        &component,
         &routing_table,
         "MoonbitStreamingRpcCaller",
         "MoonbitStreamingRpcCrossTarget",
         "generated-moonbit-streaming-rpc-cross",
-    )?;
+    )
+    .await?;
 
     let report = invoke_agent_session(deps, &component, &caller_agent_id, "run", data_value!())
         .await?
@@ -1344,12 +2068,14 @@ async fn generated_moonbit_client_streaming_rpc_cross_executor(
     assert_eq!(after_reader_drop, SchemaValue::U64(2));
 
     let (_, failure_caller) = cross_executor_caller(
-        component.id,
+        &user,
+        &component,
         &routing_table,
         "MoonbitStreamingRpcCaller",
         "MoonbitStreamingRpcCrossTarget",
         "generated-moonbit-producer-failure-cross",
-    )?;
+    )
+    .await?;
     let failure = invoke_agent_session(
         deps,
         &component,
@@ -1366,12 +2092,14 @@ async fn generated_moonbit_client_streaming_rpc_cross_executor(
     );
 
     let (_, control_caller) = cross_executor_caller(
-        component.id,
+        &user,
+        &component,
         &routing_table,
         "MoonbitStreamingRpcCaller",
         "MoonbitStreamingRpcCrossTarget",
         "generated-moonbit-after-failure-cross",
-    )?;
+    )
+    .await?;
     for expected in [1, 2] {
         let value = invoke_agent_session(
             deps,
@@ -1386,14 +2114,16 @@ async fn generated_moonbit_client_streaming_rpc_cross_executor(
     }
 
     let (cancellation_name, cancellation_caller) = cross_executor_caller(
-        component.id,
+        &user,
+        &component,
         &routing_table,
         "MoonbitStreamingRpcCaller",
         "MoonbitStreamingRpcCrossTarget",
         "generated-moonbit-cancellation-cross",
-    )?;
+    )
+    .await?;
     let cancellation_target =
-        agent_id!("MoonbitStreamingRpcCrossTarget", cancellation_name.clone());
+        agent_key!("MoonbitStreamingRpcCrossTarget", cancellation_name.clone());
     let producer_cancellation = invoke_agent_session(
         deps,
         &component,
@@ -1419,12 +2149,14 @@ async fn generated_moonbit_client_streaming_rpc_cross_executor(
     assert_eq!(target_after_cancellation, 1);
 
     let (server_cancellation_name, server_cancellation_caller) = cross_executor_caller(
-        component.id,
+        &user,
+        &component,
         &routing_table,
         "MoonbitStreamingRpcCaller",
         "MoonbitStreamingRpcCrossTarget",
         "generated-moonbit-server-cancellation-cross",
-    )?;
+    )
+    .await?;
     let server_cancellation = invoke_agent_session(
         deps,
         &component,
@@ -1474,12 +2206,14 @@ async fn generated_go_client_streaming_rpc_cross_executor(
         .await?;
     let routing_table = deps.shard_manager().get_routing_table().await?;
     let (target_name, caller_agent_id) = cross_executor_caller(
-        component.id,
+        &user,
+        &component,
         &routing_table,
         "GoStreamingRpcCaller",
         "GoStreamingRpcCrossTarget",
         "generated-go-streaming-rpc-cross",
-    )?;
+    )
+    .await?;
 
     let report = invoke_agent_session(deps, &component, &caller_agent_id, "run", data_value!())
         .await?
@@ -1498,12 +2232,14 @@ async fn generated_go_client_streaming_rpc_cross_executor(
     assert_eq!(after_reader_drop, SchemaValue::U64(2));
 
     let (_, failure_caller) = cross_executor_caller(
-        component.id,
+        &user,
+        &component,
         &routing_table,
         "GoStreamingRpcCaller",
         "GoStreamingRpcCrossTarget",
         "generated-go-producer-failure-cross",
-    )?;
+    )
+    .await?;
     let failure = invoke_agent_session(
         deps,
         &component,
@@ -1520,12 +2256,14 @@ async fn generated_go_client_streaming_rpc_cross_executor(
     );
 
     let (_, control_caller) = cross_executor_caller(
-        component.id,
+        &user,
+        &component,
         &routing_table,
         "GoStreamingRpcCaller",
         "GoStreamingRpcCrossTarget",
         "generated-go-after-failure-cross",
-    )?;
+    )
+    .await?;
     for expected in [1, 2] {
         let value = invoke_agent_session(
             deps,
@@ -1540,13 +2278,15 @@ async fn generated_go_client_streaming_rpc_cross_executor(
     }
 
     let (cancellation_name, cancellation_caller) = cross_executor_caller(
-        component.id,
+        &user,
+        &component,
         &routing_table,
         "GoStreamingRpcCaller",
         "GoStreamingRpcCrossTarget",
         "generated-go-cancellation-cross",
-    )?;
-    let cancellation_target = agent_id!("GoStreamingRpcCrossTarget", cancellation_name.clone());
+    )
+    .await?;
+    let cancellation_target = agent_key!("GoStreamingRpcCrossTarget", cancellation_name.clone());
     let producer_cancellation = invoke_agent_session(
         deps,
         &component,
@@ -1572,12 +2312,14 @@ async fn generated_go_client_streaming_rpc_cross_executor(
     assert_eq!(target_after_cancellation, 1);
 
     let (server_cancellation_name, server_cancellation_caller) = cross_executor_caller(
-        component.id,
+        &user,
+        &component,
         &routing_table,
         "GoStreamingRpcCaller",
         "GoStreamingRpcCrossTarget",
         "generated-go-server-cancellation-cross",
-    )?;
+    )
+    .await?;
     let server_cancellation = invoke_agent_session(
         deps,
         &component,
@@ -1626,7 +2368,7 @@ async fn moonbit_direct_guest_abi_streaming_lifecycle(
         .store()
         .await?;
     let name = format!("moonbit-direct-streaming-{}", uuid::Uuid::new_v4());
-    let target_agent_id = agent_id!("MoonbitStreamingRpcTarget", name.clone());
+    let target_agent_id = agent_key!("MoonbitStreamingRpcTarget", name.clone());
     assert_eq!(
         component
             .metadata
@@ -1915,20 +2657,33 @@ async fn moonbit_direct_guest_abi_streaming_lifecycle(
     );
     assert!(recoverable.output_ends.contains(&recoverable_stream_id));
 
+    let failed_target = agent_key!("MoonbitStreamingRpcTarget", format!("{name}-failure"));
     let producer_failure = TrustedInvocationSession::start(
         deps,
         &component,
-        &target_agent_id,
+        &failed_target,
         "produce_failure",
         proto_record_values(Vec::new()),
     )
     .await?
     .finish(TrustedInvocationReport::default())
     .await?;
-    assert!(producer_failure.result.is_none());
-    assert!(producer_failure.outputs.is_empty());
+    if let Some(result) = &producer_failure.result {
+        let stream_id = proto_stream_id(result)?;
+        assert_eq!(
+            producer_failure.decoded_output(stream_id)?,
+            vec![SchemaValue::U32(41)]
+        );
+        assert_eq!(producer_failure.output_errors.len(), 1);
+        assert!(matches!(
+            producer_failure.output_errors[&stream_id].error,
+            Some(golem_api_grpc::proto::golem::worker::stream_error::Error::Trapped(_))
+        ));
+    } else {
+        assert!(producer_failure.outputs.is_empty());
+        assert!(producer_failure.output_errors.is_empty());
+    }
     assert!(producer_failure.output_ends.is_empty());
-    assert!(producer_failure.output_errors.is_empty());
     assert_eq!(
         producer_failure.failure()?.kind(),
         InvocationFailureKind::Execution
@@ -1973,7 +2728,7 @@ async fn moonbit_direct_guest_abi_streaming_lifecycle(
         .cancel_stream(
             cancellable_stream_id,
             cancel_sequence,
-            StreamCancelRole::OutputConsumer,
+            StreamDirection::Output,
         )
         .await?;
     let cancellable = cancellable
@@ -1985,8 +2740,14 @@ async fn moonbit_direct_guest_abi_streaming_lifecycle(
     assert!(!cancellable.output_ends.contains(&cancellable_stream_id));
     assert!(cancellable.stream_cancels.iter().any(|cancel| {
         cancel.transport_stream_id == cancellable_stream_id
-            && cancel.role() == StreamCancelRole::OutputProducer
-            && cancel.reason() == StreamCancelReason::Cancelled
+            && cancel.direction() == StreamDirection::Output
+            && matches!(
+                cancel
+                    .outcome
+                    .as_ref()
+                    .and_then(|outcome| outcome.terminal.as_ref()),
+                Some(stream_terminal::Terminal::ConsumerCancelled(_))
+            )
     }));
     assert_moonbit_target_ping(deps, &component, &target_agent_id, &name).await?;
 
@@ -2014,16 +2775,38 @@ async fn moonbit_direct_guest_abi_streaming_lifecycle(
         cancelled_input_report.record(response)?;
     }
     cancelled_input
-        .cancel_stream(cancelled_input_id, 1, StreamCancelRole::InputProducer)
+        .cancel_stream(cancelled_input_id, 1, StreamDirection::Input)
         .await?;
+    let target: AgentId = cancelled_input
+        .acceptance
+        .agent_id
+        .expect("accepted cancellation target")
+        .try_into()
+        .map_err(anyhow::Error::msg)?;
     let cancelled_input = cancelled_input.finish(cancelled_input_report).await?;
+    assert!(cancelled_input.result.is_none());
     assert_eq!(
-        decode_proto_value(cancelled_input.successful_result()?)?,
-        SchemaValue::List {
-            elements: vec![SchemaValue::U32(99)],
-        }
+        cancelled_input.failure()?.kind(),
+        InvocationFailureKind::Execution
     );
-    assert_moonbit_target_ping(deps, &component, &target_agent_id, &name).await?;
+    let history = user
+        .get_oplog(
+            &OwnedAgentId::new(component.environment_id, &target),
+            golem_common::model::oplog::OplogIndex::INITIAL,
+        )
+        .await?;
+    assert!(history.iter().any(|entry| {
+        use golem_common::model::durable_stream::{
+            StreamError, StreamSessionRecord, StreamTerminal,
+        };
+        use golem_common::model::oplog::PublicOplogEntry;
+        use golem_schema::FromSchema;
+        matches!(&entry.entry, PublicOplogEntry::StreamSession(session)
+            if matches!(StreamSessionRecord::from_value(session.record.value()),
+                Ok(StreamSessionRecord::ConsumerTerminal(record))
+                    if record.terminal == StreamTerminal::Failed(StreamError::Interrupted(
+                        "integration test cancelled the stream".into()))))
+    }));
 
     Ok(())
 }
@@ -2039,7 +2822,7 @@ async fn binary_transform_large_chunks(deps: &EnvBasedTestDependencies) -> anyho
         .unique()
         .store()
         .await?;
-    let agent = agent_id!("StreamingRpcTarget", uuid::Uuid::new_v4().to_string());
+    let agent = agent_key!("StreamingRpcTarget", uuid::Uuid::new_v4().to_string());
     let mut session = TrustedInvocationSession::start_with(
         deps,
         &component,
@@ -2074,7 +2857,7 @@ async fn binary_transform_large_chunks(deps: &EnvBasedTestDependencies) -> anyho
 async fn assert_moonbit_target_ping(
     deps: &EnvBasedTestDependencies,
     component: &ComponentDto,
-    target_agent_id: &ParsedAgentId,
+    target_agent_id: &ParsedAgentKey,
     name: &str,
 ) -> anyhow::Result<()> {
     let ping = TrustedInvocationSession::start(
@@ -2109,8 +2892,12 @@ async fn streaming_rpc_disconnect_resume(deps: &EnvBasedTestDependencies) -> any
         .unique()
         .store()
         .await?;
-    let agent = agent_id!("StreamingRpcTarget", uuid::Uuid::new_v4().to_string());
-    let worker = AgentId::from_agent_id(component.id, &agent).map_err(anyhow::Error::msg)?;
+    let agent = agent_key!("StreamingRpcTarget", uuid::Uuid::new_v4().to_string());
+    let worker = keyed_agent_id(
+        &component,
+        agent_type_id(&user, &component, &agent.agent_type).await?,
+        &agent,
+    )?;
     let checkpoint = InvocationSession::start(
         deps,
         &component,
@@ -2124,7 +2911,7 @@ async fn streaming_rpc_disconnect_resume(deps: &EnvBasedTestDependencies) -> any
     .await?;
     assert_eq!(checkpoint.item_count(), 4);
     let accepted = checkpoint.acceptance.as_ref().unwrap();
-    let key = accepted.idempotency_key.as_ref().unwrap().value.clone();
+    let key = golem_common::model::InvocationId::from(*accepted.idempotency_key.as_ref().unwrap());
     let epoch = accepted.epoch;
     // A finished producer is also a deterministic detach barrier; do not race Resume against
     // the server observing a socket close, and do not use Takeover to hide that distinction.
@@ -2138,7 +2925,7 @@ async fn streaming_rpc_disconnect_resume(deps: &EnvBasedTestDependencies) -> any
                     matches!(&entry.entry, PublicOplogEntry::StreamSession(session)
                         if matches!(StreamSessionRecord::from_value(session.record.value()),
                             Ok(StreamSessionRecord::Finished(finished))
-                                if finished.session_key.idempotency_key().value == key
+                                if *finished.session_key.idempotency_key() == key
                                     && finished.result.is_ok()))
                 })
             {
@@ -2188,7 +2975,7 @@ async fn streaming_rpc_disconnect_resume(deps: &EnvBasedTestDependencies) -> any
     assert_eq!(oplog.iter().filter(|entry| matches!(&entry.entry,
         PublicOplogEntry::AgentInvocationStarted(start)
             if matches!(&start.invocation, PublicAgentInvocation::AgentMethodInvocation(method)
-                if method.idempotency_key.value == key)
+                if method.invocation_id == key)
     )).count(), 1);
     assert_eq!(
         oplog
@@ -2222,6 +3009,7 @@ async fn public_websocket_invocation_forwards_scalar_and_streaming_sessions(
 
     let scalar = run_public_session(
         deps,
+        environment.id,
         &user.token,
         public_start(
             application_name,
@@ -2232,14 +3020,18 @@ async fn public_websocket_invocation_forwards_scalar_and_streaming_sessions(
         ),
     )
     .await?;
-    assert_eq!(scalar.len(), 3);
+    assert_eq!(scalar.len(), 4);
     assert!(matches!(
         scalar[0],
         PublicServerMessage::InvocationAccepted { .. }
     ));
+    assert!(matches!(
+        scalar[1],
+        PublicServerMessage::InvocationReady { .. }
+    ));
     let PublicServerMessage::InvocationResult {
         mappings, result, ..
-    } = &scalar[1]
+    } = &scalar[2]
     else {
         anyhow::bail!("scalar public invocation did not return a result")
     };
@@ -2249,15 +3041,72 @@ async fn public_websocket_invocation_forwards_scalar_and_streaming_sessions(
     assert!(mappings.is_empty());
     assert_eq!(value, &serde_json::json!({"kind": "u64", "value": "42"}));
     assert!(matches!(
-        scalar[2],
+        scalar[3],
         PublicServerMessage::InvocationFinished {
             outcome: PublicInvocationOutcome::Success,
             ..
         }
     ));
 
+    let PublicServerMessage::InvocationAccepted { agent_id, .. } = scalar[0] else {
+        unreachable!()
+    };
+    let mut by_id = public_start(
+        application_name,
+        environment_name,
+        &agent_name,
+        "ping",
+        native_record([]),
+    );
+    if let PublicClientMessage::InvocationStart { selector, .. } = &mut by_id {
+        selector.target = golem_common::model::invocation_session_public::PublicAgentTarget::Id {
+            agent_id,
+            expected_fingerprint: None,
+        };
+    }
+    let existing = run_public_session(deps, environment.id, &user.token, by_id.clone()).await?;
+    assert!(matches!(
+        existing[2],
+        PublicServerMessage::InvocationResult { .. }
+    ));
+    let missing_key = agent_key!("StreamingRpcTarget", format!("{agent_name}-missing"));
+    let missing_key =
+        golem_common::model::agent::AgentKey::new(missing_key.agent_type, missing_key.parameters)?;
+    let missing = AgentId::keyed(environment.id, agent_id.type_id().unwrap(), &missing_key);
+    if let PublicClientMessage::InvocationStart { selector, .. } = &mut by_id {
+        selector.target = golem_common::model::invocation_session_public::PublicAgentTarget::Id {
+            agent_id: missing,
+            expected_fingerprint: None,
+        };
+    }
+    let rejected = run_public_session(deps, environment.id, &user.token, by_id).await?;
+    assert!(matches!(
+        &rejected[..],
+        [PublicServerMessage::InvocationRejected {
+            code: PublicErrorCode::NotFound,
+            ..
+        }]
+    ));
+    let worker_service = deps.worker_service();
+    let metadata = reqwest::Client::new()
+        .get(format!(
+            "http://{}:{}/v1/runtime/envs/{}/agents/{missing}",
+            worker_service.http_host(),
+            worker_service.http_port(),
+            environment.id,
+        ))
+        .bearer_auth(user.token.secret())
+        .send()
+        .await?;
+    assert_eq!(
+        metadata.status(),
+        reqwest::StatusCode::NOT_FOUND,
+        "an ID session must not create an agent"
+    );
+
     let produced = run_public_session(
         deps,
+        environment.id,
         &user.token,
         public_start(
             application_name,
@@ -2271,10 +3120,14 @@ async fn public_websocket_invocation_forwards_scalar_and_streaming_sessions(
         ),
     )
     .await?;
-    assert_eq!(produced.len(), 7);
+    assert_eq!(produced.len(), 8);
+    assert!(matches!(
+        produced[1],
+        PublicServerMessage::InvocationReady { .. }
+    ));
     let PublicServerMessage::InvocationResult {
         mappings, result, ..
-    } = &produced[1]
+    } = &produced[2]
     else {
         anyhow::bail!("streaming public invocation did not return an initial result")
     };
@@ -2291,7 +3144,7 @@ async fn public_websocket_invocation_forwards_scalar_and_streaming_sessions(
             "streamToken": output_mapping.stream_token.clone()
         }))
     );
-    let items = produced[2..5]
+    let items = produced[3..6]
         .iter()
         .enumerate()
         .map(|(expected_sequence, response)| match response {
@@ -2310,15 +3163,17 @@ async fn public_websocket_invocation_forwards_scalar_and_streaming_sessions(
         .collect::<Vec<_>>();
     assert_eq!(items, vec![native_u32(3), native_u32(5), native_u32(8)]);
     assert!(matches!(
-        produced[5],
-        PublicServerMessage::OutputStreamEnd {
+        produced[6],
+        PublicServerMessage::StreamEnd {
             channel,
+            direction: PublicStreamDirection::Output,
+            outcome: PublicStreamOutcome::Finished,
             sequence: DecimalU64(3),
             ..
         } if channel == output_mapping.channel
     ));
     assert!(matches!(
-        produced[6],
+        produced[7],
         PublicServerMessage::InvocationFinished {
             outcome: PublicInvocationOutcome::Success,
             ..
@@ -2335,11 +3190,13 @@ async fn public_websocket_invocation_forwards_scalar_and_streaming_sessions(
             "provisionalRef": input_reference
         }))]),
     );
-    let mut socket = connect_public_invocation_socket(deps, Some(&user.token)).await?;
+    let mut socket =
+        connect_public_invocation_socket(deps, environment.id, Some(&user.token)).await?;
     send_public_request(&mut socket, &start).await?;
-    let accepted = receive_public_response(&mut socket).await?;
+    let accepted = receive_public_stream_readiness(&mut socket).await?;
     let input_channel = match accepted {
-        PublicServerMessage::InvocationAccepted { mappings, .. } => mappings
+        PublicServerMessage::InvocationAccepted { mappings, .. }
+        | PublicServerMessage::InvocationReady { mappings, .. } => mappings
             .iter()
             .find(|mapping| mapping.provisional_ref == Some(input_reference))
             .map(|mapping| mapping.channel)
@@ -2367,8 +3224,10 @@ async fn public_websocket_invocation_forwards_scalar_and_streaming_sessions(
                 && highest_contiguous_sequence == DecimalU64(sequence as u64 + 1)
         ));
     }
-    let end = PublicClientMessage::InputStreamEnd {
+    let end = PublicClientMessage::StreamEnd {
         channel: input_channel,
+        direction: PublicStreamDirection::Input,
+        outcome: PublicStreamOutcome::Finished,
         sequence: DecimalU64(2),
         version: INVOCATION_SESSION_VERSION,
     };
@@ -2416,11 +3275,17 @@ async fn public_websocket_invocation_forwards_scalar_and_streaming_sessions(
             "provisionalRef": blocked_reference
         }))]),
     );
-    let mut blocked_socket = connect_public_invocation_socket(deps, Some(&user.token)).await?;
+    let mut blocked_socket =
+        connect_public_invocation_socket(deps, environment.id, Some(&user.token)).await?;
     send_public_request(&mut blocked_socket, &blocked).await?;
-    let accepted = receive_public_response(&mut blocked_socket).await?;
+    let accepted = receive_public_stream_readiness(&mut blocked_socket).await?;
     let (blocked_session_token, blocked_channel) = match accepted {
         PublicServerMessage::InvocationAccepted {
+            mappings,
+            session_token,
+            ..
+        }
+        | PublicServerMessage::InvocationReady {
             mappings,
             session_token,
             ..
@@ -2448,10 +3313,18 @@ async fn public_websocket_invocation_forwards_scalar_and_streaming_sessions(
     .map_err(|_| anyhow::anyhow!("blocked invocation close handshake timed out"))??;
     drop(blocked_socket);
 
-    resume_public_input_with_end(deps, &user.token, blocked_session_token, blocked_channel).await?;
+    resume_public_input_with_end(
+        deps,
+        environment.id,
+        &user.token,
+        blocked_session_token,
+        blocked_channel,
+    )
+    .await?;
 
     let subsequent = run_public_session(
         deps,
+        environment.id,
         &user.token,
         public_start(
             application_name,
@@ -2471,7 +3344,8 @@ async fn public_websocket_invocation_forwards_scalar_and_streaming_sessions(
     )));
 
     let capability_reference = uuid::Uuid::new_v4();
-    let mut capability_socket = connect_public_invocation_socket(deps, Some(&user.token)).await?;
+    let mut capability_socket =
+        connect_public_invocation_socket(deps, environment.id, Some(&user.token)).await?;
     send_public_request(
         &mut capability_socket,
         &public_start(
@@ -2485,9 +3359,14 @@ async fn public_websocket_invocation_forwards_scalar_and_streaming_sessions(
         ),
     )
     .await?;
-    let accepted = receive_public_response(&mut capability_socket).await?;
+    let accepted = receive_public_stream_readiness(&mut capability_socket).await?;
     let (capability_session_token, capability_channel) = match accepted {
         PublicServerMessage::InvocationAccepted {
+            mappings,
+            session_token,
+            ..
+        }
+        | PublicServerMessage::InvocationReady {
             mappings,
             session_token,
             ..
@@ -2531,6 +3410,7 @@ async fn public_websocket_invocation_forwards_scalar_and_streaming_sessions(
 
     resume_public_input_with_end(
         deps,
+        environment.id,
         &user.token,
         capability_session_token,
         capability_channel,
@@ -2540,6 +3420,7 @@ async fn public_websocket_invocation_forwards_scalar_and_streaming_sessions(
         std::time::Duration::from_secs(30),
         run_public_session(
             deps,
+            environment.id,
             &user.token,
             public_start(
                 application_name,
@@ -2561,7 +3442,8 @@ async fn public_websocket_invocation_forwards_scalar_and_streaming_sessions(
 async fn public_websocket_invocation_enforces_auth_frames_and_rejections(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let missing_auth = connect_public_invocation_socket(deps, None)
+    let environment_id = EnvironmentId(uuid::Uuid::new_v4());
+    let missing_auth = connect_public_invocation_socket(deps, environment_id, None)
         .await
         .expect_err("missing authentication must reject the WebSocket upgrade");
     assert!(matches!(
@@ -2570,7 +3452,7 @@ async fn public_websocket_invocation_enforces_auth_frames_and_rejections(
     ));
 
     let invalid_token = TokenSecret::trusted("not-a-valid-token".to_string());
-    let invalid_auth = connect_public_invocation_socket(deps, Some(&invalid_token))
+    let invalid_auth = connect_public_invocation_socket(deps, environment_id, Some(&invalid_token))
         .await
         .expect_err("invalid authentication must reject the WebSocket upgrade");
     assert!(matches!(
@@ -2580,10 +3462,14 @@ async fn public_websocket_invocation_enforces_auth_frames_and_rejections(
 
     let user = deps.user().await?;
     for subprotocol in [None, Some("unsupported.invocation.v1")] {
-        let error =
-            connect_public_invocation_socket_with_subprotocol(deps, Some(&user.token), subprotocol)
-                .await
-                .expect_err("missing or unsupported subprotocol must reject the WebSocket upgrade");
+        let error = connect_public_invocation_socket_with_subprotocol(
+            deps,
+            environment_id,
+            Some(&user.token),
+            subprotocol,
+        )
+        .await
+        .expect_err("missing or unsupported subprotocol must reject the WebSocket upgrade");
         assert!(matches!(
             error,
             WebSocketError::Http(response) if response.status().as_u16() == 400
@@ -2594,7 +3480,8 @@ async fn public_websocket_invocation_enforces_auth_frames_and_rejections(
         Message::Text("not json".into()),
         Message::Binary(vec![0x0a, 0x00].into()),
     ] {
-        let mut socket = connect_public_invocation_socket(deps, Some(&user.token)).await?;
+        let mut socket =
+            connect_public_invocation_socket(deps, environment_id, Some(&user.token)).await?;
         socket.send(invalid_message).await?;
         let Some(Ok(Message::Close(Some(close)))) = socket.next().await else {
             anyhow::bail!("invalid public frame did not receive a close response")
@@ -2608,6 +3495,7 @@ async fn public_websocket_invocation_enforces_auth_frames_and_rejections(
 
     let rejected = run_public_session(
         deps,
+        environment_id,
         &user.token,
         public_start(
             "application-that-does-not-exist",

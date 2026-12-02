@@ -37,7 +37,10 @@ sbt "++3.8.2; modelJVM/test; modelJS/test"
 sbt "++3.8.2; macros/test; codegen/test"
 sbt "++2.12.21!; codegen/test; sbtPlugin/test"
 sbt "++3.8.2; testAgents/fastLinkJS"
+./scripts/test-build-plugins.sh
 ```
+
+`scripts/test-build-plugins.sh` runs `golemBuildComponent` of both plugins on the fixtures in `test-build-plugins/`: the bundle must be the `fullLinkJS` module, sbt and Mill must ship the same bytes, and a `js.dynamicImport` split must fail and name every module. Run it after changing either plugin; it needs Mill and the guest WASMs. The CLI integration scenario `app::scala_sbt_mill` (S3) builds, deploys and invokes one SDK app with both build tools.
 
 `sbt golemTestAll` covers Scala 3 model/core/macros tests and links `testAgents`; it deliberately excludes codegen, Scala 2.12, sbt-plugin, and integration tests. Add those checks explicitly when affected. Use scoped `scalafmtCheckAll`; run `scalafmtAll` only to fix formatting.
 
@@ -57,7 +60,7 @@ For the repository's complete local prerequisite flow (WIT sync, the guest runti
 cargo make build-sdk-scala
 ```
 
-Delete `sdks/scala/target/.local-publish-marker` before rerunning that cargo-make task when inputs changed. For release/CI-sensitive work, copy the explicit publish matrix from current `Makefile.toml` or `.github/workflows/ci.yaml`; do not preserve an older hand-written sequence in documentation.
+Delete `sdks/scala/target/.local-publish-marker` before rerunning that cargo-make task when inputs changed. For release/CI-sensitive work, use the current publication commands in `Makefile.toml` and `Makefile.sdk-validation.toml`; do not preserve an older hand-written sequence in documentation.
 
 ## Runtime and WIT changes
 
@@ -68,16 +71,19 @@ The Scala.js core exposes the current schema-based host surface. Useful authorit
 - `runtime/rpc/` and `RpcCodegen.scala` for invocation and mode-aware client signatures;
 - `wit/main.wit` for the Preview 3 guest world and current versioned dependencies.
 
-`DurabilityApi.durable` and `durableAsync` support sequential and properly nested custom operations
-only. An async body may await host calls when no unrelated guest work runs during the wait. Do not
-overlap it with other futures or callbacks, including ordinary host calls: sibling effects can
-acquire the wrong scope and cause incorrect replay or invocation failure. Misuse is not reliably
-detected. Await each nested operation; do not detach work. All outstanding work must terminate
-before the body exits, including on failure; a failed Future does not cancel its siblings.
+`DurabilityApi.durableAsync` supports concurrent custom operations within one invocation. It
+builds on the runtime module `wasm-rquickjs:custom-invocation-context` (`golem/concurrent/CustomInvocationContext.scala`)
+and on `golem.concurrent.GolemExecutionContext`, which captures the scope at `ExecutionContext.prepare`
+and runs each task in it. SDK internals and agent code use `golem.concurrent.Implicits.global`; do not
+reintroduce `JSExecutionContext.queue` or `ExecutionContext.global` where callbacks run user code or
+make host calls. A parent waits for its nested operations before finishing. `durable` is for
+synchronous bodies and rejects a nested `durableAsync`. `CustomDurabilityScopesSpec` tests the SDK
+side against a fake runtime module in `core/js/src/test/js/schema-value-stream-module-loader.cjs`;
+`golem-worker-executor-tests/tests/custom_durability_scala.rs` tests it on the executor.
 
-Durable generated clients return plain values/`Unit` plus cancellation tokens where applicable. Ephemeral invocations return metadata-bearing `InvocationResult`, `InvocationReceipt`, `CancelableAsyncInvocation`, and `CancelableInvocationReceipt` values. Do not describe the old wasm-rpc resource API without checking these files.
+Awaited calls of durable generated clients return plain values; ephemeral awaited calls return the metadata-bearing `InvocationResult`. `trigger` and `scheduleAt` return `Future[Invocation[Out]]` in both modes: the `golem.runtime.rpc.Invocation` handle of the host `invocation` resource (`id`, `status()`, `awaitResult()`, `cancel()`, `Invocation.get[Out](id)`). Failures are `AgentRpcException`s carrying `AgentRpcError`, including `Cancelled` and `CannotCancelRunning`. The SDK exposes no abort of an awaited call, so it does not use `wasm-rquickjs:import-abort`. Read `Invocation.scala` and `host/WasmRpcApi.scala` before describing the RPC surface.
 
-After WIT or guest-role changes, sync and regenerate as described by `golem-scala-base-image`. The script uses `wasm-rquickjs` 0.4.15 with TypeScript transformation, Preview 3, and `wasm32-wasip2`; generated WASMs are ignored while ordinary-role d.ts files are tracked.
+After WIT or guest-role changes, sync and regenerate as described by `golem-scala-base-image`. Use the `wasm-rquickjs` version pinned by `wasm-rquickjs-version` in `.github/actions/setup-main-validation/action.yml`, at least 0.5.6: the SDK imports `wasm-rquickjs:custom-invocation-context`, relies on timer sleeps running in the scope that registered them (0.5.3), and calls the invocation handle's `await` as `await_()`, which needs the explicit names for keyword resource methods (0.5.6). The script uses TypeScript transformation, Preview 3, and `wasm32-wasip2`; generated WASMs are ignored while ordinary-role d.ts files are tracked.
 
 ## Example and end-to-end work
 

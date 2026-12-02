@@ -16,14 +16,18 @@ package golem
 
 import (
 	"fmt"
+	"github.com/golemcloud/golem/sdks/go/core/values"
 	"github.com/golemcloud/golem/sdks/go/golem/internal/engine"
 	"reflect"
 	"slices"
 	"sort"
 	"strings"
+	"time"
 	"unicode"
 
 	common "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_agent_common"
+	coreHTTP "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_core_http"
+	toolCommon "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_tool_common"
 	witTypes "go.bytecodealliance.org/pkg/wit/types"
 )
 
@@ -41,9 +45,9 @@ import (
 // Mount declares that an agent's methods are reachable over HTTP under a common
 // path prefix. Set it on [Spec.HTTP].
 //
-// The prefix's {var} segments bind the agent's constructor (Id) fields, so the
-// platform can tell which instance a request addresses — every Id field must
-// appear as a {var}. Segments may also be literals or the system tokens
+// Without AgentID, the prefix's {var} segments bind every constructor (Id)
+// field. With AgentID, only the ID selects the instance; constructor fields
+// are not URL bindings. Segments may also be literals or the system tokens
 // {agent-type} / {agent-version}; a catch-all {*rest} belongs to an endpoint,
 // not to the mount.
 type Mount struct {
@@ -56,53 +60,50 @@ type Mount struct {
 	// PhantomAgent provisions a fresh instance per request instead of routing to
 	// a persistent one.
 	PhantomAgent bool
-	// PhantomID selects an existing phantom by the UUID in a path capture or a
-	// query parameter: PhantomIDQuery("instance").Optional(). The zero value
-	// declares no selector.
-	PhantomID PhantomSelector
+	// AgentID selects an existing agent by its required ID in a path capture or
+	// query parameter. The zero value selects by constructor fields instead.
+	AgentID AgentIDBinding
+	// CreateRoute declares an exact POST path for creating an agent. It is a
+	// full path, not a mount suffix, and requires AgentID. Only literals and
+	// {agent-type} / {agent-version} are allowed. Empty means no create route.
+	CreateRoute string
 	// WebhookSuffix is an optional, literal-only path suffix advertised for
 	// webhooks.
 	WebhookSuffix string
 	// ExposeFiles serves files from the agent's own filesystem under the mount,
-	// in order. Only a durable, non-phantom agent whose Id fields are all
-	// captured by the mount path may expose files.
+	// in order. Only a durable, non-phantom agent selected by AgentID or by
+	// fully captured constructor fields may expose files.
 	ExposeFiles []FileMapping
 	// FileResponseHeaders are added to every response ExposeFiles serves.
 	FileResponseHeaders []FileResponseHeader
 }
 
-// PhantomSelector names where a request carries the phantom UUID that selects
-// an existing instance of the agent. Build one with [PhantomIDPath] or
-// [PhantomIDQuery].
-type PhantomSelector struct {
-	source   phantomSource
-	name     string
-	optional bool
+// AgentIDBinding names where a request carries the required agent ID. Build
+// one with [AgentIDPath] or [AgentIDQuery].
+type AgentIDBinding struct {
+	source agentIDSource
+	name   string
 }
 
-type phantomSource uint8
+type agentIDSource uint8
 
 const (
-	phantomNone phantomSource = iota
-	phantomPath
-	phantomQuery
+	agentIDNone agentIDSource = iota
+	agentIDPath
+	agentIDQuery
 )
 
-// PhantomIDPath selects the phantom by the mount path capture {name}. The
-// capture belongs to the selector, not to the agent's Id.
-func PhantomIDPath(name string) PhantomSelector {
-	return PhantomSelector{source: phantomPath, name: name}
+// AgentIDPath selects the agent by the required mount path capture {name}.
+func AgentIDPath(name string) AgentIDBinding {
+	return AgentIDBinding{source: agentIDPath, name: name}
 }
 
-// PhantomIDQuery selects the phantom by the query parameter name.
-func PhantomIDQuery(name string) PhantomSelector {
-	return PhantomSelector{source: phantomQuery, name: name}
+// AgentIDQuery selects the agent by the required query parameter name.
+func AgentIDQuery(name string) AgentIDBinding {
+	return AgentIDBinding{source: agentIDQuery, name: name}
 }
 
-// Optional lets a request omit the UUID, which then selects the original agent.
-func (s PhantomSelector) Optional() PhantomSelector { s.optional = true; return s }
-
-func (s PhantomSelector) declared() bool { return s.source != phantomNone }
+func (s AgentIDBinding) declared() bool { return s.source != agentIDNone }
 
 // Endpoint is one HTTP route for a method: a verb plus a path suffix (appended
 // to the agent's mount prefix) and how request data binds to the method's input
@@ -117,8 +118,12 @@ type Endpoint struct {
 	authCount int        // how many times EndpointAuth was applied (>1 is a misuse)
 	cors      []string
 
-	streams      *StreamRoute // nil = Durable Streams defaults
-	streamsCount int          // how many times DurableStreams was applied (>1 is a misuse)
+	streams         *StreamRoute // nil = Durable Streams defaults
+	streamsCount    int          // how many times DurableStreams was applied (>1 is a misuse)
+	mode            RouteMode
+	prefix          bool
+	routeID         *string
+	responseHeaders []FileResponseHeader
 }
 
 // wireBind maps a wire name (a header or query-parameter name) to the input
@@ -136,10 +141,132 @@ func newEndpoint(method, path string, opts []EndpointOpt) Endpoint {
 	return e
 }
 
+// Prefix declares a tool command-group suffix without publishing an endpoint.
+func Prefix(path string) Endpoint { return Endpoint{path: path, prefix: true} }
+
+// RouteID sets an explicit tool route identity, independent of its command path.
+func RouteID(id string) EndpointOpt { return func(e *Endpoint) { e.routeID = &id } }
+
+// ResponseHeaders adds response headers to a typed tool endpoint.
+func ResponseHeaders(headers ...FileResponseHeader) EndpointOpt {
+	return func(e *Endpoint) { e.responseHeaders = append(e.responseHeaders, headers...) }
+}
+
+// ToolDeclaration compiles neutral HTTP metadata for the tool authoring package.
+// The canonical descriptor validator checks binding scope and input shapes.
+func (ep Endpoint) ToolDeclaration() (toolCommon.CommandHttp, error) {
+	if ep.auth != nil || len(ep.cors) != 0 {
+		return toolCommon.CommandHttp{}, fmt.Errorf("tool HTTP admission and CORS belong to the export")
+	}
+	pp, errs := parsePath(ep.path, !ep.prefix)
+	if len(errs) != 0 {
+		return toolCommon.CommandHttp{}, fmt.Errorf("tool HTTP path: %s", strings.Join(errs, "; "))
+	}
+	path := make([]coreHTTP.PathSegment, 0, len(pp.segs))
+	for _, segment := range witSegments(pp.segs) {
+		if segment.Tag() != common.PathSegmentSegment {
+			return toolCommon.CommandHttp{}, fmt.Errorf("tool paths cannot use agent system variables")
+		}
+		path = append(path, segment.Segment())
+	}
+	if ep.prefix {
+		return toolCommon.MakeCommandHttpPrefix(toolCommon.ToolHttpPrefix{PathSuffix: path}), nil
+	}
+	method := witMethod(ep.method)
+	endpoint := toolCommon.ToolHttpEndpoint{HttpMethod: method.Method(), PathSuffix: path}
+	if ep.routeID != nil {
+		endpoint.RouteId = witTypes.Some(*ep.routeID)
+	}
+	for _, q := range append(pp.query, ep.query...) {
+		endpoint.QueryVars = append(endpoint.QueryVars, coreHTTP.QueryVariable{QueryParamName: q.wire, VariableName: q.field})
+	}
+	for _, h := range ep.headers {
+		endpoint.HeaderVars = append(endpoint.HeaderVars, coreHTTP.HeaderVariable{HeaderName: h.wire, VariableName: h.field})
+	}
+	for _, h := range ep.responseHeaders {
+		endpoint.ResponseHeaders = append(endpoint.ResponseHeaders, coreHTTP.FileResponseHeader{Name: h.Name, Value: h.Value})
+	}
+	switch ep.mode {
+	case "":
+	case RoutePlain:
+		endpoint.Mode = witTypes.Some(coreHTTP.HttpRouteModePlain)
+	case RouteDurableStreams:
+		endpoint.Mode = witTypes.Some(coreHTTP.HttpRouteModeDurableStreams)
+	case RouteSSE:
+		endpoint.Mode = witTypes.Some(coreHTTP.HttpRouteModeSse)
+	case RouteWebSocket:
+		endpoint.Mode = witTypes.Some(coreHTTP.HttpRouteModeWebSocket)
+	default:
+		return toolCommon.CommandHttp{}, fmt.Errorf("unknown HTTP route mode %q", ep.mode)
+	}
+	if ep.streamsCount > 1 {
+		return toolCommon.CommandHttp{}, fmt.Errorf("DurableStreams set more than once")
+	}
+	if route := ep.streams; route != nil {
+		options := coreHTTP.DurableStreamRouteOptions{}
+		for _, slot := range route.Slots {
+			var source coreHTTP.DurableStreamSlotSource
+			switch {
+			case slot.Input != "" && slot.Output == "" && !slot.Result:
+				source = coreHTTP.MakeDurableStreamSlotSourceInput(slot.Input)
+			case slot.Output != "" && slot.Input == "" && !slot.Result:
+				source = coreHTTP.MakeDurableStreamSlotSourceOutput(slot.Output)
+			case slot.Result && slot.Input == "" && slot.Output == "":
+				source = coreHTTP.MakeDurableStreamSlotSourceOutput("$result")
+			default:
+				return toolCommon.CommandHttp{}, fmt.Errorf("stream slot must select exactly one source")
+			}
+			options.Slots = append(options.Slots, coreHTTP.DurableStreamSlotOptions{Source: source, Name: someHTTPString(slot.Name), ContentType: someHTTPString(slot.ContentType)})
+		}
+		load := coreHTTP.DurableStreamRouteLoadOptions{}
+		if route.MaxReadersPerStream != 0 {
+			load.MaxConcurrentReadersPerStream = witTypes.Some(route.MaxReadersPerStream)
+		}
+		if route.MaxAppendsPerSecond != 0 {
+			load.MaxAppendRequestsPerSecondPerStream = witTypes.Some(route.MaxAppendsPerSecond)
+		}
+		if route.MaxReadersPerStream != 0 || route.MaxAppendsPerSecond != 0 {
+			options.Load = witTypes.Some(load)
+		}
+		endpoint.DurableStreams = witTypes.Some(options)
+	}
+	return toolCommon.MakeCommandHttpEndpoint(endpoint), nil
+}
+
+func someHTTPString(value string) witTypes.Option[string] {
+	if value == "" {
+		return witTypes.None[string]()
+	}
+	return witTypes.Some(value)
+}
+
+// ToolDeclaration compiles a path-only mount for the tool authoring package.
+func (mount Mount) ToolDeclaration() (toolCommon.ToolHttpMount, error) {
+	if mount.Auth || len(mount.CORS) != 0 || mount.PhantomAgent || mount.AgentID.declared() || mount.CreateRoute != "" || mount.WebhookSuffix != "" || len(mount.ExposeFiles) != 0 || len(mount.FileResponseHeaders) != 0 {
+		return toolCommon.ToolHttpMount{}, fmt.Errorf("tool mounts declare only a path; admission belongs to the export")
+	}
+	decl, err := Prefix(mount.Path).ToolDeclaration()
+	if err != nil {
+		return toolCommon.ToolHttpMount{}, err
+	}
+	return toolCommon.ToolHttpMount{PathPrefix: decl.Prefix().PathSuffix}, nil
+}
+
+// ToolHTTPDeclaration compiles a single HTTP option for a tool command group.
+func ToolHTTPDeclaration(opts ...MethodOpt) (toolCommon.CommandHttp, error) {
+	var options methodOpts
+	for _, opt := range opts {
+		opt(&options)
+	}
+	if len(options.endpoints) != 1 {
+		return toolCommon.CommandHttp{}, fmt.Errorf("a tool command declares exactly one endpoint or prefix")
+	}
+	return options.endpoints[0].ToolDeclaration()
+}
+
 // GET builds a GET endpoint; like the other verb constructors below it names an
-// HTTP method plus a path suffix. GET and HEAD are bodyless (they must bind
-// every input field, since there is no request body to carry the rest); the
-// other verbs carry unbound fields in the body.
+// HTTP method plus a path suffix. GET, HEAD and DELETE read remaining input
+// fields from the query string; other verbs read them from the body.
 func GET(path string, opts ...EndpointOpt) Endpoint { return newEndpoint("GET", path, opts) }
 
 // HEAD builds a HEAD endpoint, bodyless like GET.
@@ -337,7 +464,7 @@ func validVarName(n string) string {
 
 func isBodyless(verb string) bool {
 	switch strings.ToUpper(verb) {
-	case "GET", "HEAD":
+	case "GET", "HEAD", "DELETE":
 		return true
 	}
 	return false
@@ -354,6 +481,30 @@ func bindableKind(k reflect.Kind) bool {
 		return true
 	}
 	return false
+}
+
+func queryBindableType(t reflect.Type) bool {
+	switch t {
+	case reflect.TypeFor[values.Text](), reflect.TypeFor[values.Binary](),
+		reflect.TypeFor[values.URL](), reflect.TypeFor[values.Path](), reflect.TypeFor[values.UUID](),
+		reflect.TypeFor[time.Duration]():
+		return false
+	}
+	if t.Kind() == reflect.Pointer {
+		return queryBindableType(t.Elem())
+	}
+	if elem, ok := values.OptionElem(reflect.Zero(t).Interface()); ok {
+		return queryBindableType(elem)
+	}
+	switch t.Kind() {
+	case reflect.Slice:
+		return bindableKind(t.Elem().Kind()) && queryBindableType(t.Elem())
+	case reflect.Map:
+		return bindableKind(t.Key().Kind()) && queryBindableType(t.Key()) &&
+			bindableKind(t.Elem().Kind()) && queryBindableType(t.Elem())
+	default:
+		return bindableKind(t.Kind())
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -389,15 +540,14 @@ func buildHTTP(e *agentEntry) (witTypes.Option[common.HttpMountDetails], map[str
 		return mount, endpoints, errs
 	}
 
-	idNames := fieldNameSet(userFields(e.idFields))
-	idPrincipals := fieldNameSet(principalFields(e.idFields))
-	selector, serrs := compilePhantomSelector(e, mp, idNames, idPrincipals)
+	idNames := fieldNameSet(e.idFields)
+	selector, serrs := compileAgentIDBinding(e, mp)
 	for _, se := range serrs {
 		rec("", "%s", se)
 	}
 	pathSelector := ""
-	if e.mount.PhantomID.source == phantomPath {
-		pathSelector = e.mount.PhantomID.name
+	if e.mount.AgentID.source == agentIDPath {
+		pathSelector = e.mount.AgentID.name
 	}
 	mountVars := map[string]bool{}
 	for _, s := range mp.segs {
@@ -409,18 +559,37 @@ func buildHTTP(e *agentEntry) (witTypes.Option[common.HttpMountDetails], map[str
 			continue
 		}
 		if s.kind == varSeg {
+			if e.mount.AgentID.declared() {
+				rec("", "HTTP mount AgentID cannot be combined with constructor or other path binding {%s}", s.value)
+				continue
+			}
 			mountVars[s.value] = true
-			if idPrincipals[s.value] {
-				rec("", "HTTP mount path variable {%s} names the principal, which the host fills; it cannot be bound", s.value)
-			} else if !idNames[s.value] {
+			if !idNames[s.value] {
 				rec("", "HTTP mount path variable {%s} is not a constructor (Id) field", s.value)
 			}
 		}
 	}
-	for _, f := range userFields(e.idFields) {
-		if !mountVars[f.Name] {
+	for _, f := range e.idFields {
+		if !e.mount.AgentID.declared() && !mountVars[f.Name] {
 			rec("", "HTTP mount path does not bind Id field %q; every constructor field must appear as a {var}", f.Name)
 		}
+	}
+
+	createRoute := witTypes.None[[]common.PathSegment]()
+	if e.mount.CreateRoute != "" {
+		if !e.mount.AgentID.declared() {
+			rec("", "HTTP CreateRoute requires AgentID")
+		}
+		cp, cerrs := parsePath(e.mount.CreateRoute, false)
+		for _, ce := range cerrs {
+			rec("", "HTTP create route %q: %s", e.mount.CreateRoute, ce)
+		}
+		for _, s := range cp.segs {
+			if s.kind != literalSeg && s.kind != sysSeg {
+				rec("", "HTTP create route allows only literal and system segments, got {%s}", s.value)
+			}
+		}
+		createRoute = witTypes.Some(witSegments(cp.segs))
 	}
 
 	webhook := []common.PathSegment{}
@@ -452,14 +621,15 @@ func buildHTTP(e *agentEntry) (witTypes.Option[common.HttpMountDetails], map[str
 	}
 
 	mount := common.HttpMountDetails{
-		PathPrefix:       witSegments(mp.segs),
-		AuthDetails:      witTypes.Some(common.AuthDetails{Required: e.mount.Auth}),
-		PhantomAgent:     e.mount.PhantomAgent,
-		PhantomIdBinding: selector,
-		CorsOptions:      common.CorsOptions{AllowedPatterns: e.mount.CORS},
-		WebhookSuffix:    webhook,
+		PathPrefix:     witSegments(mp.segs),
+		AuthDetails:    witTypes.Some(common.AuthDetails{Required: e.mount.Auth}),
+		PhantomAgent:   e.mount.PhantomAgent,
+		AgentIdBinding: selector,
+		CreateRoute:    createRoute,
+		CorsOptions:    common.CorsOptions{AllowedPatterns: e.mount.CORS},
+		WebhookSuffix:  webhook,
 
-		StaticBindings:        []common.FileMapping{},
+		StaticBindings:        []coreHTTP.FileMapping{},
 		FilesystemBindings:    files,
 		FileResponseHeaders:   fileHeaders,
 		OpenapiProviderMethod: witTypes.None[string](),
@@ -468,15 +638,15 @@ func buildHTTP(e *agentEntry) (witTypes.Option[common.HttpMountDetails], map[str
 	endpoints := map[string][]common.HttpEndpointDetails{}
 	for _, name := range e.order {
 		m := e.methods[name]
-		inNames := fieldNameSet(userFields(m.inFields))
-		inKind := fieldKindMap(userFields(m.inFields))
-		principals := fieldNameSet(principalFields(m.inFields))
+		inNames := fieldNameSet(m.inFields)
+		inTypes := fieldTypeMap(m.inFields)
+		slots := methodStreamSlots(m.inFields, m.outType)
 		for _, ep := range m.endpoints {
-			det, eerrs := validateAndCompileEndpoint(ep, inNames, inKind, principals, mountVars, methodStreamSlots(m.inFields, m.outType))
+			det, eerrs := validateAndCompileEndpoint(ep, inNames, inTypes, mountVars, slots)
 			for _, ee := range eerrs {
 				rec(name, "%s", ee)
 			}
-			if conflict := phantomSelectorConflict(e.mount.PhantomID, det); conflict != "" {
+			if conflict := agentIDBindingConflict(e.mount.AgentID, det, inNames, slots); conflict != "" {
 				rec(name, "%s %q: %s", ep.method, ep.path, conflict)
 			}
 			endpoints[name] = append(endpoints[name], det)
@@ -486,26 +656,25 @@ func buildHTTP(e *agentEntry) (witTypes.Option[common.HttpMountDetails], map[str
 	return witTypes.Some(mount), endpoints, errs
 }
 
-// compilePhantomSelector checks the mount's phantom selector against the
-// agent's mode, file exposure and Id fields, and compiles it to WIT.
-func compilePhantomSelector(e *agentEntry, mp parsedPath, idNames, idPrincipals map[string]bool) (witTypes.Option[common.PhantomIdBinding], []string) {
-	sel := e.mount.PhantomID
+// compileAgentIDBinding validates exclusive, durable ID selection.
+func compileAgentIDBinding(e *agentEntry, mp parsedPath) (witTypes.Option[common.AgentIdBinding], []string) {
+	sel := e.mount.AgentID
 	if !sel.declared() {
-		return witTypes.None[common.PhantomIdBinding](), nil
+		return witTypes.None[common.AgentIdBinding](), nil
 	}
 	var errs []string
 	if sel.name == "" {
-		errs = append(errs, "phantom selector must have a nonempty name")
+		errs = append(errs, "AgentID binding must have a nonempty name")
 	}
 	if e.mode != common.AgentModeDurable {
-		errs = append(errs, "phantom selector requires a durable agent")
+		errs = append(errs, "AgentID binding requires a durable agent")
 	}
-	if len(e.mount.ExposeFiles) > 0 {
-		errs = append(errs, "phantom selector cannot be combined with ExposeFiles")
+	if e.mount.PhantomAgent {
+		errs = append(errs, "AgentID binding cannot be combined with PhantomAgent")
 	}
-	details := common.PhantomIdBindingDetails{Name: sel.name, Optional: sel.optional}
-	if sel.source == phantomQuery {
-		return witTypes.Some(common.MakePhantomIdBindingQuery(details)), errs
+	details := common.AgentIdBindingDetails{Name: sel.name}
+	if sel.source == agentIDQuery {
+		return witTypes.Some(common.MakeAgentIdBindingQuery(details)), errs
 	}
 	captures := 0
 	for _, s := range mp.segs {
@@ -513,40 +682,69 @@ func compilePhantomSelector(e *agentEntry, mp parsedPath, idNames, idPrincipals 
 			captures++
 		}
 	}
-	if idNames[sel.name] || idPrincipals[sel.name] || captures != 1 {
-		errs = append(errs, fmt.Sprintf("phantom path selector {%s} must name exactly one mount capture, not a constructor (Id) field", sel.name))
+	if captures != 1 {
+		errs = append(errs, fmt.Sprintf("AgentID path binding {%s} must name exactly one mount capture", sel.name))
 	}
-	return witTypes.Some(common.MakePhantomIdBindingPath(details)), errs
+	return witTypes.Some(common.MakeAgentIdBindingPath(details)), errs
 }
 
-// phantomSelectorConflict reports an endpoint binding or Durable Streams control
-// that uses the selector's name.
-func phantomSelectorConflict(sel PhantomSelector, det common.HttpEndpointDetails) string {
+// agentIDBindingConflict reports an endpoint binding or Durable Streams control
+// that uses the ID binding's name, including implicit query inputs.
+func agentIDBindingConflict(sel AgentIDBinding, det common.HttpEndpointDetails, inNames map[string]bool, slots streamSlots) string {
 	if !sel.declared() {
 		return ""
 	}
-	if sel.source == phantomPath {
+	if sel.source == agentIDPath {
 		for _, seg := range det.PathSuffix {
-			if (seg.Tag() == common.PathSegmentPathVariable && seg.PathVariable().VariableName == sel.name) ||
-				(seg.Tag() == common.PathSegmentRemainingPathVariable && seg.RemainingPathVariable().VariableName == sel.name) {
-				return fmt.Sprintf("path variable {%s} is the mount's phantom selector", sel.name)
+			if seg.Tag() != common.PathSegmentSegment {
+				continue
+			}
+			shared := seg.Segment()
+			if (shared.Tag() == coreHTTP.PathSegmentPathVariable && shared.PathVariable().VariableName == sel.name) ||
+				(shared.Tag() == coreHTTP.PathSegmentRemainingPathVariable && shared.RemainingPathVariable().VariableName == sel.name) {
+				return fmt.Sprintf("path variable {%s} is the mount's AgentID binding", sel.name)
 			}
 		}
 		return ""
 	}
 	for _, q := range det.QueryVars {
 		if q.QueryParamName == sel.name {
-			return fmt.Sprintf("query parameter %q is the mount's phantom selector", sel.name)
+			return fmt.Sprintf("query parameter %q is the mount's AgentID binding", sel.name)
 		}
 	}
-	if det.DurableStreams.IsSome() && slices.Contains([]string{"offset", "cursor", "live"}, sel.name) {
-		return fmt.Sprintf("phantom selector %q collides with a Durable Streams control parameter", sel.name)
+	_, stream := slots.inputs[sel.name]
+	if isBodyless(verbName(det.HttpMethod)) && inNames[sel.name] && !stream {
+		bound := false
+		for _, h := range det.HeaderVars {
+			bound = bound || h.VariableName == sel.name
+		}
+		for _, q := range det.QueryVars {
+			bound = bound || q.VariableName == sel.name
+		}
+		for _, s := range det.PathSuffix {
+			if s.Tag() == common.PathSegmentSegment {
+				p := s.Segment()
+				bound = bound || (p.Tag() == coreHTTP.PathSegmentPathVariable && p.PathVariable().VariableName == sel.name) ||
+					(p.Tag() == coreHTTP.PathSegmentRemainingPathVariable && p.RemainingPathVariable().VariableName == sel.name)
+			}
+		}
+		if !bound {
+			return fmt.Sprintf("implicit query input %q is the mount's AgentID binding", sel.name)
+		}
+	}
+	durableStreams := det.Mode.IsSome() && det.Mode.Some() == coreHTTP.HttpRouteModeDurableStreams ||
+		det.Mode.IsNone() && (slots.any() || det.DurableStreams.IsSome())
+	if durableStreams && slices.Contains([]string{"offset", "cursor", "live"}, sel.name) {
+		return fmt.Sprintf("AgentID binding %q collides with a Durable Streams control parameter", sel.name)
 	}
 	return ""
 }
 
-func validateAndCompileEndpoint(ep Endpoint, inNames map[string]bool, inKind map[string]reflect.Kind, principals map[string]bool, mountVars map[string]bool, slots streamSlots) (common.HttpEndpointDetails, []string) {
+func validateAndCompileEndpoint(ep Endpoint, inNames map[string]bool, inTypes map[string]reflect.Type, mountVars map[string]bool, slots streamSlots) (common.HttpEndpointDetails, []string) {
 	var errs []string
+	if ep.prefix || ep.routeID != nil || len(ep.responseHeaders) != 0 {
+		errs = append(errs, "prefix, RouteID and ResponseHeaders are tool HTTP declarations")
+	}
 	if ep.authCount > 1 {
 		errs = append(errs, fmt.Sprintf("%s %q: EndpointAuth set %d times (an endpoint has one auth setting)", ep.method, ep.path, ep.authCount))
 	}
@@ -557,17 +755,13 @@ func validateAndCompileEndpoint(ep Endpoint, inNames map[string]bool, inKind map
 
 	bound := map[string]int{}
 	bind := func(field, where string) {
-		if principals[field] {
-			errs = append(errs, fmt.Sprintf("%s variable {%s} names the principal, which the host fills; it cannot be bound", where, field))
-			return
-		}
 		if !inNames[field] && !mountVars[field] {
 			errs = append(errs, fmt.Sprintf("%s variable {%s} is not an input field of the method (nor a mount variable)", where, field))
 			return
 		}
 		if inNames[field] {
-			if k, ok := inKind[field]; ok && !bindableKind(k) {
-				errs = append(errs, fmt.Sprintf("%s cannot bind input field %q (kind %s); only scalar fields decode from a URL", where, field, k))
+			if typ, ok := inTypes[field]; ok && ((where == "query" && !queryBindableType(typ)) || (where != "query" && !bindableKind(typ.Kind()))) {
+				errs = append(errs, fmt.Sprintf("%s cannot bind input field %q (kind %s); only scalar fields or query collections decode from a URL", where, field, typ.Kind()))
 			}
 		}
 		bound[field]++
@@ -612,28 +806,50 @@ func validateAndCompileEndpoint(ep Endpoint, inNames map[string]bool, inKind map
 
 	if isBodyless(ep.method) {
 		for _, f := range sortedKeys(inNames) {
+			if _, stream := slots.inputs[f]; stream {
+				continue
+			}
 			if bound[f] == 0 {
-				errs = append(errs, fmt.Sprintf("%s endpoint must bind every input field, but %q is unbound (a bodyless verb carries no request body)", ep.method, f))
+				if !queryBindableType(inTypes[f]) {
+					errs = append(errs, fmt.Sprintf("%s cannot bind implicit query input %q; records and rich payloads require a body method", ep.method, f))
+				}
+				if queryWire[f] {
+					errs = append(errs, fmt.Sprintf("implicit query input %q conflicts with an explicit query binding", f))
+				}
 			}
 		}
 	}
 
-	queryVars := make([]common.QueryVariable, 0, len(pp.query)+len(ep.query))
+	queryVars := make([]coreHTTP.QueryVariable, 0, len(pp.query)+len(ep.query))
 	for _, q := range pp.query {
-		queryVars = append(queryVars, common.QueryVariable{QueryParamName: q.wire, VariableName: q.field})
+		queryVars = append(queryVars, coreHTTP.QueryVariable{QueryParamName: q.wire, VariableName: q.field})
 	}
 	for _, q := range ep.query {
-		queryVars = append(queryVars, common.QueryVariable{QueryParamName: q.wire, VariableName: q.field})
+		queryVars = append(queryVars, coreHTTP.QueryVariable{QueryParamName: q.wire, VariableName: q.field})
 	}
-	headerVars := make([]common.HeaderVariable, 0, len(ep.headers))
+	headerVars := make([]coreHTTP.HeaderVariable, 0, len(ep.headers))
 	for _, h := range ep.headers {
-		headerVars = append(headerVars, common.HeaderVariable{HeaderName: h.wire, VariableName: h.field})
+		headerVars = append(headerVars, coreHTTP.HeaderVariable{HeaderName: h.wire, VariableName: h.field})
 	}
 	auth := witTypes.None[common.AuthDetails]()
 	if ep.auth != nil {
 		auth = witTypes.Some(common.AuthDetails{Required: *ep.auth})
 	}
 
+	mode := witTypes.None[coreHTTP.HttpRouteMode]()
+	switch ep.mode {
+	case "":
+	case RouteDurableStreams:
+		mode = witTypes.Some(coreHTTP.HttpRouteModeDurableStreams)
+	case RoutePlain:
+		mode = witTypes.Some(coreHTTP.HttpRouteModePlain)
+	case RouteSSE:
+		mode = witTypes.Some(coreHTTP.HttpRouteModeSse)
+	case RouteWebSocket:
+		mode = witTypes.Some(coreHTTP.HttpRouteModeWebSocket)
+	default:
+		errs = append(errs, fmt.Sprintf("unknown HTTP route mode %q", ep.mode))
+	}
 	det := common.HttpEndpointDetails{
 		HttpMethod:  witMethod(ep.method),
 		PathSuffix:  witSegments(pp.segs),
@@ -643,6 +859,7 @@ func validateAndCompileEndpoint(ep Endpoint, inNames map[string]bool, inKind map
 		CorsOptions: common.CorsOptions{AllowedPatterns: ep.cors},
 
 		DurableStreams: streams,
+		Mode:           mode,
 	}
 	return det, errs
 }
@@ -652,11 +869,11 @@ func witSegments(segs []pathSeg) []common.PathSegment {
 	for _, s := range segs {
 		switch s.kind {
 		case literalSeg:
-			out = append(out, common.MakePathSegmentLiteral(s.value))
+			out = append(out, common.MakePathSegmentSegment(coreHTTP.MakePathSegmentLiteral(s.value)))
 		case varSeg:
-			out = append(out, common.MakePathSegmentPathVariable(common.PathVariable{VariableName: s.value}))
+			out = append(out, common.MakePathSegmentSegment(coreHTTP.MakePathSegmentPathVariable(coreHTTP.PathVariable{VariableName: s.value})))
 		case restSeg:
-			out = append(out, common.MakePathSegmentRemainingPathVariable(common.PathVariable{VariableName: s.value}))
+			out = append(out, common.MakePathSegmentSegment(coreHTTP.MakePathSegmentRemainingPathVariable(coreHTTP.PathVariable{VariableName: s.value})))
 		case sysSeg:
 			sv := common.SystemVariableAgentType
 			if s.value == "agent-version" {
@@ -669,28 +886,30 @@ func witSegments(segs []pathSeg) []common.PathSegment {
 }
 
 func witMethod(verb string) common.HttpMethod {
+	var method coreHTTP.HttpMethod
 	switch strings.ToUpper(verb) {
 	case "GET":
-		return common.MakeHttpMethodGet()
+		method = coreHTTP.MakeHttpMethodGet()
 	case "HEAD":
-		return common.MakeHttpMethodHead()
+		method = coreHTTP.MakeHttpMethodHead()
 	case "POST":
-		return common.MakeHttpMethodPost()
+		method = coreHTTP.MakeHttpMethodPost()
 	case "PUT":
-		return common.MakeHttpMethodPut()
+		method = coreHTTP.MakeHttpMethodPut()
 	case "DELETE":
-		return common.MakeHttpMethodDelete()
+		method = coreHTTP.MakeHttpMethodDelete()
 	case "CONNECT":
-		return common.MakeHttpMethodConnect()
+		method = coreHTTP.MakeHttpMethodConnect()
 	case "OPTIONS":
-		return common.MakeHttpMethodOptions()
+		method = coreHTTP.MakeHttpMethodOptions()
 	case "TRACE":
-		return common.MakeHttpMethodTrace()
+		method = coreHTTP.MakeHttpMethodTrace()
 	case "PATCH":
-		return common.MakeHttpMethodPatch()
+		method = coreHTTP.MakeHttpMethodPatch()
 	default:
-		return common.MakeHttpMethodCustom(verb)
+		method = coreHTTP.MakeHttpMethodCustom(verb)
 	}
+	return common.MakeHttpMethodMethod(method)
 }
 
 // routeKey renders a verb plus the full path (mount prefix ++ endpoint suffix)
@@ -704,12 +923,16 @@ func routeKey(method common.HttpMethod, prefix, suffix []common.PathSegment) str
 		for _, s := range group {
 			b.WriteByte('/')
 			switch s.Tag() {
-			case common.PathSegmentLiteral:
-				b.WriteString(s.Literal())
-			case common.PathSegmentPathVariable:
-				b.WriteString("{}")
-			case common.PathSegmentRemainingPathVariable:
-				b.WriteString("{*}")
+			case common.PathSegmentSegment:
+				shared := s.Segment()
+				switch shared.Tag() {
+				case coreHTTP.PathSegmentLiteral:
+					b.WriteString(shared.Literal())
+				case coreHTTP.PathSegmentPathVariable:
+					b.WriteString("{}")
+				case coreHTTP.PathSegmentRemainingPathVariable:
+					b.WriteString("{*}")
+				}
 			case common.PathSegmentSystemVariable:
 				if s.SystemVariable() == common.SystemVariableAgentVersion {
 					b.WriteString("{agent-version}")
@@ -723,40 +946,32 @@ func routeKey(method common.HttpMethod, prefix, suffix []common.PathSegment) str
 }
 
 func verbName(m common.HttpMethod) string {
-	switch m.Tag() {
-	case common.HttpMethodGet:
-		return "GET"
-	case common.HttpMethodHead:
-		return "HEAD"
-	case common.HttpMethodPost:
-		return "POST"
-	case common.HttpMethodPut:
-		return "PUT"
-	case common.HttpMethodDelete:
-		return "DELETE"
-	case common.HttpMethodConnect:
-		return "CONNECT"
-	case common.HttpMethodOptions:
-		return "OPTIONS"
-	case common.HttpMethodTrace:
-		return "TRACE"
-	case common.HttpMethodPatch:
-		return "PATCH"
-	case common.HttpMethodAny:
+	if m.Tag() == common.HttpMethodAny {
 		return "*"
-	default:
-		return m.Custom()
 	}
-}
-
-// userFields are the fields a caller supplies; principalFields are the ones
-// the host fills.
-func userFields(fs []engine.Field) []engine.Field {
-	return slices.DeleteFunc(slices.Clone(fs), func(f engine.Field) bool { return f.AutoInjected })
-}
-
-func principalFields(fs []engine.Field) []engine.Field {
-	return slices.DeleteFunc(slices.Clone(fs), func(f engine.Field) bool { return !f.AutoInjected })
+	method := m.Method()
+	switch method.Tag() {
+	case coreHTTP.HttpMethodGet:
+		return "GET"
+	case coreHTTP.HttpMethodHead:
+		return "HEAD"
+	case coreHTTP.HttpMethodPost:
+		return "POST"
+	case coreHTTP.HttpMethodPut:
+		return "PUT"
+	case coreHTTP.HttpMethodDelete:
+		return "DELETE"
+	case coreHTTP.HttpMethodConnect:
+		return "CONNECT"
+	case coreHTTP.HttpMethodOptions:
+		return "OPTIONS"
+	case coreHTTP.HttpMethodTrace:
+		return "TRACE"
+	case coreHTTP.HttpMethodPatch:
+		return "PATCH"
+	default:
+		return method.Custom()
+	}
 }
 
 func fieldNameSet(fs []engine.Field) map[string]bool {
@@ -767,10 +982,10 @@ func fieldNameSet(fs []engine.Field) map[string]bool {
 	return m
 }
 
-func fieldKindMap(fs []engine.Field) map[string]reflect.Kind {
-	m := make(map[string]reflect.Kind, len(fs))
+func fieldTypeMap(fs []engine.Field) map[string]reflect.Type {
+	m := make(map[string]reflect.Type, len(fs))
 	for _, f := range fs {
-		m[f.Name] = f.Typ.Kind()
+		m[f.Name] = f.Typ
 	}
 	return m
 }

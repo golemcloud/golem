@@ -20,7 +20,7 @@
 
 use super::{PendingWorkerInterrupt, WorkerInterruptState};
 use async_lock::{Mutex, MutexGuard};
-use golem_service_base::error::worker_executor::InterruptKind;
+use golem_common::model::InterruptKind;
 use std::ops::{Deref, DerefMut};
 use tokio::sync::watch;
 
@@ -274,7 +274,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         interrupt_kind: InterruptKind,
     ) -> Option<Receiver<()>> {
         let instance_guard = self.instance.lock().await;
-        if let WorkerInstance::Running(running) = instance_guard.deletion_runtime() {
+        if let Some(running) = instance_guard.running_runtime() {
             let _ = running.sender.send(WorkerCommand::WorkAvailable);
         }
         drop(instance_guard);
@@ -299,6 +299,27 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .publish_interrupt(interrupt_kind, receipt, signal.as_ref())
             .then_some(receiver)
     }
+    /// Publishes to the Store that just started running an interrupt queued while it was
+    /// suspended: the signal sent then reached no Store, so the guest would never observe it.
+    pub(crate) async fn publish_interrupt_queued_before_running(&self) {
+        let queued = match &*self.interrupt_signal.lock().await {
+            WorkerInterruptState::Pending(pending) => Some(pending.kind),
+            _ => None,
+        };
+        if let Some(kind) = queued {
+            let mut status = self.execution_status.write().unwrap();
+            let signal = match &*status {
+                ExecutionStatus::Running {
+                    interrupt_signal, ..
+                } => Some(interrupt_signal.clone()),
+                _ => None,
+            };
+            if signal.is_some() {
+                let receipt = Arc::new(tokio::sync::broadcast::channel(1).0);
+                status.publish_interrupt(kind, receipt, signal.as_ref());
+            }
+        }
+    }
     pub(in crate::worker) async fn queue_interrupt(
         &self,
         interrupt_kind: InterruptKind,
@@ -319,8 +340,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     reacquire_permits,
                     UnloadRequest::ordinary(unload_reason),
                 )?;
-                let was_running =
-                    matches!(lifecycle.deletion_runtime(), WorkerInstance::Running(_));
+                let was_running = lifecycle.running_runtime().is_some();
                 return Some((pending, was_running));
             }
             drop(lifecycle);

@@ -9,6 +9,7 @@ fn stream(chunks: Vec<Vec<u8>>) -> AgentStream<Vec<u8>> {
     let (mut writer, stream) = AgentStream::new();
     spawn_local(async move {
         let _ = writer.write_all(chunks).await;
+        let _ = writer.close().await;
     });
     stream
 }
@@ -40,6 +41,22 @@ fn failing_stream(
 
 struct StaticHttpRouterImpl;
 
+struct AuthenticatedHttpRouterImpl;
+
+#[http_router(name = "AuthenticatedHttpRouter", mount = "/raw", auth = true,
+    static_files = [("/static/*", "/assets/$1")])]
+impl HttpRouter for AuthenticatedHttpRouterImpl {
+    type Config = ();
+
+    fn new(_: Config<()>) -> Self {
+        Self
+    }
+
+    async fn handle(&self, request: HttpRequest) -> HttpResponse {
+        RawHttpRouterImpl.handle(request).await
+    }
+}
+
 #[http_router(name = "StaticHttpRouter", mount = "/raw", auth = false,
     cors = ["https://allowed.test"],
     static_files = [("/favicon", "/assets/asset.txt"), ("/static/*", "/assets/$1")])]
@@ -55,9 +72,13 @@ impl HttpRouter for StaticHttpRouterImpl {
     }
 
     async fn openapi(&self) -> String {
-        use golem_rust::agentic::{get_agent_id, get_principal};
+        use golem_rust::agentic::get_agent_id;
         use golem_rust::golem_agentic::golem::agent::common::Principal;
-        assert!(matches!(get_principal(), Some(Principal::Anonymous)));
+        use golem_rust::golem_agentic::golem::agent::invocation_context;
+        assert!(matches!(
+            invocation_context::caller().immediate,
+            Principal::Anonymous
+        ));
         if std::env::var("TEST_OPENAPI_INVALID").as_deref() == Ok("true") {
             return "invalid-provider-document".to_string();
         }
@@ -68,7 +89,7 @@ impl HttpRouter for StaticHttpRouterImpl {
                 "/": {"get": {"responses": {"200": {"description": "root"}}}},
                 "/echo/": {"post": {"operationId": "rawEcho", "responses": {"200": {"description": "echo"}}}}
             },
-            "x-provider-agent": get_agent_id().agent_id,
+            "x-provider-agent": get_agent_id().uuid.to_string(),
             "x-provider-revision": golem_rust::get_self_metadata().unwrap().component_revision
         }).to_string()
     }
@@ -93,8 +114,66 @@ impl HttpRouter for RawHttpRouterImpl {
             header("set-cookie", b"first=one"),
             header("set-cookie", b"second=\x80"),
         ];
+        if let Some(key) = request
+            .headers
+            .iter()
+            .find(|h| h.name.eq_ignore_ascii_case("Idempotency-Key"))
+        {
+            headers.push(header("x-echo-idempotency-key", &key.value));
+        }
         let local_path = request.path.strip_prefix("/raw").unwrap_or(&request.path);
         let (status, body) = match local_path {
+            "/count-effect" => {
+                let url = request
+                    .headers
+                    .iter()
+                    .find(|h| h.name.eq_ignore_ascii_case("x-counter-url"))
+                    .unwrap();
+                let counter_request =
+                    golem_rust::http::Request::post(std::str::from_utf8(&url.value).unwrap())
+                        .body(Vec::new())
+                        .unwrap();
+                let response = golem_rust::http::send(counter_request).await.unwrap();
+                let bytes = golem_rust::http::response_bytes(response).await.unwrap();
+                (200, stream(vec![bytes.to_vec()]))
+            }
+            "/400" => (400, stream(vec![b"guest-error".to_vec()])),
+            "/cache-public" | "/cache-no-store" => {
+                headers.push(header(
+                    "cache-control",
+                    if local_path == "/cache-public" {
+                        b"public, max-age=60"
+                    } else {
+                        b"no-store"
+                    },
+                ));
+                headers.push(header("vary", b"Accept-Language"));
+                (200, stream(vec![b"cache-body".to_vec()]))
+            }
+            "/catch-input" => {
+                headers.push(header(
+                    "x-echo-agent",
+                    golem_rust::agentic::get_agent_id()
+                        .uuid
+                        .to_string()
+                        .as_bytes(),
+                ));
+                let mut input = request.body;
+                let mut bytes = Vec::new();
+                let mut status = 200;
+                while let Some(chunk) = input.next().await {
+                    match chunk {
+                        Ok(chunk) => bytes.extend(chunk),
+                        Err(golem_rust::schema::StreamError::Interrupted(details)) => {
+                            bytes.extend(format!("|{details}|handled").as_bytes());
+                            status = 422;
+                            break;
+                        }
+                        Err(error) => panic!("unexpected request body failure: {error}"),
+                    }
+                }
+                (status, stream(vec![bytes]))
+            }
             "/empty" => (200, stream(vec![])),
             "/known-one" => {
                 headers.push(header("content-length", b"1"));
@@ -157,11 +236,16 @@ impl HttpRouter for RawHttpRouterImpl {
                 let mut input = request.body;
                 let (mut writer, output) = AgentStream::new();
                 spawn_local(async move {
-                    while let Ok(Some(chunk)) = input.next().await {
+                    while let Some(chunk) = input.next().await {
+                        let chunk = match chunk {
+                            Ok(chunk) => chunk,
+                            Err(error) => panic!("request body failed: {error}"),
+                        };
                         if writer.write_one(chunk).await.is_err() {
-                            break;
+                            return;
                         }
                     }
+                    let _ = writer.close().await;
                 });
                 (200, output)
             }

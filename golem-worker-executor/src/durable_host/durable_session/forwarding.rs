@@ -123,6 +123,23 @@ impl StreamSession {
     }
 }
 
+/// Sets the server-selected input terminals on the high-waters of encoded mappings.
+pub fn with_input_server_terminals(
+    mut mappings: Vec<DurableStreamMapping>,
+    terminals: &HashMap<u64, StreamTerminal>,
+) -> Result<Vec<DurableStreamMapping>, String> {
+    for mapping in &mut mappings {
+        if let (Some(high_water), Some(terminal)) = (
+            mapping.high_water.as_mut(),
+            terminals.get(&mapping.transport_stream_id),
+        ) && high_water.terminal
+        {
+            high_water.server_outcome = Some(terminal.clone().try_into()?);
+        }
+    }
+    Ok(mappings)
+}
+
 /// Encodes a fingerprint-bound session mapping for transport.
 pub fn durable_stream_mapping_to_proto(
     mapping: &StreamSessionMappingRecord,
@@ -134,7 +151,7 @@ pub fn durable_stream_mapping_to_proto(
             format_version: u32::from(mapping.handle.format_version),
             stream_id: Some(mapping.handle.stream_id.0.into()),
             producer_environment_id: Some(mapping.handle.producer_environment_id.into()),
-            producer: Some(mapping.handle.producer.clone().into()),
+            producer: Some(mapping.handle.producer.into()),
             expected_producer_fingerprint: Some(
                 mapping.handle.expected_producer_fingerprint.0.into(),
             ),
@@ -147,18 +164,11 @@ pub fn durable_stream_mapping_to_proto(
                         .callee_environment_id
                         .into(),
                 ),
-                callee: Some(mapping.handle.source_invocation.callee.clone().into()),
+                callee: Some(mapping.handle.source_invocation.callee.into()),
                 callee_fingerprint: Some(
                     mapping.handle.source_invocation.callee_fingerprint.0.into(),
                 ),
-                idempotency_key: Some(
-                    mapping
-                        .handle
-                        .source_invocation
-                        .idempotency_key
-                        .clone()
-                        .into(),
-                ),
+                idempotency_key: Some(mapping.handle.source_invocation.idempotency_key.into()),
             }),
             component_revision: Some(mapping.handle.component_revision.get()),
             element_schema_fingerprint: mapping.handle.element_schema_fingerprint.0.to_vec(),
@@ -167,6 +177,7 @@ pub fn durable_stream_mapping_to_proto(
             highest_contiguous_sequence: high_water.highest_contiguous_sequence,
             resulting_offset: high_water.resulting_offset.as_bytes().to_vec(),
             terminal: high_water.terminal,
+            server_outcome: None,
         }),
         role: match mapping.role.direction() {
             SessionStreamRole::Input => StreamMappingRole::Input as i32,
@@ -289,31 +300,6 @@ pub fn durable_stream_mapping_from_proto(
         },
         role,
     })
-}
-
-pub(super) fn stream_cancel_reason_to_proto(
-    reason: StreamCancelReason,
-) -> golem_api_grpc::proto::golem::worker::StreamCancelReason {
-    match reason {
-        StreamCancelReason::Cancelled => {
-            golem_api_grpc::proto::golem::worker::StreamCancelReason::Cancelled
-        }
-        StreamCancelReason::GuestDrop => {
-            golem_api_grpc::proto::golem::worker::StreamCancelReason::ConsumerDrop
-        }
-        StreamCancelReason::Protocol => {
-            golem_api_grpc::proto::golem::worker::StreamCancelReason::Protocol
-        }
-        StreamCancelReason::InvocationFailed => {
-            golem_api_grpc::proto::golem::worker::StreamCancelReason::InvocationFailed
-        }
-        StreamCancelReason::SourceUnavailable => {
-            golem_api_grpc::proto::golem::worker::StreamCancelReason::SourceUnavailable
-        }
-        StreamCancelReason::ProducerDeleting => {
-            golem_api_grpc::proto::golem::worker::StreamCancelReason::ProducerDeleting
-        }
-    }
 }
 
 impl ForwardedDurableInput {

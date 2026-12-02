@@ -27,6 +27,7 @@ use crate::workerctx::WorkerCtx;
 use futures::future::Either;
 use futures::stream::{SplitSink, SplitStream};
 use futures::{SinkExt, StreamExt, pin_mut};
+use golem_common::model::InterruptKind;
 use golem_common::model::oplog::host_functions;
 use golem_common::model::oplog::payload::types::{
     SerializableWebsocketCloseInfo, SerializableWebsocketError, SerializableWebsocketMessage,
@@ -39,7 +40,6 @@ use golem_common::model::oplog::{
     HostResponseWebsocketReceiveResponse, HostResponseWebsocketReceiveWithTimeoutResponse,
     HostResponseWebsocketSendResponse,
 };
-use golem_service_base::error::worker_executor::InterruptKind;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -136,10 +136,10 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWebsocketConnectionWithStore<U>
         let mut denied = false;
         let mut authorization_checked = false;
         let reconstruction_policy = match reconstruction_policy {
-            None | Some(ReconstructionPolicy::ReconnectAutomatically) => {
+            Some(ReconstructionPolicy::ReconnectAutomatically) => {
                 SerializableWebsocketReconstructionPolicy::ReconnectAutomatically
             }
-            Some(ReconstructionPolicy::ReportConnectionLoss) => {
+            None | Some(ReconstructionPolicy::ReportConnectionLoss) => {
                 SerializableWebsocketReconstructionPolicy::ReportConnectionLoss
             }
         };
@@ -158,13 +158,12 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWebsocketConnectionWithStore<U>
             accessor,
             accessor.getter(),
             DurableFunctionType::WriteRemote,
-            move |start, accessor| {
+            move |start, mut access| {
                 Box::pin(async move {
                     if start.is_live {
                         let denied = match websocket_target(&target_url) {
-                            Ok(normalized) => authorize_live_permissions_at_serialized_access(
-                                accessor,
-                                accessor.getter(),
+                            Ok(normalized) => crate::durable_host::call_coordinator::authorize_live_permissions_at_serialized_initiation(
+                                &mut access,
                                 &[normalized.permission],
                             )
                             .await?
@@ -1143,25 +1142,15 @@ fn mark_websocket_terminal<Ctx: WorkerCtx>(
 
 async fn acquire_websocket_connection_or_interrupt(
     pool: &WebSocketConnectionPool,
-    interrupt_signal: impl Future<Output = golem_service_base::error::worker_executor::InterruptKind>,
-) -> anyhow::Result<
-    Result<
-        tokio::sync::OwnedSemaphorePermit,
-        golem_service_base::error::worker_executor::InterruptKind,
-    >,
-> {
+    interrupt_signal: impl Future<Output = golem_common::model::InterruptKind>,
+) -> anyhow::Result<Result<tokio::sync::OwnedSemaphorePermit, golem_common::model::InterruptKind>> {
     acquire_websocket_connection_or_interrupt_future(pool.acquire(), interrupt_signal).await
 }
 
 async fn acquire_websocket_connection_or_interrupt_future(
     acquire: impl Future<Output = anyhow::Result<tokio::sync::OwnedSemaphorePermit>>,
-    interrupt_signal: impl Future<Output = golem_service_base::error::worker_executor::InterruptKind>,
-) -> anyhow::Result<
-    Result<
-        tokio::sync::OwnedSemaphorePermit,
-        golem_service_base::error::worker_executor::InterruptKind,
-    >,
-> {
+    interrupt_signal: impl Future<Output = golem_common::model::InterruptKind>,
+) -> anyhow::Result<Result<tokio::sync::OwnedSemaphorePermit, golem_common::model::InterruptKind>> {
     pin_mut!(acquire, interrupt_signal);
     match futures::future::select(acquire, interrupt_signal).await {
         Either::Left((result, _)) => result.map(Ok),
@@ -1319,8 +1308,8 @@ mod tests {
     #[test]
     #[timeout("10s")]
     async fn occupied_pool_observes_preexisting_deadline_or_entity_cancellation() {
+        use golem_common::model::InterruptKind;
         use golem_common::model::Timestamp;
-        use golem_service_base::error::worker_executor::InterruptKind;
         use tokio_util::sync::CancellationToken;
 
         let pool = WebSocketConnectionPool::new(1);

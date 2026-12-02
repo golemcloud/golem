@@ -3,7 +3,7 @@ use golem_rust::wasip3::http::{client, types};
 use golem_rust::wasip3::{wit_future, wit_stream};
 use golem_rust::{ConfigSchema, agent_definition, agent_implementation, description};
 
-#[path = "../../agent-updates-v1/src/wallet_replay.rs"]
+mod overlap_flip;
 mod wallet_replay;
 
 #[derive(ConfigSchema)]
@@ -73,7 +73,7 @@ impl NewCaller for NewCallerImpl {
     }
 
     async fn call(&self, name: u64) -> u32 {
-        let mut client = CounterAgentClient::get(name);
+        let mut client = CounterAgentClient::upsert(name);
         client.increment().await
     }
 }
@@ -82,6 +82,7 @@ impl NewCaller for NewCallerImpl {
 pub trait UpdateTest {
     fn new() -> Self;
     async fn f1(&mut self, speed_ms: u64) -> u64;
+    async fn http_write(&self, scenario: u8) -> u16;
     fn f2(&self) -> u64;
     fn f3(&self) -> u64;
     fn f4(&self) -> u64;
@@ -118,6 +119,19 @@ impl UpdateTest for UpdateTestImpl {
         self.last
     }
 
+    async fn http_write(&self, scenario: u8) -> u16 {
+        let port = std::env::var("PORT").unwrap();
+        let chunks = if scenario == 0 {
+            vec![b"ab".to_vec(), b"cd".to_vec()]
+        } else {
+            vec![b"abcd".to_vec()]
+        };
+        send_http_post(&port, "/writes", chunks)
+            .await
+            .unwrap()
+            .get_status_code()
+    }
+
     fn f2(&self) -> u64 {
         self.last
     }
@@ -144,7 +158,11 @@ impl UpdateTest for UpdateTestImpl {
         }
     }
 
+    // The agent environment variable `SAVE_SNAPSHOT` steers the save: `exit` exits the guest.
     async fn save_snapshot(&self) -> Result<Vec<u8>, String> {
+        if std::env::var("SAVE_SNAPSHOT").as_deref() == Ok("exit") {
+            std::process::exit(1);
+        }
         let mut result = Vec::new();
         result.extend_from_slice(&self.last.to_be_bytes());
         Ok(result)
@@ -194,6 +212,7 @@ pub trait SnapshotUpdateTest {
     fn suffix_exit(&self) -> u32;
     fn accumulated_value(&self) -> u32;
     fn revision_two_only(&self) -> u32;
+    fn revision_cache_probe(&mut self) -> u32;
     fn write_file(&mut self, path: String, content: String);
     fn read_file(&self, path: String) -> Option<String>;
 }
@@ -273,6 +292,11 @@ impl SnapshotUpdateTest for SnapshotUpdateTestImpl {
 
     fn revision_two_only(&self) -> u32 {
         2
+    }
+
+    fn revision_cache_probe(&mut self) -> u32 {
+        self.accumulated_value += 1;
+        self.accumulated_value
     }
 
     async fn save_snapshot(&self) -> Result<Vec<u8>, String> {
@@ -355,7 +379,7 @@ async fn report_f1(current: u64) {
 
     println!("Sending POST http://localhost:{port}/f1");
 
-    let response = send_http_post(&port, "/f1", current.to_string().into_bytes())
+    let response = send_http_post(&port, "/f1", vec![current.to_string().into_bytes()])
         .await
         .expect("Request failed");
 
@@ -369,7 +393,7 @@ async fn report_f1(current: u64) {
 async fn send_http_post(
     port: &str,
     path_with_query: &str,
-    body: Vec<u8>,
+    chunks: Vec<Vec<u8>>,
 ) -> Result<types::Response, types::ErrorCode> {
     let headers = types::Fields::new();
 
@@ -388,8 +412,10 @@ async fn send_http_post(
         async { client::send(request).await },
         async { transmit.await },
         async {
-            let remaining = body_tx.write_all(body).await;
-            assert!(remaining.is_empty());
+            for chunk in chunks {
+                let remaining = body_tx.write_all(chunk).await;
+                assert!(remaining.is_empty());
+            }
             let _ = trailers_tx.write(Ok(None)).await;
             drop(body_tx);
         }
@@ -398,4 +424,48 @@ async fn send_http_post(
     let response = send_result?;
     transmit_result?;
     Ok(response)
+}
+
+/// An agent with `serial = false` whose snapshot holds its total.
+#[agent_definition(serial = false)]
+pub trait SharedUpdateTest {
+    fn new() -> Self;
+    fn add(&self, amount: u64) -> u64;
+    fn total(&self) -> u64;
+}
+
+struct SharedUpdateTestImpl {
+    total: std::cell::Cell<u64>,
+}
+
+#[agent_implementation]
+impl SharedUpdateTest for SharedUpdateTestImpl {
+    fn new() -> Self {
+        Self {
+            total: std::cell::Cell::new(0),
+        }
+    }
+
+    fn add(&self, amount: u64) -> u64 {
+        self.total.set(self.total.get() + amount);
+        self.total.get()
+    }
+
+    fn total(&self) -> u64 {
+        self.total.get()
+    }
+
+    async fn save_snapshot(&self) -> Result<Vec<u8>, String> {
+        Ok(self.total.get().to_be_bytes().to_vec())
+    }
+
+    async fn load_snapshot(
+        bytes: Vec<u8>,
+        _context: golem_rust::agentic::SnapshotRestoreContext,
+    ) -> Result<Self, String> {
+        let total = u64::from_be_bytes(bytes.try_into().map_err(|_| "invalid snapshot")?);
+        Ok(Self {
+            total: std::cell::Cell::new(total),
+        })
+    }
 }

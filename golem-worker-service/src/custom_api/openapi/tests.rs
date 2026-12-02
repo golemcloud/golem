@@ -278,6 +278,24 @@ fn call_agent_route(
     response: CompiledOutputSchema,
     method_description: Option<String>,
 ) -> RichCompiledRoute {
+    let method_input = CompiledInputSchema {
+        graph: SchemaGraph::empty(),
+        input_schema: InputSchema::parameters(method_parameters.iter().enumerate().map(
+            |(index, parameter)| {
+                let schema = match parameter {
+                    MethodParameter::Path { parameter_type, .. } => {
+                        SchemaType::from(parameter_type)
+                    }
+                    MethodParameter::Query { parameter_type, .. }
+                    | MethodParameter::Header { parameter_type, .. } => {
+                        SchemaType::from(parameter_type.clone())
+                    }
+                    _ => str(),
+                };
+                golem_common::schema::NamedField::user_supplied(format!("input{index}"), schema)
+            },
+        )),
+    };
     RichCompiledRoute {
         account_id: AccountId::new(),
         account_email: AccountEmail::new("test@golem.cloud"),
@@ -287,7 +305,7 @@ fn call_agent_route(
         route_match: test_route_match(method),
         path,
         behavior: RichRouteBehaviour::CallAgent(CallAgentBehaviour {
-            route_mode: golem_service_base::custom_api::AgentRouteMode::Rest,
+            route_mode: golem_service_base::custom_api::AgentRouteMode::Plain,
             base_path_variables: 0,
             durable_streams: None,
             component_id: ComponentId::new(),
@@ -299,14 +317,9 @@ fn call_agent_route(
                 input_schema: InputSchema::Parameters(vec![]),
             },
             constructor_parameters: vec![],
-            phantom_selection: golem_service_base::custom_api::PhantomSelection::Policy {
-                phantom: false,
-            },
+            agent_selection: golem_service_base::custom_api::AgentSelection::Key,
             method_name: "test_method".to_string(),
-            method_input: CompiledInputSchema {
-                graph: SchemaGraph::empty(),
-                input_schema: InputSchema::Parameters(vec![]),
-            },
+            method_input,
             body,
             method_parameters,
             expected_agent_response: response,
@@ -400,6 +413,7 @@ fn test_durable_stream_policy(call: &CallAgentBehaviour) -> DurableStreamRoutePo
         }
     }
     DurableStreamRoutePolicy {
+        family_id: 0,
         slots,
         allow_external_writes: true,
         allow_stream_delete: true,
@@ -409,8 +423,8 @@ fn test_durable_stream_policy(call: &CallAgentBehaviour) -> DurableStreamRoutePo
 }
 
 #[test]
-fn phantom_selector_openapi_documents_concrete_paths_and_query_requiredness() {
-    use golem_service_base::custom_api::PhantomSelection;
+fn id_selector_openapi_documents_concrete_paths_and_required_query() {
+    use golem_service_base::custom_api::AgentSelection;
     let mut routes = vec![];
     for absent in [false, true] {
         let mut path = vec![
@@ -452,10 +466,10 @@ fn phantom_selector_openapi_documents_concrete_paths_and_query_requiredness() {
         let RichRouteBehaviour::CallAgent(call) = &mut route.behavior else {
             unreachable!()
         };
-        call.phantom_selection = if absent {
-            PhantomSelection::Original
+        call.agent_selection = if absent {
+            AgentSelection::Key
         } else {
-            PhantomSelection::Path { index: 1.into() }
+            AgentSelection::Path { index: 1.into() }
         };
         routes.push(route);
     }
@@ -471,11 +485,12 @@ fn phantom_selector_openapi_documents_concrete_paths_and_query_requiredness() {
         assert_eq!(
             params
                 .iter()
+                .filter(|p| p["in"] == "path")
                 .map(|p| p["name"].as_str().unwrap())
                 .collect::<Vec<_>>(),
             names
         );
-        for param in params {
+        for param in params.iter().filter(|p| p["in"] == "path") {
             assert_eq!(param["in"], "path");
             assert_eq!(param["required"], true);
             if param["name"] == "instance" {
@@ -489,7 +504,7 @@ fn phantom_selector_openapi_documents_concrete_paths_and_query_requiredness() {
             }
         }
     }
-    for optional in [false, true] {
+    {
         let mut route = call_agent_route(
             Method::GET,
             vec![PathSegment::Literal {
@@ -503,19 +518,146 @@ fn phantom_selector_openapi_documents_concrete_paths_and_query_requiredness() {
         let RichRouteBehaviour::CallAgent(call) = &mut route.behavior else {
             unreachable!()
         };
-        call.phantom_selection = PhantomSelection::Query {
+        call.agent_selection = AgentSelection::Query {
             name: "instance".into(),
-            optional,
         };
         let spec = spec_for(vec![route]);
         let params = spec["paths"]["/query"]["get"]["parameters"]
             .as_array()
             .unwrap();
-        assert_eq!(params.len(), 1);
+        assert_eq!(params.len(), 2);
         assert_eq!(params[0]["name"], "instance");
         assert_eq!(params[0]["in"], "query");
-        assert_eq!(params[0]["required"], !optional);
+        assert_eq!(params[0]["required"], true);
         assert_eq!(params[0]["schema"]["format"], "uuid");
+    }
+}
+
+#[test]
+fn create_agent_openapi_projects_constructor_body_reference_and_location() {
+    use golem_common::schema::NamedField;
+    use golem_service_base::custom_api::{AgentSelection, CreateAgentBehaviour, MountAgent};
+    for query in [false, true] {
+        let path = vec![
+            PathSegment::Literal {
+                value: "decisions".into(),
+            },
+            PathSegment::Literal {
+                value: "create".into(),
+            },
+        ];
+        let mut route = call_agent_route(
+            Method::POST,
+            path,
+            RequestBodySchema::Unused,
+            vec![],
+            unit_response(),
+            None,
+        );
+        let RichRouteBehaviour::CallAgent(call) = &route.behavior else {
+            unreachable!()
+        };
+        let input_schema =
+            InputSchema::parameters([NamedField::user_supplied("decision", SchemaType::string())]);
+        route.behavior = RichRouteBehaviour::CreateAgent(CreateAgentBehaviour {
+            agent: MountAgent {
+                component_id: call.component_id,
+                component_revision: call.component_revision,
+                agent_type: call.agent_type.clone(),
+                constructor_input: CompiledInputSchema {
+                    graph: SchemaGraph::anonymous(record(vec![field("decision", str())])),
+                    input_schema,
+                },
+                constructor_parameters: vec![],
+                agent_selection: if query {
+                    AgentSelection::Query {
+                        name: "instance".into(),
+                    }
+                } else {
+                    AgentSelection::Path { index: 0.into() }
+                },
+            },
+            location: if query {
+                vec![PathSegment::Literal {
+                    value: "decisions".into(),
+                }]
+            } else {
+                vec![
+                    PathSegment::Literal {
+                        value: "decisions".into(),
+                    },
+                    PathSegment::Variable {
+                        display_name: "instance".into(),
+                    },
+                ]
+            },
+        });
+        let mut method = call_agent_route(
+            Method::POST,
+            vec![PathSegment::Literal {
+                value: "ordinary-create".into(),
+            }],
+            RequestBodySchema::Unused,
+            vec![],
+            unit_response(),
+            None,
+        );
+        let RichRouteBehaviour::CallAgent(call) = &mut method.behavior else {
+            unreachable!()
+        };
+        call.method_name = "create".into();
+        let spec = spec_for(vec![route, method]);
+        let operation = &spec["paths"]["/decisions/create"]["post"];
+        assert!(operation.get("operationId").is_none());
+        assert_eq!(
+            spec["paths"]["/ordinary-create"]["post"]["operationId"],
+            "TestAgent-create"
+        );
+        assert_eq!(operation["requestBody"]["required"], true);
+        let mut schema = operation["requestBody"]["content"]["application/json"]["schema"].clone();
+        assert_eq!(schema["properties"]["decision"]["type"], "string");
+        schema["components"] = spec["components"].clone();
+        let validator = jsonschema::validator_for(&schema).unwrap();
+        assert!(validator.is_valid(&json!({ "decision": "ready" })));
+        for rejected in [
+            json!({}),
+            json!({ "decision": 1 }),
+            json!({ "decision": "ready", "keyed": false }),
+            json!({ "decision": "ready", "env": {} }),
+            json!({ "decision": "ready", "config": [] }),
+            json!({
+                "parameters": { "kind": "record", "value": { "fields": [{ "kind": "string", "value": "ready" }] } }
+            }),
+            json!(["ready"]),
+        ] {
+            assert!(!validator.is_valid(&rejected), "{rejected}");
+        }
+        let responses = &operation["responses"];
+        assert!(responses.get("200").is_none());
+        assert_eq!(responses["201"]["headers"]["Location"]["required"], true);
+        assert_eq!(
+            responses["201"]["headers"]["Location"]["schema"]["format"],
+            "uri-reference"
+        );
+        assert_eq!(
+            responses["201"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/AgentReference"
+        );
+        let reference = &spec["components"]["schemas"]["AgentReference"];
+        assert!(reference["properties"].get("agentId").is_some());
+        assert!(reference["properties"].get("agentFingerprint").is_some());
+        assert!(operation["parameters"].as_array().unwrap().iter().any(
+            |parameter| parameter["name"] == "Idempotency-Key"
+                && parameter["in"] == "header"
+                && parameter["required"] == false
+        ));
+        assert!(
+            !operation["parameters"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|parameter| parameter["in"] == "query" || parameter["in"] == "path")
+        );
     }
 }
 
@@ -538,8 +680,8 @@ fn durable_stream_cors_exposes_producer_outcomes_only_for_stream_routes() {
     use crate::custom_api::RichRequest;
     use crate::custom_api::cors::apply_cors_outgoing_middleware;
     use crate::custom_api::route_resolver::ResolvedRouteEntry;
-    use golem_common::model::agent::http_files::HttpRequestTarget;
     use golem_common::schema::NamedField;
+    use golem_schema::http::HttpRequestTarget;
     use golem_service_base::custom_api::{AgentRouteMode, OriginPattern};
 
     for fork in [false, true] {
@@ -656,7 +798,7 @@ fn durable_stream_get_cors_does_not_expose_head_only_expiry_headers() {
     use crate::custom_api::RichRequest;
     use crate::custom_api::cors::apply_cors_outgoing_middleware;
     use crate::custom_api::route_resolver::ResolvedRouteEntry;
-    use golem_common::model::agent::http_files::HttpRequestTarget;
+    use golem_schema::http::HttpRequestTarget;
     use golem_service_base::custom_api::{AgentRouteMode, OriginPattern};
 
     let mut route = call_agent_route(
@@ -708,7 +850,7 @@ fn durable_stream_base_put_cors_exposes_only_base_response_headers() {
     use crate::custom_api::RichRequest;
     use crate::custom_api::cors::apply_cors_outgoing_middleware;
     use crate::custom_api::route_resolver::ResolvedRouteEntry;
-    use golem_common::model::agent::http_files::HttpRequestTarget;
+    use golem_schema::http::HttpRequestTarget;
     use golem_service_base::custom_api::{AgentRouteMode, OriginPattern};
 
     let mut route = call_agent_route(
@@ -755,7 +897,15 @@ fn durable_stream_base_put_cors_exposes_only_base_response_headers() {
         .collect();
     assert_eq!(
         exposed,
-        ["Allow", "Location", "Retry-After",].into_iter().collect()
+        [
+            "Allow",
+            "Golem-Environment-Id",
+            "Golem-Invocation-Id",
+            "Location",
+            "Retry-After"
+        ]
+        .into_iter()
+        .collect()
     );
 }
 
@@ -866,9 +1016,77 @@ fn durable_stream_schema_distinguishes_slots_and_scalar_results() {
 }
 
 #[test]
+fn typed_invocation_headers_preserve_declared_key_bindings() {
+    for binding in [
+        None,
+        Some(QueryOrHeaderType::Primitive(PathSegmentType::U32)),
+    ] {
+        let parameters = binding
+            .clone()
+            .into_iter()
+            .map(|parameter_type| MethodParameter::Header {
+                header_name: "iDeMpOtEnCy-KeY".into(),
+                parameter_type,
+            })
+            .collect();
+        let route = call_agent_route(
+            Method::POST,
+            vec![PathSegment::Literal {
+                value: "invoke".into(),
+            }],
+            RequestBodySchema::Unused,
+            parameters,
+            unit_response(),
+            None,
+        );
+        let spec = spec_for(vec![route]);
+        let operation = &spec["paths"]["/invoke"]["post"];
+        let keys: Vec<_> = operation["parameters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|parameter| {
+                parameter["in"] == "header"
+                    && parameter["name"]
+                        .as_str()
+                        .unwrap()
+                        .eq_ignore_ascii_case("Idempotency-Key")
+            })
+            .collect();
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0]["required"], binding.is_some());
+        if binding.is_some() {
+            assert_eq!(keys[0]["description"], "Header parameter: iDeMpOtEnCy-KeY");
+        } else {
+            assert!(
+                keys[0]["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains("External invocation key")
+            );
+        }
+        assert_eq!(
+            keys[0]["schema"]["type"],
+            if binding.is_some() {
+                "integer"
+            } else {
+                "string"
+            }
+        );
+        for response in operation["responses"].as_object().unwrap().values() {
+            for name in ["Golem-Invocation-Id", "Golem-Environment-Id"] {
+                assert_eq!(response["headers"][name]["schema"]["type"], "string");
+                assert_eq!(response["headers"][name]["required"], false);
+            }
+        }
+        assert!(operation["responses"]["default"].is_object());
+    }
+}
+
+#[test]
 fn durable_stream_deployment_spec_snapshots() {
     use golem_common::schema::NamedField;
-    for with_input in [false, true] {
+    for (with_input, url_bound) in [(false, true), (true, true), (true, false)] {
         let mut route = call_agent_route(
             Method::PUT,
             vec![PathSegment::Literal {
@@ -883,13 +1101,55 @@ fn durable_stream_deployment_spec_snapshots() {
             panic!()
         };
         call.route_mode = golem_service_base::custom_api::AgentRouteMode::DurableStreams;
+        let mut fields = vec![];
         if with_input {
-            call.method_input.input_schema = InputSchema::parameters([NamedField::user_supplied(
+            fields.push(NamedField::user_supplied(
                 "input",
                 SchemaType::stream(Some(str())),
-            )]);
+            ));
         }
+        if !url_bound {
+            fields.push(NamedField::user_supplied("argument", str()));
+            call.method_parameters.push(MethodParameter::Header {
+                header_name: "argument".into(),
+                parameter_type: QueryOrHeaderType::Primitive(PathSegmentType::Str),
+            });
+        }
+        call.method_input.input_schema = InputSchema::parameters(fields);
         let spec = spec_for(vec![route]);
+        for (path, item) in spec["paths"].as_object().unwrap() {
+            for (method, operation) in item.as_object().unwrap() {
+                if !["put", "get", "head", "post", "delete"].contains(&method.as_str()) {
+                    continue;
+                }
+                assert!(
+                    !operation["parameters"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|parameter| parameter["name"]
+                            .as_str()
+                            .is_some_and(|name| name.eq_ignore_ascii_case("Idempotency-Key")))
+                );
+                let accepting = !path.contains("/forks/")
+                    && (method == "put" || (method == "post" && url_bound));
+                for response in operation["responses"].as_object().unwrap().values() {
+                    assert_eq!(
+                        response["headers"]["Golem-Invocation-Id"].is_object(),
+                        accepting,
+                        "{method} {path}"
+                    );
+                    assert_eq!(
+                        response["headers"]["Golem-Environment-Id"].is_object(),
+                        accepting,
+                        "{method} {path}"
+                    );
+                }
+            }
+        }
+        if !url_bound {
+            continue;
+        }
         let name = if with_input {
             "durable-stream-duplex.json"
         } else {
@@ -981,8 +1241,13 @@ fn durable_stream_routes_do_not_break_rest_openapi() {
     }
     let spec = spec_for(routes);
     assert!(spec["paths"]["/rest"]["get"].is_object());
+    assert_eq!(spec["paths"]["/rest"]["get"]["x-golem-route-mode"], "plain");
     assert!(spec["paths"]["/rest"]["options"].is_object());
     assert!(spec["paths"]["/rest"]["put"].is_object());
+    assert_eq!(
+        spec["paths"]["/rest"]["put"]["x-golem-route-mode"],
+        "durableStreams"
+    );
     assert!(spec["paths"]["/stream"]["put"].is_object());
     assert!(spec["paths"]["/stream"]["options"].is_null());
 }
@@ -1079,7 +1344,22 @@ fn durable_stream_operations_have_concrete_typed_slots() {
         let fork = &paths[&format!("{fork_session}/streams/{slot}")];
         for method in ["get", "head", "post", "delete"] {
             assert_eq!(fork[method]["requestBody"], original[method]["requestBody"]);
-            assert_eq!(fork[method]["responses"], original[method]["responses"]);
+            let mut shared_responses = original[method]["responses"].clone();
+            if method == "post"
+                && let Some(responses) = shared_responses.as_object_mut()
+            {
+                responses.remove("default");
+                for response in responses.values_mut() {
+                    if let Some(headers) = response["headers"].as_object_mut() {
+                        headers.remove("Golem-Invocation-Id");
+                        headers.remove("Golem-Environment-Id");
+                        if headers.is_empty() {
+                            response.as_object_mut().unwrap().remove("headers");
+                        }
+                    }
+                }
+            }
+            assert_eq!(fork[method]["responses"], shared_responses);
             if let Some(parameters) = fork[method]["parameters"].as_array() {
                 let inherited: Vec<_> = parameters
                     .iter()
@@ -1100,9 +1380,10 @@ fn durable_stream_operations_have_concrete_typed_slots() {
     }
     let mut ids = std::collections::HashSet::new();
     for item in paths.values() {
-        assert_eq!(item["x-golem-route-mode"], "durable-streams");
+        assert_eq!(item["x-golem-route-mode"], "durableStreams");
         for method in ["put", "get", "head", "post", "delete"] {
             if let Some(operation) = item.get(method) {
+                assert_eq!(operation["x-golem-route-mode"], "durableStreams");
                 assert!(ids.insert(operation["operationId"].as_str().unwrap()));
                 assert!(operation["responses"]["503"]["headers"]["Retry-After"].is_object());
             }
@@ -1154,6 +1435,7 @@ fn durable_stream_custom_policy_shapes_public_openapi() {
         SchemaType::stream(Some(SchemaType::u8())),
     )]);
     call.durable_streams = Some(DurableStreamRoutePolicy {
+        family_id: 0,
         slots: vec![
             DurableStreamSlot {
                 canonical_name: "payload".into(),
@@ -1220,6 +1502,7 @@ fn durable_stream_concrete_preflights_are_not_emitted_as_openapi_operations() {
         };
         call.route_mode = golem_service_base::custom_api::AgentRouteMode::DurableStreams;
         call.durable_streams = Some(DurableStreamRoutePolicy {
+            family_id: 0,
             slots: vec![DurableStreamSlot {
                 canonical_name: "$result".into(),
                 public_name: "events".into(),
@@ -1537,10 +1820,12 @@ fn durable_stream_method_bindings_are_operation_specific() {
         };
         call.route_mode = golem_service_base::custom_api::AgentRouteMode::DurableStreams;
         call.base_path_variables = 1;
-        call.method_input.input_schema = InputSchema::parameters([NamedField::user_supplied(
+        let mut fields = call.method_input.input_schema.fields().to_vec();
+        fields.push(NamedField::user_supplied(
             "input",
             SchemaType::stream(Some(str())),
-        )]);
+        ));
+        call.method_input.input_schema = InputSchema::parameters(fields);
         let spec = spec_for(vec![route]);
         let paths = &spec["paths"];
         let session = "/bound/{session}/invocations/{ds_session}";
@@ -1603,8 +1888,8 @@ fn durable_stream_method_bindings_are_operation_specific() {
 #[test]
 fn durable_stream_query_selector_is_identity_on_every_operation() {
     use golem_common::schema::NamedField;
-    use golem_service_base::custom_api::{AgentRouteMode, PhantomSelection};
-    for optional in [false, true] {
+    use golem_service_base::custom_api::{AgentRouteMode, AgentSelection};
+    {
         for body_bound in [false, true] {
             let mut bindings = vec![MethodParameter::Query {
                 query_parameter_name: "count".into(),
@@ -1632,9 +1917,8 @@ fn durable_stream_query_selector_is_identity_on_every_operation() {
                 unreachable!()
             };
             call.route_mode = AgentRouteMode::DurableStreams;
-            call.phantom_selection = PhantomSelection::Query {
+            call.agent_selection = AgentSelection::Query {
                 name: "instance".into(),
-                optional,
             };
             call.method_input.input_schema = InputSchema::parameters([
                 NamedField::user_supplied("count", SchemaType::u32()),
@@ -1653,7 +1937,7 @@ fn durable_stream_query_selector_is_identity_on_every_operation() {
                         .filter(|p| p["in"] == "query" && p["name"] == "instance")
                         .collect();
                     assert_eq!(selectors.len(), 1, "{path} {method}");
-                    assert_eq!(selectors[0]["required"], !optional, "{path} {method}");
+                    assert_eq!(selectors[0]["required"], true, "{path} {method}");
                     assert_eq!(selectors[0]["schema"]["format"], "uuid");
                     assert!(
                         !selectors[0]["description"]
@@ -1752,7 +2036,7 @@ fn durable_stream_concrete_slot_yields_to_explicit_rest_route() {
         );
         let item = &spec["paths"][&canonical];
         assert_eq!(item["get"]["description"], "Explicit REST route");
-        assert_eq!(item["get"]["x-golem-route-mode"], "rest");
+        assert_eq!(item["get"]["x-golem-route-mode"], "plain");
         assert_eq!(item["get"]["parameters"][0]["name"], "session");
         assert!(item["get"]["responses"]["204"].is_object());
         assert!(item["get"]["responses"]["200"].is_null());
@@ -1918,7 +2202,7 @@ fn generated_pkce_security_describes_golem_authorization_endpoints() {
             id,
             revision: SecuritySchemeRevision::INITIAL,
             name: name.clone(),
-            provider_type: Provider::Google(golem_common::model::Empty {}),
+            provider_type: Provider::Google(golem_schema::Empty {}),
             client_id: ClientId::new("upstream-client".into()),
             client_secret: ClientSecret::new("upstream-secret".into()),
             redirect_url: RedirectUrl::new("https://api.example/callback".into()).unwrap(),
@@ -1952,7 +2236,7 @@ fn generated_pkce_security_describes_golem_authorization_endpoints() {
         };
         std::sync::Arc::get_mut(&mut security.security_scheme)
             .unwrap()
-            .login = SecuritySchemeLogin::Cookie(golem_common::model::Empty {});
+            .login = SecuritySchemeLogin::Cookie(golem_schema::Empty {});
     }
     let cookie_key = super::OpenApiKey::from_inputs("https://example.com", &[route.clone()]);
     assert_ne!(updated_key, cookie_key);
@@ -2661,7 +2945,8 @@ fn request_validation_errors_are_documented_without_a_request_body() {
 
 #[test]
 fn head_request_validation_errors_do_not_advertise_a_body() {
-    use golem_common::model::agent::{CustomHttpMethod, HttpMethod};
+    use golem_common::model::agent::HttpMethod;
+    use golem_schema::http::CustomHttpMethod;
 
     for custom in [false, true] {
         let mut route = call_agent_route(
@@ -2675,10 +2960,11 @@ fn head_request_validation_errors_do_not_advertise_a_body() {
             None,
         );
         if custom {
-            route.route_match = HttpMethod::Custom(CustomHttpMethod {
-                value: "HEAD".into(),
-            })
-            .into();
+            route.route_match =
+                HttpMethod::Method(golem_schema::http::HttpMethod::Custom(CustomHttpMethod {
+                    value: "HEAD".into(),
+                }))
+                .into();
         }
         let operation = operation_for(route, "/head", "head");
         assert!(operation["responses"]["400"].is_object());
@@ -2884,7 +3170,7 @@ fn optional_query_parameter_is_not_required() {
                     parameter_type: QueryOrHeaderType::Option {
                         name: None,
                         owner: None,
-                        inner: Box::new(PathSegmentType::Str),
+                        inner: Box::new(QueryOrHeaderType::Primitive(PathSegmentType::Str)),
                     },
                 },
             ],
@@ -2899,6 +3185,7 @@ fn optional_query_parameter_is_not_required() {
     assert_eq!(limit["in"], json!("query"));
     assert_eq!(limit["required"], json!(true));
     assert_eq!(limit["style"], json!("form"));
+    assert_eq!(limit["explode"], json!(true));
     assert_eq!(limit["allowEmptyValue"], json!(false));
 
     let cursor = params
@@ -2906,6 +3193,220 @@ fn optional_query_parameter_is_not_required() {
         .find(|p| p["name"] == json!("cursor"))
         .unwrap();
     assert_eq!(cursor["required"], json!(false));
+    assert_eq!(cursor["schema"]["type"], "string");
+}
+
+#[test]
+fn query_schemas_preserve_constraints_and_describe_wire_collections() {
+    use golem_common::schema::NamedField;
+    use golem_common::schema::schema_type::{NumericBound, NumericRestrictions};
+    use golem_service_base::custom_api::{AgentRouteMode, AgentSelection};
+
+    let bounded = SchemaType::U32 {
+        restrictions: Some(NumericRestrictions {
+            min: Some(NumericBound::Unsigned(2)),
+            max: Some(NumericBound::Unsigned(8)),
+            unit: None,
+        }),
+        metadata: MetadataEnvelope {
+            doc: Some("Bounded value".into()),
+            ..Default::default()
+        },
+    };
+    let reference = SchemaType::ref_to(TypeId::new("bounded"));
+    let scalar = QueryOrHeaderType::Primitive(PathSegmentType::U32);
+    let list = QueryOrHeaderType::List {
+        name: None,
+        owner: None,
+        inner: Box::new(PathSegmentType::U32),
+    };
+    let map = QueryOrHeaderType::Map {
+        key: PathSegmentType::U32,
+        value: PathSegmentType::U32,
+    };
+    let enum_keys = vec!["active".into(), "pending".into()];
+    for (shape, schema, parameter_type) in [
+        ("scalar", reference.clone(), scalar),
+        ("list", SchemaType::list(reference.clone()), list),
+        (
+            "map",
+            SchemaType::map(reference.clone(), reference.clone()),
+            map,
+        ),
+        (
+            "enum-map",
+            SchemaType::map(SchemaType::r#enum(enum_keys.clone()), reference.clone()),
+            QueryOrHeaderType::Map {
+                key: PathSegmentType::Enum(enum_keys),
+                value: PathSegmentType::U32,
+            },
+        ),
+    ] {
+        for optional in [false, true] {
+            for method in [
+                Method::GET,
+                Method::HEAD,
+                Method::DELETE,
+                Method::POST,
+                Method::PUT,
+            ] {
+                for mode in [AgentRouteMode::Plain, AgentRouteMode::DurableStreams] {
+                    // The compiler expands every DurableStreams declaration to
+                    // a family whose OpenAPI representative is the base PUT.
+                    if mode == AgentRouteMode::DurableStreams && method != Method::PUT {
+                        continue;
+                    }
+                    let (mut schema, mut parameter_type) = (schema.clone(), parameter_type.clone());
+                    if optional {
+                        schema = SchemaType::option(SchemaType::option(schema));
+                        parameter_type = QueryOrHeaderType::Option {
+                            name: None,
+                            owner: None,
+                            inner: Box::new(QueryOrHeaderType::Option {
+                                name: None,
+                                owner: None,
+                                inner: Box::new(parameter_type),
+                            }),
+                        };
+                    }
+                    // A named container exercises reference resolution as well as
+                    // references to constrained scalar collection elements.
+                    let original = SchemaType::ref_to(TypeId::new("query"));
+                    let mut route = call_agent_route(
+                        method.clone(),
+                        vec![PathSegment::Literal { value: "q".into() }],
+                        RequestBodySchema::Unused,
+                        vec![
+                            MethodParameter::Header {
+                                header_name: "x-first".into(),
+                                parameter_type: QueryOrHeaderType::Primitive(PathSegmentType::Str),
+                            },
+                            MethodParameter::Query {
+                                query_parameter_name: "wire".into(),
+                                parameter_type,
+                            },
+                        ],
+                        cm_response(SchemaType::map(SchemaType::string(), SchemaType::u32())),
+                        None,
+                    );
+                    let RichRouteBehaviour::CallAgent(call) = &mut route.behavior else {
+                        unreachable!()
+                    };
+                    call.route_mode = mode;
+                    call.agent_selection = AgentSelection::Query {
+                        name: "instance".into(),
+                    };
+                    let mut input = NamedField::user_supplied("source_name", original);
+                    input.metadata.doc = Some("Search values".into());
+                    input.metadata.deprecated = Some("Use the next endpoint".into());
+                    call.method_input.input_schema = InputSchema::parameters([
+                        NamedField::user_supplied("header", SchemaType::string()),
+                        NamedField::user_supplied(
+                            "events",
+                            SchemaType::stream(Some(SchemaType::string())),
+                        ),
+                        input,
+                    ]);
+                    call.method_input.graph = SchemaGraph {
+                        root: SchemaType::record(vec![]),
+                        defs: vec![
+                            SchemaTypeDef {
+                                id: TypeId::new("bounded"),
+                                name: None,
+                                body: bounded.clone(),
+                            },
+                            SchemaTypeDef {
+                                id: TypeId::new("query"),
+                                name: None,
+                                body: schema,
+                            },
+                        ],
+                    };
+                    let spec = spec_for(vec![route]);
+                    super::provider_document::parse("generated", &spec.to_string())
+                        .expect("valid OpenAPI 3.1");
+                    let verb = if mode == AgentRouteMode::DurableStreams {
+                        "put".to_string()
+                    } else {
+                        method.as_str().to_ascii_lowercase()
+                    };
+                    let op = &spec["paths"]["/q"][verb];
+                    let parameters = op["parameters"].as_array().unwrap_or_else(|| {
+                        panic!(
+                            "Missing parameters for {shape} {method} {mode:?}: {:?}",
+                            spec["paths"]
+                                .as_object()
+                                .unwrap()
+                                .keys()
+                                .collect::<Vec<_>>()
+                        )
+                    });
+                    let query = parameters.iter().find(|p| p["name"] == "wire").unwrap();
+                    assert_eq!(query["required"], !optional);
+                    assert_eq!(query["explode"], true);
+                    assert_eq!(
+                        query["style"],
+                        if shape.contains("map") {
+                            "deepObject"
+                        } else {
+                            "form"
+                        }
+                    );
+                    let schema = &query["schema"];
+                    assert_eq!(schema["description"], "Search values");
+                    assert_eq!(schema["deprecated"], true);
+                    assert!(schema.get("oneOf").is_none());
+                    let value = match shape {
+                        "list" => {
+                            assert_eq!(schema["minItems"], 1);
+                            &schema["items"]
+                        }
+                        "map" | "enum-map" => {
+                            assert_eq!(schema["type"], "object");
+                            assert_eq!(schema["minProperties"], 1);
+                            assert_eq!(schema["propertyNames"]["minLength"], 1);
+                            if shape == "map" {
+                                assert_eq!(schema["propertyNames"]["type"], "string");
+                                assert!(schema["x-golem-key-schema"].is_object());
+                            } else {
+                                assert_eq!(
+                                    schema["propertyNames"]["enum"],
+                                    json!(["active", "pending"])
+                                );
+                            }
+                            &schema["additionalProperties"]
+                        }
+                        _ => schema,
+                    };
+                    let resolve = |schema: &Value| {
+                        schema
+                            .get("$ref")
+                            .map(|r| {
+                                spec.pointer(r.as_str().unwrap().strip_prefix('#').unwrap())
+                                    .unwrap()
+                                    .clone()
+                            })
+                            .unwrap_or_else(|| schema.clone())
+                    };
+                    let value = resolve(value);
+                    assert_eq!(value["minimum"], 2);
+                    assert_eq!(value["maximum"], 8);
+                    if shape == "map" {
+                        assert_eq!(resolve(&schema["x-golem-key-schema"])["maximum"], 8);
+                    }
+                    let selector = parameters.iter().find(|p| p["name"] == "instance").unwrap();
+                    assert_eq!(selector["schema"]["format"], "uuid");
+                    assert_eq!(selector["required"], true);
+                    if mode == AgentRouteMode::Plain {
+                        assert_eq!(
+                            op["responses"]["200"]["content"]["application/json"]["schema"]["type"],
+                            "array"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 // --------------------------------------------------------------------------
@@ -2958,21 +3459,22 @@ fn raw_route(
 }
 
 fn test_route_match(method: Method) -> golem_service_base::custom_api::RouteMatch {
-    use golem_common::model::Empty;
     use golem_common::model::agent::HttpMethod;
-    match method {
-        Method::GET => HttpMethod::Get(Empty {}).into(),
-        Method::POST => HttpMethod::Post(Empty {}).into(),
-        Method::PUT => HttpMethod::Put(Empty {}).into(),
-        Method::DELETE => HttpMethod::Delete(Empty {}).into(),
-        Method::PATCH => HttpMethod::Patch(Empty {}).into(),
-        Method::HEAD => HttpMethod::Head(Empty {}).into(),
-        Method::OPTIONS => HttpMethod::Options(Empty {}).into(),
-        other => HttpMethod::Custom(golem_common::model::agent::CustomHttpMethod {
+    use golem_schema::Empty;
+    use golem_schema::http as schema_http;
+    HttpMethod::Method(match method {
+        Method::GET => schema_http::HttpMethod::Get(Empty {}),
+        Method::POST => schema_http::HttpMethod::Post(Empty {}),
+        Method::PUT => schema_http::HttpMethod::Put(Empty {}),
+        Method::DELETE => schema_http::HttpMethod::Delete(Empty {}),
+        Method::PATCH => schema_http::HttpMethod::Patch(Empty {}),
+        Method::HEAD => schema_http::HttpMethod::Head(Empty {}),
+        Method::OPTIONS => schema_http::HttpMethod::Options(Empty {}),
+        other => schema_http::HttpMethod::Custom(golem_schema::http::CustomHttpMethod {
             value: other.to_string(),
-        })
-        .into(),
-    }
+        }),
+    })
+    .into()
 }
 
 #[test]
@@ -3195,7 +3697,7 @@ fn optional_header_parameter_is_not_required() {
                     parameter_type: QueryOrHeaderType::Option {
                         name: None,
                         owner: None,
-                        inner: Box::new(PathSegmentType::Str),
+                        inner: Box::new(QueryOrHeaderType::Primitive(PathSegmentType::Str)),
                     },
                 },
             ],
@@ -3221,7 +3723,6 @@ fn optional_header_parameter_is_not_required() {
 
 #[test]
 fn cors_preflight_emits_204_and_cors_headers() {
-    use golem_common::base_model::Empty;
     use golem_common::base_model::agent::HttpMethod;
     use golem_service_base::custom_api::{CorsPreflightBehaviour, CorsPreflightMethodPolicy};
     use std::collections::BTreeSet;
@@ -3234,7 +3735,9 @@ fn cors_preflight_emits_204_and_cors_headers() {
             }],
             RichRouteBehaviour::CorsPreflight(CorsPreflightBehaviour {
                 method_policies: vec![CorsPreflightMethodPolicy {
-                    method: HttpMethod::Get(Empty {}),
+                    method: HttpMethod::Method(golem_schema::http::HttpMethod::Get(
+                        Default::default(),
+                    )),
                     allowed_origins: BTreeSet::new(),
                     allowed_headers: BTreeSet::new(),
                 }],

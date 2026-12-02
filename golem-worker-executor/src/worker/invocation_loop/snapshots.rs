@@ -1,4 +1,8 @@
 use super::*;
+use crate::golem_started::GolemStartedWork;
+use golem_common::model::InvocationId;
+use golem_common::model::caller::Caller;
+use golem_common::model::oplog::UpdateFailureClass;
 
 impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
     /// Waits, before this generation, with `mark`, ends for the automatic update at the head of
@@ -67,6 +71,7 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
         CommandOutcome::WaitForWakeup
     }
 
+    /// Counts a completed external invocation and gives whether a snapshot is the next action.
     pub(super) async fn on_external_invocation_completed(&mut self) -> bool {
         self.invocations_since_snapshot += 1;
         match self.parent.snapshot_policy() {
@@ -80,6 +85,13 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
                 }
             }
             SnapshotPolicy::Periodic { .. } => {
+                self.last_state_change = self
+                    .store
+                    .lock()
+                    .await
+                    .data()
+                    .durable_ctx()
+                    .last_state_change();
                 let status = self.parent.get_last_known_status().await;
                 if matches!(
                     self.periodic_snapshot_action(&status),
@@ -102,6 +114,15 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
         let SnapshotPolicy::Periodic { period } = self.parent.snapshot_policy() else {
             return PeriodicSnapshotAction::NotNeeded;
         };
+        let enabled = self.parent.filesystem_snapshots_enabled();
+        let holding_state = self.parent.read_exclusions(|exclusions| {
+            crate::worker::snapshot_selection::periodic_snapshot_holding_state(
+                status, exclusions, enabled,
+            )
+        });
+        if !state_changed_since_snapshot(self.last_state_change, holding_state) {
+            return PeriodicSnapshotAction::NotNeeded;
+        }
 
         let created_at = self.parent.get_initial_worker_metadata().created_at;
         let last_snapshot_timestamp = snapshot_baseline_timestamp(
@@ -124,17 +145,17 @@ impl<Ctx: WorkerCtx> InnerInvocationLoop<'_, Ctx> {
     }
 
     pub(super) async fn inject_snapshot_as_next_action(&self) {
-        let mut queue = self.active.write().await;
-        queue.retain(|invocation| !invocation.is_abandoned());
-        queue.push_front(QueuedWorkerInvocation::SaveSnapshot);
+        self.active.write().await.push_snapshot_front();
     }
 }
 
 impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
-    /// Try to perform the save-snapshot step of a manual update on the worker
+    /// Try to perform the save-snapshot step of a manual update on the worker. `requester` asked
+    /// for the update; the `PendingUpdate` written after the save records it.
     pub(super) async fn manual_update(
         &mut self,
         target_revision: ComponentRevision,
+        requester: Caller,
         update_attempt_index: OplogIndex,
     ) -> CommandOutcome {
         let span = span!(
@@ -149,7 +170,7 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
                 .unwrap_or_else(|| "-".to_string()),
         );
 
-        self.manual_update_inner(target_revision, update_attempt_index)
+        self.manual_update_inner(target_revision, requester, update_attempt_index)
             .instrument(span)
             .await
     }
@@ -158,6 +179,7 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
     pub(super) async fn manual_update_inner(
         &mut self,
         target_revision: ComponentRevision,
+        requester: Caller,
         update_attempt_index: OplogIndex,
     ) -> CommandOutcome {
         // The saved snapshot becomes the replay cut point of the snapshot-based update: after the
@@ -169,6 +191,7 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
                     target_revision,
                     update_attempt_index,
                     format!("cannot take a snapshot for the update: {blocker}"),
+                    UpdateFailureClass::Other,
                 )
                 .await;
         }
@@ -195,7 +218,12 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
             } => (snapshot, name, retention),
             UpdateSnapshot::Fail(details) => {
                 return self
-                    .fail_update(target_revision, update_attempt_index, details)
+                    .fail_update(
+                        target_revision,
+                        update_attempt_index,
+                        details,
+                        UpdateFailureClass::Other,
+                    )
                     .await;
             }
             UpdateSnapshot::WriteNothing => {
@@ -224,12 +252,11 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
                 match self
                     .parent
                     .owner_retirement_requested
-                    .run_until_cancelled(
-                        self.parent.enqueue_update_for_attempt(
-                            update_description,
-                            Some(update_attempt_index),
-                        ),
-                    )
+                    .run_until_cancelled(self.parent.enqueue_update_for_attempt(
+                        update_description,
+                        Some(update_attempt_index),
+                        requester,
+                    ))
                     .await
                 {
                     None => CommandOutcome::BreakInnerLoop(RetryDecision::None),
@@ -255,6 +282,7 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
                     target_revision,
                     update_attempt_index,
                     format!("failed to store the snapshot for manual update: {error}"),
+                    UpdateFailureClass::Other,
                 )
                 .await
             }
@@ -271,18 +299,25 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
     ) -> Result<golem_common::model::oplog::RawSnapshotData, CommandOutcome> {
         let idempotency_key = {
             let ctx = self.store.data_mut();
-            let idempotency_key = IdempotencyKey::fresh();
-            ctx.set_current_idempotency_key(idempotency_key.clone())
-                .await;
+            let idempotency_key = InvocationId(Uuid::new_v4());
+            ctx.set_current_idempotency_key(idempotency_key).await;
             idempotency_key
         };
         let component_metadata = self.store.data().component_metadata().metadata.clone();
 
-        let save_snapshot_invocation = AgentInvocation::SaveSnapshot { idempotency_key };
+        let save_snapshot_invocation = AgentInvocation::SaveSnapshot {
+            idempotency_key,
+            // The requester of the update is recorded in its `PendingUpdate`, never as this caller.
+            caller: GolemStartedWork::SelfInvocation {
+                agent: self.store.data().durable_ctx().self_principal(),
+            }
+            .caller(),
+        };
         let lowered = match lower_invocation(
             save_snapshot_invocation,
             &component_metadata,
-            self.parent.parsed_agent_id.as_ref(),
+            &self.parent.owner_context,
+            None,
         ) {
             Ok(lowered) => lowered,
             Err(err) => {
@@ -292,6 +327,7 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
                         target_revision,
                         update_attempt_index,
                         format!("failed to lower save-snapshot invocation: {err}"),
+                        UpdateFailureClass::Other,
                     )
                     .await);
             }
@@ -311,6 +347,7 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
                     target_revision,
                     update_attempt_index,
                     format!("failed to install invocation context for save-snapshot: {err}"),
+                    UpdateFailureClass::Other,
                 )
                 .await);
         }
@@ -328,33 +365,48 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
                             update_attempt_index,
                             "failed to get a snapshot for manual update: invalid snapshot result"
                                 .to_string(),
+                            UpdateFailureClass::Other,
                         )
                         .await);
                 };
                 Ok(snapshot)
             }
 
-            Ok(InvokeResult::Failed { error, .. }) => {
+            Ok(InvokeResult::Failed { error, .. } | InvokeResult::MethodFailed { error, .. }) => {
                 let stderr = self
                     .store
                     .data()
                     .get_public_state()
                     .event_service()
                     .get_last_invocation_errors();
+                // A refused memory growth can heal on a new instance with new memory permits, as
+                // after an out-of-memory invocation; on this instance the next save traps at once.
+                // Other failures of the save hook would repeat, so the instance stays.
+                let out_of_memory = error == AgentError::OutOfMemory;
                 let error = error.to_string(&stderr);
-                Err(self
-                    .fail_update(
-                        target_revision,
-                        update_attempt_index,
-                        format!("failed to get a snapshot for manual update: {error}"),
-                    )
-                    .await)
+                Err(
+                    match self
+                        .fail_update(
+                            target_revision,
+                            update_attempt_index,
+                            format!("failed to get a snapshot for manual update: {error}"),
+                            UpdateFailureClass::Other,
+                        )
+                        .await
+                    {
+                        CommandOutcome::Continue if out_of_memory => {
+                            CommandOutcome::BreakInnerLoop(RetryDecision::ReacquirePermits)
+                        }
+                        outcome => outcome,
+                    },
+                )
             }
             Ok(InvokeResult::Exited { .. }) => Err(self
                 .fail_update(
                     target_revision,
                     update_attempt_index,
                     "failed to get a snapshot for manual update: it called exit".to_string(),
+                    UpdateFailureClass::Interrupted,
                 )
                 .await),
             Ok(InvokeResult::Interrupted { interrupt_kind, .. }) => {
@@ -373,6 +425,7 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
                         target_revision,
                         update_attempt_index,
                         format!("failed to get a snapshot for manual update: {interrupt_kind:?}"),
+                        UpdateFailureClass::Interrupted,
                     )
                     .await)
             }
@@ -381,6 +434,7 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
                     target_revision,
                     update_attempt_index,
                     format!("failed to get a snapshot for manual update: {error:?}"),
+                    UpdateFailureClass::Other,
                 )
                 .await),
         }
@@ -394,6 +448,7 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
         target_revision: ComponentRevision,
         update_attempt_index: OplogIndex,
         error: String,
+        failure_class: UpdateFailureClass,
     ) -> CommandOutcome {
         // Refused, the shard is lost: it stops rather than carrying on at a revision
         // whose failed update was never recorded.
@@ -404,6 +459,7 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
                 target_revision,
                 update_attempt_index,
                 error,
+                failure_class,
             ))
             .await
         {
@@ -446,7 +502,8 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
             .data_mut()
             .durable_ctx_mut()
             .begin_call_snapshotting_function();
-        let result = invoke_observed_and_traced(lowered, self.store, self.instance, None).await;
+        let result =
+            invoke_observed_and_traced(lowered, self.store, self.instance, None, None).await;
         self.store.data().set_suspended();
         self.store
             .data_mut()
@@ -466,18 +523,25 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
     pub(super) async fn snapshot_guest_for_periodic(
         &mut self,
     ) -> Result<golem_common::model::oplog::RawSnapshotData, CommandOutcome> {
-        let idempotency_key = IdempotencyKey::fresh();
+        let idempotency_key = InvocationId(Uuid::new_v4());
         self.store
             .data_mut()
-            .set_current_idempotency_key(idempotency_key.clone())
+            .set_current_idempotency_key(idempotency_key)
             .await;
         let component_metadata = self.store.data().component_metadata().metadata.clone();
 
-        let save_snapshot_invocation = AgentInvocation::SaveSnapshot { idempotency_key };
+        let save_snapshot_invocation = AgentInvocation::SaveSnapshot {
+            idempotency_key,
+            caller: GolemStartedWork::SelfInvocation {
+                agent: self.store.data().durable_ctx().self_principal(),
+            }
+            .caller(),
+        };
         let lowered = match lower_invocation(
             save_snapshot_invocation,
             &component_metadata,
-            self.parent.parsed_agent_id.as_ref(),
+            &self.parent.owner_context,
+            None,
         ) {
             Ok(lowered) => lowered,
             Err(err) => {
@@ -504,7 +568,7 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
 
         if let Some(outcome) = periodic_snapshot_failure_outcome(&result) {
             match &result {
-                Ok(InvokeResult::Failed { .. }) => {
+                Ok(InvokeResult::Failed { .. } | InvokeResult::MethodFailed { .. }) => {
                     warn!(
                         "Periodic snapshot save function failed; restarting worker to recover the store"
                     );
@@ -536,7 +600,9 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
                 warn!("Worker interrupted during periodic snapshot save");
                 Err(CommandOutcome::BreakInnerLoop(RetryDecision::None))
             }
-            Ok(InvokeResult::Failed { .. }) | Err(_) => unreachable!(),
+            Ok(InvokeResult::Failed { .. } | InvokeResult::MethodFailed { .. }) | Err(_) => {
+                unreachable!()
+            }
         }
     }
 }
@@ -545,7 +611,7 @@ pub(super) fn periodic_snapshot_failure_outcome(
     result: &Result<InvokeResult, WorkerExecutorError>,
 ) -> Option<CommandOutcome> {
     match result {
-        Ok(InvokeResult::Failed { .. }) | Err(_) => {
+        Ok(InvokeResult::Failed { .. } | InvokeResult::MethodFailed { .. }) | Err(_) => {
             Some(CommandOutcome::BreakInnerLoop(RetryDecision::Immediate))
         }
         _ => None,
@@ -577,6 +643,18 @@ pub(super) fn snapshot_baseline_timestamp(
         .chain(last_attempt)
         .max()
         .unwrap_or(created_at)
+}
+
+/// Whether the state changed at `last_state_change` after `last_snapshot`, the automatic snapshot
+/// record that holds the state, which a start would select. An agent whose state did not change
+/// since that record needs no periodic snapshot, so an idle agent writes none. A snapshot that
+/// wrote no record, such as a skipped one, or a record that no start can use, such as one whose
+/// upload failed, leaves the change in place, and the next period tries again.
+pub(super) fn state_changed_since_snapshot(
+    last_state_change: Option<OplogIndex>,
+    last_snapshot: Option<OplogIndex>,
+) -> bool {
+    last_state_change.is_some_and(|change| last_snapshot.is_none_or(|snapshot| change > snapshot))
 }
 
 pub(super) fn snapshot_action_at(
@@ -737,6 +815,7 @@ impl<Ctx: WorkerCtx> PeriodicSnapshotHost for PeriodicHost<'_, '_, Ctx> {
                 .agent_wallet_cards_snapshot(),
             self.0.store.data().durable_ctx().wallet_generation(),
             name,
+            self.0.store.data().durable_ctx().bootstrap_range(),
         ))
     }
 

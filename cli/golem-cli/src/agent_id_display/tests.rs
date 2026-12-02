@@ -17,7 +17,7 @@ use test_r::test;
 use super::*;
 use golem_common::base_model::agent::AgentTypeName;
 use golem_common::schema::SchemaType;
-use golem_common::schema::agent::{InputSchema, NamedField, ParsedAgentId};
+use golem_common::schema::agent::{InputSchema, NamedField, ParsedAgentKey};
 use golem_common::schema::graph::{SchemaGraph, SchemaTypeDef, TypedSchemaValue};
 use golem_common::schema::metadata::TypeId;
 use golem_common::schema::schema_type::{NamedFieldType, ResultSpec, VariantCaseType};
@@ -58,6 +58,7 @@ fn round_trip_primitives() {
     round_trip_all(SchemaValue::Bool(true), SchemaType::bool());
     round_trip_all(SchemaValue::U32(42), SchemaType::u32());
     round_trip_all(SchemaValue::S32(-7), SchemaType::s32());
+    round_trip_all(SchemaValue::S64(-5), SchemaType::s64());
     round_trip_all(
         SchemaValue::String("hello world".into()),
         SchemaType::string(),
@@ -196,7 +197,7 @@ fn build_parsed_agent_id(
     agent_type: &str,
     params_value: SchemaValue,
     schema_ty: SchemaType,
-) -> ParsedAgentId {
+) -> ParsedAgentKey {
     let typed = TypedSchemaValue::new(
         SchemaGraph::anonymous(SchemaType::record(vec![NamedFieldType {
             name: "p".to_string(),
@@ -207,7 +208,7 @@ fn build_parsed_agent_id(
             fields: vec![params_value],
         },
     );
-    ParsedAgentId::new(AgentTypeName(agent_type.to_string()), typed, None)
+    ParsedAgentKey::new(AgentTypeName(agent_type.to_string()), typed)
 }
 
 #[test]
@@ -217,36 +218,6 @@ fn render_agent_id_format() {
         render_agent_id(&parsed, &SourceLanguage::Rust),
         "my-agent(42)"
     );
-}
-
-#[test]
-fn render_agent_id_with_phantom() {
-    let typed = TypedSchemaValue::new(
-        SchemaGraph::anonymous(SchemaType::record(vec![NamedFieldType {
-            name: "p".into(),
-            body: SchemaType::u32(),
-            metadata: Default::default(),
-        }])),
-        SchemaValue::Record {
-            fields: vec![SchemaValue::U32(42)],
-        },
-    );
-    let uuid = uuid::Uuid::parse_str("12345678-1234-1234-1234-123456789012").unwrap();
-    let parsed = ParsedAgentId::new(AgentTypeName("my-agent".to_string()), typed, Some(uuid));
-    assert_eq!(
-        render_agent_id(&parsed, &SourceLanguage::Rust),
-        "my-agent(42)[12345678-1234-1234-1234-123456789012]"
-    );
-}
-
-#[test]
-fn rust_language_specific_parsed_first() {
-    let ty = SchemaType::option(SchemaType::u32());
-    let graph = SchemaGraph::anonymous(ty.clone());
-    let input_schema = single_param_input_schema(ty);
-    let parsed =
-        parse_agent_id_params("Some(42)", &graph, &input_schema, &SourceLanguage::Rust).unwrap();
-    assert!(matches!(parsed, SchemaValue::Record { .. }));
 }
 
 #[test]
@@ -387,11 +358,11 @@ fn renders_anonymous_recursive_type() {
 
 #[test]
 fn round_trip_rich_constructors() {
-    use chrono::DateTime;
     use golem_common::schema::schema_type::{
         PathDirection, PathKind, PathSpec, QuantityValue, UrlRestrictions,
     };
     use golem_common::schema::schema_value::DurationValuePayload;
+    use jiff::Timestamp;
 
     round_trip_all(
         SchemaValue::Path {
@@ -414,9 +385,12 @@ fn round_trip_rich_constructors() {
         SchemaValue::Uuid(uuid::Uuid::parse_str("123e4567-e89b-12d3-a456-426614174000").unwrap()),
         SchemaType::uuid(),
     );
+    for text in [r#"{"nested":[false,null,"x",1.5]}"#, "null", r#""text""#] {
+        round_trip_all(SchemaValue::Json(text.into()), SchemaType::json());
+    }
     round_trip_all(
         SchemaValue::Datetime {
-            value: DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
+            value: Timestamp::new(1_700_000_000, 0).unwrap(),
         },
         SchemaType::datetime(),
     );
@@ -439,7 +413,7 @@ fn round_trip_rich_constructors() {
 }
 
 #[test]
-fn uuid_display_is_native_and_rejects_old_record_encoding() {
+fn uuid_parses_only_as_a_native_constructor() {
     let ty = SchemaType::uuid();
     let graph = SchemaGraph::anonymous(ty.clone());
     let value =
@@ -559,8 +533,8 @@ fn ts_native_quantity_and_duration_literals() {
 
 #[test]
 fn scala_native_datetime_literal() {
-    use chrono::DateTime;
-    let expected_millis = DateTime::from_timestamp_millis(1_700_000_000_000).unwrap();
+    use jiff::Timestamp;
+    let expected_millis = Timestamp::from_millisecond(1_700_000_000_000).unwrap();
     assert_eq!(
         parse_native(
             "Datetime.fromEpochMillis(1700000000000)",
@@ -571,7 +545,7 @@ fn scala_native_datetime_literal() {
             value: expected_millis,
         },
     );
-    let expected_secs = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+    let expected_secs = Timestamp::new(1_700_000_000, 0).unwrap();
     assert_eq!(
         parse_native(
             "Datetime.fromEpochSeconds(1700000000)",
@@ -586,8 +560,8 @@ fn scala_native_datetime_literal() {
 
 #[test]
 fn moonbit_native_datetime_literal() {
-    use chrono::DateTime;
-    let expected = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+    use jiff::Timestamp;
+    let expected = Timestamp::new(1_700_000_000, 0).unwrap();
     assert_eq!(
         parse_native(
             "Datetime::{ seconds: 1700000000, nanoseconds: 0 }",
@@ -630,10 +604,9 @@ fn native_literal_rejections() {
 }
 
 #[test]
-fn float_literals_still_lex_after_quantity_dot_change() {
-    // Making `5.kg()` lex as `5 . kg ( )` must not regress ordinary float
-    // literals (the renderers emit trailing-`.0` floats, but exponents and
-    // hand-typed forms must still parse).
+fn float_literals_parse_in_rust() {
+    // `5.kg()` lexes as `5 . kg ( )`, while ordinary float literals, including
+    // exponents and hand-typed forms, still lex as one number.
     for (input, expected) in [
         ("5.0", 5.0_f64),
         ("-0.0", -0.0_f64),
@@ -644,7 +617,7 @@ fn float_literals_still_lex_after_quantity_dot_change() {
         assert_eq!(
             parse_native(input, SchemaType::f64(), SourceLanguage::Rust),
             SchemaValue::F64(expected),
-            "float literal '{input}' regressed",
+            "float literal '{input}'",
         );
     }
 }
@@ -667,7 +640,7 @@ fn rust_native_duration_rejects_overflow() {
 
 #[test]
 fn scala_native_datetime_fractional_epochs() {
-    use chrono::DateTime;
+    use jiff::Timestamp;
     // `fromEpochSeconds`/`fromEpochMillis` take a Scala `Double`: fractional
     // arguments keep sub-unit precision instead of being truncated.
     assert_eq!(
@@ -677,7 +650,7 @@ fn scala_native_datetime_fractional_epochs() {
             SourceLanguage::Scala
         ),
         SchemaValue::Datetime {
-            value: DateTime::from_timestamp(1, 500_000_000).unwrap(),
+            value: Timestamp::new(1, 500_000_000).unwrap(),
         },
     );
     assert_eq!(
@@ -687,20 +660,20 @@ fn scala_native_datetime_fractional_epochs() {
             SourceLanguage::Scala
         ),
         SchemaValue::Datetime {
-            value: DateTime::from_timestamp(1, 234_500_000).unwrap(),
+            value: Timestamp::new(1, 234_500_000).unwrap(),
         },
     );
     // Far-future fractional epoch (year 9999): the whole-value epoch
     // nanoseconds would overflow i64, but seconds-first splitting keeps it
-    // inside chrono's range.
+    // inside jiff's range.
     assert_eq!(
         parse_native(
-            "Datetime.fromEpochMillis(253402300799999.5)",
+            "Datetime.fromEpochMillis(253402128000999.5)",
             SchemaType::datetime(),
             SourceLanguage::Scala
         ),
         SchemaValue::Datetime {
-            value: DateTime::from_timestamp(253_402_300_799, 999_500_000).unwrap(),
+            value: Timestamp::new(253_402_128_000, 999_500_000).unwrap(),
         },
     );
 }
@@ -722,8 +695,8 @@ fn scala_native_datetime_rejects_non_finite() {
 
 #[test]
 fn moonbit_native_datetime_qualified_and_defaults() {
-    use chrono::DateTime;
-    let expected = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+    use jiff::Timestamp;
+    let expected = Timestamp::new(1_700_000_000, 0).unwrap();
     // The idiomatic re-exported `@wallClock.Datetime` qualifier is accepted.
     assert_eq!(
         parse_native(
@@ -746,7 +719,7 @@ fn moonbit_native_datetime_qualified_and_defaults() {
 
 #[test]
 fn moonbit_native_datetime_nested_in_list() {
-    use chrono::DateTime;
+    use jiff::Timestamp;
     // A qualified literal must also lex inside a nested position where the
     // dispatcher peeks the leading `@` before choosing a parser.
     assert_eq!(
@@ -758,10 +731,10 @@ fn moonbit_native_datetime_nested_in_list() {
         SchemaValue::List {
             elements: vec![
                 SchemaValue::Datetime {
-                    value: DateTime::from_timestamp(1, 0).unwrap(),
+                    value: Timestamp::new(1, 0).unwrap(),
                 },
                 SchemaValue::Datetime {
-                    value: DateTime::from_timestamp(2, 0).unwrap(),
+                    value: Timestamp::new(2, 0).unwrap(),
                 },
             ],
         },
@@ -772,15 +745,17 @@ fn moonbit_native_datetime_nested_in_list() {
 fn moonbit_native_datetime_rejects_out_of_range_nanos() {
     let dt = SchemaType::datetime();
     let graph = SchemaGraph::anonymous(dt.clone());
-    assert!(
-        parse_value_for_language(
-            "Datetime::{ seconds: 1, nanoseconds: 1000000000 }",
-            &graph,
-            &dt,
-            &SourceLanguage::MoonBit
-        )
-        .is_err()
-    );
+    for nanos in [1_000_000_000u32, 2_147_483_648, u32::MAX] {
+        assert!(
+            parse_value_for_language(
+                &format!("Datetime::{{ seconds: 1, nanoseconds: {nanos} }}"),
+                &graph,
+                &dt,
+                &SourceLanguage::MoonBit
+            )
+            .is_err()
+        );
+    }
 }
 
 #[test]
@@ -799,9 +774,10 @@ fn capability_values_render_as_redacted_in_every_language() {
     let secret_ty = SchemaType::secret(SecretSpec::default());
     let secret_val = SchemaValue::Secret(SecretValuePayload {
         secret_id: uuid::Uuid::nil(),
+        environment_id: uuid::Uuid::nil().into(),
+        owner: golem_schema::schema::schema_value::SecretOwner::Environment,
         config_key: Some(vec!["shhh-do-not-log".to_string()]),
-        version: 0,
-        resolved_at: chrono::DateTime::from_timestamp(0, 0).unwrap(),
+        resolved_at: jiff::Timestamp::UNIX_EPOCH,
         category: None,
     });
     let secret_graph = SchemaGraph::anonymous(secret_ty.clone());
@@ -814,7 +790,7 @@ fn capability_values_render_as_redacted_in_every_language() {
         resource_name: "gpu-quota".to_string(),
         expected_use: 1,
         last_credit: 0,
-        last_credit_at: chrono::Utc::now(),
+        last_credit_at: jiff::Timestamp::now(),
     });
     let quota_graph = SchemaGraph::anonymous(quota_ty.clone());
 
@@ -829,27 +805,23 @@ fn capability_values_render_as_redacted_in_every_language() {
     }
 }
 
-/// The host fills an auto-injected principal, so an agent id carries only the
-/// user-supplied constructor parameters.
+/// An agent id carries every declared constructor parameter.
 #[test]
-fn agent_id_params_skip_the_auto_injected_principal() {
+fn agent_id_params_are_every_declared_field() {
     let input_schema = InputSchema::parameters(vec![
         NamedField::user_supplied("name", SchemaType::string()),
-        NamedField::auto_injected(
-            "owner",
-            golem_common::schema::agent::AutoInjectedKind::Principal,
-            SchemaType::record(vec![]),
-        ),
+        NamedField::user_supplied("owner", SchemaType::u32()),
     ]);
     let graph = SchemaGraph::anonymous(SchemaType::string());
     let parsed =
-        parse_agent_id_params("\"a\"", &graph, &input_schema, &SourceLanguage::Rust).unwrap();
+        parse_agent_id_params("\"a\",7", &graph, &input_schema, &SourceLanguage::Rust).unwrap();
     assert_eq!(
         parsed,
         SchemaValue::Record {
-            fields: vec![SchemaValue::String("a".to_string())]
+            fields: vec![SchemaValue::String("a".to_string()), SchemaValue::U32(7)]
         }
     );
+    assert!(parse_agent_id_params("\"a\"", &graph, &input_schema, &SourceLanguage::Rust).is_err());
 }
 
 // ── Go ───────────────────────────────────────────────────────────────────────

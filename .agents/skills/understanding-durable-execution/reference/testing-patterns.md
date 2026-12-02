@@ -69,15 +69,15 @@ the proxy has seen two identical attempts and the target oplog holds exactly one
 `CardTransferred`. `tests/rpc.rs::counter_resource_test_2_with_restart` (counter reads `1`
 before and `2` after the restart: reconstruction neither lost nor repeated the increment).
 `tests/rpc.rs::ephemeral_rpc_invocations_get_distinct_final_identities` (distinct *logical*
-invocations must get distinct phantom identities; the same one must not).
+invocations must get distinct target IDs; the same one must not).
 
 ## Pattern 3: gate a crash at a named window
 
 Mistake caught: designs that are only correct for the crash windows the author imagined.
 
 Do: pick the windows from `crash-matrix.md` — before `Start`, after effect before `End`, after
-`End` before delivery, after `AgentInvocationFinished`, during snapshot load, mid-update — and
-force the crash there. Use `wrap_rpc`/`wrap_key_value_storage` to fail the exact operation, or
+`End` before delivery, after `AgentInvocationFinished`, during the drain before
+`AgentInvocationSettled`, during snapshot load, mid-update — and force the crash there. Use `wrap_rpc`/`wrap_key_value_storage` to fail the exact operation, or
 a guest method that performs the effect and then traps (`increment_remote_then_fail`), or
 `simulated_crash` while a guest is parked on a known await.
 
@@ -93,8 +93,19 @@ Mistake caught: "cursor rewind is recreation" and fixes that only work while cac
 Do: drop the executor (or `simulated_crash`) and start again; then assert (a) guest-visible state
 via a fresh invocation and (b) oplog shape via `get_oplog`/`search_oplog`: exactly one
 `AgentInvocationFinished` per key, every `Start` in successfully settled history has one
-terminal, no positional `Start`/`End` after the last `AgentInvocationFinished` (hint entries such
-as stream-session completion may follow), expected `CompletionDelivered` markers present. When
+terminal (except a `LeaveIncompleteOnDrop` call that was in flight when its entity body was
+cancelled; any other incomplete `Start` is expected only where the crash was injected), no
+positional `Start`/`End` of an invocation after its `AgentInvocationSettled`, or
+after its terminal (`AgentInvocationFinished` or `AgentInvocationFailed`) when it writes no
+`Settled` (methods that use streams, through stream inputs or a stream result, snapshot save and
+load including a manual update's, oplog-processor batches and external-tool invocations; hint entries such as stream-session
+completion may follow), expected `CompletionDelivered` markers present. Background work of an
+invocation appends its `Start`/`End` entries between its terminal and its `Settled`. The
+exception is the terminal of a retained call or deferred destructor that resumes in a later
+invocation, or of a task parked at a safe park point; such work keeps its own invocation's
+attribution and lands after the later invocation's `AgentInvocationStarted` and before the next
+`AgentInvocationStarted`, because the serial gate waits for idle in between. Work that outlives
+its invocation's `Settled` the same way lies before the next `AgentInvocationStarted`. When
 component
 revision, plugins or metadata matter, the restart must go through instance creation
 (`recovering_an_old_worker_after_updating_a_component`).
@@ -114,7 +125,7 @@ Copy: `tests/api/mod.rs::p3_promise_suspend_survives_executor_restart`,
 The completed Counter increment is pure guest code. Use the supported
 `oplog.max_payload_size = 1` inline threshold to store its invocation input externally, then select
 the exact payload from its original Started and require a Finished before the next invocation.
-Require uncached external data and no Jump. The normal replay path must acquire that recorded input
+Require uncached external data and no revert. The normal replay path must acquire that recorded input
 through the oplog dependency before lowering and invoking the guest.
 
 The test-utils payload-read adapter is keyed by the full owner and actual payload UUID. Its entry
@@ -200,6 +211,10 @@ order.
 Do: run several concurrent host calls whose completion order is a non-identity permutation of
 their initiation order, record the delivery order, restart, and assert the guest observes the
 same delivery order on replay. Use permutations, not a single reversed case.
+
+Calls in flight together can append their `Start`s in either order, so identify each one by its
+recorded request (for an RPC, the `remote_agent_id` of its `HostRequestGolemRpcInvoke`) or its
+invocation ID, never by its `Start` position.
 
 Copy: `tests/concurrent_delivery_order.rs::delivery_order_matches_completion_order_for_permutations`,
 `concurrent_host_call_initiation_order_is_stable_across_reexecution`.
@@ -623,8 +638,11 @@ Empty before commit release and exactly one afterward, including on the returned
 ordinary status drops the sender, require Closed rather than an artificially retained channel. A raw
 signal channel likewise need not remain open after the status and native wait drop its last sender.
 Do not accept an additional signal or acknowledgement. The append
-owns the instance mutex: do not query it or submit another stop while held. Started can precede Running
-and promise no public receipt. Keep exact marker, key, result, cleanup and reconstruction assertions.
+owns the instance mutex: do not query it or submit another stop while held. The start of an
+invocation marks the agent Running before it releases the instance lock, so a stop sees either an
+unstarted pending invocation or a Running one with a public receipt; to stop a started invocation,
+let it wait for a promise (`Counter.increment_after_promise`) instead of holding its `Started`
+append. Keep exact marker, key, result, cleanup and reconstruction assertions.
 Monthly native tests use test-side `published_interrupt_receipt` while provider or oplog work is held;
 it observes ordinary status rather than invent a Worker receipt. Read-only status is not a pause
 point or a separate lifecycle protocol.
@@ -667,7 +685,7 @@ Neither silence nor a later result proves a particular proposal's acceptance boo
 or private window identity. Colocated tests exercise exact acceptance results and
 literal target identity through the existing production guard.
 `matches_running_owner` matches the outer `WorkerInstance::Running` before loading generation or held-permit
-atomics or locking the current target. It never unwraps `deletion_runtime`. The actual path keeps
+atomics or locking the current target. It never reads the runtime that a deletion retains. The actual path keeps
 cached-owner lookup before the instance mutex, then retains that guard through the predicate, active
 recheck, interrupt try-lock, capacity sample, queue and dispatch. Existing short-circuiting stays lazy.
 
@@ -714,7 +732,7 @@ Use actual `OplogService::delete` entry for storage-removal backpressure, keyed 
 `OwnedAgentId` and `AgentMode`. The test-owned service adapter waits before delegating storage
 mutation. Its receipt is not native filesystem Pending or completed deletion, and sender Drop
 releases it. `OwnedWorkJoined` has closed the resident oplog at this point. Read the authoritative
-service in the actual mode, retain the complete committed prefix without Jump and require storage
+service in the actual mode, retain the complete committed prefix and require storage
 absence after deletion. A durable-only helper or a read from the closed actor is not equivalent.
 
 Apply the existing service decoration once at bootstrap construction, before worker metadata,
@@ -762,8 +780,10 @@ permit through selected packed reads, consumer-journal commit and nested mapping
 adding polls or wakes. It distinguishes entered Pending from never-polled Drop and keeps ordinal
 zero through interruption. Other body tests distinguish source errors, real End and missing-terminal
 failure. `external_inline_demand_interrupt_preserves_ordinal_and_journal` exercises the full
-ExternalInlineInput branch that cannot suspend, including an ignored suspension wait and mandatory
-journal completion after source selection. These tests do not change native read cancellation or replay.
+ExternalInlineInput branch, including mandatory journal completion after source selection.
+`tests/rpc.rs::consumed_input_boundary` shows the agent suspending while external input is
+outstanding and the next item reloading it; `a_stream_input_wait_on_a_serial_agent_keeps_a_second_call_pending`
+shows that the suspended wait keeps a serial agent busy. These tests do not change native read cancellation or replay.
 
 The native `durable_native_stdin_memory_quota_preserves_accepted_session` has a different scope.
 Accepted can precede remaining ingress startup calls. Before applying exhaustion, the test subscribes
@@ -794,10 +814,9 @@ stock twice. Completed replay must perform no new put. Neither path promises ext
 effects after process loss, an unknown provider outcome or a partial backend error.
 
 Preserve the stored prefix and hydrated invocation/host-call payloads exactly. Validate each public
-projection losslessly against those records. Public attribute vectors rendered from a HashMap have
-no recorded sequence: compare their complete typed key/value maps, rejecting duplicate keys and
-cardinality changes. Preserve all recorded sequence order elsewhere. Sorting arbitrary JSON or
-dropping fields would weaken the oracle rather than account for that one unordered projection.
+projection losslessly against those records, and compare public entries by exact equality. Span
+attributes are stored and rendered sorted by key, so their order is deterministic and a reordered
+attribute list is a changed entry. Sorting arbitrary JSON or dropping fields would weaken the oracle.
 
 ## Filesystem snapshots on APFS
 
@@ -819,9 +838,9 @@ admitted batch error while preserving the first error. Keep Linux seed
 synchronization and explicit guest flush behavior unchanged. These are correctness checks,
 not performance or workload-suitability claims.
 
-The `build-apfs-test-bin` CI job compiles the executor library test binary on macOS. It selects
-that executable from Cargo JSON output and uploads it for the same workflow run. The `apfs-tests`
-job runs its `:tag:native_apfs` cases on macOS. The host script creates and attaches one 32MiB HFS+
+The `main-validation-apfs` task, run by the `apfs` job of the Main validation workflow, compiles
+the executor library test binary on macOS, selects that executable from Cargo JSON output, and runs
+its `:tag:native_apfs` cases. The host script creates and attaches one 32MiB HFS+
 image outside the test binary, then uses `--include-ignored` to run the constructor-refusal case.
 The other native cases use the runner's existing volume. The script detaches and removes the
 fixture after the run. A failed detach retains the fixture and fails the job. Worker tests spawn

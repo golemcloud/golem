@@ -12,6 +12,7 @@ use golem_human_approval::{
     ApprovalDecision, ApprovalOwner, ApprovalRecord, ApprovalServiceConfig, ApprovalState,
     ApprovalStore,
 };
+use golem_worker_executor_test_utils::callers;
 use test_r::test;
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
@@ -161,19 +162,8 @@ fn rate_limit_parameters(
     )
 }
 
-fn oidc_principal(subject: &str) -> Principal {
-    Principal::Oidc(OidcPrincipal {
-        sub: subject.to_string(),
-        issuer: "https://rate-limit.test".to_string(),
-        email: None,
-        name: None,
-        email_verified: None,
-        given_name: None,
-        family_name: None,
-        picture: None,
-        preferred_username: None,
-        claims: "{}".to_string(),
-    })
+fn oidc_principal(subject: &str) -> golem_common::model::caller::Caller {
+    callers::user_with_claims("https://rate-limit.test", subject, "{}")
 }
 
 macro_rules! setup_rate_limit_chain {
@@ -243,7 +233,7 @@ macro_rules! setup_rate_limit_chain {
             &tool_name,
             $rate_limit_component.id,
             $rate_limit_component.revision,
-            "golem:rate-limit-middleware",
+            "golem-it:tool-streaming-rate-limit-middleware",
             &middleware_metadata.tool_middlewares,
             vec![(
                 definition.name.as_str(),
@@ -356,6 +346,127 @@ macro_rules! setup_probe_chain {
             occurrences,
         );
     };
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("2m")]
+async fn middleware_return_stops_guest_tail_and_reconstructs_incomplete_timer(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    setup_probe_chain!(
+        last_unique_id,
+        deps,
+        provider,
+        caller,
+        &["streaming-return-cutoff"],
+        context,
+        environment,
+        executor,
+        _provider_component,
+        caller_component,
+        _middleware_metadata,
+        _agent_type,
+        deployment,
+        configure = Arc::new(|config| {
+            config.limits.tail_work_settle_timeout = Duration::from_millis(500);
+            config.oplog.default_snapshotting =
+                golem_worker_executor::services::golem_config::SnapshotPolicy::Disabled;
+        })
+    );
+    environment.set_tool_deployment(
+        context.default_environment_id,
+        caller_component.id,
+        caller_component.revision,
+        Some(deployment),
+    );
+    let agent = agent_key!("ToolStreamingCaller", "middleware-return-cutoff");
+    let worker = executor
+        .start_agent(&caller_component.id, agent.clone())
+        .await?;
+    let result: String = executor
+        .invoke_and_await_agent(
+            &caller_component,
+            &agent,
+            "middleware_probe_once",
+            data_value!("cutoff"),
+        )
+        .await?
+        .into_typed()?;
+    assert_eq!(result, "leaf(cutoff)");
+    let entries = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    let timers: Vec<_> = entries
+        .iter()
+        .filter_map(|entry| match &entry.entry {
+            PublicOplogEntry::Start(start)
+                if start.function_name.ends_with("monotonic-clock::wait-for") =>
+            {
+                Some(entry.oplog_index)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(timers.len(), 1);
+    let timer = timers[0];
+    let reads: Vec<_> = entries
+        .iter()
+        .filter_map(|entry| match &entry.entry {
+            PublicOplogEntry::Start(start)
+                if start.parent_start_index == Some(timer)
+                    && start.function_name.ends_with("monotonic-clock::now") =>
+            {
+                Some(entry.oplog_index)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        reads.len(),
+        1,
+        "middleware cutoff must follow its internal clock read"
+    );
+    assert!(entries.iter().any(
+        |entry| matches!(&entry.entry, PublicOplogEntry::End(end) if end.start_index == reads[0])
+    ));
+    for entry in &entries {
+        match &entry.entry {
+            PublicOplogEntry::End(end) => assert_ne!(end.start_index, timer),
+            PublicOplogEntry::Cancelled(cancelled) => assert_ne!(cancelled.start_index, timer),
+            _ => {}
+        }
+    }
+    drop(executor);
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            environment_state_service: Some(environment),
+            configure: Some(Arc::new(|config| {
+                config.oplog.default_snapshotting =
+                    golem_worker_executor::services::golem_config::SnapshotPolicy::Disabled;
+            })),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let result: String = executor
+        .invoke_and_await_agent(&caller_component, &agent, "replay_probe", data_value!())
+        .await?
+        .into_typed()?;
+    assert_eq!(result, "replayed");
+    for entry in executor.get_oplog(&worker, OplogIndex::INITIAL).await? {
+        match &entry.entry {
+            PublicOplogEntry::End(end) => assert_ne!(end.start_index, timer),
+            PublicOplogEntry::Cancelled(cancelled) => assert_ne!(cancelled.start_index, timer),
+            PublicOplogEntry::Error(error) => panic!("reconstruction failed: {error:?}"),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 pub(super) async fn start_probe_effect_server() -> (
@@ -490,7 +601,7 @@ impl ApprovalHarness {
                 callback_listener,
                 Router::new()
                     .route(
-                        "/v1/components/{component}/workers/{agent}/complete",
+                        "/v1/runtime/envs/{env}/agents/{agent}/complete",
                         post(complete),
                     )
                     .with_state(completion_tx),
@@ -796,7 +907,7 @@ async fn shipped_audit_records_payload_free_success_error_and_stream_summaries(
         Some(deployment),
     );
 
-    let agent_id = agent_id!("ToolStreamingCaller", "shipped-audit-summaries");
+    let agent_id = agent_key!("ToolStreamingCaller", "shipped-audit-summaries");
     let sensitive_input = b"stream-payload-must-not-be-recorded".to_vec();
     let success: StreamEvidence = executor
         .invoke_and_await_agent(
@@ -867,6 +978,8 @@ async fn duplicate_secret_policy_occurrences_are_isolated_from_leaf(
     let secret_path = CanonicalAgentSecretPath(vec!["toolSecret".to_string()]);
     let plaintext = "gol606-runtime-secret";
     environment.set_agent_secret(AgentSecret {
+        owner: golem_common::model::agent_secret::AgentSecretOwner::Environment,
+        destinations: vec![],
         id: AgentSecretId::new(),
         environment_id: context.default_environment_id,
         path: secret_path.clone(),
@@ -984,7 +1097,7 @@ async fn duplicate_secret_policy_occurrences_are_isolated_from_leaf(
 
     let (promise_port, promise_server, mut promise_arrivals) =
         start_promise_checkpoint_server().await;
-    let agent_id = agent_id!("ToolSecretCaller", "isolated-secret-policy");
+    let agent_id = agent_key!("ToolSecretCaller", "isolated-secret-policy");
     let worker_id = executor
         .start_agent_with(
             &caller_component.id,
@@ -1040,10 +1153,10 @@ async fn duplicate_secret_policy_occurrences_are_isolated_from_leaf(
     executor.simulated_crash(&worker_id).await?;
     executor
         .complete_promise(
-            &PromiseId {
-                agent_id: worker_id.clone(),
-                oplog_idx: checkpoint.oplog_idx,
-            },
+            &executor.context.default_environment_id,
+            &executor
+                .promise_id(&worker_id, checkpoint.oplog_idx)
+                .await?,
             vec![],
         )
         .await?;
@@ -1059,10 +1172,10 @@ async fn duplicate_secret_policy_occurrences_are_isolated_from_leaf(
     executor.simulated_crash(&worker_id).await?;
     executor
         .complete_promise(
-            &PromiseId {
-                agent_id: worker_id.clone(),
-                oplog_idx: after_forward.oplog_idx,
-            },
+            &executor.context.default_environment_id,
+            &executor
+                .promise_id(&worker_id, after_forward.oplog_idx)
+                .await?,
             vec![],
         )
         .await?;
@@ -1235,10 +1348,10 @@ async fn duplicate_secret_policy_occurrences_are_isolated_from_leaf(
     assert!(
         reveal_audits
             .iter()
-            .all(|(audit, _)| audit.calling_agent == worker_id),
+            .all(|(audit, _)| audit.calling_agent == worker_id.agent_id),
         "every duplicate middleware reveal outcome must retain the calling owner: {reveal_audits:?}"
     );
-    let serialized_agent_id = serde_json::to_string(&agent_id.to_string())?;
+    let serialized_agent_id = serde_json::to_string(&worker_id.agent_id.to_string())?;
     assert!(
         reveal_audits
             .iter()
@@ -1294,6 +1407,8 @@ async fn shipped_audit_duplicate_occurrences_pass_opaque_secret_and_record_safe_
     let environment = Arc::new(TestEnvironmentStateService::default());
     let plaintext = "audit-must-never-record-this-plaintext";
     environment.set_agent_secret(AgentSecret {
+        owner: golem_common::model::agent_secret::AgentSecretOwner::Environment,
+        destinations: vec![],
         id: AgentSecretId::new(),
         environment_id: context.default_environment_id,
         path: CanonicalAgentSecretPath(vec!["toolSecret".to_string()]),
@@ -1396,11 +1511,15 @@ async fn shipped_audit_duplicate_occurrences_pass_opaque_secret_and_record_safe_
         Some(deployment),
     );
 
-    let agent_id = agent_id!("ToolSecretCaller", "shipped-audit-secret");
+    let agent_id = agent_key!("ToolSecretCaller", "shipped-audit-secret");
+    let owner_agent_id = crate::agent::keyed_agent_id(caller_component.environment_id, &agent_id)
+        .agent_id
+        .to_string();
     let evidence = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_agent_as_caller(
             &caller_component,
             &agent_id,
+            oidc_principal("audit-user"),
             "inspect_secret_policy",
             data_value!(),
         )
@@ -1429,12 +1548,16 @@ async fn shipped_audit_duplicate_occurrences_pass_opaque_secret_and_record_safe_
         assert_eq!(record["toolName"], "secret-policy-probe");
         assert_eq!(record["input"]["secretHandles"], 1);
         assert_eq!(record["outcome"]["kind"], "success");
-        assert_eq!(record["principal"]["kind"], "anonymous");
+        // The middleware reads the immediate caller from the invocation context: the agent
+        // whose call reached the tool, which the user invoked.
+        assert_eq!(record["principal"]["kind"], "agent");
         assert!(
-            record["owner"]["agentId"]
+            record["principal"]["subject"]
                 .as_str()
-                .is_some_and(|owner| owner.contains("shipped-audit-secret"))
+                .is_some_and(|subject| subject.starts_with("agent:")),
+            "{record}"
         );
+        assert!(record["owner"]["agentId"].as_str() == Some(owner_agent_id.as_str()));
         assert!(!record.to_string().contains(plaintext));
     }
     let keys = committed.keys().collect::<Vec<_>>();
@@ -1526,7 +1649,7 @@ async fn shipped_audit_sink_deduplicates_crash_after_commit_and_keeps_pinned_pol
         caller_component.revision,
         Some(deployment.clone()),
     );
-    let agent_id = agent_id!("ToolStreamingCaller", "audit-crash-window");
+    let agent_id = agent_key!("ToolStreamingCaller", "audit-crash-window");
     let worker_id = executor
         .start_agent(&caller_component.id, agent_id.clone())
         .await?;
@@ -1707,7 +1830,7 @@ async fn universal_middleware_preserves_native_modes_effects_and_completed_repla
         Some(deployment),
     );
 
-    let agent_id = agent_id!("ToolStreamingCaller", "native-middleware-acceptance");
+    let agent_id = agent_key!("ToolStreamingCaller", "native-middleware-acceptance");
     let worker_id = executor
         .start_agent(&caller_component.id, agent_id.clone())
         .await?;
@@ -1897,7 +2020,7 @@ async fn output_redaction_preserves_structured_stream_error_and_completed_replay
         Some(deployment),
     );
 
-    let agent_id = agent_id!("ToolStreamingCaller", "output-redaction");
+    let agent_id = agent_key!("ToolStreamingCaller", "output-redaction");
     let worker_id = executor
         .start_agent(&caller_component.id, agent_id.clone())
         .await?;
@@ -2018,7 +2141,7 @@ async fn middleware_race_cancels_loser_drops_observer_and_settles_all_siblings(
         start_crash_checkpoint_server().await;
     let (promise_port, promise_server, mut promise_arrivals) =
         start_promise_checkpoint_server().await;
-    let agent_id = agent_id!("ToolStreamingCaller", "middleware-race-settlement");
+    let agent_id = agent_key!("ToolStreamingCaller", "middleware-race-settlement");
     let worker_id = executor
         .start_agent_with(
             &caller_component.id,
@@ -2041,7 +2164,7 @@ async fn middleware_race_cancels_loser_drops_observer_and_settles_all_siblings(
         )
         .await?;
     let mut loser_completion =
-        executor.gate_next_live_entity_body_completion(&worker_id, "middleware-probe");
+        executor.gate_next_live_entity_body_completion(&worker_id.agent_id, "middleware-probe");
     let invocation = executor.invoke_and_await_agent(
         &caller_component,
         &agent_id,
@@ -2067,10 +2190,10 @@ async fn middleware_race_cancels_loser_drops_observer_and_settles_all_siblings(
     loser_completion.restrict_to_start(cancelled_start);
     executor
         .complete_promise(
-            &PromiseId {
-                agent_id: worker_id.clone(),
-                oplog_idx: cancel_ready.oplog_idx,
-            },
+            &executor.context.default_environment_id,
+            &executor
+                .promise_id(&worker_id, cancel_ready.oplog_idx)
+                .await?,
             vec![],
         )
         .await?;
@@ -2084,12 +2207,12 @@ async fn middleware_race_cancels_loser_drops_observer_and_settles_all_siblings(
         result = invocation.as_mut() => panic!("parent settled before detached child: {result:?}"),
         arrival = next_crash_checkpoint(&mut arrivals, "middleware-race-detached") => arrival?,
     };
-    let owner = OwnedAgentId::new(context.default_environment_id, &worker_id);
+    let owner = worker_id.clone();
     // Flush the other terminals before releasing the loser, so their commits cannot
     // incidentally make its later cancellation visible to the public oplog reader.
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
         loop {
-            executor.commit_oplog(&worker_id).await?;
+            executor.commit_oplog(&worker_id.agent_id).await?;
             let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
             let leaves = entity_starts(&oplog, PublicAgentEntityKind::Tool, "middleware-probe");
             let middleware = entity_starts(
@@ -2127,7 +2250,7 @@ async fn middleware_race_cancels_loser_drops_observer_and_settles_all_siblings(
                             .all(|operation| operation.start_index != Some(sibling.oplog_index))
                     })
             {
-                executor.commit_oplog(&worker_id).await?;
+                executor.commit_oplog(&worker_id.agent_id).await?;
                 break Ok::<_, anyhow::Error>(());
             }
             tokio::task::yield_now().await;
@@ -2139,7 +2262,7 @@ async fn middleware_race_cancels_loser_drops_observer_and_settles_all_siblings(
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
         loop {
             // Cancellation can remain buffered while the detached child holds the owner open.
-            executor.commit_oplog(&worker_id).await?;
+            executor.commit_oplog(&worker_id.agent_id).await?;
             if executor
                 .get_oplog(&worker_id, OplogIndex::INITIAL)
                 .await?
@@ -2219,7 +2342,7 @@ async fn middleware_race_cancels_loser_drops_observer_and_settles_all_siblings(
 #[test]
 #[tracing::instrument]
 #[timeout("3m")]
-async fn filesystem_capable_incapable_capable_chain_serializes_fanout_lanes(
+async fn filesystem_capable_incapable_capable_chain_replays_fanout_file_order(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
@@ -2265,7 +2388,7 @@ async fn filesystem_capable_incapable_capable_chain_serializes_fanout_lanes(
         caller_component.revision,
         Some(deployment),
     );
-    let agent_id = agent_id!("ToolStreamingCaller", "middleware-filesystem-lanes");
+    let agent_id = agent_key!("ToolStreamingCaller", "middleware-filesystem-lanes");
     let worker_id = executor
         .start_agent(&caller_component.id, agent_id.clone())
         .await?;
@@ -2283,7 +2406,7 @@ async fn filesystem_capable_incapable_capable_chain_serializes_fanout_lanes(
         "fanout[leaf(fs-inner(fanout-left(fs-outer(seed-29))))|leaf(fs-inner(fanout-right(fs-outer(seed-29))))]"
     );
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-    let mut inner_starts = entity_starts(
+    let inner_starts = entity_starts(
         &oplog,
         PublicAgentEntityKind::ToolMiddleware,
         "streaming-filesystem-inner",
@@ -2331,41 +2454,18 @@ async fn filesystem_capable_incapable_capable_chain_serializes_fanout_lanes(
         2,
         "one inner invocation per fanout branch"
     );
-    let first_filesystem_access = |start| {
-        oplog
-            .iter()
-            .find(|entry| {
-                matches!(&entry.entry, PublicOplogEntry::Start(parameters)
-                    if parameters.function_name == "filesystem::permissions::check")
-                    && matches!(&entry.attribution, PublicOplogEntryAttribution::Entity(context)
-                        if context.invocation.start_index == start)
-            })
-            .expect("each capable inner body accesses the owner filesystem")
-            .oplog_index
-    };
-    // Each apply is a separate await, not one eligibility batch. An invocation Start can
-    // precede admission, so order the bodies by their recorded filesystem access instead.
-    inner_starts.sort_by_key(|(start, _)| first_filesystem_access(*start));
-    assert_ne!(inner_starts[0].1, inner_starts[1].1);
-    let first_terminal = oplog
-        .iter()
-        .find(|entry| {
-            matches!(&entry.entry, PublicOplogEntry::End(end)
-                if end.start_index == inner_starts[0].0)
-        })
-        .expect("the first inner body completed")
-        .oplog_index;
+    // The two inner bodies run at once, so they append to the log in either order; replay must
+    // reproduce the recorded order.
+    let lane_log = executor
+        .get_file_contents(&worker_id, "/middleware-lanes.log")
+        .await?
+        .to_vec();
     assert!(
-        first_terminal < first_filesystem_access(inner_starts[1].0),
-        "the sibling must not access the filesystem before the first body releases its lane"
+        [b"OLR".as_slice(), b"ORL".as_slice()].contains(&lane_log.as_slice()),
+        "unexpected middleware log {:?}",
+        String::from_utf8_lossy(&lane_log)
     );
-    let expected_lane_log = [b'O', inner_starts[0].1, inner_starts[1].1];
-    assert_eq!(
-        executor
-            .get_file_contents(&worker_id, "/middleware-lanes.log")
-            .await?,
-        expected_lane_log.as_slice()
-    );
+    let expected_lane_log = lane_log;
 
     executor.simulated_crash(&worker_id).await?;
     executor.resume(&worker_id, true).await?;
@@ -2394,7 +2494,9 @@ async fn filesystem_capable_incapable_capable_chain_serializes_fanout_lanes(
         .iter()
         .find(|entry| {
             matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_))
-                && entry.oplog_index > first_terminal
+                && inner_starts
+                    .iter()
+                    .all(|(start, _)| entry.oplog_index > *start)
         })
         .expect("the fanout invocation finished")
         .oplog_index;
@@ -2407,7 +2509,7 @@ async fn filesystem_capable_incapable_capable_chain_serializes_fanout_lanes(
 #[test]
 #[tracing::instrument]
 #[timeout("3m")]
-async fn incapable_middleware_preserves_capable_streaming_staging_and_reconstruction(
+async fn incapable_middleware_preserves_capable_streaming_and_reconstruction(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
@@ -2463,7 +2565,7 @@ async fn incapable_middleware_preserves_capable_streaming_staging_and_reconstruc
         caller_component.revision,
         Some(deployment),
     );
-    let agent_id = agent_id!("ToolStreamingCaller", "middleware-capable-stream-staging");
+    let agent_id = agent_key!("ToolStreamingCaller", "middleware-capable-stream");
     let worker_id = executor
         .start_agent(&caller_component.id, agent_id.clone())
         .await?;
@@ -2565,15 +2667,15 @@ async fn rate_1_enforces_boundary_before_dispatch_and_partitions_principals(
         rate_limit_component,
         agent_type
     );
-    let agent_id = agent_id!("ToolStreamingCaller", "rate-1-owner");
+    let agent_id = agent_key!("ToolStreamingCaller", "rate-1-owner");
     let worker_id = executor
         .start_agent(&caller_component.id, agent_id.clone())
         .await?;
-    let principal_a = oidc_principal("principal-a");
+    let principal_a = oidc_principal("caller-a");
 
     for ordinal in 1..=3 {
         let result: String = executor
-            .invoke_and_await_agent_as_principal(
+            .invoke_and_await_agent_as_caller(
                 &caller_component,
                 &agent_id,
                 principal_a.clone(),
@@ -2585,7 +2687,7 @@ async fn rate_1_enforces_boundary_before_dispatch_and_partitions_principals(
         assert_eq!(result, format!("leaf(a-{ordinal})"));
     }
     let rejected = executor
-        .invoke_and_await_agent_as_principal(
+        .invoke_and_await_agent_as_caller(
             &caller_component,
             &agent_id,
             principal_a,
@@ -2595,15 +2697,15 @@ async fn rate_1_enforces_boundary_before_dispatch_and_partitions_principals(
         .await;
     assert!(rejected.is_err(), "call N+1 must be rejected");
 
-    let independent_agent_id = agent_id!("ToolStreamingCaller", "rate-1-independent-owner");
+    let independent_agent_id = agent_key!("ToolStreamingCaller", "rate-1-independent-owner");
     let independent_worker_id = executor
         .start_agent(&caller_component.id, independent_agent_id.clone())
         .await?;
     let independent: String = executor
-        .invoke_and_await_agent_as_principal(
+        .invoke_and_await_agent_as_caller(
             &caller_component,
             &independent_agent_id,
-            oidc_principal("principal-b"),
+            oidc_principal("caller-b"),
             "middleware_probe_once",
             data_value!("b-1"),
         )
@@ -2660,7 +2762,7 @@ async fn rate_2_distinct_concurrent_owners_share_one_atomic_principal_limit(
     );
     let mut owners = Vec::with_capacity(OWNERS);
     for ordinal in 0..OWNERS {
-        let agent_id = agent_id!("ToolStreamingCaller", format!("rate-2-owner-{ordinal}"));
+        let agent_id = agent_key!("ToolStreamingCaller", format!("rate-2-owner-{ordinal}"));
         let worker_id = executor
             .start_agent(&caller_component.id, agent_id.clone())
             .await?;
@@ -2668,20 +2770,20 @@ async fn rate_2_distinct_concurrent_owners_share_one_atomic_principal_limit(
     }
 
     let barrier = Arc::new(tokio::sync::Barrier::new(OWNERS));
-    let principal = oidc_principal("shared-principal");
+    let caller = oidc_principal("shared-caller");
     let calls = owners.iter().enumerate().map(|(ordinal, (agent_id, _))| {
         let barrier = barrier.clone();
-        let principal = principal.clone();
+        let caller = caller.clone();
         let executor = &executor;
         let caller_component = &caller_component;
         let agent_id = agent_id.clone();
         async move {
             barrier.wait().await;
             executor
-                .invoke_and_await_agent_as_principal(
+                .invoke_and_await_agent_as_caller(
                     caller_component,
                     &agent_id,
-                    principal,
+                    caller,
                     "middleware_probe_once",
                     data_value!(format!("owner-{ordinal}")),
                 )
@@ -2701,7 +2803,7 @@ async fn rate_2_distinct_concurrent_owners_share_one_atomic_principal_limit(
     }
     assert_eq!(leaf_calls, LIMIT, "atomic admission must not lose updates");
 
-    let backend_id = agent_id!("RateLimitBackend", "rate-2", LIMIT as u64, 3_600_000u64);
+    let backend_id = agent_key!("RateLimitBackend", "rate-2", LIMIT as u64, 3_600_000u64);
     let stats: RateLimitBackendStats = executor
         .invoke_and_await_agent(&rate_limit_component, &backend_id, "stats", data_value!())
         .await?
@@ -2770,11 +2872,10 @@ async fn accepted_supervisor_crash_checkpoint(
     let (effect_port, mut effects, effect_server) = start_probe_effect_server().await;
     let (checkpoint_port, checkpoint_gate_port, checkpoint_server, mut arrivals) =
         start_crash_checkpoint_server().await;
-    let agent_id = agent_id!("ToolStreamingCaller", "rate-3-owner");
-    let mut primary_disposal = executor.probe_runtime_disposal(&golem_common::model::AgentId {
-        component_id: caller_component.id,
-        agent_id: agent_id.to_string(),
-    });
+    let agent_id = agent_key!("ToolStreamingCaller", "rate-3-owner");
+    let mut primary_disposal = executor.probe_runtime_disposal(
+        &crate::agent::keyed_agent_id(caller_component.environment_id, &agent_id).agent_id,
+    );
     let worker_id = executor
         .start_agent_with(
             &caller_component.id,
@@ -2796,10 +2897,10 @@ async fn accepted_supervisor_crash_checkpoint(
             Vec::new(),
         )
         .await?;
-    let invocation = executor.invoke_and_await_agent_as_principal(
+    let invocation = executor.invoke_and_await_agent_as_caller(
         &caller_component,
         &agent_id,
-        oidc_principal("replay-principal"),
+        oidc_principal("replay-caller"),
         "middleware_probe_once",
         data_value!("rate-limit-crash(first)"),
     );
@@ -2814,7 +2915,7 @@ async fn accepted_supervisor_crash_checkpoint(
         result = invocation.as_mut() => panic!("rate-limit call settled before its leaf checkpoint: {result:?}"),
     };
 
-    let backend_id = agent_id!("RateLimitBackend", "rate-3", 2u64, 3_600_000u64);
+    let backend_id = agent_key!("RateLimitBackend", "rate-3", 2u64, 3_600_000u64);
     let before: RateLimitBackendStats = executor
         .invoke_and_await_agent(&rate_limit_component, &backend_id, "stats", data_value!())
         .await?
@@ -2822,7 +2923,7 @@ async fn accepted_supervisor_crash_checkpoint(
     assert_eq!(before.attempts, 1);
     assert_eq!(before.committed_charges, 1);
 
-    let owner = OwnedAgentId::new(context.default_environment_id, &worker_id);
+    let owner = worker_id.clone();
     let active = executor.active_agent(&owner).await.unwrap();
     let worker = active.primary();
     let initial = worker.owner_execution().tool_operation_metadata();
@@ -2841,7 +2942,7 @@ async fn accepted_supervisor_crash_checkpoint(
         expire_unload.then_some(Duration::from_millis(250)),
     );
     executor.set_worker_deletion_hook(hook.clone());
-    let crash = executor.signal_simulated_crash(&worker_id).await?;
+    let crash = executor.signal_simulated_crash(&worker_id.agent_id).await?;
     crash.await?;
     tokio::select! {
         permit = hook.entered.acquire() => permit?.forget(),
@@ -2872,7 +2973,7 @@ async fn accepted_supervisor_crash_checkpoint(
     tokio::time::timeout(Duration::from_secs(30), hook.settlement_wait.acquire())
         .await??
         .forget();
-    assert_eq!(executor.instance_load_count(&worker_id), 1);
+    assert_eq!(executor.instance_load_count(&worker_id.agent_id), 1);
 
     if expire_unload {
         let invocation_failure = tokio::time::timeout(Duration::from_secs(30), invocation.as_mut())
@@ -2897,7 +2998,7 @@ async fn accepted_supervisor_crash_checkpoint(
             "{failure}"
         );
         assert!(executor.resume(&worker_id, false).await.is_err());
-        assert_eq!(executor.instance_load_count(&worker_id), 1);
+        assert_eq!(executor.instance_load_count(&worker_id.agent_id), 1);
         assert_eq!(hook.filesystem_cleanup.available_permits(), 0);
         let cleanup = worker.wait_for_unload_cleanup();
         tokio::pin!(cleanup);
@@ -2922,7 +3023,7 @@ async fn accepted_supervisor_crash_checkpoint(
         );
         assert!(executor.resume(&worker_id, false).await.is_err());
         assert_eq!(
-            executor.instance_load_count(&worker_id),
+            executor.instance_load_count(&worker_id.agent_id),
             1,
             "late cleanup must not silently restart a failed owner"
         );
@@ -2932,7 +3033,7 @@ async fn accepted_supervisor_crash_checkpoint(
     }
 
     assert_eq!(hook.filesystem_cleanup.available_permits(), 0);
-    assert_eq!(executor.instance_load_count(&worker_id), 1);
+    assert_eq!(executor.instance_load_count(&worker_id.agent_id), 1);
     drop(control);
     let replay = tokio::select! {
         checkpoint = next_crash_checkpoint(&mut arrivals, "rate-limit-leaf-after-effect") => checkpoint?,
@@ -2956,10 +3057,10 @@ async fn accepted_supervisor_crash_checkpoint(
     assert_eq!(after_replay.committed_charges, 1);
 
     let fresh: String = executor
-        .invoke_and_await_agent_as_principal(
+        .invoke_and_await_agent_as_caller(
             &caller_component,
             &agent_id,
-            oidc_principal("replay-principal"),
+            oidc_principal("replay-caller"),
             "middleware_probe_once",
             data_value!("fresh"),
         )
@@ -3022,7 +3123,7 @@ async fn mixed_chain_owner_eviction_reconstructs_durable_state_with_fresh_sideca
         Some(deployment),
     );
     let (effect_port, mut effects, effect_server) = start_probe_effect_server().await;
-    let agent_id = agent_id!("ToolStreamingCaller", "middleware-owner-eviction");
+    let agent_id = agent_key!("ToolStreamingCaller", "middleware-owner-eviction");
     let worker_id = executor
         .start_agent_with(
             &caller_component.id,
@@ -3034,9 +3135,9 @@ async fn mixed_chain_owner_eviction_reconstructs_durable_state_with_fresh_sideca
             Vec::new(),
         )
         .await?;
-    let owner = OwnedAgentId::new(context.default_environment_id, &worker_id);
+    let owner = worker_id.clone();
     let fingerprint = executor.get_worker_metadata(&worker_id).await?.fingerprint;
-    let mut disposals = executor.probe_entity_store_disposal(&worker_id);
+    let mut disposals = executor.probe_entity_store_disposal(&worker_id.agent_id);
 
     for (input, expected_loads) in [("evict(first)", 1), ("evict(second)", 2)] {
         let result: String = executor
@@ -3059,7 +3160,10 @@ async fn mixed_chain_owner_eviction_reconstructs_durable_state_with_fresh_sideca
                 .await?
                 .expect("universal, monomorphic, and leaf Stores are physically disposed");
         }
-        assert_eq!(executor.instance_load_count(&worker_id), expected_loads);
+        assert_eq!(
+            executor.instance_load_count(&worker_id.agent_id),
+            expected_loads
+        );
 
         if input == "evict(first)" {
             executor
@@ -3166,7 +3270,7 @@ async fn mixed_chain_suspends_before_leaf_and_after_effect_without_repeating_dis
     );
     let (effect_port, mut effects, effect_server) = start_probe_effect_server().await;
     let (promise_port, promise_server, mut arrivals) = start_promise_checkpoint_server().await;
-    let agent_id = agent_id!("ToolStreamingCaller", "middleware-mixed-suspension");
+    let agent_id = agent_key!("ToolStreamingCaller", "middleware-mixed-suspension");
     let worker_id = executor
         .start_agent_with(
             &caller_component.id,
@@ -3253,10 +3357,10 @@ async fn mixed_chain_suspends_before_leaf_and_after_effect_without_repeating_dis
     executor.simulated_crash(&worker_id).await?;
     executor
         .complete_promise(
-            &PromiseId {
-                agent_id: worker_id.clone(),
-                oplog_idx: before_leaf.oplog_idx,
-            },
+            &executor.context.default_environment_id,
+            &executor
+                .promise_id(&worker_id, before_leaf.oplog_idx)
+                .await?,
             vec![],
         )
         .await?;
@@ -3286,10 +3390,10 @@ async fn mixed_chain_suspends_before_leaf_and_after_effect_without_repeating_dis
     executor.simulated_crash(&worker_id).await?;
     executor
         .complete_promise(
-            &PromiseId {
-                agent_id: worker_id.clone(),
-                oplog_idx: after_leaf.oplog_idx,
-            },
+            &executor.context.default_environment_id,
+            &executor
+                .promise_id(&worker_id, after_leaf.oplog_idx)
+                .await?,
             vec![],
         )
         .await?;
@@ -3314,6 +3418,294 @@ async fn mixed_chain_suspends_before_leaf_and_after_effect_without_repeating_dis
     assert_eq!(fresh, "short(fresh)");
     effect_server.abort();
     promise_server.abort();
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("3m")]
+async fn owner_restart_and_interrupt_retire_nested_tool_stores_and_reopen_entity_admission(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    setup_probe_chain!(
+        last_unique_id,
+        deps,
+        provider,
+        caller,
+        &["streaming-universal-pass-through"],
+        context,
+        environment_state,
+        executor,
+        _provider_component,
+        caller_component,
+        _middleware_metadata,
+        _agent_type,
+        deployment,
+        agent_sockets = true
+    );
+    environment_state.set_tool_deployment(
+        context.default_environment_id,
+        caller_component.id,
+        caller_component.revision,
+        Some(deployment),
+    );
+    let (checkpoint_port, checkpoint_gate_port, checkpoint_server, mut checkpoints) =
+        start_crash_checkpoint_server().await;
+    let agent_id = agent_key!("ToolStreamingCaller", "middleware-owner-restart");
+    let worker_id = executor
+        .start_agent_with(
+            &caller_component.id,
+            agent_id.clone(),
+            HashMap::from([
+                (
+                    "CRASH_CHECKPOINT_PORT".to_string(),
+                    checkpoint_port.to_string(),
+                ),
+                (
+                    "CRASH_CHECKPOINT_GATE_PORT".to_string(),
+                    checkpoint_gate_port.to_string(),
+                ),
+            ]),
+            Vec::new(),
+        )
+        .await?;
+    let owner = worker_id.clone();
+    // The probe reports the Start of every entity Store that is destroyed, for any reason.
+    async fn next_store_disposals(
+        disposals: &mut tokio::sync::mpsc::UnboundedReceiver<OplogIndex>,
+    ) -> anyhow::Result<Vec<OplogIndex>> {
+        let mut starts = Vec::new();
+        for _ in 0..2 {
+            starts.push(
+                tokio::time::timeout(std::time::Duration::from_secs(10), disposals.recv())
+                    .await?
+                    .expect("the disposal probe stays registered"),
+            );
+        }
+        starts.sort();
+        Ok(starts)
+    }
+    let mut disposals = executor.probe_entity_store_disposal(&worker_id.agent_id);
+    let invocation = executor.invoke_and_await_agent(
+        &caller_component,
+        &agent_id,
+        "middleware_probe_once",
+        data_value!("cascade-blocked(owner-restart-29)"),
+    );
+    tokio::pin!(invocation);
+    let _original = tokio::select! {
+        result = invocation.as_mut() => panic!("middleware call settled before its leaf blocked: {result:?}"),
+        checkpoint = next_crash_checkpoint(&mut checkpoints, "cascade-blocked-leaf") => checkpoint?,
+    };
+
+    let active = executor.active_agent(&owner).await.unwrap();
+    executor.commit_oplog(&worker_id.agent_id).await?;
+    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    let middleware_starts = entity_starts(
+        &oplog,
+        PublicAgentEntityKind::ToolMiddleware,
+        "streaming-universal-pass-through",
+    );
+    let leaf_starts = entity_starts(&oplog, PublicAgentEntityKind::Tool, "middleware-probe");
+    assert_eq!(middleware_starts.len(), 1);
+    assert_eq!(leaf_starts.len(), 1);
+    let middleware_start = middleware_starts[0].oplog_index;
+    let leaf_start = leaf_starts[0].oplog_index;
+    let admitted_starts =
+        |metadata: golem_worker_executor::services::active_agents::ActiveAgentEntityMetadata| {
+            let mut starts = metadata
+                .slots
+                .iter()
+                .flat_map(|slot| {
+                    slot.invocations
+                        .iter()
+                        .map(|invocation| invocation.invocation_id.start_index())
+                })
+                .collect::<Vec<_>>();
+            starts.sort();
+            starts
+        };
+    assert!(active.entity_metadata().accepting_entities);
+    assert_eq!(
+        admitted_starts(active.entity_metadata()),
+        vec![middleware_start, leaf_start]
+    );
+
+    let crash = executor.signal_simulated_crash(&worker_id.agent_id).await?;
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while active.entity_metadata().accepting_entities {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("owner restart did not fence entity admission");
+    crash.await?;
+    assert_eq!(
+        next_store_disposals(&mut disposals).await?,
+        vec![middleware_start, leaf_start]
+    );
+
+    let replayed = tokio::select! {
+        result = invocation.as_mut() => panic!("middleware call settled before its replayed leaf blocked: {result:?}"),
+        checkpoint = next_crash_checkpoint(&mut checkpoints, "cascade-blocked-leaf") => checkpoint?,
+    };
+    assert!(
+        Arc::ptr_eq(&executor.active_agent(&owner).await.unwrap(), &active),
+        "an in-place restart keeps the active agent"
+    );
+    assert!(
+        active.entity_metadata().accepting_entities,
+        "a new primary generation must reopen entity admission after an in-place restart"
+    );
+    assert_eq!(
+        admitted_starts(active.entity_metadata()),
+        vec![middleware_start, leaf_start],
+        "the reconstructed owner claims the recorded entity Starts"
+    );
+    replayed
+        .release
+        .send(())
+        .expect("release the replayed leaf");
+    let result: String = invocation.await?.into_typed()?;
+    assert_eq!(result, "leaf(cascade-blocked(owner-restart-29))");
+    assert_eq!(
+        next_store_disposals(&mut disposals).await?,
+        vec![middleware_start, leaf_start],
+        "the completed call destroys its reconstructed Stores"
+    );
+
+    let interrupted_key = IdempotencyKey::fresh();
+    let interrupted = executor.invoke_and_await_agent_with_key(
+        &caller_component,
+        &agent_id,
+        &interrupted_key,
+        "middleware_probe_once",
+        data_value!("cascade-blocked(owner-interrupt-31)"),
+    );
+    tokio::pin!(interrupted);
+    let _blocked = tokio::select! {
+        result = interrupted.as_mut() => panic!("middleware call settled before its leaf blocked: {result:?}"),
+        checkpoint = next_crash_checkpoint(&mut checkpoints, "cascade-blocked-leaf") => checkpoint?,
+    };
+    executor.commit_oplog(&worker_id.agent_id).await?;
+    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    let interrupted_starts = vec![
+        entity_starts(
+            &oplog,
+            PublicAgentEntityKind::ToolMiddleware,
+            "streaming-universal-pass-through",
+        )[1]
+        .oplog_index,
+        entity_starts(&oplog, PublicAgentEntityKind::Tool, "middleware-probe")[1].oplog_index,
+    ];
+    assert_eq!(
+        admitted_starts(active.entity_metadata()),
+        interrupted_starts
+    );
+    executor.interrupt(&worker_id).await?;
+    let interruption = tokio::time::timeout(std::time::Duration::from_secs(30), interrupted)
+        .await?
+        .expect_err("a terminal interrupt fails the awaiting caller");
+    assert!(
+        interruption
+            .to_string()
+            .contains("Interrupted via the Golem API"),
+        "{interruption}"
+    );
+    executor
+        .wait_for_status(
+            &worker_id,
+            AgentStatus::Interrupted,
+            std::time::Duration::from_secs(10),
+        )
+        .await?;
+    assert!(
+        !active.entity_metadata().accepting_entities,
+        "an interrupted owner must not admit entities"
+    );
+    assert_eq!(
+        next_store_disposals(&mut disposals).await?,
+        interrupted_starts
+    );
+
+    executor.resume(&worker_id, false).await?;
+    let resumed = next_crash_checkpoint(&mut checkpoints, "cascade-blocked-leaf").await?;
+    // A terminal interrupt removes the retired generation's active agent, so the resumed owner
+    // admits its entities through a new one.
+    let resumed_active = executor.active_agent(&owner).await.unwrap();
+    assert!(!Arc::ptr_eq(&resumed_active, &active));
+    assert!(!active.entity_metadata().accepting_entities);
+    assert!(
+        resumed_active.entity_metadata().accepting_entities,
+        "a resumed primary generation must reopen entity admission after a terminal interrupt"
+    );
+    assert_eq!(
+        admitted_starts(resumed_active.entity_metadata()),
+        interrupted_starts,
+        "the resumed owner claims the recorded entity Starts"
+    );
+    assert_eq!(
+        next_store_disposals(&mut disposals).await?,
+        vec![middleware_start, leaf_start],
+        "resuming replays the completed call's entity bodies in new Stores"
+    );
+    resumed.release.send(()).expect("release the resumed leaf");
+    let resumed_result: String = executor
+        .invoke_and_await_agent_with_key(
+            &caller_component,
+            &agent_id,
+            &interrupted_key,
+            "middleware_probe_once",
+            data_value!("cascade-blocked(owner-interrupt-31)"),
+        )
+        .await?
+        .into_typed()?;
+    assert_eq!(resumed_result, "leaf(cascade-blocked(owner-interrupt-31))");
+    assert_eq!(
+        next_store_disposals(&mut disposals).await?,
+        interrupted_starts,
+        "the completed call destroys its reconstructed Stores"
+    );
+    assert!(
+        disposals.try_recv().is_err(),
+        "no other entity Store was created"
+    );
+
+    executor.commit_oplog(&worker_id.agent_id).await?;
+    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    let finished = oplog
+        .iter()
+        .rfind(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_)))
+        .unwrap()
+        .oplog_index;
+    let middleware_starts = entity_starts(
+        &oplog,
+        PublicAgentEntityKind::ToolMiddleware,
+        "streaming-universal-pass-through",
+    );
+    let leaf_starts = entity_starts(&oplog, PublicAgentEntityKind::Tool, "middleware-probe");
+    assert_eq!(
+        middleware_starts.len(),
+        2,
+        "replay must not admit the restarted or resumed call again"
+    );
+    assert_eq!(leaf_starts.len(), 2);
+    assert_eq!(
+        vec![middleware_starts[0].oplog_index, leaf_starts[0].oplog_index],
+        vec![middleware_start, leaf_start]
+    );
+    assert_eq!(
+        vec![middleware_starts[1].oplog_index, leaf_starts[1].oplog_index],
+        interrupted_starts
+    );
+    for start in middleware_starts.into_iter().chain(leaf_starts) {
+        assert_one_terminal_before_finished(&oplog, start.oplog_index, finished);
+    }
+    checkpoint_server.abort();
     Ok(())
 }
 
@@ -3361,7 +3753,7 @@ async fn mixed_chain_trap_cascades_through_detached_leaf_and_all_ancestor_stores
     let (checkpoint_port, checkpoint_gate_port, checkpoint_server, mut checkpoints) =
         start_crash_checkpoint_server().await;
     let (promise_port, promise_server, mut promises) = start_promise_checkpoint_server().await;
-    let agent_id = agent_id!("ToolStreamingCaller", "middleware-mixed-cascade");
+    let agent_id = agent_key!("ToolStreamingCaller", "middleware-mixed-cascade");
     let worker_id = executor
         .start_agent_with(
             &caller_component.id,
@@ -3383,8 +3775,8 @@ async fn mixed_chain_trap_cascades_through_detached_leaf_and_all_ancestor_stores
             Vec::new(),
         )
         .await?;
-    let owner = OwnedAgentId::new(context.default_environment_id, &worker_id);
-    let mut disposals = executor.probe_entity_store_disposal(&worker_id);
+    let owner = worker_id.clone();
+    let mut disposals = executor.probe_entity_store_disposal(&worker_id.agent_id);
     let invocation = executor.invoke_and_await_agent(
         &caller_component,
         &agent_id,
@@ -3399,17 +3791,15 @@ async fn mixed_chain_trap_cascades_through_detached_leaf_and_all_ancestor_stores
     let admitted = next_promise_checkpoint(&mut promises, "cascade-child-admitted").await?;
     executor
         .complete_promise(
-            &PromiseId {
-                agent_id: worker_id.clone(),
-                oplog_idx: admitted.oplog_idx,
-            },
+            &executor.context.default_environment_id,
+            &executor.promise_id(&worker_id, admitted.oplog_idx).await?,
             vec![],
         )
         .await?;
     let worker = executor.active_agent(&owner).await.unwrap().primary();
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
         loop {
-            executor.commit_oplog(&worker_id).await?;
+            executor.commit_oplog(&worker_id.agent_id).await?;
             let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
             let trapped = oplog.iter().filter_map(|entry| match &entry.entry {
                 PublicOplogEntry::End(end) if oplog.iter().any(|start|
@@ -3417,7 +3807,7 @@ async fn mixed_chain_trap_cascades_through_detached_leaf_and_all_ancestor_stores
                         && matches!(&start.entry, PublicOplogEntry::Start(p)
                             if p.function_name == "golem::entity::invoke")) => end.response.as_ref(),
                 _ => None,
-            }).any(|response| SerializableToolOperationTerminal::from_value(response.value())
+            }).any(|response| PublicToolOperationTerminal::from_value(response.value())
                 .is_ok_and(|terminal| terminal.body_execution == SerializableEntityBodyExecution::Trapped));
             if trapped
                 && worker.owner_execution().tool_operation_metadata().operations.len() == 3
@@ -3468,7 +3858,6 @@ async fn mixed_chain_trap_cascades_through_detached_leaf_and_all_ancestor_stores
     assert!(disposals.try_recv().is_err());
     if let Some(active) = executor.active_entity_metadata(&owner).await {
         assert!(active.tool_operations.operations.is_empty());
-        assert!(active.lane.holder.is_none());
         assert_eq!(active.lane.active_invocation_count, 0);
         assert!(active.slots.iter().all(|slot| slot.invocations.is_empty()));
     }
@@ -3502,7 +3891,7 @@ async fn mixed_chain_trap_cascades_through_detached_leaf_and_all_ancestor_stores
         .iter()
         .filter_map(|entry| match &entry.entry {
             PublicOplogEntry::End(end) if starts.contains(&end.start_index) => Some(
-                SerializableToolOperationTerminal::from_value(
+                PublicToolOperationTerminal::from_value(
                     end.response
                         .as_ref()
                         .expect("entity terminal response")
@@ -3615,7 +4004,7 @@ async fn partial_fanout_restart_replays_completed_child_repairs_pending_and_keep
     let (effect_port, mut effects, effect_server) = start_probe_effect_server().await;
     let (checkpoint_port, checkpoint_gate_port, checkpoint_server, mut arrivals) =
         start_crash_checkpoint_server().await;
-    let agent_id = agent_id!("ToolStreamingCaller", "middleware-partial-fanout-restart");
+    let agent_id = agent_key!("ToolStreamingCaller", "middleware-partial-fanout-restart");
     let worker_id = executor
         .start_agent_with(
             &caller_component.id,
@@ -3664,7 +4053,8 @@ async fn partial_fanout_restart_replays_completed_child_repairs_pending_and_keep
     );
     let _original_pending =
         next_crash_checkpoint(&mut arrivals, "middleware-partial-pending").await?;
-    let completed_start = wait_for_completed_entity_terminal(&executor, &worker_id).await?;
+    let completed_start =
+        wait_for_completed_entity_terminal(&executor, &worker_id.agent_id).await?;
     let before_crash = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
     assert!(
         entity_starts(
@@ -3832,7 +4222,7 @@ async fn early_return_parent_end_survives_restart_while_detached_child_is_pendin
         Some(deployment),
     );
     let (promise_port, promise_server, mut arrivals) = start_promise_checkpoint_server().await;
-    let agent_id = agent_id!("ToolStreamingCaller", "middleware-early-return-restart");
+    let agent_id = agent_key!("ToolStreamingCaller", "middleware-early-return-restart");
     let worker_id = executor
         .start_agent_with(
             &caller_component.id,
@@ -3855,7 +4245,7 @@ async fn early_return_parent_end_survives_restart_while_detached_child_is_pendin
         result = invocation.as_mut() => panic!("parent settled before detached child: {result:?}"),
         child = next_promise_checkpoint(&mut arrivals, "middleware-early-child") => child?,
     };
-    let parent_start = wait_for_completed_entity_terminal(&executor, &worker_id).await?;
+    let parent_start = wait_for_completed_entity_terminal(&executor, &worker_id.agent_id).await?;
     let before_crash = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
     assert!(
         entity_starts(
@@ -3880,10 +4270,8 @@ async fn early_return_parent_end_survives_restart_while_detached_child_is_pendin
     );
     executor
         .complete_promise(
-            &PromiseId {
-                agent_id: worker_id.clone(),
-                oplog_idx: child.oplog_idx,
-            },
+            &executor.context.default_environment_id,
+            &executor.promise_id(&worker_id, child.oplog_idx).await?,
             vec![],
         )
         .await?;
@@ -3955,7 +4343,7 @@ async fn approval_pending_blocks_dispatch_survives_restart_and_approves_once(
         Some(deployment),
     );
     let (effect_port, mut effects, effect_server) = start_probe_effect_server().await;
-    let agent_id = agent_id!("ToolStreamingCaller", "human-approval-restart");
+    let agent_id = agent_key!("ToolStreamingCaller", "human-approval-restart");
     let worker_id = executor
         .start_agent_with(
             &caller_component.id,
@@ -3990,7 +4378,8 @@ async fn approval_pending_blocks_dispatch_survives_restart_and_approves_once(
     assert_eq!(request.request.policy, "production-change");
     assert_eq!(request.request.tool_name, "middleware-probe");
     assert!(
-        ["anonymous", "oidc", "agent", "golem-user",].contains(&request.request.principal.as_str())
+        ["anonymous", "user", "account", "agent", "tool"]
+            .contains(&request.request.principal.as_str())
     );
     assert!(matches!(
         effects.try_recv(),
@@ -4026,10 +4415,10 @@ async fn approval_pending_blocks_dispatch_survives_restart_and_approves_once(
     let completion = approval.completion().await?;
     executor
         .complete_promise(
-            &PromiseId {
-                agent_id: worker_id.clone(),
-                oplog_idx: OplogIndex::from_u64(completion.oplog_idx),
-            },
+            &executor.context.default_environment_id,
+            &executor
+                .promise_id(&worker_id, OplogIndex::from_u64(completion.oplog_idx))
+                .await?,
             completion.data,
         )
         .await?;
@@ -4114,7 +4503,7 @@ async fn approval_decisions_are_authenticated_owner_bound_and_denial_never_dispa
         Some(deployment),
     );
     let (effect_port, mut effects, effect_server) = start_probe_effect_server().await;
-    let agent_id = agent_id!("ToolStreamingCaller", "human-approval-denied");
+    let agent_id = agent_key!("ToolStreamingCaller", "human-approval-denied");
     let worker_id = executor
         .start_agent_with(
             &caller_component.id,
@@ -4157,7 +4546,7 @@ async fn approval_decisions_are_authenticated_owner_bound_and_denial_never_dispa
         reqwest::StatusCode::UNAUTHORIZED
     );
     let mut wrong_owner = request.request.owner.clone();
-    wrong_owner.component_id = uuid::Uuid::from_u128(99);
+    wrong_owner.agent_id = uuid::Uuid::from_u128(99);
     assert_eq!(
         approval
             .decide(
@@ -4185,10 +4574,10 @@ async fn approval_decisions_are_authenticated_owner_bound_and_denial_never_dispa
     let completion = approval.completion().await?;
     executor
         .complete_promise(
-            &PromiseId {
-                agent_id: worker_id,
-                oplog_idx: OplogIndex::from_u64(completion.oplog_idx),
-            },
+            &executor.context.default_environment_id,
+            &executor
+                .promise_id(&worker_id, OplogIndex::from_u64(completion.oplog_idx))
+                .await?,
             completion.data,
         )
         .await?;
@@ -4271,7 +4660,7 @@ async fn approval_detach_cancel_and_owner_termination_have_distinct_terminals(
         ),
     ]);
 
-    let detached_id = agent_id!("ToolStreamingCaller", "human-approval-detached");
+    let detached_id = agent_key!("ToolStreamingCaller", "human-approval-detached");
     let detached_worker = executor
         .start_agent_with(
             &caller_component.id,
@@ -4306,16 +4695,16 @@ async fn approval_detach_cancel_and_owner_termination_have_distinct_terminals(
     let completion = approval.completion().await?;
     executor
         .complete_promise(
-            &PromiseId {
-                agent_id: detached_worker,
-                oplog_idx: OplogIndex::from_u64(completion.oplog_idx),
-            },
+            &executor.context.default_environment_id,
+            &executor
+                .promise_id(&detached_worker, OplogIndex::from_u64(completion.oplog_idx))
+                .await?,
             completion.data,
         )
         .await?;
     assert_eq!(effects.recv().await.as_deref(), Some("approval-detached"));
 
-    let cancelled_id = agent_id!("ToolStreamingCaller", "human-approval-cancelled");
+    let cancelled_id = agent_key!("ToolStreamingCaller", "human-approval-cancelled");
     let cancelled_worker = executor
         .start_agent_with(
             &caller_component.id,
@@ -4355,16 +4744,19 @@ async fn approval_detach_cancel_and_owner_termination_have_distinct_terminals(
     let completion = approval.completion().await?;
     executor
         .complete_promise(
-            &PromiseId {
-                agent_id: cancelled_worker,
-                oplog_idx: OplogIndex::from_u64(completion.oplog_idx),
-            },
+            &executor.context.default_environment_id,
+            &executor
+                .promise_id(
+                    &cancelled_worker,
+                    OplogIndex::from_u64(completion.oplog_idx),
+                )
+                .await?,
             completion.data,
         )
         .await?;
     assert!(cancelled_invocation.await.is_err());
 
-    let terminated_id = agent_id!("ToolStreamingCaller", "human-approval-terminated");
+    let terminated_id = agent_key!("ToolStreamingCaller", "human-approval-terminated");
     let terminated_worker = executor
         .start_agent_with(&caller_component.id, terminated_id.clone(), env, Vec::new())
         .await?;

@@ -27,6 +27,8 @@ pub struct AgentDefinitionAttributes {
     pub http_mount: Option<TokenStream>,
     pub snapshotting: TokenStream,
     pub snapshotting_enabled: bool,
+    pub serial: bool,
+    pub a2a: Option<ParsedA2a>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -52,12 +54,15 @@ pub fn parse_agent_definition_attributes(
         golem_rust::golem_agentic::golem::agent::common::Snapshotting::Disabled
     };
     let mut snapshotting_enabled = false;
+    let mut serial = true;
+    let mut a2a = None;
     let mut http = ParsedHttpMount {
         mount: None,
         cors: vec![],
         auth: false,
         phantom_agent: false,
-        phantom_id_binding: None,
+        agent_id_binding: None,
+        create_route: None,
         webhook_suffix: None,
         static_files: vec![],
         filesystem_bindings: vec![],
@@ -75,6 +80,8 @@ pub fn parse_agent_definition_attributes(
             http_mount: None,
             snapshotting,
             snapshotting_enabled,
+            serial,
+            a2a,
         });
     }
 
@@ -93,9 +100,11 @@ pub fn parse_agent_definition_attributes(
             {
                 Some("mode".into())
             }
-            Expr::Call(call) if matches!(&*call.func, Expr::Path(path) if path.path.is_ident("phantom_id")) => {
-                Some("phantom_id".into())
+            Expr::Path(path) if path.path.is_ident("serial") => Some("serial".into()),
+            Expr::Call(call) if matches!(&*call.func, Expr::Path(path) if path.path.is_ident("agent_id")) => {
+                Some("agent_id".into())
             }
+            _ if is_call_to(expr, "a2a") => Some("a2a".into()),
             _ => None,
         };
         if let Some(key) = key
@@ -106,6 +115,13 @@ pub fn parse_agent_definition_attributes(
                 "duplicate agent option; declare each option once",
             ));
         }
+        if is_call_to(expr, "a2a") {
+            if kind == "HttpRouter" {
+                return Err(Error::new_spanned(expr, "HTTP routers cannot declare a2a"));
+            }
+            a2a = Some(parse_a2a(expr)?);
+            continue;
+        }
         if let Expr::Path(p) = expr {
             if p.path.is_ident("ephemeral") {
                 mode = quote! { golem_rust::golem_agentic::golem::agent::common::AgentMode::Ephemeral };
@@ -115,6 +131,8 @@ pub fn parse_agent_definition_attributes(
                 mode =
                     quote! { golem_rust::golem_agentic::golem::agent::common::AgentMode::Durable };
                 agent_is_durable = true;
+                continue;
+            } else if p.path.is_ident("serial") {
                 continue;
             }
         }
@@ -168,6 +186,21 @@ pub fn parse_agent_definition_attributes(
                 }
             }
 
+            if left.path.is_ident("serial") {
+                if let Expr::Lit(ExprLit {
+                    lit: Lit::Bool(lit),
+                    ..
+                }) = &*assign.right
+                {
+                    serial = lit.value;
+                    continue;
+                }
+                return Err(Error::new_spanned(
+                    &assign.right,
+                    "serial must be a boolean literal",
+                ));
+            }
+
             if left.path.is_ident("snapshotting") {
                 if let Expr::Lit(ExprLit {
                     lit: Lit::Str(lit), ..
@@ -188,12 +221,18 @@ pub fn parse_agent_definition_attributes(
     }
 
     let has_filesystem = !http.filesystem_bindings.is_empty();
-    if http.phantom_id_binding.is_some()
-        && (!agent_is_durable || kind == "HttpRouter" || has_filesystem || http.mount.is_none())
+    if http.agent_id_binding.is_some()
+        && (!agent_is_durable || kind == "HttpRouter" || http.phantom_agent || http.mount.is_none())
     {
         return Err(Error::new(
             proc_macro2::Span::call_site(),
-            "phantom_id requires a regular durable HTTP mount without filesystem exposure",
+            "agent_id requires a regular durable HTTP mount without phantom_agent",
+        ));
+    }
+    if http.create_route.is_some() && http.agent_id_binding.is_none() {
+        return Err(Error::new(
+            proc_macro2::Span::call_site(),
+            "create_route requires agent_id",
         ));
     }
     if let Some(name) = &name
@@ -252,14 +291,16 @@ pub fn parse_agent_definition_attributes(
         })?;
         let parsed = golem_schema::http::FileMapping::compile(&mount.value(), "/mount")
             .map_err(|_| Error::new_spanned(mount, "router mount must be a literal absolute path, without captures, query, wildcard, or trailing slash"))?;
-        if !matches!(parsed, golem_schema::http::FileMapping::Exact { .. }) {
+        if !matches!(parsed, golem_schema::http::FileMapping::Exact(_)) {
             return Err(Error::new_spanned(
                 mount,
                 "router mount cannot contain a wildcard",
             ));
         }
     }
-    let filesystem_mount = has_filesystem.then(|| http.mount.clone()).flatten();
+    let filesystem_mount = (has_filesystem && http.agent_id_binding.is_none())
+        .then(|| http.mount.clone())
+        .flatten();
     let exposure_path = if kind == "HttpRouter" || has_filesystem {
         Some(compile_exposure_mount(
             http.mount.as_ref().unwrap(),
@@ -272,8 +313,12 @@ pub fn parse_agent_definition_attributes(
         let cors = http.cors;
         let auth = http.auth;
         let phantom_agent = http.phantom_agent;
-        let phantom_id_binding = match http.phantom_id_binding {
+        let agent_id_binding = match http.agent_id_binding {
             Some(binding) => quote! { Some(#binding) },
+            None => quote! { None },
+        };
+        let create_route = match http.create_route {
+            Some(path) => quote! { Some(golem_rust::agentic::get_http_create_route(#path).expect("Invalid HTTP create route")) },
             None => quote! { None },
         };
         let exposure_path = exposure_path.map(|path| quote! { mount.path_prefix = #path; });
@@ -302,7 +347,8 @@ pub fn parse_agent_definition_attributes(
                 #webhook_suffix,
             ).expect("Invalid HTTP mount configuration");
             #exposure_path
-            mount.phantom_id_binding = #phantom_id_binding;
+            mount.agent_id_binding = #agent_id_binding;
+            mount.create_route = #create_route;
             mount.static_bindings = vec![#(#static_files),*];
             mount.filesystem_bindings = vec![#(#filesystem_bindings),*];
             mount.file_response_headers = vec![#(#file_response_headers),*];
@@ -321,7 +367,232 @@ pub fn parse_agent_definition_attributes(
         http_mount: http_tokens,
         snapshotting,
         snapshotting_enabled,
+        serial,
+        a2a,
     })
+}
+
+/// The `a2a(...)` option of `#[agent_definition]`.
+pub struct ParsedA2a {
+    pub handler: syn::LitStr,
+    accepts: Vec<syn::LitStr>,
+    produces: Vec<syn::LitStr>,
+    skills: Vec<ParsedA2aSkill>,
+}
+
+struct ParsedA2aSkill {
+    id: syn::LitStr,
+    name: syn::LitStr,
+    description: Option<syn::LitStr>,
+    tags: Vec<syn::LitStr>,
+    examples: Vec<syn::LitStr>,
+}
+
+impl ParsedA2a {
+    /// The `a2a` field of the generated `AgentType`.
+    pub fn to_tokens(&self) -> TokenStream {
+        let handler = &self.handler;
+        let accepts = &self.accepts;
+        let produces = &self.produces;
+        let skills = self.skills.iter().map(|skill| {
+            let ParsedA2aSkill {
+                id,
+                name,
+                description,
+                tags,
+                examples,
+            } = skill;
+            let description = match description {
+                Some(description) => quote! { Some(#description.to_string()) },
+                None => quote! { None },
+            };
+            quote! {
+                golem_rust::golem_agentic::golem::agent::common::A2aSkill {
+                    id: #id.to_string(),
+                    name: #name.to_string(),
+                    description: #description,
+                    tags: vec![#(#tags.to_string()),*],
+                    examples: vec![#(#examples.to_string()),*],
+                }
+            }
+        });
+        quote! {
+            Some(golem_rust::golem_agentic::golem::agent::common::A2aDetails {
+                handler: #handler.to_string(),
+                accepts: vec![#(#accepts.to_string()),*],
+                produces: vec![#(#produces.to_string()),*],
+                skills: vec![#(#skills),*],
+            })
+        }
+    }
+}
+
+fn is_call_to(expr: &Expr, name: &str) -> bool {
+    matches!(expr, Expr::Call(call) if matches!(&*call.func, Expr::Path(path) if path.path.is_ident(name)))
+}
+
+/// The `key = value` arguments of `name(...)`, each key at most once.
+fn named_arguments<'a>(
+    call: &'a syn::ExprCall,
+    name: &str,
+    allowed: &[&str],
+) -> Result<Vec<(String, &'a Expr)>, Error> {
+    let mut seen = std::collections::HashSet::new();
+    let mut arguments = Vec::new();
+    for arg in &call.args {
+        let Expr::Assign(assign) = arg else {
+            return Err(Error::new_spanned(
+                arg,
+                format!("{name} takes `key = value` arguments"),
+            ));
+        };
+        let key = match &*assign.left {
+            Expr::Path(path) if path.path.get_ident().is_some() => {
+                path.path.get_ident().unwrap().to_string()
+            }
+            other => {
+                return Err(Error::new_spanned(
+                    other,
+                    format!("{name} takes `key = value` arguments"),
+                ));
+            }
+        };
+        if !allowed.contains(&key.as_str()) {
+            return Err(Error::new_spanned(
+                &assign.left,
+                format!(
+                    "unknown {name} option `{key}`; expected one of: {}",
+                    allowed.join(", ")
+                ),
+            ));
+        }
+        if !seen.insert(key.clone()) {
+            return Err(Error::new_spanned(
+                &assign.left,
+                format!("duplicate {name} option `{key}`"),
+            ));
+        }
+        arguments.push((key, &*assign.right));
+    }
+    Ok(arguments)
+}
+
+fn string_literal(expr: &Expr, what: &str) -> Result<syn::LitStr, Error> {
+    match expr {
+        Expr::Lit(ExprLit {
+            lit: Lit::Str(lit), ..
+        }) => Ok(lit.clone()),
+        other => Err(Error::new_spanned(
+            other,
+            format!("{what} must be a string literal"),
+        )),
+    }
+}
+
+fn string_literals(expr: &Expr, what: &str) -> Result<Vec<syn::LitStr>, Error> {
+    match expr {
+        Expr::Array(ExprArray { elems, .. }) => elems
+            .iter()
+            .map(|elem| string_literal(elem, what))
+            .collect(),
+        other => Err(Error::new_spanned(
+            other,
+            format!("{what} must be an array of string literals"),
+        )),
+    }
+}
+
+fn parse_a2a(expr: &Expr) -> Result<ParsedA2a, Error> {
+    let Expr::Call(call) = expr else {
+        unreachable!("parse_a2a is called on a2a(...) only")
+    };
+    let mut handler = None;
+    let mut accepts = vec![];
+    let mut produces = vec![];
+    let mut skills = vec![];
+    for (key, value) in named_arguments(call, "a2a", &["handler", "accepts", "produces", "skills"])?
+    {
+        match key.as_str() {
+            "handler" => {
+                let lit = string_literal(value, "a2a handler")?;
+                if lit.value().trim().is_empty() {
+                    return Err(Error::new_spanned(lit, "a2a handler must not be empty"));
+                }
+                handler = Some(lit);
+            }
+            "accepts" => accepts = string_literals(value, "a2a accepts")?,
+            "produces" => produces = string_literals(value, "a2a produces")?,
+            _ => skills = parse_a2a_skills(value)?,
+        }
+    }
+    let handler = handler.ok_or_else(|| {
+        Error::new_spanned(
+            call,
+            "a2a requires a handler, such as a2a(handler = \"on_message\")",
+        )
+    })?;
+    Ok(ParsedA2a {
+        handler,
+        accepts,
+        produces,
+        skills,
+    })
+}
+
+fn parse_a2a_skills(expr: &Expr) -> Result<Vec<ParsedA2aSkill>, Error> {
+    let Expr::Array(ExprArray { elems, .. }) = expr else {
+        return Err(Error::new_spanned(
+            expr,
+            "a2a skills must be an array of skill(...) entries",
+        ));
+    };
+    elems
+        .iter()
+        .map(|elem| {
+            let Expr::Call(call) = elem else {
+                return Err(Error::new_spanned(
+                    elem,
+                    "each a2a skill must be skill(id = \"...\", name = \"...\", ...)",
+                ));
+            };
+            if !is_call_to(elem, "skill") {
+                return Err(Error::new_spanned(
+                    &call.func,
+                    "each a2a skill must be skill(id = \"...\", name = \"...\", ...)",
+                ));
+            }
+            let mut id = None;
+            let mut name = None;
+            let mut description = None;
+            let mut tags = vec![];
+            let mut examples = vec![];
+            for (key, value) in named_arguments(
+                call,
+                "skill",
+                &["id", "name", "description", "tags", "examples"],
+            )? {
+                match key.as_str() {
+                    "id" => id = Some(string_literal(value, "skill id")?),
+                    "name" => name = Some(string_literal(value, "skill name")?),
+                    "description" => {
+                        description = Some(string_literal(value, "skill description")?)
+                    }
+                    "tags" => tags = string_literals(value, "skill tags")?,
+                    _ => examples = string_literals(value, "skill examples")?,
+                }
+            }
+            let required = |value: Option<syn::LitStr>, key: &str| {
+                value.ok_or_else(|| Error::new_spanned(call, format!("skill requires `{key}`")))
+            };
+            Ok(ParsedA2aSkill {
+                id: required(id, "id")?,
+                name: required(name, "name")?,
+                description,
+                tags,
+                examples,
+            })
+        })
+        .collect()
 }
 
 struct ParsedHttpMount {
@@ -329,7 +600,8 @@ struct ParsedHttpMount {
     cors: Vec<syn::LitStr>,
     auth: bool,
     phantom_agent: bool,
-    phantom_id_binding: Option<TokenStream>,
+    agent_id_binding: Option<TokenStream>,
+    create_route: Option<syn::LitStr>,
     webhook_suffix: Option<syn::LitStr>,
     static_files: Vec<TokenStream>,
     filesystem_bindings: Vec<TokenStream>,
@@ -339,31 +611,27 @@ struct ParsedHttpMount {
 
 fn parse_http_expr(expr: &Expr, out: &mut ParsedHttpMount) -> Result<(), Error> {
     if let Expr::Call(call) = expr
-        && matches!(&*call.func, Expr::Path(path) if path.path.is_ident("phantom_id"))
+        && matches!(&*call.func, Expr::Path(path) if path.path.is_ident("agent_id"))
     {
         let mut source = None;
-        let mut optional = false;
         let mut seen = std::collections::HashSet::new();
         for arg in &call.args {
             let Expr::Assign(assign) = arg else {
-                return Err(Error::new_spanned(
-                    arg,
-                    "expected path/query = name or optional = bool",
-                ));
+                return Err(Error::new_spanned(arg, "expected path/query = name"));
             };
             let Expr::Path(key) = &*assign.left else {
-                return Err(Error::new_spanned(arg, "invalid phantom_id option"));
+                return Err(Error::new_spanned(arg, "invalid agent_id option"));
             };
             let key = quote! { #key }.to_string();
             if !seen.insert(key.clone()) {
-                return Err(Error::new_spanned(arg, "duplicate phantom_id option"));
+                return Err(Error::new_spanned(arg, "duplicate agent_id option"));
             }
             match key.as_str() {
                 "path" | "query" => {
                     if source.is_some() {
                         return Err(Error::new_spanned(
                             arg,
-                            "declare exactly one phantom_id source",
+                            "declare exactly one agent_id source",
                         ));
                     }
                     let Expr::Lit(ExprLit {
@@ -376,36 +644,23 @@ fn parse_http_expr(expr: &Expr, out: &mut ParsedHttpMount) -> Result<(), Error> 
                             "selector name must be a string literal",
                         ));
                     };
-                    if name.value().is_empty() {
+                    if name.value().trim().is_empty() {
                         return Err(Error::new_spanned(name, "selector name must not be empty"));
                     }
                     source = Some((key, name.clone()));
                 }
-                "optional" => {
-                    let Expr::Lit(ExprLit {
-                        lit: Lit::Bool(value),
-                        ..
-                    }) = &*assign.right
-                    else {
-                        return Err(Error::new_spanned(
-                            arg,
-                            "optional must be a boolean literal",
-                        ));
-                    };
-                    optional = value.value;
-                }
-                _ => return Err(Error::new_spanned(arg, "unknown phantom_id option")),
+                _ => return Err(Error::new_spanned(arg, "unknown agent_id option")),
             }
         }
         let (source, name) = source
-            .ok_or_else(|| Error::new_spanned(expr, "declare exactly one phantom_id source"))?;
+            .ok_or_else(|| Error::new_spanned(expr, "declare exactly one agent_id source"))?;
         let variant = syn::Ident::new(
             if source == "path" { "Path" } else { "Query" },
             proc_macro2::Span::call_site(),
         );
-        out.phantom_id_binding = Some(quote! {
-            golem_rust::golem_agentic::golem::agent::common::PhantomIdBinding::#variant(
-                golem_rust::golem_agentic::golem::agent::common::PhantomIdBindingDetails { name: #name.to_string(), optional: #optional }
+        out.agent_id_binding = Some(quote! {
+            golem_rust::golem_agentic::golem::agent::common::AgentIdBinding::#variant(
+                golem_rust::golem_agentic::golem::agent::common::AgentIdBindingDetails { name: #name.to_string() }
             )
         });
         return Ok(());
@@ -415,6 +670,32 @@ fn parse_http_expr(expr: &Expr, out: &mut ParsedHttpMount) -> Result<(), Error> 
         && let Some(ident) = left.path.get_ident()
     {
         match ident.to_string().as_str() {
+            "create_route" => {
+                let Expr::Lit(ExprLit {
+                    lit: Lit::Str(path),
+                    ..
+                }) = &*assign.right
+                else {
+                    return Err(Error::new_spanned(
+                        &assign.right,
+                        "create_route must be a string literal",
+                    ));
+                };
+                for segment in path.value().split('/').skip(1) {
+                    if segment.contains(['{', '}'])
+                        && segment != "{agent-type}"
+                        && segment != "{agent-version}"
+                    {
+                        return Err(Error::new_spanned(
+                            path,
+                            "create_route can contain only literals and system variables",
+                        ));
+                    }
+                }
+                compile_exposure_mount(path, true)?;
+                out.create_route = Some(path.clone());
+                return Ok(());
+            }
             "static_files" => {
                 out.static_files = parse_file_mappings(&assign.right)?;
                 return Ok(());
@@ -525,7 +806,7 @@ fn parse_http_expr(expr: &Expr, out: &mut ParsedHttpMount) -> Result<(), Error> 
 
     Err(Error::new_spanned(
         expr,
-        "Unknown agent_definition parameter. Valid parameters are: name, mode, snapshotting, mount, auth, phantom_agent, cors, webhook_suffix, static_files, filesystem_bindings, file_response_headers, openapi_provider_method",
+        "Unknown agent_definition parameter. Valid parameters are: name, mode, snapshotting, mount, agent_id, create_route, auth, phantom_agent, cors, webhook_suffix, static_files, filesystem_bindings, file_response_headers, openapi_provider_method",
     ))
 }
 
@@ -561,7 +842,7 @@ fn parse_file_response_headers(expr: &Expr) -> Result<Vec<TokenStream>, Error> {
             let name = values.next().unwrap()?;
             let value = values.next().unwrap()?;
             Ok(quote! {
-                golem_rust::golem_agentic::golem::agent::common::FileResponseHeader {
+                golem_rust::golem_schema::http::wit::wire::FileResponseHeader {
                     name: #name.to_string(), value: #value.to_string(),
                 }
             })
@@ -575,6 +856,7 @@ fn compile_exposure_mount(mount: &syn::LitStr, variables: bool) -> Result<TokenS
         .strip_prefix('/')
         .ok_or_else(|| Error::new_spanned(mount, "mount must be an absolute path"))?;
     let common = quote! { golem_rust::golem_agentic::golem::agent::common };
+    let http = quote! { golem_rust::golem_schema::http::wit::wire };
     let segments = path.split('/').filter(|_| !path.is_empty()).map(|segment| {
         if variables && let Some(name) = segment.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
             if name.is_empty() || name.contains(['{', '}', '*']) {
@@ -588,14 +870,14 @@ fn compile_exposure_mount(mount: &syn::LitStr, variables: bool) -> Result<TokenS
             if let Some(system) = system {
                 return Ok(quote! { #common::PathSegment::SystemVariable(#common::SystemVariable::#system) });
             }
-            return Ok(quote! { #common::PathSegment::PathVariable(#common::PathVariable { variable_name: #name.to_string() }) });
+            return Ok(quote! { #common::PathSegment::Segment(#http::PathSegment::PathVariable(#http::PathVariable { variable_name: #name.to_string() })) });
         }
         let parsed = golem_schema::http::FileMapping::compile(&format!("/{segment}"), "/mount")
             .map_err(|_| Error::new_spanned(mount, "mount contains an unsafe or non-literal path segment"))?;
         match parsed {
-            golem_schema::http::FileMapping::Exact { public_path, .. } if public_path.len() == 1 => {
-                let segment = &public_path[0];
-                Ok(quote! { #common::PathSegment::Literal(#segment.to_string()) })
+            golem_schema::http::FileMapping::Exact(mapping) if mapping.public_path.len() == 1 => {
+                let segment = &mapping.public_path[0];
+                Ok(quote! { #common::PathSegment::Segment(#http::PathSegment::Literal(#segment.to_string())) })
             },
             _ => Err(Error::new_spanned(mount, "mount cannot contain empty segments or wildcards")),
         }
@@ -623,15 +905,15 @@ fn parse_file_mappings(expr: &Expr) -> Result<Vec<TokenStream>, Error> {
         let mapping = golem_schema::http::FileMapping::compile(&strings[0], &strings[1])
             .map_err(|error| Error::new_spanned(entry, format!("invalid file mapping ({error}); use an absolute source and canonical target, with terminal /* and /$1 for subtrees")))?;
         if !seen.insert(mapping.clone()) { return Err(Error::new_spanned(entry, "duplicate compiled source + target mapping; remove this pair")); }
-        let common = quote! { golem_rust::golem_agentic::golem::agent::common };
+        let http = quote! { golem_rust::golem_schema::http::wit::wire };
         Ok(match mapping {
-            golem_schema::http::FileMapping::Exact { public_path, file_path } => quote! {
-                #common::FileMapping::Exact(#common::ExactFileMapping {
+            golem_schema::http::FileMapping::Exact(golem_schema::http::ExactFileMapping { public_path, file_path }) => quote! {
+                #http::FileMapping::Exact(#http::ExactFileMapping {
                     public_path: vec![#(#public_path.to_string()),*], file_path: #file_path.to_string(),
                 })
             },
-            golem_schema::http::FileMapping::Subtree { public_prefix, filesystem_root } => quote! {
-                #common::FileMapping::Subtree(#common::SubtreeFileMapping {
+            golem_schema::http::FileMapping::Subtree(golem_schema::http::SubtreeFileMapping { public_prefix, filesystem_root }) => quote! {
+                #http::FileMapping::Subtree(#http::SubtreeFileMapping {
                     public_prefix: vec![#(#public_prefix.to_string()),*], filesystem_root: #filesystem_root.to_string(),
                 })
             },
@@ -702,51 +984,51 @@ mod tests {
     use test_r::test;
 
     #[test]
-    fn phantom_selector_options_and_restrictions() {
-        for (attrs, variant, optional) in [
+    fn agent_id_options_and_restrictions() {
+        for (attrs, variant) in [
             (
-                quote! { mount = "/c/{id}/{instance}", phantom_id(path = "instance") },
+                quote! { mount = "/c/{instance}", agent_id(path = "instance"), create_route = "/c" },
                 "Path",
-                false,
             ),
             (
-                quote! { mount = "/c/{id}/{instance}", phantom_id(path = "instance", optional = true) },
+                quote! { mount = "/c/{instance}", agent_id(path = "instance"), filesystem_bindings = [("/*", "/public/$1")] },
                 "Path",
-                true,
             ),
             (
-                quote! { mount = "/c/{id}", phantom_id(query = "instance") },
+                quote! { mount = "/c", agent_id(query = "instance"), create_route = "/{agent-type}/create" },
                 "Query",
-                false,
             ),
             (
-                quote! { mount = "/c/{id}", phantom_id(query = "instance", optional = true) },
+                quote! { mount = "/c", agent_id(query = "instance"), filesystem_bindings = [("/*", "/public/$1")] },
                 "Query",
-                true,
             ),
         ] {
             let parsed =
                 parse_agent_definition_attributes(attrs, AgentDefinitionKind::Regular).unwrap();
             let tokens = parsed.http_mount.unwrap().to_string();
             assert!(
-                tokens.contains(&format!("PhantomIdBinding :: {variant}")),
+                tokens.contains(&format!("AgentIdBinding :: {variant}")),
                 "{tokens}"
             );
-            assert!(
-                tokens.contains(&format!("optional : {optional}")),
-                "{tokens}"
-            );
+            assert!(!tokens.contains("optional"), "{tokens}");
+            assert!(tokens.contains("mount . agent_id_binding"), "{tokens}");
+            assert!(tokens.contains("mount . create_route"), "{tokens}");
         }
         for attrs in [
-            quote! { mount = "/c", phantom_id() },
-            quote! { mount = "/c", phantom_id(query = "") },
-            quote! { mount = "/c", phantom_id(path = "a", query = "b") },
-            quote! { mount = "/c", phantom_id(query = "a", optional = "true") },
-            quote! { mount = "/c", phantom_id(query = "a", optional = false, optional = true) },
-            quote! { mount = "/c", phantom_id(query = "a"), phantom_id(query = "b") },
-            quote! { ephemeral, mount = "/c", phantom_id(query = "a") },
-            quote! { phantom_id(query = "a") },
-            quote! { mount = "/c", filesystem_bindings = [("/*", "/public/$1")], phantom_id(query = "a") },
+            quote! { mount = "/c", agent_id() },
+            quote! { mount = "/c", agent_id(query = "") },
+            quote! { mount = "/c", agent_id(path = "a", query = "b") },
+            quote! { mount = "/c", agent_id(query = "a", optional = true) },
+            quote! { mount = "/c", agent_id(query = "a"), agent_id(query = "b") },
+            quote! { ephemeral, mount = "/c", agent_id(query = "a") },
+            quote! { agent_id(query = "a") },
+            quote! { mount = "/c", phantom_agent = true, agent_id(query = "a") },
+            quote! { mount = "/c", create_route = "/c/create" },
+            quote! { mount = "/c", agent_id(query = "a"), create_route = "/c/{a}" },
+            quote! { mount = "/c", agent_id(query = "a"), create_route = "/c/{*rest}" },
+            quote! { mount = "/c", agent_id(query = "a"), create_route = "/c?x=1" },
+            quote! { mount = "/c", agent_id(query = "a"), create_route = "c" },
+            quote! { mount = "/c", agent_id(query = "a"), create_route = 1 },
         ] {
             assert!(
                 parse_agent_definition_attributes(attrs, AgentDefinitionKind::Regular).is_err()
@@ -754,7 +1036,7 @@ mod tests {
         }
         assert!(
             parse_agent_definition_attributes(
-                quote! { ephemeral, mount = "/c", phantom_id(query = "a") },
+                quote! { ephemeral, mount = "/c", agent_id(query = "a") },
                 AgentDefinitionKind::HttpRouter
             )
             .is_err()
@@ -813,8 +1095,8 @@ mod tests {
                     .iter()
                     .map(|v| v.as_str().unwrap());
                 let target = expected[variant][target_key].as_str().unwrap();
-                let expected = quote! { golem_rust::golem_agentic::golem::agent::common::FileMapping::#variant_ident(
-                    golem_rust::golem_agentic::golem::agent::common::#record_ident {
+                let expected = quote! { golem_rust::golem_schema::http::wit::wire::FileMapping::#variant_ident(
+                    golem_rust::golem_schema::http::wit::wire::#record_ident {
                         #segments_ident: vec![#(#segments.to_string()),*], #target_ident: #target.to_string(),
                     }
                 ) };
@@ -865,6 +1147,42 @@ mod tests {
         let compiled = compile_exposure_mount(&mount, true).unwrap().to_string();
         assert!(compiled.contains("\"files\""));
         assert!(!compiled.contains("%66"));
+    }
+
+    #[test]
+    fn agents_are_serial_unless_they_opt_out() {
+        for attrs in [
+            quote! {},
+            quote! { durable },
+            quote! { serial },
+            quote! { serial = true },
+            quote! { ephemeral, serial },
+        ] {
+            let parsed =
+                parse_agent_definition_attributes(attrs.clone(), AgentDefinitionKind::Regular)
+                    .unwrap_or_else(|error| panic!("{attrs}: {error}"));
+            assert!(parsed.serial, "{attrs}");
+        }
+        for attrs in [
+            quote! { serial = false },
+            quote! { ephemeral, serial = false },
+        ] {
+            let parsed =
+                parse_agent_definition_attributes(attrs.clone(), AgentDefinitionKind::Regular)
+                    .unwrap_or_else(|error| panic!("{attrs}: {error}"));
+            assert!(!parsed.serial, "{attrs}");
+        }
+        for attrs in [
+            quote! { serial = "true" },
+            quote! { serial = false, serial = true },
+            quote! { serial, serial = true },
+        ] {
+            assert!(
+                parse_agent_definition_attributes(attrs.clone(), AgentDefinitionKind::Regular)
+                    .is_err(),
+                "{attrs}"
+            );
+        }
     }
 
     #[test]

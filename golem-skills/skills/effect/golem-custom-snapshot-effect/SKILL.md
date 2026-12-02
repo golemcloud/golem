@@ -96,8 +96,8 @@ recovery scenario must produce a snapshot after every successful invocation.
 - Automatic snapshot state is private JSON rather than public WIT. JSON-representable schemas such
   as `Schema.Record(Schema.String, ValueSchema)`, including nested arrays and optional fields, are
   supported even though open-ended records cannot be constructor or method schemas.
-- Constructor parameters remain the durable agent identity; include them in snapshot state only
-  if the methods also need them as mutable persisted data.
+- Restoration receives the constructor parameters from the host, as initialization does; include
+  them in snapshot state only if the methods also need them as mutable persisted data.
 - Preserve the snapshot definition and implementation snapshot strategy when changing methods in a
   later component revision.
 
@@ -131,8 +131,9 @@ does not hold the files that the agent wrote.
   start uses an older restore point or replays the full oplog, which writes the files again
   without data loss. A snapshot-based manual update fails with `UPDATE_NEEDS_FILESYSTEM_SNAPSHOTS`.
 
-Filesystem snapshots are off by default on standalone executors and on local servers, except
-`golem server run` on macOS. See
+The native macOS local server enables filesystem snapshots by default. Standalone executors and
+other local-server platforms disable them by default. Set `filesystem_snapshots.enabled = true`
+to enable them there. See
 [Agent files and snapshots](https://learn.golem.cloud/next/develop/snapshotting#agent-files-and-snapshots).
 
 ## Evolve the State Schema

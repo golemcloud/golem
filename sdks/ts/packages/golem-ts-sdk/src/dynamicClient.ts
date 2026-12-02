@@ -2,15 +2,16 @@
 //
 // Licensed under the Golem Source License v1.1
 
+import { getAgentTypeByAgentId, type Datetime } from 'golem:agent/host@2.0.0';
+import type { InvocationMetadata } from './invocationId';
 import {
-  type CancelableScheduledInvocationReceipt,
-  type Datetime,
-  type InvocationMetadata,
-} from 'golem:agent/host@2.0.0';
-import { resolveRemoteAgentFallibly, type RemoteAgentHandle } from './bridge/agent';
+  getRemoteAgentById,
+  RemoteCallError,
+  type Invocation,
+  type RemoteAgentHandle,
+} from './bridge/agent';
 import { type SchemaValue } from './internal/schema-model';
-import { decodeAgentId } from './internal/agentIdentity';
-import type { ParsedAgentId } from './agentId';
+import { AgentId } from './agentId';
 import type { ScopeCard } from './host/permissions';
 
 export interface DynamicInvocation<T> {
@@ -19,7 +20,7 @@ export interface DynamicInvocation<T> {
 }
 
 export interface DynamicAgentClientSurface {
-  readonly agentId: ParsedAgentId;
+  readonly agentId: AgentId;
   method(name: string): DynamicAgentMethodSurface;
 }
 
@@ -31,18 +32,42 @@ export interface DynamicAgentMethodSurface {
     signal?: AbortSignal,
     scopeCard?: ScopeCard,
   ): Promise<DynamicInvocation<SchemaValue>>;
-  triggerValue(input: SchemaValue): InvocationMetadata;
-  scheduleValue(at: Datetime, input: SchemaValue): CancelableScheduledInvocationReceipt;
+  /**
+   * Triggers the method without awaiting its result, and resolves to the invocation's handle
+   * once the target has durably accepted it. Never sends a scope card.
+   */
+  triggerValue(input: SchemaValue): Promise<Invocation<SchemaValue | undefined>>;
+  /**
+   * Schedules the method for `at`, and resolves to the invocation's handle once the target has
+   * durably accepted it. Never sends a scope card.
+   */
+  scheduleValue(at: Datetime, input: SchemaValue): Promise<Invocation<SchemaValue | undefined>>;
 }
 
+/** Invokes an existing durable agent with schema values and no typed client definition. */
 export class DynamicAgentClient implements DynamicAgentClientSurface {
-  readonly agentId: ParsedAgentId;
-  private readonly remote: RemoteAgentHandle;
+  private constructor(
+    readonly agentId: AgentId,
+    private readonly remote: RemoteAgentHandle,
+  ) {}
 
-  constructor(agentId: ParsedAgentId) {
-    this.agentId = agentId;
-    const [typeName, constructorValue, phantomId] = decodeAgentId(agentId.value);
-    this.remote = resolveRemoteAgentFallibly(typeName, constructorValue, phantomId);
+  /**
+   * Connects to the existing agent with this ID; its type comes from the ID's type tag. Never
+   * creates the agent: an ID whose tag names no deployed agent type, or an unknown agent, throws
+   * a `not-found` {@link RemoteCallError}.
+   */
+  static getById(agentId: AgentId): DynamicAgentClient {
+    const registered = getAgentTypeByAgentId(AgentId.toWit(agentId));
+    if (registered === undefined) {
+      throw new RemoteCallError(`Failed to connect to remote agent ${agentId.toString()}`, {
+        tag: 'not-found',
+        details: `no deployed agent type has the type tag of agent ${agentId.toString()}`,
+      });
+    }
+    return new DynamicAgentClient(
+      agentId,
+      getRemoteAgentById(registered.agentType.typeName, agentId),
+    );
   }
 
   method(name: string): DynamicAgentMethod {
@@ -64,11 +89,11 @@ export class DynamicAgentMethod implements DynamicAgentMethodSurface {
     return this.remote.invokeAndAwaitWithMetadata(this.name, input, signal, scopeCard);
   }
 
-  triggerValue(input: SchemaValue): InvocationMetadata {
-    return this.remote.invokeWithMetadata(this.name, input);
+  triggerValue(input: SchemaValue): Promise<Invocation<SchemaValue | undefined>> {
+    return this.remote.trigger(this.name, input);
   }
 
-  scheduleValue(at: Datetime, input: SchemaValue): CancelableScheduledInvocationReceipt {
-    return this.remote.scheduleCancelableWithMetadata(at, this.name, input);
+  scheduleValue(at: Datetime, input: SchemaValue): Promise<Invocation<SchemaValue | undefined>> {
+    return this.remote.schedule(at, this.name, input);
   }
 }

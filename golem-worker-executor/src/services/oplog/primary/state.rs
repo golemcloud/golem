@@ -34,8 +34,6 @@ impl PrimaryOplogState {
             let environment_id = self.owned_agent_id.environment_id();
             let agent_id = self.owned_agent_id.agent_id();
             let agent_mode = self.agent_mode;
-            let account_id = self.account_id.to_string();
-            let environment_id_label = environment_id.to_string();
 
             let upload = async move {
                 blob_storage
@@ -51,12 +49,7 @@ impl PrimaryOplogState {
                     )
                     .await
                     .map_err(|e| format!("Failed uploading oplog data to the blob store {e}"))?;
-                record_storage_bytes_written(
-                    STORAGE_TYPE_OPLOG,
-                    &account_id,
-                    &environment_id_label,
-                    data_len,
-                );
+                record_storage_bytes_written(STORAGE_TYPE_OPLOG, data_len);
                 Ok::<(), String>(())
             };
 
@@ -175,18 +168,8 @@ impl PrimaryOplogState {
             return Err(error);
         }
 
-        record_storage_bytes_written(
-            STORAGE_TYPE_OPLOG,
-            &self.account_id_label,
-            &self.environment_id_label,
-            bytes_written,
-        );
-        record_storage_objects_written(
-            STORAGE_TYPE_OPLOG,
-            &self.account_id_label,
-            &self.environment_id_label,
-            entry_count,
-        );
+        record_storage_bytes_written(STORAGE_TYPE_OPLOG, bytes_written);
+        record_storage_objects_written(STORAGE_TYPE_OPLOG, entry_count);
 
         self.last_committed_idx = last_idx;
         Ok(BTreeMap::from_iter(
@@ -259,6 +242,14 @@ impl PrimaryOplogState {
     pub(super) fn push(&mut self, entry: OplogEntry) -> OplogIndex {
         let is_hint = entry.is_hint();
         let next_index = self.last_oplog_idx.next();
+        debug_assert!(
+            entry
+                .entity_parent_start_index()
+                .is_none_or(|body| body < next_index),
+            "the entry appended at {next_index} is attributed to the entity body started at {:?}, \
+             which is not recorded before it",
+            entry.entity_parent_start_index()
+        );
         self.durable_stream_sessions.apply_entry(next_index, &entry);
         self.buffer.push_back(entry);
         self.last_oplog_idx = next_index;
@@ -303,8 +294,11 @@ impl PrimaryOplogState {
         &mut self,
         previously_committed_through: OplogIndex,
         mut newly_committed: BTreeMap<OplogIndex, OplogEntry>,
-    ) -> BTreeMap<OplogIndex, OplogEntry> {
+    ) -> Result<BTreeMap<OplogIndex, OplogEntry>, OplogError> {
         let committed_through = self.last_committed_idx;
+        let unreadable = |error| {
+            OplogError::Unreadable(UnreadableOplog::new(&self.owned_agent_id.agent_id, error))
+        };
         let mut retained: BTreeMap<_, _> = std::mem::take(&mut self.retained_auto_commits)
             .into_iter()
             .flatten()
@@ -315,16 +309,20 @@ impl PrimaryOplogState {
         let mut entries = if self.last_reported_commit_idx < read_through {
             let start = self.last_reported_commit_idx.next();
             let count = u64::from(read_through) - u64::from(self.last_reported_commit_idx);
-            let entries = self.reader().read_source(start, count).await;
+            let entries = self
+                .reader()
+                .read_source(start, count)
+                .await
+                .map_err(unreadable)?;
             exact_from_source(OplogReadSource::Primary, start, count, entries)
-                .unwrap_or_else(|error| panic!("Oplog read failed: {error}"))
+                .map_err(unreadable)?
         } else {
             BTreeMap::new()
         };
         entries.append(&mut retained);
         entries.append(&mut newly_committed);
         self.last_reported_commit_idx = committed_through;
-        entries
+        Ok(entries)
     }
 
     /// Trims the entries an archive transfer has copied, asserting the epoch this oplog was opened

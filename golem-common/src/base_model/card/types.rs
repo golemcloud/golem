@@ -17,9 +17,9 @@ use crate::base_model::account::AccountId;
 use crate::base_model::agent::AgentTypeName;
 use crate::base_model::component::{ComponentId, ComponentRevision};
 use crate::base_model::environment::EnvironmentId;
-use crate::base_model::{AgentId, IdempotencyKey, OplogIndex};
+use crate::base_model::{AgentId, InvocationId, OplogIndex};
 use crate::{declare_revision, declare_structs, declare_unions, newtype_uuid};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use uuid::Uuid;
 
 newtype_uuid!(CardId, wit_name: "card-id", wit_owner: "golem:core@2.0.0/types");
@@ -98,12 +98,19 @@ declare_structs! {
     pub struct CardManagedByRuntimeDerived {
         pub environment_id: EnvironmentId,
         pub agent_id: AgentId,
-        pub invocation_key: IdempotencyKey,
+        pub invocation_key: InvocationId,
         pub oplog_index: OplogIndex,
     }
+}
 
-    #[derive(Eq)]
-    #[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
+crate::declare_datetime_struct! {
+    crate::base_model::card::types::Card,
+    [
+        #[derive(Eq)]
+        #[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
+    ],
+    [],
+    [],
     pub struct Card {
         pub card_id: CardId,
         pub parent_ids: Vec<CardId>,
@@ -115,14 +122,21 @@ declare_structs! {
         pub upper_positive: Vec<PermissionPattern>,
         #[serde(deserialize_with = "super::parsing::deserialize_permission_grants")]
         pub upper_negative: Vec<PermissionPattern>,
-        pub created_at: DateTime<Utc>,
-        pub expires_at: Option<DateTime<Utc>>,
+        pub created_at: Timestamp => crate::model::poem::datetime::OpenApiTimestamp,
+        pub expires_at: Option<Timestamp> => Option<crate::model::poem::datetime::OpenApiTimestamp>,
         pub system_card: bool,
         pub managed_by: Option<CardManagedBy>,
     }
+}
 
-    #[derive(Eq)]
-    #[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
+crate::declare_datetime_struct! {
+    crate::base_model::card::types::ScopeCard,
+    [
+        #[derive(Eq)]
+        #[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
+    ],
+    [],
+    [],
     pub struct ScopeCard {
         pub scope_card_id: CardId,
         pub root_card_ids: Vec<CardId>,
@@ -135,11 +149,18 @@ declare_structs! {
         #[serde(deserialize_with = "super::parsing::deserialize_permission_grants")]
         pub upper_negative: Vec<PermissionPattern>,
         /// The earliest expiry of the root cards; the scope card stops authorizing then.
-        pub expires_at: Option<DateTime<Utc>>,
+        pub expires_at: Option<Timestamp> => Option<crate::model::poem::datetime::OpenApiTimestamp>,
     }
+}
 
-    #[derive(Eq)]
-    #[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
+crate::declare_datetime_struct! {
+    crate::base_model::card::types::PolymorphicCard,
+    [
+        #[derive(Eq)]
+        #[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
+    ],
+    [],
+    [],
     pub struct PolymorphicCard {
         pub card_id: CardId,
         pub parent_ids: Vec<CardId>,
@@ -151,10 +172,12 @@ declare_structs! {
         pub upper_positive: Vec<PolymorphicPermissionPattern>,
         #[serde(deserialize_with = "super::parsing::deserialize_polymorphic_permission_grants")]
         pub upper_negative: Vec<PolymorphicPermissionPattern>,
-        pub created_at: DateTime<Utc>,
-        pub expires_at: Option<DateTime<Utc>>,
+        pub created_at: Timestamp => crate::model::poem::datetime::OpenApiTimestamp,
+        pub expires_at: Option<Timestamp> => Option<crate::model::poem::datetime::OpenApiTimestamp>,
         pub system_card: bool,
     }
+}
+declare_structs! {
 
     #[derive(Eq)]
     #[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
@@ -174,8 +197,10 @@ declare_structs! {
     #[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
     #[cfg_attr(feature = "full", desert(evolution()))]
     pub struct AgentCardHolder {
+        pub environment_id: EnvironmentId,
         pub agent_id: AgentId,
     }
+
 }
 
 declare_unions! {
@@ -209,12 +234,12 @@ declare_unions! {
 pub type PublicCardHolder = CardHolder;
 
 impl CardHolder {
-    const WALLET_ID_ENCODING_DOMAIN: &'static [u8] = b"golem:permissions:wallet-id:v1\0";
+    const WALLET_ID_ENCODING_DOMAIN: &'static [u8] = b"golem:permissions:wallet-id:v2\0";
 
     /// Encodes the wallet owner using the stable, versioned wallet identity format.
     ///
-    /// UUIDs use RFC 4122 network byte order. Agent IDs encode the component UUID
-    /// followed by the big-endian byte length and UTF-8 bytes of the agent name.
+    /// UUIDs use RFC 4122 network byte order. An agent holder is its environment UUID
+    /// followed by its agent UUID.
     pub fn canonical_wallet_id_bytes(&self) -> Vec<u8> {
         let mut bytes = Vec::from(Self::WALLET_ID_ENCODING_DOMAIN);
         match self {
@@ -228,12 +253,8 @@ impl CardHolder {
             }
             Self::Agent(holder) => {
                 bytes.push(2);
-                bytes.extend_from_slice(holder.agent_id.component_id.0.as_bytes());
-                let agent_id = holder.agent_id.agent_id.as_bytes();
-                let length = u64::try_from(agent_id.len())
-                    .expect("agent ID byte length does not fit into u64");
-                bytes.extend_from_slice(&length.to_be_bytes());
-                bytes.extend_from_slice(agent_id);
+                bytes.extend_from_slice(holder.environment_id.0.as_bytes());
+                bytes.extend_from_slice(holder.agent_id.as_uuid().as_bytes());
             }
         }
         bytes
@@ -271,14 +292,14 @@ impl StoredCard {
         }
     }
 
-    pub fn expires_at(&self) -> Option<DateTime<Utc>> {
+    pub fn expires_at(&self) -> Option<Timestamp> {
         match self {
             Self::Concrete(card) => card.expires_at,
             Self::Polymorphic(card) => card.expires_at,
         }
     }
 
-    pub fn created_at(&self) -> DateTime<Utc> {
+    pub fn created_at(&self) -> Timestamp {
         match self {
             Self::Concrete(card) => card.created_at,
             Self::Polymorphic(card) => card.created_at,

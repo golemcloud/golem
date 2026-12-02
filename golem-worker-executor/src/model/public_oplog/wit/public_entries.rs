@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use golem_common::model::oplog::public_oplog_entry::AgentInvocationReturnedParams;
 
 fn encode_tool_error(error: SerializableToolError) -> Result<wire::ToolError, String> {
     Ok(match error {
@@ -59,6 +60,7 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
     Create { record CreateParams => CreateParameters {
         timestamp: timestamp.into(),
         agent_id: agent_id.into(),
+        agent_type_name: agent_type_name.map(|name| name.0),
         owner_kind: match owner_kind {
             golem_common::model::agent::OwnerKind::ComponentAgent => {
                 oplog::OwnerKind::ComponentAgent
@@ -68,6 +70,9 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
             }
             golem_common::model::agent::OwnerKind::OplogProcessor => {
                 oplog::OwnerKind::OplogProcessor
+            }
+            golem_common::model::agent::OwnerKind::StandaloneTool => {
+                oplog::OwnerKind::StandaloneTool
             }
         },
         agent_mode: match agent_mode {
@@ -94,8 +99,14 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
             })
         })
         .collect::<Result<Vec<_>, String>>()?,
-        original_phantom_id: original_phantom_id.map(|id| id.into()),
         instance_id: instance_id.into(),
+        never_live: never_live,
+        standalone_tool: standalone_tool.map(|tool| oplog::StandaloneToolInvocation {
+            tool_name: tool.tool_name.to_string(),
+            command_path: tool.command_path,
+            invocation_id: tool.invocation_id.0.into(),
+            caller: public_caller_to_wit(tool.caller),
+        }),
     } }
     Start { record StartParams => StartParameters {
         timestamp: timestamp.into(),
@@ -127,12 +138,31 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
         invocation: invocation.try_into()?,
         wallet_pin: public_invocation_wallet_pin_to_wit(wallet_pin),
     } }
+    AgentInvocationReturned { record AgentInvocationReturnedParams => AgentInvocationReturnedParameters {
+        timestamp: timestamp.into(),
+        invocation_id: invocation_id.0.into(),
+        result: encode_public_typed_schema_value(result)?,
+        method_name: method_name,
+        component_revision: component_revision.get(),
+    } }
     AgentInvocationFinished { record AgentInvocationFinishedParams => AgentInvocationFinishedParameters {
         timestamp: timestamp.into(),
+        invocation_id: invocation_id.0.into(),
         result: result.try_into()?,
         method_name: method_name,
         consumed_fuel: consumed_fuel,
         component_revision: component_revision.get(),
+    } }
+    AgentInvocationFailed { record AgentInvocationFailedParams => AgentInvocationFailedParameters {
+        timestamp: timestamp.into(),
+        invocation_id: invocation_id.0.into(),
+        error: error,
+        start_index: start_index.into(),
+    } }
+    AgentInvocationSettled { record AgentInvocationSettledParams => AgentInvocationSettledParameters {
+        timestamp: timestamp.into(),
+        invocation_id: invocation_id.0.into(),
+        consumed_fuel: consumed_fuel,
     } }
     Suspend { override (PublicOplogEntry::Suspend(SuspendParams { timestamp })) => Ok({
                     Self::Suspend(timestamp.into())
@@ -140,23 +170,19 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
     Error { record ErrorParams => ErrorParameters {
         timestamp: timestamp.into(),
         kind: kind.into(),
+        invocation_id: invocation_id.map(|id| id.0.into()),
         error: error.to_string(),
         retry_from: retry_from.into(),
         retry_policy_state: retry_policy_state.map(|s| {
             let internal: golem_common::model::RetryPolicyState = s.into();
             internal.into()
         }),
+        retry_at: retry_at.map(Into::into),
+        retrying_start_index: retrying_start_index.map(Into::into),
     } }
     RecoverySucceeded { override (PublicOplogEntry::RecoverySucceeded(RecoverySucceededParams { timestamp })) => Ok({
                     Self::RecoverySucceeded(timestamp.into())
                 }) }
-    Jump { record JumpParams => JumpParameters {
-        timestamp: timestamp.into(),
-        jump: oplog::OplogRegion {
-            start: jump.start.into(),
-            end: jump.end.into(),
-        },
-    } }
     Interrupted { override (PublicOplogEntry::Interrupted(InterruptedParams { timestamp })) => Ok({
                     Self::Interrupted(timestamp.into())
                 }) }
@@ -171,6 +197,7 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
         target_revision: target_revision.into(),
         description: description.into(),
         update_attempt_index: update_attempt_index.into(),
+        requester: public_caller_to_wit(requester),
     } }
     SuccessfulUpdate { record SuccessfulUpdateParams => SuccessfulUpdateParameters {
         timestamp: timestamp.into(),
@@ -185,6 +212,7 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
                 snapshot_index: details.snapshot_index.into(),
             }
         }),
+        bootstrap: bootstrap.map(oplog_region_to_wit),
     } }
     FailedUpdate { record FailedUpdateParams => FailedUpdateParameters {
         timestamp: timestamp.into(),
@@ -199,10 +227,18 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
                 snapshot_index: details.snapshot_index.into(),
             }
         }),
+        failure_class: update_failure_class_to_wit(failure_class),
+        divergence: divergence
+            .map(|divergence| replay_divergence_to_wit(*divergence))
+            .transpose()?,
     } }
     GrowMemory { record GrowMemoryParams => GrowMemoryParameters {
         timestamp: timestamp.into(),
         delta: delta,
+    } }
+    MemorySizeReconciled { record MemorySizeReconciledParams => MemorySizeReconciledParameters {
+        timestamp: timestamp.into(),
+        bytes: bytes,
     } }
     CreateResource { record CreateResourceParams => CreateResourceParameters {
         timestamp: timestamp.into(),
@@ -246,7 +282,7 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
     } }
     CancelPendingInvocation { record CancelPendingInvocationParams => CancelPendingInvocationParameters {
         timestamp: timestamp.into(),
-        idempotency_key: idempotency_key.to_string(),
+        invocation_id: invocation_id.0.into(),
     } }
     BeginRemoteTransaction { record BeginRemoteTransactionParams => BeginRemoteTransactionParameters {
         timestamp: timestamp.into(),
@@ -272,6 +308,7 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
                     timestamp,
                     data,
                     filesystem_snapshot,
+                    bootstrap,
                 })) => Ok({
                     let (snapshot_bytes, mime_type) = match data {
                         PublicSnapshotData::Raw(RawSnapshotData { data, mime_type }) => {
@@ -290,26 +327,30 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
                             mime_type,
                         },
                         filesystem_snapshot,
+                        bootstrap: bootstrap.map(oplog_region_to_wit),
                     })
                 }) }
     OplogProcessorCheckpoint { record OplogProcessorCheckpointParams => OplogProcessorCheckpointParameters {
         timestamp: timestamp.into(),
         plugin: plugin.into(),
+        source_component_revision: source_component_revision.into(),
         target_agent_id: target_agent_id.into(),
         confirmed_up_to: confirmed_up_to.into(),
         sending_up_to: sending_up_to.into(),
         last_batch_start: last_batch_start.into(),
     } }
-    SetRetryPolicy { override (PublicOplogEntry::SetRetryPolicy(SetRetryPolicyParams { timestamp, policy })) => Ok({
+    SetRetryPolicy { override (PublicOplogEntry::SetRetryPolicy(SetRetryPolicyParams { timestamp, invocation_id, policy })) => Ok({
                     let named: golem_common::model::retry_policy::NamedRetryPolicy = policy.into();
                     let wit_named: golem_common::schema::agent::bindings::golem::api::retry::NamedRetryPolicy = named.into();
                     Self::SetRetryPolicy(oplog::SetRetryPolicyParameters {
                         timestamp: timestamp.into(),
+                        invocation_id: invocation_id.map(durable_invocation_id_to_wit),
                         policy: wit_named,
                     })
                 }) }
     RemoveRetryPolicy { record RemoveRetryPolicyParams => RemoveRetryPolicyParameters {
         timestamp: timestamp.into(),
+        invocation_id: invocation_id.map(durable_invocation_id_to_wit),
         name: name,
     } }
     CardEventQueued { record CardEventQueuedParams => CardEventQueuedParameters {
@@ -383,11 +424,7 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
         timestamp: timestamp.into(),
         record: encode_public_typed_schema_value(record)?,
     } }
-    StreamEnd { record StreamEndParams => DurableStreamRecordParameters {
-        timestamp: timestamp.into(),
-        record: encode_public_typed_schema_value(record)?,
-    } }
-    StreamCancel { record StreamCancelParams => DurableStreamRecordParameters {
+    StreamTerminal { record StreamTerminalParams => DurableStreamRecordParameters {
         timestamp: timestamp.into(),
         record: encode_public_typed_schema_value(record)?,
     } }
@@ -403,6 +440,11 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
         timestamp: timestamp.into(),
         start_index: start_index.into(),
     } }
+    FilesystemOrderingPoint { record FilesystemOrderingPointParams => FilesystemOrderingPointParameters {
+        timestamp: timestamp.into(),
+        anchor: anchor.into(),
+        point: point,
+    } }
     SnapshotConfirmed { record SnapshotConfirmedParams => SnapshotConfirmedParameters {
         timestamp: timestamp.into(),
         filesystem_snapshot: filesystem_snapshot,
@@ -412,7 +454,71 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
         resource_start_index: resource_start_index.map(Into::into),
         span_finished: public_span_finished_to_wit(span_finished),
     } }
+    SecretStandInCreated { record SecretStandInCreatedParams => SecretStandInCreatedParameters {
+        timestamp: timestamp.into(),
+        secret: secret,
+    } }
 });
+
+/// The WIT form of a public caller. The WIT user record has no claims, so a guest never gets them,
+/// whatever the public caller holds.
+pub(super) fn public_caller_to_wit(caller: PublicCaller) -> oplog::PublicCaller {
+    oplog::PublicCaller {
+        original: public_principal_to_wit(caller.original),
+        immediate: public_principal_to_wit(caller.immediate),
+        tokens: caller
+            .tokens
+            .into_iter()
+            .map(|token| oplog::PublicTokenProvenance {
+                id: token.id.into(),
+                maker: token.maker.map(public_pair_to_wit),
+            })
+            .collect(),
+    }
+}
+
+fn public_pair_to_wit(pair: Pair) -> oplog::PublicPrincipalRef {
+    oplog::PublicPrincipalRef {
+        issuer: pair.issuer,
+        subject: pair.subject,
+    }
+}
+
+fn public_principal_to_wit(principal: PublicPrincipal) -> oplog::PublicPrincipal {
+    match principal {
+        PublicPrincipal::User(user) => oplog::PublicPrincipal::User(oplog::PublicUserPrincipal {
+            pair: public_pair_to_wit(user.pair),
+            authenticated_at: user.authenticated_at.into(),
+        }),
+        PublicPrincipal::Account(account) => {
+            oplog::PublicPrincipal::Account(oplog::PublicAccountPrincipal {
+                pair: public_pair_to_wit(account.pair),
+                account_id: account.account_id.into(),
+                authentication: match account.authentication {
+                    AccountAuthentication::ApiToken => oplog::PublicAccountAuthentication::ApiToken,
+                    AccountAuthentication::BootstrapToken => {
+                        oplog::PublicAccountAuthentication::BootstrapToken
+                    }
+                    AccountAuthentication::SignIn => oplog::PublicAccountAuthentication::SignIn,
+                },
+            })
+        }
+        PublicPrincipal::Agent(agent) => {
+            oplog::PublicPrincipal::Agent(oplog::PublicAgentPrincipal {
+                pair: public_pair_to_wit(agent.pair),
+                agent_id: agent.agent_id.into(),
+                agent_type: agent.agent_type,
+                environment_id: agent.environment_id.into(),
+            })
+        }
+        PublicPrincipal::Tool(tool) => oplog::PublicPrincipal::Tool(oplog::PublicToolPrincipal {
+            pair: public_pair_to_wit(tool.pair),
+            environment_id: tool.environment_id.into(),
+            tool_name: tool.tool_name,
+        }),
+        PublicPrincipal::Anonymous(_) => oplog::PublicPrincipal::Anonymous,
+    }
+}
 
 impl TryFrom<PublicAgentInvocation> for oplog::AgentInvocation {
     type Error = String;
@@ -421,7 +527,7 @@ impl TryFrom<PublicAgentInvocation> for oplog::AgentInvocation {
         Ok(match value {
             PublicAgentInvocation::AgentInitialization(params) => {
                 Self::AgentInitialization(oplog::AgentInitializationParameters {
-                    idempotency_key: params.idempotency_key.value,
+                    invocation_id: params.invocation_id.0.into(),
                     constructor_parameters: encode_public_typed_schema_value(
                         params.constructor_parameters,
                     )?,
@@ -432,11 +538,12 @@ impl TryFrom<PublicAgentInvocation> for oplog::AgentInvocation {
                         .into_iter()
                         .map(|inner| inner.into_iter().map(|span| span.into()).collect())
                         .collect(),
+                    caller: public_caller_to_wit(params.caller),
                 })
             }
             PublicAgentInvocation::AgentMethodInvocation(params) => {
                 Self::AgentMethodInvocation(oplog::AgentMethodInvocationParameters {
-                    idempotency_key: params.idempotency_key.value,
+                    invocation_id: params.invocation_id.0.into(),
                     method_name: params.method_name,
                     function_input: encode_public_typed_schema_value(params.function_input)?,
                     trace_id: params.trace_id.to_string(),
@@ -446,11 +553,12 @@ impl TryFrom<PublicAgentInvocation> for oplog::AgentInvocation {
                         .into_iter()
                         .map(|inner| inner.into_iter().map(|span| span.into()).collect())
                         .collect(),
+                    caller: public_caller_to_wit(params.caller),
                 })
             }
             PublicAgentInvocation::ExternalTool(params) => {
                 Self::ExternalTool(oplog::ExternalToolInvocationParameters {
-                    idempotency_key: params.idempotency_key.value,
+                    invocation_id: params.invocation_id.0.into(),
                     tool_name: params.tool_name,
                     command_path: params.command_path,
                     input: encode_public_typed_schema_value(params.input)?,
@@ -461,9 +569,14 @@ impl TryFrom<PublicAgentInvocation> for oplog::AgentInvocation {
                         .into_iter()
                         .map(|inner| inner.into_iter().map(|span| span.into()).collect())
                         .collect(),
+                    caller: public_caller_to_wit(params.caller),
                 })
             }
-            PublicAgentInvocation::SaveSnapshot(_) => Self::SaveSnapshot,
+            PublicAgentInvocation::SaveSnapshot(params) => {
+                Self::SaveSnapshot(oplog::SaveSnapshotParameters {
+                    caller: public_caller_to_wit(params.caller),
+                })
+            }
             PublicAgentInvocation::LoadSnapshot(params) => {
                 let (data, mime_type) = match params.snapshot {
                     PublicSnapshotData::Raw(RawSnapshotData { data, mime_type }) => {
@@ -477,18 +590,22 @@ impl TryFrom<PublicAgentInvocation> for oplog::AgentInvocation {
                 };
                 Self::LoadSnapshot(oplog::LoadSnapshotParameters {
                     snapshot: oplog::SnapshotData { data, mime_type },
+                    caller: public_caller_to_wit(params.caller),
                 })
             }
             PublicAgentInvocation::ProcessOplogEntries(params) => {
                 Self::ProcessOplogEntries(oplog::ProcessOplogEntriesParameters {
-                    idempotency_key: params.idempotency_key.value,
+                    invocation_id: params.invocation_id.0.into(),
+                    caller: public_caller_to_wit(params.caller),
                 })
             }
-            PublicAgentInvocation::ManualUpdate(ManualUpdateParameters { target_revision }) => {
-                Self::ManualUpdate(oplog::ManualUpdateParameters {
-                    target_revision: target_revision.into(),
-                })
-            }
+            PublicAgentInvocation::ManualUpdate(ManualUpdateParameters {
+                target_revision,
+                requester,
+            }) => Self::ManualUpdate(oplog::ManualUpdateParameters {
+                target_revision: target_revision.into(),
+                requester: public_caller_to_wit(requester),
+            }),
         })
     }
 }

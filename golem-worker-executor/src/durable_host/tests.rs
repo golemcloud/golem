@@ -55,13 +55,11 @@ fn a_payload_that_does_not_download_retries_an_assisted_attempt_only_when_its_st
                 index: OplogIndex::from_u64(7),
                 component_revision: ComponentRevision::new(2).unwrap(),
                 filesystem_snapshot: None,
+                bootstrap: None,
             },
         })),
     };
-    let agent_id = AgentId {
-        component_id: golem_common::model::component::ComponentId::new(),
-        agent_id: "payload".to_string(),
-    };
+    let agent_id = AgentId::from_parts(7, 1);
     let decide = |result: &SnapshotRecoveryResult| {
         start_outcome::decide(
             &start_outcome::BaselineRole::AssistedPending(Arc::new(head.clone())),
@@ -93,7 +91,7 @@ fn a_payload_that_does_not_download_retries_an_assisted_attempt_only_when_its_st
         ));
         assert!(matches!(
             payload_download_failure(SnapshotReplayPurpose::None, *lost, "down".to_string()),
-            SnapshotRecoveryResult::Unavailable(WorkerExecutorError::Runtime { .. })
+            SnapshotRecoveryResult::Unavailable(WorkerExecutorError::Runtime { .. }, _)
         ));
     });
     assert!(matches!(
@@ -102,7 +100,7 @@ fn a_payload_that_does_not_download_retries_an_assisted_attempt_only_when_its_st
             false,
             "blob store unavailable".to_string()
         ),
-        SnapshotRecoveryResult::Unavailable(WorkerExecutorError::RecoveryRequired { .. })
+        SnapshotRecoveryResult::Unavailable(WorkerExecutorError::RecoveryRequired { .. }, _)
     ));
     assert!(matches!(
         payload_download_failure(
@@ -110,11 +108,11 @@ fn a_payload_that_does_not_download_retries_an_assisted_attempt_only_when_its_st
             true,
             "referenced oplog payload is missing".to_string()
         ),
-        SnapshotRecoveryResult::Unavailable(WorkerExecutorError::Runtime { .. })
+        SnapshotRecoveryResult::Unavailable(WorkerExecutorError::Runtime { .. }, _)
     ));
     assert!(matches!(
         unavailable,
-        SnapshotRecoveryResult::Unavailable(WorkerExecutorError::RecoveryRequired { .. })
+        SnapshotRecoveryResult::Unavailable(WorkerExecutorError::RecoveryRequired { .. }, _)
     ));
     assert!(matches!(
         decide(&unavailable),
@@ -160,6 +158,7 @@ fn an_out_of_memory_trap_during_the_load_of_an_application_snapshot_retries_the_
         timed_out: false,
         retry_from: OplogIndex::INITIAL,
         semantic_trap_retry_override: None,
+        provenance: crate::model::FailureProvenance::Host,
     };
     let retry = |result: &InvokeResult| {
         DurableWorkerCtx::<crate::workerctx::default::Context>::load_retry(result)
@@ -178,14 +177,12 @@ fn an_out_of_memory_trap_during_the_load_of_an_application_snapshot_retries_the_
                 index: OplogIndex::from_u64(7),
                 component_revision: ComponentRevision::new(2).unwrap(),
                 filesystem_snapshot: None,
+                bootstrap: None,
             },
         },
     )));
     let automatic = pending(PendingUpdateKind::Automatic);
-    let agent_id = AgentId {
-        component_id: golem_common::model::component::ComponentId::new(),
-        agent_id: "load".to_string(),
-    };
+    let agent_id = AgentId::from_parts(7, 2);
     let out_of_memory = SnapshotRecoveryResult::Retry(
         retry(&failed(AgentError::OutOfMemory)).expect("an out-of-memory trap retries"),
     );
@@ -244,10 +241,7 @@ fn an_out_of_memory_trap_during_the_load_of_an_application_snapshot_retries_the_
 /// too; every other error is a failure to resume the agent.
 #[test]
 fn a_prepare_failure_keeps_an_interrupt_and_a_previous_invocation_failure() {
-    let agent_id = AgentId {
-        component_id: ComponentId::new(),
-        agent_id: "prepare".to_string(),
-    };
+    let agent_id = AgentId::from_parts(7, 3);
     let interrupt = WorkerExecutorError::Interrupted {
         kind: InterruptKind::Restart,
     };
@@ -267,7 +261,7 @@ fn a_prepare_failure_keeps_an_interrupt_and_a_previous_invocation_failure() {
             interrupt,
             previous,
             WorkerExecutorError::PreviousInvocationExited,
-            WorkerExecutorError::failed_to_resume_worker(agent_id.clone(), runtime),
+            WorkerExecutorError::failed_to_resume_worker(agent_id, runtime),
         ]
     );
 }
@@ -304,7 +298,7 @@ fn a_snapshot_record_that_is_unavailable_is_a_recovery_not_a_failed_load() {
     ));
     assert!(matches!(
         unavailable,
-        SnapshotRecoveryResult::Unavailable(WorkerExecutorError::RecoveryRequired { .. })
+        SnapshotRecoveryResult::Unavailable(WorkerExecutorError::RecoveryRequired { .. }, _)
     ));
     let corrupt = snapshot_entry_read_failure(UnreadableOplog::new(
         &agent_id,
@@ -312,7 +306,7 @@ fn a_snapshot_record_that_is_unavailable_is_a_recovery_not_a_failed_load() {
     ));
     assert!(matches!(
         corrupt,
-        SnapshotRecoveryResult::Failed(WorkerExecutorError::OplogFailed { .. })
+        SnapshotRecoveryResult::Failed(WorkerExecutorError::OplogFailed { .. }, _)
     ));
 }
 
@@ -352,10 +346,7 @@ fn a_winning_infrastructure_owner_failure_is_the_recovery_error() {
 #[test]
 fn replay_recovery_branch_selects_an_unreadable_oplog() {
     let result = Err(WorkerExecutorError::oplog_failed(
-        AgentId {
-            component_id: ComponentId(Uuid::new_v4()),
-            agent_id: "unreadable".to_string(),
-        },
+        AgentId::from_parts(7, 4),
         "corrupt oplog data from archive layer 1",
     ));
     assert_eq!(
@@ -377,14 +368,11 @@ fn a_refused_invocation_failure_takes_the_classification_of_its_agent_error() {
         OplogError, OplogFence, OplogReadError, OplogReadSource, UnreadableOplog,
     };
 
-    let agent_id = AgentId {
-        component_id: ComponentId(Uuid::new_v4()),
-        agent_id: "terminal-entry".to_string(),
-    };
+    let agent_id = AgentId::from_parts(7, 5);
     assert!(matches!(
         terminal_entry_refusal(&OplogError::ArchiveWrite(
             crate::services::oplog::ArchiveWriteFailure {
-                agent_id: agent_id.clone(),
+                agent_id,
                 level: 0,
                 details: "injected archive failure".to_string(),
             }
@@ -393,7 +381,7 @@ fn a_refused_invocation_failure_takes_the_classification_of_its_agent_error() {
     ));
     assert!(matches!(
         terminal_entry_refusal(&OplogError::Unreadable(UnreadableOplog {
-            agent_id: agent_id.clone(),
+            agent_id,
             error: OplogReadError::Gap {
                 start: OplogIndex::INITIAL,
                 end: OplogIndex::from_u64(2),
@@ -403,7 +391,7 @@ fn a_refused_invocation_failure_takes_the_classification_of_its_agent_error() {
     ));
     assert!(matches!(
         terminal_entry_refusal(&OplogError::Unreadable(UnreadableOplog {
-            agent_id: agent_id.clone(),
+            agent_id,
             error: OplogReadError::source_unavailable(
                 OplogReadSource::Archive(0),
                 "injected archive outage",
@@ -450,7 +438,7 @@ fn ephemeral_restart_interrupts_become_invocation_failures() {
             .expect("ephemeral restart is terminal");
         assert!(matches!(&converted,
             TrapType::Error { error: AgentError::InternalError(error), retry_from,
-                semantic_trap_retry_override: None }
+                semantic_trap_retry_override: None, .. }
             if error == message && *retry_from == start_index));
         assert!(matches!(converted.as_golem_error(""),
             Some(WorkerExecutorError::InvocationFailed { error: AgentError::InternalError(error), .. })
@@ -465,10 +453,318 @@ fn ephemeral_restart_interrupts_become_invocation_failures() {
             error: AgentError::OutOfMemory,
             retry_from: start_index,
             semantic_trap_retry_override: None,
+            provenance: crate::model::FailureProvenance::Host,
         },
     ] {
         assert!(ephemeral_terminal_trap(AgentMode::Ephemeral, &trap, start_index).is_none());
     }
+}
+
+#[test]
+fn recovery_interrupt_selects_typed_session_failure() {
+    use super::invocation::stream_session_failure;
+    use golem_common::model::durable_stream::SessionFailure;
+
+    let timestamp: Timestamp = "2026-11-26T19:23:41.123456789Z".parse().unwrap();
+    let retry_from = OplogIndex::from_u64(37);
+    for trap in [
+        TrapType::Interrupt(InterruptKind::Interrupt(timestamp)),
+        TrapType::Interrupt(InterruptKind::Suspend(timestamp)),
+        TrapType::Interrupt(InterruptKind::Restart),
+        TrapType::Interrupt(InterruptKind::Jump),
+        TrapType::Interrupt(InterruptKind::ShardLost),
+        TrapType::Exit,
+        TrapType::Error {
+            error: AgentError::OutOfMemory,
+            retry_from,
+            semantic_trap_retry_override: None,
+            provenance: crate::model::FailureProvenance::Host,
+        },
+    ] {
+        for mode in [AgentMode::Durable, AgentMode::Ephemeral] {
+            let terminal = ephemeral_terminal_trap(mode, &trap, retry_from);
+            let final_trap = terminal.as_ref().unwrap_or(&trap);
+            let suspended = ephemeral_suspend_trap(mode, final_trap, retry_from);
+            let final_trap = suspended.as_ref().unwrap_or(final_trap);
+            for giving_up in [false, true] {
+                for authoritative in [false, true] {
+                    let expected = match &trap {
+                        TrapType::Interrupt(kind @ InterruptKind::Interrupt(_)) => {
+                            Some(SessionFailure::Interrupted(*kind))
+                        }
+                        TrapType::Interrupt(InterruptKind::ShardLost) => None,
+                        TrapType::Interrupt(
+                            InterruptKind::Suspend(_)
+                            | InterruptKind::Restart
+                            | InterruptKind::Jump,
+                        ) if mode == AgentMode::Durable => None,
+                        _ if giving_up && authoritative => Some(SessionFailure::Invocation),
+                        _ => None,
+                    };
+                    assert_eq!(
+                        stream_session_failure(final_trap, giving_up, authoritative),
+                        expected,
+                        "mode={mode:?}, trap={trap:?}, giving_up={giving_up}, authoritative={authoritative}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn ephemeral_suspend_selects_the_recorded_failure_not_the_original_interrupt() {
+    let trap = ephemeral_suspend_trap(
+        AgentMode::Ephemeral,
+        &TrapType::Interrupt(InterruptKind::Suspend(Timestamp::now_utc())),
+        OplogIndex::from_u64(37),
+    )
+    .unwrap();
+    assert!(matches!(
+        trap,
+        TrapType::Error {
+            error: AgentError::EphemeralCannotSuspend(_),
+            ..
+        }
+    ));
+    assert_eq!(
+        super::invocation::stream_session_failure(&trap, true, true),
+        Some(golem_common::model::durable_stream::SessionFailure::Invocation)
+    );
+}
+
+#[test]
+fn a_rejection_after_the_result_is_an_ordinary_trap_of_the_agent() {
+    let current = Some(golem_common::model::InvocationId::new());
+    let retry_from = OplogIndex::from_u64(11);
+    for error in [
+        AgentError::PermissionDenied("card-revoked".to_string()),
+        AgentError::InvalidRequest("invalid".to_string()),
+    ] {
+        let trap = TrapType::Error {
+            error,
+            retry_from,
+            semantic_trap_retry_override: None,
+            provenance: crate::model::FailureProvenance::Host,
+        };
+        assert_eq!(
+            failure_attribution(current, &trap, false),
+            FailureAttribution {
+                failed_invocation: current,
+                rejection: true,
+            },
+            "before the result, a rejection trap rejects its invocation"
+        );
+        assert_eq!(
+            failure_attribution(current, &trap, true),
+            FailureAttribution {
+                failed_invocation: None,
+                rejection: false,
+            },
+            "after the result, a rejection trap names and rejects no invocation"
+        );
+    }
+    // The status fold reads an `Invocation` permission denial as a rejection only when it names
+    // the invocation it rejects. After the result, the denial is an ordinary trap of the agent.
+    let denied = TrapType::Error {
+        error: AgentError::PermissionDenied("card-revoked".to_string()),
+        retry_from,
+        semantic_trap_retry_override: None,
+        provenance: crate::model::FailureProvenance::Host,
+    };
+    let folded_status = |after_result| {
+        let running = AgentStatusRecord {
+            status: AgentStatus::Running,
+            running: {
+                let mut running = golem_common::model::RunningInvocations::default();
+                if let Some(key) = current {
+                    running.start(
+                        key,
+                        golem_common::model::InvocationRequestRef {
+                            index: OplogIndex::INITIAL,
+                            accepted_at: Timestamp::from(0),
+                            operation: None,
+                        },
+                        Timestamp::from(0),
+                    );
+                }
+                running
+            },
+            ..AgentStatusRecord::default()
+        };
+        let error = OplogEntry::error(
+            None,
+            OplogErrorKind::Invocation,
+            failure_attribution(current, &denied, after_result).failed_invocation,
+            AgentError::PermissionDenied("card-revoked".to_string()),
+            retry_from,
+            None,
+            None,
+            None,
+        );
+        crate::worker::status::update_status_with_new_entries(
+            AgentMode::Durable,
+            running,
+            std::collections::BTreeMap::from([(OplogIndex::from_u64(12), error)]),
+            &golem_common::model::RetryConfig::default(),
+        )
+        .expect("the status folds")
+        .expect("the status folds from the new entries")
+        .status
+    };
+    assert_eq!(folded_status(false), AgentStatus::Idle);
+    assert_eq!(folded_status(true), AgentStatus::Failed);
+    let trap = TrapType::Error {
+        error: AgentError::OutOfMemory,
+        retry_from,
+        semantic_trap_retry_override: None,
+        provenance: crate::model::FailureProvenance::Host,
+    };
+    assert_eq!(
+        failure_attribution(current, &trap, true),
+        FailureAttribution {
+            failed_invocation: None,
+            rejection: false,
+        }
+    );
+    assert_eq!(
+        failure_attribution(current, &trap, false),
+        FailureAttribution {
+            failed_invocation: current,
+            rejection: false,
+        }
+    );
+}
+
+/// A give-up after the result records an exhausted retry state, whatever the policy evaluation
+/// gave, so the status fold reads the `Error` as the background failure of the settling result.
+/// A retry, and a give-up before the result, keep the evaluated state.
+#[test]
+fn a_give_up_after_the_result_records_an_exhausted_retry_state() {
+    let counted = RetryPolicyState::Counter(2);
+    for evaluated in [
+        None,
+        Some(counted.clone()),
+        Some(RetryPolicyState::Terminal),
+    ] {
+        let recorded = drain_give_up_retry_state(true, &RetryDecision::None, evaluated.clone());
+        assert!(
+            recorded
+                .as_ref()
+                .is_some_and(RetryPolicyState::is_exhausted),
+            "a give-up after the result with {evaluated:?} records {recorded:?}"
+        );
+        assert_eq!(
+            drain_give_up_retry_state(false, &RetryDecision::None, evaluated.clone()),
+            evaluated
+        );
+        assert_eq!(
+            drain_give_up_retry_state(true, &RetryDecision::Immediate, evaluated.clone()),
+            evaluated
+        );
+    }
+    assert_eq!(
+        drain_give_up_retry_state(true, &RetryDecision::None, Some(RetryPolicyState::Terminal)),
+        Some(RetryPolicyState::Terminal),
+        "an exhausted state stays as it is"
+    );
+
+    let key = golem_common::model::InvocationId::new();
+    let index = OplogIndex::from_u64;
+    let give_up = OplogEntry::error(
+        None,
+        OplogErrorKind::Invocation,
+        failure_attribution(
+            Some(key),
+            &TrapType::Error {
+                error: AgentError::Unknown("trapped".to_string()),
+                retry_from: index(1),
+                semantic_trap_retry_override: None,
+                provenance: crate::model::FailureProvenance::TargetInstruction,
+            },
+            true,
+        )
+        .failed_invocation,
+        AgentError::Unknown("trapped".to_string()),
+        index(1),
+        drain_give_up_retry_state(true, &RetryDecision::None, None),
+        None,
+        None,
+    );
+    let settling = crate::worker::status::update_status_with_new_entries(
+        AgentMode::Durable,
+        AgentStatusRecord::default(),
+        std::collections::BTreeMap::from([
+            (
+                index(1),
+                OplogEntry::AgentInvocationStarted {
+                    timestamp: Timestamp::now_utc(),
+                    invocation_id: key,
+                    operation: Box::new(
+                        golem_common::model::InvocationRequestOperation::AgentMethod {
+                            method_name: "agent:method".to_string(),
+                        },
+                    ),
+                    payload: golem_common::model::oplog::OplogPayload::Inline(Box::new(
+                        golem_common::model::StoredAgentInvocationPayload::AgentMethod {
+                            input: golem_common::schema::SchemaValue::Record { fields: Vec::new() }
+                                .try_into()
+                                .unwrap(),
+                            allow_streams: false,
+                            caller: golem_common::model::caller::Caller::anonymous(),
+                            scope_card: None,
+                        },
+                    )),
+                    trace_id: golem_common::model::invocation_context::TraceId::generate(),
+                    trace_states: Vec::new(),
+                    invocation_context: Vec::new(),
+                    wallet_pin: Box::new(golem_common::model::card::InvocationWalletPin {
+                        wallet_token: golem_common::model::card::WalletVersionToken {
+                            wallet_id_hash: [0; 32],
+                            generation: 0,
+                        },
+                        pinned_card_ids: Vec::new(),
+                        scope_card_id: None,
+                    }),
+                },
+            ),
+            (
+                index(2),
+                OplogEntry::AgentInvocationFinished {
+                    timestamp: Timestamp::now_utc(),
+                    invocation_id: key,
+                    result: golem_common::model::oplog::FinishedResult::Payload(
+                        golem_common::model::oplog::OplogPayload::Inline(Box::new(
+                            golem_common::model::AgentInvocationResult::AgentInitialization,
+                        )),
+                    ),
+                    method_name: None,
+                    consumed_fuel: 0,
+                    component_revision: golem_common::model::component::ComponentRevision::INITIAL,
+                    awaits_settlement: true,
+                },
+            ),
+        ]),
+        &golem_common::model::RetryConfig::default(),
+    )
+    .expect("the status folds")
+    .expect("the status folds from the new entries");
+    let failed = crate::worker::status::update_status_with_new_entries(
+        AgentMode::Durable,
+        settling,
+        std::collections::BTreeMap::from([(index(3), give_up)]),
+        &golem_common::model::RetryConfig::default(),
+    )
+    .expect("the status folds")
+    .expect("the status folds from the new entries");
+    assert_eq!(failed.status, AgentStatus::Failed);
+    assert_eq!(
+        failed
+            .invocation_results
+            .position(&key)
+            .map(|position| position.end),
+        Some(golem_common::model::InvocationEnd::BackgroundFailed { failure: index(3) })
+    );
 }
 
 #[test]
@@ -482,8 +778,7 @@ fn ephemeral_active_suspend_becomes_an_invocation_failure() {
         TrapType::Error {
             error: AgentError::EphemeralCannotSuspend(EphemeralCannotSuspendError { reason }),
             retry_from,
-            semantic_trap_retry_override: None,
-        } if reason == "suspended while an invocation was active" && *retry_from == start_index));
+            semantic_trap_retry_override: None, .. } if reason == "suspended while an invocation was active" && *retry_from == start_index));
     assert_eq!(
         DurableWorkerCtx::<crate::workerctx::default::Context>::fixed_decision_for_trap_type(
             &converted
@@ -531,13 +826,12 @@ fn ephemeral_restart_decisions_are_terminal() {
 fn ephemeral_replay_is_only_for_typed_owner_initialization() {
     use golem_common::schema::{SchemaGraph, SchemaType, SchemaValue, TypedSchemaValue};
 
-    let agent = ResolvedOwnerContext::Agent(Box::new(ParsedAgentId::new(
+    let agent = ResolvedOwnerContext::Agent(Box::new(ParsedAgentKey::new(
         AgentTypeName("counter".to_string()),
         TypedSchemaValue::new(
             SchemaGraph::anonymous(SchemaType::string()),
             SchemaValue::String("meaningful-constructor-input".to_string()),
         ),
-        None,
     )));
     assert!(should_replay_invocation(AgentMode::Ephemeral, &agent, 0));
     assert!(!should_replay_invocation(AgentMode::Ephemeral, &agent, 1));
@@ -600,23 +894,27 @@ fn component_file_node_reports_the_write_permission_of_a_file() {
 
 #[test]
 fn entity_store_liveness_is_scoped_to_its_invocation_mode() {
-    assert!(!store_is_live(None, false, false));
-    assert!(store_is_live(None, false, true));
+    let primary = StoreReplayState::new(None);
+    assert!(!primary.is_live(false));
+    assert!(primary.is_live(true));
 
-    let completed = Some(InvocationExecutionMode::ReplayingCompleted);
-    assert!(!store_is_live(completed, false, false));
-    assert!(!store_is_live(completed, false, true));
-    assert!(!store_is_live(completed, true, true));
+    let completed = StoreReplayState::new(Some(InvocationExecutionMode::ReplayingCompleted));
+    assert!(!completed.is_live(false));
+    assert!(!completed.is_live(true));
 
-    let incomplete = Some(InvocationExecutionMode::ReplayingIncomplete);
-    assert!(!store_is_live(incomplete, false, false));
-    assert!(!store_is_live(incomplete, false, true));
-    assert!(store_is_live(incomplete, true, true));
-    assert!(store_is_live(
-        Some(InvocationExecutionMode::Live),
-        true,
-        false
-    ));
+    let gate = Arc::new(AtomicBool::new(false));
+    let incomplete = StoreReplayState::incomplete_entity_for_test(gate.clone());
+    let captured = incomplete.clone();
+    assert!(!incomplete.is_live(false));
+    assert!(!incomplete.is_live(true));
+    gate.store(true, Ordering::Release);
+    assert!(incomplete.is_live(true));
+    assert!(captured.is_live(false));
+    assert_eq!(
+        captured.initial_entity_mode(),
+        Some(InvocationExecutionMode::ReplayingIncomplete)
+    );
+    assert!(StoreReplayState::new(Some(InvocationExecutionMode::Live)).is_live(false));
 }
 
 #[test]
@@ -624,13 +922,14 @@ async fn pending_replay_to_live_is_fail_closed_until_finished() {
     let memory = replay_usage_tracker();
     let _body = memory.begin_guest_body();
     let local_live_tail = Arc::new(AtomicBool::new(false));
+    let StoreReplayState::IncompleteEntityReplay(continuation) =
+        StoreReplayState::incomplete_entity_for_test(local_live_tail.clone())
+    else {
+        unreachable!()
+    };
     let pending = PendingReplayToLive {
         replay_target: OplogIndex::from_u64(42),
-        role: ReplayToLiveRole::NonPrimary,
-        replaying_incomplete_entity: false,
-        tool_entity: false,
-        tool_operation: None,
-        local_live_tail: local_live_tail.clone(),
+        finalization: LiveFinalization::IncompleteBody(continuation),
         linear_memory: memory.clone(),
     };
 
@@ -647,17 +946,44 @@ async fn pending_replay_to_live_is_fail_closed_until_finished() {
     let dropped_tail = Arc::new(AtomicBool::new(false));
     let dropped_memory = replay_usage_tracker();
     let _dropped_body = dropped_memory.begin_guest_body();
+    let StoreReplayState::IncompleteEntityReplay(continuation) =
+        StoreReplayState::incomplete_entity_for_test(dropped_tail.clone())
+    else {
+        unreachable!()
+    };
     drop(PendingReplayToLive {
         replay_target: OplogIndex::from_u64(43),
-        role: ReplayToLiveRole::NonPrimary,
-        replaying_incomplete_entity: false,
-        tool_entity: false,
-        tool_operation: None,
-        local_live_tail: dropped_tail.clone(),
+        finalization: LiveFinalization::IncompleteBody(continuation),
         linear_memory: dropped_memory.clone(),
     });
     assert!(!dropped_tail.load(Ordering::Acquire));
     assert!(!dropped_memory.usage_is_live());
+}
+
+#[test]
+async fn completed_entity_settlement_keeps_the_store_non_live() {
+    let completed = StoreReplayState::new(Some(InvocationExecutionMode::ReplayingCompleted));
+    let memory = replay_usage_tracker();
+    let _body = memory.begin_guest_body();
+    let pending = PendingReplayToLive {
+        replay_target: OplogIndex::from_u64(42),
+        finalization: LiveFinalization::CompletedEntityReplay,
+        linear_memory: memory.clone(),
+    };
+
+    assert_eq!(pending.role(), ReplayToLiveRole::NonPrimary);
+    assert!(!memory.usage_is_live());
+    assert_eq!(
+        pending.finish_at(None).await.unwrap(),
+        FinishReplayToLive::Live
+    );
+    assert!(memory.usage_is_live());
+    assert!(!completed.is_live(false));
+    assert!(!completed.is_live(true));
+    assert_eq!(
+        completed.initial_entity_mode(),
+        Some(InvocationExecutionMode::ReplayingCompleted)
+    );
 }
 
 pub(super) fn replay_usage_tracker() -> LinearMemoryTracker {
@@ -665,6 +991,7 @@ pub(super) fn replay_usage_tracker() -> LinearMemoryTracker {
         0,
         0,
         AgentMode::Durable,
+        true,
         true,
         Arc::new(AtomicResourceEntry::new(
             0,
@@ -676,15 +1003,6 @@ pub(super) fn replay_usage_tracker() -> LinearMemoryTracker {
         Arc::new(Mutex::new(MemoryGrant::inert(0))),
         false,
     )
-}
-
-#[test]
-fn operator_authorized_invocation_guard_clears_mode_when_dropped() {
-    let active = Arc::new(AtomicBool::new(false));
-    let guard = OperatorAuthorizedOplogProcessorInvocationGuard::enter(&active);
-    assert!(active.load(Ordering::Acquire));
-    drop(guard);
-    assert!(!active.load(Ordering::Acquire));
 }
 
 fn network_permission(host: &str) -> PermissionTarget {
@@ -740,8 +1058,8 @@ fn effective_surface_authorization_preserves_algebra_and_batch_atomicity() {
 
 #[test]
 fn authority_fast_path_requires_an_open_current_unexpired_snapshot() {
-    let now = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
-    let later = now + chrono::Duration::nanoseconds(1);
+    let now = jiff::Timestamp::new(1_700_000_000, 0).unwrap();
+    let later = now + jiff::SignedDuration::from_nanos(1);
 
     assert!(authority_snapshot_is_current_at(
         true,
@@ -797,7 +1115,7 @@ fn generation_recheck_invalidates_in_progress_allow_and_deny() {
         }],
         upper: Vec::new(),
     };
-    let now = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+    let now = jiff::Timestamp::new(1_700_000_000, 0).unwrap();
 
     assert!(authorize_effective_surface(&surface, &[allowed]).is_ok());
     assert!(authorize_effective_surface(&surface, &[denied]).is_err());
@@ -819,8 +1137,8 @@ fn authorize_boundary_for_test(
     authority_open: bool,
     processed_generation: &mut u64,
     published_generation: u64,
-    expiration: Option<DateTime<Utc>>,
-    now: DateTime<Utc>,
+    expiration: Option<jiff::Timestamp>,
+    now: jiff::Timestamp,
     slow_refreshes: &mut usize,
     surface: &golem_common::model::card::EffectiveSurface,
     target: &PermissionTarget,
@@ -868,7 +1186,7 @@ fn unchanged_authority_generation_uses_no_io_fast_path() {
         &mut processed,
         9,
         None,
-        Utc::now(),
+        jiff::Timestamp::now(),
         &mut slow_refreshes,
         &surface,
         &target,
@@ -890,7 +1208,7 @@ fn authority_event_burst_causes_exactly_one_slow_refresh() {
             &mut processed,
             8,
             None,
-            Utc::now(),
+            jiff::Timestamp::now(),
             &mut slow_refreshes,
             &surface,
             &target,
@@ -914,7 +1232,7 @@ fn closed_authority_cannot_allow() {
             &mut processed,
             3,
             None,
-            Utc::now(),
+            jiff::Timestamp::now(),
             &mut slow_refreshes,
             &surface,
             &target,
@@ -927,7 +1245,7 @@ fn closed_authority_cannot_allow() {
 fn expiration_is_visible_at_first_due_live_boundary() {
     let target = network_permission("expired.example.com");
     let surface = allowing_surface(target.clone());
-    let due = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+    let due = jiff::Timestamp::new(1_700_000_000, 0).unwrap();
     let mut processed = 5;
     let mut slow_refreshes = 0;
     authorize_boundary_for_test(
@@ -960,6 +1278,7 @@ fn aggregate_memory_growth_over_worker_limit_is_rejected() {
         60,
         60,
         AgentMode::Durable,
+        false,
         false,
         Arc::new(AtomicResourceEntry::new(0, 100, 0, 0, 0)),
         Arc::new(Mutex::new(MemoryGrant::inert(60))),
@@ -1012,6 +1331,13 @@ fn snapshot_boundary_each_condition_blocks_alone() {
             },
             SnapshotBoundaryBlocker::OpenToolAttachment,
         ),
+        (
+            SnapshotBoundaryConditions {
+                held_file_lock: true,
+                ..Default::default()
+            },
+            SnapshotBoundaryBlocker::HeldFileLock,
+        ),
     ];
     for (conditions, expected) in cases {
         assert_eq!(
@@ -1024,14 +1350,15 @@ fn snapshot_boundary_each_condition_blocks_alone() {
 
 #[test]
 fn snapshot_boundary_any_condition_combination_blocks() {
-    // Exhaustive truth table over the four conditions: a snapshot is admitted iff every
+    // Exhaustive truth table over the five conditions: a snapshot is admitted iff every
     // condition is clear, and the reported blocker is always one of the set conditions.
-    for bits in 0u32..16 {
+    for bits in 0u32..32 {
         let conditions = SnapshotBoundaryConditions {
             replaying: bits & 1 != 0,
             in_flight_host_call: bits & 2 != 0,
             snapshotting: bits & 4 != 0,
             open_tool_attachment: bits & 8 != 0,
+            held_file_lock: bits & 16 != 0,
         };
         let blocker = conditions.blocker();
         assert_eq!(
@@ -1045,6 +1372,7 @@ fn snapshot_boundary_any_condition_combination_blocks() {
                 SnapshotBoundaryBlocker::Snapshotting => conditions.snapshotting,
                 SnapshotBoundaryBlocker::InFlightHostCall => conditions.in_flight_host_call,
                 SnapshotBoundaryBlocker::OpenToolAttachment => conditions.open_tool_attachment,
+                SnapshotBoundaryBlocker::HeldFileLock => conditions.held_file_lock,
             };
             assert!(
                 named_condition_is_set,
@@ -1079,13 +1407,15 @@ fn checkpoint_boundary_truth_table() {
 #[test]
 fn snapshot_boundary_is_checkpoint_boundary_without_live_resources() {
     // The documented sync invariant between the two predicates: `blocker() == None` is
-    // equivalent to a clean checkpoint without in-flight calls or open tool attachments.
-    for bits in 0u32..16 {
+    // equivalent to a clean checkpoint without in-flight calls, open tool attachments or held
+    // file locks.
+    for bits in 0u32..32 {
         let conditions = SnapshotBoundaryConditions {
             replaying: bits & 1 != 0,
             in_flight_host_call: bits & 2 != 0,
             snapshotting: bits & 4 != 0,
             open_tool_attachment: bits & 8 != 0,
+            held_file_lock: bits & 16 != 0,
         };
         let at_checkpoint_boundary = PrivateDurableWorkerState::clean_checkpoint_boundary(
             conditions.replaying,
@@ -1096,27 +1426,23 @@ fn snapshot_boundary_is_checkpoint_boundary_without_live_resources() {
             conditions.blocker().is_none(),
             at_checkpoint_boundary
                 && !conditions.in_flight_host_call
-                && !conditions.open_tool_attachment,
-            "snapshot admission requires a checkpoint without live calls or attachments; \
+                && !conditions.open_tool_attachment
+                && !conditions.held_file_lock,
+            "snapshot admission requires a checkpoint without live calls, attachments or locks; \
              conditions: {conditions:?}"
         );
     }
 }
 
-fn permission_id_test_inputs() -> (OwnedAgentId, IdempotencyKey) {
+fn permission_id_test_inputs() -> (OwnedAgentId, golem_common::model::InvocationId) {
     (
         OwnedAgentId {
             environment_id: EnvironmentId(
                 Uuid::parse_str("00112233-4455-6677-8899-aabbccddeeff").unwrap(),
             ),
-            agent_id: AgentId {
-                component_id: ComponentId(
-                    Uuid::parse_str("ffeeddcc-bbaa-9988-7766-554433221100").unwrap(),
-                ),
-                agent_id: "cart/primary".to_string(),
-            },
+            agent_id: AgentId::from_parts(7, 6),
         },
-        IdempotencyKey::new("checkout-invocation".to_string()),
+        Uuid::from_u128(801).into(),
     )
 }
 
@@ -1130,40 +1456,6 @@ fn invocation_scope_card(root_card_ids: Vec<CardId>) -> ScopeCard {
         upper_negative: Vec::new(),
         expires_at: None,
     }
-}
-
-#[test]
-fn unrelated_revocation_preserves_invocation_scope_and_handles() {
-    let scope_root = CardId(Uuid::from_u128(1));
-    let unrelated = CardId(Uuid::from_u128(2));
-    let mut scope_card = Some(invocation_scope_card(vec![scope_root]));
-    let mut handles = HashMap::from([(7, vec![scope_root])]);
-
-    assert_eq!(
-        remove_invocation_scope_for_revoked_roots(&mut scope_card, &mut handles, &[unrelated],),
-        (false, HashSet::new())
-    );
-    assert!(scope_card.is_some());
-    assert_eq!(handles, HashMap::from([(7, vec![scope_root])]));
-}
-
-#[test]
-fn matching_revocation_removes_scope_and_dependent_handles_only() {
-    let revoked_root = CardId(Uuid::from_u128(1));
-    let unrelated_root = CardId(Uuid::from_u128(2));
-    let mut scope_card = Some(invocation_scope_card(vec![revoked_root]));
-    let mut handles = HashMap::from([
-        (7, vec![revoked_root]),
-        (11, vec![unrelated_root]),
-        (13, vec![revoked_root, unrelated_root]),
-    ]);
-
-    assert_eq!(
-        remove_invocation_scope_for_revoked_roots(&mut scope_card, &mut handles, &[revoked_root],),
-        (true, HashSet::from([7, 13]))
-    );
-    assert!(scope_card.is_none());
-    assert_eq!(handles, HashMap::from([(11, vec![unrelated_root])]));
 }
 
 #[test]
@@ -1224,40 +1516,23 @@ fn inherited_scope_roots_are_checked_once_and_unknown_roots_are_errors() {
 fn inherited_scope_detects_revoked_and_expired_roots() {
     let root = CardId(Uuid::from_u128(1));
     let unrelated = CardId(Uuid::from_u128(2));
-    let now = Utc::now();
+    let now = jiff::Timestamp::now();
     let scope = InheritedInvocationScope {
         card: invocation_scope_card(vec![root]),
         roots: Some(BTreeMap::from([(
             root,
-            concrete_card_expiring_at(root, Some(now + chrono::Duration::seconds(60))),
+            concrete_card_expiring_at(root, Some(now + jiff::SignedDuration::from_secs(60))),
         )])),
     };
 
     assert!(!scope.roots_include(&HashSet::from([unrelated])));
     assert!(scope.roots_include(&HashSet::from([root])));
     assert!(!scope.roots_expired(now));
-    assert!(scope.roots_expired(now + chrono::Duration::seconds(60)));
+    assert!(scope.roots_expired(now + jiff::SignedDuration::from_secs(60)));
     assert!(
         !InheritedInvocationScope::unchecked(invocation_scope_card(vec![root]))
-            .roots_expired(now + chrono::Duration::seconds(60))
+            .roots_expired(now + jiff::SignedDuration::from_secs(60))
     );
-}
-
-#[test]
-fn invocation_end_clears_scope_card_and_all_invocation_handles() {
-    let mut scope_card = Some(invocation_scope_card(vec![CardId(Uuid::from_u128(1))]));
-    let mut handles = HashMap::from([
-        (7, vec![CardId(Uuid::from_u128(1))]),
-        (11, vec![CardId(Uuid::from_u128(2))]),
-    ]);
-
-    let (scope_changed, removed_handles) =
-        clear_invocation_scope_state(&mut scope_card, &mut handles);
-
-    assert!(scope_changed);
-    assert!(scope_card.is_none());
-    assert!(handles.is_empty());
-    assert_eq!(removed_handles, HashSet::from([7, 11]));
 }
 
 #[test]
@@ -1292,19 +1567,19 @@ fn permission_id_derivation_has_golden_vectors() {
 
     assert_eq!(
         card_id,
-        Uuid::parse_str("00000000-002a-7cdd-b83d-c9e9f32d880c").unwrap()
+        Uuid::parse_str("00000000-002a-7a73-a056-8031516646a3").unwrap()
     );
     assert_eq!(
         transfer_id,
-        Uuid::parse_str("00000000-002a-7646-b8aa-b84e348196f6").unwrap()
+        Uuid::parse_str("00000000-002a-73ba-8e2a-d4e8ec86b89b").unwrap()
     );
     assert_eq!(
         installed_child_id,
-        Uuid::parse_str("00000000-002a-7607-aaa4-0b04c840169d").unwrap()
+        Uuid::parse_str("00000000-002a-74e1-a951-ac2862899c80").unwrap()
     );
     assert_eq!(
         scope_card_id,
-        Uuid::parse_str("00000000-002a-7680-bbdb-7f78bd28fc43").unwrap()
+        Uuid::parse_str("00000000-002a-7f55-a8fe-d69107e1aa10").unwrap()
     );
     assert_eq!(card_id.as_bytes()[6] >> 4, 7);
     assert_eq!(card_id.as_bytes()[8] >> 6, 2);
@@ -1415,28 +1690,20 @@ fn permission_ids_do_not_collide_across_workers() {
         ),
         ..base_agent.clone()
     };
-    let different_component = OwnedAgentId {
-        agent_id: AgentId {
-            component_id: ComponentId(
-                Uuid::parse_str("efeeddcc-bbaa-9988-7766-554433221100").unwrap(),
-            ),
-            ..base_agent.agent_id.clone()
-        },
+    let different_type = OwnedAgentId {
+        agent_id: AgentId::from_parts(8, 6),
         ..base_agent.clone()
     };
-    let different_name = OwnedAgentId {
-        agent_id: AgentId {
-            agent_id: "cart/secondary".to_string(),
-            ..base_agent.agent_id.clone()
-        },
+    let different_agent = OwnedAgentId {
+        agent_id: AgentId::from_parts(7, 1006),
         ..base_agent.clone()
     };
     let oplog_index = OplogIndex::from_u64(42);
     let ids = [
         base_agent,
         different_environment,
-        different_component,
-        different_name,
+        different_type,
+        different_agent,
     ]
     .map(|owned_agent_id| {
         derive_permission_uuid(
@@ -1458,7 +1725,7 @@ fn concrete_card(card_id: CardId) -> StoredCard {
         lower_negative: Vec::new(),
         upper_positive: Vec::new(),
         upper_negative: Vec::new(),
-        created_at: Utc::now(),
+        created_at: jiff::Timestamp::now(),
         expires_at: None,
         system_card: false,
         managed_by: None,
@@ -1466,7 +1733,7 @@ fn concrete_card(card_id: CardId) -> StoredCard {
     .into()
 }
 
-fn concrete_card_expiring_at(card_id: CardId, expires_at: Option<DateTime<Utc>>) -> StoredCard {
+fn concrete_card_expiring_at(card_id: CardId, expires_at: Option<jiff::Timestamp>) -> StoredCard {
     let mut card = concrete_card(card_id);
     match &mut card {
         StoredCard::Concrete(card) => card.expires_at = expires_at,
@@ -1508,7 +1775,7 @@ fn agent_permission_card(
             .map(|verb| agent_permission_pattern(owner, recipient, verb))
             .collect(),
         upper_negative: Vec::new(),
-        created_at: Utc::now(),
+        created_at: jiff::Timestamp::now(),
         expires_at: None,
         system_card: false,
         managed_by: None,
@@ -1522,7 +1789,10 @@ fn agent_permission_test_context() -> AgentPermissionMonomorphizationContext {
         application: ApplicationName::try_from("shop").unwrap(),
         environment: EnvironmentName::try_from("prod").unwrap(),
         component: ComponentName("cart-svc".to_string()),
-        agent_name: "Cart(alice)".to_string(),
+        agent: golem_common::model::card::owner::AgentOwnerLeaf {
+            agent_id: AgentId::from_parts(7, 1),
+            agent_type: Some(AgentTypeName("Cart".to_string())),
+        },
         owner: golem_common::model::card::recipient::RecipientOwnerContext::AgentType(
             AgentTypeName("Cart".to_string()),
         ),
@@ -1618,7 +1888,7 @@ fn wallet_cascade_removal_is_atomic_when_generation_is_exhausted() {
 
 #[test]
 fn wallet_cascade_preserves_independent_floor_releases_ceiling_and_replays_identically() {
-    let holder = "owner@example.com/shop/prod/cart-svc/Cart(alice)";
+    let holder = "owner@example.com/shop/prod/cart-svc/00000007-0000-8000-8000-000000000001";
     let recipient = "owner@example.com/shop/prod/cart-svc/Cart";
     let context = agent_permission_test_context();
     let view = agent_permission_target(holder, AgentVerb::View);
@@ -1682,7 +1952,12 @@ fn wallet_cascade_preserves_independent_floor_releases_ceiling_and_replays_ident
         )
         .unwrap()
     );
-    adopt_recorded_wallet_generation(&mut replayed_generation, live_generation).unwrap();
+    adopt_recorded_wallet_generation(
+        OplogIndex::from_u64(1),
+        &mut replayed_generation,
+        live_generation,
+    )
+    .unwrap();
     let replayed_surface = golem_common::model::card::agent_effective_surface_from_wallet(
         &context,
         replayed_wallet.values().map(Arc::as_ref),
@@ -1763,7 +2038,12 @@ fn expiry_generation_outcome_is_stable_when_replayed() {
     let recorded_expiry_generation = generation;
 
     assert!(!remove_wallet_card(&mut wallet, &mut generation, card_id).unwrap());
-    adopt_recorded_wallet_generation(&mut generation, recorded_expiry_generation).unwrap();
+    adopt_recorded_wallet_generation(
+        OplogIndex::from_u64(1),
+        &mut generation,
+        recorded_expiry_generation,
+    )
+    .unwrap();
 
     assert!(wallet.is_empty());
     assert_eq!(generation, 8);
@@ -1771,15 +2051,15 @@ fn expiry_generation_outcome_is_stable_when_replayed() {
 
 #[test]
 fn expiry_boundary_is_inclusive_and_preserves_later_cards() {
-    let boundary = DateTime::from_timestamp(1_700_000_000, 123).unwrap();
+    let boundary = jiff::Timestamp::new(1_700_000_000, 123).unwrap();
     let elapsed = concrete_card_expiring_at(
         CardId::new(),
-        Some(boundary - chrono::Duration::nanoseconds(1)),
+        Some(boundary - jiff::SignedDuration::from_nanos(1)),
     );
     let at_boundary = concrete_card_expiring_at(CardId::new(), Some(boundary));
     let later = concrete_card_expiring_at(
         CardId::new(),
-        Some(boundary + chrono::Duration::nanoseconds(1)),
+        Some(boundary + jiff::SignedDuration::from_nanos(1)),
     );
     let indefinite = concrete_card(CardId::new());
     let wallet = wallet_cards([
@@ -1799,15 +2079,17 @@ fn expiry_boundary_is_inclusive_and_preserves_later_cards() {
 
 #[test]
 fn recorded_expiry_events_replay_identically_with_an_earlier_clock() {
-    let boundary = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
-    let replay_clock = boundary - chrono::Duration::hours(1);
+    let boundary = jiff::Timestamp::new(1_700_000_000, 0).unwrap();
+    let replay_clock = boundary - jiff::SignedDuration::from_hours(1);
     let elapsed = concrete_card_expiring_at(
         CardId::new(),
-        Some(boundary - chrono::Duration::nanoseconds(1)),
+        Some(boundary - jiff::SignedDuration::from_nanos(1)),
     );
     let at_boundary = concrete_card_expiring_at(CardId::new(), Some(boundary));
-    let later =
-        concrete_card_expiring_at(CardId::new(), Some(boundary + chrono::Duration::hours(1)));
+    let later = concrete_card_expiring_at(
+        CardId::new(),
+        Some(boundary + jiff::SignedDuration::from_hours(1)),
+    );
     let original_wallet = wallet_cards([
         (elapsed.card_id(), elapsed),
         (at_boundary.card_id(), at_boundary),
@@ -1832,7 +2114,12 @@ fn recorded_expiry_events_replay_identically_with_an_earlier_clock() {
         assert!(
             remove_wallet_card(&mut replayed_wallet, &mut replayed_generation, card_id).unwrap()
         );
-        adopt_recorded_wallet_generation(&mut replayed_generation, recorded_generation).unwrap();
+        adopt_recorded_wallet_generation(
+            OplogIndex::from_u64(1),
+            &mut replayed_generation,
+            recorded_generation,
+        )
+        .unwrap();
     }
 
     assert_eq!(replayed_wallet, live_wallet);
@@ -1905,10 +2192,10 @@ fn wallet_replacement_is_atomic_when_generation_would_overflow() {
 fn replay_adopts_recorded_wallet_generation() {
     let mut generation = 10;
 
-    adopt_recorded_wallet_generation(&mut generation, 10).unwrap();
+    adopt_recorded_wallet_generation(OplogIndex::from_u64(1), &mut generation, 10).unwrap();
     assert_eq!(generation, 10);
 
-    adopt_recorded_wallet_generation(&mut generation, 12).unwrap();
+    adopt_recorded_wallet_generation(OplogIndex::from_u64(1), &mut generation, 12).unwrap();
     assert_eq!(generation, 12);
 }
 
@@ -1916,7 +2203,7 @@ fn replay_adopts_recorded_wallet_generation() {
 fn replay_rejects_decreasing_recorded_wallet_generation() {
     let mut generation = 10;
 
-    assert!(adopt_recorded_wallet_generation(&mut generation, 9).is_err());
+    assert!(adopt_recorded_wallet_generation(OplogIndex::from_u64(1), &mut generation, 9).is_err());
     assert_eq!(generation, 10);
 }
 
@@ -1934,6 +2221,7 @@ fn invocation_wallet_pin_establishes_base_before_ordered_mutations() {
 
     assert!(
         apply_invocation_wallet_pin(
+            OplogIndex::from_u64(1),
             &mut wallet,
             wallet_id_hash,
             &mut generation,
@@ -1957,7 +2245,7 @@ fn invocation_wallet_pin_establishes_base_before_ordered_mutations() {
     assert!(!wallet.contains_key(&derived_card.card_id()));
 
     assert!(add_wallet_card(&mut wallet, &mut generation, derived_card.clone()).unwrap());
-    adopt_recorded_wallet_generation(&mut generation, 2).unwrap();
+    adopt_recorded_wallet_generation(OplogIndex::from_u64(1), &mut generation, 2).unwrap();
     assert_eq!(wallet.len(), 2);
     assert_eq!(
         wallet.get(&base_card.card_id()).map(Arc::as_ref),
@@ -1998,7 +2286,16 @@ fn invocation_wallet_pins_share_retained_membership_and_reject_atomically() {
     ] {
         let mut wallet = original.clone();
         let mut generation = 8;
-        assert!(apply_invocation_wallet_pin(&mut wallet, hash, &mut generation, invalid).is_err());
+        assert!(
+            apply_invocation_wallet_pin(
+                OplogIndex::from_u64(1),
+                &mut wallet,
+                hash,
+                &mut generation,
+                invalid
+            )
+            .is_err()
+        );
         assert!(wallet.ptr_eq(&original));
         assert_eq!(generation, 8);
     }
@@ -2007,6 +2304,7 @@ fn invocation_wallet_pins_share_retained_membership_and_reject_atomically() {
     let mut generation = 8;
     assert!(
         !apply_invocation_wallet_pin(
+            OplogIndex::from_u64(1),
             &mut wallet,
             hash,
             &mut generation,
@@ -2020,6 +2318,7 @@ fn invocation_wallet_pins_share_retained_membership_and_reject_atomically() {
     for end in (0..ids.len()).rev() {
         assert!(
             apply_invocation_wallet_pin(
+                OplogIndex::from_u64(1),
                 &mut wallet,
                 hash,
                 &mut generation,
@@ -2064,7 +2363,7 @@ fn polymorphic_card(card_id: CardId) -> StoredCard {
         lower_negative: Vec::new(),
         upper_positive: Vec::new(),
         upper_negative: Vec::new(),
-        created_at: Utc::now(),
+        created_at: jiff::Timestamp::now(),
         expires_at: None,
         system_card: false,
     })
@@ -2072,12 +2371,10 @@ fn polymorphic_card(card_id: CardId) -> StoredCard {
 
 #[test]
 fn transfer_start_removes_only_concrete_card_from_matching_source_agent() {
-    let agent_id = AgentId {
-        component_id: ComponentId(Uuid::new_v4()),
-        agent_id: "source-agent".to_string(),
-    };
+    let agent_id = AgentId::from_parts(7, 7);
     let source_holder = CardHolder::Agent(AgentCardHolder {
-        agent_id: agent_id.clone(),
+        environment_id: golem_common::model::environment::EnvironmentId(uuid::Uuid::nil()),
+        agent_id,
     });
     let concrete = concrete_card(CardId::new());
     let polymorphic = polymorphic_card(CardId::new());
@@ -2093,10 +2390,8 @@ fn transfer_start_removes_only_concrete_card_from_matching_source_agent() {
         &agent_id,
     ));
     let different_source = CardHolder::Agent(AgentCardHolder {
-        agent_id: AgentId {
-            component_id: ComponentId(Uuid::new_v4()),
-            agent_id: agent_id.agent_id.clone(),
-        },
+        environment_id: golem_common::model::environment::EnvironmentId(uuid::Uuid::nil()),
+        agent_id: AgentId::from_parts(8, 7),
     });
     assert!(!transfer_started_removes_source_membership(
         Some(&concrete),
@@ -2108,10 +2403,8 @@ fn transfer_start_removes_only_concrete_card_from_matching_source_agent() {
 #[test]
 fn pending_transfer_does_not_block_later_local_card_event() {
     let target_holder = CardHolder::Agent(AgentCardHolder {
-        agent_id: AgentId {
-            component_id: ComponentId(Uuid::new_v4()),
-            agent_id: "target-agent".to_string(),
-        },
+        environment_id: golem_common::model::environment::EnvironmentId(uuid::Uuid::nil()),
+        agent_id: AgentId::from_parts(7, 8),
     });
     let transfer_card = concrete_card(CardId::new());
     let revoked_card_id = CardId::new();
@@ -2222,6 +2515,7 @@ fn shard_assignment_recovery_restarts_idle_workers_with_pending_invocations() {
         oplog_index: OplogIndex::INITIAL,
         idempotency_key: None,
         manual_update_target_revision: Some(ComponentRevision::INITIAL),
+        operation: None,
     });
 
     assert!(should_restart_after_shard_assignment_change(&status));
@@ -2258,17 +2552,26 @@ fn shard_assignment_recovery_skips_suspended_workers_without_pending_work() {
 fn shard_assignment_recovery_preserves_explicit_interrupt_with_pending_work() {
     let mut status = AgentStatusRecord {
         status: AgentStatus::Interrupted,
-        current_idempotency_key: Some(IdempotencyKey::fresh()),
         ..AgentStatusRecord::default()
     };
+    status.running.start(
+        Uuid::new_v4().into(),
+        golem_common::model::InvocationRequestRef {
+            index: golem_common::model::OplogIndex::INITIAL,
+            accepted_at: golem_common::model::Timestamp::from(0),
+            operation: None,
+        },
+        golem_common::model::Timestamp::from(0),
+    );
     assert!(!should_restart_after_shard_assignment_change(&status));
 
     status.pending_invocations.push(PendingInvocationRef {
         timestamp: Timestamp::now_utc(),
         not_before: None,
         oplog_index: OplogIndex::INITIAL,
-        idempotency_key: Some(IdempotencyKey::fresh()),
+        idempotency_key: Some(Uuid::new_v4().into()),
         manual_update_target_revision: None,
+        operation: None,
     });
     status.pending_updates.push_back(PendingUpdateRef {
         timestamp: Timestamp::now_utc(),
@@ -2284,13 +2587,7 @@ fn shard_assignment_recovery_preserves_explicit_interrupt_with_pending_work() {
 }
 
 fn recovered_agent() -> OwnedAgentId {
-    OwnedAgentId::new(
-        EnvironmentId::new(),
-        &AgentId {
-            component_id: ComponentId(Uuid::new_v4()),
-            agent_id: "recovered".to_string(),
-        },
-    )
+    OwnedAgentId::new(EnvironmentId::new(), &AgentId::from_parts(7, 9))
 }
 
 #[test]
@@ -2412,7 +2709,7 @@ fn shard_assignment_recovery_skips_a_worker_whose_shard_left_the_assignment() {
         recovered_restart::<()>(
             &agent,
             Err(WorkerExecutorError::oplog_fenced(
-                agent.agent_id.clone(),
+                agent.agent_id,
                 2,
                 Some(3)
             ))

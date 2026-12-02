@@ -12,36 +12,42 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::client::raw_reqwest_client_builder;
 use crate::command_handler::agent::parse_worker_error;
 use crate::command_handler::agent::stream_output::AgentStreamOutput;
+use crate::config::HttpClientConfig;
+use crate::context::Context as CliContext;
 use crate::model::agent::AgentLogStreamOptions;
 use crate::model::format::Format;
 use anyhow::{Context, anyhow};
 use bytes::Bytes;
+use futures_util::future::Either;
 use futures_util::stream::{SplitSink, SplitStream};
-use futures_util::{SinkExt, StreamExt, TryStreamExt};
+use futures_util::{SinkExt, StreamExt, future};
+use golem_common::model::InvocationId;
 use golem_common::model::auth::TokenSecret;
-use golem_common::model::component::ComponentId;
-use golem_common::model::{AgentEvent, AgentId, IdempotencyKey, LogLevel, Timestamp};
+use golem_common::model::environment::EnvironmentId;
+use golem_common::model::{AgentEvent, AgentId, LogLevel, Timestamp};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::WebPkiSupportedAlgorithms;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::net::TcpStream;
-use tokio::sync::Mutex;
-use tokio::time;
+use tokio::sync::watch;
+use tokio::{task, time};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::handshake::client::Request;
 use tokio_tungstenite::{
     Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config, tungstenite,
 };
+use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, error, info, trace};
 use url::Url;
-use uuid::Uuid;
 
 #[derive(Clone, Debug)]
 pub(crate) enum AgentStreamItem {
@@ -62,12 +68,12 @@ pub(crate) enum AgentStreamItem {
     InvocationStarted {
         timestamp: Timestamp,
         function: String,
-        idempotency_key: IdempotencyKey,
+        invocation_id: InvocationId,
     },
     InvocationFinished {
         timestamp: Timestamp,
         function: String,
-        idempotency_key: IdempotencyKey,
+        invocation_id: InvocationId,
     },
     PluginError {
         timestamp: Timestamp,
@@ -114,12 +120,90 @@ impl AgentStreamItem {
     }
 }
 
+impl From<AgentEvent> for AgentStreamItem {
+    fn from(event: AgentEvent) -> Self {
+        match event {
+            AgentEvent::StdOut {
+                timestamp, bytes, ..
+            } => Self::Stdout {
+                timestamp,
+                message: String::from_utf8_lossy(&bytes).into_owned(),
+            },
+            AgentEvent::StdErr {
+                timestamp, bytes, ..
+            } => Self::Stderr {
+                timestamp,
+                message: String::from_utf8_lossy(&bytes).into_owned(),
+            },
+            AgentEvent::Log {
+                timestamp,
+                level,
+                context,
+                message,
+                ..
+            } => Self::Log {
+                timestamp,
+                level,
+                context,
+                message,
+            },
+            AgentEvent::InvocationStart {
+                timestamp,
+                function,
+                invocation_id,
+            } => Self::InvocationStarted {
+                timestamp,
+                function,
+                invocation_id,
+            },
+            AgentEvent::InvocationFinished {
+                timestamp,
+                function,
+                invocation_id,
+            } => Self::InvocationFinished {
+                timestamp,
+                function,
+                invocation_id,
+            },
+            AgentEvent::PluginError {
+                timestamp,
+                plugin_name,
+                message,
+            } => Self::PluginError {
+                timestamp,
+                plugin_name,
+                message,
+            },
+            AgentEvent::SnapshotRecoverySucceeded {
+                timestamp,
+                snapshot_index,
+            } => Self::SnapshotRecoverySucceeded {
+                timestamp,
+                snapshot_index: snapshot_index.as_u64(),
+            },
+            AgentEvent::SnapshotRecoveryFailed {
+                timestamp,
+                snapshot_index,
+                error,
+            } => Self::SnapshotRecoveryFailed {
+                timestamp,
+                snapshot_index: snapshot_index.as_u64(),
+                error,
+            },
+            AgentEvent::ClientLagged {
+                number_of_missed_messages,
+            } => Self::ServerLagged {
+                timestamp: Timestamp::now_utc(),
+                missed: number_of_missed_messages,
+            },
+        }
+    }
+}
+
 #[async_trait::async_trait]
 pub(crate) trait AgentStreamConsumer: Send + Sync {
     async fn connected(&self) {}
-
     async fn consume(&self, item: AgentStreamItem);
-
     async fn flush(&self) {}
 }
 
@@ -176,85 +260,299 @@ pub(crate) fn insecure_connector() -> anyhow::Result<Connector> {
     Ok(Connector::Rustls(Arc::new(tls_config)))
 }
 
+/// The invocation that a connection shows and whose `InvocationFinished` ends it. The caller sets
+/// the target when the server returns the accepted invocation ID, which can be after the
+/// invocation finished. The target's `InvocationFinished` is shown only after the caller has
+/// written its own output of the invocation, such as streamed result values.
+#[derive(Clone)]
+pub struct InvocationGoal {
+    target: watch::Sender<Option<InvocationId>>,
+    output_written: watch::Sender<bool>,
+    reached: Arc<AtomicBool>,
+}
+
+impl InvocationGoal {
+    fn new() -> Self {
+        Self {
+            target: watch::Sender::new(None),
+            output_written: watch::Sender::new(false),
+            reached: Arc::default(),
+        }
+    }
+
+    pub fn set_target(&self, invocation_id: InvocationId) {
+        self.target.send_replace(Some(invocation_id));
+    }
+
+    pub fn set_output_written(&self) {
+        self.output_written.send_replace(true);
+    }
+
+    fn is_reached(&self) -> bool {
+        self.reached.load(Ordering::Acquire)
+    }
+}
+
+/// The live output of one invocation. The connection opens once the agent of the invocation is
+/// known, such as when the server accepts the invocation. A new connection first receives the
+/// agent's recent events, so a connection that opens at the acceptance still shows the output
+/// of the invocation from its start.
+pub struct LiveOutput {
+    ctx: Arc<CliContext>,
+    environment_id: EnvironmentId,
+    options: AgentLogStreamOptions,
+    goal: Option<InvocationGoal>,
+    connection: std::sync::Mutex<Option<task::JoinHandle<anyhow::Result<()>>>>,
+}
+
+impl LiveOutput {
+    /// With `wait_for_invocation`, the output ends with the invocation's `InvocationFinished`.
+    pub fn new(
+        ctx: Arc<CliContext>,
+        environment_id: EnvironmentId,
+        options: AgentLogStreamOptions,
+        wait_for_invocation: bool,
+    ) -> Self {
+        Self {
+            ctx,
+            environment_id,
+            options,
+            goal: wait_for_invocation.then(InvocationGoal::new),
+            connection: std::sync::Mutex::new(None),
+        }
+    }
+
+    pub fn invocation_goal(&self) -> Option<InvocationGoal> {
+        self.goal.clone()
+    }
+
+    /// Targets the accepted invocation, and opens the connection to its agent unless it is open.
+    pub async fn accepted(
+        &self,
+        agent_id: &AgentId,
+        agent_name: &str,
+        invocation_id: InvocationId,
+    ) -> anyhow::Result<()> {
+        if let Some(goal) = &self.goal {
+            goal.set_target(invocation_id);
+        }
+        self.open(agent_id, agent_name).await
+    }
+
+    /// Opens the connection to `agent_id` unless it is open.
+    pub async fn open(&self, agent_id: &AgentId, agent_name: &str) -> anyhow::Result<()> {
+        if self.connection.lock().unwrap().is_some() {
+            return Ok(());
+        }
+        let mut connection = AgentConnection::new(
+            self.ctx.worker_service_url().clone(),
+            self.ctx.auth_token().await?,
+            &self.environment_id,
+            agent_id,
+            agent_name.to_string(),
+            self.options.clone(),
+            self.ctx.allow_insecure(),
+            self.ctx.format(),
+            self.ctx.agent_stream_ping_interval(),
+            false,
+        )
+        .await?;
+        connection.goal = self.goal.clone();
+        let mut slot = self.connection.lock().unwrap();
+        if slot.is_none() {
+            *slot = Some(tokio::spawn(connection.run_forever()));
+        }
+        Ok(())
+    }
+
+    /// Marks the caller's own output as written, then gives the connection a short time to show
+    /// the rest of the invocation's output.
+    pub async fn finish(&self) {
+        if let Some(goal) = &self.goal {
+            goal.set_output_written();
+        }
+        let handle = self.connection.lock().unwrap().take();
+        if let Some(mut handle) = handle
+            && time::timeout(Duration::from_secs(3), &mut handle)
+                .await
+                .is_err()
+        {
+            handle.abort();
+        }
+    }
+}
+
+/// The most bytes of events the filter holds while the target is unknown. Past it the oldest
+/// held events are dropped.
+const HELD_EVENT_BYTES: usize = 4 * 1024 * 1024;
+
+/// Selects the events of one invocation. A new connection first receives the agent's recent
+/// event history, and the target is known only when the server has accepted the invocation, so
+/// until then the filter holds events, at most `HELD_EVENT_BYTES` of them. When the target
+/// loses held events to that bound, a `ClientLagged` notice stands in for them.
+#[derive(Default)]
+struct TargetFilter {
+    target: Option<InvocationId>,
+    held: VecDeque<(InvocationId, AgentEvent, usize)>,
+    held_bytes: usize,
+    dropped: HashMap<InvocationId, u64>,
+}
+
+impl TargetFilter {
+    /// Returns the events to show now.
+    fn accept(&mut self, event: AgentEvent) -> Vec<AgentEvent> {
+        if let AgentEvent::ClientLagged { .. } = event {
+            return vec![event];
+        }
+        let Some(invocation_id) = event_invocation_id(&event) else {
+            return Vec::new();
+        };
+        match self.target {
+            Some(target) if target == invocation_id => vec![event],
+            Some(_) => Vec::new(),
+            None => {
+                let size = held_size(&event);
+                self.held.push_back((invocation_id, event, size));
+                self.held_bytes += size;
+                while self.held_bytes > HELD_EVENT_BYTES
+                    && let Some((dropped, _, size)) = self.held.pop_front()
+                {
+                    self.held_bytes -= size;
+                    *self.dropped.entry(dropped).or_default() += 1;
+                }
+                Vec::new()
+            }
+        }
+    }
+
+    /// Sets the target and returns its held events.
+    fn set_target(&mut self, target: InvocationId) -> Vec<AgentEvent> {
+        self.target = Some(target);
+        let lagged = self
+            .dropped
+            .remove(&target)
+            .map(|number_of_missed_messages| AgentEvent::ClientLagged {
+                number_of_missed_messages,
+            });
+        let events = lagged
+            .into_iter()
+            .chain(
+                self.held
+                    .drain(..)
+                    .filter(|(invocation_id, _, _)| *invocation_id == target)
+                    .map(|(_, event, _)| event),
+            )
+            .collect();
+        self.held_bytes = 0;
+        self.dropped.clear();
+        events
+    }
+}
+
+/// The bytes a held event counts against `HELD_EVENT_BYTES`: its text and a fixed share, so
+/// many small events are bounded as well.
+fn held_size(event: &AgentEvent) -> usize {
+    let text = match event {
+        AgentEvent::StdOut { bytes, .. } | AgentEvent::StdErr { bytes, .. } => bytes.len(),
+        AgentEvent::Log {
+            context, message, ..
+        } => context.len() + message.len(),
+        AgentEvent::InvocationStart { function, .. }
+        | AgentEvent::InvocationFinished { function, .. } => function.len(),
+        AgentEvent::PluginError { .. }
+        | AgentEvent::SnapshotRecoverySucceeded { .. }
+        | AgentEvent::SnapshotRecoveryFailed { .. }
+        | AgentEvent::ClientLagged { .. } => 0,
+    };
+    std::mem::size_of::<AgentEvent>() + text
+}
+
+fn event_invocation_id(event: &AgentEvent) -> Option<InvocationId> {
+    match event {
+        AgentEvent::StdOut { invocation_id, .. }
+        | AgentEvent::StdErr { invocation_id, .. }
+        | AgentEvent::Log { invocation_id, .. } => *invocation_id,
+        AgentEvent::InvocationStart { invocation_id, .. }
+        | AgentEvent::InvocationFinished { invocation_id, .. } => Some(*invocation_id),
+        AgentEvent::PluginError { .. }
+        | AgentEvent::SnapshotRecoverySucceeded { .. }
+        | AgentEvent::SnapshotRecoveryFailed { .. }
+        | AgentEvent::ClientLagged { .. } => None,
+    }
+}
+
 pub struct AgentConnection {
     request: Request,
     connector: Option<Connector>,
-    output: Arc<dyn AgentStreamConsumer>,
-    idempotency_key: Option<IdempotencyKey>,
-    active_target_idempotency_key: Arc<Mutex<Option<IdempotencyKey>>>,
-    goal_reached: Arc<AtomicBool>,
+    http_client: reqwest::Client,
+    output: AgentStreamOutput,
+    consumer: Option<Arc<dyn AgentStreamConsumer>>,
+    agent_name: String,
+    goal: Option<InvocationGoal>,
     ping_interval: Duration,
 }
 
 impl AgentConnection {
     /// Initializes a worker stream. Use `run_forever` to connect and output worker events.
+    /// `agent_name` is the agent's display form, which the events show.
     pub async fn new(
         worker_service_url: Url,
         auth_token: TokenSecret,
-        component_id: &ComponentId,
-        agent_id: String,
+        environment_id: &EnvironmentId,
+        agent_id: &AgentId,
+        agent_name: String,
         connect_options: AgentLogStreamOptions,
         allow_insecure: bool,
         format: Format,
         ping_interval: Duration,
-        idempotency_key: Option<IdempotencyKey>,
+        wait_for_invocation: bool,
     ) -> anyhow::Result<AgentConnection> {
         let (request, connector) = Self::create_request(
             worker_service_url,
             auth_token.secret().to_string(),
-            component_id.0,
+            environment_id,
             agent_id,
             allow_insecure,
         )?;
-        let output = Arc::new(AgentStreamOutput::new(connect_options, format));
-
-        let active_target_idempotency_key = Arc::new(Mutex::new(None));
-        let goal_reached = Arc::new(AtomicBool::new(false));
+        let output = AgentStreamOutput::new(connect_options, format);
 
         Ok(Self {
             request,
             connector,
+            http_client: raw_reqwest_client_builder(&HttpClientConfig::new_for_service_calls(
+                allow_insecure,
+            ))
+            .http1_only()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?,
             output,
-            idempotency_key,
-            active_target_idempotency_key,
-            goal_reached,
+            consumer: None,
+            agent_name,
+            goal: wait_for_invocation.then(InvocationGoal::new),
             ping_interval,
         })
     }
 
-    pub(crate) fn with_consumer(
-        worker_service_url: Url,
-        auth_token: TokenSecret,
-        component_id: &ComponentId,
-        agent_id: String,
-        allow_insecure: bool,
-        ping_interval: Duration,
-        output: Arc<dyn AgentStreamConsumer>,
-    ) -> anyhow::Result<Self> {
-        let (request, connector) = Self::create_request(
-            worker_service_url,
-            auth_token.secret().to_string(),
-            component_id.0,
-            agent_id,
-            allow_insecure,
-        )?;
-        Ok(Self {
-            request,
-            connector,
-            output,
-            idempotency_key: None,
-            active_target_idempotency_key: Arc::new(Mutex::new(None)),
-            goal_reached: Arc::new(AtomicBool::new(false)),
-            ping_interval,
-        })
+    pub(crate) fn with_consumer(mut self, consumer: Arc<dyn AgentStreamConsumer>) -> Self {
+        self.consumer = Some(consumer);
+        self
+    }
+
+    pub(crate) async fn run_once(&self) -> anyhow::Result<()> {
+        self.run().await
+    }
+
+    /// The goal of a connection created with `wait_for_invocation`.
+    #[cfg(test)]
+    pub fn invocation_goal(&self) -> Option<InvocationGoal> {
+        self.goal.clone()
     }
 
     /// Creates a new worker connection and every time the connection is dropped tries to
-    /// reconnect. If there was an idempotency_key goal, and it has been reached, the loop
-    /// exits.
+    /// reconnect. The loop exits when the invocation goal is reached.
     pub async fn run_forever(self) -> anyhow::Result<()> {
-        while !self.goal_reached.load(Ordering::Acquire) {
-            if let Err(error) = self.run_once().await
+        while !self.goal.as_ref().is_some_and(InvocationGoal::is_reached) {
+            if let Err(error) = self.run().await
                 && error
                     .downcast_ref::<crate::error::service::ServiceError>()
                     .is_some_and(|error| error.is_previous_invocation_failed())
@@ -269,53 +567,203 @@ impl AgentConnection {
     }
 
     /// Connects to the worker event stream and outputs incoming messages until the connection is dropped
-    pub(crate) async fn run_once(&self) -> anyhow::Result<()> {
-        let (ws_stream, _) = connect_async_tls_with_config(
+    async fn run(&self) -> anyhow::Result<()> {
+        let (ws_stream, _) = match connect_async_tls_with_config(
             self.request.clone(),
             None,
             false,
             self.connector.clone(),
         )
         .await
-        .map_err(|e| match e {
-            tungstenite::error::Error::Http(http_error_response) => {
-                let status = http_error_response.status().as_u16();
-                match http_error_response.body().clone() {
-                    Some(body) => anyhow!(parse_worker_error(status, body)),
-                    None => anyhow!("Websocket connect failed, HTTP error: {}", status),
+        {
+            Ok(connection) => connection,
+            Err(tungstenite::error::Error::Http(response)) => {
+                if let Some(body) = response.body() {
+                    let error = parse_worker_error(response.status().as_u16(), body.clone());
+                    if matches!(
+                        error.kind,
+                        crate::error::service::ServiceErrorKind::ErrorResponse(_)
+                    ) {
+                        return Err(error.into());
+                    }
                 }
+                // Tungstenite retains only the body bytes read with the handshake headers.
+                // Repeat the read-only request with an HTTP client to read the complete error.
+                let mut url = Url::parse(&self.request.uri().to_string())?;
+                let scheme = if url.scheme() == "ws" {
+                    "http"
+                } else {
+                    "https"
+                };
+                url.set_scheme(scheme)
+                    .map_err(|()| anyhow!("Failed to set HTTP url scheme"))?;
+                let response = self
+                    .http_client
+                    .get(url)
+                    .headers(self.request.headers().clone())
+                    .send()
+                    .await?;
+                let status = response.status().as_u16();
+                return Err(parse_worker_error(status, response.bytes().await?.to_vec()).into());
             }
-            _ => anyhow!("Websocket connect failed, error: {}", e),
-        })?;
+            Err(error) => return Err(anyhow!("Websocket connect failed, error: {}", error)),
+        };
 
         let (write, read) = ws_stream.split();
-        self.output.connected().await;
+        if let Some(consumer) = &self.consumer {
+            consumer.connected().await;
+        }
+
+        let ping_interval = self.ping_interval;
+        let pings = AbortOnDropHandle::new(task::spawn(async move {
+            Self::ping_loop(write, ping_interval).await
+        }));
 
         let output = self.output.clone();
-        let active_target_idempotency_key = self.active_target_idempotency_key.clone();
-        let idempotency_key = self.idempotency_key.clone();
-        let goal_reached = self.goal_reached.clone();
-        tokio::select! {
-            error = Self::ping_loop(write, self.ping_interval) => Err(error),
-            () = Self::read_loop(
-                read,
-                output,
-                active_target_idempotency_key,
-                idempotency_key,
-                goal_reached,
-            ) => Ok(()),
+        let consumer = self.consumer.clone();
+        let agent_name = self.agent_name.clone();
+        let goal = self.goal.clone();
+        let read_messages = AbortOnDropHandle::new(task::spawn(async move {
+            Self::read_loop(read, output, consumer, agent_name, goal).await;
+        }));
+
+        // Both tasks end with this connection, also when the caller drops it: a detached read
+        // loop of a dropped connection would show events again after the reconnect.
+        match future::select(pings, read_messages).await {
+            Either::Left((Ok(result), _)) => Err(result),
+            Either::Left((Err(err), _)) => Err(anyhow!(err)),
+            Either::Right((Ok(_), _)) => Ok(()),
+            Either::Right((Err(err), _)) => Err(anyhow!(err)),
+        }
+    }
+
+    async fn emit(output: &AgentStreamOutput, agent_name: &str, event: AgentEvent) {
+        let display_id = |invocation_id: InvocationId| format!("{agent_name}.{invocation_id}");
+        match event {
+            AgentEvent::StdOut {
+                timestamp,
+                bytes,
+                invocation_id,
+            } => {
+                output
+                    .emit_stdout(
+                        timestamp,
+                        String::from_utf8_lossy(&bytes).to_string(),
+                        invocation_id.map(display_id),
+                    )
+                    .await;
+            }
+            AgentEvent::StdErr {
+                timestamp,
+                bytes,
+                invocation_id,
+            } => {
+                output
+                    .emit_stderr(
+                        timestamp,
+                        String::from_utf8_lossy(&bytes).to_string(),
+                        invocation_id.map(display_id),
+                    )
+                    .await;
+            }
+            AgentEvent::Log {
+                timestamp,
+                level,
+                context,
+                message,
+                invocation_id,
+            } => {
+                output
+                    .emit_log(
+                        timestamp,
+                        level,
+                        context,
+                        message,
+                        invocation_id.map(display_id),
+                    )
+                    .await;
+            }
+            AgentEvent::InvocationStart {
+                timestamp,
+                function,
+                invocation_id,
+            } => {
+                output
+                    .emit_invocation_start(timestamp, function, display_id(invocation_id))
+                    .await;
+            }
+            AgentEvent::InvocationFinished {
+                timestamp,
+                function,
+                invocation_id,
+            } => {
+                output
+                    .emit_invocation_finished(timestamp, function, display_id(invocation_id))
+                    .await;
+            }
+            AgentEvent::PluginError {
+                timestamp,
+                plugin_name,
+                message,
+            } => {
+                output
+                    .emit_log(
+                        timestamp,
+                        LogLevel::Error,
+                        format!("plugin:{plugin_name}"),
+                        message,
+                        None,
+                    )
+                    .await;
+            }
+            AgentEvent::SnapshotRecoverySucceeded {
+                timestamp,
+                snapshot_index,
+            } => {
+                output
+                    .emit_log(
+                        timestamp,
+                        LogLevel::Info,
+                        "snapshot-recovery".to_string(),
+                        format!("loaded snapshot from oplog index {snapshot_index}"),
+                        None,
+                    )
+                    .await;
+            }
+            AgentEvent::SnapshotRecoveryFailed {
+                timestamp,
+                snapshot_index,
+                error,
+            } => {
+                output
+                    .emit_log(
+                        timestamp,
+                        LogLevel::Error,
+                        "snapshot-recovery".to_string(),
+                        format!(
+                            "failed to load snapshot from oplog index {snapshot_index}: {error}"
+                        ),
+                        None,
+                    )
+                    .await;
+            }
+            AgentEvent::ClientLagged {
+                number_of_missed_messages,
+            } => {
+                output
+                    .emit_missed_messages(Timestamp::now_utc(), number_of_missed_messages)
+                    .await;
+            }
         }
     }
 
     fn create_request(
         worker_service_url: Url,
         auth_token: String,
-        component_id: Uuid,
-        agent_id: String,
+        environment_id: &EnvironmentId,
+        agent_id: &AgentId,
         allow_insecure: bool,
     ) -> anyhow::Result<(Request, Option<Connector>)> {
-        AgentId::validate_length(&agent_id).map_err(|err| anyhow!(err))?;
-
         let mut url = worker_service_url;
 
         let ws_schema = if url.scheme() == "http" { "ws" } else { "wss" };
@@ -325,10 +773,11 @@ impl AgentConnection {
         url.path_segments_mut()
             .map_err(|()| anyhow!("Failed to get url path for ws url".to_string()))?
             .push("v1")
-            .push("components")
-            .push(&component_id.to_string())
-            .push("workers")
-            .push(&agent_id)
+            .push("runtime")
+            .push("envs")
+            .push(&environment_id.to_string())
+            .push("agents")
+            .push(&agent_id.to_string())
             .push("connect");
 
         debug!(url = url.as_str(), "Worker stream connect");
@@ -377,202 +826,98 @@ impl AgentConnection {
     }
 
     async fn read_loop(
-        read: SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>,
-        output: Arc<dyn AgentStreamConsumer>,
-        active_target_idempotency_key: Arc<Mutex<Option<IdempotencyKey>>>,
-        idempotency_key_to_look_for: Option<IdempotencyKey>,
-        goal_reached: Arc<AtomicBool>,
+        mut read: SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>,
+        output: AgentStreamOutput,
+        consumer: Option<Arc<dyn AgentStreamConsumer>>,
+        agent_name: String,
+        goal: Option<InvocationGoal>,
     ) {
-        let result = read
-            .try_for_each(|message| {
-                let output = output.clone();
-                let idempotency_key_to_look_for = idempotency_key_to_look_for.clone();
-                let active_target_idempotency_key = active_target_idempotency_key.clone();
-                let goal_reached = goal_reached.clone();
-                async move {
-                    let mut active_target_idempotency_key =
-                        active_target_idempotency_key.lock().await;
-                    let matching = match &idempotency_key_to_look_for {
-                        Some(idempotency_key_to_look_for) => {
-                            if let Some(active_target_idempotency_key) =
-                                &*active_target_idempotency_key
-                            {
-                                idempotency_key_to_look_for == active_target_idempotency_key
-                            } else {
-                                false
+        let mut filter = TargetFilter::default();
+        let mut target = goal.as_ref().map(|goal| goal.target.subscribe());
+        let result = loop {
+            let events = if let Some(target_rx) = target.as_mut()
+                && filter.target.is_none()
+                && let Some(invocation_id) = *target_rx.borrow_and_update()
+            {
+                filter.set_target(invocation_id)
+            } else {
+                let message = tokio::select! {
+                    message = read.next() => message,
+                    _ = async {
+                        match target.as_mut() {
+                            Some(target_rx) if filter.target.is_none() => {
+                                let _ = target_rx.changed().await;
                             }
+                            _ => future::pending::<()>().await,
                         }
-                        None => true,
-                    };
-
-                    let worker_event = Self::parse_websocket_message(message);
-                    match worker_event {
-                        None => {}
-                        Some(msg) => match msg {
-                            AgentEvent::StdOut { timestamp, bytes } => {
-                                if matching {
-                                    output
-                                        .consume(AgentStreamItem::Stdout {
-                                            timestamp,
-                                            message: String::from_utf8_lossy(&bytes).to_string(),
-                                        })
-                                        .await;
-                                }
-                            }
-                            AgentEvent::StdErr { timestamp, bytes } => {
-                                if matching {
-                                    output
-                                        .consume(AgentStreamItem::Stderr {
-                                            timestamp,
-                                            message: String::from_utf8_lossy(&bytes).to_string(),
-                                        })
-                                        .await;
-                                }
-                            }
-                            AgentEvent::Log {
-                                timestamp,
-                                level,
-                                context,
-                                message,
-                            } => {
-                                if matching {
-                                    output
-                                        .consume(AgentStreamItem::Log {
-                                            timestamp,
-                                            level,
-                                            context,
-                                            message,
-                                        })
-                                        .await;
-                                }
-                            }
-                            AgentEvent::InvocationStart {
-                                timestamp,
-                                function,
-                                idempotency_key,
-                            } => {
-                                if matching
-                                    || idempotency_key_to_look_for.as_ref()
-                                        == Some(&idempotency_key)
-                                {
-                                    if idempotency_key_to_look_for.as_ref()
-                                        == Some(&idempotency_key)
-                                    {
-                                        *active_target_idempotency_key =
-                                            Some(idempotency_key.clone());
-                                    }
-                                    output
-                                        .consume(AgentStreamItem::InvocationStarted {
-                                            timestamp,
-                                            function,
-                                            idempotency_key,
-                                        })
-                                        .await;
-                                }
-                            }
-                            AgentEvent::InvocationFinished {
-                                timestamp,
-                                function,
-                                idempotency_key,
-                            } => {
-                                if matching {
-                                    output
-                                        .consume(AgentStreamItem::InvocationFinished {
-                                            timestamp,
-                                            function,
-                                            idempotency_key: idempotency_key.clone(),
-                                        })
-                                        .await;
-
-                                    if idempotency_key_to_look_for == Some(idempotency_key) {
-                                        active_target_idempotency_key.take();
-                                        goal_reached.store(true, Ordering::Release);
-                                    }
-                                }
-                            }
-                            AgentEvent::PluginError {
-                                timestamp,
-                                plugin_name,
-                                message,
-                            } => {
-                                if matching {
-                                    output
-                                        .consume(AgentStreamItem::PluginError {
-                                            timestamp,
-                                            plugin_name,
-                                            message,
-                                        })
-                                        .await;
-                                }
-                            }
-                            AgentEvent::SnapshotRecoverySucceeded {
-                                timestamp,
-                                snapshot_index,
-                            } => {
-                                if matching {
-                                    output
-                                        .consume(AgentStreamItem::SnapshotRecoverySucceeded {
-                                            timestamp,
-                                            snapshot_index: snapshot_index.as_u64(),
-                                        })
-                                        .await;
-                                }
-                            }
-                            AgentEvent::SnapshotRecoveryFailed {
-                                timestamp,
-                                snapshot_index,
-                                error,
-                            } => {
-                                if matching {
-                                    output
-                                        .consume(AgentStreamItem::SnapshotRecoveryFailed {
-                                            timestamp,
-                                            snapshot_index: snapshot_index.as_u64(),
-                                            error,
-                                        })
-                                        .await;
-                                }
-                            }
-                            AgentEvent::ClientLagged {
-                                number_of_missed_messages,
-                            } => {
-                                output
-                                    .consume(AgentStreamItem::ServerLagged {
-                                        timestamp: Timestamp::now_utc(),
-                                        missed: number_of_missed_messages,
-                                    })
-                                    .await;
-                            }
-                        },
-                    }
-
-                    if goal_reached.load(Ordering::Acquire) {
-                        // Early return from the stream as the goal of observing a given idempotency key has been reached
-                        Err(tungstenite::error::Error::ConnectionClosed)
-                    } else {
-                        Ok(())
-                    }
+                    } => continue,
+                };
+                let message = match message {
+                    None => break Ok(()),
+                    Some(Err(error)) => break Err(error),
+                    Some(Ok(message)) => message,
+                };
+                match Self::parse_websocket_message(message) {
+                    None => continue,
+                    Some(event) if goal.is_some() => filter.accept(event),
+                    Some(event) => vec![event],
                 }
-            })
-            .await;
+            };
+            let mut target_finished = false;
+            for event in events {
+                let is_target_finish = matches!(
+                    &event,
+                    AgentEvent::InvocationFinished { invocation_id, .. }
+                        if filter.target == Some(*invocation_id)
+                );
+                if is_target_finish && let Some(goal) = &goal {
+                    let _ = goal
+                        .output_written
+                        .subscribe()
+                        .wait_for(|written| *written)
+                        .await;
+                }
+                target_finished |= is_target_finish;
+                if let Some(consumer) = &consumer {
+                    consumer.consume(event.into()).await;
+                } else {
+                    Self::emit(&output, &agent_name, event).await;
+                }
+            }
+            if target_finished && let Some(goal) = &goal {
+                goal.reached.store(true, Ordering::Release);
+                break Ok(());
+            }
+        };
 
         match result {
             Ok(()) | Err(tungstenite::error::Error::ConnectionClosed) => {
                 // successful exit
-                output
-                    .consume(AgentStreamItem::StreamClosed {
-                        timestamp: Timestamp::now_utc(),
-                    })
-                    .await;
+                if let Some(consumer) = &consumer {
+                    consumer
+                        .consume(AgentStreamItem::StreamClosed {
+                            timestamp: Timestamp::now_utc(),
+                        })
+                        .await;
+                } else {
+                    output.emit_stream_closed(Timestamp::now_utc()).await;
+                }
             }
             Err(error) => {
-                output
-                    .consume(AgentStreamItem::StreamError {
-                        timestamp: Timestamp::now_utc(),
-                        error: error.to_string(),
-                    })
-                    .await;
+                if let Some(consumer) = &consumer {
+                    consumer
+                        .consume(AgentStreamItem::StreamError {
+                            timestamp: Timestamp::now_utc(),
+                            error: error.to_string(),
+                        })
+                        .await;
+                } else {
+                    output.emit_stream_error(Timestamp::now_utc(), error).await;
+                }
             }
+        }
+        if let Some(consumer) = &consumer {
+            consumer.flush().await;
         }
     }
 
@@ -632,87 +977,14 @@ mod tests {
     use test_r::test;
     use tokio::net::TcpListener;
     use tokio_tungstenite::accept_async;
+    use uuid::Uuid;
 
-    #[test]
-    async fn invocation_stream_waits_for_target_finish_after_nested_calls() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
-        let target = IdempotencyKey::fresh();
-        let child = IdempotencyKey::fresh();
-        let grandchild = IdempotencyKey::fresh();
-        let unrelated = IdempotencyKey::fresh();
-        let timestamp = Timestamp::now_utc();
-        let events = [
-            AgentEvent::InvocationStart {
-                timestamp,
-                function: "unrelated".into(),
-                idempotency_key: unrelated.clone(),
-            },
-            AgentEvent::StdOut {
-                timestamp,
-                bytes: b"unrelated output must be filtered\n".to_vec(),
-            },
-            AgentEvent::InvocationFinished {
-                timestamp,
-                function: "unrelated".into(),
-                idempotency_key: unrelated,
-            },
-            AgentEvent::InvocationStart {
-                timestamp,
-                function: "hello".into(),
-                idempotency_key: target.clone(),
-            },
-            AgentEvent::InvocationStart {
-                timestamp,
-                function: "child".into(),
-                idempotency_key: child.clone(),
-            },
-            AgentEvent::InvocationStart {
-                timestamp,
-                function: "grandchild".into(),
-                idempotency_key: grandchild,
-            },
-            AgentEvent::StdOut {
-                timestamp,
-                bytes: b"nested stdout\n".to_vec(),
-            },
-            AgentEvent::StdErr {
-                timestamp,
-                bytes: b"nested stderr\n".to_vec(),
-            },
-            AgentEvent::InvocationFinished {
-                timestamp,
-                function: "child".into(),
-                idempotency_key: child,
-            },
-            AgentEvent::Log {
-                timestamp,
-                level: LogLevel::Info,
-                context: "hello".into(),
-                message: "summary after nested calls".into(),
-            },
-            // Terminal events can use a different function name from the start.
-            AgentEvent::InvocationFinished {
-                timestamp,
-                function: "interrupted during retry".into(),
-                idempotency_key: target.clone(),
-            },
-        ];
-        let server = async move {
-            let (socket, _) = listener.accept().await.unwrap();
-            let mut websocket = accept_async(socket).await.unwrap();
-            for event in events {
-                websocket
-                    .send(Message::Text(serde_json::to_string(&event).unwrap().into()))
-                    .await
-                    .unwrap();
-            }
-            websocket.close(None).await.unwrap();
-        };
-        let connection = AgentConnection::new(
+    async fn connection(url: Url) -> anyhow::Result<AgentConnection> {
+        AgentConnection::new(
             url,
             TokenSecret::new(),
-            &ComponentId(Uuid::new_v4()),
+            &EnvironmentId(Uuid::new_v4()),
+            &AgentId::from_parts(7, 1),
             "test-agent".into(),
             AgentLogStreamOptions {
                 colors: false,
@@ -723,16 +995,280 @@ mod tests {
             false,
             Format::Json,
             Duration::from_secs(60),
-            Some(target),
+            true,
         )
         .await
-        .unwrap();
+    }
+
+    /// An unrelated invocation finishes before the target, and nested calls of the target
+    /// never finish.
+    fn events(target: InvocationId) -> Vec<AgentEvent> {
+        let child = InvocationId(Uuid::new_v4());
+        let unrelated = InvocationId(Uuid::new_v4());
+        let timestamp = Timestamp::now_utc();
+        vec![
+            AgentEvent::InvocationStart {
+                timestamp,
+                function: "unrelated".into(),
+                invocation_id: unrelated,
+            },
+            AgentEvent::StdOut {
+                timestamp,
+                bytes: b"unrelated output\n".to_vec(),
+                invocation_id: Some(unrelated),
+            },
+            AgentEvent::InvocationFinished {
+                timestamp,
+                function: "unrelated".into(),
+                invocation_id: unrelated,
+            },
+            AgentEvent::InvocationStart {
+                timestamp,
+                function: "hello".into(),
+                invocation_id: target,
+            },
+            AgentEvent::InvocationStart {
+                timestamp,
+                function: "child".into(),
+                invocation_id: child,
+            },
+            AgentEvent::StdOut {
+                timestamp,
+                bytes: b"nested stdout\n".to_vec(),
+                invocation_id: Some(child),
+            },
+            AgentEvent::Log {
+                timestamp,
+                level: LogLevel::Info,
+                context: "hello".into(),
+                message: "summary after nested calls".into(),
+                invocation_id: Some(target),
+            },
+            // Terminal events can use a different function name from the start.
+            AgentEvent::InvocationFinished {
+                timestamp,
+                function: "interrupted during retry".into(),
+                invocation_id: target,
+            },
+        ]
+    }
+
+    async fn send_events(listener: TcpListener, events: Vec<AgentEvent>, close: bool) {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut websocket = accept_async(socket).await.unwrap();
+        for event in events {
+            websocket
+                .send(Message::Text(serde_json::to_string(&event).unwrap().into()))
+                .await
+                .unwrap();
+        }
+        if close {
+            websocket.close(None).await.unwrap();
+        } else {
+            future::pending::<()>().await;
+        }
+    }
+
+    #[test]
+    fn target_filter_shows_only_the_target_after_replayed_history() {
+        let target = InvocationId(Uuid::new_v4());
+        let earlier = InvocationId(Uuid::new_v4());
+        let timestamp = Timestamp::now_utc();
+        let stdout = |text: &str, invocation_id| AgentEvent::StdOut {
+            timestamp,
+            bytes: text.as_bytes().to_vec(),
+            invocation_id,
+        };
+        let mut filter = TargetFilter::default();
+
+        let lagged = AgentEvent::ClientLagged {
+            number_of_missed_messages: 3,
+        };
+        assert_eq!(filter.accept(lagged.clone()), vec![lagged]);
+
+        // Replayed history and early target output are held until the target is known.
+        for event in [
+            stdout("initialization", None),
+            stdout("earlier", Some(earlier)),
+            AgentEvent::InvocationFinished {
+                timestamp,
+                function: "run".into(),
+                invocation_id: earlier,
+            },
+            stdout("target 1", Some(target)),
+        ] {
+            assert_eq!(filter.accept(event), vec![]);
+        }
+        assert_eq!(
+            filter.set_target(target),
+            vec![stdout("target 1", Some(target))]
+        );
+
+        assert_eq!(filter.accept(stdout("later", Some(earlier))), vec![]);
+        assert_eq!(filter.accept(stdout("no invocation", None)), vec![]);
+        assert_eq!(
+            filter.accept(stdout("target 2", Some(target))),
+            vec![stdout("target 2", Some(target))]
+        );
+    }
+
+    #[test]
+    fn target_filter_drops_the_oldest_held_events_past_its_bound() {
+        let target = InvocationId(Uuid::new_v4());
+        let earlier = InvocationId(Uuid::new_v4());
+        let timestamp = Timestamp::now_utc();
+        let mebibyte = |byte: u8, invocation_id| AgentEvent::StdOut {
+            timestamp,
+            bytes: vec![byte; 1024 * 1024],
+            invocation_id: Some(invocation_id),
+        };
+        let mut filter = TargetFilter::default();
+
+        // The target's first output is the oldest held event, so the bound drops it before the
+        // newer output of the earlier invocation.
+        for event in [
+            mebibyte(1, target),
+            mebibyte(2, earlier),
+            mebibyte(3, earlier),
+            mebibyte(4, earlier),
+            mebibyte(5, earlier),
+            mebibyte(6, target),
+        ] {
+            assert_eq!(filter.accept(event), vec![]);
+            assert!(filter.held_bytes <= HELD_EVENT_BYTES);
+        }
+        assert_eq!(
+            filter.set_target(target),
+            vec![
+                AgentEvent::ClientLagged {
+                    number_of_missed_messages: 1,
+                },
+                mebibyte(6, target),
+            ]
+        );
+        assert_eq!(filter.held_bytes, 0);
+    }
+
+    #[test]
+    async fn stream_returns_fatal_errors_with_complete_or_fragmented_bodies() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        for fragmented in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+            let connection = connection(url).await.unwrap();
+            let body = serde_json::to_vec(&golem_client::model::ErrorBodyWithOptionalWorkerError {
+                error: "Previous Invocation Failed".into(),
+                code: "INTERNAL_PREVIOUS_INVOCATION_FAILED".into(),
+                worker_error: Some(golem_client::model::WorkerErrorDetails {
+                    cause: "intentional invocation failure".into(),
+                    stderr: "failure details".repeat(if fragmented { 1024 } else { 1 }),
+                }),
+            })
+            .unwrap();
+            let server = AbortOnDropHandle::new(tokio::spawn(async move {
+                let mut responses = tokio::task::JoinSet::new();
+                for attempt in 0..100 {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let (status, body) =
+                        if (fragmented && attempt < 2) || (!fragmented && attempt > 0) {
+                            ("503 Service Unavailable", b"server starting".to_vec())
+                        } else {
+                            ("500 Internal Server Error", body.clone())
+                        };
+                    responses.spawn(async move {
+                        let mut request = Vec::new();
+                        loop {
+                            let byte = socket.read_u8().await.unwrap();
+                            request.push(byte);
+                            if request.ends_with(b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        let headers = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        if fragmented {
+                            socket.write_all(headers.as_bytes()).await.unwrap();
+                            time::sleep(Duration::from_millis(50)).await;
+                            // The websocket client can close as soon as it sees the headers.
+                            let _ = socket.write_all(&body).await;
+                        } else {
+                            socket
+                                .write_all(&[headers.as_bytes(), &body].concat())
+                                .await
+                                .unwrap();
+                        }
+                    });
+                }
+            }));
+
+            let error = time::timeout(Duration::from_secs(5), connection.run_forever())
+                .await
+                .expect("a fatal HTTP response must not reconnect forever")
+                .unwrap_err();
+            assert!(
+                error
+                    .downcast_ref::<crate::error::service::ServiceError>()
+                    .unwrap()
+                    .is_previous_invocation_failed()
+            );
+            assert!(error.to_string().contains("intentional invocation failure"));
+            drop(server);
+        }
+    }
+
+    #[test]
+    async fn invocation_stream_waits_for_target_finish_after_nested_calls() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let target = InvocationId(Uuid::new_v4());
+        let connection = connection(url).await.unwrap();
+        let goal = connection.invocation_goal().unwrap();
+        goal.set_target(target);
+        goal.set_output_written();
 
         time::timeout(Duration::from_secs(5), async {
-            let (result, ()) = tokio::join!(connection.run_forever(), server);
+            let (result, ()) = tokio::join!(
+                connection.run_forever(),
+                send_events(listener, events(target), true)
+            );
             result.unwrap();
         })
         .await
         .expect("the stream must exit after the target finish, even with unfinished nested calls");
+    }
+
+    #[test]
+    async fn invocation_stream_ends_after_the_target_finish_and_the_callers_output() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let target = InvocationId(Uuid::new_v4());
+        let connection = connection(url).await.unwrap();
+        let goal = connection.invocation_goal().unwrap();
+        // The socket stays open, so only the goal can end the connection.
+        let server = tokio::spawn(send_events(listener, events(target), false));
+        let run = tokio::spawn(connection.run_forever());
+
+        time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !run.is_finished(),
+            "an unrelated finish must not end the stream"
+        );
+        goal.set_target(target);
+        time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !run.is_finished(),
+            "the target finish must wait for the caller's own output"
+        );
+        goal.set_output_written();
+
+        time::timeout(Duration::from_secs(5), run)
+            .await
+            .expect("setting an already finished target must end the stream")
+            .unwrap()
+            .unwrap();
+        server.abort();
     }
 }

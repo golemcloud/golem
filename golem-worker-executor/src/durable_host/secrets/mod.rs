@@ -12,8 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub(crate) mod disguise;
+pub(crate) mod resolver;
 pub mod types;
 
+use crate::durable_host::authorization::context::OperatorBypass;
 use crate::durable_host::authorization::targets::secret_target;
 use crate::durable_host::concurrent::{
     CallReplayOutcome, DurableCallSession, NotCancellable, ResolvedCall,
@@ -23,13 +26,12 @@ use crate::durable_host::secrets::types::SecretEntry;
 use crate::durable_host::{DurabilityHost, DurableWorkerCtx, InternalRetryResult};
 use crate::preview2::golem::secrets::reveal;
 use crate::preview2::golem::secrets::types as secret_types;
-use crate::preview2::golem::secrets::types::{
-    SecretError, SecretId, SecretMetadata, SecretVersion,
-};
+use crate::preview2::golem::secrets::types::{SecretError, SecretId, SecretMetadata};
 use crate::workerctx::WorkerCtx;
 use anyhow::anyhow;
-use chrono::Utc;
-use golem_common::model::agent_secret::{AgentSecretRevision, CanonicalAgentSecretPath};
+use golem_common::model::agent_secret::{
+    AgentSecretReadMode, AgentSecretRevisionSelector, CanonicalAgentSecretPath,
+};
 use golem_common::model::card::PermissionTarget;
 use golem_common::model::card::SecretVerb;
 use golem_common::model::card::owner::EnvironmentOwnerPattern;
@@ -63,22 +65,15 @@ pub(super) fn secret_entry<'a, Ctx: WorkerCtx>(
 }
 
 fn secret_id_bytes(entry: &SecretEntry) -> SecretId {
-    let mut bytes = Vec::with_capacity(24);
-    bytes.extend_from_slice(entry.secret_id.0.as_bytes());
-    bytes.extend_from_slice(&entry.pinned_revision.get().to_be_bytes());
-    SecretId { bytes }
-}
-
-fn secret_version_bytes(revision: AgentSecretRevision) -> SecretVersion {
-    SecretVersion {
-        bytes: revision.get().to_be_bytes().to_vec(),
+    SecretId {
+        bytes: entry.secret_id.0.as_bytes().to_vec(),
     }
 }
 
 fn secret_metadata(entry: &SecretEntry) -> SecretMetadata {
     SecretMetadata {
         config_key: entry.config_key.clone(),
-        version: Some(secret_version_bytes(entry.pinned_revision)),
+        version: None,
         resolved_at: SerializableDateTime::from(entry.resolved_at).into(),
         category: entry.category.clone(),
     }
@@ -147,7 +142,7 @@ pub(super) fn canonical_config_key(
         })
 }
 
-fn canonical_secret_resource_segments(
+pub(super) fn canonical_secret_resource(
     segments: Option<&[String]>,
 ) -> Result<String, SecretRevealError> {
     let segments = segments.ok_or_else(|| {
@@ -167,35 +162,22 @@ fn canonical_secret_resource_segments(
     Ok(segments.join("."))
 }
 
-pub(super) fn canonical_secret_resource(entry: &SecretEntry) -> Result<String, SecretRevealError> {
-    canonical_secret_resource_segments(entry.config_key.as_deref())
-}
-
-pub(super) fn environment_owner<Ctx: WorkerCtx>(
-    ctx: &DurableWorkerCtx<Ctx>,
-) -> EnvironmentOwnerPattern {
-    let component = ctx.owner_component_metadata();
-    EnvironmentOwnerPattern::Environment {
-        account: component.account_email.clone(),
-        application: component.application_name.clone(),
-        environment: component.environment_name.clone(),
-    }
-}
-
-pub(crate) fn secret_hold_target_for_path<Ctx: WorkerCtx>(
-    ctx: &DurableWorkerCtx<Ctx>,
+pub(crate) fn secret_hold_target_for_path(
+    owner: EnvironmentOwnerPattern,
     segments: &[String],
 ) -> Result<PermissionTarget, WorkerExecutorError> {
-    let resource = canonical_secret_resource_segments(Some(segments))
+    let resource = canonical_secret_resource(Some(segments))
         .map_err(|_| WorkerExecutorError::runtime("secret handle has an invalid config key"))?;
-    secret_target(environment_owner(ctx), SecretVerb::Hold, &resource)
+    secret_target(owner, SecretVerb::Hold, &resource)
         .map_err(|_| WorkerExecutorError::runtime("secret handle has an invalid config key"))
 }
 
-fn secret_paths_for_value(value: &SchemaValue) -> Result<Vec<&[String]>, WorkerExecutorError> {
-    fn collect<'a>(
-        value: &'a SchemaValue,
-        paths: &mut Vec<&'a [String]>,
+pub(crate) fn secret_entries_for_value(
+    value: &SchemaValue,
+) -> Result<Vec<SecretEntry>, WorkerExecutorError> {
+    fn collect(
+        value: &SchemaValue,
+        paths: &mut Vec<SecretEntry>,
     ) -> Result<(), WorkerExecutorError> {
         match value {
             SchemaValue::Record { fields }
@@ -229,14 +211,14 @@ fn secret_paths_for_value(value: &SchemaValue) -> Result<Vec<&[String]>, WorkerE
             },
             SchemaValue::Union(payload) => collect(&payload.body, paths)?,
             SchemaValue::Secret(snapshot) => {
-                SecretEntry::from_snapshot(snapshot)
+                let entry = SecretEntry::from_snapshot(snapshot)
                     .map_err(|_| WorkerExecutorError::runtime("invalid secret handle snapshot"))?;
-                let path = snapshot.config_key.as_ref().ok_or_else(|| {
+                canonical_config_key(&entry).map_err(|_| {
                     WorkerExecutorError::runtime(
                         "secret handle is not backed by a versioned config key",
                     )
                 })?;
-                paths.push(path);
+                paths.push(entry);
             }
             _ => {}
         }
@@ -248,14 +230,17 @@ fn secret_paths_for_value(value: &SchemaValue) -> Result<Vec<&[String]>, WorkerE
     Ok(paths)
 }
 
-pub(crate) fn secret_hold_targets_for_value<Ctx: WorkerCtx>(
-    ctx: &DurableWorkerCtx<Ctx>,
+pub(crate) async fn secret_hold_targets_for_value(
+    environments: &dyn crate::services::environment_state::EnvironmentStateService,
+    holder_environment_id: golem_common::model::environment::EnvironmentId,
     value: &SchemaValue,
-) -> Result<Vec<PermissionTarget>, WorkerExecutorError> {
-    secret_paths_for_value(value)?
-        .into_iter()
-        .map(|path| secret_hold_target_for_path(ctx, path))
-        .collect()
+) -> Result<(Vec<PermissionTarget>, OperatorBypass), WorkerExecutorError> {
+    resolver::permission_targets(
+        environments,
+        holder_environment_id,
+        &secret_entries_for_value(value)?,
+    )
+    .await
 }
 
 impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
@@ -279,18 +264,20 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             ))));
         }
 
-        let denied = match canonical_secret_resource(entry) {
-            Ok(resource) => {
-                match secret_target(environment_owner(self), SecretVerb::Reveal, &resource) {
-                    Ok(target) => self
-                        .authorize_live_permission(&target)
-                        .await?
-                        .err()
-                        .map(|_| permission_denied()),
-                    Err(_) => Some(permission_denied()),
-                }
-            }
-            Err(_) => Some(permission_denied()),
+        let denied = match resolver::permission_target(
+            self.state.environment_state_service.as_ref(),
+            self.owner_component_metadata().environment_id,
+            entry,
+            SecretVerb::Reveal,
+        )
+        .await?
+        {
+            Ok((target, bypass)) => self
+                .authorize_live_permissions_with(&[target], bypass)
+                .await?
+                .err()
+                .map(|_| permission_denied()),
+            Err(error) => Some(error),
         };
         Ok(denied)
     }
@@ -302,11 +289,24 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         if !self.state.is_live() {
             return Ok(true);
         }
-        let targets = secret_hold_targets_for_value(self, value)?;
+        let (targets, bypass) = match secret_hold_targets_for_value(
+            self.state.environment_state_service.as_ref(),
+            self.owner_component_metadata().environment_id,
+            value,
+        )
+        .await
+        {
+            Ok(targets) => targets,
+            Err(WorkerExecutorError::PermissionDenied { .. }) => return Ok(false),
+            Err(error) => return Err(error),
+        };
         if targets.is_empty() {
             Ok(true)
         } else {
-            Ok(self.authorize_live_permissions(&targets).await?.is_ok())
+            Ok(self
+                .authorize_live_permissions_with(&targets, bypass)
+                .await?
+                .is_ok())
         }
     }
 }
@@ -319,6 +319,7 @@ fn classify_secret_revision_error(error: &WorkerExecutorError) -> HostFailureKin
     match error {
         WorkerExecutorError::InvalidRequest { .. }
         | WorkerExecutorError::AgentAlreadyExists { .. }
+        | WorkerExecutorError::CreateIdempotencyKeyConflict { .. }
         | WorkerExecutorError::AgentNotFound { .. }
         | WorkerExecutorError::PromiseNotFound { .. }
         | WorkerExecutorError::PromiseDropped { .. }
@@ -338,11 +339,6 @@ fn classify_secret_revision_error(error: &WorkerExecutorError) -> HostFailureKin
 fn reveal_error_to_wit(error: SecretRevealError) -> SecretError {
     match error {
         SecretRevealError::Unavailable(message) => SecretError::Unavailable(message),
-        SecretRevealError::VersionNotFound(revision) => {
-            SecretError::VersionNotFound(SecretVersion {
-                bytes: revision.to_be_bytes().to_vec(),
-            })
-        }
         SecretRevealError::Internal(message) => SecretError::Internal(message),
     }
 }
@@ -415,35 +411,41 @@ impl<Ctx: WorkerCtx> reveal::Host for DurableWorkerCtx<Ctx> {
         expected: golem_schema::schema::wit::wire::SchemaGraph,
     ) -> anyhow::Result<Result<SchemaValueTree, SecretError>> {
         let entry = secret_entry(self, &s)?.clone();
+        let expected_graph = match decode_graph(&expected) {
+            Ok(graph) => graph,
+            Err(error) => {
+                return Ok(Err(SecretError::Internal(format!(
+                    "invalid expected schema graph: {error}"
+                ))));
+            }
+        };
+        let request = HostRequestSecretReveal {
+            identity: entry.identity(),
+            expected_type: expected_graph.clone(),
+        };
         let begun = DurableCallSession::<GolemSecretsReveal, NotCancellable>::begin(
             self,
             DurableFunctionType::ReadRemote,
         )
         .await?;
 
-        let (mut handle, mut denied, mut expected_graph) = match begun.resolve(self).await? {
+        let (mut handle, mut denied) = match begun.resolve(self).await? {
             ResolvedCall::Live(begun) => {
                 let denied = self.secret_reveal_denial(&entry).await?;
-                let expected_graph = match decode_graph(&expected) {
-                    Ok(graph) => graph,
-                    Err(error) => {
-                        return Ok(Err(SecretError::Internal(format!(
-                            "invalid expected schema graph: {error}"
-                        ))));
-                    }
-                };
-                let handle = begun
-                    .start_live(
-                        self,
-                        HostRequestSecretReveal {
-                            secret_id: entry.secret_id.0,
-                            expected_type: expected_graph.clone(),
-                        },
-                    )
-                    .await?;
-                (handle, denied, Some(expected_graph))
+                let handle = begun.start_live(self, request.clone()).await?;
+                (handle, denied)
             }
-            ResolvedCall::Replay(handle) => (handle, None, None),
+            ResolvedCall::Replay(mut handle) => {
+                let recorded = handle.recorded_request(self).await?;
+                if recorded != request {
+                    return Err(handle.trap(WorkerExecutorError::unexpected_oplog_entry(
+                        handle.start_index(),
+                        "matching secret identity and expected type",
+                        "different secret reveal request",
+                    )));
+                }
+                (handle, None)
+            }
         };
 
         let mut live_secret = None;
@@ -457,10 +459,6 @@ impl<Ctx: WorkerCtx> reveal::Host for DurableWorkerCtx<Ctx> {
                             .secret_reveal_denial(&entry)
                             .await
                             .map_err(|error| handle.trap(error))?;
-                        expected_graph =
-                            Some(decode_graph(&expected).map_err(|error| {
-                                anyhow!("invalid expected schema graph: {error}")
-                            })?);
                     }
                 }
             }
@@ -471,22 +469,17 @@ impl<Ctx: WorkerCtx> reveal::Host for DurableWorkerCtx<Ctx> {
                         self,
                         HostResponseSecretRevealed {
                             secret_id: entry.secret_id.0,
-                            pinned_revision: entry.pinned_revision.get(),
                             resolved_at: entry.resolved_at.into(),
                             result: Err(error),
                             audit: SecretRevealAudit {
-                                calling_agent: self.owned_agent_id.agent_id.clone(),
+                                calling_agent: self.owned_agent_id.agent_id,
                                 config_key: None,
-                                timestamp: Utc::now().into(),
+                                timestamp: jiff::Timestamp::now().into(),
                             },
                         },
                     )
                     .await?;
             }
-
-            let expected_graph = expected_graph
-                .as_ref()
-                .expect("live secret reveal has a decoded expected graph");
 
             let config_key = match canonical_config_key(&entry) {
                 Ok(path) => path,
@@ -496,13 +489,12 @@ impl<Ctx: WorkerCtx> reveal::Host for DurableWorkerCtx<Ctx> {
                             self,
                             HostResponseSecretRevealed {
                                 secret_id: entry.secret_id.0,
-                                pinned_revision: entry.pinned_revision.get(),
                                 resolved_at: entry.resolved_at.into(),
                                 result: Err(error),
                                 audit: SecretRevealAudit {
-                                    calling_agent: self.owned_agent_id.agent_id.clone(),
+                                    calling_agent: self.owned_agent_id.agent_id,
                                     config_key: entry.config_key.clone(),
-                                    timestamp: Utc::now().into(),
+                                    timestamp: jiff::Timestamp::now().into(),
                                 },
                             },
                         )
@@ -515,10 +507,12 @@ impl<Ctx: WorkerCtx> reveal::Host for DurableWorkerCtx<Ctx> {
                     .state
                     .environment_state_service
                     .get_agent_secret_revision(
-                        self.owner_component_metadata().environment_id,
+                        entry.environment_id,
+                        entry.owner.clone(),
                         entry.secret_id,
                         config_key.clone(),
-                        entry.pinned_revision,
+                        AgentSecretRevisionSelector::Current,
+                        AgentSecretReadMode::Live,
                     )
                     .await;
                 match handle
@@ -532,8 +526,9 @@ impl<Ctx: WorkerCtx> reveal::Host for DurableWorkerCtx<Ctx> {
 
             let result = match secret {
                 Ok(Some(secret)) => {
+                    let revision = secret.revision;
                     let mut result =
-                        validate_expected_type(&secret, expected_graph).and_then(|()| {
+                        validate_expected_type(&secret, &expected_graph).and_then(|()| {
                             let value = secret.secret_value.as_ref().ok_or_else(|| {
                                 SecretRevealError::Unavailable(
                                     "secret value is missing".to_string(),
@@ -549,10 +544,10 @@ impl<Ctx: WorkerCtx> reveal::Host for DurableWorkerCtx<Ctx> {
                     } else if result.is_ok() {
                         live_secret = Some(secret);
                     }
-                    result
+                    result.map(|()| revision)
                 }
-                Ok(None) => Err(SecretRevealError::VersionNotFound(
-                    entry.pinned_revision.get(),
+                Ok(None) => Err(SecretRevealError::Unavailable(
+                    "secret is unavailable".to_string(),
                 )),
                 Err(error) => Err(SecretRevealError::Internal(error.to_string())),
             };
@@ -562,35 +557,27 @@ impl<Ctx: WorkerCtx> reveal::Host for DurableWorkerCtx<Ctx> {
                     self,
                     HostResponseSecretRevealed {
                         secret_id: entry.secret_id.0,
-                        pinned_revision: entry.pinned_revision.get(),
                         resolved_at: entry.resolved_at.into(),
                         result,
                         audit: SecretRevealAudit {
-                            calling_agent: self.owned_agent_id.agent_id.clone(),
+                            calling_agent: self.owned_agent_id.agent_id,
                             config_key: entry.config_key.clone(),
-                            timestamp: Utc::now().into(),
+                            timestamp: jiff::Timestamp::now().into(),
                         },
                     },
                 )
                 .await?
         };
 
-        if response.secret_id != entry.secret_id.0
-            || response.pinned_revision != entry.pinned_revision.get()
-        {
+        if response.secret_id != entry.secret_id.0 {
             return Ok(Err(SecretError::Internal(
                 "persisted secret reveal response does not match the requested secret".to_string(),
             )));
         }
 
-        if let Err(error) = response.result {
-            return Ok(Err(reveal_error_to_wit(error)));
-        }
-
-        let expected_graph = match expected_graph {
-            Some(graph) => graph,
-            None => decode_graph(&expected)
-                .map_err(|error| anyhow!("invalid expected schema graph during replay: {error}"))?,
+        let revision = match response.result {
+            Ok(revision) => revision,
+            Err(error) => return Ok(Err(reveal_error_to_wit(error))),
         };
 
         let secret = match live_secret {
@@ -599,13 +586,15 @@ impl<Ctx: WorkerCtx> reveal::Host for DurableWorkerCtx<Ctx> {
                 .state
                 .environment_state_service
                 .get_agent_secret_revision(
-                    self.owner_component_metadata().environment_id,
+                    entry.environment_id,
+                    entry.owner.clone(),
                     entry.secret_id,
                     match canonical_config_key(&entry) {
                         Ok(path) => path,
                         Err(error) => return Ok(Err(reveal_error_to_wit(error))),
                     },
-                    entry.pinned_revision,
+                    AgentSecretRevisionSelector::Fixed(revision),
+                    AgentSecretReadMode::Historical,
                 )
                 .await
             {
@@ -613,7 +602,7 @@ impl<Ctx: WorkerCtx> reveal::Host for DurableWorkerCtx<Ctx> {
                 Ok(None) => {
                     return Err(anyhow!(
                         "pinned secret revision {} is no longer available after a successful reveal was persisted",
-                        entry.pinned_revision.get()
+                        revision.get()
                     ));
                 }
                 Err(error) => {
@@ -645,6 +634,8 @@ impl<Ctx: WorkerCtx> reveal::Host for DurableWorkerCtx<Ctx> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use golem_common::model::agent_secret::AgentSecretOwner;
+    use golem_common::model::agent_secret::AgentSecretRevision;
     use golem_common::schema::graph::SchemaGraph;
     use golem_common::schema::schema_type::SchemaType;
     use golem_service_base::model::agent_secret::AgentSecret;
@@ -653,6 +644,8 @@ mod tests {
     fn secret_with_inner(inner: SchemaType, value: SchemaValue) -> AgentSecret {
         AgentSecret {
             id: golem_common::model::agent_secret::AgentSecretId(uuid::Uuid::nil()),
+            owner: golem_common::model::agent_secret::AgentSecretOwner::Environment,
+            destinations: vec![],
             environment_id: golem_common::model::environment::EnvironmentId(uuid::Uuid::nil()),
             path: golem_common::model::agent_secret::CanonicalAgentSecretPath(vec![
                 "apiKey".to_string(),
@@ -666,9 +659,10 @@ mod tests {
     fn secret_value(path: &[&str]) -> SchemaValue {
         SchemaValue::Secret(SecretValuePayload {
             secret_id: uuid::Uuid::nil(),
+            environment_id: uuid::Uuid::nil().into(),
+            owner: golem_schema::schema::schema_value::SecretOwner::Environment,
             config_key: Some(path.iter().map(|segment| (*segment).to_string()).collect()),
-            version: AgentSecretRevision::INITIAL.get(),
-            resolved_at: Utc::now(),
+            resolved_at: jiff::Timestamp::now(),
             category: None,
         })
     }
@@ -694,42 +688,45 @@ mod tests {
     }
 
     #[test]
-    fn secret_id_distinguishes_pinned_revisions() {
+    fn secret_id_is_stable_across_resolution_times() {
         let secret_id = golem_common::model::agent_secret::AgentSecretId(uuid::Uuid::nil());
         let first = SecretEntry {
             secret_id,
-            pinned_revision: AgentSecretRevision::INITIAL,
+            environment_id: golem_common::model::environment::EnvironmentId(uuid::Uuid::nil()),
+            owner: AgentSecretOwner::Environment,
             config_key: Some(vec!["apiKey".to_string()]),
-            resolved_at: Utc::now(),
+            resolved_at: jiff::Timestamp::now(),
             category: None,
         };
         let second = SecretEntry {
             secret_id,
-            pinned_revision: AgentSecretRevision::INITIAL.next().unwrap(),
+            environment_id: first.environment_id,
+            owner: AgentSecretOwner::Environment,
             config_key: Some(vec!["apiKey".to_string()]),
-            resolved_at: Utc::now(),
+            resolved_at: jiff::Timestamp::now(),
             category: None,
         };
 
-        assert_ne!(
+        assert_eq!(
             secret_id_bytes(&first).bytes,
-            secret_id_bytes(&second).bytes,
-            "secret ids should identify the pinned secret material/version, not only the stable registry id"
+            secret_id_bytes(&second).bytes
         );
+        assert_eq!(secret_id_bytes(&first).bytes, secret_id.0.as_bytes());
     }
 
     #[test]
     fn canonical_secret_resource_is_exact_and_dot_separated() {
         let entry = SecretEntry {
             secret_id: golem_common::model::agent_secret::AgentSecretId(uuid::Uuid::nil()),
-            pinned_revision: AgentSecretRevision::INITIAL,
+            environment_id: golem_common::model::environment::EnvironmentId(uuid::Uuid::nil()),
+            owner: AgentSecretOwner::Environment,
             config_key: Some(vec!["service".to_string(), "api-key".to_string()]),
-            resolved_at: Utc::now(),
+            resolved_at: jiff::Timestamp::now(),
             category: None,
         };
 
         assert_eq!(
-            canonical_secret_resource(&entry).unwrap(),
+            canonical_secret_resource(entry.config_key.as_deref()).unwrap(),
             "service.api-key"
         );
     }
@@ -738,13 +735,14 @@ mod tests {
     fn canonical_secret_resource_rejects_pattern_segments() {
         let entry = SecretEntry {
             secret_id: golem_common::model::agent_secret::AgentSecretId(uuid::Uuid::nil()),
-            pinned_revision: AgentSecretRevision::INITIAL,
+            environment_id: golem_common::model::environment::EnvironmentId(uuid::Uuid::nil()),
+            owner: AgentSecretOwner::Environment,
             config_key: Some(vec!["service".to_string(), "*".to_string()]),
-            resolved_at: Utc::now(),
+            resolved_at: jiff::Timestamp::now(),
             category: None,
         };
 
-        assert!(canonical_secret_resource(&entry).is_err());
+        assert!(canonical_secret_resource(entry.config_key.as_deref()).is_err());
     }
 
     #[test]
@@ -776,10 +774,10 @@ mod tests {
             ],
         };
 
-        let paths = secret_paths_for_value(&value)
+        let paths = secret_entries_for_value(&value)
             .unwrap()
             .into_iter()
-            .map(|path| path.join("."))
+            .map(|entry| entry.config_key.unwrap().join("."))
             .collect::<Vec<_>>();
 
         assert_eq!(paths, ["first", "second.nested", "third"]);
@@ -789,12 +787,13 @@ mod tests {
     fn secret_hold_admission_rejects_handles_without_a_config_key() {
         let value = SchemaValue::Secret(SecretValuePayload {
             secret_id: uuid::Uuid::nil(),
+            environment_id: uuid::Uuid::nil().into(),
+            owner: golem_schema::schema::schema_value::SecretOwner::Environment,
             config_key: None,
-            version: AgentSecretRevision::INITIAL.get(),
-            resolved_at: Utc::now(),
+            resolved_at: jiff::Timestamp::now(),
             category: None,
         });
 
-        assert!(secret_paths_for_value(&value).is_err());
+        assert!(secret_entries_for_value(&value).is_err());
     }
 }

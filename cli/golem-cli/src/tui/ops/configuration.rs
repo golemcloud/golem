@@ -633,7 +633,7 @@ async fn load_environment_kind(
     let rows = match kind {
         ConfigurationKind::Secrets => clients
             .agent_secrets
-            .list_environment_agent_secrets(environment_id, false)
+            .list_environment_agent_secrets(environment_id)
             .await
             .map_service_error()?
             .values

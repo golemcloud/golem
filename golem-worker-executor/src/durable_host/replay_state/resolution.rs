@@ -27,7 +27,7 @@ impl ReplayState {
                                 return Ok(true);
                             }
                             tx.try_get_oplog_entry(|_| false).await?;
-                            if wallet.has_recorded_derivation(card) || tx.cursor.is_live() {
+                            if wallet.has_recorded_derivation(card) || tx.cursor.at_replay_tail() {
                                 return Ok(true);
                             }
                             tx.check_parked_positional_read(cursor::PositionalReader::Ordinary)
@@ -53,6 +53,7 @@ impl ReplayState {
                             };
                             if same_store {
                                 return Err(WorkerExecutorError::unexpected_oplog_entry(
+                                    tx.cursor.last_replayed_index().next(),
                                     "runtime-card audit before the next operation from its Store",
                                     format!("missing audit for {card}"),
                                 ));
@@ -74,6 +75,7 @@ impl ReplayState {
             "cancelled native stream read cannot retain its recorded guest delivery at {index}"
         );
         let error = WorkerExecutorError::unexpected_oplog_entry(
+            index,
             "recorded consumer stream observation",
             reason,
         );
@@ -131,7 +133,7 @@ impl ReplayState {
         handle: &ReplayCallHandle,
     ) -> Result<bool, WorkerExecutorError> {
         self.drain_awaited_terminals().await?;
-        Ok(handle.resolution_ready() || self.is_live())
+        Ok(handle.resolution_ready() || self.at_replay_tail())
     }
 
     /// Rejects a resolved delivery marker beyond the effective replay target. Debug target
@@ -180,15 +182,21 @@ impl ReplayState {
         marker_index: OplogIndex,
         activity: Option<&TailActivity>,
     ) -> Result<ReplayDeliveryBarrier, WorkerExecutorError> {
-        self.await_delivery_boundary(Some(start_index), marker_index, None, activity)
-            .await
+        self.await_delivery_boundary(
+            ReplayBoundary::Completion { start_index },
+            marker_index,
+            None,
+            activity,
+        )
+        .await
     }
 
     pub(in crate::durable_host) async fn await_stream_observation(
         &self,
         index: OplogIndex,
     ) -> Result<ReplayDeliveryBarrier, WorkerExecutorError> {
-        self.await_delivery_boundary(None, index, None, None).await
+        self.await_delivery_boundary(ReplayBoundary::StreamObservation, index, None, None)
+            .await
     }
 
     pub(in crate::durable_host) async fn await_guest_stream_observation(
@@ -196,7 +204,43 @@ impl ReplayState {
         index: OplogIndex,
         order: Option<GuestReadOrder>,
     ) -> Result<ReplayDeliveryBarrier, WorkerExecutorError> {
-        self.await_delivery_boundary(None, index, order, None).await
+        self.await_delivery_boundary(ReplayBoundary::StreamObservation, index, order, None)
+            .await
+    }
+
+    /// Waits for the place where the ordering point `point` of the filesystem operation
+    /// anchored at `anchor` replays. A recorded ordering point replays when its marker reaches
+    /// the cursor head: the marker is consumed, and the returned barrier keeps every later entry
+    /// from replaying until the caller acknowledges it at the end of the ordering point. An
+    /// ordering point without a marker took place after the recorded history, so it waits until
+    /// replay is naturally exhausted and then takes place live.
+    pub async fn await_filesystem_ordering_point(
+        &self,
+        anchor: OplogIndex,
+        point: u64,
+    ) -> Result<OrderingPointReplay, WorkerExecutorError> {
+        let marker = self
+            .cursor
+            .ordering_points
+            .lock()
+            .unwrap()
+            .get(&(anchor, point))
+            .copied();
+        match marker {
+            Some(marker_index) => self
+                .await_delivery_boundary(
+                    ReplayBoundary::OrderingPoint { anchor, point },
+                    marker_index,
+                    None,
+                    None,
+                )
+                .await
+                .map(OrderingPointReplay::Recorded),
+            None => {
+                self.await_natural_tail_exhaustion(None).await?;
+                Ok(OrderingPointReplay::Live)
+            }
+        }
     }
 
     /// With `activity`, the passive progress wait parks while an `AgentInvocationFinished` lies
@@ -207,7 +251,7 @@ impl ReplayState {
     /// collected, so a wait adds no oplog reads.
     async fn await_delivery_boundary(
         &self,
-        start_index: Option<OplogIndex>,
+        boundary: ReplayBoundary,
         marker_index: OplogIndex,
         guest_order: Option<GuestReadOrder>,
         activity: Option<&TailActivity>,
@@ -224,23 +268,17 @@ impl ReplayState {
                         .with_tx(async |tx| {
                             Ok(tx
                                 .consume_delivery_boundary(
-                                    start_index,
+                                    boundary.start_index(),
                                     marker_index,
                                     guest_order.as_ref(),
                                 )
                                 .await?
-                                .map(|gate| match start_index {
-                                    Some(start_index) => ReplayDeliveryBarrier::new(
+                                .map(|gate| {
+                                    ReplayDeliveryBarrier::new(
                                         state.clone(),
-                                        start_index,
-                                        marker_index,
+                                        boundary.describe(marker_index),
                                         gate,
-                                    ),
-                                    None => ReplayDeliveryBarrier::for_stream(
-                                        state.clone(),
-                                        marker_index,
-                                        gate,
-                                    ),
+                                    )
                                 }))
                         })
                         .await
@@ -250,14 +288,10 @@ impl ReplayState {
                 return Ok(barrier);
             }
 
-            if self.is_live() {
+            if self.at_replay_tail() {
                 return Err(WorkerExecutorError::unexpected_oplog_entry(
-                    match start_index {
-                        Some(start_index) => format!(
-                            "CompletionDelivered {{ start_index: {start_index} }} at {marker_index}"
-                        ),
-                        None => format!("consumer stream observation at {marker_index}"),
-                    },
+                    marker_index,
+                    boundary.describe(marker_index),
                     format!(
                         "end of replay at {}; the recorded delivery marker was not consumed",
                         self.last_replayed_index()
@@ -305,7 +339,7 @@ impl ReplayState {
                     .await
             })
             .await?;
-            if self.is_live() {
+            if self.at_replay_tail() {
                 return Ok(());
             }
 
@@ -326,6 +360,17 @@ impl ReplayState {
         self.await_natural_tail_exhaustion(activity).await
     }
 
+    /// Parks `activity`, a task of the primary Store, until the loop runs an invocation that the
+    /// recorded history did not close. A task that its invocation left parked at that
+    /// invocation's recorded close performs its live work only in a later invocation, so the
+    /// work follows that invocation's `AgentInvocationStarted`. The work stays its own
+    /// invocation's, so it holds only idle, never that later invocation's settlement.
+    pub(in crate::durable_host) async fn await_unclosed_invocation(&self, activity: &TailActivity) {
+        activity
+            .park_until_invocation(|started| !self.invocation_closed_in_history(started))
+            .await;
+    }
+
     /// Awaits the resolution of the call identified by `handle`, treating end-of-replay as a hard
     /// error (the caller requires the call to have completed in the oplog).
     pub async fn await_resolution(
@@ -336,6 +381,7 @@ impl ReplayState {
         match self.await_resolution_outcome(handle).await? {
             ResolutionOutcome::Resolved(resolution) => Ok(resolution),
             ResolutionOutcome::Incomplete => Err(WorkerExecutorError::unexpected_oplog_entry(
+                start_idx,
                 "End or Cancelled",
                 format!(
                     "end of replay: durable call Start at {start_idx} has no matching End/Cancelled"
@@ -459,8 +505,8 @@ impl ReplayState {
                 }
             }
 
-            if self.is_live() {
-                // The lock-free `is_live()` snapshot may have observed a sibling transaction that
+            if self.at_replay_tail() {
+                // The lock-free `at_replay_tail()` snapshot may have observed a sibling transaction that
                 // already published `last_replayed_index == replay_target` while committing *this*
                 // call's terminal but had not yet routed it to the resolver (delivery in
                 // `on_committed_replay_entry` happens after the position is published, see
@@ -468,25 +514,46 @@ impl ReplayState {
                 // in-flight transaction — and re-check the receiver before concluding the call is
                 // incomplete, so a just-resolved final terminal is never misreported. The lock is
                 // taken on an owned task (this is an accessor future; see `run_owned_cursor_op`),
-                // which owns the receiver for the duration of the check; every branch is terminal,
-                // so the receiver never needs to be handed back.
+                // which owns the receiver for the duration of the check. Only the wait for the
+                // abort of a cancelled body hands the receiver back.
+                enum AtTail<R, H> {
+                    Outcome(ResolutionOutcome),
+                    AwaitAbort(R, H, tokio::sync::watch::Receiver<HashSet<OplogIndex>>),
+                }
                 let outcome = self
                     .run_owned_cursor_op(move |state| async move {
-                        let _historical_reconstruction = historical_reconstruction;
                         let mut st = state
                             .cursor
                             .state.lock()
                             .await;
                         match receiver.try_recv() {
-                            Ok(outcome) => Ok(outcome),
+                            Ok(outcome) => Ok(AtTail::Outcome(outcome)),
                             Err(oneshot::error::TryRecvError::Empty) => {
+                                // A call of a replaying body with a recorded `Cancelled` was in
+                                // flight when the live run cancelled the body. It stays
+                                // incomplete and is never repaired: the resolution waits until the
+                                // body is aborted, which drops a call of the body itself.
+                                if let Some(body) = st
+                                    .claim_nearest_body(st.starts.claimed_parent(start_idx), None)
+                                    .filter(|body| st.owners.is_cancelled_entity(*body))
+                                {
+                                    let mut bodies =
+                                        state.cursor.reconstruction_claims.subscribe_bodies();
+                                    if bodies.borrow_and_update().contains(&body) {
+                                        return Ok(AtTail::AwaitAbort(
+                                            receiver,
+                                            historical_reconstruction,
+                                            bodies,
+                                        ));
+                                    }
+                                }
                                 // Genuinely reached the end of the oplog without the matching
                                 // `End`/`Cancelled`: a committed lone `Start` (a forced commit
                                 // flushed it before its `End`, or a crash happened in between).
                                 // Drop the stale registration and report Incomplete so the caller
                                 // can re-execute the side effect and complete the existing `Start`.
                                 st.starts.unregister_incomplete(start_idx);
-                                Ok(ResolutionOutcome::Incomplete)
+                                Ok(AtTail::Outcome(ResolutionOutcome::Incomplete))
                             }
                             Err(oneshot::error::TryRecvError::Closed) => {
                                 st.starts.unregister(start_idx);
@@ -497,10 +564,18 @@ impl ReplayState {
                         }
                     })
                     .await?;
-                return match outcome {
-                    ResolutionOutcome::Incomplete => Ok(ResolutionOutcome::Incomplete),
-                    resolved => validate(resolved),
-                };
+                match outcome {
+                    AtTail::Outcome(ResolutionOutcome::Incomplete) => {
+                        return Ok(ResolutionOutcome::Incomplete);
+                    }
+                    AtTail::Outcome(resolved) => return validate(resolved),
+                    AtTail::AwaitAbort(returned_receiver, reconstruction, mut bodies) => {
+                        receiver = returned_receiver;
+                        historical_reconstruction = reconstruction;
+                        let _ = bodies.changed().await;
+                        continue;
+                    }
+                }
             }
 
             // This call's terminal is not at the cursor head and replay is not over: a
@@ -533,6 +608,51 @@ impl ReplayState {
                     return Err(err);
                 }
             }
+        }
+    }
+}
+
+/// Where the ordering point of a filesystem operation replays
+/// ([`ReplayState::await_filesystem_ordering_point`]).
+pub enum OrderingPointReplay {
+    /// At its recorded marker, which the cursor consumed. The barrier keeps every later entry
+    /// from replaying until the ordering point ends and acknowledges it.
+    Recorded(ReplayDeliveryBarrier),
+    /// After the recorded history: the recorded run stopped before the ordering point, and
+    /// replay is naturally exhausted, so the ordering point takes place live.
+    Live,
+}
+
+/// The recorded boundary that a replay barrier holds the cursor at.
+#[derive(Clone, Copy)]
+enum ReplayBoundary {
+    /// The `CompletionDelivered` marker of the durable call started at `start_index`.
+    Completion { start_index: OplogIndex },
+    /// A guest-consumed stream observation, which has no durable-call `Start`.
+    StreamObservation,
+    /// The `FilesystemOrderingPoint` `point` of the filesystem operation at `anchor`.
+    OrderingPoint { anchor: OplogIndex, point: u64 },
+}
+
+impl ReplayBoundary {
+    /// The `Start` the boundary's entry names, if any.
+    fn start_index(self) -> Option<OplogIndex> {
+        match self {
+            Self::Completion { start_index } => Some(start_index),
+            Self::StreamObservation => None,
+            Self::OrderingPoint { anchor, .. } => Some(anchor),
+        }
+    }
+
+    fn describe(self, marker_index: OplogIndex) -> String {
+        match self {
+            Self::Completion { start_index } => format!(
+                "CompletionDelivered at {marker_index} for durable call Start at {start_index}"
+            ),
+            Self::StreamObservation => format!("consumer stream observation at {marker_index}"),
+            Self::OrderingPoint { anchor, point } => format!(
+                "FilesystemOrderingPoint {point} at {marker_index} for the filesystem operation at {anchor}"
+            ),
         }
     }
 }

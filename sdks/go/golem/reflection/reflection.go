@@ -27,6 +27,8 @@ import (
 
 	core "github.com/golemcloud/golem/sdks/go/core/schema"
 	"github.com/golemcloud/golem/sdks/go/golem"
+	"github.com/golemcloud/golem/sdks/go/golem/internal/engine"
+	"github.com/golemcloud/golem/sdks/go/golem/internal/link"
 	common "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_agent_common"
 	types "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_core_types"
 	"github.com/golemcloud/golem/sdks/go/golem/internal/witschema"
@@ -42,7 +44,8 @@ import (
 //	agentType, found := reflection.DiscoverAgentType("Greeter")
 //	if !found { ... }
 //	client, err := agentType.Get(map[string]any{"name": "ada"})
-//	result, id, err := client.Call("greet", map[string]any{"greeting": "hi"})
+//	result, metadata, err := client.Call("greet", map[string]any{"greeting": "hi"})
+//	invocation, err := client.Trigger("greet", map[string]any{"greeting": "hi"})
 //
 // Arguments and results are canonical JSON — ordinary Go values read against
 // the snapshot's schema — because the caller has none of the target's types.
@@ -80,15 +83,20 @@ func newAgentType(wit common.AgentType) AgentType {
 		if err != nil {
 			panic(fmt.Errorf("golem: agent type %q method %q: %w", wit.TypeName, m.Name, err))
 		}
+		streaming := false
+		for _, f := range m.InputSchema.Parameters() {
+			streaming = streaming || engine.GraphCarriesStream(wit.Schema, f.Schema)
+		}
 		output := golem.None[core.Ref]()
 		if m.OutputSchema.Tag() == common.OutputSchemaSingle {
+			streaming = streaming || engine.GraphCarriesStream(wit.Schema, m.OutputSchema.Single())
 			ref, err := conv.Ref(m.OutputSchema.Single())
 			if err != nil {
 				panic(fmt.Errorf("golem: agent type %q method %q result: %w", wit.TypeName, m.Name, err))
 			}
 			output = golem.Some(ref)
 		}
-		methods = append(methods, Method{wit: m, input: input, output: output})
+		methods = append(methods, Method{wit: m, input: input, output: output, streaming: streaming})
 	}
 	return AgentType{
 		wit:         wit,
@@ -114,6 +122,9 @@ func (r AgentType) Mode() golem.Mode {
 	}
 	return golem.Durable
 }
+
+// Serial reports whether the agent type runs one invocation at a time.
+func (r AgentType) Serial() bool { return r.wit.Serial }
 
 // Schema returns the snapshot's type graph. Its root is a placeholder: the
 // meaningful roots are the constructor's and the methods' inputs and outputs.
@@ -161,9 +172,10 @@ func (c Constructor) Input() core.Ref { return c.input }
 
 // Method is a snapshot of one agent method.
 type Method struct {
-	wit    common.AgentMethod
-	input  core.Ref
-	output golem.Option[core.Ref]
+	wit       common.AgentMethod
+	input     core.Ref
+	output    golem.Option[core.Ref]
+	streaming bool
 }
 
 // Name returns the method's name.
@@ -275,15 +287,24 @@ func packJSONTree(ref core.Ref, value any) (types.SchemaValueTree, error) {
 // never saw the target's types still cannot send it a malformed argument.
 type AgentClient struct {
 	agentType AgentType
-	agentID   string
+	// id is shared by the copies of a client, so the ID that AgentID learns
+	// from the host is learned once.
+	id        *agentIDCell
 	rpc       agentRPC
 	scopeCard any // a golem.ScopeCard, or nil
 }
 
-// WithScopeCard returns a copy of the client whose awaited calls — Call and
-// CallAsync — carry card as their scope card, unless the call passes its own
-// with [CallScopeCard], as [golem.Client.WithScopeCard] does for a typed
-// client. Trigger and Schedule never carry one. The card is lent, not moved,
+type agentIDCell struct {
+	id    golem.AgentID
+	known bool
+}
+
+func knownAgentID(id golem.AgentID) *agentIDCell { return &agentIDCell{id: id, known: true} }
+
+// WithScopeCard returns a copy of the client whose awaited calls carry card as
+// their scope card, unless the call passes its own with [CallScopeCard], as
+// [golem.Client.WithScopeCard] does for a typed client. Trigger and Schedule
+// never carry one. The card is lent, not moved,
 // and is valid only in the invocation that derived it. It panics on the zero
 // ScopeCard.
 func (c *AgentClient) WithScopeCard(card golem.ScopeCard) *AgentClient {
@@ -296,66 +317,43 @@ func (c *AgentClient) WithScopeCard(card golem.ScopeCard) *AgentClient {
 // through. The interface keeps packing, validation and decoding testable
 // without a host.
 type agentRPC interface {
-	start(method string, input types.SchemaValueTree, scopeCard witTypes.Option[*types.PermissionCard]) (pendingRPC, error)
-	trigger(method string, input types.SchemaValueTree) (golem.InvocationID, error)
-	schedule(at time.Time, method string, input types.SchemaValueTree) (*golem.ScheduledInvocation, error)
-}
-
-// pendingRPC is an invocation in flight: its identity, its outcome, and a way
-// to cancel it.
-type pendingRPC struct {
-	id     golem.InvocationID
-	wait   func() (witTypes.Option[types.SchemaValueTree], error)
-	cancel func()
-}
-
-// PendingCall is a reflected or dynamic invocation in flight.
-type PendingCall[T any] struct {
-	// ID identifies the invocation, available before the result is.
-	ID     golem.InvocationID
-	wait   func() (T, error)
-	cancel func()
-	done   bool
-	out    T
-	err    error
-}
-
-// Get waits for the invocation to finish and returns its result, as
-// [golem.Future.Get] does: the result is kept, so a later Get returns it again,
-// and after [PendingCall.Cancel] Get returns [golem.ErrCallCancelled].
-func (p *PendingCall[T]) Get() (T, error) {
-	if !p.done {
-		p.done = true
-		p.out, p.err = p.wait()
-	}
-	return p.out, p.err
-}
-
-// MustGet is [PendingCall.Get] that panics on a failure.
-func (p *PendingCall[T]) MustGet() T {
-	out, err := p.Get()
-	if err != nil {
-		panic(err)
-	}
-	return out
-}
-
-// Cancel makes a best-effort attempt to cancel the invocation; a later Get
-// reports [golem.ErrCallCancelled]. It does nothing once the result was taken.
-func (p *PendingCall[T]) Cancel() {
-	if p.done {
-		return
-	}
-	p.done = true
-	p.cancel()
-	p.err = golem.ErrCallCancelled
+	// call makes an awaited call, and returns its result with the
+	// invocation's identity.
+	call(method string, input types.SchemaValueTree, scopeCard witTypes.Option[*types.PermissionCard]) (witTypes.Option[types.SchemaValueTree], golem.InvocationMetadata, error)
+	trigger(method string, input types.SchemaValueTree) (link.InvocationOps, error)
+	schedule(at time.Time, method string, input types.SchemaValueTree) (link.InvocationOps, error)
+	// agentID asks the host for the ID of the agent, which creates an agent
+	// that an upsert addresses when it is missing.
+	agentID() (golem.AgentID, error)
 }
 
 // AgentType returns the snapshot this client was built from.
 func (c *AgentClient) AgentType() AgentType { return c.agentType }
 
-// AgentID returns the target's agent id, as resolved by the host.
-func (c *AgentClient) AgentID() string { return c.agentID }
+// AgentID returns the ID of the client's agent. A client of Upsert asks the
+// host for it the first time, and the host creates the agent when it is
+// missing; the other clients already know it. A failure is a
+// [golem.RemoteCallError].
+func (c *AgentClient) AgentID() (golem.AgentID, error) {
+	if c.id.known {
+		return c.id.id, nil
+	}
+	id, err := c.rpc.agentID()
+	if err != nil {
+		return golem.AgentID{}, err
+	}
+	c.id.id, c.id.known = id, true
+	return id, nil
+}
+
+// target names the client's agent in errors: its ID when the client knows it,
+// and otherwise its agent type.
+func (c *AgentClient) target() string {
+	if c.id != nil && c.id.known {
+		return c.id.id.String()
+	}
+	return c.agentType.Name()
+}
 
 func (c *AgentClient) pack(method string, args map[string]any) (Method, types.SchemaValueTree, error) {
 	m, known := c.agentType.Method(method)
@@ -369,37 +367,39 @@ func (c *AgentClient) pack(method string, args map[string]any) (Method, types.Sc
 	return m, types.SchemaValueTree{}, fmt.Errorf("golem: %s.%s: %w", c.agentType.Name(), method, err)
 }
 
-// Call invokes a method with named arguments and waits for its result, as
-// canonical JSON (nil when the method returns nothing), together with the
-// invocation's identity.
-func (c *AgentClient) Call(method string, args map[string]any, opts ...CallOpt) (any, golem.InvocationID, error) {
-	p, err := c.CallAsync(method, args, opts...)
-	if err != nil {
-		return nil, golem.InvocationID{}, err
+// packNotAwaited packs the arguments of a Trigger or a Schedule, which return
+// before the call completes and so cannot hand the caller a stream endpoint.
+func (c *AgentClient) packNotAwaited(form, method string, args map[string]any) (Method, types.SchemaValueTree, error) {
+	m, input, err := c.pack(method, args)
+	if err == nil && m.streaming {
+		err = fmt.Errorf("golem: %s.%s: %s cannot carry a stream; await the call with Call instead", c.agentType.Name(), method, form)
 	}
-	out, err := p.Get()
-	return out, p.ID, err
+	return m, input, err
 }
 
-// CallAsync invokes a method with named arguments and returns at once; the
-// result is read, as for Call, with the pending call's Wait.
-func (c *AgentClient) CallAsync(method string, args map[string]any, opts ...CallOpt) (*PendingCall[any], error) {
+// Call invokes a method with named arguments and waits for its result, as
+// canonical JSON (nil when the method returns nothing), together with the
+// invocation's identity. A call that the target withdrew before it started
+// fails with a [golem.RemoteCallError] of kind [golem.RemoteCancelled].
+//
+// An awaited call cannot be withdrawn by abandoning it: the goroutine that
+// makes it waits for its result. Use Trigger and [golem.Invocation.Cancel] for
+// work that may need to be withdrawn before it starts.
+func (c *AgentClient) Call(method string, args map[string]any, opts ...CallOpt) (any, golem.InvocationMetadata, error) {
 	scope := scopeCardOf(c.scopeCard, opts)
 	m, input, err := c.pack(method, args)
 	if err != nil {
-		return nil, err
+		return nil, golem.InvocationMetadata{}, err
 	}
-	p, err := c.rpc.start(method, input, scope)
+	res, metadata, err := c.rpc.call(method, input, scope)
 	if err != nil {
-		return nil, err
+		return nil, golem.InvocationMetadata{}, err
 	}
-	return &PendingCall[any]{ID: p.id, cancel: p.cancel, wait: func() (any, error) {
-		res, err := p.wait()
-		if err != nil {
-			return nil, err
-		}
-		return c.decodeResult(m, method, res)
-	}}, nil
+	out, err := c.decodeResult(m, method, res)
+	if err != nil {
+		return nil, golem.InvocationMetadata{}, err
+	}
+	return out, metadata, nil
 }
 
 // decodeResult reads a method's result against the snapshot.
@@ -430,25 +430,48 @@ func (c *AgentClient) decodeResult(m Method, method string, res witTypes.Option[
 // protocolError is a result the call cannot read, reported as typed calls
 // report it.
 func (c *AgentClient) protocolError(method, message string) error {
-	return &golem.RemoteCallError{Target: c.agentID, Method: method, Kind: golem.RemoteProtocolError, Message: message}
+	return &golem.RemoteCallError{Target: c.target(), Method: method, Kind: golem.RemoteProtocolError, Message: message}
 }
 
-// Trigger invokes a method without waiting for its result.
-func (c *AgentClient) Trigger(method string, args map[string]any) (golem.InvocationID, error) {
-	_, input, err := c.pack(method, args)
-	if err != nil {
-		return golem.InvocationID{}, err
-	}
-	return c.rpc.trigger(method, input)
-}
-
-// Schedule arranges for a method to be invoked at the given time.
-func (c *AgentClient) Schedule(at time.Time, method string, args map[string]any) (*golem.ScheduledInvocation, error) {
-	_, input, err := c.pack(method, args)
+// Trigger starts a method with named arguments without waiting for its result,
+// and returns the handle of the invocation once the target has durably accepted
+// it. The handle's AwaitResult reads the result as canonical JSON, as Call
+// does. A Trigger never carries a scope card, and refuses a method that takes
+// or returns a stream.
+func (c *AgentClient) Trigger(method string, args map[string]any) (*golem.Invocation[any], error) {
+	m, input, err := c.packNotAwaited("Trigger", method, args)
 	if err != nil {
 		return nil, err
 	}
-	return c.rpc.schedule(at, method, input)
+	ops, err := c.rpc.trigger(method, input)
+	if err != nil {
+		return nil, err
+	}
+	return c.invocation(m, method, ops), nil
+}
+
+// Schedule arranges for a method to be invoked at the given time, and returns
+// the handle of the invocation once the target has durably accepted it. The
+// handle's Cancel withdraws the invocation until it starts. A Schedule never
+// carries a scope card, and refuses a method that takes or returns a stream.
+func (c *AgentClient) Schedule(at time.Time, method string, args map[string]any) (*golem.Invocation[any], error) {
+	m, input, err := c.packNotAwaited("Schedule", method, args)
+	if err != nil {
+		return nil, err
+	}
+	ops, err := c.rpc.schedule(at, method, input)
+	if err != nil {
+		return nil, err
+	}
+	return c.invocation(m, method, ops), nil
+}
+
+// invocation is the handle of an invocation of m, whose result is read
+// against the snapshot.
+func (c *AgentClient) invocation(m Method, method string, ops link.InvocationOps) *golem.Invocation[any] {
+	return link.AnyInvocation(ops, method, func(res witTypes.Option[types.SchemaValueTree]) (any, error) {
+		return c.decodeResult(m, method, res)
+	}).(*golem.Invocation[any])
 }
 
 func optionFromWit[T any](o witTypes.Option[T]) golem.Option[T] {
@@ -466,50 +489,40 @@ func DiscoverAgentTypes() []AgentType { return hostDiscoverAgentTypes() }
 // one the caller cannot see, reports false rather than failing.
 func DiscoverAgentType(name string) (AgentType, bool) { return hostDiscoverAgentType(name) }
 
-// DiscoverAgentTypeByID looks up the agent type behind an existing agent id.
-// Discovery never creates the agent.
-func DiscoverAgentTypeByID(agentID string) (AgentType, bool) {
-	return hostDiscoverAgentTypeByID(agentID)
+// DiscoverAgentTypeByID looks up the deployed agent type that the type tag of
+// an agent ID names. Discovery never creates the agent.
+func DiscoverAgentTypeByID(id golem.AgentID) (AgentType, bool) {
+	return hostDiscoverAgentTypeByID(id)
 }
 
-// Get returns a client for the instance the constructor arguments identify,
-// creating it if it does not exist yet, exactly as a typed client would. Pass
-// [WithPhantomID] to address a phantom instance.
-func (r AgentType) Get(ctorArgs map[string]any, opts ...ClientOpt) (*AgentClient, error) {
-	return r.hostGet(ctorArgs, opts...)
+// Upsert returns a client for the keyed agent of the constructor arguments,
+// which the host creates when it is missing, exactly as a typed client would.
+// For an ephemeral type, each invocation runs on a new one-shot instance.
+func (r AgentType) Upsert(ctorArgs map[string]any) (*AgentClient, error) {
+	return r.hostUpsert(ctorArgs)
 }
 
-// NewPhantom allocates a fresh phantom instance and returns a client for it.
-func (r AgentType) NewPhantom(ctorArgs map[string]any, opts ...ClientOpt) (*AgentClient, error) {
-	return r.hostNewPhantom(ctorArgs, opts...)
+// Create creates a durable agent with the constructor arguments and returns a
+// client for it once its constructor has finished. Without [Keyed] the new
+// agent has a new ID; its options also set configuration overrides
+// ([WithConfigJSON], [WithConfigValue]) and environment variables ([WithEnv]).
+func (r AgentType) Create(ctorArgs map[string]any, opts ...CreateOpt) (*AgentClient, error) {
+	return r.hostCreate(ctorArgs, opts...)
 }
 
-// Bind addresses an agent by its id, which must name this agent type. Binding
-// does not create it; the first call to a durable id does, with the
-// configuration overrides given here. An agent that already exists keeps the
-// configuration it was created with.
-func (r AgentType) Bind(agentID string, opts ...ClientOpt) (*AgentClient, error) {
-	return r.hostBind(agentID, opts...)
+// GetByID returns a client for the existing agent of this type with the ID. It
+// never creates the agent: an unknown ID, or the ID of an agent of another
+// type, is a [golem.RemoteCallError] of kind [golem.RemoteNotFound].
+func (r AgentType) GetByID(id golem.AgentID) (*AgentClient, error) {
+	return r.hostGetByID(id)
 }
 
-// AgentID renders the identity the constructor arguments (and phantom, if
-// any) name, without creating the agent.
-func (r AgentType) AgentID(ctorArgs map[string]any, phantom golem.Option[golem.UUID]) (string, error) {
-	return r.hostAgentID(ctorArgs, phantom)
+// LookupID returns the ID of the keyed agent of the constructor arguments, or
+// None when no such agent exists. It never creates the agent.
+func (r AgentType) LookupID(ctorArgs map[string]any) (golem.Option[golem.AgentID], error) {
+	return r.hostLookupID(ctorArgs)
 }
 
-// ParseRawAgentID takes an agent identity apart without decoding its
-// constructor into a Go type. Parsing is strict: a malformed identity is
-// reported rather than guessed at.
-func ParseRawAgentID(agentID string) (RawAgentID, error) { return hostParseRawAgentID(agentID) }
-
-// BindAgentID binds an existing agent identity. It makes no claim about the
-// agent's type beyond what the identity says. Binding does not create the
-// agent, but the first call to a durable identity does.
-func BindAgentID(agentID string) (*DynamicAgentClient, error) { return hostBindAgentID(agentID) }
-
-// MakeAgentID renders the identity of an agent of the given type, constructor
-// record and phantom, without creating it.
-func MakeAgentID(typeName string, constructor golem.TypedValue, phantom golem.Option[golem.UUID]) (string, error) {
-	return hostMakeAgentID(typeName, constructor, phantom)
-}
+// GetByID returns a dynamic client for the existing agent with the ID, of the
+// type its ID names. It never creates the agent.
+func GetByID(id golem.AgentID) (*DynamicAgentClient, error) { return hostGetDynamicByID(id) }

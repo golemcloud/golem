@@ -21,6 +21,19 @@ use crate::schema::validation::placement::{PlacementError, SchemaScope, validate
 use test_r::test;
 
 #[test]
+fn reserved_a2a_roles_are_allowed_in_output_placement() {
+    for role in [Role::StandardMultimodal, Role::TaskUpdate] {
+        let root = SchemaType::record(vec![]).with_metadata(MetadataEnvelope {
+            role: Some(role),
+            ..Default::default()
+        });
+        let graph = SchemaGraph::anonymous(root);
+        validate_placement(&graph, SchemaScope::AgentMethodOutput).unwrap();
+        assert!(crate::schema::validation::validate_graph(&graph).is_err());
+    }
+}
+
+#[test]
 fn secret_in_constructor_is_rejected() {
     let graph = SchemaGraph::anonymous(SchemaType::secret(SecretSpec::default()));
     let errors = validate_placement(&graph, SchemaScope::Constructor).expect_err("should fail");
@@ -239,16 +252,16 @@ fn futures_are_rejected_in_every_scope() {
 
 mod agent {
     use super::*;
-    use crate::base_model::Empty;
     use crate::base_model::agent::{AgentMode, AgentTypeName, Snapshotting};
     use crate::schema::agent::{
         AgentConstructorSchema, AgentDependencySchema, AgentMethodSchema, AgentTypeSchema,
-        AutoInjectedKind, InputSchema, NamedField, OutputSchema,
+        InputSchema, NamedField, OutputSchema,
     };
     use crate::schema::schema_type::SecretSpec;
     use crate::schema::validation::placement::{
         validate_agent_dependency_placement, validate_agent_type_placement,
     };
+    use golem_schema::Empty;
     use test_r::test;
 
     fn empty_agent(name: &str) -> AgentTypeSchema {
@@ -267,9 +280,11 @@ mod agent {
             methods: vec![],
             dependencies: vec![],
             mode: AgentMode::Durable,
+            serial: true,
             http_mount: None,
             snapshotting: Snapshotting::Disabled(Empty {}),
             config: vec![],
+            a2a: None,
         }
     }
 
@@ -277,27 +292,6 @@ mod agent {
     fn empty_agent_passes_placement() {
         let agent = empty_agent("a");
         validate_agent_type_placement(&agent).expect("empty agent should pass");
-    }
-
-    #[test]
-    fn auto_injected_method_stream_fails_agent_placement_validation() {
-        let mut agent = empty_agent("a");
-        agent.methods.push(AgentMethodSchema {
-            name: "invalid".into(),
-            description: String::new(),
-            prompt_hint: None,
-            input_schema: InputSchema::Parameters(vec![NamedField::auto_injected(
-                "principal",
-                AutoInjectedKind::Principal,
-                SchemaType::stream(Some(SchemaType::string())),
-            )]),
-            output_schema: OutputSchema::Unit,
-            http_endpoint: vec![],
-            read_only: None,
-        });
-
-        validate_agent_type_placement(&agent)
-            .expect_err("method input streams must be in caller-supplied fields");
     }
 
     #[test]

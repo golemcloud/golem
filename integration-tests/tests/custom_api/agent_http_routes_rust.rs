@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::assert_json_content_type;
+use super::{assert_invocation_receipt, assert_json_content_type, assert_no_invocation_receipt};
 use crate::custom_api::http_test_context::{HttpTestContext, make_test_context};
 use golem_common::base_model::agent::AgentTypeName;
 use golem_common::base_model::http_api_deployment::HttpApiDeploymentAgentOptions;
@@ -49,6 +49,10 @@ async fn build_test_context(deps: &EnvBasedTestDependencies) -> HttpTestContext 
                 AgentTypeName("WebhookAgent".to_string()),
                 HttpApiDeploymentAgentOptions::default(),
             ),
+            (
+                AgentTypeName("RichTypesAgent".to_string()),
+                HttpApiDeploymentAgentOptions::default(),
+            ),
         ],
         "golem_it_agent_sdk_rust_release",
         "golem-it:agent-sdk-rust",
@@ -77,6 +81,48 @@ async fn test_context_sqlite(
 }
 
 define_matrix_dimension!(db: HttpTestContext -> "postgres", "sqlite");
+
+#[test]
+#[test_r::timeout("120s")]
+async fn native_json_body_and_openapi(
+    #[dimension(db)] ctx: &HttpTestContext,
+) -> anyhow::Result<()> {
+    let response = ctx
+        .client
+        .get(ctx.base_url.join("/openapi.json")?)
+        .send()
+        .await?;
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let openapi: serde_json::Value = response.json().await?;
+    let schema = &openapi["paths"]["/rich-types/{name}/json"]["post"]["requestBody"]["content"]["application/json"]
+        ["schema"];
+    assert_eq!(schema["properties"]["value"], json!({}), "{openapi}");
+    for value in [
+        json!({"b": [1, null, {"x": "y"}], "a": 1.5}),
+        json!([false, 7]),
+        json!("text"),
+        json!(1.5),
+        json!(true),
+        json!(false),
+        json!(null),
+    ] {
+        let response = ctx
+            .client
+            .post(ctx.base_url.join("/rich-types/json-http/json")?)
+            .json(&json!({"value": value}))
+            .send()
+            .await?;
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        assert_eq!(response.json::<serde_json::Value>().await?, value);
+    }
+    Ok(())
+}
+
+#[test]
+#[test_r::timeout("120s")]
+async fn query_binding_forms(#[dimension(db)] agent: &HttpTestContext) -> anyhow::Result<()> {
+    super::assert_query_bindings(agent).await
+}
 
 #[test]
 #[tracing::instrument]
@@ -261,6 +307,7 @@ async fn json_body_missing_field(#[dimension(db)] agent: &HttpTestContext) -> an
         .await?;
 
     assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_no_invocation_receipt(&response);
     Ok(())
 }
 
@@ -445,6 +492,7 @@ async fn response_no_content(#[dimension(db)] agent: &HttpTestContext) -> anyhow
         .await?;
 
     assert_eq!(response.status(), reqwest::StatusCode::NO_CONTENT);
+    assert_invocation_receipt(agent, &response).await?;
     assert!(response.bytes().await?.is_empty());
 
     Ok(())
@@ -506,6 +554,7 @@ async fn response_optional_not_found(
         .await?;
 
     assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
+    assert_invocation_receipt(agent, &response).await?;
     assert!(response.bytes().await?.is_empty());
 
     Ok(())
@@ -550,6 +599,7 @@ async fn response_result_err(#[dimension(db)] agent: &HttpTestContext) -> anyhow
         response.status(),
         reqwest::StatusCode::INTERNAL_SERVER_ERROR
     );
+    assert_invocation_receipt(agent, &response).await?;
     assert_json_content_type(&response);
 
     let body: serde_json::Value = response.json().await?;
@@ -932,7 +982,7 @@ async fn cors_get_with_origin_header(
     assert_eq!(allow_origin, "https://mount.example.com");
 
     let vary = response.headers().get("vary").unwrap().to_str()?;
-    assert_eq!(vary, "Origin");
+    assert_eq!(vary, "Origin, Authorization, Cookie, Golem-Token");
     Ok(())
 }
 
@@ -980,7 +1030,7 @@ async fn cors_get_wildcard_origin(#[dimension(db)] agent: &HttpTestContext) -> a
     assert_eq!(allow_origin, "https://random-origin.com");
 
     let vary = response.headers().get("vary").unwrap().to_str()?;
-    assert_eq!(vary, "Origin");
+    assert_eq!(vary, "Origin, Authorization, Cookie, Golem-Token");
     Ok(())
 }
 
@@ -1022,13 +1072,14 @@ async fn webhook_callback(#[dimension(db)] agent: &HttpTestContext) -> anyhow::R
 
                     let client = Client::new();
                     let payload = serde_json::to_vec(&"hello").unwrap();
-                    client
+                    let callback = client
                         .post(url)
                         .header("Host", host_header.clone())
                         .body(payload.clone())
                         .send()
                         .await
                         .unwrap();
+                    assert_no_invocation_receipt(&callback);
 
                     "ok"
                 }

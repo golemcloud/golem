@@ -26,8 +26,8 @@
 use crate::tool::helpers::{StreamKind, is_stream_type, stream_type, to_kebab_case};
 use crate::tool::ir::{
     ArgIr, ArgPlacement, ArgSubKind, CommandAnnotationsIr, CommandIr, ConstraintIr, DocIr,
-    OutputChannelIr, PathDirectionIr, PathKindIr, QuantifierIr, RefIr, RepeatableMode, ResultIr,
-    ToolDefinitionIr,
+    OutputChannelIr, ParamIr, PathDirectionIr, PathKindIr, QuantifierIr, RefIr, RepeatableMode,
+    ResultIr, ToolDefinitionIr,
 };
 use crate::tool::synthesis::doc_tokens;
 use proc_macro2::TokenStream;
@@ -103,6 +103,7 @@ pub fn synthesize_wire_descriptor_fn(ir: &ToolDefinitionIr) -> Result<TokenStrea
         None => quote! { env!("CARGO_PKG_VERSION").to_string() },
     };
     let requires_filesystem = ir.requires_filesystem;
+    let http_mount = crate::tool::http::mount_tokens(ir.mount.as_deref(), &plan.tool_name);
     let standalone = if needs_composition(ir) {
         quote! { #ident(&mut golem_rust::agentic::ToolBuildCtx::new(), __golem_wire_schema) }
     } else {
@@ -110,7 +111,7 @@ pub fn synthesize_wire_descriptor_fn(ir: &ToolDefinitionIr) -> Result<TokenStrea
             #[allow(unused_mut)]
             let mut commands = ::std::vec![#root];
             #(#links)*
-            ::std::result::Result::Ok(golem_rust::agentic::ExtendedToolType { version: #version, requires_filesystem: #requires_filesystem, commands })
+            ::std::result::Result::Ok(golem_rust::agentic::ExtendedToolType { version: #version, requires_filesystem: #requires_filesystem, http_mount: #http_mount, commands })
         }
     };
     Ok(quote! {
@@ -134,7 +135,7 @@ pub fn synthesize_wire_descriptor_fn(ir: &ToolDefinitionIr) -> Result<TokenStrea
                 let name = commands[0].name.clone();
                 golem_rust::agentic::reconcile_command_inherited_globals(&mut commands[0], ctx.inherited_globals(), &name)?;
                 #(#links)*
-                let mut tool = golem_rust::agentic::ExtendedToolType { version: #version, requires_filesystem: #requires_filesystem, commands };
+                let mut tool = golem_rust::agentic::ExtendedToolType { version: #version, requires_filesystem: #requires_filesystem, http_mount: #http_mount, commands };
                 if ctx.is_outermost_descriptor() {
                     golem_rust::agentic::normalize_inherited_globals(&mut tool)?;
                 }
@@ -157,6 +158,7 @@ pub fn synthesize_descriptor_fn(ir: &ToolDefinitionIr) -> Result<TokenStream, Er
         None => quote! { env!("CARGO_PKG_VERSION").to_string() },
     };
     let requires_filesystem = ir.requires_filesystem;
+    let http_mount = crate::tool::http::mount_tokens(ir.mount.as_deref(), &plan.tool_name);
 
     // Index 0 is always the root command.
     let root_node = build_root_node(ir, &plan, DescriptorRepr::Dynamic)?;
@@ -185,6 +187,7 @@ pub fn synthesize_descriptor_fn(ir: &ToolDefinitionIr) -> Result<TokenStream, Er
             ::std::result::Result::Ok(golem_rust::agentic::ExtendedToolType {
                 version: #version,
                 requires_filesystem: #requires_filesystem,
+                http_mount: #http_mount,
                 commands,
             })
         }
@@ -246,6 +249,7 @@ pub fn synthesize_descriptor_fn(ir: &ToolDefinitionIr) -> Result<TokenStream, Er
                 let mut __tool = golem_rust::agentic::ExtendedToolType {
                     version: #version,
                     requires_filesystem: #requires_filesystem,
+                    http_mount: #http_mount,
                     commands,
                 };
                 // A nested subtree child descriptor returns its raw tree with
@@ -277,14 +281,16 @@ fn arg_has_value_refinement(arg: &ArgIr) -> bool {
         || arg.unit.is_some()
 }
 
-/// Whether the generated client must encode its input from the tool
-/// descriptor. A value refinement makes the published schema of an argument
-/// differ from the schema of its Rust type. A subtree client encodes against the
-/// root tool, whose input records also carry the globals inherited from the root.
+/// A subtree client encodes against the root descriptor, whose input records
+/// also carry the globals inherited from the root.
 pub(crate) fn client_needs_descriptor_input(ir: &ToolDefinitionIr) -> bool {
+    ir.commands.iter().any(|cmd| cmd.subtree.is_some())
+}
+
+pub(crate) fn client_has_refined_input(ir: &ToolDefinitionIr) -> bool {
     ir.commands
         .iter()
-        .any(|cmd| cmd.subtree.is_some() || cmd.args.iter().any(arg_has_value_refinement))
+        .any(|cmd| cmd.args.iter().any(arg_has_value_refinement))
 }
 
 fn constraint_has_value_is(constraint: &ConstraintIr) -> bool {
@@ -311,7 +317,7 @@ fn schema_checks(ir: &ToolDefinitionIr) -> TokenStream {
     let mut types = Vec::new();
     for cmd in &ir.commands {
         for param in &cmd.params {
-            if is_auto_injected_principal_type(&param.ty) || is_stream_type(&param.ty) {
+            if is_injected_context_type(&param.ty) || is_stream_type(&param.ty) {
                 continue;
             }
             types.push(unwrap_generic1(&param.ty, "Option").unwrap_or(&param.ty));
@@ -506,6 +512,57 @@ fn repeats_inherited_global(
         .any(|n| inherited.contains(n))
 }
 
+/// Effective root-global declarations in source order. A pure dispatcher keeps
+/// the first declaration of each root-global surface across all commands.
+pub(crate) fn root_global_params<'a>(
+    ir: &'a ToolDefinitionIr,
+    tool_name: &str,
+) -> Vec<(&'a CommandIr, &'a ParamIr)> {
+    if let Some(root) = ir
+        .commands
+        .iter()
+        .find(|command| to_kebab_case(&command.method_ident.to_string()) == tool_name)
+    {
+        return root
+            .params
+            .iter()
+            .filter(|param| {
+                arg_for(root, &param.ident).is_some_and(|arg| {
+                    matches!(
+                        arg.placement,
+                        Some(ArgPlacement::RootGlobal | ArgPlacement::Global)
+                    )
+                })
+            })
+            .map(|param| (root, param))
+            .collect();
+    }
+    let mut globals = Vec::new();
+    let mut seen: Vec<(String, BTreeSet<String>)> = Vec::new();
+    for command in &ir.commands {
+        for param in &command.params {
+            let Some(arg) = arg_for(command, &param.ident) else {
+                continue;
+            };
+            if arg.placement != Some(ArgPlacement::RootGlobal) {
+                continue;
+            }
+            let long = to_kebab_case(&param.ident.to_string());
+            let names = std::iter::once(long.clone())
+                .chain(arg.aliases.iter().cloned())
+                .collect::<BTreeSet<_>>();
+            if seen.iter().any(|(seen_long, seen_names)| {
+                names.contains(seen_long) || seen_names.contains(&long)
+            }) {
+                continue;
+            }
+            seen.push((long, names));
+            globals.push((command, param));
+        }
+    }
+    globals
+}
+
 /// Builds the index-0 root command node. With an implicit-body method the root
 /// is a full command (its globals + body); otherwise it is a pure dispatcher.
 fn build_root_node(
@@ -528,34 +585,16 @@ fn build_root_node(
         let aliases = ir.aliases.iter().map(|alias| quote! { #alias.to_string() });
         let mut options = Vec::new();
         let mut flags = Vec::new();
-        let mut seen_root_globals: Vec<(String, BTreeSet<String>)> = Vec::new();
-        for command in &ir.commands {
-            for param in &command.params {
-                let Some(arg) = arg_for(command, &param.ident) else {
-                    continue;
-                };
-                if arg.placement != Some(ArgPlacement::RootGlobal) {
-                    continue;
-                }
-                let long = to_kebab_case(&param.ident.to_string());
-                let names = std::iter::once(long.clone())
-                    .chain(arg.aliases.iter().cloned())
-                    .collect::<BTreeSet<_>>();
-                if seen_root_globals.iter().any(|(seen_long, seen_names)| {
-                    names.contains(seen_long) || seen_names.contains(&long)
-                }) {
-                    continue;
-                }
-                seen_root_globals.push((long, names));
-                match classify(&param.ident, &param.ty, Some(arg), true, false, repr)? {
-                    Projection::Option(spec) => options.push(spec),
-                    Projection::Flag(spec) => flags.push(spec),
-                    _ => {
-                        return Err(Error::new(
-                            param.ident.span(),
-                            "a root-global argument must project to an option or flag",
-                        ));
-                    }
+        for (command, param) in root_global_params(ir, &plan.tool_name) {
+            let arg = arg_for(command, &param.ident);
+            match classify(&param.ident, &param.ty, arg, true, false, repr)? {
+                Projection::Option(spec) => options.push(spec),
+                Projection::Flag(spec) => flags.push(spec),
+                _ => {
+                    return Err(Error::new(
+                        param.ident.span(),
+                        "a root-global argument must project to an option or flag",
+                    ));
                 }
             }
         }
@@ -564,6 +603,7 @@ fn build_root_node(
                 name: #name.to_string(),
                 aliases: ::std::vec![ #(#aliases),* ],
                 doc: #doc,
+                http: None,
                 globals: golem_rust::agentic::ExtendedGlobals {
                     options: ::std::vec![ #(#options),* ],
                     flags: ::std::vec![ #(#flags),* ],
@@ -615,6 +655,7 @@ fn build_subtree_link(
         .name_override
         .clone()
         .unwrap_or_else(|| expected_name.clone());
+    let http = crate::tool::http::command_http_tokens(cmd.http.as_ref(), &grafted_name)?;
 
     let override_name = match &subtree.name_override {
         Some(n) => quote! { ::std::option::Option::Some(#n.to_string()) },
@@ -728,6 +769,7 @@ fn build_subtree_link(
                 #override_doc,
                 #override_aliases,
                 ::std::option::Option::None,
+                #http,
             )?;
             let __off = golem_rust::agentic::append_grafted_subtree(&mut commands, __graft);
             commands[0].subcommands.push(__off);
@@ -764,6 +806,7 @@ fn build_command_node(
     repr: DescriptorRepr,
 ) -> Result<TokenStream, Error> {
     let name = command_name(cmd, tool_name, is_root);
+    let http = crate::tool::http::command_http_tokens(cmd.http.as_ref(), &name)?;
     let doc = doc_tokens(&cmd.doc);
     let aliases = cmd.aliases.iter().map(|a| quote! { #a.to_string() });
 
@@ -800,7 +843,7 @@ fn build_command_node(
         .enumerate()
         .rev()
         .find_map(|(idx, param)| {
-            if is_auto_injected_principal_type(&param.ty) {
+            if is_injected_context_type(&param.ty) {
                 return None;
             }
             let arg = arg_for(cmd, &param.ident);
@@ -826,7 +869,7 @@ fn build_command_node(
         .enumerate()
         .rev()
         .find_map(|(idx, param)| {
-            if is_auto_injected_principal_type(&param.ty) {
+            if is_injected_context_type(&param.ty) {
                 return None;
             }
             let arg = arg_for(cmd, &param.ident);
@@ -840,11 +883,11 @@ fn build_command_node(
         });
 
     for (idx, param) in cmd.params.iter().enumerate() {
-        if is_auto_injected_principal_type(&param.ty) {
+        if is_injected_context_type(&param.ty) {
             if let Some(arg) = arg_for(cmd, &param.ident) {
                 return Err(Error::new(
                     arg.param.span(),
-                    "auto-injected Principal parameters cannot have #[arg] attributes because they are not part of the tool input schema",
+                    "auto-injected InvocationContext parameters cannot have #[arg] attributes because they are not part of the tool input schema",
                 ));
             }
             continue;
@@ -1046,6 +1089,7 @@ fn build_command_node(
             name: #name.to_string(),
             aliases: ::std::vec![ #(#aliases),* ],
             doc: #doc,
+            http: #http,
             globals: golem_rust::agentic::ExtendedGlobals {
                 options: ::std::vec![ #(#global_options),* ],
                 flags: ::std::vec![ #(#global_flags),* ],
@@ -1203,7 +1247,7 @@ fn vec_tail_spec(
 /// them like any other parameter and the runtime (`reinfer_body_tail`) decides
 /// which candidates survive.
 fn is_positional_candidate(param: &crate::tool::ir::ParamIr, arg: Option<&ArgIr>) -> bool {
-    if is_stream_type(&param.ty) || is_auto_injected_principal_type(&param.ty) {
+    if is_stream_type(&param.ty) || is_injected_context_type(&param.ty) {
         return false;
     }
     match arg.and_then(|a| a.placement) {
@@ -1249,6 +1293,23 @@ pub(crate) fn client_surface_order(
     cmd: &CommandIr,
     param: &crate::tool::ir::ParamIr,
 ) -> Result<u8, Error> {
+    let (projection, global) = client_projection(ir, cmd, param)?;
+    Ok(match projection {
+        Projection::Option(_) if global => 0,
+        Projection::Flag(_) if global => 1,
+        Projection::Positional { .. } => 2,
+        Projection::Tail(_) => 3,
+        Projection::Option(_) => 4,
+        Projection::Flag(_) => 5,
+        Projection::Stdin(_) | Projection::Stdout(_) | Projection::Stderr(_) => 6,
+    })
+}
+
+fn client_projection(
+    ir: &ToolDefinitionIr,
+    cmd: &CommandIr,
+    param: &crate::tool::ir::ParamIr,
+) -> Result<(Projection, bool), Error> {
     let plan = Plan::analyze(ir)?;
     let is_root = to_kebab_case(&cmd.method_ident.to_string()) == plan.tool_name;
     let arg = arg_for(cmd, &param.ident);
@@ -1277,24 +1338,17 @@ pub(crate) fn client_surface_order(
         || (last_non_inherited.is_some_and(|candidate| candidate.ident == param.ident)
             && arg.and_then(|arg| arg.placement).is_none()
             && vec_tail_representable(&param.ty, arg));
-    Ok(
-        match classify(
+    Ok((
+        classify(
             &param.ident,
             &param.ty,
             arg,
             global,
             tail,
             DescriptorRepr::Wire,
-        )? {
-            Projection::Option(_) if global => 0,
-            Projection::Flag(_) if global => 1,
-            Projection::Positional { .. } => 2,
-            Projection::Tail(_) => 3,
-            Projection::Option(_) => 4,
-            Projection::Flag(_) => 5,
-            Projection::Stdin(_) | Projection::Stdout(_) | Projection::Stderr(_) => 6,
-        },
-    )
+        )?,
+        global,
+    ))
 }
 
 pub(crate) fn canonical_field_has_option_carrier(
@@ -1302,42 +1356,8 @@ pub(crate) fn canonical_field_has_option_carrier(
     cmd: &CommandIr,
     param: &crate::tool::ir::ParamIr,
 ) -> Result<bool, Error> {
-    let plan = Plan::analyze(ir)?;
-    let is_root = to_kebab_case(&cmd.method_ident.to_string()) == plan.tool_name;
     let arg = arg_for(cmd, &param.ident);
-    let global = arg.is_some_and(|arg| {
-        matches!(
-            arg.placement,
-            Some(ArgPlacement::RootGlobal | ArgPlacement::Global)
-        )
-    });
-    let last = cmd
-        .params
-        .iter()
-        .rev()
-        .find(|candidate| is_positional_candidate(candidate, arg_for(cmd, &candidate.ident)));
-    let last_non_inherited = cmd.params.iter().rev().find(|candidate| {
-        let candidate_arg = arg_for(cmd, &candidate.ident);
-        is_positional_candidate(candidate, candidate_arg)
-            && (is_root
-                || !repeats_inherited_global(
-                    &candidate.ident,
-                    candidate_arg,
-                    &plan.root_global_names,
-                ))
-    });
-    let tail = last.is_some_and(|candidate| candidate.ident == param.ident)
-        || (last_non_inherited.is_some_and(|candidate| candidate.ident == param.ident)
-            && arg.and_then(|arg| arg.placement).is_none()
-            && vec_tail_representable(&param.ty, arg));
-    let projection = classify(
-        &param.ident,
-        &param.ty,
-        arg,
-        global,
-        tail,
-        DescriptorRepr::Wire,
-    )?;
+    let (projection, _) = client_projection(ir, cmd, param)?;
     Ok(match projection {
         Projection::Option(_) => {
             let (base, optional) = unwrap_generic1(&param.ty, "Option")
@@ -1355,6 +1375,34 @@ pub(crate) fn canonical_field_has_option_carrier(
         | Projection::Stdin(_)
         | Projection::Stdout(_)
         | Projection::Stderr(_) => false,
+    })
+}
+
+pub(crate) fn client_field_schema(
+    ir: &ToolDefinitionIr,
+    cmd: &CommandIr,
+    param: &crate::tool::ir::ParamIr,
+) -> Result<TokenStream, Error> {
+    let (projection, _) = client_projection(ir, cmd, param)?;
+    Ok(match projection {
+        Projection::Positional { tokens, .. } => quote! { (#tokens).type_ },
+        Projection::Tail(tokens) => quote! {{
+            use golem_rust::agentic::ToolSchemaRepr as _;
+            (#tokens).item_type.list()
+        }},
+        Projection::Option(tokens) => quote! {
+            golem_rust::agentic::option_collected_graph(&(#tokens).shape)
+        },
+        Projection::Flag(_) => {
+            let ty = &param.ty;
+            quote! { __golem_wire_schema.schema::<#ty>() }
+        }
+        _ => {
+            return Err(Error::new(
+                param.ident.span(),
+                "a stream has no input field schema",
+            ));
+        }
     })
 }
 
@@ -2915,7 +2963,7 @@ fn type_last_ident(ty: &Type) -> Option<String> {
     }
 }
 
-fn is_auto_injected_principal_type(ty: &Type) -> bool {
+fn is_injected_context_type(ty: &Type) -> bool {
     let Type::Path(tp) = ty else {
         return false;
     };
@@ -2928,16 +2976,8 @@ fn is_auto_injected_principal_type(ty: &Type) -> bool {
     let segments = segments.iter().map(String::as_str).collect::<Vec<_>>();
     matches!(
         segments.as_slice(),
-        ["golem_rust", "agentic" | "tool", "Principal"]
-            | ["golem_native_tool" | "crate", "Principal"]
-            | [
-                "golem_rust",
-                "golem_agentic",
-                "golem",
-                "agent",
-                "common",
-                "Principal"
-            ]
+        ["golem_rust", "agentic" | "tool", "InvocationContext"]
+            | ["golem_native_tool" | "crate", "Caller"]
     )
 }
 

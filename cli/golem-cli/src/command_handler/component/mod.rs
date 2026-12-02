@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::app::build::extract_component_metadata::extract_and_store_component_metadata;
 use crate::app::context::{BuildContext, validated_to_anyhow};
 
-use crate::app::build::extract_component_metadata::extract_and_store_component_metadata;
 use crate::command::component::ComponentSubcommand;
 use crate::command::shared_args::{OptionalComponentNames, PostDeployArgs};
 use crate::command_handler::Handlers;
@@ -29,8 +29,9 @@ use crate::model::agent::action_result::{
     AgentDeleteAllView, AgentDeletionMeta, AgentRedeployResult, AgentRedeploymentMeta,
 };
 use crate::model::agent::{AgentActionError, AgentUpdateMode};
-use crate::model::app::BuildConfig;
-use crate::model::app::{ApplicationComponentSelectMode, ComponentDependency, DynamicHelpSections};
+use crate::model::app::{
+    ApplicationComponentSelectMode, BuildConfig, ComponentDependency, DynamicHelpSections,
+};
 use crate::model::app_raw;
 use crate::model::cascade::property::Property;
 use crate::model::cascade::property::tool_bindings::ToolBindingState;
@@ -38,8 +39,10 @@ use crate::model::component::{
     AgentTypeManifestProvisionConfig, ComponentDeployProperties, ComponentNameMatchKind,
     ComponentRevisionSelection, ComponentView, PendingRemoteInitialFile, RemoteToolDeploymentPlan,
     ResolvedManifestComponentsAndTools, SelectedComponents, ToolManifestDeploymentConfig,
-    ToolManifestProvisionConfig, component_initial_permission_recipient_context,
-    initial_permission_from_manifest_card, initial_permission_recipient_context,
+    ToolManifestProvisionConfig, agent_type_reads_identity_from_env,
+    component_initial_permission_recipient_context, initial_permission_from_manifest_card,
+    initial_permission_recipient_context, own_env_var_read_grant,
+    unreadable_agent_identity_env_vars,
 };
 use crate::model::component::{ComponentGetView, ComponentListView, ComponentManifestTraceView};
 use crate::model::config::{collect_unused_leaf_paths, value_at_path};
@@ -137,9 +140,10 @@ impl ComponentCommandHandler {
                     self.cmd_redeploy_agents(component_name.component_name)
                         .await
                 }
-                ComponentSubcommand::ManifestTrace { component_name } => {
-                    self.cmd_manifest_trace(component_name).await
-                }
+                ComponentSubcommand::ManifestTrace {
+                    component_name,
+                    build,
+                } => self.cmd_manifest_trace(component_name, build).await,
             }
         })
     }
@@ -338,14 +342,33 @@ impl ComponentCommandHandler {
 
     async fn cmd_manifest_trace(
         &self,
-        _component_names: OptionalComponentNames,
+        component_names: OptionalComponentNames,
+        build: bool,
     ) -> anyhow::Result<()> {
-        let app_ctx = self.ctx.app_context_lock().await;
-        let app_ctx = app_ctx.some_or_err()?;
+        if build {
+            self.ctx
+                .app_handler()
+                .build(
+                    &BuildConfig::new(),
+                    component_names.component_name.clone(),
+                    &ApplicationComponentSelectMode::All,
+                )
+                .await?;
+        }
+        self.ctx
+            .app_handler()
+            .must_select_components(
+                component_names.component_name,
+                &ApplicationComponentSelectMode::All,
+            )
+            .await?;
+
+        let mut app_ctx = self.ctx.app_context_lock_mut().await?;
+        let app_ctx = app_ctx.some_or_err_mut()?;
 
         let component_names = app_ctx
-            .application()
-            .component_names()
+            .selected_component_names()
+            .iter()
             .cloned()
             .collect::<Vec<_>>();
         for component_name in component_names {
@@ -357,6 +380,45 @@ impl ComponentCommandHandler {
                 ),
             );
             let _indent = self.ctx.log_handler().decorated_indent_primary();
+
+            let agents = if app_ctx
+                .application()
+                .component(&component_name)
+                .wasm()
+                .exists()
+            {
+                let agent_types = extract_and_store_component_metadata(
+                    &BuildContext::new(app_ctx, &BuildConfig::new()),
+                    &component_name,
+                )
+                .await?
+                .agent_types;
+                let mapping = agent_types
+                    .iter()
+                    .map(|agent_type| (agent_type.type_name.clone(), component_name.clone()))
+                    .collect::<BTreeMap<_, _>>();
+                let resolved_agents = app_ctx.application().resolve_agents(&mapping)?;
+                mapping
+                    .into_keys()
+                    .filter_map(|agent_type_name| {
+                        let properties = resolved_agents
+                            .agent(&agent_type_name)?
+                            .layer_properties()
+                            .with_compacted_traces();
+                        Some((agent_type_name, properties))
+                    })
+                    .collect()
+            } else {
+                log_warn_action(
+                    "Skipping",
+                    format!(
+                        "the agent traces of {}, because the component is not built; build it or pass --build to see them",
+                        component_name.as_str().log_color_highlight()
+                    ),
+                );
+                BTreeMap::new()
+            };
+
             self.ctx
                 .log_handler()
                 .log_output(ComponentManifestTraceView {
@@ -366,6 +428,7 @@ impl ComponentCommandHandler {
                         .component(&component_name)
                         .layer_properties()
                         .with_compacted_traces(),
+                    agents,
                 })?
         }
 
@@ -392,8 +455,7 @@ impl ComponentCommandHandler {
                 .ctx
                 .agent_handler()
                 .update_component_agents(
-                    &component.component_name,
-                    &component.id,
+                    component,
                     update,
                     component.revision,
                     await_updates,
@@ -433,12 +495,13 @@ impl ComponentCommandHandler {
             let result = self
                 .ctx
                 .agent_handler()
-                .redeploy_component_agents(&component.component_name, &component.id)
+                .redeploy_component_agents(component)
                 .await?;
-            for (agent_id, from_revision) in result.succeeded {
+            for (agent_id, recreated_agent_id, from_revision) in result.succeeded {
                 agents.push(AgentRedeploymentMeta {
                     component_name: component.component_name.clone(),
                     agent_id,
+                    recreated_agent_id,
                     from_revision,
                     revision: component.revision,
                 });
@@ -486,7 +549,7 @@ impl ComponentCommandHandler {
                 let result = self
                     .ctx
                     .agent_handler()
-                    .delete_component_agents(&component.component_name, &component.id, first_round)
+                    .delete_component_agents(component, first_round)
                     .await?;
                 if !result.succeeded.is_empty() {
                     deleted_any = true;
@@ -714,7 +777,7 @@ impl ComponentCommandHandler {
         environment: &ResolvedEnvironmentIdentity,
         component_match_kind: ComponentNameMatchKind,
         component_name: &ComponentName,
-        component_revision_selection: Option<ComponentRevisionSelection<'_>>,
+        component_revision_selection: Option<ComponentRevisionSelection>,
         post_deploy_args: Option<&PostDeployArgs>,
         repl_bridge_sdk_target: Option<GuestLanguage>,
         skip_build: bool,
@@ -815,7 +878,7 @@ impl ComponentCommandHandler {
         &self,
         environment: &ResolvedEnvironmentIdentity,
         component_name: &ComponentName,
-        component_revision_selection: Option<ComponentRevisionSelection<'_>>,
+        component_revision_selection: Option<ComponentRevisionSelection>,
     ) -> anyhow::Result<Option<ComponentDto>> {
         let component = self
             .get_current_deployed_server_component_by_name(environment, component_name)
@@ -824,10 +887,10 @@ impl ComponentCommandHandler {
         match (component, component_revision_selection) {
             (Some(component), Some(component_revision_selection)) => {
                 let revision = match component_revision_selection {
-                    ComponentRevisionSelection::ByAgentId(agent_id) => self
+                    ComponentRevisionSelection::ByAgentId(environment_id, agent_id) => self
                         .ctx
                         .agent_handler()
-                        .agent_metadata(component.id.0, &component.component_name, agent_id)
+                        .agent_metadata(environment_id, &component.component_name, &agent_id)
                         .await?
                         .map(|worker_metadata| worker_metadata.component_revision),
                     ComponentRevisionSelection::ByExplicitRevision(revision) => Some(revision),
@@ -855,7 +918,7 @@ impl ComponentCommandHandler {
         resolved_tool_grants: &ResolvedToolGrants,
         ambient_tools: &[golem_common::model::deployment::DeploymentPlanAmbientToolEntry],
     ) -> anyhow::Result<ResolvedManifestComponentsAndTools> {
-        let (component_names, declared_agents, has_remote_tools) = {
+        let (component_names, declared_agents, has_remote_tools, package_calls) = {
             let app_ctx = self.ctx.app_context_lock().await;
             let app = app_ctx.some_or_err()?;
             (
@@ -868,12 +931,18 @@ impl ComponentCommandHandler {
                     .remote_release_references()
                     .next()
                     .is_some(),
+                app.installed_package_calls.clone(),
             )
         };
 
         let mut components = BTreeMap::<ComponentName, ComponentDeployProperties>::new();
         for component_name in component_names {
             let properties = self.component_deploy_properties(&component_name).await?;
+            warn_about_initial_cards_without_identity_read(
+                environment,
+                &component_name,
+                &properties,
+            );
             components.insert(component_name, properties);
         }
 
@@ -889,6 +958,20 @@ impl ComponentCommandHandler {
                     .push(component_name.clone());
             }
         }
+
+        let mut missing_calls = Vec::new();
+        for (package, calls) in package_calls {
+            for agent in calls {
+                if !exported_agents.contains_key(&agent) {
+                    missing_calls.push(format!("{agent} (required by {package:?})"));
+                }
+            }
+        }
+        anyhow::ensure!(
+            missing_calls.is_empty(),
+            "Missing agent types required by installed packages: {}",
+            missing_calls.join(", ")
+        );
 
         let unknown_declared_agents = declared_agents
             .into_iter()
@@ -1763,7 +1846,7 @@ impl ComponentCommandHandler {
                         owner_account_email: grant.release_owner.email.clone(),
                         metadata_version: grant.release.metadata_version.clone(),
                         metadata_digest: grant.release.metadata_digest,
-                        provision,
+                        provision: (&provision).into(),
                         component_bindings: manifest_config
                             .component_bindings
                             .iter()
@@ -1872,6 +1955,7 @@ impl ComponentCommandHandler {
         provision: &ToolManifestProvisionConfig,
         plugin_grants: &HashMap<PluginGrantKey, EnvironmentPluginGrantWithDetails>,
     ) -> anyhow::Result<(ToolProvisionConfig, Vec<PendingRemoteInitialFile>)> {
+        let installed_by = self.ctx.account_id().await?;
         let plugins = provision
             .plugins
             .iter()
@@ -1891,6 +1975,8 @@ impl ComponentCommandHandler {
                     })?;
                 let PluginSpecDto::OplogProcessor(spec) = &grant.plugin.spec;
                 Ok(InstalledPlugin {
+                    installation_id: Default::default(),
+                    installation_name: plugin.installation_name.clone(),
                     environment_plugin_grant_id: grant.id,
                     priority: PluginPriority(index as i32),
                     parameters: plugin.parameters.clone().into_iter().collect(),
@@ -1899,6 +1985,7 @@ impl ComponentCommandHandler {
                     plugin_version: grant.plugin.version.clone(),
                     oplog_processor_component_id: Some(spec.component_id),
                     oplog_processor_component_revision: Some(spec.component_revision),
+                    installed_by,
                 })
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
@@ -1984,27 +2071,51 @@ impl ComponentCommandHandler {
     ) -> anyhow::Result<ComponentDeployProperties> {
         let mut app_ctx = self.ctx.app_context_lock_mut().await?;
         let app_ctx = app_ctx.some_or_err_mut()?;
+        let (metadata, agents) =
+            staging::extract_local_component(app_ctx, component_name, None).await?;
+        self.local_component_properties(app_ctx, component_name, metadata, &agents, true)
+    }
 
-        let extracted_metadata = extract_and_store_component_metadata(
-            &BuildContext::new(app_ctx, &BuildConfig::new()),
-            component_name,
-        )
-        .await?;
+    fn local_component_properties(
+        &self,
+        app_ctx: &crate::app::context::ApplicationContext,
+        component_name: &ComponentName,
+        extracted_metadata: golem_common::model::agent::extraction::ExtractedComponentMetadata,
+        resolved_agents: &crate::model::app::Agents,
+        deploy: bool,
+    ) -> anyhow::Result<ComponentDeployProperties> {
         let agent_types = extracted_metadata.agent_types;
         let tools = extracted_metadata.tools;
         let tool_middlewares = extracted_metadata.tool_middlewares;
         let component = app_ctx.application().component(component_name);
-        let wasm_path = component.wasm();
-
-        let mapping = agent_types
-            .iter()
-            .map(|agent_type| (agent_type.type_name.clone(), component_name.clone()))
-            .collect::<BTreeMap<_, _>>();
-        let resolved_agents = app_ctx.application().resolve_agents(&mapping)?;
+        let installed = app_ctx.installed_components.get(component_name);
+        let wasm_path =
+            installed.map_or_else(|| component.wasm(), |installed| installed.wasm_path.clone());
 
         let mut agent_type_configs =
             BTreeMap::<AgentTypeName, AgentTypeManifestProvisionConfig>::new();
         let mut unused_config_by_agent = BTreeMap::<AgentTypeName, Vec<String>>::new();
+        let env = |values: &BTreeMap<String, String>| {
+            if deploy {
+                resolve_env_vars("component", component_name.as_str(), values)
+            } else {
+                Ok(values.clone())
+            }
+        };
+        let plugins = |values: &[app_raw::PluginInstallation]| {
+            if deploy {
+                resolve_plugin_parameters("component", component_name.as_str(), values)
+            } else {
+                Ok(values.to_vec())
+            }
+        };
+        let config = |agent: &AgentTypeName, entries| {
+            if deploy {
+                resolve_config_values(component_name, agent, entries)
+            } else {
+                Ok(entries)
+            }
+        };
 
         for agent_type in &agent_types {
             let Some(resolved_agent) = resolved_agents.agent(&agent_type.type_name) else {
@@ -2020,13 +2131,8 @@ impl ComponentCommandHandler {
             agent_type_configs.insert(
                 agent_type.type_name.clone(),
                 AgentTypeManifestProvisionConfig {
-                    env: resolve_env_vars(
-                        "component",
-                        component_name.as_str(),
-                        resolved_agent.env(),
-                    )?,
-                    config: resolve_config_values(
-                        component_name,
+                    env: env(resolved_agent.env())?,
+                    config: config(
                         &agent_type.type_name,
                         materialize_agent_config_entries(agent_type, resolved_agent.config()),
                     )?,
@@ -2040,13 +2146,8 @@ impl ComponentCommandHandler {
                                 component_name.0, agent_type.type_name.0
                             )
                         })?,
-                    files_source: component.source().to_path_buf(),
                     files: resolved_agent.files().to_vec(),
-                    plugins: resolve_plugin_parameters(
-                        "component",
-                        component_name.as_str(),
-                        resolved_agent.plugins(),
-                    )?,
+                    plugins: plugins(resolved_agent.plugins())?,
                 },
             );
         }
@@ -2063,6 +2164,9 @@ impl ComponentCommandHandler {
                 );
             }
 
+            if !deploy {
+                bail!("Cannot pack with unused agent config keys");
+            }
             if !self
                 .ctx
                 .interactive_handler()
@@ -2074,9 +2178,9 @@ impl ComponentCommandHandler {
 
         Ok(ComponentDeployProperties {
             wasm_path,
+            package_metadata: installed.map(|installed| installed.package_metadata.clone()),
             config_schema: component.config_schema().clone(),
-            component_config: resolve_config_values(
-                component_name,
+            component_config: config(
                 &AgentTypeName("component".to_string()),
                 materialize_config_entries(
                     &component.config_schema().declarations,
@@ -2091,15 +2195,14 @@ impl ComponentCommandHandler {
                 .with_context(|| {
                     format!("Invalid initialCard for component {}", component_name.0)
                 })?,
-            component_env: resolve_env_vars("component", component_name.as_str(), component.env())?,
+            component_env: env(component.env())?,
             component_files: component.files().clone(),
-            component_plugins: resolve_plugin_parameters(
-                "component",
-                component_name.as_str(),
+            component_plugins: plugins(
                 &component
                     .plugins()
                     .iter()
                     .map(|plugin| app_raw::PluginInstallation {
+                        installation_name: plugin.installation_name.clone(),
                         account: plugin.account.clone(),
                         name: plugin.name.clone(),
                         version: plugin.version.clone(),
@@ -2153,27 +2256,8 @@ impl ComponentCommandHandler {
                 .files
                 .iter()
                 .map(|f| {
-                    crate::model::app::InitialComponentFileSource::new(
-                        &f.source_path,
-                        &manifest_config.files_source,
-                    )
-                    .map_err(|err| {
-                        anyhow!(
-                            "Failed to resolve source path '{}' for component {} and agent {}: {}",
-                            f.source_path,
-                            component_name.0,
-                            agent_type_name.0,
-                            err
-                        )
-                    })
-                    .map(|source| crate::model::app::InitialComponentFile {
-                        source,
-                        target: crate::model::app::CanonicalFilePathWithPermissions {
-                            path: f.target_path.clone(),
-                            permissions: f.permissions.unwrap_or(
-                                golem_common::model::component::AgentFilePermissions::ReadOnly,
-                            ),
-                        },
+                    staging::resolve_provision_file(f).with_context(|| {
+                        format!("Failed to resolve initial file for component {component_name} and agent {agent_type_name}")
                     })
                 })
                 .collect::<anyhow::Result<Vec<_>>>()?;
@@ -2199,7 +2283,7 @@ impl ComponentCommandHandler {
                 })
                 .collect();
 
-            let plugins_by_grant_id = manifest_config
+            let plugins_by_installation_name = manifest_config
                 .plugins
                 .iter()
                 .enumerate()
@@ -2220,8 +2304,9 @@ impl ComponentCommandHandler {
                         )
                     })?;
                     Ok((
-                        grant.id.0,
+                        p.installation_name.clone(),
                         diff::PluginInstallation {
+                            installation_name: p.installation_name.clone(),
                             priority: idx as i32,
                             name: p.name.clone(),
                             version: p.version.clone(),
@@ -2246,7 +2331,7 @@ impl ComponentCommandHandler {
                 env: manifest_config.env.clone(),
                 config,
                 files_by_path,
-                plugins_by_grant_id,
+                plugins_by_installation_name,
                 initial_permissions: {
                     let context = initial_permission_recipient_context(
                         environment,
@@ -2327,7 +2412,7 @@ impl ComponentCommandHandler {
                     )
                 })
                 .collect();
-            let plugins_by_grant_id = manifest_config
+            let plugins_by_installation_name = manifest_config
                 .provision
                 .plugins
                 .iter()
@@ -2347,8 +2432,9 @@ impl ComponentCommandHandler {
                             )
                         })?;
                     Ok((
-                        grant.id.0,
+                        plugin.installation_name.clone(),
                         diff::PluginInstallation {
+                            installation_name: plugin.installation_name.clone(),
                             priority: index as i32,
                             name: plugin.name.clone(),
                             version: plugin.version.clone(),
@@ -2366,7 +2452,7 @@ impl ComponentCommandHandler {
                     config: manifest_config.provision.config.clone(),
                     env: manifest_config.provision.env.clone(),
                     files_by_path,
-                    plugins_by_grant_id,
+                    plugins_by_installation_name,
                     environment_binding: manifest_config.environment_binding.clone(),
                     component_bindings: manifest_config
                         .component_bindings
@@ -2404,7 +2490,7 @@ impl ComponentCommandHandler {
                 )
             })
             .collect();
-        let component_plugins_by_grant_id = properties
+        let component_plugins_by_installation_name = properties
             .component_plugins
             .iter()
             .enumerate()
@@ -2419,8 +2505,9 @@ impl ComponentCommandHandler {
                     anyhow!("Plugin {}/{} is not available", plugin.name, plugin.version)
                 })?;
                 Ok((
-                    grant.id.0,
+                    plugin.installation_name.clone(),
                     diff::PluginInstallation {
+                        installation_name: plugin.installation_name.clone(),
                         priority: idx as i32,
                         name: plugin.name.clone(),
                         version: plugin.version.clone(),
@@ -2478,7 +2565,7 @@ impl ComponentCommandHandler {
                     )
                 })
                 .collect();
-            let plugins_by_grant_id = provision
+            let plugins_by_installation_name = provision
                 .plugins
                 .iter()
                 .enumerate()
@@ -2497,8 +2584,9 @@ impl ComponentCommandHandler {
                         )
                     })?;
                     Ok((
-                        grant.id.0,
+                        plugin.installation_name.clone(),
                         diff::PluginInstallation {
+                            installation_name: plugin.installation_name.clone(),
                             priority: index as i32,
                             name: plugin.name.clone(),
                             version: plugin.version.clone(),
@@ -2515,7 +2603,7 @@ impl ComponentCommandHandler {
                     config: provision.config.clone(),
                     env: provision.env.clone(),
                     files_by_path,
-                    plugins_by_grant_id,
+                    plugins_by_installation_name,
                 }
                 .into(),
             );
@@ -2523,6 +2611,12 @@ impl ComponentCommandHandler {
 
         Ok(diff::Component {
             wasm_hash: component_binary_hash.into(),
+            package_metadata: properties.package_metadata.clone(),
+            agent_types: properties
+                .agent_types
+                .iter()
+                .map(|agent_type| (agent_type.type_name.0.clone(), agent_type.clone().into()))
+                .collect(),
             component_config: diff::ComponentConfig {
                 schema: properties.config_schema.clone(),
                 initial_permissions: {
@@ -2547,7 +2641,7 @@ impl ComponentCommandHandler {
                     .collect(),
                 env: properties.component_env.clone(),
                 files_by_path: component_files_by_path,
-                plugins_by_grant_id: component_plugins_by_grant_id,
+                plugins_by_installation_name: component_plugins_by_installation_name,
             }
             .into(),
             agent_type_provision_configs,
@@ -2593,6 +2687,7 @@ impl ComponentCommandHandler {
                 &environment.environment_id.0,
                 &ComponentCreation {
                     component_name: component_name.clone(),
+                    package_metadata: component_deploy_properties.package_metadata.clone(),
                     config_schema: component_deploy_properties.config_schema.clone(),
                     component_provision_config: component_stager
                         .component_provision_config(None, environment, component_name)
@@ -2710,6 +2805,9 @@ impl ComponentCommandHandler {
                 &component.id.0,
                 &ComponentUpdate {
                     current_revision: component.revision,
+                    package_metadata: wasm
+                        .as_ref()
+                        .and(component_deploy_properties.package_metadata.clone()),
                     config_schema: component_stager
                         .component_config_changed()
                         .then(|| component_deploy_properties.config_schema.clone()),
@@ -2940,7 +3038,7 @@ fn validate_tool_binding_references<'a>(
                 ToolValidationCode::ReservedMiddleware,
                 path,
                 source.map(std::path::Path::to_path_buf),
-                "Tool middleware bindings are reserved for GOL-39",
+                "Tool name `middleware` is reserved for tool middleware declarations and cannot be bound as a tool",
             ));
             continue;
         }
@@ -3495,6 +3593,7 @@ fn inject_local_metrics_plugin(
         }
         config.plugins.push(app_raw::PluginInstallation {
             account: None,
+            installation_name: capability.exporter_name.clone(),
             name: capability.exporter_name.clone(),
             version: capability.exporter_version.clone(),
             parameters: HashMap::from([
@@ -3520,11 +3619,21 @@ fn resolve_plugin_parameters(
     let renderer = crate::command_handler::template::EnvVarRenderer::new();
 
     let mut resolved_plugins = Vec::with_capacity(plugins.len());
+    let mut installation_names = HashSet::new();
     let mut validation = ValidationBuilder::new();
     validation.with_context(
         vec![(subject_kind, subject_name.to_string())],
         |validation| {
             for plugin in plugins {
+                if plugin.installation_name.trim().is_empty()
+                    || !installation_names.insert(&plugin.installation_name)
+                {
+                    validation.add_error(format!(
+                        "Missing or duplicate plugin installation name {:?}",
+                        plugin.installation_name
+                    ));
+                    continue;
+                }
                 validation.with_context(
                     vec![
                         ("plugin", plugin.name.clone()),
@@ -3575,6 +3684,7 @@ fn resolve_plugin_parameters(
                             }
                         }
                         resolved_plugins.push(app_raw::PluginInstallation {
+                            installation_name: plugin.installation_name.clone(),
                             account: plugin.account.clone(),
                             name: plugin.name.clone(),
                             version: plugin.version.clone(),
@@ -3782,6 +3892,56 @@ fn collect_unused_agent_config_paths(
     unused
 }
 
+/// Warns about each agent type whose explicit initial card does not let the agent read one of the
+/// [`AGENT_IDENTITY_ENV_VARS`](crate::model::component::AGENT_IDENTITY_ENV_VARS). The card
+/// replaces the default card, and the Golem SDKs make the agent fail without those reads.
+fn warn_about_initial_cards_without_identity_read(
+    environment: &ResolvedEnvironmentIdentity,
+    component_name: &ComponentName,
+    properties: &ComponentDeployProperties,
+) {
+    for agent_type in &properties.agent_types {
+        let Some(config) = properties.agent_type_configs.get(&agent_type.type_name) else {
+            continue;
+        };
+        if config.initial_card.is_none() || !agent_type_reads_identity_from_env(agent_type) {
+            continue;
+        }
+        let context = initial_permission_recipient_context(
+            environment,
+            component_name,
+            &agent_type.type_name,
+        );
+        let unreadable =
+            unreadable_agent_identity_env_vars(&config.to_initial_permission(&context), &context);
+        if !unreadable.is_empty() {
+            log_warn_action(
+                "Agent type",
+                format!(
+                    "{}: {}",
+                    agent_type.type_name.0.log_color_highlight(),
+                    identity_read_warning(&unreadable)
+                ),
+            );
+        }
+    }
+}
+
+fn identity_read_warning(unreadable: &[&str]) -> String {
+    let grants = unreadable
+        .iter()
+        .map(|var| own_env_var_read_grant(var))
+        .collect::<Vec<_>>();
+    format!(
+        "the initialCard does not allow the agent to read {}, which the Golem SDKs need, so the \
+         agent fails at its first call, at snapshot load or when it binds a client to itself. Grant \
+         {} in the card, and do not exclude {} in the upper bound.",
+        unreadable.join(" and "),
+        grants.join(" and "),
+        if grants.len() == 1 { "it" } else { "them" }
+    )
+}
+
 #[cfg(test)]
 mod local_observability_tests {
     use super::inject_local_metrics_plugin;
@@ -3842,6 +4002,7 @@ mod local_observability_tests {
         let agent_type = AgentTypeName("Counter".to_string());
         let custom = PluginInstallation {
             account: Some("owner@example.com".to_string()),
+            installation_name: "custom-exporter".to_string(),
             name: "golem-otlp-exporter".to_string(),
             version: "custom".to_string(),
             parameters: HashMap::from([(
@@ -4172,6 +4333,7 @@ mod tool_binding_tests {
             definition: Tool {
                 version: "1.0.0".to_string(),
                 requires_filesystem: false,
+                http_mount: None,
                 commands: CommandTree { nodes: Vec::new() },
                 schema: SchemaGraph::empty(),
             },
@@ -4705,6 +4867,7 @@ mod tool_binding_tests {
         let definition = Tool {
             version: "1.0.0".to_string(),
             requires_filesystem: false,
+            http_mount: None,
             commands: CommandTree { nodes: Vec::new() },
             schema: SchemaGraph::empty(),
         };
@@ -4748,6 +4911,7 @@ mod tool_binding_tests {
         let definition = Tool {
             version: "1.0.0".to_string(),
             requires_filesystem: false,
+            http_mount: None,
             commands: CommandTree { nodes: Vec::new() },
             schema: SchemaGraph::empty(),
         };
@@ -4781,6 +4945,7 @@ mod tool_binding_tests {
         let definition = Tool {
             version: "1.0.0".to_string(),
             requires_filesystem: false,
+            http_mount: None,
             commands: CommandTree { nodes: Vec::new() },
             schema: SchemaGraph::empty(),
         };

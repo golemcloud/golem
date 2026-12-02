@@ -15,12 +15,12 @@ export const Checkout = defineAgent({
       const paid = yield* Webhook.create
       yield* createPaymentLink(orderId, amount, paid.url)
       // schedule a call on another agent for tomorrow:
-      const mailer = yield* Mailer.client.get({ orderId }) //@
+      const mailer = yield* Mailer.client.upsert({ orderId }) //@
       const reminder = yield* mailer.remind.schedule(inDays(1), {}) //@
       // it waits here for days if needed, using no CPU or memory:
       const payload = yield* paid.await //@
       const event = yield* payload.decode(PaymentEvent)
-      yield* reminder.cancel()
+      yield* Effect.ignore(reminder.cancel)
       if (event.status !== "succeeded") return
       // sleep for a week; its deadline survives restarts:
       yield* Effect.sleep("7 days") //@

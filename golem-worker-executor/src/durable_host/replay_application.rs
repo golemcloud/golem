@@ -21,10 +21,12 @@ use crate::services::{HasActiveAgents, HasWorker};
 use crate::workerctx::WorkerCtx;
 use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
+use golem_common::model::InterruptKind;
 use golem_common::model::Timestamp;
 use golem_common::model::card::{CardId, ScopeCard, StoredCard};
+use golem_common::model::entity::OwnerRuntime;
 use golem_common::model::oplog::UpdateDescription;
-use golem_service_base::error::worker_executor::{InterruptKind, WorkerExecutorError};
+use golem_service_base::error::worker_executor::WorkerExecutorError;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
 
@@ -65,18 +67,37 @@ pub(super) fn reserve<Ctx: WorkerCtx>(
     let events = ctx.state.replay_state.take_new_replay_events_for(root);
     for event in events {
         let (event, receipt) = event.into_projection();
+        let event_index = receipt.as_ref().map_or_else(
+            || ctx.state.replay_state.last_replayed_index(),
+            |receipt| receipt.index,
+        );
         let receipt = receipt.or_else(|| {
             matches!(event, ReplayEvent::ReplayFinished).then(|| owner.latest_replay_receipt())
         });
+        // A snapshot-based update is finalized by loading its snapshot, not by a replay.
         let pending_update = if matches!(event, ReplayEvent::ReplayFinished) {
-            ctx.state
+            let mut pending_update = ctx
+                .state
                 .pending_update
                 .try_lock()
-                .map_err(|_| WorkerExecutorError::runtime("pending replay update is locked"))?
-                .take()
+                .map_err(|_| WorkerExecutorError::runtime("pending replay update is locked"))?;
+            pending_update.take_if(|update| {
+                !matches!(update.description, UpdateDescription::SnapshotBased { .. })
+            })
         } else {
             None
         };
+        // A snapshot-assisted update names in its outcome the bootstrap block that its target
+        // replayed: the block of its selected record.
+        let bootstrap = pending_update
+            .as_ref()
+            .filter(|update| {
+                matches!(
+                    update.description,
+                    UpdateDescription::SnapshotAssistedAutomatic { .. }
+                )
+            })
+            .and_then(|_| ctx.state.bootstrap_range.clone());
         let local_predecessor = ctx.state.replay_applications.back().cloned();
         let predecessor = order.tail.upgrade();
         let initial_installed_revision = ctx.state.component_metadata.revision;
@@ -93,7 +114,7 @@ pub(super) fn reserve<Ctx: WorkerCtx>(
         let worker = ctx.public_state.worker();
         let baseline_role = ctx.state.baseline_role.clone();
         let linear_memory = ctx.linear_memory_tracker();
-        let scope = ctx.current_invocation_scope_card();
+        let scope = installed_invocation_scope_card(ctx);
         let interest = ctx.state.card_interest_index.clone();
         let cards = ctx.state.card_service.clone();
         // Registration captures the exact generation before this work becomes independently
@@ -121,7 +142,7 @@ pub(super) fn reserve<Ctx: WorkerCtx>(
             let _application = task_application;
             let result = async {
                 let _admission = admission.ok_or(WorkerExecutorError::Interrupted {
-                    kind: golem_service_base::error::worker_executor::InterruptKind::Jump,
+                    kind: golem_common::model::InterruptKind::Jump,
                 })?;
                 if let Some(predecessor) = predecessor {
                     predecessor.result.clone().await?;
@@ -151,11 +172,6 @@ pub(super) fn reserve<Ctx: WorkerCtx>(
                 let target_revision = match (&event, &pending_update) {
                     (ReplayEvent::UpdateReplayed { new_revision }, _) => Some(*new_revision),
                     (ReplayEvent::ReplayFinished, Some(update)) => {
-                        if matches!(update.description, UpdateDescription::SnapshotBased { .. }) {
-                            return Err(WorkerExecutorError::runtime(
-                                "replay finalization requires an automatic update",
-                            ));
-                        }
                         Some(*update.description.target_revision())
                     }
                     _ => None,
@@ -225,7 +241,7 @@ pub(super) fn reserve<Ctx: WorkerCtx>(
                         wallet.generation = projection.wallet.generation;
                     }
                 } else if update.is_none() {
-                    wallet.apply_replay_event(&owner_id.agent_id, &event)?;
+                    wallet.apply_replay_event(event_index, &owner_id.agent_id, &event)?;
                 }
                 let finalized_update = pending_update.is_some();
                 let live_scope_roots = if matches!(event, ReplayEvent::ReplayFinished) {
@@ -247,7 +263,7 @@ pub(super) fn reserve<Ctx: WorkerCtx>(
                                 config
                                     .plugins
                                     .iter()
-                                    .map(|plugin| plugin.environment_plugin_grant_id)
+                                    .map(|plugin| plugin.installation_id)
                                     .collect()
                             })
                             .unwrap_or_default();
@@ -260,6 +276,7 @@ pub(super) fn reserve<Ctx: WorkerCtx>(
                                 crate::worker::start_outcome::success_details_of(
                                     &pending.reference,
                                 ),
+                                bootstrap,
                                 captured_owner.clone(),
                                 futures::future::ready(Ok(boundary.clone())).boxed(),
                             )
@@ -330,7 +347,7 @@ pub(super) fn reserve<Ctx: WorkerCtx>(
                                 active.fence_entity_bodies(winner).await;
                             } else {
                                 cleanup_operations.close_failed_attachments();
-                                cleanup_operations.drain_owner_failure_lanes().await;
+                                cleanup_operations.remove_owner_failure_operations();
                             }
                             Ok(())
                         },
@@ -358,7 +375,7 @@ pub(super) fn reserve<Ctx: WorkerCtx>(
             drop(order);
             worker.recover_wallet_generation();
             return Err(WorkerExecutorError::Interrupted {
-                kind: golem_service_base::error::worker_executor::InterruptKind::Jump,
+                kind: golem_common::model::InterruptKind::Jump,
             });
         }
         order.tail = Arc::downgrade(&application);
@@ -368,6 +385,23 @@ pub(super) fn reserve<Ctx: WorkerCtx>(
         ctx.state.replay_applications.push_back(application);
     }
     Ok(())
+}
+
+/// The scope card installed for the Store's current invocation: the primary Store's admitted
+/// scope, also while the export's return hides it from the calls made after it, or the scope an
+/// entity Store inherited. A replay application maintains the roots of the installed card for
+/// every call, so it must not depend on which call applies it.
+fn installed_invocation_scope_card<Ctx: WorkerCtx>(
+    ctx: &DurableWorkerCtx<Ctx>,
+) -> Option<ScopeCard> {
+    match &ctx.runtime {
+        OwnerRuntime::Agent => ctx.state.authority().admitted_scope_card().cloned(),
+        OwnerRuntime::Entity(_) => ctx
+            .state
+            .inherited_invocation_scope
+            .as_ref()
+            .map(|scope| scope.card.clone()),
+    }
 }
 
 pub(super) fn apply<Ctx: WorkerCtx>(
@@ -400,17 +434,15 @@ pub(super) fn apply<Ctx: WorkerCtx>(
         _ => &[],
     };
     ctx.clear_invocation_scope_if_roots_include(revoked);
-    if let ReplayEvent::ForkReplayed { new_phantom_id } = &prepared.event {
-        ctx.state.current_phantom_id = Some(*new_phantom_id);
-    }
     if prepared.finalized_update {
         ctx.state.automatic_update_unsettled = false;
     }
-    if ctx.current_invocation_scope_card() == prepared.scope
+    if installed_invocation_scope_card(ctx) == prepared.scope
         && let Some(roots) = &prepared.live_scope_roots
     {
-        ctx.state.invocation_scope_root_cards = roots.clone();
-        ctx.state.authority_initialized = false;
+        let authority = ctx.state.authority_mut();
+        authority.replace_scope_root_cards(roots.clone());
+        authority.invalidate();
     }
     ctx.rederive_agent_effective_surface_from_wallet();
     ctx.state.replay_applications.pop_front();
@@ -449,16 +481,19 @@ mod context {
                 .card_service
                 .check_cards(interested_card_ids)
                 .await?;
-            self.state.invocation_scope_root_cards = live_scope_root_cards_from_states(
-                self.state.invocation_scope_card.as_ref(),
+            let live_roots = live_scope_root_cards_from_states(
+                self.state.authority().admitted_scope_card(),
                 &card_states,
             )?;
+            self.state
+                .authority_mut()
+                .replace_scope_root_cards(live_roots);
             let revoked_card_ids = card_states
                 .into_iter()
                 .filter_map(|(card_id, state)| (state == CardState::Revoked).then_some(card_id))
                 .collect::<Vec<_>>();
             if !revoked_card_ids.is_empty() {
-                self.state.authority_initialized = false;
+                self.state.invalidate_authority();
             }
             self.public_state
                 .worker()

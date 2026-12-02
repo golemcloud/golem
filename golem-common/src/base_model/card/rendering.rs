@@ -170,7 +170,7 @@ where
     })
 }
 
-trait RenderFragment {
+pub(super) trait RenderFragment {
     fn render_fragment(&self) -> Result<String, String>;
 }
 
@@ -342,16 +342,11 @@ impl RenderFragment for ComponentOwnerPattern {
     }
 }
 
-/// Gives the owner text of an agent leaf. For a concrete agent name, the function writes `%`, `/`
-/// and `?` as `%25`, `%2F` and `%3F`. So the name is one owner segment and holds no slot variable.
-/// The function replaces `%` before the other two characters, so that it does not change the `%`
-/// of an escape that it wrote. `AgentOwnerLeafPattern::parse` decodes the name.
+/// Gives the owner text of an agent leaf: the agent ID, or `Type(*)`. The type name of a
+/// concrete leaf is not part of the text.
 fn render_agent_leaf(agent: &AgentOwnerLeafPattern) -> String {
     match agent {
-        AgentOwnerLeafPattern::Agent(agent) => agent
-            .replace('%', "%25")
-            .replace('/', "%2F")
-            .replace('?', "%3F"),
+        AgentOwnerLeafPattern::Agent(agent) => agent.agent_id.to_string(),
         AgentOwnerLeafPattern::AgentTypeWildcard(agent_type) => format!("{}(*)", agent_type.0),
     }
 }
@@ -602,11 +597,18 @@ pub fn permission_class_metadata() -> Vec<PermissionClassMetadata> {
 
 macro_rules! render_verb {
     ($ty:ty { $($variant:ident => $name:literal),+ $(,)? }) => {
+        impl $ty {
+            /// The verb's name in the card syntax, for example `connect`.
+            pub fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $name,)+
+                }
+            }
+        }
+
         impl RenderFragment for $ty {
             fn render_fragment(&self) -> Result<String, String> {
-                Ok(match self {
-                    $(Self::$variant => $name,)+
-                }.to_string())
+                Ok(self.as_str().to_string())
             }
         }
 
@@ -706,12 +708,27 @@ impl RenderFragment for NetworkResourcePattern {
     fn render_fragment(&self) -> Result<String, String> {
         Ok(match self {
             Self::Any => "*".to_string(),
-            Self::HostPort { host, ports } => match ports {
-                PortPattern::Any => host.clone(),
-                PortPattern::Single(port) => format!("{host}:{port}"),
-                PortPattern::Range { start, end } => format!("{host}:{start}-{end}"),
-            },
+            Self::HostPort { host, ports } => {
+                let host = render_network_host(host);
+                match ports {
+                    PortPattern::Any => host,
+                    PortPattern::Single(port) => format!("{host}:{port}"),
+                    PortPattern::Range { start, end } => format!("{host}:{start}-{end}"),
+                }
+            }
+            Self::SocketAddress { host, port, .. } => {
+                format!("{}:{port}", render_network_host(host))
+            }
+            Self::Lookup { host } => render_network_host(host),
         })
+    }
+}
+
+fn render_network_host(host: &str) -> String {
+    if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
     }
 }
 

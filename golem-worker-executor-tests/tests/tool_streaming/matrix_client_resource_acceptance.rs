@@ -10,7 +10,9 @@ use super::*;
 use golem_common::model::agent_secret::{
     AgentSecretId, AgentSecretRevision, CanonicalAgentSecretPath,
 };
+use golem_common::model::card::parse_polymorphic_permission;
 use golem_service_base::model::agent_secret::AgentSecret;
+use golem_worker_executor_test_utils::callers;
 use test_r::{test, timeout};
 
 #[derive(Debug, FromSchema)]
@@ -68,19 +70,12 @@ fn root_tool_name(tool: &golem_common::schema::tool::Tool) -> &str {
         .as_str()
 }
 
-fn oidc_principal() -> Principal {
-    Principal::Oidc(OidcPrincipal {
-        sub: "matrix-resource-acceptance".to_string(),
-        issuer: "https://matrix-conformance.test".to_string(),
-        email: None,
-        name: None,
-        email_verified: None,
-        given_name: None,
-        family_name: None,
-        picture: None,
-        preferred_username: None,
-        claims: "{}".to_string(),
-    })
+fn oidc_principal() -> golem_common::model::caller::Caller {
+    callers::user_with_claims(
+        "https://matrix-conformance.test",
+        "matrix-resource-acceptance",
+        "{}",
+    )
 }
 
 fn push_eq<T: std::fmt::Debug + PartialEq + ?Sized>(
@@ -112,7 +107,6 @@ async fn assert_cleanup(
                 .await
                 .is_none_or(|active| {
                     active.tool_operations.operations.is_empty()
-                        && active.lane.holder.is_none()
                         && active.lane.active_invocation_count == 0
                         && active.slots.iter().all(|slot| slot.invocations.is_empty())
                 })
@@ -133,8 +127,17 @@ fn assert_resource_contract(
     path: &str,
     provider: &str,
     owner_agent_id: &str,
+    calling_agent_text: &str,
 ) {
-    let principal = "oidc:matrix-resource-acceptance".to_string();
+    // The provider sees the user as the original caller and the calling agent as the immediate
+    // one.
+    let caller = format!(
+        "{}|{calling_agent_text}",
+        callers::user_text(
+            "https://matrix-conformance.test",
+            "matrix-resource-acceptance",
+        )
+    );
     let provider = provider.to_string();
     let owner_agent_id = owner_agent_id.to_string();
     match contract {
@@ -165,7 +168,7 @@ fn assert_resource_contract(
                 failures,
                 &format!("{path}.secretPrincipal"),
                 &observation.secret_principal,
-                &principal,
+                &caller,
             );
             push_eq(
                 failures,
@@ -200,7 +203,7 @@ fn assert_resource_contract(
                 failures,
                 &format!("{path}.quotaPrincipal"),
                 &observation.quota_principal,
-                &principal,
+                &caller,
             );
             push_eq(
                 failures,
@@ -235,7 +238,7 @@ fn assert_resource_contract(
                 failures,
                 &format!("{path}.permissionPrincipal"),
                 &observation.permission_principal,
-                &principal,
+                &caller,
             );
             push_eq(
                 failures,
@@ -271,6 +274,8 @@ async fn run_resource_contract(
     let environment_state = Arc::new(TestEnvironmentStateService::default());
     environment_state.set_agent_secret(AgentSecret {
         id: AgentSecretId::new(),
+        owner: golem_common::model::agent_secret::AgentSecretOwner::Environment,
+        destinations: vec![],
         environment_id: context.default_environment_id,
         path: CanonicalAgentSecretPath(vec!["secret".to_string()]),
         revision: AgentSecretRevision::INITIAL,
@@ -381,12 +386,19 @@ async fn run_resource_contract(
 
     let mut stored_callers = Vec::new();
     for caller in &callers {
-        stored_callers.push(
-            executor
-                .component_dep(&context.default_environment_id, caller.component)
-                .store()
-                .await?,
-        );
+        let mut component =
+            executor.component_dep(&context.default_environment_id, caller.component);
+        if matches!(contract, ResourceContract::Permission) {
+            // The Rust issuer tool derives its card from the calling agent's wallet.
+            component = component.update_agent_provision_config(caller.agent_type, |config| {
+                config
+                    .initial_permissions
+                    .lower_bound
+                    .positive
+                    .push(parse_polymorphic_permission("card(*) @ * : derive : *").unwrap());
+            });
+        }
+        stored_callers.push(component.store().await?);
     }
 
     let mut failures = Vec::new();
@@ -457,14 +469,14 @@ async fn run_resource_contract(
                 caller_component.revision,
                 Some(deployment),
             );
-            let agent_id = agent_id!(
+            let agent_id = agent_key!(
                 caller.agent_type,
                 format!("resource-acceptance-{}-{provider_index}", caller.language)
             );
             let worker_id = executor
                 .start_agent(&caller_component.id, agent_id.clone())
                 .await?;
-            let owned_agent_id = OwnedAgentId::new(context.default_environment_id, &worker_id);
+            let owned_agent_id = worker_id.clone();
             if owned_agent_id.environment_id != context.default_environment_id {
                 failures.push(format!(
                     "{path}.environment: invocation escaped its environment"
@@ -478,7 +490,7 @@ async fn run_resource_contract(
                 ResourceContract::TypedStream => "matrix_typed_stream_observation",
             };
             match executor
-                .invoke_and_await_agent_as_principal(
+                .invoke_and_await_agent_as_caller(
                     caller_component,
                     &agent_id,
                     oidc_principal(),
@@ -494,7 +506,16 @@ async fn run_resource_contract(
                         &observation,
                         &path,
                         provider.language,
-                        &agent_id.to_string(),
+                        &worker_id.agent_id.to_string(),
+                        &callers::principal_text(
+                            &callers::agent_in(
+                                worker_id.agent_id,
+                                agent_id.agent_type.clone(),
+                                executor.get_worker_metadata(&worker_id).await?.fingerprint,
+                                context.default_environment_id,
+                            )
+                            .immediate,
+                        ),
                     ),
                     Err(error) => failures.push(format!("{path}.decode: {error:#}")),
                 },
@@ -682,7 +703,7 @@ async fn byte_streams_have_exact_tuples_terminals_and_cleanup(
             )),
         );
 
-        let agent_id = agent_id!(agent_type, format!("byte-acceptance-{language}"));
+        let agent_id = agent_key!(agent_type, format!("byte-acceptance-{language}"));
         let worker_id = executor
             .start_agent(&caller_component.id, agent_id.clone())
             .await?;
@@ -805,13 +826,7 @@ async fn byte_streams_have_exact_tuples_terminals_and_cleanup(
             (_, Err(error)) => failures.push(format!("{language}.invoke: {error:#}")),
             (other, Ok(_)) => failures.push(format!("unexpected byte language {other}")),
         }
-        if let Err(error) = assert_cleanup(
-            &executor,
-            &OwnedAgentId::new(context.default_environment_id, &worker_id),
-            language,
-        )
-        .await
-        {
+        if let Err(error) = assert_cleanup(&executor, &worker_id.clone(), language).await {
             failures.push(error);
         }
     }
@@ -917,6 +932,8 @@ async fn gol838_entity_install_definitions_survive_next_primary_pin_reconstructi
     let environment = Arc::new(TestEnvironmentStateService::default());
     environment.set_agent_secret(AgentSecret {
         id: AgentSecretId::new(),
+        owner: golem_common::model::agent_secret::AgentSecretOwner::Environment,
+        destinations: vec![],
         environment_id: context.default_environment_id,
         path: CanonicalAgentSecretPath(vec!["secret".to_string()]),
         revision: AgentSecretRevision::INITIAL,
@@ -947,6 +964,14 @@ async fn gol838_entity_install_definitions_survive_next_primary_pin_reconstructi
         .await?;
     let caller_component = executor
         .component_dep(&context.default_environment_id, caller)
+        // The Rust issuer tool derives its card from the calling agent's wallet.
+        .update_agent_provision_config("RustResourceToolStreamingCaller", |config| {
+            config
+                .initial_permissions
+                .lower_bound
+                .positive
+                .push(parse_polymorphic_permission("card(*) @ * : derive : *").unwrap());
+        })
         .store()
         .await?;
     let metadata = extract_component_metadata(
@@ -970,14 +995,14 @@ async fn gol838_entity_install_definitions_survive_next_primary_pin_reconstructi
             metadata.tools,
         )),
     );
-    let agent = agent_id!(
+    let agent = agent_key!(
         "RustResourceToolStreamingCaller",
         "entity-install-before-primary-pin"
     );
     let worker = executor
         .start_agent(&caller_component.id, agent.clone())
         .await?;
-    let owner = OwnedAgentId::new(context.default_environment_id, &worker);
+    let owner = worker.clone();
     let id = CardId(uuid::Uuid::from_u128(1));
     let card = StoredCard::Concrete(Card {
         card_id: id,
@@ -986,7 +1011,7 @@ async fn gol838_entity_install_definitions_survive_next_primary_pin_reconstructi
         lower_negative: Vec::new(),
         upper_positive: Vec::new(),
         upper_negative: Vec::new(),
-        created_at: chrono::Utc::now(),
+        created_at: jiff::Timestamp::now(),
         expires_at: None,
         system_card: false,
         managed_by: None,
@@ -996,15 +1021,15 @@ async fn gol838_entity_install_definitions_survive_next_primary_pin_reconstructi
             card.clone(),
             CardManagedByRuntimeDerived {
                 environment_id: context.default_environment_id,
-                agent_id: worker.clone(),
-                invocation_key: IdempotencyKey::fresh(),
+                agent_id: worker.agent_id,
+                invocation_key: golem_common::model::InvocationId(uuid::Uuid::new_v4()),
                 oplog_index: OplogIndex::INITIAL,
             },
         )
         .await?;
     let first = IdempotencyKey::fresh();
     let second = IdempotencyKey::fresh();
-    let mut body = executor.gate_next_entity_body_start(&worker);
+    let mut body = executor.gate_next_entity_body_start(&worker.agent_id);
     let invocation = executor.invoke_and_await_agent_with_key(
         &caller_component,
         &agent,
@@ -1018,8 +1043,8 @@ async fn gol838_entity_install_definitions_survive_next_primary_pin_reconstructi
             tokio::time::timeout(Duration::from_secs(20), derivations.recv())
                 .await?
                 .unwrap();
-        executor.commit_oplog(&worker).await?;
-        let entries = executor.stored_oplog(&worker).await;
+        executor.commit_oplog(&worker.agent_id).await?;
+        let entries = executor.stored_oplog(&worker.agent_id).await;
         let derive_starts = |entries: &[OplogEntry]| {
             entries.iter().enumerate().filter_map(|(offset, entry)| {
                 matches!(entry, OplogEntry::Start { function_name, parent_start_index: Some(_), .. }
@@ -1030,7 +1055,7 @@ async fn gol838_entity_install_definitions_survive_next_primary_pin_reconstructi
         let first_starts = derive_starts(&entries);
         assert_eq!(first_starts.len(), 1);
         let first_start = first_starts[0];
-        assert_eq!(first_derive.agent_id, worker);
+        assert_eq!(first_derive.agent_id, worker.agent_id);
         let issuer = issuers(&executor, &owner, &entries).await?;
         assert_eq!(issuer.len(), 2);
         assert!(
@@ -1042,16 +1067,18 @@ async fn gol838_entity_install_definitions_survive_next_primary_pin_reconstructi
         );
         assert!(!issuer[0].1.authority_wallet.contains(&card));
         assert!(!issuer[1].1.authority_wallet.contains(&card));
-        executor.queue_card_install(&worker, card.clone()).await?;
+        executor
+            .queue_card_install(&worker.agent_id, card.clone())
+            .await?;
         body.release();
         let (second_card, second_derive) =
             tokio::time::timeout(Duration::from_secs(20), derivations.recv())
                 .await?
                 .unwrap();
         assert_ne!(first_card, second_card);
-        assert_eq!(second_derive.agent_id, worker);
-        executor.commit_oplog(&worker).await?;
-        let starts = derive_starts(&executor.stored_oplog(&worker).await);
+        assert_eq!(second_derive.agent_id, worker.agent_id);
+        executor.commit_oplog(&worker.agent_id).await?;
+        let starts = derive_starts(&executor.stored_oplog(&worker.agent_id).await);
         assert_eq!(starts.len(), 2);
         assert_eq!(starts[0], first_start);
         let second_start = starts[1];
@@ -1060,12 +1087,12 @@ async fn gol838_entity_install_definitions_survive_next_primary_pin_reconstructi
         // derivation ends, and replay then cannot end that derivation while the restart below
         // holds this body at its audit lookup. The other body waits in the card service, so only
         // this body can complete first.
-        let mut second_completion =
-            executor.gate_next_live_entity_body_completion(&worker, "matrix-permission-issuer");
+        let mut second_completion = executor
+            .gate_next_live_entity_body_completion(&worker.agent_id, "matrix-permission-issuer");
         cards.release[1].add_permits(1);
         tokio::time::timeout(Duration::from_secs(20), async {
             loop {
-                let entries = executor.stored_oplog(&worker).await;
+                let entries = executor.stored_oplog(&worker.agent_id).await;
                 if entries.iter().any(|entry| {
                     matches!(entry, OplogEntry::CardDerived { card, wallet_generation: 1, .. } if card.card_id() == second_card)
                 }) {
@@ -1081,7 +1108,7 @@ async fn gol838_entity_install_definitions_survive_next_primary_pin_reconstructi
         tokio::time::timeout(Duration::from_secs(20), second_completion.entered()).await?;
         cards.release[0].add_permits(1);
         tokio::time::timeout(Duration::from_secs(20), async {
-            while !executor.stored_oplog(&worker).await.iter().any(|entry| {
+            while !executor.stored_oplog(&worker.agent_id).await.iter().any(|entry| {
                 matches!(entry, OplogEntry::CardDerived { card, .. } if card.card_id() == first_card)
             }) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1107,20 +1134,20 @@ async fn gol838_entity_install_definitions_survive_next_primary_pin_reconstructi
             .into_typed::<ResourceObservation>()?
             .permission_same_identity
     );
-    executor.commit_oplog(&worker).await?;
-    let recorded = executor.stored_oplog(&worker).await;
+    executor.commit_oplog(&worker.agent_id).await?;
+    let recorded = executor.stored_oplog(&worker.agent_id).await;
     let issuer = issuers(&executor, &owner, &recorded).await?;
     assert_eq!(issuer.len(), 3);
     assert!(!issuer[0].1.authority_wallet.contains(&card));
     assert!(!issuer[1].1.authority_wallet.contains(&card));
     assert!(issuer[2].1.authority_wallet.contains(&card));
-    let primary = |key: &IdempotencyKey| {
+    let primary = |key: &golem_common::model::InvocationId| {
         recorded
             .iter()
             .enumerate()
             .find_map(|(offset, entry)| match entry {
                 OplogEntry::AgentInvocationStarted {
-                    idempotency_key,
+                    invocation_id: idempotency_key,
                     wallet_pin,
                     ..
                 } if idempotency_key == key => Some((
@@ -1131,8 +1158,20 @@ async fn gol838_entity_install_definitions_survive_next_primary_pin_reconstructi
             })
             .unwrap()
     };
-    let p1 = primary(&first);
-    let p2 = primary(&second);
+    let p1 = primary(
+        &executor
+            .external_invocation_key(
+                &worker.agent_id,
+                &first,
+                "matrix_parallel_permission_issuance",
+            )
+            .await?,
+    );
+    let p2 = primary(
+        &executor
+            .external_invocation_key(&worker.agent_id, &second, "matrix_permission_observation")
+            .await?,
+    );
     assert!(!p1.1.pinned_card_ids.contains(&id));
     assert!(p2.1.pinned_card_ids.contains(&id));
     assert_eq!(p2.1.wallet_token.generation, 1);
@@ -1205,8 +1244,8 @@ async fn gol838_entity_install_definitions_survive_next_primary_pin_reconstructi
     executor.shutdown_and_wait_for_invocation_loops().await?;
 
     let executor = start_with_overrides(deps, &context, overrides).await?;
-    let first_claim = executor.gate_entity_reconstruction_claim_at(&worker, first_parent);
-    let second_body = executor.gate_next_entity_body_start(&worker);
+    let first_claim = executor.gate_entity_reconstruction_claim_at(&worker.agent_id, first_parent);
+    let second_body = executor.gate_next_entity_body_start(&worker.agent_id);
     let invocation = executor.invoke_and_await_agent(
         &caller_component,
         &agent,
@@ -1225,9 +1264,9 @@ async fn gol838_entity_install_definitions_survive_next_primary_pin_reconstructi
         let execution = active.execution();
         let (horizon, _, _) = execution.test_pending_card_derivation(second_card).await?;
         let (first_lookup, release_first) =
-            executor.gate_next_runtime_card_audit_lookup(&worker, derived);
+            executor.gate_next_runtime_card_audit_lookup(&worker.agent_id, derived);
         let (second_lookup, release_second) =
-            executor.gate_next_runtime_card_audit_lookup(&worker, second_derived);
+            executor.gate_next_runtime_card_audit_lookup(&worker.agent_id, second_derived);
         second_body.release();
         tokio::time::timeout(Duration::from_secs(20), second_lookup).await??;
         let (observed_horizon, cursor, pending) =
@@ -1253,8 +1292,8 @@ async fn gol838_entity_install_definitions_survive_next_primary_pin_reconstructi
             .into_typed::<ResourceObservation>()?
             .permission_same_identity
     );
-    executor.commit_oplog(&worker).await?;
-    let recovered = executor.stored_oplog(&worker).await;
+    executor.commit_oplog(&worker.agent_id).await?;
+    let recovered = executor.stored_oplog(&worker.agent_id).await;
     assert_eq!(&recovered[..recorded.len()], &recorded);
     let last_pin = recovered
         .iter()
@@ -1340,6 +1379,13 @@ async fn gol838_entity_mutations_reconstruct_from_oplog_and_exact_snapshot(
                         parse_polymorphic_permission("config(?agent) @ * : read : control")
                             .unwrap(),
                     );
+                    // The entity tool runs on this agent's wallet: it revokes the queued card, or
+                    // installs it into the target.
+                    let card_verb = if revoke { "revoke" } else { "install" };
+                    grants.push(
+                        parse_polymorphic_permission(&format!("card(*) @ * : {card_verb} : *"))
+                            .unwrap(),
+                    );
                 })
                 .store()
                 .await?;
@@ -1364,12 +1410,12 @@ async fn gol838_entity_mutations_reconstruct_from_oplog_and_exact_snapshot(
                     metadata.tools,
                 )),
             );
-            let agent = agent_id!(
+            let agent = agent_key!(
                 "WalletRecoveryProbe",
                 format!("mutation-{snapshot}-{revoke}")
             );
             let worker = executor.start_agent(&component.id, agent.clone()).await?;
-            let owner = OwnedAgentId::new(context.default_environment_id, &worker);
+            let owner = worker.clone();
             let id = CardId::new();
             let schema_id = golem_schema::model::CardId { uuid: id.0 };
             let card = StoredCard::Concrete(Card {
@@ -1381,7 +1427,7 @@ async fn gol838_entity_mutations_reconstruct_from_oplog_and_exact_snapshot(
                 lower_negative: Vec::new(),
                 upper_positive: Vec::new(),
                 upper_negative: Vec::new(),
-                created_at: chrono::Utc::now(),
+                created_at: jiff::Timestamp::now(),
                 expires_at: None,
                 system_card: false,
                 managed_by: None,
@@ -1391,27 +1437,35 @@ async fn gol838_entity_mutations_reconstruct_from_oplog_and_exact_snapshot(
                     card.clone(),
                     CardManagedByRuntimeDerived {
                         environment_id: context.default_environment_id,
-                        agent_id: worker.clone(),
-                        invocation_key: IdempotencyKey::fresh(),
+                        agent_id: worker.agent_id,
+                        invocation_key: golem_common::model::InvocationId(uuid::Uuid::new_v4()),
                         oplog_index: OplogIndex::INITIAL,
                     },
                 )
                 .await?;
+            // A card is installed only on an agent that exists.
             let target = if revoke {
-                String::new()
+                None
             } else {
-                agent_id!("WalletRecoveryProbe", "target").to_string()
+                let target = executor
+                    .start_agent(&component.id, agent_key!("WalletRecoveryProbe", "target"))
+                    .await?;
+                Some(golem_schema::model::AgentId {
+                    uuid: target.agent_id.as_uuid(),
+                })
             };
-            let mut body = executor.gate_next_entity_body_start(&worker);
+            let mut body = executor.gate_next_entity_body_start(&worker.agent_id);
             let invocation = executor.invoke_and_await_agent(
                 &component,
                 &agent,
                 "change",
-                data_value!(schema_id, component.id, target),
+                data_value!(schema_id, target),
             );
             let install = async {
                 tokio::time::timeout(Duration::from_secs(20), body.entered()).await?;
-                executor.queue_card_install(&worker, card.clone()).await?;
+                executor
+                    .queue_card_install(&worker.agent_id, card.clone())
+                    .await?;
                 body.release();
                 anyhow::Ok(())
             };
@@ -1420,8 +1474,8 @@ async fn gol838_entity_mutations_reconstruct_from_oplog_and_exact_snapshot(
                 result.into_typed::<(bool, u64, bool, bool)>()?,
                 (false, 2, true, true)
             );
-            executor.commit_oplog(&worker).await?;
-            let entries = executor.stored_oplog(&worker).await;
+            executor.commit_oplog(&worker.agent_id).await?;
+            let entries = executor.stored_oplog(&worker.agent_id).await;
             let (entity_start, payload) = entries
                 .iter()
                 .enumerate()
@@ -1505,7 +1559,7 @@ async fn gol838_entity_mutations_reconstruct_from_oplog_and_exact_snapshot(
                 let selected =
                     crate::hot_update::wait_for_snapshot_after(&executor, &worker, entity_start)
                         .await?;
-                let records = executor.stored_oplog(&worker).await;
+                let records = executor.stored_oplog(&worker.agent_id).await;
                 let OplogEntry::Snapshot {
                     active_cards,
                     wallet_generation,
@@ -1532,8 +1586,8 @@ async fn gol838_entity_mutations_reconstruct_from_oplog_and_exact_snapshot(
                 );
                 None
             };
-            executor.commit_oplog(&worker).await?;
-            let recorded = executor.stored_oplog(&worker).await;
+            executor.commit_oplog(&worker.agent_id).await?;
+            let recorded = executor.stored_oplog(&worker.agent_id).await;
             if !snapshot {
                 assert!(
                     !recorded
@@ -1584,8 +1638,8 @@ async fn gol838_entity_mutations_reconstruct_from_oplog_and_exact_snapshot(
                 .await?;
                 assert_eq!(loaded, selected);
             }
-            executor.commit_oplog(&worker).await?;
-            let recovered = executor.stored_oplog(&worker).await;
+            executor.commit_oplog(&worker.agent_id).await?;
+            let recovered = executor.stored_oplog(&worker.agent_id).await;
             assert_eq!(&recovered[..recorded.len()], &recorded);
             assert_eq!(deliveries.lock().unwrap().len(), sends);
             assert_eq!(cards.revoke_calls.load(Ordering::SeqCst), revokes);

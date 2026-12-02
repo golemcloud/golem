@@ -29,6 +29,15 @@ pub enum RequestHandlerError {
     MissingValue { expected: &'static str },
     #[error("Expected {expected} values to be provided, but found too many")]
     TooManyValues { expected: &'static str },
+    #[error("Invalid input parameter '{name}': {error}")]
+    InvalidParameter { name: String, error: String },
+    #[error("Invalid input parameter '{name}': {error}")]
+    ParameterParsingFailed {
+        name: String,
+        error: Box<RequestHandlerError>,
+    },
+    #[error("Unknown query parameter '{name}'")]
+    UnknownQueryParameter { name: String },
     #[error("Header value of {header_name} is not valid ascii")]
     HeaderIsNotAscii { header_name: String },
     #[error("Request body was not valid json: {error}")]
@@ -79,8 +88,10 @@ pub enum RequestHandlerError {
     RawMessageTooLarge(String),
     #[error("Raw HTTP handler failed")]
     RawInternal,
-    #[error("Raw HTTP handler timed out")]
+    #[error("Live file response timed out")]
     RawDeadline,
+    #[error("Invocation was not accepted within the request body idle timeout")]
+    RawAcceptanceTimeout,
 }
 
 impl RequestHandlerError {
@@ -95,6 +106,14 @@ impl SafeDisplay for RequestHandlerError {
             Self::ValueParsingFailed { .. } => self.to_string(),
             Self::MissingValue { .. } => self.to_string(),
             Self::TooManyValues { .. } => self.to_string(),
+            Self::InvalidParameter { .. } => self.to_string(),
+            Self::ParameterParsingFailed { name, error } => {
+                format!(
+                    "Invalid input parameter '{name}': {}",
+                    error.to_safe_string()
+                )
+            }
+            Self::UnknownQueryParameter { .. } => self.to_string(),
             Self::HeaderIsNotAscii { .. } => self.to_string(),
             Self::BodyIsNotValidJson { .. } => self.to_string(),
             Self::JsonBodyParsingFailed { .. } => self.to_string(),
@@ -123,7 +142,8 @@ impl SafeDisplay for RequestHandlerError {
             | Self::RawBadGateway
             | Self::RawMessageTooLarge(_)
             | Self::RawInternal
-            | Self::RawDeadline => self.to_string(),
+            | Self::RawDeadline
+            | Self::RawAcceptanceTimeout => self.to_string(),
         }
     }
 }

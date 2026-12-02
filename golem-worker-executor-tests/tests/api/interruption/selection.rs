@@ -1,9 +1,9 @@
 use super::*;
 use anyhow::Context as _;
 use futures::FutureExt;
+use golem_common::model::InterruptKind;
 use golem_common::model::Timestamp;
 use golem_common::model::oplog::{AgentError, OplogEntry};
-use golem_service_base::error::worker_executor::InterruptKind;
 use golem_worker_executor::services::HasOplog;
 use pretty_assertions::assert_eq;
 use test_r::test;
@@ -49,22 +49,25 @@ async fn monthly_stop_keeps_typed_signal_and_one_pending_tcp_result(
             .store()
             .await?;
         let name = if durable {
-            agent_id!("Networking", "cause-freeze")
+            agent_key!("Networking", "cause-freeze")
         } else {
-            agent_id!("EphemeralNetworking", "cause-freeze")
+            agent_key!("EphemeralNetworking", "cause-freeze")
         };
         let key = IdempotencyKey::fresh();
         let id = if durable {
-            executor.start_agent(&component.id, name.clone()).await?
+            executor
+                .start_agent(&component.id, name.clone())
+                .await?
+                .agent_id
         } else {
-            AgentId::from_agent_id(
-                component.id,
-                &name
-                    .clone()
-                    .with_ephemeral_invocation_phantom(&key)
-                    .unwrap(),
+            invocation_agent_id(
+                &executor,
+                component.environment_id,
+                &name,
+                false,
+                &key,
+                "tcp_collect_p3",
             )
-            .unwrap()
         };
         let owned = OwnedAgentId::new(context.default_environment_id, &id);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -97,7 +100,7 @@ async fn monthly_stop_keeps_typed_signal_and_one_pending_tcp_result(
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 executor.commit_oplog(&id).await?;
-                let entries = executor.get_oplog(&id, OplogIndex::INITIAL).await?;
+                let entries = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
                 if let Some(start) = entries.iter().find_map(|entry| match &entry.entry {
                     PublicOplogEntry::Start(start)
                         if start.function_name == "sockets::types::tcp-socket::receive-chunk" =>
@@ -168,15 +171,15 @@ async fn monthly_stop_keeps_typed_signal_and_one_pending_tcp_result(
         refresh.await?;
         if durable {
             executor
-                .wait_for_status(&id, AgentStatus::Suspended, Duration::from_secs(10))
+                .wait_for_status(&owned, AgentStatus::Suspended, Duration::from_secs(10))
                 .await?;
             assert!(!invocation.is_finished());
             registry.set_policy(policy);
             limits.run_batch_for_test().await;
-            executor.resume(&id, false).await?;
+            executor.resume(&owned, false).await?;
             let result = invocation.await??.into_typed::<Result<String, String>>()?;
             assert_eq!(result, Err("ErrorCode::ConnectionBroken".to_string()));
-            let oplog = executor.get_oplog(&id, OplogIndex::INITIAL).await?;
+            let oplog = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
             assert_eq!(
                 count_agent_invocation_pair_since(&oplog, OplogIndex::INITIAL),
                 (2, 2)
@@ -235,7 +238,7 @@ async fn monthly_stop_keeps_typed_signal_and_one_pending_tcp_result(
 
 #[test]
 #[timeout("2m")]
-async fn quota_before_guest_and_user_stop_after_selection_keep_one_result(
+async fn quota_during_a_guest_wait_and_user_stop_after_selection_keep_one_result(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
@@ -262,32 +265,39 @@ async fn quota_before_guest_and_user_stop_after_selection_keep_one_result(
             deps,
             &context,
             limits.clone(),
-            Arc::new(move |config| config.resource_usage_metering = metering),
+            Arc::new(move |config| {
+                config.resource_usage_metering = metering;
+                // The quota stop must find the invocation in its promise wait, not suspended by it.
+                config.suspend.wait_suspend_grace = Duration::from_secs(3600);
+            }),
         )
         .await?;
         let component = executor
             .component_dep(&context.default_environment_id, agent_counters)
             .store()
             .await?;
-        let name = agent_id!("Counter", format!("outcome-cutoff-{after_selection}"));
+        let name = agent_key!("Counter", format!("outcome-cutoff-{after_selection}"));
         let id = executor.start_agent(&component.id, name.clone()).await?;
-        wait_for_invocation_pair(&executor, &id, OplogIndex::INITIAL).await?;
+        wait_for_invocation_pair(&executor, &id.agent_id, OplogIndex::INITIAL).await?;
         let worker = executor
-            .production_active_agent(&OwnedAgentId::new(context.default_environment_id, &id))
+            .production_active_agent(&id.clone())
             .await
             .unwrap()
             .primary();
-        let owned = OwnedAgentId::new(context.default_environment_id, &id);
-        let lane = worker.owner_execution().lane();
-        let prebody = if after_selection {
-            None
-        } else {
-            Some(lane.acquire_exclusive().await)
-        };
+        let owned = id.clone();
         let mut selected_write = if after_selection {
-            Some(executor.gate_next_invocation_outcome_append(&id).await)
+            Some(
+                executor
+                    .gate_next_invocation_outcome_append(&id.agent_id)
+                    .await,
+            )
         } else {
             None
+        };
+        let function = if after_selection {
+            "increment"
+        } else {
+            "increment_after_promise"
         };
         let key = IdempotencyKey::fresh();
         let invocation = tokio::spawn({
@@ -301,22 +311,18 @@ async fn quota_before_guest_and_user_stop_after_selection_keep_one_result(
                         &component,
                         &name,
                         &key,
-                        "increment",
+                        function,
                         data_value!(),
                     )
                     .await
             }
         });
-        if prebody.is_some() {
-            tokio::time::timeout(Duration::from_secs(10), async {
-                while lane.metadata().active_invocation_count == 0 {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await?;
-        } else {
+        let promise = if after_selection {
             (&mut selected_write.as_mut().unwrap().0).await?;
-        }
+            None
+        } else {
+            Some(wait_for_promise_wait(&executor, &id.agent_id).await?)
+        };
         let mut raw = after_selection.then(|| worker.raw_interrupt_for_test());
         let receipt;
         let mut expected = None;
@@ -354,13 +360,11 @@ async fn quota_before_guest_and_user_stop_after_selection_keep_one_result(
                 worker.selected_owner_failure_for_test().await,
                 Some(ToolOwnerFailureMetadata::Lifecycle)
             );
-            // Started precedes Running. This stop exposes driver completion, not a signal receipt.
+            // The quota stop is internal and publishes no receipt.
             receipt = None;
         }
-        if let Some(prebody) = prebody {
-            drop(prebody);
-        } else {
-            selected_write.take().unwrap().1.send(false).unwrap();
+        if let Some(selected_write) = selected_write.take() {
+            selected_write.1.send(false).unwrap();
         }
         if let Some(raw) = &mut raw {
             assert_eq!(Some(raw.recv().await?), expected);
@@ -390,6 +394,21 @@ async fn quota_before_guest_and_user_stop_after_selection_keep_one_result(
             registry.set_policy(policy);
             limits.run_batch_for_test().await;
             executor.resume(&id, false).await?;
+            if let Some(promise) = &promise {
+                executor
+                    .complete_promise(&context.default_environment_id, promise, Vec::new())
+                    .await?;
+            }
+        } else {
+            // The receipt reports the Store's acknowledgement after the selected outcome. The
+            // generation records `Interrupted` only after it unloads, so a resume before that
+            // finds a running worker and changes nothing.
+            executor
+                .wait_for_status(&id, AgentStatus::Interrupted, Duration::from_secs(10))
+                .await?;
+            worker.await_ready_to_process_commands().await?;
+            worker.retained_cleanup_for_test().await?;
+            assert!(!worker.is_loaded().await);
         }
         let result = invocation.await??;
         assert_eq!(
@@ -403,7 +422,7 @@ async fn quota_before_guest_and_user_stop_after_selection_keep_one_result(
             (2, 2)
         );
         let same_result = executor
-            .invoke_and_await_agent_with_key(&component, &name, &key, "increment", data_value!())
+            .invoke_and_await_agent_with_key(&component, &name, &key, function, data_value!())
             .await?;
         assert_eq!(
             same_result.into_return_value(),
@@ -471,15 +490,17 @@ async fn quota_stop_preserves_selected_independent_guest_failure(
             .component_dep(&context.default_environment_id, agent_counters)
             .store()
             .await?;
-        let name = agent_id!("FailingCounter", "monthly-selected-failure");
+        let name = agent_key!("FailingCounter", "monthly-selected-failure");
         let id = executor.start_agent(&component.id, name.clone()).await?;
-        wait_for_invocation_pair(&executor, &id, OplogIndex::INITIAL).await?;
+        wait_for_invocation_pair(&executor, &id.agent_id, OplogIndex::INITIAL).await?;
         let worker = executor
-            .production_active_agent(&OwnedAgentId::new(context.default_environment_id, &id))
+            .production_active_agent(&id.clone())
             .await
             .unwrap()
             .primary();
-        let (at_outcome, release_outcome) = executor.gate_next_invocation_outcome_append(&id).await;
+        let (at_outcome, release_outcome) = executor
+            .gate_next_invocation_outcome_append(&id.agent_id)
+            .await;
         let key = IdempotencyKey::fresh();
         let invocation = tokio::spawn({
             let executor = executor.clone();
@@ -631,26 +652,30 @@ async fn deadline_selection(
             .store()
             .await?;
         let name = if durable {
-            agent_id!("Networking", format!("deadline-cutoff-{timeout_first}"))
+            agent_key!("Networking", format!("deadline-cutoff-{timeout_first}"))
         } else {
-            agent_id!(
+            agent_key!(
                 "EphemeralNetworking",
                 format!("deadline-cutoff-{timeout_first}")
             )
         };
         let key = IdempotencyKey::fresh();
         let id = if durable {
-            executor.start_agent(&component.id, name.clone()).await?
+            executor
+                .start_agent(&component.id, name.clone())
+                .await?
+                .agent_id
         } else {
-            AgentId::from_agent_id(
-                component.id,
-                &name
-                    .clone()
-                    .with_ephemeral_invocation_phantom(&key)
-                    .unwrap(),
+            invocation_agent_id(
+                &executor,
+                component.environment_id,
+                &name,
+                false,
+                &key,
+                "tcp_collect_p3",
             )
-            .unwrap()
         };
+        let owned = OwnedAgentId::new(context.default_environment_id, &id);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
         let invocation = tokio::spawn({
@@ -672,14 +697,14 @@ async fn deadline_selection(
         });
         let (mut socket, _) = listener.accept().await?;
         let worker = executor
-            .production_active_agent(&OwnedAgentId::new(context.default_environment_id, &id))
+            .production_active_agent(&owned)
             .await
             .unwrap()
             .primary();
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 executor.commit_oplog(&id).await?;
-                let entries = executor.get_oplog(&id, OplogIndex::INITIAL).await?;
+                let entries = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
                 if let Some(start) = entries.iter().find_map(|entry| match &entry.entry {
                     PublicOplogEntry::Start(start)
                         if start.function_name == "sockets::types::tcp-socket::receive-chunk" =>
@@ -811,9 +836,54 @@ async fn deadline_selection(
             if success_first { 2 } else { 1 }
         );
         if success_first {
+            // The success is recorded at the export's return, so the late stop lands in the
+            // drain of the invocation's background work. A durable agent suspends; an ephemeral
+            // agent cannot suspend, so the stop fails the agent. Neither failure names the
+            // invocation or replaces its recorded result, and the drain does not settle.
+            if durable {
+                assert!(
+                    errors.is_empty(),
+                    "late monthly stop overwrote success: {errors:?}"
+                );
+            } else {
+                assert!(
+                    matches!(errors.as_slice(), [AgentError::EphemeralCannotSuspend(_)]),
+                    "late monthly stop must fail only the ephemeral agent: {errors:?}"
+                );
+                assert_eq!(suspends, 0);
+            }
             assert!(
-                errors.is_empty(),
-                "late monthly stop overwrote success: {errors:?}"
+                !entries.values().any(|entry| matches!(
+                    entry,
+                    OplogEntry::Error {
+                        invocation_id: Some(_),
+                        ..
+                    }
+                )),
+                "a failure after the result names no invocation"
+            );
+            let method = entries
+                .values()
+                .filter_map(|entry| match entry {
+                    OplogEntry::AgentInvocationStarted { invocation_id, .. } => Some(invocation_id),
+                    _ => None,
+                })
+                .next_back()
+                .expect("the method started");
+            assert!(
+                entries.values().any(|entry| matches!(
+                    entry,
+                    OplogEntry::AgentInvocationFinished { invocation_id, awaits_settlement: true, .. }
+                        if invocation_id == method
+                )),
+                "the method's success is recorded at its export's return"
+            );
+            assert!(
+                !entries.values().any(|entry| matches!(
+                    entry,
+                    OplogEntry::AgentInvocationSettled { invocation_id, .. } if invocation_id == method
+                )),
+                "the stopped drain does not settle"
             );
             let result = invocation.await??.into_typed::<Result<String, String>>()?;
             assert_eq!(result, Ok(String::new()));
@@ -859,7 +929,7 @@ async fn deadline_selection(
             assert!(!invocation.is_finished());
             registry.set_policy(policy);
             limits.run_batch_for_test().await;
-            executor.resume(&id, false).await?;
+            executor.resume(&owned, false).await?;
             let result = invocation.await??.into_typed::<Result<String, String>>()?;
             assert_eq!(result, Err("ErrorCode::ConnectionBroken".to_string()));
         } else {

@@ -17,8 +17,7 @@ use crate::durable_host::concurrent::{
     finish_prepared_access_to_live_at,
 };
 use crate::durable_host::durability::{
-    ClassifiedHostError, DurabilityHost, DurableCallTrapContext, HostFailureKind,
-    InFunctionRetryHost,
+    DurabilityHost, DurableCallTrapContext, InFunctionRetryHost,
 };
 use crate::durable_host::durable_stream::{
     AttachedStreamSegmentSource, CommittedProducerStreamEvent, CommittedProducerStreamEventPayload,
@@ -26,8 +25,8 @@ use crate::durable_host::durable_stream::{
     ProducerOutputRegistration, ProducerOutputSource, ProducerRegistrationRequest,
     RecoveredMappings, ResultMaterializationState, ResultStreamRegistration,
     RoutedAttachedStreamSegmentSource, RoutedStreamAttachmentControl, SessionControlMetadata,
-    SessionError, StreamAttachmentConsumerProbe, StreamAttachmentControl, StreamSegmentSource,
-    StreamStoreError, StreamWriteAdmission, StreamWriteContext,
+    SessionError, SourceWaitWake, StreamAttachmentConsumerProbe, StreamAttachmentControl,
+    StreamSegmentSource, StreamStoreError, StreamWriteAdmission, StreamWriteContext,
 };
 use crate::durable_host::input_observation::{
     EnqueueInputObservation, InputObservationDelivery, InputReadObserver as StreamReadObserver,
@@ -35,11 +34,6 @@ use crate::durable_host::input_observation::{
 use crate::durable_host::replay_state::ReplayState;
 use crate::durable_host::schema_value_stream::StoreValueResolver;
 use crate::durable_host::stream_bus::{LiveStreamEventPayload, LiveStreamReceiveError};
-use crate::durable_host::stream_session::{
-    decode_recursive_stream_value, decode_recursive_stream_value_with_schema,
-    encode_recursive_stream_value_with_schema, preflight_proto_recursive_stream_value,
-    preflight_recursive_stream_value, remap_recursive_stream_references,
-};
 use crate::durable_host::stream_transport::{LiveStreamEndpoint, SourceLifecycle};
 use crate::durable_host::tail_work::TailActivity;
 use crate::durable_host::{BeginReplayToLive, DurableWorkerCtx, DurableWorkerCtxView};
@@ -52,38 +46,45 @@ use futures::FutureExt;
 use futures::future::{BoxFuture, Shared, try_join_all};
 use golem_api_grpc::proto::golem::worker::{
     DurableStreamHandle as ProtoDurableStreamHandle, DurableStreamMapping,
-    InputStreamHighWater as ProtoInputStreamHighWater, InvocationResponse, OutputStreamEnd,
-    OutputStreamError, OutputStreamItem, StreamCancel, StreamInvocationIdentity, StreamMappingRole,
+    InputStreamHighWater as ProtoInputStreamHighWater, InvocationResponse, OutputStreamItem,
+    StreamDirection, StreamEnd, StreamInvocationIdentity, StreamMappingRole,
     ToolByteStreamRole as ProtoToolByteStreamRole, invocation_response,
 };
 use golem_common::base_model::durable_stream::{
     AttachmentId, AttemptId, DURABLE_STREAM_FORMAT_VERSION, DurableStreamHandle,
     InputStreamHighWater, LocalStreamReaderId, MAX_NEW_STREAM_HANDLES_PER_VALUE,
-    MAX_PACKED_U8_STREAM_ITEM_SIZE, STREAM_CONSUMER_RECORD_FORMAT_VERSION, SessionStreamRole,
-    StreamAttachmentKey, StreamBindingRecord, StreamCallerAttemptRecord, StreamCancelReason,
-    StreamCancelRole, StreamConsumerCancelAppliedRecord, StreamConsumerCancelIntentRecord,
-    StreamConsumerItemValueRecord, StreamConsumerObservation, StreamConsumerTerminal,
-    StreamConsumerTerminalRecord, StreamEndResult, StreamInvocationId, StreamItemsPayload,
-    StreamOffset, StreamReaderForwardDestination, StreamReaderForwardIntentRecord,
+    MAX_PACKED_U8_STREAM_ITEM_SIZE, STREAM_CONSUMER_RECORD_FORMAT_VERSION, SessionFailure,
+    SessionStreamRole, StreamAttachmentKey, StreamBindingRecord, StreamCallerAttemptRecord,
+    StreamCancellationRequest, StreamConsumerCancelAppliedRecord, StreamConsumerCancelIntentRecord,
+    StreamConsumerItemValueRecord, StreamConsumerObservation, StreamConsumerTerminalRecord,
+    StreamEndpointSide, StreamError, StreamInvocationId, StreamItemsPayload, StreamOffset,
+    StreamReaderForwardDestination, StreamReaderForwardIntentRecord,
     StreamReaderForwardPublication, StreamRecordReference, StreamRegistrationCoordinate,
     StreamRegistrationInvocation, StreamResumeOperation, StreamRootKind,
-    StreamSessionDetachedRecord, StreamSessionInvocationResultRecord, StreamSessionKey,
-    StreamSessionMapping, StreamSessionMappingRecord, StreamSessionMappingUpdateRecord,
-    StreamSessionRecord, StreamSessionResumeAttemptRecord, StreamSlotTombstonedRecord,
-    StreamSourceKind, StreamTopologyActivatedRecord, StreamTopologyPreparedRecord,
-    StreamValuePathStep, ToolByteStreamRole,
+    StreamSessionDetachedRecord, StreamSessionKey, StreamSessionMapping,
+    StreamSessionMappingRecord, StreamSessionMappingUpdateRecord, StreamSessionRecord,
+    StreamSessionRemoteResultRecord, StreamSessionResumeAttemptRecord, StreamSlotTombstonedRecord,
+    StreamSourceKind, StreamTerminal, StreamTerminalAuthor, StreamTerminalOrigin,
+    StreamTopologyActivatedRecord, StreamTopologyPreparedRecord, StreamValuePathStep,
+    ToolByteStreamRole,
 };
 use golem_common::base_model::oplog::OplogEntry;
+use golem_common::model::InterruptKind;
 use golem_common::model::Timestamp;
 use golem_common::model::entity::OwnerRuntime;
 use golem_common::model::oplog::OplogIndex;
 use golem_common::model::oplog::payload::OplogPayload;
 use golem_common::model::oplog::payload::types::SerializableToolAdmissionRefusal;
+use golem_common::schema::streaming::{
+    decode_recursive_stream_value, decode_recursive_stream_value_with_schema,
+    encode_recursive_stream_value_with_schema, preflight_proto_recursive_stream_value,
+    preflight_recursive_stream_value, remap_recursive_stream_references,
+};
 use golem_schema::proto::golem::schema::SchemaValue as ProtoSchemaValue;
 use golem_schema::schema::wit::{encode_value_with_streams, wire};
 use golem_schema::schema::{SchemaFingerprintV1, SchemaGraph, SchemaType, schema_fingerprint_v1};
 use golem_schema::schema::{SchemaValue, SchemaValueStream, TypedSchemaValue};
-use golem_service_base::error::worker_executor::{InterruptKind, WorkerExecutorError};
+use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::auth::AuthCtx;
 use prost::Message;
 use std::any::{Any, TypeId};
@@ -104,6 +105,7 @@ mod attachment;
 mod cancellation;
 mod forwarding;
 mod input;
+mod input_outcome;
 mod input_producer;
 mod input_receive;
 mod output;
@@ -111,11 +113,12 @@ mod output_replay;
 
 pub(crate) use forwarding::strip_typed_streams;
 use forwarding::{
-    collect_stream_paths, forwarded_durable_input_reference, stream_cancel_reason_to_proto,
-    stream_element_schema, validate_forwarded_durable_input_schemas,
+    collect_stream_paths, forwarded_durable_input_reference, stream_element_schema,
+    validate_forwarded_durable_input_schemas,
 };
 pub use forwarding::{
     durable_stream_mapping_from_proto, durable_stream_mapping_to_proto, strip_streams,
+    with_input_server_terminals,
 };
 #[cfg(test)]
 use input_producer::durable_stream_cancel_error;
@@ -299,6 +302,10 @@ impl StreamSession {
     /// Returns the resident ephemeral-response lease, if one is held.
     pub fn response_lease(&self) -> Option<Arc<crate::worker::EphemeralResponseLease>> {
         self.response_lease.clone()
+    }
+
+    pub(crate) fn session_key(&self) -> &StreamInvocationId {
+        &self.session_key
     }
 
     /// Binds this runtime to one attachment epoch and attempt.
@@ -731,7 +738,7 @@ enum ForwardedDurableInputReference {
 
 enum DurableStreamReader {
     Owned {
-        source_wait_can_suspend: bool,
+        source_wait_wake: SourceWaitWake,
         reader: Box<DurableCatchUpReader>,
         source: Arc<DurableStreamStore>,
         handle: Box<DurableStreamHandle>,
@@ -769,6 +776,49 @@ struct PendingConsumerObservation {
     introduced: Option<oneshot::Sender<Result<OplogIndex, String>>>,
 }
 
+impl PendingConsumerObservation {
+    /// Makes the record name the read with `observation`, the read that consumes it: a receive
+    /// that a guest read started in one invocation can complete in a later one.
+    fn consumed_by(mut self, observation: StreamConsumerObservation) -> Self {
+        *consumer_observation_mut(&mut self.record) = observation;
+        self
+    }
+}
+
+/// The observation of a consumer item, terminal or outcome record.
+fn consumer_observation_mut(record: &mut StreamSessionRecord) -> &mut StreamConsumerObservation {
+    match record {
+        StreamSessionRecord::ConsumerItemValue(record) => &mut record.observation,
+        StreamSessionRecord::ConsumerTerminal(record)
+        | StreamSessionRecord::ConsumerOutcome(record) => &mut record.observation,
+        _ => unreachable!("not a consumer observation record"),
+    }
+}
+
+/// The observation that replay found at the guest boundary of a read, which the read that
+/// delivers it must match. Replay can complete a receive from the journal before the read that
+/// consumed it in the recorded run, so the check waits for the delivering read.
+#[derive(Clone, Default)]
+struct RecordedDelivery(Arc<std::sync::Mutex<Option<(OplogIndex, StreamConsumerObservation)>>>);
+
+impl RecordedDelivery {
+    /// Keeps `observation`, recorded at `index`, for the delivering read.
+    fn record(&self, index: OplogIndex, observation: StreamConsumerObservation) {
+        *self.0.lock().unwrap() = Some((index, observation));
+    }
+
+    /// The index of the recorded boundary when it records another read than the delivering
+    /// read with `observation`.
+    fn mismatch(&self, observation: &StreamConsumerObservation) -> Option<OplogIndex> {
+        self.0
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|(_, recorded)| recorded != observation)
+            .map(|(index, _)| *index)
+    }
+}
+
 #[derive(Debug)]
 enum DurableReceiveError {
     Session(SessionError),
@@ -799,26 +849,31 @@ pub struct DurableInputProducer {
     pending_activity: Option<Arc<OnceLock<RuntimeActivityId>>>,
     live_admission: Option<oneshot::Receiver<Result<(), WorkerExecutorError>>>,
     pending_drop: Option<BoxFuture<'static, Result<(), SessionError>>>,
-    pending_guest_value: Option<DurableInputItem>,
+    pending_guest_value: Option<wasmtime::Result<DurableInputItem>>,
     guest_delivery: Option<oneshot::Receiver<Result<StreamReadObserver, WorkerExecutorError>>>,
+    /// The recorded observation of the read that `guest_delivery` delivers.
+    recorded_delivery: RecordedDelivery,
     pending_observation: Option<PendingConsumerObservation>,
+    completion: Option<input_outcome::InputCompletionSender>,
     finished: bool,
     dropping: bool,
     drop_event_sink: Option<mpsc::UnboundedSender<DropEvent>>,
     runtime_teardown: Arc<dyn Fn() -> bool + Send + Sync>,
-    /// Receives the reason of a cancel by the input's producer before the end is returned.
-    producer_cancel: Option<Arc<OnceLock<StreamCancelReason>>>,
+    /// Receives the producer's failure before the byte source returns its end.
+    producer_cancel: Option<Arc<OnceLock<StreamError>>>,
     /// See [`Self::with_pending_reads_past_a_completed_record`].
     pending_past_a_completed_record: bool,
 }
 
 struct PrepareInputObservation {
     observation: PendingConsumerObservation,
+    recorded_delivery: RecordedDelivery,
     streams: StreamSession,
     replay: ReplayState,
     guest_order: Option<super::replay_state::GuestReadOrder>,
     runtime: Option<Arc<crate::worker::suspension::RuntimeStore>>,
     activity: TailActivity,
+    incomplete_body: Option<OplogIndex>,
     result: oneshot::Sender<Result<StreamReadObserver, WorkerExecutorError>>,
     runtime_teardown: Arc<dyn Fn() -> bool + Send + Sync>,
     cleanup_sink: mpsc::UnboundedSender<DropEvent>,
@@ -837,8 +892,10 @@ struct DurableInputLiveAdmission<Ctx> {
 #[derive(Debug)]
 pub(crate) enum DurableInputEvent {
     Item(SchemaValue),
-    End,
-    Cancelled,
+    Terminal {
+        authored_by: StreamTerminalAuthor,
+        terminal: StreamTerminal,
+    },
 }
 
 pub(crate) struct DurableInputReceiveAdmission {
@@ -854,7 +911,8 @@ pub struct DroppedDurableInput {
     streams: StreamSession,
     transport_stream_id: u64,
     consumer_read_ordinal: u64,
-    role: StreamCancelRole,
+    direction: SessionStreamRole,
+    side: StreamEndpointSide,
 }
 
 struct DurableInputDropTask {
@@ -875,8 +933,8 @@ pub struct DurableByteInputProducer(pub DurableInputProducer);
 #[derive(Debug)]
 enum ToolStdinDelivery {
     Chunk(Vec<u8>),
-    /// The one item that says that the stdin was cancelled. The stream ends after it.
-    Cancelled,
+    /// The producer's failure item. The stream ends after it.
+    Failed(ByteStreamFailure),
     End(StreamResult),
 }
 
@@ -899,10 +957,10 @@ enum ToolStdinDelivery {
 /// later attempt of the same call finds the stdin as the client left it.
 pub struct DurableToolStdinProducer {
     input: DurableInputProducer,
-    producer_cancel: Arc<OnceLock<StreamCancelReason>>,
-    /// The `cancelled` item was handed over. The next read ends the stream.
+    producer_cancel: Arc<OnceLock<StreamError>>,
+    /// The failure item was handed over. The next read ends the stream.
     ended: bool,
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

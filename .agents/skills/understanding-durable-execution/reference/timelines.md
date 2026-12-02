@@ -112,19 +112,31 @@ replay-to-live transition before live disposal under the original `Start`.
 ## 5. One invocation, end to end
 
 ```
-#20 PendingAgentInvocation { key: K, payload } (h)   enqueue_worker_invocation_with_effect,
+#20 PendingAgentInvocation { invocation_id: I, payload } (h)   enqueue_worker_invocation_with_effect,
                                                      committed before the caller sees "accepted"
-#21 AgentInvocationStarted { key: K, ... }          invocation loop picked it up
+#21 AgentInvocationStarted { invocation_id: I, ... } invocation loop picked it up
 #22..#40 durable calls of the invocation
-#41 AgentInvocationFinished { result: R }           on_agent_invocation_success, CommitLevel::Always,
-                                                     then waiters are notified
+#41 AgentInvocationFinished { invocation_id: I, result: R, awaits_settlement }
+                                                     on_agent_invocation_success at the export's
+                                                     return, CommitLevel::Always, then waiters are
+                                                     notified
+#42 AgentInvocationSettled { invocation_id: I, consumed_fuel } (h)
+                                                     on_agent_invocation_settled after the
+                                                     background work drained (none here)
 ```
 
-Crash before `#20` commits: the caller was never told "accepted"; it retries with the same key.
+`I` is finalized from the caller's key `K`, its scope, the method and the agent fingerprint (see
+"Invocation identity" in `SKILL.md`). Crash before `#20` commits: the caller was never told
+"accepted"; it retries with the same key, which finalizes to the same `I`.
 Crash after `#20`, before `#21`: reconstruction folds status from the oplog, sees the pending
 invocation, and runs it. Crash between `#21` and `#41`: `replay` replays the recorded prefix
-of this invocation, then the guest continues live from the tail. Crash after `#41`: a repeated
-call with key `K` hits `lookup_invocation_result` and returns `R` without touching the guest.
+of this invocation, then the guest continues live from the tail; a recorded `#41` that names
+another invocation is a divergence. Crash between `#41` and `#42`: the status fold keeps the
+agent `Running` (`I` is `Settling` in `AgentStatusRecord::running`), so recovery restarts it without an outside call;
+replay consumes `#41` at the return without a new result, and the drain continues live and
+appends `#42`. Crash after `#41`, in either window: a repeated call with key `K`, the same
+method and the same caller finalizes to `I`, hits `lookup_invocation_result` and returns `R`
+without touching the guest. A different input under the same `I` is an `IdempotencyConflict`.
 Test: `tests/api/mod.rs::invoking_with_same_idempotency_key_is_idempotent_after_restart`.
 
 During replay `on_agent_invocation_success` compares the recomputed result with `#41` via
@@ -140,17 +152,18 @@ Caller C invokes target T's `increment` through durable RPC.
 Caller C                                             Target T
 #30 Start { fn: rpc/invoke-and-await, request }      
     key = derive_idempotency_key(#30)                
-    dispatch(key) ─────────────────────────────────▶ #5 PendingAgentInvocation { key } (h)
-                                                     #6 AgentInvocationStarted { key }
+    dispatch(Internal(key)) ───────────────────────▶ #5 PendingAgentInvocation { invocation_id: I } (h)
+                                                     #6 AgentInvocationStarted { invocation_id: I }
                                                      ... counter 0 → 1 ...
-                                                     #9 AgentInvocationFinished { result: 1 }
+                                                     #9 AgentInvocationFinished { invocation_id: I, result: 1 }
+                                                     #10 AgentInvocationSettled { invocation_id: I, consumed_fuel } (h)
      ✕ caller crashes before End
 ```
 
 Caller reconstruction: `Start#30` is incomplete. RPC is a `WriteRemote` durable call, so the path
 re-dispatches under the existing `Start` with the *same* key
-(`InvocationFreshnessDisposition::MayExist`). T's
-`lookup_invocation_result(key)` is not `New`, so it attaches to invocation `#6..#9` and returns
+(`InvocationFreshnessDisposition::MayExist`). The key finalizes to the same `I` against T's
+unchanged fingerprint, so `lookup_invocation_result(I)` is not `New`; it attaches to invocation `#6..#10` and returns
 `1`. C appends `End { start_index: 30, response: 1 }`. Two caller attempts, one target
 execution, counter 1.
 
@@ -162,7 +175,7 @@ Tests: `tests/api/mod.rs::lost_card_transfer_response_converges_after_source_and
 `tests/rpc.rs::counter_resource_test_2_with_restart` covers the weaker "completed call is not
 re-executed across restart" property (1 then 2).
 
-The serialized `invoke` and non-streaming `invoke_and_await` paths record an admitted call as
+The asynchronous `trigger` and non-streaming `invoke_and_await` calls record an admitted call as
 `Start(span_started = S) → End(span_finished = S)` (or a `Cancelled` carrying the close).
 Replay claims the call by its invocation id before restoring `S`; tracing metadata does not
 participate in matching and the cursor has no span-specific tail. Each committed prefix is
@@ -176,8 +189,8 @@ recoverable:
 
 Synchronous local denials remain spanless and persist the denial decision in the request before
 `End(Denied)`, so incomplete replay completes the denial without dispatch or re-authorization.
-Asynchronous validation and activation denials use their existing short durable operation with
-an embedded opening and failed/denied close; their baked future owns no later cleanup.
+An awaited call that fails validation returns its error without a `Start`; a denied awaited
+call records its denial in the `Start` and closes its embedded span in the `End`.
 
 Resource and guest-created spans can outlive their opening call. Explicit finish and successful
 attribute mutation are short ordinary local operations whose terminals carry the close or
@@ -191,7 +204,7 @@ defer replay waits outside the guest thread.
 ## 7. Individual call repair keeps the RPC key
 
 ```
-#50 Start { rpc/invoke, request }   key = derived(invocation key, #50)
+#50 Start { rpc/invoke-and-await, request }   key = derived(invocation key, #50)
      target accepts and completes; caller loses its Store before recording End
      → reconstruction re-dispatches the incomplete call with the same key
      target returns its recorded result, without executing again
@@ -299,7 +312,7 @@ Owners: `Worker::set_interrupting` (`Interrupt` / `Restart` / `Suspend`),
 For an interrupted active durable invocation, the resume request has this prefix:
 
 ```
-#79 AgentInvocationStarted { key: K }
+#79 AgentInvocationStarted { invocation_id: I }
 #80 Start { fn: p3/wait, ... }             pending when interrupted
 #81 Interrupted (h)                        status = Interrupted
 #82 Resumed (h)                            timestamp only; committed under the instance lock
@@ -350,7 +363,7 @@ Caller C invokes `P.generate()` whose result is an output stream. Two oplogs are
 
 ```
 Caller C oplog                                   Producer P oplog
-#20 Start { fn: rpc/invoke-and-await, P.generate } #40 PendingAgentInvocation { key: derived(C#20) } (h)
+#20 Start { fn: rpc/invoke-and-await, P.generate } #40 PendingAgentInvocation { invocation_id: from(derived(C#20)) } (h)
 #21 StreamSession { CallerAttempt { attempt_id } } (h)
 #22 StreamSession { Prepared / Attached }         (h)  #41 AgentInvocationStarted
                                                   #42 StreamRegistered { stream, fingerprint(P) } (h)
@@ -443,7 +456,7 @@ Owner O oplog
 ```
 
 #66 records how the body ended; host tasks select it, so its position says nothing about when
-O saw the result. O's result await (`invoke-and-await`, `future-invoke-result.get`,
+O saw the result. O's result await (`invoke-and-await`,
 `get-invoke-results`, `underlying-invoke-result.get`) is its own guest-facing call #65, and #68
 is the guest boundary. Replay releases the result at #68, at a blocked wait.
 
@@ -480,7 +493,7 @@ incomplete_tool_replay_persists_attachment_upgrade_rejection, deterministic_stre
 ### 14a. Entity cancellation after a blob write enters its provider
 
 ```
-#60 AgentInvocationStarted { key: K }
+#60 AgentInvocationStarted { invocation_id: I }
 #61 Start { parent_start_index: 60, ... }   entity tool root
 #62 Start { parent_start_index: 61, ... }   serialized blob write
      provider Pending; service task holds original environment lock and quota

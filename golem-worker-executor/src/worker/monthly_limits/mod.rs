@@ -6,8 +6,9 @@ use crate::services::resource_usage_metering::{
 };
 use crate::workerctx::WorkerCtx;
 use futures::FutureExt;
+use golem_common::model::InterruptKind;
 use golem_common::model::{OplogIndex, Timestamp};
-use golem_service_base::error::worker_executor::{InterruptKind, WorkerExecutorError};
+use golem_service_base::error::worker_executor::WorkerExecutorError;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
@@ -586,7 +587,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             return;
         }
         let lifecycle = self.instance.lock().await;
-        if !target.matches_running_owner(&lifecycle, &self.monthly_window) {
+        if !target.matches_running_owner(lifecycle.state(), &self.monthly_window) {
             return;
         }
         let active = target.active.lock().unwrap();

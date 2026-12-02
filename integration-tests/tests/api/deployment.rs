@@ -12,18 +12,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::agent_secret::read_secret_value;
 use golem_client::api::{
     RegistryServiceClient, RegistryServiceDeployEnvironmentError,
     RegistryServiceGetToolReleaseError, RegistryServiceRollbackEnvironmentError,
 };
 use golem_client::model::AgentSecretCreation;
 use golem_client::model::DeploymentCreation;
-use golem_common::model::AgentId;
+use golem_common::model::Timestamp;
 use golem_common::model::account::AccountEmail;
 use golem_common::model::agent::AgentTypeName;
 use golem_common::model::agent_secret::{AgentSecretPath, CanonicalAgentSecretPath};
+use golem_common::model::card::recipient::RecipientPattern;
 use golem_common::model::component::{
-    AgentTypeProvisionConfigUpdate, ComponentCreation, ComponentName, ComponentUpdate,
+    AgentTypeInitialPermissions, AgentTypeProvisionConfigUpdate, ComponentCreation, ComponentName,
+    ComponentUpdate, InstalledPlugin, PluginInstallationId, PluginPriority,
     ToolDeploymentConfigCreation, ToolDeploymentConfigUpdate, ToolProvisionConfigCreation,
 };
 use golem_common::model::deployment::{
@@ -53,6 +56,10 @@ use golem_common::model::oplog::{
     PublicOplogEntryWithIndex,
 };
 use golem_common::model::optional_field_update::OptionalFieldUpdate;
+use golem_common::model::permission_share::{
+    PermissionShareCreation, PermissionShareData, PermissionShareName,
+};
+use golem_common::model::plugin_registration::PluginSpecDto;
 use golem_common::model::tool::{
     RemoteToolDeployment, SecretKeyScope, ToolBindingInput, ToolFilesystemAccess, ToolName,
     ToolProvisionConfig,
@@ -71,12 +78,22 @@ use golem_common::schema::tool::{
 };
 use golem_common::schema::validation::is_equivalent_cross_graph;
 use golem_common::schema::{ExternalSchemaValue, FromSchema, SchemaGraph, SchemaType, SchemaValue};
-use golem_common::{agent_id, data_value};
+use golem_common::{agent_key, data_value};
+use golem_service_base::clients::registry::{
+    GrpcRegistryService, GrpcRegistryServiceConfig, RegistryService as _,
+};
+use golem_service_base::grpc::client::GrpcClientConfig;
+use golem_service_base::storage::blob::fs::FileSystemBlobStorage;
+use golem_service_base::storage::blob::{BlobStorageLabelledApi, BlobStorageNamespace};
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::{TestDsl, TestDslExtended};
+use integration_tests::agents::lookup_keyed_agent;
 use pretty_assertions::{assert_eq, assert_matches, assert_ne};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};
 use tokio::fs::File;
 
@@ -86,11 +103,13 @@ fn cross_account_tool(version: &str) -> Tool {
     Tool {
         version: version.to_string(),
         requires_filesystem: false,
+        http_mount: None,
         commands: CommandTree {
             nodes: vec![CommandNode {
                 name: "search".to_string(),
                 aliases: Vec::new(),
                 doc: Doc::default(),
+                http: None,
                 globals: Globals::default(),
                 subcommands: Vec::new(),
                 body: Some(CommandBody {
@@ -211,12 +230,13 @@ fn remote_tool_hash_input(
         owner_account_email: grant.release_owner.email.clone(),
         metadata_version: grant.release.metadata_version.clone(),
         metadata_digest: grant.release.metadata_digest,
-        provision: ToolProvisionConfig {
+        provision: (&ToolProvisionConfig {
             config: NormalizedJsonValue::new(json!({"tenant": "consumer"})),
             env: BTreeMap::from([("LOG_LEVEL".to_string(), "debug".to_string())]),
             plugins: Vec::new(),
             files: Vec::new(),
-        },
+        })
+            .into(),
         component_bindings: BTreeMap::new(),
         bindings,
         environment_middleware_binding: None,
@@ -261,7 +281,7 @@ fn filesystem_remote_tool(
         owner_account_email: grant.release_owner.email.clone(),
         metadata_version: grant.release.metadata_version.clone(),
         metadata_digest: grant.release.metadata_digest,
-        provision: ToolProvisionConfig::default(),
+        provision: (&ToolProvisionConfig::default()).into(),
         component_bindings: BTreeMap::new(),
         bindings: BTreeMap::from([(
             agent_type.clone(),
@@ -427,6 +447,141 @@ fn assert_secret_type_is_string(secret_type: &SchemaGraph) {
         &expected,
         &expected.root,
     ));
+}
+
+struct CompiledArtifact {
+    key: PathBuf,
+    last_modified_at: Timestamp,
+}
+
+async fn wait_for_compiled_artifact(
+    blob_storage: &FileSystemBlobStorage,
+    wasm_hash: Hash,
+) -> anyhow::Result<CompiledArtifact> {
+    const ARTIFACT_TIMEOUT: Duration = Duration::from_secs(30);
+    let blobs = blob_storage.with("packaged_wasm", "wait_for_compiled_artifact");
+    let namespace = BlobStorageNamespace::CompilationCache;
+    let directory = PathBuf::from(wasm_hash.to_string());
+    tokio::time::timeout(ARTIFACT_TIMEOUT, async {
+        loop {
+            let objects = blobs.list_dir(namespace.clone(), &directory).await?;
+            if !objects.is_empty() {
+                assert_eq!(objects.len(), 1, "one compiled artifact per Wasm hash");
+                let key = objects.into_iter().next().unwrap();
+                let metadata = blobs
+                    .get_metadata(namespace.clone(), &key)
+                    .await?
+                    .expect("the compiled artifact must exist");
+                if metadata.size > 0 {
+                    return Ok::<_, anyhow::Error>(CompiledArtifact {
+                        key,
+                        last_modified_at: metadata.last_modified_at,
+                    });
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await?
+}
+
+#[test]
+#[timeout("90s")]
+async fn packaged_wasm_uses_one_compiled_artifact_across_environments(
+    deps: &EnvBasedTestDependencies,
+) -> anyhow::Result<()> {
+    let user = deps.user().await?.with_auto_deploy(false);
+    let client = deps.registry_service().client(&user.token).await;
+    let (_, first) = user.app_and_env().await?;
+    let (_, second) = user.app_and_env().await?;
+    let (_, marker_env) = user.app_and_env().await?;
+    // The spawned compiler uses this store, not deps.blob_storage(), which holds DSL fixtures.
+    let blob_storage = FileSystemBlobStorage::attach_existing(
+        &std::env::temp_dir().join("ittest-local-object-store/golem"),
+    )?;
+
+    // An empty component with a unique custom section avoids hitting an artifact from another run.
+    let mut wasm = b"\0asm\x0d\0\x01\0\0\x12\x01x".to_vec();
+    wasm.extend_from_slice(uuid::Uuid::new_v4().as_bytes());
+    let wasm_hash = Hash::new(blake3::hash(&wasm));
+    let digest = format!("sha256:{:x}", Sha256::digest(&wasm));
+    let request = serde_json::from_value(json!({
+        "componentName": "probe:packaged",
+        "packageMetadata": {
+            "source": "./fixture.tar",
+            "packageDigest": digest,
+            "layerDigest": digest,
+        },
+    }))?;
+
+    let mut original_artifact = None;
+    for environment in [&first, &second] {
+        let component = client
+            .create_component(&environment.id.0, &request, wasm.clone(), None::<Vec<u8>>)
+            .await?;
+        assert_eq!(component.wasm_hash, wasm_hash);
+        let plan = client
+            .get_environment_deployment_plan(&environment.id.0)
+            .await?;
+        client
+            .deploy_environment(
+                &environment.id.0,
+                &deployment_creation(&plan, "0.0.1", plan.deployment_hash, vec![], vec![]),
+            )
+            .await?;
+        if environment.id == first.id {
+            let artifact = wait_for_compiled_artifact(&blob_storage, wasm_hash).await?;
+            // Blob metadata has millisecond precision. A later rewrite must have a new timestamp.
+            while Timestamp::now_utc().to_millis() <= artifact.last_modified_at.to_millis() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            original_artifact = Some(artifact);
+        }
+    }
+
+    // Compile and upload queues are FIFO. This distinct artifact is a barrier after the duplicate.
+    let mut changed_wasm = wasm;
+    changed_wasm[11] = b'y';
+    let changed_hash = Hash::new(blake3::hash(&changed_wasm));
+    assert_ne!(changed_hash, wasm_hash);
+    let marker = serde_json::from_value(json!({ "componentName": "probe:marker" }))?;
+    let marker_component = client
+        .create_component(&marker_env.id.0, &marker, changed_wasm, None::<Vec<u8>>)
+        .await?;
+    assert_eq!(marker_component.wasm_hash, changed_hash);
+
+    let marker_artifact = wait_for_compiled_artifact(&blob_storage, changed_hash).await?;
+    let original_artifact = original_artifact.unwrap();
+    assert_ne!(marker_artifact.key, original_artifact.key);
+    assert_eq!(
+        marker_artifact.key.file_name(),
+        original_artifact.key.file_name(),
+        "distinct Wasm uses the same engine fingerprint but a different cache key"
+    );
+    let blobs = blob_storage.with("packaged_wasm", "check_reuse");
+    assert_eq!(
+        blobs
+            .list_dir(
+                BlobStorageNamespace::CompilationCache,
+                Path::new(&wasm_hash.to_string()),
+            )
+            .await?,
+        vec![original_artifact.key.clone()],
+        "both environments must share one compiled artifact"
+    );
+    let metadata = blobs
+        .get_metadata(
+            BlobStorageNamespace::CompilationCache,
+            &original_artifact.key,
+        )
+        .await?
+        .expect("the shared compiled artifact must still exist");
+    assert_eq!(
+        metadata.last_modified_at, original_artifact.last_modified_at,
+        "the second environment must reuse the artifact without rewriting it"
+    );
+
+    Ok(())
 }
 
 #[test]
@@ -729,6 +884,7 @@ async fn get_component_version_from_previous_deployment(
         .update_component(
             &component.id.0,
             &ComponentUpdate {
+                package_metadata: None,
                 current_revision: component.revision,
                 config_schema: None,
                 component_provision_config: None,
@@ -1013,6 +1169,7 @@ async fn filter_deployments_by_version(deps: &EnvBasedTestDependencies) -> anyho
         .update_component(
             &component.id.0,
             &ComponentUpdate {
+                package_metadata: None,
                 current_revision: component.revision,
                 config_schema: None,
                 component_provision_config: None,
@@ -1102,9 +1259,7 @@ async fn deploy_creates_missing_secret_from_default(
         )
         .await?;
 
-    let secrets = client
-        .list_environment_agent_secrets(&env.id.0, true)
-        .await?;
+    let secrets = client.list_environment_agent_secrets(&env.id.0).await?;
 
     assert_eq!(secrets.values.len(), 4);
     let secret = secrets
@@ -1115,12 +1270,10 @@ async fn deploy_creates_missing_secret_from_default(
 
     assert_eq!(secret.path.0, secret_path);
     assert_secret_type_is_string(&secret.secret_type);
+    assert!(secret.has_value);
     assert_eq!(
-        secret
-            .secret_value
-            .as_ref()
-            .map(ExternalSchemaValue::as_inner),
-        Some(&SchemaValue::String("foo".to_string()))
+        read_secret_value(deps, secret).await?,
+        Some(SchemaValue::String("foo".to_string()))
     );
 
     Ok(())
@@ -1141,6 +1294,7 @@ async fn deploy_ignores_default_if_secret_already_exists(
         .create_agent_secret(
             &env.id.0,
             &AgentSecretCreation {
+                destinations: Vec::new(),
                 path: AgentSecretPath(secret_path.clone()),
                 secret_type: SchemaGraph::anonymous(SchemaType::string()),
                 secret_value: Some(external(SchemaValue::String("bar".to_string()))),
@@ -1181,9 +1335,7 @@ async fn deploy_ignores_default_if_secret_already_exists(
         )
         .await?;
 
-    let secrets = client
-        .list_environment_agent_secrets(&env.id.0, true)
-        .await?;
+    let secrets = client.list_environment_agent_secrets(&env.id.0).await?;
 
     assert_eq!(secrets.values.len(), 4);
     let secret = secrets
@@ -1196,12 +1348,10 @@ async fn deploy_ignores_default_if_secret_already_exists(
     assert_secret_type_is_string(&secret.secret_type);
 
     // Existing value must be preserved
+    assert!(secret.has_value);
     assert_eq!(
-        secret
-            .secret_value
-            .as_ref()
-            .map(ExternalSchemaValue::as_inner),
-        Some(&SchemaValue::String("bar".to_string()))
+        read_secret_value(deps, secret).await?,
+        Some(SchemaValue::String("bar".to_string()))
     );
 
     Ok(())
@@ -1222,6 +1372,7 @@ async fn deploy_uses_default_if_secret_already_exists_with_no_value(
         .create_agent_secret(
             &env.id.0,
             &AgentSecretCreation {
+                destinations: Vec::new(),
                 path: AgentSecretPath(secret_path.clone()),
                 secret_type: SchemaGraph::anonymous(SchemaType::string()),
                 secret_value: None,
@@ -1262,9 +1413,7 @@ async fn deploy_uses_default_if_secret_already_exists_with_no_value(
         )
         .await?;
 
-    let secrets = client
-        .list_environment_agent_secrets(&env.id.0, true)
-        .await?;
+    let secrets = client.list_environment_agent_secrets(&env.id.0).await?;
 
     assert_eq!(secrets.values.len(), 4);
     let secret = secrets
@@ -1276,12 +1425,10 @@ async fn deploy_uses_default_if_secret_already_exists_with_no_value(
     assert_eq!(secret.path.0, secret_path);
     assert_secret_type_is_string(&secret.secret_type);
 
+    assert!(secret.has_value);
     assert_eq!(
-        secret
-            .secret_value
-            .as_ref()
-            .map(ExternalSchemaValue::as_inner),
-        Some(&SchemaValue::String("foo".to_string()))
+        read_secret_value(deps, secret).await?,
+        Some(SchemaValue::String("foo".to_string()))
     );
 
     Ok(())
@@ -1302,6 +1449,7 @@ async fn deploy_fails_if_existing_secret_type_mismatches_default(
         .create_agent_secret(
             &env.id.0,
             &AgentSecretCreation {
+                destinations: Vec::new(),
                 path: AgentSecretPath(secret_path.clone()),
                 secret_type: SchemaGraph::anonymous(SchemaType::bool()),
                 secret_value: Some(external(SchemaValue::Bool(false))),
@@ -1425,6 +1573,7 @@ async fn cross_account_tool_release_lifecycle_reaches_snapshot_activation(
         .create_component(
             &publisher_env.id.0,
             &ComponentCreation {
+                package_metadata: None,
                 component_name: ComponentName::try_from("publisher-tools:search")
                     .map_err(anyhow::Error::msg)?,
                 config_schema: Default::default(),
@@ -1595,7 +1744,7 @@ async fn cross_account_tool_release_lifecycle_reaches_snapshot_activation(
     assert_eq!(consumer_summary_v12.remote_tools.len(), 1);
     assert_eq!(consumer_summary_v12.remote_tools[0].hash, remote_v12_hash);
 
-    let initial_agent = agent_id!("GolemHostApi", "remote-search-1-2");
+    let initial_agent = agent_key!("GolemHostApi", "remote-search-1-2");
     consumer
         .start_agent(&consumer_component.id, initial_agent.clone())
         .await?;
@@ -1623,6 +1772,7 @@ async fn cross_account_tool_release_lifecycle_reaches_snapshot_activation(
         .update_component(
             &publisher_component.id.0,
             &ComponentUpdate {
+                package_metadata: None,
                 current_revision: publisher_component.revision,
                 config_schema: None,
                 component_provision_config: None,
@@ -1747,7 +1897,7 @@ async fn cross_account_tool_release_lifecycle_reaches_snapshot_activation(
             &EnvironmentToolGrantDeletion { automatic: false },
         )
         .await?;
-    let revoked_agent = agent_id!("GolemHostApi", "remote-search-revoked");
+    let revoked_agent = agent_key!("GolemHostApi", "remote-search-revoked");
     consumer
         .start_agent(&consumer_component.id, revoked_agent.clone())
         .await?;
@@ -1785,7 +1935,7 @@ async fn cross_account_tool_release_lifecycle_reaches_snapshot_activation(
     assert_eq!(grants_after_depublication.len(), 1);
     assert_eq!(grants_after_depublication[0].release.id, release_v12.id);
 
-    let de_published_agent = agent_id!("GolemHostApi", "remote-search-de-published");
+    let de_published_agent = agent_key!("GolemHostApi", "remote-search-de-published");
     consumer
         .start_agent(&consumer_component.id, de_published_agent.clone())
         .await?;
@@ -1830,6 +1980,153 @@ async fn cross_account_tool_release_lifecycle_reaches_snapshot_activation(
         "restoring a release must make its preserved grants active again"
     );
 
+    Ok(())
+}
+
+#[test]
+#[timeout("3m")]
+#[tracing::instrument]
+async fn remote_tool_processor_keeps_installer_across_two_account_deployments(
+    deps: &EnvBasedTestDependencies,
+) -> anyhow::Result<()> {
+    let owner = deps.user().await?;
+    let redeployer = deps.user().await?;
+    let (_, env) = owner.app_and_env().await?;
+    let client = owner.registry_service_client().await;
+    let redeployer_client = redeployer.registry_service_client().await;
+    let environment = format!(
+        "{}/{}/{}",
+        owner.account_email.as_str(),
+        env.application_name.0,
+        env.name.0
+    );
+    let grantee = redeployer.account_email.as_str();
+    client
+        .create_permission_share(
+            &owner.account_id.0,
+            &PermissionShareCreation {
+                target_account_email: redeployer.account_email.clone(),
+                name: PermissionShareName("remote-processor-redeploy".into()),
+                data: PermissionShareData {
+                    lower_positive: vec![
+                        format!("environment({environment}) @ {grantee} : view :"),
+                        format!("environment({environment}) @ {grantee} : view-deployment-plan :"),
+                        format!("environment({environment}) @ {grantee} : deploy :"),
+                        format!("environment.tool-grant({environment}) @ {grantee} : view : *"),
+                    ],
+                    lower_negative: vec![],
+                    upper_positive: vec![],
+                    upper_negative: vec![],
+                },
+            },
+        )
+        .await?;
+    let tool = client
+        .create_environment_tool_grant(
+            &env.id.0,
+            &EnvironmentToolGrantCreation {
+                release: ToolReleaseReference::ByCoordinates(ToolReleaseByCoordinates {
+                    account: AccountEmail::new("builtin-tool-owner@golem.cloud"),
+                    name: "read-file".try_into().unwrap(),
+                    version: "0.4.2".into(),
+                }),
+                automatic: false,
+            },
+        )
+        .await?;
+    let grant = client
+        .list_environment_environment_plugin_grants(&env.id.0)
+        .await?
+        .values
+        .into_iter()
+        .find(|grant| grant.plugin.name == "golem-otlp-exporter")
+        .expect("built-in OTLP processor grant");
+    let PluginSpecDto::OplogProcessor(processor) = grant.plugin.spec;
+    let (mut request, mut remote_hash) = filesystem_remote_tool(&tool);
+    request.agent_bindings.clear();
+    remote_hash.bindings.clear();
+    remote_hash.agent_middleware_bindings.clear();
+    let mut initial = None;
+    let registry = deps.registry_service();
+    let grpc = GrpcRegistryService::new(&GrpcRegistryServiceConfig {
+        host: registry.grpc_host(),
+        port: registry.grpc_port(),
+        client_config: GrpcClientConfig::default(),
+        invalidation_event_subscriber: Default::default(),
+    });
+
+    for (deployer_client, deployer, version) in [
+        (&client, owner.account_id, "first"),
+        (&redeployer_client, redeployer.account_id, "second"),
+        (&redeployer_client, redeployer.account_id, "after-rollback"),
+    ] {
+        let request_id = PluginInstallationId::new();
+        let parameters = BTreeMap::from([("service-name".into(), version.into())]);
+        request.provision.plugins = vec![InstalledPlugin {
+            installation_id: request_id,
+            installation_name: "audit".into(),
+            environment_plugin_grant_id: grant.id,
+            priority: PluginPriority(0),
+            parameters: parameters.clone(),
+            plugin_registration_id: grant.plugin.id,
+            plugin_name: grant.plugin.name.clone(),
+            plugin_version: grant.plugin.version.clone(),
+            oplog_processor_component_id: Some(processor.component_id),
+            oplog_processor_component_revision: Some(processor.component_revision),
+            installed_by: deployer,
+        }];
+        remote_hash.provision = (&request.provision).into();
+        let plan = deployer_client
+            .get_environment_deployment_plan(&env.id.0)
+            .await?;
+        let mut expected = plan.to_diffable();
+        add_remote_tool_hash_input(&mut expected, &request, remote_hash.clone());
+        let deployment = deployer_client
+            .deploy_environment(
+                &env.id.0,
+                &deployment_creation(
+                    &plan,
+                    version,
+                    expected.hash()?,
+                    Vec::new(),
+                    vec![request.clone()],
+                ),
+            )
+            .await?;
+        let state = grpc
+            .get_tool_deployment_state_at_revision(env.id, deployment.revision)
+            .await?
+            .expect("deployed tool state");
+        let [installed] = state.registered_tools[&request.name]
+            .registration
+            .provision
+            .plugins
+            .as_slice()
+        else {
+            panic!("expected exactly one processor installation");
+        };
+        assert_ne!(installed.installation_id, request_id);
+        assert_eq!(installed.installed_by, owner.account_id);
+        assert_eq!(installed.parameters, parameters);
+        if let Some((initial_id, initial_revision)) = initial {
+            assert_eq!(installed.installation_id, initial_id);
+            if version == "second" {
+                let rollback = client
+                    .rollback_environment(
+                        &env.id.0,
+                        &DeploymentRollback {
+                            current_revision: deployment.current_revision,
+                            deployment_revision: initial_revision,
+                        },
+                    )
+                    .await?;
+                assert_eq!(rollback.revision, initial_revision);
+                assert_ne!(rollback.current_revision, deployment.current_revision);
+            }
+        } else {
+            initial = Some((installed.installation_id, deployment.revision));
+        }
+    }
     Ok(())
 }
 
@@ -1948,7 +2245,7 @@ async fn built_in_path_policy_can_wrap_only_a_selected_filesystem_tool(
     assert_eq!(summary.remote_tools.len(), 2);
     assert_eq!(summary.remote_tool_middlewares.len(), 1);
     assert_eq!(summary.universal_tool_middlewares.len(), 1);
-    let environment_agent = agent_id!("ToolStreamingCaller", "path-policy-environment-wide");
+    let environment_agent = agent_key!("ToolStreamingCaller", "path-policy-environment-wide");
     user.start_agent(&caller.id, environment_agent.clone())
         .await?;
     let stream_input = vec![0, 1, 255, 2, 3, 128, 4];
@@ -1966,8 +2263,7 @@ async fn built_in_path_policy_can_wrap_only_a_selected_filesystem_tool(
     assert_eq!(streamed.bytes_read, 7);
     assert!(!streamed.output_closed);
     assert_eq!(streamed.completion, "ok");
-    let environment_worker =
-        AgentId::from_agent_id(caller.id, &environment_agent).map_err(anyhow::Error::msg)?;
+    let environment_worker = lookup_keyed_agent(&user, &caller, &environment_agent).await?;
     let environment_oplog = user
         .get_oplog(&environment_worker, OplogIndex::INITIAL)
         .await?;
@@ -2015,7 +2311,7 @@ async fn built_in_path_policy_can_wrap_only_a_selected_filesystem_tool(
 
     let allowed_path = "workspace/path-policy/agent-a.txt";
     let content = "agent-a-content";
-    let agent_a = agent_id!("ToolStreamingCaller", "path-policy-a");
+    let agent_a = agent_key!("ToolStreamingCaller", "path-policy-a");
     user.start_agent(&caller.id, agent_a.clone()).await?;
     let allowed = user
         .invoke_and_await_agent(
@@ -2054,7 +2350,7 @@ async fn built_in_path_policy_can_wrap_only_a_selected_filesystem_tool(
     assert!(!streamed.output_closed);
     assert_eq!(streamed.completion, "ok");
 
-    let worker_a = AgentId::from_agent_id(caller.id, &agent_a).map_err(anyhow::Error::msg)?;
+    let worker_a = lookup_keyed_agent(&user, &caller, &agent_a).await?;
     let before_denial = user.get_oplog(&worker_a, OplogIndex::INITIAL).await?;
     let write_starts_before =
         entity_start_count(&before_denial, PublicAgentEntityKind::Tool, "write-file");
@@ -2114,7 +2410,7 @@ async fn built_in_path_policy_can_wrap_only_a_selected_filesystem_tool(
         middleware_starts_before + 1
     );
 
-    let agent_b = agent_id!("ToolStreamingCaller", "path-policy-b");
+    let agent_b = agent_key!("ToolStreamingCaller", "path-policy-b");
     user.start_agent(&caller.id, agent_b.clone()).await?;
     let isolated_read = user
         .invoke_and_await_agent(
@@ -2131,7 +2427,7 @@ async fn built_in_path_policy_can_wrap_only_a_selected_filesystem_tool(
             .is_err_and(|error| error.contains("not-found")),
         "a second agent must not see the first agent's allowed file: {isolated_read:?}"
     );
-    let worker_b = AgentId::from_agent_id(caller.id, &agent_b).map_err(anyhow::Error::msg)?;
+    let worker_b = lookup_keyed_agent(&user, &caller, &agent_b).await?;
     let agent_b_oplog = user.get_oplog(&worker_b, OplogIndex::INITIAL).await?;
     assert_eq!(
         entity_start_count(&agent_b_oplog, PublicAgentEntityKind::Tool, "read-file"),
@@ -2182,7 +2478,7 @@ async fn built_in_path_policy_can_wrap_only_a_selected_filesystem_tool(
         )
         .await?;
 
-    let agent_c = agent_id!("ToolStreamingCaller", "path-policy-no-filesystem");
+    let agent_c = agent_key!("ToolStreamingCaller", "path-policy-no-filesystem");
     user.start_agent(&caller.id, agent_c.clone()).await?;
     let missing_access = user
         .invoke_and_await_agent(
@@ -2202,7 +2498,7 @@ async fn built_in_path_policy_can_wrap_only_a_selected_filesystem_tool(
         }),
         "missing middleware filesystem access must return a structured policy denial: {missing_access:?}"
     );
-    let worker_c = AgentId::from_agent_id(caller.id, &agent_c).map_err(anyhow::Error::msg)?;
+    let worker_c = lookup_keyed_agent(&user, &caller, &agent_c).await?;
     let agent_c_oplog = user.get_oplog(&worker_c, OplogIndex::INITIAL).await?;
     assert_eq!(
         entity_start_count(&agent_c_oplog, PublicAgentEntityKind::Tool, "write-file"),
@@ -2269,6 +2565,297 @@ async fn tool_middleware_lookup_with_invalid_name_keeps_registry_serving(
         .send()
         .await?;
     assert_eq!(list.status(), reqwest::StatusCode::OK);
+
+    Ok(())
+}
+
+fn empty_deployment_creation(
+    current_revision: Option<golem_common::model::deployment::CurrentDeploymentRevision>,
+    expected_deployment_hash: Hash,
+    version: &str,
+) -> DeploymentCreation {
+    DeploymentCreation {
+        current_revision,
+        expected_deployment_hash,
+        version: DeploymentVersion(version.to_string()),
+        agent_secret_defaults: Vec::new(),
+        quota_resource_defaults: Vec::new(),
+        retry_policy_defaults: Vec::new(),
+        publish_tools: Vec::new(),
+        remote_tools: Vec::new(),
+        mcp_imports: Vec::new(),
+        publish_tool_middlewares: Vec::new(),
+        remote_tool_middlewares: Vec::new(),
+        universal_tool_middlewares: Vec::new(),
+        environment_tool_middleware_bindings: Default::default(),
+        agent_tool_middleware_bindings: Default::default(),
+        replace_incompatible_agent_secrets: false,
+    }
+}
+
+/// Deploys the `it_agent_counters_release` component again with its agent type declarations
+/// changed by `change`; the component's WASM stays the same. Agent types that `change` adds
+/// get initial permissions for `account_email`.
+async fn deploy_counters_with_declarations(
+    client: &golem_client::api::RegistryServiceClientLive,
+    env_id: &golem_common::model::environment::EnvironmentId,
+    account_email: &AccountEmail,
+    component: &mut golem_common::model::component::ComponentDto,
+    current_revision: &mut Option<golem_common::model::deployment::CurrentDeploymentRevision>,
+    version: &str,
+    change: impl FnOnce(&mut Vec<golem_common::schema::AgentTypeSchema>),
+) -> Result<
+    golem_common::model::deployment::CurrentDeployment,
+    golem_client::Error<RegistryServiceDeployEnvironmentError>,
+> {
+    let mut agent_types: Vec<_> = component
+        .metadata
+        .agent_types
+        .iter()
+        .map(|agent_type| agent_type.declaration.clone())
+        .collect();
+    change(&mut agent_types);
+    let mut provision_config_updates = BTreeMap::new();
+    for agent_type in &agent_types {
+        if !component
+            .metadata
+            .agent_type_provision_configs
+            .contains_key(&agent_type.type_name)
+        {
+            provision_config_updates.insert(
+                agent_type.type_name.clone(),
+                AgentTypeProvisionConfigUpdate {
+                    initial_permissions: Some(AgentTypeInitialPermissions::default_for_recipient(
+                        RecipientPattern::Account {
+                            account: account_email.clone(),
+                        },
+                    )),
+                    ..Default::default()
+                },
+            );
+        }
+    }
+    *component = client
+        .update_component(
+            &component.id.0,
+            &ComponentUpdate {
+                package_metadata: None,
+                current_revision: component.revision,
+                config_schema: None,
+                component_provision_config: None,
+                agent_types: Some(agent_types),
+                agent_type_provision_config_updates: Some(provision_config_updates),
+                tools: None,
+                tool_middlewares: None,
+                tool_middleware_provision_config_updates: None,
+                tool_deployment_config_updates: None,
+                allow_incompatible_config: false,
+            },
+            None::<Vec<u8>>,
+            None::<Vec<u8>>,
+        )
+        .await
+        .expect("component update");
+    let plan = client
+        .get_environment_deployment_plan(&env_id.0)
+        .await
+        .expect("deployment plan");
+    let deployment = client
+        .deploy_environment(
+            &env_id.0,
+            &empty_deployment_creation(*current_revision, plan.deployment_hash, version),
+        )
+        .await?;
+    *current_revision = Some(deployment.current_revision);
+    Ok(deployment)
+}
+
+fn counter_constructor(
+    agent_types: &mut [golem_common::schema::AgentTypeSchema],
+) -> &mut Vec<golem_common::schema::NamedField> {
+    let counter = agent_types
+        .iter_mut()
+        .find(|agent_type| agent_type.type_name.0 == "Counter")
+        .expect("Counter agent type");
+    let golem_common::schema::InputSchema::Parameters(fields) =
+        &mut counter.constructor.input_schema;
+    fields
+}
+
+fn retype_counter_id(agent_types: &mut [golem_common::schema::AgentTypeSchema]) {
+    counter_constructor(agent_types)[0].schema = SchemaType::u64();
+}
+
+fn assert_incompatible_constructor_change(
+    result: Result<
+        golem_common::model::deployment::CurrentDeployment,
+        golem_client::Error<RegistryServiceDeployEnvironmentError>,
+    >,
+) {
+    let Err(golem_client::Error::Item(RegistryServiceDeployEnvironmentError::Error400(body))) =
+        result
+    else {
+        panic!("expected a deployment validation error, got {result:?}");
+    };
+    assert!(
+        body.errors
+            .iter()
+            .any(|error| error.starts_with("INCOMPATIBLE_CONSTRUCTOR_CHANGE: Agent type Counter ")),
+        "{:?}",
+        body.errors
+    );
+}
+
+#[test]
+#[tracing::instrument]
+async fn deploy_checks_constructor_changes_against_the_last_deployed_constructor(
+    deps: &EnvBasedTestDependencies,
+) -> anyhow::Result<()> {
+    let user = deps.user().await?.with_auto_deploy(false);
+    let client = deps.registry_service().client(&user.token).await;
+    let (_, env) = user.app_and_env().await?;
+    let env = client
+        .update_environment(
+            &env.id.0,
+            &EnvironmentUpdate {
+                current_revision: env.revision,
+                name: None,
+                compatibility_check: Some(true),
+                tool_compatibility_mode: None,
+                version_check: None,
+                security_overrides: None,
+            },
+        )
+        .await?;
+
+    let mut component = user
+        .component(&env.id, "it_agent_counters_release")
+        .name("it:agent-counters")
+        .store()
+        .await?;
+    let original_counter = component
+        .metadata
+        .agent_types
+        .iter()
+        .find(|agent_type| agent_type.declaration.type_name.0 == "Counter")
+        .expect("Counter agent type")
+        .declaration
+        .clone();
+    let plan = client.get_environment_deployment_plan(&env.id.0).await?;
+    let mut current_revision = Some(
+        client
+            .deploy_environment(
+                &env.id.0,
+                &empty_deployment_creation(None, plan.deployment_hash, "0.0.1"),
+            )
+            .await?
+            .current_revision,
+    );
+
+    assert_incompatible_constructor_change(
+        deploy_counters_with_declarations(
+            &client,
+            &env.id,
+            &user.account_email,
+            &mut component,
+            &mut current_revision,
+            "0.0.2",
+            |agent_types| retype_counter_id(agent_types),
+        )
+        .await,
+    );
+
+    deploy_counters_with_declarations(
+        &client,
+        &env.id,
+        &user.account_email,
+        &mut component,
+        &mut current_revision,
+        "0.0.3",
+        |agent_types| {
+            agent_types.retain(|agent_type| agent_type.type_name.0 != "Counter");
+            agent_types.push(original_counter.clone());
+            let mut appended = counter_constructor(agent_types)[0].clone();
+            appended.name = "label".to_string();
+            appended.schema = SchemaType::option(SchemaType::string());
+            counter_constructor(agent_types).push(appended);
+        },
+    )
+    .await?;
+
+    deploy_counters_with_declarations(
+        &client,
+        &env.id,
+        &user.account_email,
+        &mut component,
+        &mut current_revision,
+        "0.0.4",
+        |agent_types| agent_types.retain(|agent_type| agent_type.type_name.0 != "Counter"),
+    )
+    .await?;
+
+    assert_incompatible_constructor_change(
+        deploy_counters_with_declarations(
+            &client,
+            &env.id,
+            &user.account_email,
+            &mut component,
+            &mut current_revision,
+            "0.0.5",
+            |agent_types| {
+                let mut counter = original_counter.clone();
+                let golem_common::schema::InputSchema::Parameters(fields) =
+                    &mut counter.constructor.input_schema;
+                fields[0].schema = SchemaType::u64();
+                agent_types.push(counter);
+            },
+        )
+        .await,
+    );
+
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+async fn deploy_warns_about_constructor_changes_when_compatibility_check_disabled(
+    deps: &EnvBasedTestDependencies,
+) -> anyhow::Result<()> {
+    let user = deps.user().await?.with_auto_deploy(false);
+    let client = deps.registry_service().client(&user.token).await;
+    let (_, env) = user.app_and_env().await?;
+
+    let mut component = user
+        .component(&env.id, "it_agent_counters_release")
+        .name("it:agent-counters")
+        .store()
+        .await?;
+    let plan = client.get_environment_deployment_plan(&env.id.0).await?;
+    let mut current_revision = Some(
+        client
+            .deploy_environment(
+                &env.id.0,
+                &empty_deployment_creation(None, plan.deployment_hash, "0.0.1"),
+            )
+            .await?
+            .current_revision,
+    );
+
+    let deployment = deploy_counters_with_declarations(
+        &client,
+        &env.id,
+        &user.account_email,
+        &mut component,
+        &mut current_revision,
+        "0.0.2",
+        |agent_types| retype_counter_id(agent_types),
+    )
+    .await?;
+    assert_matches!(
+        &deployment.validation_warnings[..],
+        [golem_common::model::deploy_validation_warning::DeployValidationWarning::IncompatibleConstructorChange(warning)]
+            if warning.agent_type.0 == "Counter" && warning.path == "constructor.fields[0]"
+    );
 
     Ok(())
 }

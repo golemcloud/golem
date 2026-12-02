@@ -25,17 +25,17 @@ use super::{
     HostToolStreams, HostUnderlying, HostUnderlyingInvokeResult,
     HostUnderlyingInvokeResultWithStore, HostUnderlyingTool, HostUnderlyingToolWithStore,
     HostWithStore, InvocationResult, NotCancellable, Resource, StreamReader, StreamWriteError,
-    ToolAttachmentCounterparty, ToolCallDispatch, ToolCallStdin, ToolCallTarget, ToolCommonHost,
-    ToolName, ToolOutputEntry, ToolOutputWriterEntry, ToolRpcEntry, ToolRpcError,
-    ToolStdinClosedEntry, ToolStdinEntry, ToolStdinStreamConsumer, ToolStdinStreamPumpTask,
-    ToolStdinWriterEntry, TypedSchemaValue, UnderlyingError, UnderlyingInvokeResultEntry,
-    UnderlyingToolEntry, WitRegisteredTool, WorkerCtx, admit_tool_response_secret_holds,
-    attachment_pair, boundary, cleanup_failed_tool_dispatch, close_stdin, create_output_attachment,
-    create_underlying_stdin, dispatch_tool_attempt, dispatch_tool_call, durability,
-    get_tool_invoke_results, input, invoke_tool_terminal, mpsc, observe_tool_invoke_plans,
-    project_tool_response, project_tool_unit, read_tool_attempt, reject_output,
-    reserve_invocation_id_before_await, resolve_tool_command, spawn_tool_execution,
-    tool_admission_activity, tool_rpc_for_current_owner, tool_rpc_resource,
+    ToolCallDispatch, ToolCallStdin, ToolCallTarget, ToolCommonHost, ToolName, ToolOutputEntry,
+    ToolOutputWriterEntry, ToolRpcEntry, ToolRpcError, ToolStdinClosedEntry, ToolStdinEntry,
+    ToolStdinStreamConsumer, ToolStdinStreamPumpTask, ToolStdinWriterEntry, TypedSchemaValue,
+    UnderlyingError, UnderlyingInvokeResultEntry, UnderlyingToolEntry, WitRegisteredTool,
+    WorkerCtx, admit_tool_response_secret_holds, attachment_pair, boundary,
+    cleanup_failed_tool_dispatch, close_stdin, create_output_attachment, create_underlying_stdin,
+    dispatch_tool_attempt, dispatch_tool_call, durability, get_tool_invoke_results, input,
+    invoke_tool_terminal, mpsc, observe_tool_invoke_plans, project_tool_response,
+    project_tool_unit, read_tool_attempt, reject_output, reserve_invocation_id_before_await,
+    resolve_tool_command, spawn_tool_execution, tool_admission_activity,
+    tool_rpc_for_current_owner, tool_rpc_resource,
 };
 
 impl<U: Send + 'static, Ctx: WorkerCtx> HostToolStdinWriterWithStore<U>
@@ -242,7 +242,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWithStore<U> for HasSelf<DurableWork
             source_cancel: None,
             _ctx: std::marker::PhantomData,
         };
-        access.spawn(async move |access| task.run(access).await)?;
+        task.spawn(&mut access)?;
         Ok(stdin)
     }
 
@@ -331,6 +331,8 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWithStore<U> for HasSelf<DurableWork
                 completion_only: false,
             })?;
             let input = input::AttachmentInputProducer::new(consumer, accessor.getter(), ctx)?;
+            let input =
+                crate::durable_host::attribution::Attributed::new(ctx.attribution.clone(), input);
             match StreamReader::new(&mut access, input) {
                 Ok(reader) => Ok((target, reader)),
                 Err(error) => {
@@ -448,6 +450,8 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostUnderlyingToolWithStore<U> for ToolC
         };
         let stderr_rep = stderr.as_ref().map(Resource::rep);
         let admission_activity = tool_admission_activity(accessor);
+        // The next layer gets the middleware's own caller: no middleware changes the roles.
+        let caller = accessor.with(|mut access| access.get().invocation_caller());
         let dispatch = dispatch_tool_attempt(
             accessor,
             attempt,
@@ -457,8 +461,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostUnderlyingToolWithStore<U> for ToolC
             stderr_requested,
             EntityCallMode::Asynchronous,
             None,
-            None,
-            ToolAttachmentCounterparty::Guest,
+            caller,
         )
         .await;
         let state = match dispatch {
@@ -538,6 +541,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostUnderlyingInvokeResultWithStore<U>
                 &accessor,
                 response,
                 crate::durable_host::concurrent::InvocationIdSource::GuestImport,
+                None,
             )
             .await?;
             Ok(project_tool_response(&accessor, response))
@@ -678,6 +682,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostToolRpcWithStore<U> for HasSelf<Dura
                         accessor,
                         *response,
                         crate::durable_host::concurrent::InvocationIdSource::GuestImport,
+                        None,
                     )
                     .await?;
                     accessor.with(|mut access| {
@@ -718,6 +723,54 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostFutureInvokeResultWithStore<U>
             .pop()
             .expect("a scalar tool result await must return one response"))
     }
+}
+
+pub(super) fn abandon_tool_writers<Ctx: WorkerCtx>(
+    ctx: &mut DurableWorkerCtx<Ctx>,
+) -> anyhow::Result<()> {
+    let mut writers = Vec::new();
+    let mut outputs = Vec::new();
+    let mut stdin = Vec::new();
+    for (rep, entry) in ctx.table().iter_mut() {
+        if entry.is::<ToolOutputWriterEntry>() {
+            writers.push(rep);
+        } else if entry.is::<ToolOutputEntry>() {
+            outputs.push(rep);
+        } else if entry.is::<ToolStdinWriterEntry>() {
+            stdin.push(rep);
+        } else if let Some(stdin) = entry.downcast_mut::<ToolStdinEntry>() {
+            // Untransferred stdin has no reader to release backpressure. Bound
+            // its copied prefix instead of waiting for Store destruction.
+            stdin.controller().configure_completion();
+        }
+    }
+    for rep in writers {
+        let writer = ctx
+            .table()
+            .delete(Resource::<ToolOutputWriterEntry>::new_own(rep))?;
+        durability::dispose_producer(ctx, writer.producer, ByteStreamFailure::Abandoned, false)?;
+    }
+    for rep in outputs {
+        let mut output = ctx
+            .table()
+            .delete(Resource::<ToolOutputEntry>::new_own(rep))?;
+        durability::dispose_producer(
+            ctx,
+            output
+                .producer
+                .take()
+                .expect("output target already consumed"),
+            ByteStreamFailure::Abandoned,
+            true,
+        )?;
+    }
+    for rep in stdin {
+        let writer = ctx
+            .table()
+            .delete(Resource::<ToolStdinWriterEntry>::new_own(rep))?;
+        durability::dispose_producer(ctx, writer.producer, ByteStreamFailure::Abandoned, false)?;
+    }
+    Ok(())
 }
 
 impl<Ctx: WorkerCtx> HostToolStdinWriter for DurableWorkerCtx<Ctx> {

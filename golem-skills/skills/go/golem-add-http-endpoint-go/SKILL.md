@@ -11,7 +11,7 @@ HTTP mounting is **metadata only**: you declare, on the agent's definition, a UR
 
 Two pieces, both on the **definition**:
 
-1. `Spec.HTTP = &golem.Mount{Path: "…"}` — the agent-level prefix. Its `{var}` segments bind the agent's user-supplied constructor (`ID`) fields, so a request URL selects the instance. **Every user-supplied `ID` field must appear as a `{var}`; exclude auto-injected `golem.Principal` fields.**
+1. `Spec.HTTP = &golem.Mount{Path: "…"}` — the agent-level prefix. On a key mount, its `{var}` segments bind the agent's user-supplied constructor (`ID`) fields, so a request URL selects the instance. **Every user-supplied `ID` field must appear as a `{var}` on a key mount.** An ID mount instead binds only the required agent ID.
 2. `golem.HTTP(golem.GET("/suffix"), …)` as a method option — one or more routes per method, with request data bound to the method's input fields.
 
 ## Steps
@@ -50,6 +50,24 @@ var (
 
 The handlers are ordinary handlers (see `golem-add-agent-go`) — nothing HTTP-specific in the impl.
 
+## Required Agent ID Mounts and Creation
+
+Use an ID mount to address an existing durable, non-router agent without constructor inputs in the URL:
+
+```go
+HTTP: &golem.Mount{
+    Path:        "/tasks/{instance}",
+    AgentID:     golem.AgentIDPath("instance"),
+    CreateRoute: "/tasks/create",
+},
+```
+
+For query addressing, use `Path: "/tasks"` and `AgentID: golem.AgentIDQuery("instance")`. The ID is required; there is no optional binding or keyed fallback. ID mounts cannot bind constructor fields or combine with `PhantomAgent` or ephemeral mode. The query ID name is reserved from explicit and implicit method query bindings and protocol controls. Keep fresh-per-request `PhantomAgent` and ephemeral lifecycle policies on key mounts.
+
+`CreateRoute` declares a full exact POST path, not a mount suffix, and requires `AgentID`. Only literals and system variables are allowed in this path. Send a JSON object with one field per user-supplied constructor parameter, as an endpoint body has one field per method parameter, for example `{"name": "first"}`; an optional parameter may be left out. Other fields, such as `env`, `config` or `keyed`, are rejected with `400`. The new agent has no key. Route authentication does not grant configuration authority. Use authorized operator REST creation or SDK creation for overrides. Creation inherits mount authentication/CORS, waits for the constructor, and returns `201 Created` with `agentId`/`agentFingerprint` JSON and an ID-mounted `Location`. `Idempotency-Key` is scoped by the signed-in caller of the route: a retry with the same key from the same user returns the agent of the first attempt, and another user with the same key gets its own agent. An anonymous caller has no scope, so its key is ignored and each retry creates a new unkeyed agent.
+
+ID selection never creates an agent. File serving supports both key and ID mounts but is lookup-only: missing keys and unknown, deleted, wrong-type or wrong-environment IDs return terminal `404`, without creation or handler fallback. Missing files on an existing target retain normal mapping fallback.
+
 ## Binding request data to input fields
 
 - **Path variables** — `{sku}` in a route suffix binds the input field `SKU`: `golem.GET("/items/{sku}")`.
@@ -59,7 +77,7 @@ The handlers are ordinary handlers (see `golem-add-agent-go`) — nothing HTTP-s
   ```
 - **Headers** — `golem.Header("X-Tenant", "tenant")` binds the header to the `Tenant` field.
 - **Body** — for body-carrying verbs (`POST`/`PUT`), user-supplied input fields not bound to path/query/header come from the JSON request body.
-- **Principal** — the host injects `golem.Principal` fields in `ID` and method inputs. Do not send them in the body or bind them to path/query/header; explicit principal bindings are rejected.
+- **Caller** — a handler reads who is calling with `ctx.Caller()`. The caller is not an input: it is never bound from the path, query, headers or body.
 
 ## Auth & CORS
 
@@ -71,7 +89,7 @@ The handlers are ordinary handlers (see `golem-add-agent-go`) — nothing HTTP-s
 
 ## Verbs
 
-`golem.GET`, `golem.POST`, `golem.PUT`, `golem.DELETE`, and `golem.Custom("VERB", "/path")`. `GET`/`HEAD` are bodyless — bind all user-supplied inputs from path/query/header, excluding auto-injected `golem.Principal`.
+`golem.GET`, `golem.POST`, `golem.PUT`, `golem.DELETE`, and `golem.Custom("VERB", "/path")`. `GET`/`HEAD` are bodyless — bind all user-supplied inputs from path/query/header.
 
 ## Durable Stream Route Customization
 
@@ -89,8 +107,6 @@ Upload = Agent.Method[UploadIn, int64]("upload",
             {Input: "chunks", Name: "data", ContentType: "application/vnd.example.media"},
             {Result: true, Name: "size"},
         },
-        NoStreamDelete:      true,
-        NoInvocationDelete:  true,
         MaxReadersPerStream: 8,
     }))))
 ```
@@ -98,8 +114,7 @@ Upload = Agent.Method[UploadIn, int64]("upload",
 - A slot is selected by exactly one of `Input` (an `AgentStream` input field, by the same schema name `golem.Query`/`golem.Header` bind), `Output` (an `AgentStream` field of the returned struct) or `Result: true` (the returned value itself).
 - `Name` changes the public URL and OpenAPI name; the canonical name is no longer accepted.
 - `ContentType` is allowed only for a direct `AgentStream[byte]` slot and must be a concrete non-text, non-JSON MIME type without parameters or wildcards. Other streams stay `application/json`. SSE still uses `text/event-stream` with base64 data.
-- `NoExternalWrites`, `NoStreamDelete` and `NoInvocationDelete` remove that protocol operation (`405` with an exact `Allow` header); leaving them `false` keeps the operation.
-- `MaxReadersPerStream` is 1 through 16 and applies to long-poll and SSE. `MaxAppendsPerSecond` must not be combined with `NoExternalWrites`. A limit rejection is `429` with `Retry-After: 1`; limits are per route and worker-service node, not cluster-wide.
+- `MaxReadersPerStream` and `MaxAppendsPerSecond` must be positive and no greater than the installation maximums. Zero selects the registry installation defaults. Limits are per route and worker-service node, not cluster-wide.
 - A stream input cannot be bound from the path, query or a header.
 
 ## Serving the Agent's Own Files
@@ -119,7 +134,7 @@ var Agent = golem.DefineAgent[ID](golem.Spec{
 })
 ```
 
-- The agent must be durable and not a phantom, and every user-supplied `ID` field must be a scalar captured exactly once by `Mount.Path` (no `{*rest}`), so a request names exactly one agent. Exclude auto-injected `golem.Principal` fields.
+- The agent must be durable and not fresh-per-request. Use either `Mount.AgentID` or a key mount whose user-supplied `ID` fields are scalars captured exactly once by `Mount.Path` (no `{*rest}`). File reads look up an existing agent and never create one.
 - Mappings are tried in order; repeating a route with another path gives a fallback. A subtree route ends in `/*` and its path in `/$1`.
 - Only `GET` and `HEAD` are served, with ranges and conditional requests. There is no directory listing, implicit index file or symlink following — expose only directories meant for HTTP.
 - Files the constructor or a method writes (with `os.WriteFile`) are served as they change.
@@ -127,7 +142,7 @@ var Agent = golem.DefineAgent[ID](golem.Spec{
 
 ## Key Constraints
 
-- Every user-supplied `ID` field must appear as a `{var}` in `Mount.Path` (else the platform can't identify the instance), excluding auto-injected `golem.Principal`. Mount segments may be literals or named variables, but never a catch-all. A trailing `{*rest}` is allowed only in an endpoint suffix.
+- On a key mount, every user-supplied `ID` field must appear as a `{var}` in `Mount.Path`. An ID mount binds only the agent ID. Mount segments may be literals or named variables, but never a catch-all. A trailing `{*rest}` is allowed only in an endpoint suffix.
 - A method with an HTTP endpoint but no agent-level `Spec.HTTP` mount is a definition error — set the mount.
 - Serving the routes requires an HTTP API deployment (see the manifest `httpApi` configuration); mounting alone only advertises the routes.
 

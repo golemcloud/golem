@@ -12,13 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use serde::de::{MapAccess, SeqAccess, Visitor};
+use serde::de::{DeserializeOwned, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use serde_json::{Map, Number, Value};
-use std::collections::BTreeSet;
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{Display, Formatter};
 use uuid::Uuid;
 
+use crate::model::{AgentFingerprint, AgentId, InvocationId};
 use crate::schema::SchemaGraph;
 
 pub const INVOCATION_SESSION_SUBPROTOCOL: &str = "golem.agent-invocation.v1";
@@ -81,6 +82,9 @@ pub enum PublicErrorCode {
     ResourceExhausted,
     ProducerError,
     InvocationFailed,
+    /// The agent's previous invocation failed, so the agent accepts no invocation until an
+    /// operator reverts or resumes it.
+    PreviousInvocationFailed,
     /// The executor that answered does not own this agent's shard right now: the assignment is
     /// moving, or one of its writes was fenced by the shard's new owner. Nothing is wrong with the
     /// request, and a client that retries reaches the new owner - which is why this is not
@@ -117,6 +121,7 @@ impl PublicErrorCode {
             Self::ResourceExhausted => "resource-exhausted",
             Self::ProducerError => "producer-error",
             Self::InvocationFailed => "invocation-failed",
+            Self::PreviousInvocationFailed => "previous-invocation-failed",
             Self::RoutingMiss => "routing-miss",
             Self::InternalError => "internal-error",
         }
@@ -172,6 +177,7 @@ const ALL_ERROR_CODES: &[PublicErrorCode] = &[
     PublicErrorCode::ResourceExhausted,
     PublicErrorCode::ProducerError,
     PublicErrorCode::InvocationFailed,
+    PublicErrorCode::PreviousInvocationFailed,
     PublicErrorCode::RoutingMiss,
     PublicErrorCode::InternalError,
 ];
@@ -237,11 +243,27 @@ impl<'de> Deserialize<'de> for DecimalU64 {
 pub struct InvocationSelector {
     pub agent_type: String,
     pub application: String,
-    pub constructor_parameters: Value,
+    pub target: PublicAgentTarget,
     pub environment: String,
     pub method: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub phantom_id: Option<Uuid>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum PublicAgentTarget {
+    Key {
+        constructor_parameters: Value,
+    },
+    Id {
+        agent_id: AgentId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_fingerprint: Option<AgentFingerprint>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -252,16 +274,11 @@ pub struct InvocationSelector {
     deny_unknown_fields
 )]
 pub enum PublicNativeToolTarget {
-    Agent {
-        component_id: Uuid,
-        agent_id: String,
-    },
-    Component {
-        component_id: Uuid,
-    },
+    Agent { agent_id: AgentId },
+    Component { component_id: Uuid },
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct PublicTypedValue {
     pub graph: SchemaGraph,
@@ -295,6 +312,9 @@ pub enum PublicStreamDirection {
 pub struct PublicInputHighWater {
     pub sequence: DecimalU64,
     pub terminal: bool,
+    /// The terminal of the input when the server, not the client, ended it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<PublicStreamOutcome>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -312,26 +332,6 @@ pub struct PublicStreamMapping {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum PublicClientCancelReason {
-    Cancelled,
-    ConsumerDrop,
-    SourceUnavailable,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum PublicServerCancelReason {
-    Cancelled,
-    ConsumerDrop,
-    TransportDetached,
-    SourceUnavailable,
-    ProducerDeleted,
-    InvocationFailed,
-    ProtocolError,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PublicAttachmentRevokedReason {
     Replaced,
@@ -344,7 +344,64 @@ pub enum PublicResumeOperation {
     Takeover,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// Bounded structural JSON; numbers retain their JSON representation until dispatch.
+#[derive(Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
+#[cfg_attr(feature = "full", desert(evolution()))]
+pub struct JsonMethodInput {
+    value: String,
+}
+
+impl std::fmt::Debug for JsonMethodInput {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JsonMethodInput")
+            .field("bytes", &self.value.len())
+            .finish()
+    }
+}
+
+impl JsonMethodInput {
+    pub fn capture(bytes: &[u8]) -> Result<Self, PublicProtocolError> {
+        let too_large = || {
+            PublicProtocolError::new(
+                PublicErrorCode::ResourceExhausted,
+                "method input exceeds the 16 MiB logical value limit",
+            )
+        };
+        if bytes.len() > MAX_LOGICAL_VALUE_SIZE {
+            return Err(too_large());
+        }
+        let value = canonicalize_structural_json(bytes)?;
+        if value.len() > MAX_LOGICAL_VALUE_SIZE {
+            return Err(too_large());
+        }
+        Ok(Self { value })
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.value
+    }
+}
+
+impl Serialize for JsonMethodInput {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let raw: &serde_json::value::RawValue =
+            serde_json::from_str(&self.value).map_err(serde::ser::Error::custom)?;
+        raw.serialize(serializer)
+    }
+}
+
+impl TryFrom<Value> for JsonMethodInput {
+    type Error = PublicProtocolError;
+
+    fn try_from(value: Value) -> Result<Self, Self::Error> {
+        Self::capture(encode_json_value(&value)?.as_bytes())
+    }
+}
+
+/// Client frames are decoded with [`decode_client_text`] and canonically encoded with
+/// [`encode_client_text`], preserving the original method JSON independently of envelope controls.
+#[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "type", deny_unknown_fields)]
 pub enum PublicClientMessage {
     #[serde(rename = "invocationStart")]
@@ -355,7 +412,7 @@ pub enum PublicClientMessage {
         #[serde(rename = "idempotencyKey")]
         idempotency_key: String,
         #[serde(rename = "methodParameters")]
-        method_parameters: Value,
+        method_parameters: JsonMethodInput,
         selector: Box<InvocationSelector>,
         version: u8,
     },
@@ -396,18 +453,21 @@ pub enum PublicClientMessage {
         value: Value,
         version: u8,
     },
-    #[serde(rename = "inputStreamEnd")]
-    InputStreamEnd {
+    #[serde(rename = "stream-end")]
+    StreamEnd {
         channel: u32,
+        direction: PublicStreamDirection,
         sequence: DecimalU64,
+        outcome: PublicStreamOutcome,
         version: u8,
     },
-    #[serde(rename = "streamCancel")]
-    StreamCancel {
-        channel: u32,
-        reason: PublicClientCancelReason,
-        version: u8,
-    },
+}
+
+impl<'de> Deserialize<'de> for PublicClientMessage {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
+        decode_client_text(raw.get().as_bytes()).map_err(serde::de::Error::custom)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -429,16 +489,258 @@ pub enum PublicInvocationResult {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
-pub enum PublicOutputStreamOutcome {
-    Ok,
-    Error {
-        code: PublicErrorCode,
-        message: String,
-    },
-    Cancelled {
-        reason: PublicServerCancelReason,
-    },
+#[allow(clippy::large_enum_variant)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum PublicStreamOutcome {
+    Finished,
+    Failed { error: PublicStreamError },
+    ConsumerCancelled { details: Option<String> },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::large_enum_variant)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum PublicStreamError {
+    Failed { value: PublicTypedValue },
+    Trapped { message: String },
+    Cancelled,
+    Abandoned,
+    Interrupted { message: String },
+    ResourceExhausted { message: String },
+}
+
+impl TryFrom<PublicTypedValue> for crate::schema::TypedSchemaValue {
+    type Error = String;
+
+    fn try_from(value: PublicTypedValue) -> Result<Self, Self::Error> {
+        use crate::schema::public_json::{PublicStreamReferencePolicy, decode_public_schema_value};
+        crate::schema::validation::validate_graph(&value.graph)
+            .map_err(|errors| format!("invalid typed stream failure schema: {errors:?}"))?;
+        let decoded = decode_public_schema_value(
+            &value.graph,
+            &value.graph.root,
+            &value.value,
+            PublicStreamReferencePolicy::None,
+            |_, _| {
+                Err(crate::schema::public_json::PublicSchemaValueError::new(
+                    PublicErrorCode::UnsupportedValue,
+                    "stream failures cannot contain stream references",
+                ))
+            },
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(Self::new(value.graph, decoded))
+    }
+}
+
+impl TryFrom<crate::schema::TypedSchemaValue> for PublicTypedValue {
+    type Error = String;
+
+    fn try_from(value: crate::schema::TypedSchemaValue) -> Result<Self, Self::Error> {
+        use crate::schema::public_json::{PublicSchemaValueError, encode_public_schema_value};
+        crate::schema::validation::validate_graph(value.graph())
+            .map_err(|errors| format!("invalid typed stream failure schema: {errors:?}"))?;
+        let json =
+            encode_public_schema_value(value.graph(), value.root_type(), value.value(), |_, _| {
+                Err(PublicSchemaValueError::new(
+                    PublicErrorCode::UnsupportedValue,
+                    "stream failures cannot contain stream references",
+                ))
+            })
+            .map_err(|error| error.to_string())?;
+        Ok(Self {
+            graph: value.graph().clone(),
+            value: json,
+        })
+    }
+}
+
+impl TryFrom<PublicStreamOutcome> for crate::model::durable_stream::StreamTerminal {
+    type Error = String;
+
+    fn try_from(value: PublicStreamOutcome) -> Result<Self, Self::Error> {
+        use crate::model::durable_stream::StreamError;
+        Ok(match value {
+            PublicStreamOutcome::Finished => Self::Finished,
+            PublicStreamOutcome::ConsumerCancelled { details } => {
+                Self::ConsumerCancelled { details }
+            }
+            PublicStreamOutcome::Failed { error } => Self::Failed(match error {
+                PublicStreamError::Failed { value } => {
+                    StreamError::Failed(Box::new(value.try_into()?))
+                }
+                PublicStreamError::Trapped { message } => StreamError::Trapped(message),
+                PublicStreamError::Cancelled => StreamError::Cancelled,
+                PublicStreamError::Abandoned => StreamError::Abandoned,
+                PublicStreamError::Interrupted { message } => StreamError::Interrupted(message),
+                PublicStreamError::ResourceExhausted { message } => {
+                    StreamError::ResourceExhausted(message)
+                }
+            }),
+        })
+    }
+}
+
+impl TryFrom<crate::model::durable_stream::StreamTerminal> for PublicStreamOutcome {
+    type Error = String;
+
+    fn try_from(value: crate::model::durable_stream::StreamTerminal) -> Result<Self, Self::Error> {
+        use crate::model::durable_stream::{StreamError, StreamTerminal};
+        Ok(match value {
+            StreamTerminal::Finished => Self::Finished,
+            StreamTerminal::ConsumerCancelled { details } => Self::ConsumerCancelled { details },
+            StreamTerminal::Failed(error) => Self::Failed {
+                error: match error {
+                    StreamError::Failed(value) => PublicStreamError::Failed {
+                        value: (*value).try_into()?,
+                    },
+                    StreamError::Trapped(message) => PublicStreamError::Trapped { message },
+                    StreamError::Cancelled => PublicStreamError::Cancelled,
+                    StreamError::Abandoned => PublicStreamError::Abandoned,
+                    StreamError::Interrupted(message) => PublicStreamError::Interrupted { message },
+                    StreamError::ResourceExhausted(message) => {
+                        PublicStreamError::ResourceExhausted { message }
+                    }
+                },
+            },
+        })
+    }
+}
+
+fn validate_public_terminal(outcome: &PublicStreamOutcome) -> Result<(), PublicProtocolError> {
+    crate::model::durable_stream::StreamTerminal::try_from(outcome.clone())
+        .map(|_| ())
+        .map_err(|error| PublicProtocolError::new(PublicErrorCode::ValidationError, error))
+}
+
+#[cfg(feature = "full")]
+mod terminal_protobuf {
+    use crate::model::durable_stream::{StreamError, StreamTerminal, StreamTerminalAuthor};
+    use golem_api_grpc::proto::golem::worker as proto;
+
+    impl TryFrom<proto::StreamTerminal> for StreamTerminal {
+        type Error = String;
+
+        fn try_from(value: proto::StreamTerminal) -> Result<Self, Self::Error> {
+            use proto::stream_terminal::Terminal;
+            Ok(
+                match value.terminal.ok_or("stream terminal has no outcome")? {
+                    Terminal::Finished(_) => Self::Finished,
+                    Terminal::ConsumerCancelled(value) => Self::ConsumerCancelled {
+                        details: value.details,
+                    },
+                    Terminal::Failed(value) => {
+                        Self::Failed(match value.error.ok_or("stream failure has no error")? {
+                            proto::stream_error::Error::Failed(value) => {
+                                let value: crate::schema::TypedSchemaValue = value.try_into()?;
+                                crate::schema::validation::validate_graph(value.graph()).map_err(
+                                    |errors| {
+                                        format!("invalid typed stream failure schema: {errors:?}")
+                                    },
+                                )?;
+                                crate::schema::validation::validate_value(
+                                    value.graph(),
+                                    value.root_type(),
+                                    value.value(),
+                                )
+                                .map_err(|errors| {
+                                    format!("invalid typed stream failure value: {errors:?}")
+                                })?;
+                                StreamError::Failed(Box::new(value))
+                            }
+                            proto::stream_error::Error::Trapped(message) => {
+                                StreamError::Trapped(message)
+                            }
+                            proto::stream_error::Error::Cancelled(_) => StreamError::Cancelled,
+                            proto::stream_error::Error::Abandoned(_) => StreamError::Abandoned,
+                            proto::stream_error::Error::Interrupted(message) => {
+                                StreamError::Interrupted(message)
+                            }
+                            proto::stream_error::Error::ResourceExhausted(message) => {
+                                StreamError::ResourceExhausted(message)
+                            }
+                        })
+                    }
+                },
+            )
+        }
+    }
+
+    impl TryFrom<StreamTerminal> for proto::StreamTerminal {
+        type Error = String;
+
+        fn try_from(value: StreamTerminal) -> Result<Self, Self::Error> {
+            use proto::stream_terminal::Terminal;
+            Ok(Self {
+                terminal: Some(match value {
+                    StreamTerminal::Finished => Terminal::Finished(Default::default()),
+                    StreamTerminal::ConsumerCancelled { details } => {
+                        Terminal::ConsumerCancelled(proto::StreamConsumerCancelled { details })
+                    }
+                    StreamTerminal::Failed(error) => Terminal::Failed(proto::StreamError {
+                        error: Some(match error {
+                            StreamError::Failed(value) => {
+                                crate::schema::validation::validate_graph(value.graph()).map_err(
+                                    |errors| {
+                                        format!("invalid typed stream failure schema: {errors:?}")
+                                    },
+                                )?;
+                                crate::schema::validation::validate_value(
+                                    value.graph(),
+                                    value.root_type(),
+                                    value.value(),
+                                )
+                                .map_err(|errors| {
+                                    format!("invalid typed stream failure value: {errors:?}")
+                                })?;
+                                proto::stream_error::Error::Failed((*value).try_into()?)
+                            }
+                            StreamError::Trapped(message) => {
+                                proto::stream_error::Error::Trapped(message)
+                            }
+                            StreamError::Cancelled => {
+                                proto::stream_error::Error::Cancelled(Default::default())
+                            }
+                            StreamError::Abandoned => {
+                                proto::stream_error::Error::Abandoned(Default::default())
+                            }
+                            StreamError::Interrupted(message) => {
+                                proto::stream_error::Error::Interrupted(message)
+                            }
+                            StreamError::ResourceExhausted(message) => {
+                                proto::stream_error::Error::ResourceExhausted(message)
+                            }
+                        }),
+                    }),
+                }),
+            })
+        }
+    }
+
+    impl From<StreamTerminalAuthor> for proto::StreamTerminalAuthor {
+        fn from(value: StreamTerminalAuthor) -> Self {
+            match value {
+                StreamTerminalAuthor::Guest => Self::Guest,
+                StreamTerminalAuthor::Host => Self::Host,
+                StreamTerminalAuthor::Protocol => Self::Protocol,
+            }
+        }
+    }
+
+    impl TryFrom<proto::StreamTerminalAuthor> for StreamTerminalAuthor {
+        type Error = String;
+
+        fn try_from(value: proto::StreamTerminalAuthor) -> Result<Self, Self::Error> {
+            match value {
+                proto::StreamTerminalAuthor::Guest => Ok(Self::Guest),
+                proto::StreamTerminalAuthor::Host => Ok(Self::Host),
+                proto::StreamTerminalAuthor::Protocol => Ok(Self::Protocol),
+                proto::StreamTerminalAuthor::Unspecified => {
+                    Err("stream terminal author is unspecified".into())
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -448,18 +750,43 @@ pub enum PublicInvocationOutcome {
     Failure {
         code: PublicErrorCode,
         message: String,
+        /// What the failed invocation wrote to stderr, for a failure of the agent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stderr: Option<String>,
     },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[allow(clippy::large_enum_variant)]
 #[serde(tag = "type", deny_unknown_fields)]
 pub enum PublicServerMessage {
+    #[serde(rename = "invocationReady")]
+    InvocationReady {
+        #[serde(rename = "attemptId")]
+        attempt_id: Uuid,
+        #[serde(rename = "agentId")]
+        agent_id: AgentId,
+        #[serde(rename = "idempotencyKey")]
+        idempotency_key: InvocationId,
+        mappings: Vec<PublicStreamMapping>,
+        #[serde(rename = "sessionToken")]
+        session_token: String,
+        version: u8,
+    },
     #[serde(rename = "invocationAccepted")]
     InvocationAccepted {
         #[serde(rename = "attemptId")]
         attempt_id: Uuid,
+        #[serde(
+            rename = "invocationId",
+            serialize_with = "serialize_invocation_id",
+            deserialize_with = "deserialize_invocation_id"
+        )]
+        invocation_id: crate::model::OwnedInvocationId,
+        #[serde(rename = "agentId")]
+        agent_id: AgentId,
         #[serde(rename = "idempotencyKey")]
-        idempotency_key: String,
+        idempotency_key: InvocationId,
         mappings: Vec<PublicStreamMapping>,
         #[serde(rename = "sessionToken")]
         session_token: String,
@@ -472,6 +799,10 @@ pub enum PublicServerMessage {
         code: PublicErrorCode,
         message: String,
         retryable: bool,
+        /// What the failed invocation wrote to stderr, for a rejection caused by a failure of
+        /// the agent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stderr: Option<String>,
         version: u8,
     },
     #[serde(rename = "invocationResult")]
@@ -490,16 +821,17 @@ pub enum PublicServerMessage {
         value: Value,
         version: u8,
     },
-    #[serde(rename = "outputStreamEnd")]
-    OutputStreamEnd {
+    #[serde(rename = "stream-end")]
+    StreamEnd {
         channel: u32,
+        direction: PublicStreamDirection,
         #[serde(
             default,
             rename = "cursorToken",
             skip_serializing_if = "Option::is_none"
         )]
         cursor_token: Option<String>,
-        outcome: PublicOutputStreamOutcome,
+        outcome: PublicStreamOutcome,
         sequence: DecimalU64,
         version: u8,
     },
@@ -510,12 +842,6 @@ pub enum PublicServerMessage {
         highest_contiguous_sequence: DecimalU64,
         mappings: Vec<PublicStreamMapping>,
         terminal: bool,
-        version: u8,
-    },
-    #[serde(rename = "streamCancel")]
-    StreamCancel {
-        channel: u32,
-        reason: PublicServerCancelReason,
         version: u8,
     },
     #[serde(rename = "attachmentRevoked")]
@@ -564,15 +890,150 @@ pub struct BinaryMessage {
 
 pub fn decode_client_text(bytes: &[u8]) -> Result<PublicClientMessage, PublicProtocolError> {
     validate_message_size(bytes.len())?;
-    let value = parse_strict_json(bytes)?;
+    let canonical = canonicalize_structural_json(bytes)?;
+    let StrictRawJsonObject(mut raw_fields) =
+        serde_json::from_str(&canonical).map_err(|_| invalid_client_message())?;
+    let method_parameters = if raw_fields.get("type").is_some_and(|value| {
+        serde_json::from_str::<String>(value.get()).is_ok_and(|kind| kind == "invocationStart")
+    }) {
+        raw_fields.remove("methodParameters")
+    } else {
+        None
+    };
+    let controls = serde_json::to_vec(&raw_fields).map_err(|_| invalid_client_message())?;
+    let value: Value = serde_json::from_slice(&controls).map_err(|_| invalid_client_message())?;
     check_version(&value)?;
     prevalidate_decimal_fields(&value)?;
     prevalidate_uuid_fields(&value)?;
-    let message: PublicClientMessage = serde_json::from_value(value).map_err(|_| {
-        PublicProtocolError::new(PublicErrorCode::MalformedMessage, "invalid client message")
-    })?;
+    let Value::Object(mut fields) = value else {
+        return Err(invalid_client_message());
+    };
+    let kind: String = take_client_field(&mut fields, "type")?;
+    let message = match kind.as_str() {
+        "invocationStart" => PublicClientMessage::InvocationStart {
+            attempt_id: take_client_field(&mut fields, "attemptId")?,
+            config: take_client_field(&mut fields, "config")?,
+            idempotency_key: take_client_field(&mut fields, "idempotencyKey")?,
+            method_parameters: JsonMethodInput::capture(
+                method_parameters
+                    .ok_or_else(invalid_client_message)?
+                    .get()
+                    .as_bytes(),
+            )?,
+            selector: take_client_field(&mut fields, "selector")?,
+            version: take_client_field(&mut fields, "version")?,
+        },
+        "toolStart" => PublicClientMessage::ToolStart {
+            attempt_id: take_client_field(&mut fields, "attemptId")?,
+            application: take_client_field(&mut fields, "application")?,
+            environment: take_client_field(&mut fields, "environment")?,
+            idempotency_key: take_client_field(&mut fields, "idempotencyKey")?,
+            tool_name: take_client_field(&mut fields, "toolName")?,
+            command_path: take_client_field(&mut fields, "commandPath")?,
+            target: take_client_field(&mut fields, "target")?,
+            input: take_client_field(&mut fields, "input")?,
+            stdin: take_client_field(&mut fields, "stdin")?,
+            stdout: take_client_field(&mut fields, "stdout")?,
+            stderr: take_client_field(&mut fields, "stderr")?,
+            version: take_client_field(&mut fields, "version")?,
+        },
+        "resumeAttach" => PublicClientMessage::ResumeAttach {
+            attempt_id: take_client_field(&mut fields, "attemptId")?,
+            operation: take_client_field(&mut fields, "operation")?,
+            output_cursors: take_client_field(&mut fields, "outputCursors")?,
+            session_token: take_client_field(&mut fields, "sessionToken")?,
+            version: take_client_field(&mut fields, "version")?,
+        },
+        "inputStreamItem" => PublicClientMessage::InputStreamItem {
+            channel: take_client_field(&mut fields, "channel")?,
+            sequence: take_client_field(&mut fields, "sequence")?,
+            value: take_client_field(&mut fields, "value")?,
+            version: take_client_field(&mut fields, "version")?,
+        },
+        "stream-end" => PublicClientMessage::StreamEnd {
+            channel: take_client_field(&mut fields, "channel")?,
+            direction: take_client_field(&mut fields, "direction")?,
+            sequence: take_client_field(&mut fields, "sequence")?,
+            outcome: take_client_field(&mut fields, "outcome")?,
+            version: take_client_field(&mut fields, "version")?,
+        },
+        _ => return Err(invalid_client_message()),
+    };
+    if !fields.is_empty() {
+        return Err(invalid_client_message());
+    }
     validate_client_message(&message)?;
     Ok(message)
+}
+
+fn invalid_client_message() -> PublicProtocolError {
+    PublicProtocolError::new(PublicErrorCode::MalformedMessage, "invalid client message")
+}
+
+fn take_client_field<T: DeserializeOwned>(
+    fields: &mut serde_json::Map<String, Value>,
+    name: &str,
+) -> Result<T, PublicProtocolError> {
+    serde_json::from_value(fields.remove(name).ok_or_else(invalid_client_message)?)
+        .map_err(|_| invalid_client_message())
+}
+
+pub fn encode_client_text(message: &PublicClientMessage) -> Result<String, PublicProtocolError> {
+    let PublicClientMessage::InvocationStart {
+        attempt_id,
+        config,
+        idempotency_key,
+        method_parameters,
+        selector,
+        version,
+    } = message
+    else {
+        return encode_text(message);
+    };
+    let controls = encode_json_value(&serde_json::json!({
+        "attemptId": attempt_id,
+        "config": config,
+        "idempotencyKey": idempotency_key,
+        "selector": selector,
+        "type": "invocationStart",
+        "version": version,
+    }))?;
+    let StrictRawJsonObject(mut fields) = serde_json::from_str(&controls).map_err(|_| {
+        PublicProtocolError::new(
+            PublicErrorCode::InternalError,
+            "failed to encode client message",
+        )
+    })?;
+    let input = serde_json::from_str(method_parameters.as_str()).map_err(|_| {
+        PublicProtocolError::new(
+            PublicErrorCode::InternalError,
+            "invalid captured method input",
+        )
+    })?;
+    fields.insert("methodParameters".to_string(), input);
+    let encoded = serde_json::to_string(&fields).map_err(|_| {
+        PublicProtocolError::new(
+            PublicErrorCode::InternalError,
+            "failed to encode client message",
+        )
+    })?;
+    validate_message_size(encoded.len())?;
+    Ok(encoded)
+}
+
+fn serialize_invocation_id<S: Serializer>(
+    id: &crate::model::OwnedInvocationId,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_str(id)
+}
+
+fn deserialize_invocation_id<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<crate::model::OwnedInvocationId, D::Error> {
+    String::deserialize(deserializer)?
+        .parse()
+        .map_err(serde::de::Error::custom)
 }
 
 pub fn decode_server_text(bytes: &[u8]) -> Result<PublicServerMessage, PublicProtocolError> {
@@ -727,18 +1188,18 @@ fn validate_message_size(size: usize) -> Result<(), PublicProtocolError> {
 }
 
 pub fn parse_strict_json(bytes: &[u8]) -> Result<Value, PublicProtocolError> {
-    let mut deserializer = serde_json::Deserializer::from_slice(bytes);
-    let value = StrictJsonValue::deserialize(&mut deserializer)
-        .map_err(|_| PublicProtocolError::new(PublicErrorCode::MalformedMessage, "invalid JSON"))?
-        .0;
-    deserializer.end().map_err(|_| {
-        PublicProtocolError::new(
-            PublicErrorCode::MalformedMessage,
-            "trailing data after JSON value",
-        )
-    })?;
-    validate_json_limits(&value, 0)?;
-    Ok(value)
+    let canonical = canonicalize_structural_json(bytes)?;
+    serde_json::from_str(&canonical)
+        .map_err(|_| PublicProtocolError::new(PublicErrorCode::MalformedMessage, "invalid JSON"))
+}
+
+/// Checks JSON structure without interpreting number tokens as a numeric type.
+pub fn canonicalize_structural_json(bytes: &[u8]) -> Result<String, PublicProtocolError> {
+    let raw: &serde_json::value::RawValue = serde_json::from_slice(bytes)
+        .map_err(|_| PublicProtocolError::new(PublicErrorCode::MalformedMessage, "invalid JSON"))?;
+    let mut canonical = String::with_capacity(bytes.len());
+    write_structural_json(raw, &mut canonical, 0)?;
+    Ok(canonical)
 }
 
 fn check_version(value: &Value) -> Result<(), PublicProtocolError> {
@@ -797,11 +1258,6 @@ fn prevalidate_uuid_fields(value: &Value) -> Result<(), PublicProtocolError> {
     })?;
     if let Some(attempt_id) = object.get("attemptId") {
         validate_canonical_uuid(attempt_id, true, "attempt ID")?;
-    }
-    if let Some(selector) = object.get("selector").and_then(Value::as_object)
-        && let Some(phantom_id) = selector.get("phantomId")
-    {
-        validate_canonical_uuid(phantom_id, false, "phantom ID")?;
     }
     if let Some(mappings) = object.get("mappings").and_then(Value::as_array) {
         for mapping in mappings {
@@ -912,12 +1368,12 @@ fn validate_client_message(message: &PublicClientMessage) -> Result<(), PublicPr
                     "tool start names, command path segments, and idempotency key must not be empty",
                 ));
             }
-            if let PublicNativeToolTarget::Agent { agent_id, .. } = target
-                && agent_id.is_empty()
+            if let PublicNativeToolTarget::Agent { agent_id } = target
+                && (!agent_id.is_issued() || agent_id.type_id().is_none())
             {
                 return Err(PublicProtocolError::new(
                     PublicErrorCode::ValidationError,
-                    "tool target agent ID must not be empty",
+                    "tool target agent ID must be a version 8 agent ID with an agent type tag",
                 ));
             }
         }
@@ -940,9 +1396,23 @@ fn validate_client_message(message: &PublicClientMessage) -> Result<(), PublicPr
                 }
             }
         }
-        PublicClientMessage::InputStreamItem { channel, .. }
-        | PublicClientMessage::InputStreamEnd { channel, .. }
-        | PublicClientMessage::StreamCancel { channel, .. } => validate_channel(*channel)?,
+        PublicClientMessage::InputStreamItem { channel, .. } => validate_channel(*channel)?,
+        PublicClientMessage::StreamEnd {
+            channel,
+            direction,
+            outcome,
+            ..
+        } => {
+            validate_channel(*channel)?;
+            let consumer = matches!(outcome, PublicStreamOutcome::ConsumerCancelled { .. });
+            if consumer != (*direction == PublicStreamDirection::Output) {
+                return Err(PublicProtocolError::new(
+                    PublicErrorCode::ProtocolError,
+                    "client input stream ends must be producer terminals; output stream ends must be consumer cancellations",
+                ));
+            }
+            validate_public_terminal(outcome)?;
+        }
     }
     Ok(())
 }
@@ -965,11 +1435,25 @@ fn validate_server_message(message: &PublicServerMessage) -> Result<(), PublicPr
     match message {
         PublicServerMessage::InvocationAccepted {
             attempt_id,
+            agent_id,
+            mappings,
+            session_token,
+            ..
+        }
+        | PublicServerMessage::InvocationReady {
+            attempt_id,
+            agent_id,
             mappings,
             session_token,
             ..
         } => {
             validate_uuid_v4(*attempt_id, "attempt ID")?;
+            if !agent_id.is_issued() {
+                return Err(PublicProtocolError::new(
+                    PublicErrorCode::MalformedMessage,
+                    "accepted agent ID must be a version 8 agent ID",
+                ));
+            }
             validate_token_text(session_token)?;
             validate_mappings(mappings)?;
         }
@@ -995,17 +1479,18 @@ fn validate_server_message(message: &PublicServerMessage) -> Result<(), PublicPr
             validate_token_text(cursor_token)?;
             validate_mappings(mappings)?;
         }
-        PublicServerMessage::OutputStreamEnd {
+        PublicServerMessage::StreamEnd {
             channel,
             cursor_token,
+            outcome,
             ..
         } => {
             validate_channel(*channel)?;
+            validate_public_terminal(outcome)?;
             if let Some(cursor) = cursor_token {
                 validate_token_text(cursor)?;
             }
         }
-        PublicServerMessage::StreamCancel { channel, .. } => validate_channel(*channel)?,
         PublicServerMessage::AttachmentRevoked { .. }
         | PublicServerMessage::InvocationFinished { .. } => {}
     }
@@ -1226,129 +1711,99 @@ fn valid_mime_byte(byte: u8) -> bool {
         )
 }
 
-fn validate_json_limits(value: &Value, depth: usize) -> Result<(), PublicProtocolError> {
+fn write_structural_json(
+    raw: &serde_json::value::RawValue,
+    output: &mut String,
+    depth: usize,
+) -> Result<(), PublicProtocolError> {
     if depth > MAX_JSON_DEPTH {
         return Err(PublicProtocolError::new(
             PublicErrorCode::ResourceExhausted,
             "JSON nesting exceeds 64 levels",
         ));
     }
-    match value {
-        Value::Array(values) => {
+    let invalid = |_| PublicProtocolError::new(PublicErrorCode::MalformedMessage, "invalid JSON");
+    let text = raw.get();
+    match text.as_bytes().first() {
+        Some(b'[') => {
+            let values: Vec<&serde_json::value::RawValue> =
+                serde_json::from_str(text).map_err(invalid)?;
             if values.len() > MAX_COLLECTION_SIZE {
                 return Err(PublicProtocolError::new(
                     PublicErrorCode::ResourceExhausted,
                     "JSON collection exceeds 100000 elements",
                 ));
             }
-            for value in values {
-                validate_json_limits(value, depth + 1)?;
+            output.push('[');
+            for (index, value) in values.into_iter().enumerate() {
+                if index > 0 {
+                    output.push(',');
+                }
+                write_structural_json(value, output, depth + 1)?;
             }
+            output.push(']');
         }
-        Value::Object(values) => {
+        Some(b'{') => {
+            let StrictRawJsonObject(values) = serde_json::from_str(text).map_err(invalid)?;
             if values.len() > MAX_COLLECTION_SIZE {
                 return Err(PublicProtocolError::new(
                     PublicErrorCode::ResourceExhausted,
                     "JSON object exceeds 100000 members",
                 ));
             }
-            for value in values.values() {
-                validate_json_limits(value, depth + 1)?;
+            output.push('{');
+            for (index, (name, value)) in values.into_iter().enumerate() {
+                if index > 0 {
+                    output.push(',');
+                }
+                output.push_str(&serde_json::to_string(&name).map_err(invalid)?);
+                output.push(':');
+                write_structural_json(value, output, depth + 1)?;
             }
+            output.push('}');
         }
-        _ => {}
+        Some(b'"') => {
+            let value: String = serde_json::from_str(text).map_err(invalid)?;
+            output.push_str(&serde_json::to_string(&value).map_err(invalid)?);
+        }
+        _ => output.push_str(text),
     }
     Ok(())
 }
 
-struct StrictJsonValue(Value);
+struct StrictRawJsonObject<'a>(BTreeMap<String, &'a serde_json::value::RawValue>);
 
-impl<'de> Deserialize<'de> for StrictJsonValue {
+impl<'de> Deserialize<'de> for StrictRawJsonObject<'de> {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: Deserializer<'de>,
     {
-        deserializer.deserialize_any(StrictJsonVisitor)
+        deserializer.deserialize_map(StrictRawJsonObjectVisitor)
     }
 }
 
-struct StrictJsonVisitor;
+struct StrictRawJsonObjectVisitor;
 
-impl<'de> Visitor<'de> for StrictJsonVisitor {
-    type Value = StrictJsonValue;
+impl<'de> Visitor<'de> for StrictRawJsonObjectVisitor {
+    type Value = StrictRawJsonObject<'de>;
 
     fn expecting(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("a JSON value without duplicate object members")
-    }
-
-    fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
-        Ok(StrictJsonValue(Value::Bool(value)))
-    }
-
-    fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
-        Ok(StrictJsonValue(Value::Number(Number::from(value))))
-    }
-
-    fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
-        Ok(StrictJsonValue(Value::Number(Number::from(value))))
-    }
-
-    fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E>
-    where
-        E: serde::de::Error,
-    {
-        Number::from_f64(value)
-            .map(Value::Number)
-            .map(StrictJsonValue)
-            .ok_or_else(|| E::custom("non-finite JSON number"))
-    }
-
-    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
-        Ok(StrictJsonValue(Value::String(value.to_string())))
-    }
-
-    fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
-        Ok(StrictJsonValue(Value::String(value)))
-    }
-
-    fn visit_none<E>(self) -> Result<Self::Value, E> {
-        Ok(StrictJsonValue(Value::Null))
-    }
-
-    fn visit_unit<E>(self) -> Result<Self::Value, E> {
-        Ok(StrictJsonValue(Value::Null))
-    }
-
-    fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        StrictJsonValue::deserialize(deserializer)
-    }
-
-    fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
-    where
-        A: SeqAccess<'de>,
-    {
-        let mut values = Vec::new();
-        while let Some(value) = sequence.next_element::<StrictJsonValue>()? {
-            values.push(value.0);
-        }
-        Ok(StrictJsonValue(Value::Array(values)))
+        formatter.write_str("a JSON object without duplicate members")
     }
 
     fn visit_map<A>(self, mut object: A) -> Result<Self::Value, A::Error>
     where
         A: MapAccess<'de>,
     {
-        let mut values = Map::new();
-        while let Some(key) = object.next_key::<String>()? {
-            let value = object.next_value::<StrictJsonValue>()?;
-            if values.insert(key, value.0).is_some() {
+        let mut values = BTreeMap::new();
+        while let Some((key, value)) =
+            object.next_entry::<String, &serde_json::value::RawValue>()?
+        {
+            if values.insert(key, value).is_some() {
                 return Err(serde::de::Error::custom("duplicate JSON object member"));
             }
         }
-        Ok(StrictJsonValue(Value::Object(values)))
+        Ok(StrictRawJsonObject(values))
     }
 }
 
@@ -1357,13 +1812,15 @@ mod tests {
     #[cfg(feature = "full")]
     use super::new_durable_stream_session_id;
     use super::{
-        BinaryMessageKind, MAX_WEBSOCKET_MESSAGE_SIZE, PublicByteStreamRole, PublicClientMessage,
-        PublicErrorCode, PublicInvocationResult, PublicNativeToolTarget, PublicServerMessage,
-        PublicTypedValue, decode_binary_message, decode_client_text, decode_server_text,
-        encode_text, validate_durable_stream_session_id, validate_message_size,
+        BinaryMessageKind, InvocationSelector, MAX_WEBSOCKET_MESSAGE_SIZE, PublicAgentTarget,
+        PublicByteStreamRole, PublicClientMessage, PublicErrorCode, PublicInvocationResult,
+        PublicNativeToolTarget, PublicServerMessage, PublicTypedValue, decode_binary_message,
+        decode_client_text, decode_server_text, encode_client_text, encode_text,
+        validate_durable_stream_session_id, validate_message_size,
     };
     use crate::schema::{SchemaGraph, SchemaType};
     use serde::Deserialize;
+    use serde_json::Value;
     use test_r::test;
 
     #[derive(Deserialize)]
@@ -1386,7 +1843,9 @@ mod tests {
         .unwrap();
         for vector in fixture.vectors {
             let encoded = match vector.direction.as_str() {
-                "client" => encode_text(&decode_client_text(vector.canonical.as_bytes()).unwrap()),
+                "client" => {
+                    encode_client_text(&decode_client_text(vector.canonical.as_bytes()).unwrap())
+                }
                 "server" => encode_text(&decode_server_text(vector.canonical.as_bytes()).unwrap()),
                 other => panic!("unexpected fixture direction {other}"),
             }
@@ -1395,15 +1854,201 @@ mod tests {
         }
     }
 
+    fn invocation_start_json(input: &str) -> String {
+        r#"{"attemptId":"11111111-1111-4111-8111-111111111111","config":[],"idempotencyKey":"raw-input","methodParameters":INPUT,"selector":{"agentType":"agent","application":"app","environment":"env","method":"run","target":{"constructorParameters":{},"kind":"key"}},"type":"invocationStart","version":1}"#
+            .replace("INPUT", input)
+    }
+
+    #[test]
+    fn client_method_json_retains_number_lexemes_without_changing_control_numbers() {
+        for input in [
+            "1e400",
+            "-1e999",
+            "1.00000000000000001",
+            "1",
+            "1.0",
+            "1e0",
+            "-0",
+            "-0.0",
+            "null",
+            r#"{"a":1e400,"b":[1.00000000000000001,-0.0]}"#,
+        ] {
+            let encoded = invocation_start_json(input);
+            let message = decode_client_text(encoded.as_bytes()).unwrap();
+            let PublicClientMessage::InvocationStart {
+                method_parameters, ..
+            } = &message
+            else {
+                panic!("expected invocation start");
+            };
+            assert_eq!(method_parameters.as_str(), input);
+            assert_eq!(encode_client_text(&message).unwrap(), encoded);
+            assert_eq!(
+                decode_client_text(encode_client_text(&message).unwrap().as_bytes()).unwrap(),
+                message
+            );
+            assert_eq!(
+                serde_json::from_reader::<_, PublicClientMessage>(std::io::Cursor::new(
+                    encoded.as_bytes()
+                ))
+                .unwrap(),
+                message
+            );
+            assert_eq!(
+                decode_client_text(serde_json::to_string(&message).unwrap().as_bytes()).unwrap(),
+                message
+            );
+        }
+        let control = PublicClientMessage::InputStreamItem {
+            channel: 1,
+            sequence: super::DecimalU64(0),
+            value: serde_json::json!(-0.0),
+            version: 1,
+        };
+        assert_eq!(
+            encode_client_text(&control).unwrap(),
+            r#"{"channel":1,"sequence":"0","type":"inputStreamItem","value":-0,"version":1}"#
+        );
+        let encoded = invocation_start_json("-0.0").replace(
+            r#""config":[]"#,
+            r#""config":[{"path":["x"],"value":-0.0}]"#,
+        );
+        assert!(
+            encode_client_text(&decode_client_text(encoded.as_bytes()).unwrap())
+                .unwrap()
+                .contains(r#""value":-0}"#)
+        );
+        for encoded in [
+            invocation_start_json("0").replace(r#""version":1"#, r#""version":1e400"#),
+            invocation_start_json("0").replace(
+                r#""config":[]"#,
+                r#""config":[{"path":["x"],"value":1e400}]"#,
+            ),
+            invocation_start_json("0").replace(
+                r#""constructorParameters":{}"#,
+                r#""constructorParameters":1e400"#,
+            ),
+            r#"{"channel":1,"sequence":"0","type":"inputStreamItem","value":1e400,"version":1}"#
+                .into(),
+        ] {
+            assert_eq!(
+                decode_client_text(encoded.as_bytes()).unwrap_err().code,
+                PublicErrorCode::MalformedMessage
+            );
+        }
+    }
+
+    #[test]
+    fn raw_client_method_input_preserves_structural_and_envelope_limits() {
+        let input_at_depth_limit = format!("{}0{}", "[".repeat(63), "]".repeat(63));
+        assert!(
+            decode_client_text(invocation_start_json(&input_at_depth_limit).as_bytes()).is_ok()
+        );
+        let too_deep = format!("[{input_at_depth_limit}]");
+        assert_eq!(
+            decode_client_text(invocation_start_json(&too_deep).as_bytes())
+                .unwrap_err()
+                .code,
+            PublicErrorCode::ResourceExhausted
+        );
+        for input in [r#"{"a":1,"\u0061":2}"#, r#"{"x":{"a":1,"a":2}}"#] {
+            assert_eq!(
+                decode_client_text(invocation_start_json(input).as_bytes())
+                    .unwrap_err()
+                    .code,
+                PublicErrorCode::MalformedMessage
+            );
+        }
+        for duplicate in [
+            invocation_start_json("0").replace(r#""version":1"#, r#""version":1,"\u0076ersion":1"#),
+            invocation_start_json("0").replace(
+                r#""config":[]"#,
+                r#""config":[{"path":["x"],"value":{"a":1,"\u0061":2}}]"#,
+            ),
+        ] {
+            assert_eq!(
+                decode_client_text(duplicate.as_bytes()).unwrap_err().code,
+                PublicErrorCode::MalformedMessage
+            );
+        }
+        let missing = invocation_start_json("null").replace(r#""methodParameters":null,"#, "");
+        assert_eq!(
+            decode_client_text(missing.as_bytes()).unwrap_err().code,
+            PublicErrorCode::MalformedMessage
+        );
+        let oversized_input = format!("\"{}\"", "x".repeat(super::MAX_LOGICAL_VALUE_SIZE - 1));
+        assert_eq!(
+            decode_client_text(invocation_start_json(&oversized_input).as_bytes())
+                .unwrap_err()
+                .code,
+            PublicErrorCode::ResourceExhausted
+        );
+        let at_limit = format!("\"{}\"", "x".repeat(super::MAX_LOGICAL_VALUE_SIZE - 2));
+        let mut message = decode_client_text(invocation_start_json(&at_limit).as_bytes()).unwrap();
+        assert!(encode_client_text(&message).is_ok());
+        if let PublicClientMessage::InvocationStart { config, .. } = &mut message {
+            config.push(super::PublicConfigEntry {
+                path: vec!["x".into()],
+                value: Value::String("x".repeat(super::MAX_LOGICAL_VALUE_SIZE)),
+            });
+        }
+        assert_eq!(
+            encode_client_text(&message).unwrap_err().code,
+            PublicErrorCode::ResourceExhausted
+        );
+        let at_collection_limit = format!("[{}]", vec!["0"; super::MAX_COLLECTION_SIZE].join(","));
+        assert!(decode_client_text(invocation_start_json(&at_collection_limit).as_bytes()).is_ok());
+        let too_many = at_collection_limit.replacen('[', "[0,", 1);
+        assert_eq!(
+            decode_client_text(invocation_start_json(&too_many).as_bytes())
+                .unwrap_err()
+                .code,
+            PublicErrorCode::ResourceExhausted
+        );
+    }
+
+    #[test]
+    fn accepted_message_requires_an_issued_agent_id_of_any_tag() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../golem-client/tests/fixtures/stream-session-v1/json-messages.json"
+        )))
+        .unwrap();
+        let canonical = fixture["vectors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|vector| vector["name"] == "invocation-accepted")
+            .unwrap()["canonical"]
+            .as_str()
+            .unwrap();
+        let with_agent_id = |agent_id: &str| {
+            let mut message: serde_json::Value = serde_json::from_str(canonical).unwrap();
+            message["agentId"] = serde_json::Value::String(agent_id.to_string());
+            decode_server_text(&serde_json::to_vec(&message).unwrap())
+        };
+        assert!(with_agent_id("00000000-0000-8000-8000-000000000004").is_ok());
+        for not_issued in [
+            "00000007-0000-4000-8000-000000000004",
+            "00000007-0000-8000-c000-000000000004",
+        ] {
+            assert_eq!(
+                with_agent_id(not_issued).unwrap_err().code,
+                PublicErrorCode::MalformedMessage,
+                "{not_issued}"
+            );
+        }
+    }
+
     #[test]
     fn strict_json_rejects_duplicate_and_unknown_fields() {
-        let duplicate = br#"{"channel":1,"sequence":"0","type":"inputStreamEnd","type":"streamCancel","version":1}"#;
+        let duplicate = br#"{"channel":1,"direction":"input","outcome":{"kind":"finished"},"sequence":"0","type":"stream-end","type":"stream-end","version":1}"#;
         assert_eq!(
             decode_client_text(duplicate).unwrap_err().code,
             PublicErrorCode::MalformedMessage
         );
         let unknown =
-            br#"{"channel":1,"extra":true,"sequence":"0","type":"inputStreamEnd","version":1}"#;
+            br#"{"channel":1,"direction":"input","extra":true,"outcome":{"kind":"finished"},"sequence":"0","type":"stream-end","version":1}"#;
         assert_eq!(
             decode_client_text(unknown).unwrap_err().code,
             PublicErrorCode::MalformedMessage
@@ -1418,7 +2063,7 @@ mod tests {
 
     #[test]
     fn unsupported_version_is_distinct() {
-        let bytes = br#"{"channel":1,"sequence":"0","type":"inputStreamEnd","version":2}"#;
+        let bytes = br#"{"channel":1,"direction":"input","outcome":{"kind":"finished"},"sequence":"0","type":"stream-end","version":2}"#;
         assert_eq!(
             decode_client_text(bytes).unwrap_err().code,
             PublicErrorCode::UnsupportedVersion
@@ -1467,10 +2112,11 @@ mod tests {
 
     #[test]
     fn public_message_enums_are_directional() {
-        let client = br#"{"channel":1,"sequence":"0","type":"inputStreamEnd","version":1}"#;
+        let client =
+            br#"{"channel":1,"value":17,"sequence":"0","type":"inputStreamItem","version":1}"#;
         assert!(matches!(
             decode_client_text(client).unwrap(),
-            PublicClientMessage::InputStreamEnd { .. }
+            PublicClientMessage::InputStreamItem { .. }
         ));
         assert!(decode_server_text(client).is_err());
 
@@ -1483,6 +2129,128 @@ mod tests {
     }
 
     #[test]
+    fn stream_end_json_enforces_direction_and_outcome_without_an_author() {
+        for direction in ["input", "output"] {
+            for (outcome, consumer) in [
+                (serde_json::json!({"kind":"finished"}), false),
+                (
+                    serde_json::json!({"kind":"failed", "error":{"kind":"interrupted", "message":"source unavailable"}}),
+                    false,
+                ),
+                (
+                    serde_json::json!({"kind":"consumer-cancelled", "details":null}),
+                    true,
+                ),
+            ] {
+                let value = serde_json::json!({
+                    "channel":1, "direction":direction, "sequence":"0", "outcome":outcome,
+                    "type":"stream-end", "version":1,
+                });
+                let text = serde_json::to_vec(&value).unwrap();
+                assert_eq!(
+                    decode_client_text(&text).is_ok(),
+                    consumer == (direction == "output")
+                );
+                assert!(decode_server_text(&text).is_ok());
+            }
+        }
+        for outcome in [
+            serde_json::json!({"kind":"unknown"}),
+            serde_json::json!({"kind":"failed", "error":{"kind":"unknown"}}),
+        ] {
+            let value = serde_json::json!({
+                "channel":1, "direction":"input", "sequence":"0", "outcome":outcome,
+                "type":"stream-end", "version":1,
+            });
+            assert!(decode_client_text(&serde_json::to_vec(&value).unwrap()).is_err());
+        }
+    }
+
+    fn terminal_values() -> Vec<crate::model::durable_stream::StreamTerminal> {
+        use crate::model::durable_stream::{StreamError, StreamTerminal};
+        use crate::schema::IntoTypedSchemaValue;
+        vec![
+            StreamTerminal::Finished,
+            StreamTerminal::Failed(StreamError::Failed(Box::new(
+                42u64.into_typed_schema_value().unwrap(),
+            ))),
+            StreamTerminal::Failed(StreamError::Trapped("trap".into())),
+            StreamTerminal::Failed(StreamError::Cancelled),
+            StreamTerminal::Failed(StreamError::Abandoned),
+            StreamTerminal::Failed(StreamError::Interrupted("source unavailable".into())),
+            StreamTerminal::Failed(StreamError::ResourceExhausted("quota".into())),
+            StreamTerminal::ConsumerCancelled { details: None },
+            StreamTerminal::ConsumerCancelled {
+                details: Some("reader dropped".into()),
+            },
+        ]
+    }
+
+    #[test]
+    fn typed_stream_terminal_public_round_trips_use_canonical_schema_values() {
+        use super::{
+            DecimalU64, INVOCATION_SESSION_VERSION, PublicStreamDirection, PublicStreamOutcome,
+        };
+        use crate::model::durable_stream::StreamTerminal;
+        for terminal in terminal_values() {
+            let public = PublicStreamOutcome::try_from(terminal.clone()).unwrap();
+            let json = serde_json::to_vec(&public).unwrap();
+            let decoded: PublicStreamOutcome = serde_json::from_slice(&json).unwrap();
+            assert_eq!(StreamTerminal::try_from(decoded).unwrap(), terminal);
+            for direction in [PublicStreamDirection::Input, PublicStreamDirection::Output] {
+                let message = PublicServerMessage::StreamEnd {
+                    channel: 7,
+                    direction,
+                    cursor_token: None,
+                    outcome: public.clone(),
+                    sequence: DecimalU64(13),
+                    version: INVOCATION_SESSION_VERSION,
+                };
+                let json = encode_text(&message).unwrap();
+                assert_eq!(decode_server_text(json.as_bytes()).unwrap(), message);
+            }
+        }
+        use crate::schema::IntoTypedSchemaValue;
+        let mut typed =
+            PublicTypedValue::try_from(42u64.into_typed_schema_value().unwrap()).unwrap();
+        typed.value = serde_json::Value::Null;
+        let value = serde_json::json!({
+            "channel":1, "direction":"input", "sequence":"0",
+            "outcome":{"kind":"failed", "error":{"kind":"failed", "value":typed}},
+            "type":"stream-end", "version":1,
+        });
+        assert_eq!(
+            decode_client_text(&serde_json::to_vec(&value).unwrap())
+                .unwrap_err()
+                .code,
+            PublicErrorCode::ValidationError
+        );
+    }
+
+    #[cfg(feature = "full")]
+    #[test]
+    fn typed_stream_terminal_proto_round_trips_and_authors() {
+        use crate::model::durable_stream::{StreamTerminal, StreamTerminalAuthor};
+        use golem_api_grpc::proto::golem::worker as proto;
+        for terminal in terminal_values() {
+            let wire = proto::StreamTerminal::try_from(terminal.clone()).unwrap();
+            assert_eq!(StreamTerminal::try_from(wire).unwrap(), terminal);
+        }
+        assert!(StreamTerminal::try_from(proto::StreamTerminal::default()).is_err());
+        for author in [
+            StreamTerminalAuthor::Guest,
+            StreamTerminalAuthor::Host,
+            StreamTerminalAuthor::Protocol,
+        ] {
+            assert_eq!(
+                StreamTerminalAuthor::try_from(proto::StreamTerminalAuthor::from(author)).unwrap(),
+                author
+            );
+        }
+        assert!(StreamTerminalAuthor::try_from(proto::StreamTerminalAuthor::Unspecified).is_err());
+    }
+
+    #[test]
     fn server_input_ack_rejects_reserved_zero_channel() {
         let input = br#"{"channel":0,"highestContiguousSequence":"0","mappings":[],"terminal":false,"type":"inputStreamAck","version":1}"#;
         let error = decode_server_text(input).expect_err("channel zero must remain reserved");
@@ -1490,8 +2258,49 @@ mod tests {
     }
 
     #[test]
+    fn session_selectors_require_an_explicit_key_or_id_target() {
+        let id = "00000007-0000-8000-8000-000000000001";
+        let selector = serde_json::json!({
+            "agentType": "agent", "application": "app", "environment": "env", "method": "run",
+            "target": {"kind": "key", "constructorParameters": id}
+        });
+        let key: InvocationSelector = serde_json::from_value(selector.clone()).unwrap();
+        assert_eq!(
+            key.target,
+            PublicAgentTarget::Key {
+                constructor_parameters: Value::String(id.into())
+            }
+        );
+        let mut by_id = selector.clone();
+        by_id["target"] = serde_json::json!({"kind": "id", "agentId": id});
+        let parsed: InvocationSelector = serde_json::from_value(by_id.clone()).unwrap();
+        assert_eq!(
+            parsed.target,
+            PublicAgentTarget::Id {
+                agent_id: id.parse().unwrap(),
+                expected_fingerprint: None
+            }
+        );
+        assert_eq!(serde_json::to_value(parsed).unwrap(), by_id);
+        for invalid in [
+            serde_json::json!({"kind": "id", "agentId": id, "constructorParameters": {}}),
+            serde_json::json!({"kind": "key", "constructorParameters": {}, "agentId": id}),
+            serde_json::json!({"kind": "id", "agentId": "not-an-id"}),
+            serde_json::json!({"kind": "key"}),
+        ] {
+            let mut invalid_selector = selector.clone();
+            invalid_selector["target"] = invalid;
+            assert!(serde_json::from_value::<InvocationSelector>(invalid_selector).is_err());
+        }
+        let mut legacy = selector;
+        legacy.as_object_mut().unwrap().remove("target");
+        legacy["constructorParameters"] = serde_json::json!({});
+        assert!(serde_json::from_value::<InvocationSelector>(legacy).is_err());
+    }
+
+    #[test]
     fn client_attempt_ids_must_be_uuid_v4() {
-        let input = br#"{"attemptId":"00000000-0000-0000-0000-000000000000","config":[],"idempotencyKey":"key","methodParameters":{},"selector":{"agentType":"agent","application":"app","constructorParameters":{},"environment":"env","method":"run"},"type":"invocationStart","version":1}"#;
+        let input = br#"{"attemptId":"00000000-0000-0000-0000-000000000000","config":[],"idempotencyKey":"key","methodParameters":{},"selector":{"agentType":"agent","application":"app","target":{"kind":"key","constructorParameters":{}},"environment":"env","method":"run"},"type":"invocationStart","version":1}"#;
 
         assert!(
             decode_client_text(input).is_err(),
@@ -1501,7 +2310,7 @@ mod tests {
 
     #[test]
     fn client_attempt_ids_must_use_the_rfc4122_variant() {
-        let input = br#"{"attemptId":"00000000-0000-4000-0000-000000000000","config":[],"idempotencyKey":"key","methodParameters":{},"selector":{"agentType":"agent","application":"app","constructorParameters":{},"environment":"env","method":"run"},"type":"invocationStart","version":1}"#;
+        let input = br#"{"attemptId":"00000000-0000-4000-0000-000000000000","config":[],"idempotencyKey":"key","methodParameters":{},"selector":{"agentType":"agent","application":"app","target":{"kind":"key","constructorParameters":{}},"environment":"env","method":"run"},"type":"invocationStart","version":1}"#;
 
         assert!(
             decode_client_text(input).is_err(),
@@ -1604,6 +2413,7 @@ mod tests {
             input_high_water: Some(PublicInputHighWater {
                 sequence: DecimalU64(0),
                 terminal: false,
+                outcome: None,
             }),
             provisional_ref: None,
             stream_token: "third".to_string(),

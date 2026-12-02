@@ -15,7 +15,7 @@
 use crate::Tracing;
 use golem_common::model::oplog::{OplogIndex, PublicOplogEntry};
 use golem_common::schema::SchemaValue;
-use golem_common::{agent_id, data_value};
+use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::TestDsl;
 use golem_worker_executor_test_utils::{
     LastUniqueId, PrecompiledComponent, TestContext, WorkerExecutorTestDependencies, start,
@@ -46,7 +46,7 @@ async fn set_retry_policy_is_persisted_to_oplog(
         .component_dep(&context.default_environment_id, host_api_tests)
         .store()
         .await?;
-    let parsed_agent_id = agent_id!("GolemHostApi", "set-retry-oplog");
+    let parsed_agent_id = agent_key!("GolemHostApi", "set-retry-oplog");
     let agent_id = executor
         .start_agent(&component.id, parsed_agent_id.clone())
         .await?;
@@ -72,10 +72,28 @@ async fn set_retry_policy_is_persisted_to_oplog(
     assert!(has_it);
 
     let oplog = executor.get_oplog(&agent_id, OplogIndex::INITIAL).await?;
-    let has_set = oplog
+    let (set_index, set) = oplog
         .iter()
-        .any(|e| matches!(&e.entry, PublicOplogEntry::SetRetryPolicy(_)));
-    assert!(has_set, "Expected SetRetryPolicy oplog entry");
+        .find_map(|e| match &e.entry {
+            PublicOplogEntry::SetRetryPolicy(set) => Some((e.oplog_index, set)),
+            _ => None,
+        })
+        .expect("Expected SetRetryPolicy oplog entry");
+    // The change names the guest call that made it, under the invocation that called
+    // `set_simple_count_retry_policy`.
+    let calling_invocation = oplog
+        .iter()
+        .filter(|e| {
+            e.oplog_index < set_index
+                && matches!(&e.entry, PublicOplogEntry::AgentInvocationStarted(_))
+        })
+        .map(|e| e.oplog_index)
+        .next_back();
+    assert_eq!(
+        set.invocation_id.map(|id| id.anchor),
+        calling_invocation,
+        "SetRetryPolicy must record the invocation id of its guest call"
+    );
 
     let result = executor
         .invoke_and_await_agent(
@@ -109,7 +127,7 @@ async fn remove_retry_policy_is_persisted_to_oplog(
         .component_dep(&context.default_environment_id, host_api_tests)
         .store()
         .await?;
-    let parsed_agent_id = agent_id!("GolemHostApi", "remove-retry-oplog");
+    let parsed_agent_id = agent_key!("GolemHostApi", "remove-retry-oplog");
     let agent_id = executor
         .start_agent(&component.id, parsed_agent_id.clone())
         .await?;
@@ -180,7 +198,7 @@ async fn retry_policy_survives_restart(
         .component_dep(&context.default_environment_id, host_api_tests)
         .store()
         .await?;
-    let parsed_agent_id = agent_id!("GolemHostApi", "restart-retry");
+    let parsed_agent_id = agent_key!("GolemHostApi", "restart-retry");
 
     let agent_id = executor
         .start_agent(&component.id, parsed_agent_id.clone())
@@ -270,7 +288,7 @@ async fn get_missing_retry_policy_returns_false(
         .component_dep(&context.default_environment_id, host_api_tests)
         .store()
         .await?;
-    let parsed_agent_id = agent_id!("GolemHostApi", "missing-retry");
+    let parsed_agent_id = agent_key!("GolemHostApi", "missing-retry");
     let agent_id = executor
         .start_agent(&component.id, parsed_agent_id.clone())
         .await?;
@@ -306,7 +324,7 @@ async fn list_retry_policy_names_returns_all(
         .component_dep(&context.default_environment_id, host_api_tests)
         .store()
         .await?;
-    let parsed_agent_id = agent_id!("GolemHostApi", "list-retry-names");
+    let parsed_agent_id = agent_key!("GolemHostApi", "list-retry-names");
     let agent_id = executor
         .start_agent(&component.id, parsed_agent_id.clone())
         .await?;
@@ -379,7 +397,7 @@ async fn golem_rust_set_retry_policy(
         .store()
         .await?;
 
-    let agent_id = agent_id!("GolemHostApi", "set-retry-policy-1");
+    let agent_id = agent_key!("GolemHostApi", "set-retry-policy-1");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
@@ -463,7 +481,7 @@ async fn guest_and_explicit_host_traps_after_an_effect_are_permanent(
         .store()
         .await?;
     for (expected_effects, via_host) in [(1, false), (2, true)] {
-        let parsed_agent_id = agent_id!("GolemHostApi", format!("trap-after-effect-{via_host}"));
+        let parsed_agent_id = agent_key!("GolemHostApi", format!("trap-after-effect-{via_host}"));
         let worker_id = executor
             .start_agent(&component.id, parsed_agent_id.clone())
             .await?;
@@ -511,7 +529,7 @@ async fn guest_and_explicit_host_traps_after_an_effect_are_permanent(
         assert!(
             oplog
                 .iter()
-                .all(|entry| !matches!(entry.entry, PublicOplogEntry::Jump(_)))
+                .all(|entry| !matches!(entry.entry, PublicOplogEntry::Revert(_)))
         );
         assert_eq!(
             effects.load(Ordering::SeqCst),

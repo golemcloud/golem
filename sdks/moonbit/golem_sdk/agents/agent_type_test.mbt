@@ -3,8 +3,8 @@
 //     shared, deduplicated def pool,
 //   * each schema root is installed as a `type-node-index` into that pool
 //     (`NamedField.schema`, `OutputSchema::Single`, config `value_type`),
-//   * auto-injected parameters encode as an empty-record placeholder and carry
-//     the `AutoInjected` field source,
+//   * every input parameter is user-supplied (the invocation context is injected
+//     by the SDK and is not part of the input schema),
 //   * `schema.root` is a structural placeholder, not a semantic root.
 
 ///|
@@ -48,10 +48,7 @@ fn sample_agent_type() -> @common.AgentType raise {
       name: None,
       description: "ctor",
       prompt_hint: None,
-      input: [
-        { name: "foo", source: UserSupplied(foo_graph()), },
-        { name: "principal", source: AutoInjected(PRINCIPAL), },
-      ],
+      input: [{ name: "foo", source: UserSupplied(foo_graph()), }],
     },
     methods: [
       {
@@ -69,6 +66,7 @@ fn sample_agent_type() -> @common.AgentType raise {
     http_mount: None,
     snapshotting: Disabled,
     config: [{ source: LOCAL, path: ["a", "b"], value_type: foo_graph(), }],
+    a2a: None,
   }
   def.to_agent_type()
 }
@@ -91,7 +89,7 @@ test "merged def pool deduplicates shared types by id" {
 test "constructor input installs type-node-indices and field sources" {
   let at = sample_agent_type()
   let @common.InputSchema::Parameters(fields) = at.constructor_.input_schema
-  debug_inspect(fields.length(), content="2")
+  debug_inspect(fields.length(), content="1")
   debug_inspect(
     fields[0].name,
     content=(
@@ -99,15 +97,7 @@ test "constructor input installs type-node-indices and field sources" {
     ),
   )
   debug_inspect(fields[0].source, content="UserSupplied")
-  debug_inspect(
-    fields[1].name,
-    content=(
-      #|"principal"
-    ),
-  )
-  debug_inspect(fields[1].source, content="AutoInjected(PRINCIPAL)")
   // Distinct roots get distinct indices into the shared pool.
-  debug_inspect(fields[0].schema != fields[1].schema, content="true")
 }
 
 ///|
@@ -120,11 +110,6 @@ test "all installed indices point into the single shared pool" {
   for f in fields {
     assert_true(in_range(f.schema))
   }
-  // The auto-injected parameter encodes an empty-record placeholder node.
-  debug_inspect(
-    at.schema.type_nodes[fields[1].schema].body,
-    content="RecordType([])",
-  )
   // The graph's own root is a structural empty-record sentinel (not a semantic root).
   assert_true(in_range(at.schema.root))
   debug_inspect(
@@ -180,6 +165,7 @@ test "unit method output encodes as OutputSchema::Unit" {
     http_mount: None,
     snapshotting: Disabled,
     config: [],
+    a2a: None,
   }
   let at = def.to_agent_type()
   debug_inspect(at.methods[0].output_schema, content="Unit")
@@ -188,11 +174,11 @@ test "unit method output encodes as OutputSchema::Unit" {
 ///|
 test "router metadata is preserved exactly" {
   let mount : @common.HttpMountDetails = {
-    path_prefix: [Literal("router")],
+    path_prefix: [Segment(Literal("router"))],
     auth_details: None,
     phantom_agent: true,
     cors_options: { allowed_patterns: ["first", "second"], },
-    webhook_suffix: [Literal("events")],
+    webhook_suffix: [Segment(Literal("events"))],
     static_bindings: [
       Exact({ public_path: ["a", "b"], file_path: "/static/a.txt", }),
       Subtree({ public_prefix: ["assets"], filesystem_root: "/srv/assets", }),
@@ -203,7 +189,8 @@ test "router metadata is preserved exactly" {
     ],
     file_response_headers: [],
     openapi_provider_method: Some("provider text"),
-    phantom_id_binding: None,
+    agent_id_binding: None,
+    create_route: None,
   }
   let def : AgentTypeDef = {
     type_name: "Router",
@@ -224,15 +211,17 @@ test "router metadata is preserved exactly" {
             auth_details: None,
             cors_options: { allowed_patterns: [], },
             durable_streams: None,
+            mode: None,
           },
           {
-            http_method: Custom("ANY"),
+            http_method: Method(Custom("ANY")),
             path_suffix: [],
             header_vars: [],
             query_vars: [],
             auth_details: None,
             cors_options: { allowed_patterns: [], },
             durable_streams: None,
+            mode: None,
           },
         ],
         prompt_hint: None,
@@ -246,12 +235,37 @@ test "router metadata is preserved exactly" {
     http_mount: Some(mount),
     snapshotting: Disabled,
     config: [],
+    a2a: None,
   }
   let agent_type = def.to_agent_type()
   assert_eq(agent_type.kind, HTTP_ROUTER)
   assert_eq(agent_type.http_mount, Some(mount))
   assert_eq(agent_type.methods[0].http_endpoint[0].http_method, Any)
-  assert_eq(agent_type.methods[0].http_endpoint[1].http_method, Custom("ANY"))
+  assert_eq(
+    agent_type.methods[0].http_endpoint[1].http_method,
+    Method(Custom("ANY")),
+  )
+  for
+    binding in [
+      @common.AgentIdBinding::Path({ name: "id", }),
+      @common.AgentIdBinding::Query({ name: "id", }),
+    ] {
+    let selected = {
+      ..mount,
+      phantom_agent: false,
+      agent_id_binding: Some(binding),
+      create_route: Some([Segment(Literal("new")), SystemVariable(AGENT_TYPE)]),
+      static_bindings: [],
+      openapi_provider_method: None,
+    }
+    let selected_def = {
+      ..def,
+      kind: REGULAR,
+      methods: [],
+      http_mount: Some(selected),
+    }
+    assert_eq(selected_def.to_agent_type().http_mount, Some(selected))
+  }
 }
 
 ///|
@@ -291,6 +305,7 @@ test "conflicting same-id definitions are rejected" {
     http_mount: None,
     snapshotting: Disabled,
     config: [],
+    a2a: None,
   }
   let raised = try {
     let _ = def.to_agent_type()

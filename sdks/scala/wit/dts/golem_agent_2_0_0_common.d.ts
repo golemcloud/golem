@@ -1,4 +1,5 @@
 declare module 'golem:agent/common@2.0.0' {
+  import * as golemCore200Http from 'golem:core/http@2.0.0';
   import * as golemCore200Types from 'golem:core/types@2.0.0';
   import * as wasiClocks030Types from 'wasi:clocks/types@0.3.0';
   export type SchemaGraph = golemCore200Types.SchemaGraph;
@@ -7,18 +8,45 @@ declare module 'golem:agent/common@2.0.0' {
   export type MetadataEnvelope = golemCore200Types.MetadataEnvelope;
   export type AgentId = golemCore200Types.AgentId;
   export type AccountId = golemCore200Types.AccountId;
-  export type ComponentId = golemCore200Types.ComponentId;
+  export type EnvironmentId = golemCore200Types.EnvironmentId;
+  export type Uuid = golemCore200Types.Uuid;
+  export type Datetime = golemCore200Types.Datetime;
+  export type HttpRouteMode = golemCore200Http.HttpRouteMode;
+  export type DurableStreamRouteOptions = golemCore200Http.DurableStreamRouteOptions;
+  export type ConcreteHttpMethod = golemCore200Http.HttpMethod;
+  export type NeutralPathSegment = golemCore200Http.PathSegment;
+  export type HeaderVariable = golemCore200Http.HeaderVariable;
+  export type QueryVariable = golemCore200Http.QueryVariable;
+  export type FileMapping = golemCore200Http.FileMapping;
+  export type FileResponseHeader = golemCore200Http.FileResponseHeader;
   export type Duration = wasiClocks030Types.Duration;
   export type AgentMode = "durable" | "ephemeral";
+  /**
+   * One skill listed on the agent type's A2A Agent Card.
+   */
+  export type A2aSkill = {
+    id: string;
+    name: string;
+    description?: string;
+    tags: string[];
+    examples: string[];
+  };
+  /**
+   * The A2A handler declaration of an agent type.
+   */
+  export type A2aDetails = {
+    /** Name of the method that handles A2A messages. */
+    handler: string;
+    /** Media types the handler accepts. Empty when not declared. */
+    accepts: string[];
+    /** Media types the handler produces. Empty when not declared. */
+    produces: string[];
+    skills: A2aSkill[];
+  };
   export type AgentTypeKind = "regular" | "http-router";
-  export type AutoInjectedKind = "principal";
   export type FieldSource =
   {
     tag: 'user-supplied'
-  } |
-  {
-    tag: 'auto-injected'
-    val: AutoInjectedKind
   };
   export type NamedField = {
     name: string;
@@ -60,134 +88,39 @@ declare module 'golem:agent/common@2.0.0' {
   };
   export type ReadOnlyConfig = {
     cachePolicy: CachePolicy;
-    usesPrincipal: boolean;
   };
-  export type PhantomIdBindingDetails = {
+  export type AgentIdBindingDetails = {
     name: string;
-    optional: boolean;
   };
-  export type PhantomIdBinding =
+  export type AgentIdBinding =
   {
     tag: 'path'
-    val: PhantomIdBindingDetails
+    val: AgentIdBindingDetails
   } |
   {
     tag: 'query'
-    val: PhantomIdBindingDetails
-  };
-  export type FileResponseHeader = {
-    name: string;
-    value: string;
-  };
-  export type ExactFileMapping = {
-    publicPath: string[];
-    filePath: string;
-  };
-  export type SubtreeFileMapping = {
-    publicPrefix: string[];
-    filesystemRoot: string;
-  };
-  export type FileMapping =
-  {
-    tag: 'exact'
-    val: ExactFileMapping
-  } |
-  {
-    tag: 'subtree'
-    val: SubtreeFileMapping
+    val: AgentIdBindingDetails
   };
   export type CorsOptions = {
     allowedPatterns: string[];
   };
-  export type DurableStreamSlotSource =
-  {
-    tag: 'input'
-    val: string
-  } |
-  {
-    tag: 'output'
-    val: string
-  };
-  export type DurableStreamSlotOptions = {
-    source: DurableStreamSlotSource;
-    name?: string;
-    contentType?: string;
-  };
-  export type DurableStreamRouteLoadOptions = {
-    maxConcurrentReadersPerStream?: number;
-    maxAppendRequestsPerSecondPerStream?: number;
-  };
-  export type DurableStreamRouteOptions = {
-    slots: DurableStreamSlotOptions[];
-    allowExternalWrites?: boolean;
-    allowStreamDelete?: boolean;
-    allowInvocationDelete?: boolean;
-    load?: DurableStreamRouteLoadOptions;
-  };
   export type HttpMethod =
   {
-    tag: 'get'
-  } |
-  {
-    tag: 'head'
-  } |
-  {
-    tag: 'post'
-  } |
-  {
-    tag: 'put'
-  } |
-  {
-    tag: 'delete'
-  } |
-  {
-    tag: 'connect'
-  } |
-  {
-    tag: 'options'
-  } |
-  {
-    tag: 'trace'
-  } |
-  {
-    tag: 'patch'
-  } |
-  {
-    tag: 'custom'
-    val: string
+    tag: 'method'
+    val: ConcreteHttpMethod
   } |
   {
     tag: 'any'
   };
   export type SystemVariable = "agent-type" | "agent-version";
-  export type PathVariable = {
-    variableName: string;
-  };
   export type PathSegment =
   {
-    tag: 'literal'
-    val: string
+    tag: 'segment'
+    val: NeutralPathSegment
   } |
   {
     tag: 'system-variable'
     val: SystemVariable
-  } |
-  {
-    tag: 'path-variable'
-    val: PathVariable
-  } |
-  /** only allowed as the last segment */
-  {
-    tag: 'remaining-path-variable'
-    val: PathVariable
-  };
-  export type HeaderVariable = {
-    headerName: string;
-    variableName: string;
-  };
-  export type QueryVariable = {
-    queryParamName: string;
-    variableName: string;
   };
   export type AuthDetails = {
     required: boolean;
@@ -196,7 +129,8 @@ declare module 'golem:agent/common@2.0.0' {
     pathPrefix: PathSegment[];
     authDetails?: AuthDetails;
     phantomAgent: boolean;
-    phantomIdBinding?: PhantomIdBinding;
+    agentIdBinding?: AgentIdBinding;
+    createRoute?: PathSegment[];
     corsOptions: CorsOptions;
     webhookSuffix: PathSegment[];
     staticBindings: FileMapping[];
@@ -213,6 +147,7 @@ declare module 'golem:agent/common@2.0.0' {
     queryVars: QueryVariable[];
     authDetails?: AuthDetails;
     corsOptions: CorsOptions;
+    mode?: HttpRouteMode;
     durableStreams?: DurableStreamRouteOptions;
   };
   export type AgentMethod = {
@@ -224,39 +159,90 @@ declare module 'golem:agent/common@2.0.0' {
     outputSchema: OutputSchema;
     readOnly?: ReadOnlyConfig;
   };
-  export type OidcPrincipal = {
-    sub: string;
+  /**
+   * The (issuer, subject) pair of one principal. A reference is data: holding one grants
+   * nothing. Two references name the same principal exactly when both strings are equal,
+   * byte for byte.
+   */
+  export type PrincipalRef = {
     issuer: string;
-    email?: string;
-    name?: string;
-    emailVerified?: boolean;
-    givenName?: string;
-    familyName?: string;
-    picture?: string;
-    preferredUsername?: string;
+    subject: string;
+  };
+  /**
+   * A user, authenticated by a sign-in provider: the provider's pair.
+   */
+  export type UserPrincipal = {
+    pair: PrincipalRef;
+    /** The verified claims, as the JSON object that Golem received. */
     claims: string;
+    authenticatedAt: Datetime;
   };
-  export type AgentPrincipal = {
-    agentId: AgentId;
-  };
-  export type GolemUserPrincipal = {
+  export type AccountAuthentication = "api-token" | "bootstrap-token" | "sign-in";
+  /**
+   * An account: (Golem issuer, "account:<account-id>").
+   */
+  export type AccountPrincipal = {
+    pair: PrincipalRef;
     accountId: AccountId;
+    authentication: AccountAuthentication;
   };
+  /**
+   * An agent: (Golem issuer, "agent:<agent-id>/<fingerprint>").
+   */
+  export type AgentPrincipal = {
+    pair: PrincipalRef;
+    agentId: AgentId;
+    agentType: string;
+    environmentId: EnvironmentId;
+  };
+  /**
+   * A tool: (Golem issuer, "tool:<environment-id>/<tool-name>").
+   */
+  export type ToolPrincipal = {
+    pair: PrincipalRef;
+    environmentId: EnvironmentId;
+    toolName: string;
+  };
+  /**
+   * One identity, as Golem verified it. Every kind except anonymous has a pair.
+   */
   export type Principal =
   {
-    tag: 'oidc'
-    val: OidcPrincipal
+    tag: 'user'
+    val: UserPrincipal
+  } |
+  {
+    tag: 'account'
+    val: AccountPrincipal
   } |
   {
     tag: 'agent'
     val: AgentPrincipal
   } |
   {
-    tag: 'golem-user'
-    val: GolemUserPrincipal
+    tag: 'tool'
+    val: ToolPrincipal
   } |
   {
     tag: 'anonymous'
+  };
+  /**
+   * A token that the request presented, and the reference of its maker. It never holds the
+   * token's value.
+   */
+  export type TokenProvenance = {
+    id: Uuid;
+    maker?: PrincipalRef;
+  };
+  /**
+   * The principals that caused an invocation, and the tokens presented at the entry point.
+   */
+  export type Caller = {
+    /** The principal at the root of the call tree. */
+    original: Principal;
+    /** The principal that made this call. */
+    immediate: Principal;
+    tokens: TokenProvenance[];
   };
   export type AgentConstructor = {
     name?: string;
@@ -320,16 +306,22 @@ declare module 'golem:agent/common@2.0.0' {
     methods: AgentMethod[];
     dependencies: AgentDependency[];
     mode: AgentMode;
+    /**
+     * Whether the agent starts an invocation only while it is idle. A serial agent runs one
+     * invocation at a time; a non-serial agent admits invocations while others wait.
+     */
+    serial: boolean;
     httpMount?: HttpMountDetails;
     snapshotting: Snapshotting;
     config: AgentConfigDeclaration[];
+    /** The agent type's A2A handler. Present only when the type declares one. */
+    a2a?: A2aDetails;
   };
   /**
-   * Associates an agent type with a component that implements it
+   * An agent type deployed in the current environment
    */
   export type RegisteredAgentType = {
     agentType: AgentType;
-    implementedBy: ComponentId;
   };
   export type TypedAgentConfigValue = {
     path: string[];

@@ -8,6 +8,25 @@ fn[T] capture_agent_parse_error(
 }
 
 ///|
+test "agents reject tool-only endpoint options" {
+  for
+    annotation in [
+      "#derive.endpoint(post=\"/run\", route_id=\"ignored\")", "#derive.endpoint(post=\"/run\", prefix=\"/ignored\")",
+      "#derive.endpoint_response_header(\"X-Result\", \"ignored\")",
+    ] {
+    let source = "#derive.agent\nstruct Runner {}\nfn Runner::new() -> Runner { {} }\n" +
+      annotation +
+      "\npub fn Runner::run(self : Self) -> Unit { () }"
+    match
+      capture_agent_parse_error(fn() { parse_agents([("runner.mbt", source)]) }) {
+      Err(AgentParseError(message)) =>
+        assert_true(message.contains("Tool-only endpoint option"))
+      Ok(_) => fail("expected tool-only option rejection")
+    }
+  }
+}
+
+///|
 test "parse_agents finds simple agent struct" {
   let content =
     #|///| A counter agent
@@ -241,6 +260,7 @@ test "generate_agent_registration for simple agent" {
       fields: [],
       http_mount: None,
       config_type: None,
+      a2a: None,
     },
   ]
   let impls = generate_agent_registration(agents)
@@ -255,7 +275,7 @@ test "generate_agent_registration for simple agent" {
   debug_inspect(
     output,
     content=(
-      #|"///|\n///\nfn init {\n  let schema_encoder = @schema.WireTypeEncoder::new()\n  let schema_root = schema_encoder.push(@types.RecordType([]))\n  let counter_type_def :@common.AgentType = {\n    type_name: \"Counter\",\n    kind: @common.AgentTypeKind::REGULAR,\n    description: \"A counter agent\",\n    source_language: \"moonbit\",\n    constructor_: {\n      name: Some(\"new\"),\n      description: \"Creates a new counter\",\n      prompt_hint: None,\n      input_schema: @common.InputSchema::Parameters(\n        [\n          {\n            name: \"name\",\n            source: @common.FieldSource::UserSupplied,\n            schema: @schema.append_wire_type_with(\n              schema_encoder,\n              (@schema.TypeTag::{  } : @schema.TypeTag[String]),\n            ),\n            metadata: @schema.empty_wire_metadata(),\n          },\n        ],\n      ),\n    },\n    methods: [],\n    dependencies: [],\n    mode: @common.AgentMode::DURABLE,\n    http_mount: None,\n    snapshotting: @common.Snapshotting::Disabled,\n    config: [],\n    schema: {\n      type_nodes: schema_encoder.nodes,\n      defs: schema_encoder.defs,\n      root: schema_root,\n    },\n  }\n  @agents.register_agent(\n    {\n      name: \"Counter\",\n      agent_type: counter_type_def,\n      construct: async fn(input, principal) {\n        let _ = principal\n        try {\n          let params = @agents.decode_wire_input(input, 1, \"Counter::new\")\n          defer params.abort()\n          let name :String = \n            @agents.decode_wire_param(params, 0, \"Counter::new\")\n          params.finish()\n          let agent = Counter::new(name)\n          let constructed = @agents.ConstructedAgent::{\n            raw: agent,\n            snapshottable: None,\n            snapshot_format: None,\n            multipart_snapshottable: None,\n          }\n          Ok(constructed)\n        } catch{\n          @common.AgentError::InvalidInput(value) => \n            Err(@common.AgentError::InvalidInput(value))\n          @common.AgentError::InvalidMethod(value) => \n            Err(@common.AgentError::InvalidMethod(value))\n          @common.AgentError::InvalidType(value) => \n            Err(@common.AgentError::InvalidType(value))\n          @common.AgentError::InvalidAgentId(value) => \n            Err(@common.AgentError::InvalidAgentId(value))\n          @common.AgentError::CustomError(value) => \n            Err(@common.AgentError::CustomError(value))\n          e => raise  e\n        }\n      },\n      load_snapshot: None,\n    },\n  )\n}\n\n///|\n///\n#warnings(\"-partial_match\")\nimpl @agents.RawAgent for Counter with fn invoke(\n  self,\n  method_name,\n  input,\n  principal,\n) {\n  let _ = principal\n  try {\n    match method_name {\n      other => {\n        @agents.discard_wire_value(input)\n        Err(@common.AgentError::InvalidMethod(other))\n      }\n    }\n  } catch{\n    @common.AgentError::InvalidInput(message) => \n      Err(@common.AgentError::InvalidInput(message))\n    @common.AgentError::InvalidMethod(method_name) => \n      Err(@common.AgentError::InvalidMethod(method_name))\n    @common.AgentError::InvalidType(message) => \n      Err(@common.AgentError::InvalidType(message))\n    @common.AgentError::InvalidAgentId(message) => \n      Err(@common.AgentError::InvalidAgentId(message))\n    @common.AgentError::CustomError(value) => \n      Err(@common.AgentError::CustomError(value))\n  }\n}\n\n"
+      #|"///|\n///\nfn init {\n  let schema_encoder = @schema.WireTypeEncoder::new()\n  let schema_root = schema_encoder.push(@types.RecordType([]))\n  let counter_type_def :@common.AgentType = {\n    type_name: \"Counter\",\n    kind: @common.AgentTypeKind::REGULAR,\n    description: \"A counter agent\",\n    source_language: \"moonbit\",\n    constructor_: {\n      name: Some(\"new\"),\n      description: \"Creates a new counter\",\n      prompt_hint: None,\n      input_schema: @common.InputSchema::Parameters(\n        [\n          {\n            name: \"name\",\n            source: @common.FieldSource::UserSupplied,\n            schema: @schema.append_wire_type_with(\n              schema_encoder,\n              (@schema.TypeTag::{  } : @schema.TypeTag[String]),\n            ),\n            metadata: @schema.empty_wire_metadata(),\n          },\n        ],\n      ),\n    },\n    methods: [],\n    dependencies: [],\n    mode: @common.AgentMode::DURABLE,\n    serial: true,\n    http_mount: None,\n    snapshotting: @common.Snapshotting::Disabled,\n    config: [],\n    a2a: None,\n    schema: {\n      type_nodes: schema_encoder.nodes,\n      defs: schema_encoder.defs,\n      root: schema_root,\n    },\n  }\n  @agents.register_agent(\n    {\n      name: \"Counter\",\n      agent_type: counter_type_def,\n      construct: async fn(input, context) {\n        let _ = context\n        try {\n          let params = @agents.decode_wire_input(input, 1, \"Counter::new\")\n          defer params.abort()\n          let name :String = \n            @agents.decode_wire_param(params, 0, \"Counter::new\")\n          params.finish()\n          let agent = Counter::new(name)\n          let constructed = @agents.ConstructedAgent::{\n            raw: agent,\n            snapshottable: None,\n            snapshot_format: None,\n            multipart_snapshottable: None,\n          }\n          Ok(constructed)\n        } catch{\n          @common.AgentError::InvalidInput(value) => \n            Err(@common.AgentError::InvalidInput(value))\n          @common.AgentError::InvalidMethod(value) => \n            Err(@common.AgentError::InvalidMethod(value))\n          @common.AgentError::InvalidType(value) => \n            Err(@common.AgentError::InvalidType(value))\n          @common.AgentError::InvalidAgentId(value) => \n            Err(@common.AgentError::InvalidAgentId(value))\n          @common.AgentError::CustomError(value) => \n            Err(@common.AgentError::CustomError(value))\n          e => raise  e\n        }\n      },\n      load_snapshot: None,\n    },\n  )\n}\n\n///|\n///\n#warnings(\"-partial_match\")\nimpl @agents.RawAgent for Counter with fn invoke(\n  self,\n  method_name,\n  input,\n  context,\n) {\n  let _ = context\n  try {\n    match method_name {\n      other => {\n        @agents.discard_wire_value(input)\n        Err(@common.AgentError::InvalidMethod(other))\n      }\n    }\n  } catch{\n    @common.AgentError::InvalidInput(message) => \n      Err(@common.AgentError::InvalidInput(message))\n    @common.AgentError::InvalidMethod(method_name) => \n      Err(@common.AgentError::InvalidMethod(method_name))\n    @common.AgentError::InvalidType(message) => \n      Err(@common.AgentError::InvalidType(message))\n    @common.AgentError::InvalidAgentId(message) => \n      Err(@common.AgentError::InvalidAgentId(message))\n    @common.AgentError::CustomError(value) => \n      Err(@common.AgentError::CustomError(value))\n  }\n}\n\n"
     ),
   )
 }
@@ -298,6 +318,7 @@ test "generate_agent_registration with methods" {
       fields: [],
       http_mount: None,
       config_type: None,
+      a2a: None,
     },
   ]
   let impls = generate_agent_registration(agents)
@@ -305,7 +326,7 @@ test "generate_agent_registration with methods" {
   debug_inspect(
     output,
     content=(
-      #|"///|\n///\nfn init {\n  let schema_encoder = @schema.WireTypeEncoder::new()\n  let schema_root = schema_encoder.push(@types.RecordType([]))\n  let counter_type_def :@common.AgentType = {\n    type_name: \"Counter\",\n    kind: @common.AgentTypeKind::REGULAR,\n    description: \"A counter agent\",\n    source_language: \"moonbit\",\n    constructor_: {\n      name: Some(\"new\"),\n      description: \"Creates a new counter\",\n      prompt_hint: None,\n      input_schema: @common.InputSchema::Parameters(\n        [\n          {\n            name: \"name\",\n            source: @common.FieldSource::UserSupplied,\n            schema: @schema.append_wire_type_with(\n              schema_encoder,\n              (@schema.TypeTag::{  } : @schema.TypeTag[String]),\n            ),\n            metadata: @schema.empty_wire_metadata(),\n          },\n        ],\n      ),\n    },\n    methods: [\n      {\n        name: \"increment\",\n        description: \"Increments the counter\",\n        http_endpoint: [],\n        prompt_hint: None,\n        input_schema: @common.InputSchema::Parameters([]),\n        output_schema: @common.OutputSchema::Unit,\n        read_only: None,\n      },\n      {\n        name: \"add\",\n        description: \"Adds a value\",\n        http_endpoint: [],\n        prompt_hint: None,\n        input_schema: @common.InputSchema::Parameters(\n          [\n            {\n              name: \"value\",\n              source: @common.FieldSource::UserSupplied,\n              schema: @schema.append_wire_type_with(\n                schema_encoder,\n                (@schema.TypeTag::{  } : @schema.TypeTag[UInt64]),\n              ),\n              metadata: @schema.empty_wire_metadata(),\n            },\n          ],\n        ),\n        output_schema: @common.OutputSchema::Single(\n          @schema.append_wire_type_with(\n            schema_encoder,\n            (@schema.TypeTag::{  } : @schema.TypeTag[UInt64]),\n          ),\n        ),\n        read_only: None,\n      },\n    ],\n    dependencies: [],\n    mode: @common.AgentMode::DURABLE,\n    http_mount: None,\n    snapshotting: @common.Snapshotting::Disabled,\n    config: [],\n    schema: {\n      type_nodes: schema_encoder.nodes,\n      defs: schema_encoder.defs,\n      root: schema_root,\n    },\n  }\n  @agents.register_agent(\n    {\n      name: \"Counter\",\n      agent_type: counter_type_def,\n      construct: async fn(input, principal) {\n        let _ = principal\n        try {\n          let params = @agents.decode_wire_input(input, 1, \"Counter::new\")\n          defer params.abort()\n          let name :String = \n            @agents.decode_wire_param(params, 0, \"Counter::new\")\n          params.finish()\n          let agent = Counter::new(name)\n          let constructed = @agents.ConstructedAgent::{\n            raw: agent,\n            snapshottable: None,\n            snapshot_format: None,\n            multipart_snapshottable: None,\n          }\n          Ok(constructed)\n        } catch{\n          @common.AgentError::InvalidInput(value) => \n            Err(@common.AgentError::InvalidInput(value))\n          @common.AgentError::InvalidMethod(value) => \n            Err(@common.AgentError::InvalidMethod(value))\n          @common.AgentError::InvalidType(value) => \n            Err(@common.AgentError::InvalidType(value))\n          @common.AgentError::InvalidAgentId(value) => \n            Err(@common.AgentError::InvalidAgentId(value))\n          @common.AgentError::CustomError(value) => \n            Err(@common.AgentError::CustomError(value))\n          e => raise  e\n        }\n      },\n      load_snapshot: None,\n    },\n  )\n}\n\n///|\n///\n#warnings(\"-partial_match\")\nimpl @agents.RawAgent for Counter with fn invoke(\n  self,\n  method_name,\n  input,\n  principal,\n) {\n  let _ = principal\n  try {\n    match method_name {\n      \"increment\" => {\n        let params = @agents.decode_wire_input(input, 0, \"Counter.increment\")\n        defer params.abort()\n        params.finish()\n        self.increment()\n        Ok(None)\n      }\n      \"add\" => {\n        let params = @agents.decode_wire_input(input, 1, \"Counter.add\")\n        defer params.abort()\n        let value :UInt64 = @agents.decode_wire_param(params, 0, \"Counter.add\")\n        params.finish()\n        let result = self.add(value)\n        Ok(Some(@agents.encode_wire_output(result)))\n      }\n      other => {\n        @agents.discard_wire_value(input)\n        Err(@common.AgentError::InvalidMethod(other))\n      }\n    }\n  } catch{\n    @common.AgentError::InvalidInput(message) => \n      Err(@common.AgentError::InvalidInput(message))\n    @common.AgentError::InvalidMethod(method_name) => \n      Err(@common.AgentError::InvalidMethod(method_name))\n    @common.AgentError::InvalidType(message) => \n      Err(@common.AgentError::InvalidType(message))\n    @common.AgentError::InvalidAgentId(message) => \n      Err(@common.AgentError::InvalidAgentId(message))\n    @common.AgentError::CustomError(value) => \n      Err(@common.AgentError::CustomError(value))\n  }\n}\n\n"
+      #|"///|\n///\nfn init {\n  let schema_encoder = @schema.WireTypeEncoder::new()\n  let schema_root = schema_encoder.push(@types.RecordType([]))\n  let counter_type_def :@common.AgentType = {\n    type_name: \"Counter\",\n    kind: @common.AgentTypeKind::REGULAR,\n    description: \"A counter agent\",\n    source_language: \"moonbit\",\n    constructor_: {\n      name: Some(\"new\"),\n      description: \"Creates a new counter\",\n      prompt_hint: None,\n      input_schema: @common.InputSchema::Parameters(\n        [\n          {\n            name: \"name\",\n            source: @common.FieldSource::UserSupplied,\n            schema: @schema.append_wire_type_with(\n              schema_encoder,\n              (@schema.TypeTag::{  } : @schema.TypeTag[String]),\n            ),\n            metadata: @schema.empty_wire_metadata(),\n          },\n        ],\n      ),\n    },\n    methods: [\n      {\n        name: \"increment\",\n        description: \"Increments the counter\",\n        http_endpoint: [],\n        prompt_hint: None,\n        input_schema: @common.InputSchema::Parameters([]),\n        output_schema: @common.OutputSchema::Unit,\n        read_only: None,\n      },\n      {\n        name: \"add\",\n        description: \"Adds a value\",\n        http_endpoint: [],\n        prompt_hint: None,\n        input_schema: @common.InputSchema::Parameters(\n          [\n            {\n              name: \"value\",\n              source: @common.FieldSource::UserSupplied,\n              schema: @schema.append_wire_type_with(\n                schema_encoder,\n                (@schema.TypeTag::{  } : @schema.TypeTag[UInt64]),\n              ),\n              metadata: @schema.empty_wire_metadata(),\n            },\n          ],\n        ),\n        output_schema: @common.OutputSchema::Single(\n          @schema.append_wire_type_with(\n            schema_encoder,\n            (@schema.TypeTag::{  } : @schema.TypeTag[UInt64]),\n          ),\n        ),\n        read_only: None,\n      },\n    ],\n    dependencies: [],\n    mode: @common.AgentMode::DURABLE,\n    serial: true,\n    http_mount: None,\n    snapshotting: @common.Snapshotting::Disabled,\n    config: [],\n    a2a: None,\n    schema: {\n      type_nodes: schema_encoder.nodes,\n      defs: schema_encoder.defs,\n      root: schema_root,\n    },\n  }\n  @agents.register_agent(\n    {\n      name: \"Counter\",\n      agent_type: counter_type_def,\n      construct: async fn(input, context) {\n        let _ = context\n        try {\n          let params = @agents.decode_wire_input(input, 1, \"Counter::new\")\n          defer params.abort()\n          let name :String = \n            @agents.decode_wire_param(params, 0, \"Counter::new\")\n          params.finish()\n          let agent = Counter::new(name)\n          let constructed = @agents.ConstructedAgent::{\n            raw: agent,\n            snapshottable: None,\n            snapshot_format: None,\n            multipart_snapshottable: None,\n          }\n          Ok(constructed)\n        } catch{\n          @common.AgentError::InvalidInput(value) => \n            Err(@common.AgentError::InvalidInput(value))\n          @common.AgentError::InvalidMethod(value) => \n            Err(@common.AgentError::InvalidMethod(value))\n          @common.AgentError::InvalidType(value) => \n            Err(@common.AgentError::InvalidType(value))\n          @common.AgentError::InvalidAgentId(value) => \n            Err(@common.AgentError::InvalidAgentId(value))\n          @common.AgentError::CustomError(value) => \n            Err(@common.AgentError::CustomError(value))\n          e => raise  e\n        }\n      },\n      load_snapshot: None,\n    },\n  )\n}\n\n///|\n///\n#warnings(\"-partial_match\")\nimpl @agents.RawAgent for Counter with fn invoke(\n  self,\n  method_name,\n  input,\n  context,\n) {\n  let _ = context\n  try {\n    match method_name {\n      \"increment\" => {\n        let params = @agents.decode_wire_input(input, 0, \"Counter.increment\")\n        defer params.abort()\n        params.finish()\n        self.increment()\n        Ok(None)\n      }\n      \"add\" => {\n        let params = @agents.decode_wire_input(input, 1, \"Counter.add\")\n        defer params.abort()\n        let value :UInt64 = @agents.decode_wire_param(params, 0, \"Counter.add\")\n        params.finish()\n        let result = self.add(value)\n        Ok(Some(@agents.encode_wire_output(result)))\n      }\n      other => {\n        @agents.discard_wire_value(input)\n        Err(@common.AgentError::InvalidMethod(other))\n      }\n    }\n  } catch{\n    @common.AgentError::InvalidInput(message) => \n      Err(@common.AgentError::InvalidInput(message))\n    @common.AgentError::InvalidMethod(method_name) => \n      Err(@common.AgentError::InvalidMethod(method_name))\n    @common.AgentError::InvalidType(message) => \n      Err(@common.AgentError::InvalidType(message))\n    @common.AgentError::InvalidAgentId(message) => \n      Err(@common.AgentError::InvalidAgentId(message))\n    @common.AgentError::CustomError(value) => \n      Err(@common.AgentError::CustomError(value))\n  }\n}\n\n"
     ),
   )
 }
@@ -374,10 +395,9 @@ test "parse_agents extracts #derive.read_only annotations" {
 }
 
 ///|
-/// Verifies that `#derive.read_only` is parsed and that `uses_principal` should be
-/// derived from the method's parameter list (presence of `Principal`), never accepted
-/// from user input.
-test "parse_agents derives uses_principal from Principal parameter (not user input)" {
+/// Verifies that `#derive.read_only` is parsed and that an `InvocationContext`
+/// parameter is recognised in the method signature.
+test "parse_agents recognises an InvocationContext parameter on a read-only method" {
   let content =
     #|///| A read-only agent
     #|#derive.agent
@@ -389,30 +409,30 @@ test "parse_agents derives uses_principal from Principal parameter (not user inp
     #|  { value: 0 }
     #|}
     #|
-    #|///| Plain read-only without Principal
+    #|///| Plain read-only without context
     #|#derive.read_only
     #|pub fn ReadAgent::get_value(self : Self) -> UInt64 {
     #|  self.value
     #|}
     #|
-    #|///| Read-only with Principal parameter
+    #|///| Read-only with context parameter
     #|#derive.read_only
     #|pub fn ReadAgent::get_value_for(
     #|  self : Self,
-    #|  caller : Principal,
+    #|  context : InvocationContext,
     #|) -> UInt64 {
     #|  self.value
     #|}
   let agents = parse_agents([("read_agent.mbt", content)])
   debug_inspect(agents[0].methods.length(), content="2")
-  let has_principal_0 = agents[0].methods[0].params
+  let has_context_0 = agents[0].methods[0].params
     .iter()
-    .any(fn(p) { is_principal_type(p.1) })
-  let has_principal_1 = agents[0].methods[1].params
+    .any(fn(p) { is_invocation_context_type(p.1) })
+  let has_context_1 = agents[0].methods[1].params
     .iter()
-    .any(fn(p) { is_principal_type(p.1) })
-  debug_inspect(has_principal_0, content="false")
-  debug_inspect(has_principal_1, content="true")
+    .any(fn(p) { is_invocation_context_type(p.1) })
+  debug_inspect(has_context_0, content="false")
+  debug_inspect(has_context_1, content="true")
 }
 
 ///|
@@ -448,9 +468,8 @@ test "parse_agents rejects ephemeral + read_only combination" {
 
 ///|
 /// Verifies that `generate_agent_registration` emits the `read_only` field on
-/// the registered `AgentMethod`, with cache policy from the annotation and
-/// `uses_principal` derived from the presence of a `Principal` parameter.
-test "generate_agent_registration emits read_only with derived uses_principal" {
+/// the registered `AgentMethod` with the cache policy from the annotation.
+test "generate_agent_registration emits read_only for a method with a context parameter" {
   let content =
     #|///| A read-only agent
     #|#derive.agent
@@ -462,17 +481,17 @@ test "generate_agent_registration emits read_only with derived uses_principal" {
     #|  { value: 0 }
     #|}
     #|
-    #|///| Plain read-only without Principal
+    #|///| Plain read-only without context
     #|#derive.read_only(cache="ttl", ttl="30000000000")
     #|pub fn Counter::get_value(self : Self) -> UInt64 {
     #|  self.value
     #|}
     #|
-    #|///| Read-only with Principal parameter
+    #|///| Read-only with context parameter
     #|#derive.read_only
     #|pub fn Counter::get_value_for(
     #|  self : Self,
-    #|  caller : Principal,
+    #|  context : InvocationContext,
     #|) -> UInt64 {
     #|  self.value
     #|}
@@ -482,7 +501,7 @@ test "generate_agent_registration emits read_only with derived uses_principal" {
   debug_inspect(
     output,
     content=(
-      #|"///|\n///\nfn init {\n  let schema_encoder = @schema.WireTypeEncoder::new()\n  let schema_root = schema_encoder.push(@types.RecordType([]))\n  let counter_type_def :@common.AgentType = {\n    type_name: \"Counter\",\n    kind: @common.AgentTypeKind::REGULAR,\n    description: \"A read-only agent\",\n    source_language: \"moonbit\",\n    constructor_: {\n      name: Some(\"new\"),\n      description: \"Creates a new Counter\",\n      prompt_hint: None,\n      input_schema: @common.InputSchema::Parameters([]),\n    },\n    methods: [\n      {\n        name: \"get_value\",\n        description: \"Plain read-only without Principal\",\n        http_endpoint: [],\n        prompt_hint: None,\n        input_schema: @common.InputSchema::Parameters([]),\n        output_schema: @common.OutputSchema::Single(\n          @schema.append_wire_type_with(\n            schema_encoder,\n            (@schema.TypeTag::{  } : @schema.TypeTag[UInt64]),\n          ),\n        ),\n        read_only: Some(\n          (\n            {\n              cache_policy: @common.CachePolicy::Ttl(30000000000UL),\n              uses_principal: false,\n            }\n            : @common.ReadOnlyConfig\n          ),\n        ),\n      },\n      {\n        name: \"get_value_for\",\n        description: \"Read-only with Principal parameter\",\n        http_endpoint: [],\n        prompt_hint: None,\n        input_schema: @common.InputSchema::Parameters(\n          [\n            {\n              name: \"caller\",\n              source: @common.FieldSource::AutoInjected(\n                @common.AutoInjectedKind::PRINCIPAL,\n              ),\n              schema: schema_encoder.push(@types.RecordType([])),\n              metadata: @schema.empty_wire_metadata(),\n            },\n          ],\n        ),\n        output_schema: @common.OutputSchema::Single(\n          @schema.append_wire_type_with(\n            schema_encoder,\n            (@schema.TypeTag::{  } : @schema.TypeTag[UInt64]),\n          ),\n        ),\n        read_only: Some(\n          (\n            {\n              cache_policy: @common.CachePolicy::UntilWrite,\n              uses_principal: true,\n            }\n            : @common.ReadOnlyConfig\n          ),\n        ),\n      },\n    ],\n    dependencies: [],\n    mode: @common.AgentMode::DURABLE,\n    http_mount: None,\n    snapshotting: @common.Snapshotting::Disabled,\n    config: [],\n    schema: {\n      type_nodes: schema_encoder.nodes,\n      defs: schema_encoder.defs,\n      root: schema_root,\n    },\n  }\n  @agents.register_agent(\n    {\n      name: \"Counter\",\n      agent_type: counter_type_def,\n      construct: async fn(input, principal) {\n        let _ = principal\n        try {\n          let params = @agents.decode_wire_input(input, 0, \"Counter::new\")\n          defer params.abort()\n          params.finish()\n          let agent = Counter::new()\n          let constructed = @agents.ConstructedAgent::{\n            raw: agent,\n            snapshottable: None,\n            snapshot_format: None,\n            multipart_snapshottable: None,\n          }\n          Ok(constructed)\n        } catch{\n          @common.AgentError::InvalidInput(value) => \n            Err(@common.AgentError::InvalidInput(value))\n          @common.AgentError::InvalidMethod(value) => \n            Err(@common.AgentError::InvalidMethod(value))\n          @common.AgentError::InvalidType(value) => \n            Err(@common.AgentError::InvalidType(value))\n          @common.AgentError::InvalidAgentId(value) => \n            Err(@common.AgentError::InvalidAgentId(value))\n          @common.AgentError::CustomError(value) => \n            Err(@common.AgentError::CustomError(value))\n          e => raise  e\n        }\n      },\n      load_snapshot: None,\n    },\n  )\n}\n\n///|\n///\n#warnings(\"-partial_match\")\nimpl @agents.RawAgent for Counter with fn invoke(\n  self,\n  method_name,\n  input,\n  principal,\n) {\n  let _ = principal\n  try {\n    match method_name {\n      \"get_value\" => {\n        let params = @agents.decode_wire_input(input, 0, \"Counter.get_value\")\n        defer params.abort()\n        params.finish()\n        let result = self.get_value()\n        Ok(Some(@agents.encode_wire_output(result)))\n      }\n      \"get_value_for\" => {\n        let params = \n          @agents.decode_wire_input(input, 0, \"Counter.get_value_for\")\n        defer params.abort()\n        params.finish()\n        let result = self.get_value_for(principal)\n        Ok(Some(@agents.encode_wire_output(result)))\n      }\n      other => {\n        @agents.discard_wire_value(input)\n        Err(@common.AgentError::InvalidMethod(other))\n      }\n    }\n  } catch{\n    @common.AgentError::InvalidInput(message) => \n      Err(@common.AgentError::InvalidInput(message))\n    @common.AgentError::InvalidMethod(method_name) => \n      Err(@common.AgentError::InvalidMethod(method_name))\n    @common.AgentError::InvalidType(message) => \n      Err(@common.AgentError::InvalidType(message))\n    @common.AgentError::InvalidAgentId(message) => \n      Err(@common.AgentError::InvalidAgentId(message))\n    @common.AgentError::CustomError(value) => \n      Err(@common.AgentError::CustomError(value))\n  }\n}\n\n"
+      #|"///|\n///\nfn init {\n  let schema_encoder = @schema.WireTypeEncoder::new()\n  let schema_root = schema_encoder.push(@types.RecordType([]))\n  let counter_type_def :@common.AgentType = {\n    type_name: \"Counter\",\n    kind: @common.AgentTypeKind::REGULAR,\n    description: \"A read-only agent\",\n    source_language: \"moonbit\",\n    constructor_: {\n      name: Some(\"new\"),\n      description: \"Creates a new Counter\",\n      prompt_hint: None,\n      input_schema: @common.InputSchema::Parameters([]),\n    },\n    methods: [\n      {\n        name: \"get_value\",\n        description: \"Plain read-only without context\",\n        http_endpoint: [],\n        prompt_hint: None,\n        input_schema: @common.InputSchema::Parameters([]),\n        output_schema: @common.OutputSchema::Single(\n          @schema.append_wire_type_with(\n            schema_encoder,\n            (@schema.TypeTag::{  } : @schema.TypeTag[UInt64]),\n          ),\n        ),\n        read_only: Some(\n          (\n            { cache_policy: @common.CachePolicy::Ttl(30000000000UL), }\n            : @common.ReadOnlyConfig\n          ),\n        ),\n      },\n      {\n        name: \"get_value_for\",\n        description: \"Read-only with context parameter\",\n        http_endpoint: [],\n        prompt_hint: None,\n        input_schema: @common.InputSchema::Parameters([]),\n        output_schema: @common.OutputSchema::Single(\n          @schema.append_wire_type_with(\n            schema_encoder,\n            (@schema.TypeTag::{  } : @schema.TypeTag[UInt64]),\n          ),\n        ),\n        read_only: Some(\n          (\n            { cache_policy: @common.CachePolicy::UntilWrite, }\n            : @common.ReadOnlyConfig\n          ),\n        ),\n      },\n    ],\n    dependencies: [],\n    mode: @common.AgentMode::DURABLE,\n    serial: true,\n    http_mount: None,\n    snapshotting: @common.Snapshotting::Disabled,\n    config: [],\n    a2a: None,\n    schema: {\n      type_nodes: schema_encoder.nodes,\n      defs: schema_encoder.defs,\n      root: schema_root,\n    },\n  }\n  @agents.register_agent(\n    {\n      name: \"Counter\",\n      agent_type: counter_type_def,\n      construct: async fn(input, context) {\n        let _ = context\n        try {\n          let params = @agents.decode_wire_input(input, 0, \"Counter::new\")\n          defer params.abort()\n          params.finish()\n          let agent = Counter::new()\n          let constructed = @agents.ConstructedAgent::{\n            raw: agent,\n            snapshottable: None,\n            snapshot_format: None,\n            multipart_snapshottable: None,\n          }\n          Ok(constructed)\n        } catch{\n          @common.AgentError::InvalidInput(value) => \n            Err(@common.AgentError::InvalidInput(value))\n          @common.AgentError::InvalidMethod(value) => \n            Err(@common.AgentError::InvalidMethod(value))\n          @common.AgentError::InvalidType(value) => \n            Err(@common.AgentError::InvalidType(value))\n          @common.AgentError::InvalidAgentId(value) => \n            Err(@common.AgentError::InvalidAgentId(value))\n          @common.AgentError::CustomError(value) => \n            Err(@common.AgentError::CustomError(value))\n          e => raise  e\n        }\n      },\n      load_snapshot: None,\n    },\n  )\n}\n\n///|\n///\n#warnings(\"-partial_match\")\nimpl @agents.RawAgent for Counter with fn invoke(\n  self,\n  method_name,\n  input,\n  context,\n) {\n  let _ = context\n  try {\n    match method_name {\n      \"get_value\" => {\n        let params = @agents.decode_wire_input(input, 0, \"Counter.get_value\")\n        defer params.abort()\n        params.finish()\n        let result = self.get_value()\n        Ok(Some(@agents.encode_wire_output(result)))\n      }\n      \"get_value_for\" => {\n        let params = \n          @agents.decode_wire_input(input, 0, \"Counter.get_value_for\")\n        defer params.abort()\n        params.finish()\n        let result = self.get_value_for(context)\n        Ok(Some(@agents.encode_wire_output(result)))\n      }\n      other => {\n        @agents.discard_wire_value(input)\n        Err(@common.AgentError::InvalidMethod(other))\n      }\n    }\n  } catch{\n    @common.AgentError::InvalidInput(message) => \n      Err(@common.AgentError::InvalidInput(message))\n    @common.AgentError::InvalidMethod(method_name) => \n      Err(@common.AgentError::InvalidMethod(method_name))\n    @common.AgentError::InvalidType(message) => \n      Err(@common.AgentError::InvalidType(message))\n    @common.AgentError::InvalidAgentId(message) => \n      Err(@common.AgentError::InvalidAgentId(message))\n    @common.AgentError::CustomError(value) => \n      Err(@common.AgentError::CustomError(value))\n  }\n}\n\n"
     ),
   )
 }
@@ -555,6 +574,7 @@ test "generate_agent_registration with prompt_hints" {
       fields: [],
       http_mount: None,
       config_type: None,
+      a2a: None,
     },
   ]
   let impls = generate_agent_registration(agents)
@@ -562,7 +582,7 @@ test "generate_agent_registration with prompt_hints" {
   debug_inspect(
     output,
     content=(
-      #|"///|\n///\nfn init {\n  let schema_encoder = @schema.WireTypeEncoder::new()\n  let schema_root = schema_encoder.push(@types.RecordType([]))\n  let counter_type_def :@common.AgentType = {\n    type_name: \"Counter\",\n    kind: @common.AgentTypeKind::REGULAR,\n    description: \"A counter agent\",\n    source_language: \"moonbit\",\n    constructor_: {\n      name: Some(\"new\"),\n      description: \"Creates a new counter\",\n      prompt_hint: Some(\"Provide a unique name\"),\n      input_schema: @common.InputSchema::Parameters(\n        [\n          {\n            name: \"name\",\n            source: @common.FieldSource::UserSupplied,\n            schema: @schema.append_wire_type_with(\n              schema_encoder,\n              (@schema.TypeTag::{  } : @schema.TypeTag[String]),\n            ),\n            metadata: @schema.empty_wire_metadata(),\n          },\n        ],\n      ),\n    },\n    methods: [\n      {\n        name: \"increment\",\n        description: \"Increments the counter\",\n        http_endpoint: [],\n        prompt_hint: Some(\"Call to increase\"),\n        input_schema: @common.InputSchema::Parameters([]),\n        output_schema: @common.OutputSchema::Unit,\n        read_only: None,\n      },\n    ],\n    dependencies: [],\n    mode: @common.AgentMode::DURABLE,\n    http_mount: None,\n    snapshotting: @common.Snapshotting::Disabled,\n    config: [],\n    schema: {\n      type_nodes: schema_encoder.nodes,\n      defs: schema_encoder.defs,\n      root: schema_root,\n    },\n  }\n  @agents.register_agent(\n    {\n      name: \"Counter\",\n      agent_type: counter_type_def,\n      construct: async fn(input, principal) {\n        let _ = principal\n        try {\n          let params = @agents.decode_wire_input(input, 1, \"Counter::new\")\n          defer params.abort()\n          let name :String = \n            @agents.decode_wire_param(params, 0, \"Counter::new\")\n          params.finish()\n          let agent = Counter::new(name)\n          let constructed = @agents.ConstructedAgent::{\n            raw: agent,\n            snapshottable: None,\n            snapshot_format: None,\n            multipart_snapshottable: None,\n          }\n          Ok(constructed)\n        } catch{\n          @common.AgentError::InvalidInput(value) => \n            Err(@common.AgentError::InvalidInput(value))\n          @common.AgentError::InvalidMethod(value) => \n            Err(@common.AgentError::InvalidMethod(value))\n          @common.AgentError::InvalidType(value) => \n            Err(@common.AgentError::InvalidType(value))\n          @common.AgentError::InvalidAgentId(value) => \n            Err(@common.AgentError::InvalidAgentId(value))\n          @common.AgentError::CustomError(value) => \n            Err(@common.AgentError::CustomError(value))\n          e => raise  e\n        }\n      },\n      load_snapshot: None,\n    },\n  )\n}\n\n///|\n///\n#warnings(\"-partial_match\")\nimpl @agents.RawAgent for Counter with fn invoke(\n  self,\n  method_name,\n  input,\n  principal,\n) {\n  let _ = principal\n  try {\n    match method_name {\n      \"increment\" => {\n        let params = @agents.decode_wire_input(input, 0, \"Counter.increment\")\n        defer params.abort()\n        params.finish()\n        self.increment()\n        Ok(None)\n      }\n      other => {\n        @agents.discard_wire_value(input)\n        Err(@common.AgentError::InvalidMethod(other))\n      }\n    }\n  } catch{\n    @common.AgentError::InvalidInput(message) => \n      Err(@common.AgentError::InvalidInput(message))\n    @common.AgentError::InvalidMethod(method_name) => \n      Err(@common.AgentError::InvalidMethod(method_name))\n    @common.AgentError::InvalidType(message) => \n      Err(@common.AgentError::InvalidType(message))\n    @common.AgentError::InvalidAgentId(message) => \n      Err(@common.AgentError::InvalidAgentId(message))\n    @common.AgentError::CustomError(value) => \n      Err(@common.AgentError::CustomError(value))\n  }\n}\n\n"
+      #|"///|\n///\nfn init {\n  let schema_encoder = @schema.WireTypeEncoder::new()\n  let schema_root = schema_encoder.push(@types.RecordType([]))\n  let counter_type_def :@common.AgentType = {\n    type_name: \"Counter\",\n    kind: @common.AgentTypeKind::REGULAR,\n    description: \"A counter agent\",\n    source_language: \"moonbit\",\n    constructor_: {\n      name: Some(\"new\"),\n      description: \"Creates a new counter\",\n      prompt_hint: Some(\"Provide a unique name\"),\n      input_schema: @common.InputSchema::Parameters(\n        [\n          {\n            name: \"name\",\n            source: @common.FieldSource::UserSupplied,\n            schema: @schema.append_wire_type_with(\n              schema_encoder,\n              (@schema.TypeTag::{  } : @schema.TypeTag[String]),\n            ),\n            metadata: @schema.empty_wire_metadata(),\n          },\n        ],\n      ),\n    },\n    methods: [\n      {\n        name: \"increment\",\n        description: \"Increments the counter\",\n        http_endpoint: [],\n        prompt_hint: Some(\"Call to increase\"),\n        input_schema: @common.InputSchema::Parameters([]),\n        output_schema: @common.OutputSchema::Unit,\n        read_only: None,\n      },\n    ],\n    dependencies: [],\n    mode: @common.AgentMode::DURABLE,\n    serial: true,\n    http_mount: None,\n    snapshotting: @common.Snapshotting::Disabled,\n    config: [],\n    a2a: None,\n    schema: {\n      type_nodes: schema_encoder.nodes,\n      defs: schema_encoder.defs,\n      root: schema_root,\n    },\n  }\n  @agents.register_agent(\n    {\n      name: \"Counter\",\n      agent_type: counter_type_def,\n      construct: async fn(input, context) {\n        let _ = context\n        try {\n          let params = @agents.decode_wire_input(input, 1, \"Counter::new\")\n          defer params.abort()\n          let name :String = \n            @agents.decode_wire_param(params, 0, \"Counter::new\")\n          params.finish()\n          let agent = Counter::new(name)\n          let constructed = @agents.ConstructedAgent::{\n            raw: agent,\n            snapshottable: None,\n            snapshot_format: None,\n            multipart_snapshottable: None,\n          }\n          Ok(constructed)\n        } catch{\n          @common.AgentError::InvalidInput(value) => \n            Err(@common.AgentError::InvalidInput(value))\n          @common.AgentError::InvalidMethod(value) => \n            Err(@common.AgentError::InvalidMethod(value))\n          @common.AgentError::InvalidType(value) => \n            Err(@common.AgentError::InvalidType(value))\n          @common.AgentError::InvalidAgentId(value) => \n            Err(@common.AgentError::InvalidAgentId(value))\n          @common.AgentError::CustomError(value) => \n            Err(@common.AgentError::CustomError(value))\n          e => raise  e\n        }\n      },\n      load_snapshot: None,\n    },\n  )\n}\n\n///|\n///\n#warnings(\"-partial_match\")\nimpl @agents.RawAgent for Counter with fn invoke(\n  self,\n  method_name,\n  input,\n  context,\n) {\n  let _ = context\n  try {\n    match method_name {\n      \"increment\" => {\n        let params = @agents.decode_wire_input(input, 0, \"Counter.increment\")\n        defer params.abort()\n        params.finish()\n        self.increment()\n        Ok(None)\n      }\n      other => {\n        @agents.discard_wire_value(input)\n        Err(@common.AgentError::InvalidMethod(other))\n      }\n    }\n  } catch{\n    @common.AgentError::InvalidInput(message) => \n      Err(@common.AgentError::InvalidInput(message))\n    @common.AgentError::InvalidMethod(method_name) => \n      Err(@common.AgentError::InvalidMethod(method_name))\n    @common.AgentError::InvalidType(message) => \n      Err(@common.AgentError::InvalidType(message))\n    @common.AgentError::InvalidAgentId(message) => \n      Err(@common.AgentError::InvalidAgentId(message))\n    @common.AgentError::CustomError(value) => \n      Err(@common.AgentError::CustomError(value))\n  }\n}\n\n"
     ),
   )
 }
@@ -597,7 +617,7 @@ test "end-to-end: simple counter agent type" {
   debug_inspect(
     output,
     content=(
-      #|"///|\n///\nfn init {\n  let schema_encoder = @schema.WireTypeEncoder::new()\n  let schema_root = schema_encoder.push(@types.RecordType([]))\n  let counter_type_def :@common.AgentType = {\n    type_name: \"Counter\",\n    kind: @common.AgentTypeKind::REGULAR,\n    description: \"A counter agent\",\n    source_language: \"moonbit\",\n    constructor_: {\n      name: Some(\"new\"),\n      description: \"Creates a new counter\",\n      prompt_hint: None,\n      input_schema: @common.InputSchema::Parameters(\n        [\n          {\n            name: \"name\",\n            source: @common.FieldSource::UserSupplied,\n            schema: @schema.append_wire_type_with(\n              schema_encoder,\n              (@schema.TypeTag::{  } : @schema.TypeTag[String]),\n            ),\n            metadata: @schema.empty_wire_metadata(),\n          },\n        ],\n      ),\n    },\n    methods: [],\n    dependencies: [],\n    mode: @common.AgentMode::DURABLE,\n    http_mount: None,\n    snapshotting: @common.Snapshotting::Disabled,\n    config: [],\n    schema: {\n      type_nodes: schema_encoder.nodes,\n      defs: schema_encoder.defs,\n      root: schema_root,\n    },\n  }\n  @agents.register_agent(\n    {\n      name: \"Counter\",\n      agent_type: counter_type_def,\n      construct: async fn(input, principal) {\n        let _ = principal\n        try {\n          let params = @agents.decode_wire_input(input, 1, \"Counter::new\")\n          defer params.abort()\n          let name :String = \n            @agents.decode_wire_param(params, 0, \"Counter::new\")\n          params.finish()\n          let agent = Counter::new(name)\n          let constructed = @agents.ConstructedAgent::{\n            raw: agent,\n            snapshottable: None,\n            snapshot_format: None,\n            multipart_snapshottable: None,\n          }\n          Ok(constructed)\n        } catch{\n          @common.AgentError::InvalidInput(value) => \n            Err(@common.AgentError::InvalidInput(value))\n          @common.AgentError::InvalidMethod(value) => \n            Err(@common.AgentError::InvalidMethod(value))\n          @common.AgentError::InvalidType(value) => \n            Err(@common.AgentError::InvalidType(value))\n          @common.AgentError::InvalidAgentId(value) => \n            Err(@common.AgentError::InvalidAgentId(value))\n          @common.AgentError::CustomError(value) => \n            Err(@common.AgentError::CustomError(value))\n          e => raise  e\n        }\n      },\n      load_snapshot: None,\n    },\n  )\n}\n\n///|\n///\n#warnings(\"-partial_match\")\nimpl @agents.RawAgent for Counter with fn invoke(\n  self,\n  method_name,\n  input,\n  principal,\n) {\n  let _ = principal\n  try {\n    match method_name {\n      other => {\n        @agents.discard_wire_value(input)\n        Err(@common.AgentError::InvalidMethod(other))\n      }\n    }\n  } catch{\n    @common.AgentError::InvalidInput(message) => \n      Err(@common.AgentError::InvalidInput(message))\n    @common.AgentError::InvalidMethod(method_name) => \n      Err(@common.AgentError::InvalidMethod(method_name))\n    @common.AgentError::InvalidType(message) => \n      Err(@common.AgentError::InvalidType(message))\n    @common.AgentError::InvalidAgentId(message) => \n      Err(@common.AgentError::InvalidAgentId(message))\n    @common.AgentError::CustomError(value) => \n      Err(@common.AgentError::CustomError(value))\n  }\n}\n\n"
+      #|"///|\n///\nfn init {\n  let schema_encoder = @schema.WireTypeEncoder::new()\n  let schema_root = schema_encoder.push(@types.RecordType([]))\n  let counter_type_def :@common.AgentType = {\n    type_name: \"Counter\",\n    kind: @common.AgentTypeKind::REGULAR,\n    description: \"A counter agent\",\n    source_language: \"moonbit\",\n    constructor_: {\n      name: Some(\"new\"),\n      description: \"Creates a new counter\",\n      prompt_hint: None,\n      input_schema: @common.InputSchema::Parameters(\n        [\n          {\n            name: \"name\",\n            source: @common.FieldSource::UserSupplied,\n            schema: @schema.append_wire_type_with(\n              schema_encoder,\n              (@schema.TypeTag::{  } : @schema.TypeTag[String]),\n            ),\n            metadata: @schema.empty_wire_metadata(),\n          },\n        ],\n      ),\n    },\n    methods: [],\n    dependencies: [],\n    mode: @common.AgentMode::DURABLE,\n    serial: true,\n    http_mount: None,\n    snapshotting: @common.Snapshotting::Disabled,\n    config: [],\n    a2a: None,\n    schema: {\n      type_nodes: schema_encoder.nodes,\n      defs: schema_encoder.defs,\n      root: schema_root,\n    },\n  }\n  @agents.register_agent(\n    {\n      name: \"Counter\",\n      agent_type: counter_type_def,\n      construct: async fn(input, context) {\n        let _ = context\n        try {\n          let params = @agents.decode_wire_input(input, 1, \"Counter::new\")\n          defer params.abort()\n          let name :String = \n            @agents.decode_wire_param(params, 0, \"Counter::new\")\n          params.finish()\n          let agent = Counter::new(name)\n          let constructed = @agents.ConstructedAgent::{\n            raw: agent,\n            snapshottable: None,\n            snapshot_format: None,\n            multipart_snapshottable: None,\n          }\n          Ok(constructed)\n        } catch{\n          @common.AgentError::InvalidInput(value) => \n            Err(@common.AgentError::InvalidInput(value))\n          @common.AgentError::InvalidMethod(value) => \n            Err(@common.AgentError::InvalidMethod(value))\n          @common.AgentError::InvalidType(value) => \n            Err(@common.AgentError::InvalidType(value))\n          @common.AgentError::InvalidAgentId(value) => \n            Err(@common.AgentError::InvalidAgentId(value))\n          @common.AgentError::CustomError(value) => \n            Err(@common.AgentError::CustomError(value))\n          e => raise  e\n        }\n      },\n      load_snapshot: None,\n    },\n  )\n}\n\n///|\n///\n#warnings(\"-partial_match\")\nimpl @agents.RawAgent for Counter with fn invoke(\n  self,\n  method_name,\n  input,\n  context,\n) {\n  let _ = context\n  try {\n    match method_name {\n      other => {\n        @agents.discard_wire_value(input)\n        Err(@common.AgentError::InvalidMethod(other))\n      }\n    }\n  } catch{\n    @common.AgentError::InvalidInput(message) => \n      Err(@common.AgentError::InvalidInput(message))\n    @common.AgentError::InvalidMethod(method_name) => \n      Err(@common.AgentError::InvalidMethod(method_name))\n    @common.AgentError::InvalidType(message) => \n      Err(@common.AgentError::InvalidType(message))\n    @common.AgentError::InvalidAgentId(message) => \n      Err(@common.AgentError::InvalidAgentId(message))\n    @common.AgentError::CustomError(value) => \n      Err(@common.AgentError::CustomError(value))\n  }\n}\n\n"
     ),
   )
 }
@@ -631,7 +651,7 @@ test "end-to-end: agent with methods" {
   debug_inspect(
     output,
     content=(
-      #|"///|\n///\nfn init {\n  let schema_encoder = @schema.WireTypeEncoder::new()\n  let schema_root = schema_encoder.push(@types.RecordType([]))\n  let counter_type_def :@common.AgentType = {\n    type_name: \"Counter\",\n    kind: @common.AgentTypeKind::REGULAR,\n    description: \"A counter agent\",\n    source_language: \"moonbit\",\n    constructor_: {\n      name: Some(\"new\"),\n      description: \"Creates a new counter\",\n      prompt_hint: None,\n      input_schema: @common.InputSchema::Parameters(\n        [\n          {\n            name: \"name\",\n            source: @common.FieldSource::UserSupplied,\n            schema: @schema.append_wire_type_with(\n              schema_encoder,\n              (@schema.TypeTag::{  } : @schema.TypeTag[String]),\n            ),\n            metadata: @schema.empty_wire_metadata(),\n          },\n        ],\n      ),\n    },\n    methods: [\n      {\n        name: \"increment\",\n        description: \"Increments the counter by one\",\n        http_endpoint: [],\n        prompt_hint: None,\n        input_schema: @common.InputSchema::Parameters([]),\n        output_schema: @common.OutputSchema::Unit,\n        read_only: None,\n      },\n      {\n        name: \"add\",\n        description: \"Adds a value to the counter\",\n        http_endpoint: [],\n        prompt_hint: None,\n        input_schema: @common.InputSchema::Parameters(\n          [\n            {\n              name: \"value\",\n              source: @common.FieldSource::UserSupplied,\n              schema: @schema.append_wire_type_with(\n                schema_encoder,\n                (@schema.TypeTag::{  } : @schema.TypeTag[UInt64]),\n              ),\n              metadata: @schema.empty_wire_metadata(),\n            },\n          ],\n        ),\n        output_schema: @common.OutputSchema::Single(\n          @schema.append_wire_type_with(\n            schema_encoder,\n            (@schema.TypeTag::{  } : @schema.TypeTag[UInt64]),\n          ),\n        ),\n        read_only: None,\n      },\n    ],\n    dependencies: [],\n    mode: @common.AgentMode::DURABLE,\n    http_mount: None,\n    snapshotting: @common.Snapshotting::Disabled,\n    config: [],\n    schema: {\n      type_nodes: schema_encoder.nodes,\n      defs: schema_encoder.defs,\n      root: schema_root,\n    },\n  }\n  @agents.register_agent(\n    {\n      name: \"Counter\",\n      agent_type: counter_type_def,\n      construct: async fn(input, principal) {\n        let _ = principal\n        try {\n          let params = @agents.decode_wire_input(input, 1, \"Counter::new\")\n          defer params.abort()\n          let name :String = \n            @agents.decode_wire_param(params, 0, \"Counter::new\")\n          params.finish()\n          let agent = Counter::new(name)\n          let constructed = @agents.ConstructedAgent::{\n            raw: agent,\n            snapshottable: None,\n            snapshot_format: None,\n            multipart_snapshottable: None,\n          }\n          Ok(constructed)\n        } catch{\n          @common.AgentError::InvalidInput(value) => \n            Err(@common.AgentError::InvalidInput(value))\n          @common.AgentError::InvalidMethod(value) => \n            Err(@common.AgentError::InvalidMethod(value))\n          @common.AgentError::InvalidType(value) => \n            Err(@common.AgentError::InvalidType(value))\n          @common.AgentError::InvalidAgentId(value) => \n            Err(@common.AgentError::InvalidAgentId(value))\n          @common.AgentError::CustomError(value) => \n            Err(@common.AgentError::CustomError(value))\n          e => raise  e\n        }\n      },\n      load_snapshot: None,\n    },\n  )\n}\n\n///|\n///\n#warnings(\"-partial_match\")\nimpl @agents.RawAgent for Counter with fn invoke(\n  self,\n  method_name,\n  input,\n  principal,\n) {\n  let _ = principal\n  try {\n    match method_name {\n      \"increment\" => {\n        let params = @agents.decode_wire_input(input, 0, \"Counter.increment\")\n        defer params.abort()\n        params.finish()\n        self.increment()\n        Ok(None)\n      }\n      \"add\" => {\n        let params = @agents.decode_wire_input(input, 1, \"Counter.add\")\n        defer params.abort()\n        let value :UInt64 = @agents.decode_wire_param(params, 0, \"Counter.add\")\n        params.finish()\n        let result = self.add(value)\n        Ok(Some(@agents.encode_wire_output(result)))\n      }\n      other => {\n        @agents.discard_wire_value(input)\n        Err(@common.AgentError::InvalidMethod(other))\n      }\n    }\n  } catch{\n    @common.AgentError::InvalidInput(message) => \n      Err(@common.AgentError::InvalidInput(message))\n    @common.AgentError::InvalidMethod(method_name) => \n      Err(@common.AgentError::InvalidMethod(method_name))\n    @common.AgentError::InvalidType(message) => \n      Err(@common.AgentError::InvalidType(message))\n    @common.AgentError::InvalidAgentId(message) => \n      Err(@common.AgentError::InvalidAgentId(message))\n    @common.AgentError::CustomError(value) => \n      Err(@common.AgentError::CustomError(value))\n  }\n}\n\n"
+      #|"///|\n///\nfn init {\n  let schema_encoder = @schema.WireTypeEncoder::new()\n  let schema_root = schema_encoder.push(@types.RecordType([]))\n  let counter_type_def :@common.AgentType = {\n    type_name: \"Counter\",\n    kind: @common.AgentTypeKind::REGULAR,\n    description: \"A counter agent\",\n    source_language: \"moonbit\",\n    constructor_: {\n      name: Some(\"new\"),\n      description: \"Creates a new counter\",\n      prompt_hint: None,\n      input_schema: @common.InputSchema::Parameters(\n        [\n          {\n            name: \"name\",\n            source: @common.FieldSource::UserSupplied,\n            schema: @schema.append_wire_type_with(\n              schema_encoder,\n              (@schema.TypeTag::{  } : @schema.TypeTag[String]),\n            ),\n            metadata: @schema.empty_wire_metadata(),\n          },\n        ],\n      ),\n    },\n    methods: [\n      {\n        name: \"increment\",\n        description: \"Increments the counter by one\",\n        http_endpoint: [],\n        prompt_hint: None,\n        input_schema: @common.InputSchema::Parameters([]),\n        output_schema: @common.OutputSchema::Unit,\n        read_only: None,\n      },\n      {\n        name: \"add\",\n        description: \"Adds a value to the counter\",\n        http_endpoint: [],\n        prompt_hint: None,\n        input_schema: @common.InputSchema::Parameters(\n          [\n            {\n              name: \"value\",\n              source: @common.FieldSource::UserSupplied,\n              schema: @schema.append_wire_type_with(\n                schema_encoder,\n                (@schema.TypeTag::{  } : @schema.TypeTag[UInt64]),\n              ),\n              metadata: @schema.empty_wire_metadata(),\n            },\n          ],\n        ),\n        output_schema: @common.OutputSchema::Single(\n          @schema.append_wire_type_with(\n            schema_encoder,\n            (@schema.TypeTag::{  } : @schema.TypeTag[UInt64]),\n          ),\n        ),\n        read_only: None,\n      },\n    ],\n    dependencies: [],\n    mode: @common.AgentMode::DURABLE,\n    serial: true,\n    http_mount: None,\n    snapshotting: @common.Snapshotting::Disabled,\n    config: [],\n    a2a: None,\n    schema: {\n      type_nodes: schema_encoder.nodes,\n      defs: schema_encoder.defs,\n      root: schema_root,\n    },\n  }\n  @agents.register_agent(\n    {\n      name: \"Counter\",\n      agent_type: counter_type_def,\n      construct: async fn(input, context) {\n        let _ = context\n        try {\n          let params = @agents.decode_wire_input(input, 1, \"Counter::new\")\n          defer params.abort()\n          let name :String = \n            @agents.decode_wire_param(params, 0, \"Counter::new\")\n          params.finish()\n          let agent = Counter::new(name)\n          let constructed = @agents.ConstructedAgent::{\n            raw: agent,\n            snapshottable: None,\n            snapshot_format: None,\n            multipart_snapshottable: None,\n          }\n          Ok(constructed)\n        } catch{\n          @common.AgentError::InvalidInput(value) => \n            Err(@common.AgentError::InvalidInput(value))\n          @common.AgentError::InvalidMethod(value) => \n            Err(@common.AgentError::InvalidMethod(value))\n          @common.AgentError::InvalidType(value) => \n            Err(@common.AgentError::InvalidType(value))\n          @common.AgentError::InvalidAgentId(value) => \n            Err(@common.AgentError::InvalidAgentId(value))\n          @common.AgentError::CustomError(value) => \n            Err(@common.AgentError::CustomError(value))\n          e => raise  e\n        }\n      },\n      load_snapshot: None,\n    },\n  )\n}\n\n///|\n///\n#warnings(\"-partial_match\")\nimpl @agents.RawAgent for Counter with fn invoke(\n  self,\n  method_name,\n  input,\n  context,\n) {\n  let _ = context\n  try {\n    match method_name {\n      \"increment\" => {\n        let params = @agents.decode_wire_input(input, 0, \"Counter.increment\")\n        defer params.abort()\n        params.finish()\n        self.increment()\n        Ok(None)\n      }\n      \"add\" => {\n        let params = @agents.decode_wire_input(input, 1, \"Counter.add\")\n        defer params.abort()\n        let value :UInt64 = @agents.decode_wire_param(params, 0, \"Counter.add\")\n        params.finish()\n        let result = self.add(value)\n        Ok(Some(@agents.encode_wire_output(result)))\n      }\n      other => {\n        @agents.discard_wire_value(input)\n        Err(@common.AgentError::InvalidMethod(other))\n      }\n    }\n  } catch{\n    @common.AgentError::InvalidInput(message) => \n      Err(@common.AgentError::InvalidInput(message))\n    @common.AgentError::InvalidMethod(method_name) => \n      Err(@common.AgentError::InvalidMethod(method_name))\n    @common.AgentError::InvalidType(message) => \n      Err(@common.AgentError::InvalidType(message))\n    @common.AgentError::InvalidAgentId(message) => \n      Err(@common.AgentError::InvalidAgentId(message))\n    @common.AgentError::CustomError(value) => \n      Err(@common.AgentError::CustomError(value))\n  }\n}\n\n"
     ),
   )
 }
@@ -660,7 +680,7 @@ test "end-to-end: agent with prompt hints" {
   debug_inspect(
     output,
     content=(
-      #|"///|\n///\nfn init {\n  let schema_encoder = @schema.WireTypeEncoder::new()\n  let schema_root = schema_encoder.push(@types.RecordType([]))\n  let smartAgent_type_def :@common.AgentType = {\n    type_name: \"SmartAgent\",\n    kind: @common.AgentTypeKind::REGULAR,\n    description: \"A smart agent\",\n    source_language: \"moonbit\",\n    constructor_: {\n      name: Some(\"new\"),\n      description: \"Creates a smart agent\",\n      prompt_hint: Some(\"Provide a JSON config string\"),\n      input_schema: @common.InputSchema::Parameters(\n        [\n          {\n            name: \"config\",\n            source: @common.FieldSource::UserSupplied,\n            schema: @schema.append_wire_type_with(\n              schema_encoder,\n              (@schema.TypeTag::{  } : @schema.TypeTag[String]),\n            ),\n            metadata: @schema.empty_wire_metadata(),\n          },\n        ],\n      ),\n    },\n    methods: [\n      {\n        name: \"process\",\n        description: \"Processes input text\",\n        http_endpoint: [],\n        prompt_hint: Some(\"Pass natural language text\"),\n        input_schema: @common.InputSchema::Parameters(\n          [\n            {\n              name: \"text\",\n              source: @common.FieldSource::UserSupplied,\n              schema: @schema.append_wire_type_with(\n                schema_encoder,\n                (@schema.TypeTag::{  } : @schema.TypeTag[String]),\n              ),\n              metadata: @schema.empty_wire_metadata(),\n            },\n          ],\n        ),\n        output_schema: @common.OutputSchema::Single(\n          @schema.append_wire_type_with(\n            schema_encoder,\n            (@schema.TypeTag::{  } : @schema.TypeTag[String]),\n          ),\n        ),\n        read_only: None,\n      },\n    ],\n    dependencies: [],\n    mode: @common.AgentMode::DURABLE,\n    http_mount: None,\n    snapshotting: @common.Snapshotting::Disabled,\n    config: [],\n    schema: {\n      type_nodes: schema_encoder.nodes,\n      defs: schema_encoder.defs,\n      root: schema_root,\n    },\n  }\n  @agents.register_agent(\n    {\n      name: \"SmartAgent\",\n      agent_type: smartAgent_type_def,\n      construct: async fn(input, principal) {\n        let _ = principal\n        try {\n          let params = @agents.decode_wire_input(input, 1, \"SmartAgent::new\")\n          defer params.abort()\n          let config :String = \n            @agents.decode_wire_param(params, 0, \"SmartAgent::new\")\n          params.finish()\n          let agent = SmartAgent::new(config)\n          let constructed = @agents.ConstructedAgent::{\n            raw: agent,\n            snapshottable: None,\n            snapshot_format: None,\n            multipart_snapshottable: None,\n          }\n          Ok(constructed)\n        } catch{\n          @common.AgentError::InvalidInput(value) => \n            Err(@common.AgentError::InvalidInput(value))\n          @common.AgentError::InvalidMethod(value) => \n            Err(@common.AgentError::InvalidMethod(value))\n          @common.AgentError::InvalidType(value) => \n            Err(@common.AgentError::InvalidType(value))\n          @common.AgentError::InvalidAgentId(value) => \n            Err(@common.AgentError::InvalidAgentId(value))\n          @common.AgentError::CustomError(value) => \n            Err(@common.AgentError::CustomError(value))\n          e => raise  e\n        }\n      },\n      load_snapshot: None,\n    },\n  )\n}\n\n///|\n///\n#warnings(\"-partial_match\")\nimpl @agents.RawAgent for SmartAgent with fn invoke(\n  self,\n  method_name,\n  input,\n  principal,\n) {\n  let _ = principal\n  try {\n    match method_name {\n      \"process\" => {\n        let params = @agents.decode_wire_input(input, 1, \"SmartAgent.process\")\n        defer params.abort()\n        let text :String = \n          @agents.decode_wire_param(params, 0, \"SmartAgent.process\")\n        params.finish()\n        let result = self.process(text)\n        Ok(Some(@agents.encode_wire_output(result)))\n      }\n      other => {\n        @agents.discard_wire_value(input)\n        Err(@common.AgentError::InvalidMethod(other))\n      }\n    }\n  } catch{\n    @common.AgentError::InvalidInput(message) => \n      Err(@common.AgentError::InvalidInput(message))\n    @common.AgentError::InvalidMethod(method_name) => \n      Err(@common.AgentError::InvalidMethod(method_name))\n    @common.AgentError::InvalidType(message) => \n      Err(@common.AgentError::InvalidType(message))\n    @common.AgentError::InvalidAgentId(message) => \n      Err(@common.AgentError::InvalidAgentId(message))\n    @common.AgentError::CustomError(value) => \n      Err(@common.AgentError::CustomError(value))\n  }\n}\n\n"
+      #|"///|\n///\nfn init {\n  let schema_encoder = @schema.WireTypeEncoder::new()\n  let schema_root = schema_encoder.push(@types.RecordType([]))\n  let smartAgent_type_def :@common.AgentType = {\n    type_name: \"SmartAgent\",\n    kind: @common.AgentTypeKind::REGULAR,\n    description: \"A smart agent\",\n    source_language: \"moonbit\",\n    constructor_: {\n      name: Some(\"new\"),\n      description: \"Creates a smart agent\",\n      prompt_hint: Some(\"Provide a JSON config string\"),\n      input_schema: @common.InputSchema::Parameters(\n        [\n          {\n            name: \"config\",\n            source: @common.FieldSource::UserSupplied,\n            schema: @schema.append_wire_type_with(\n              schema_encoder,\n              (@schema.TypeTag::{  } : @schema.TypeTag[String]),\n            ),\n            metadata: @schema.empty_wire_metadata(),\n          },\n        ],\n      ),\n    },\n    methods: [\n      {\n        name: \"process\",\n        description: \"Processes input text\",\n        http_endpoint: [],\n        prompt_hint: Some(\"Pass natural language text\"),\n        input_schema: @common.InputSchema::Parameters(\n          [\n            {\n              name: \"text\",\n              source: @common.FieldSource::UserSupplied,\n              schema: @schema.append_wire_type_with(\n                schema_encoder,\n                (@schema.TypeTag::{  } : @schema.TypeTag[String]),\n              ),\n              metadata: @schema.empty_wire_metadata(),\n            },\n          ],\n        ),\n        output_schema: @common.OutputSchema::Single(\n          @schema.append_wire_type_with(\n            schema_encoder,\n            (@schema.TypeTag::{  } : @schema.TypeTag[String]),\n          ),\n        ),\n        read_only: None,\n      },\n    ],\n    dependencies: [],\n    mode: @common.AgentMode::DURABLE,\n    serial: true,\n    http_mount: None,\n    snapshotting: @common.Snapshotting::Disabled,\n    config: [],\n    a2a: None,\n    schema: {\n      type_nodes: schema_encoder.nodes,\n      defs: schema_encoder.defs,\n      root: schema_root,\n    },\n  }\n  @agents.register_agent(\n    {\n      name: \"SmartAgent\",\n      agent_type: smartAgent_type_def,\n      construct: async fn(input, context) {\n        let _ = context\n        try {\n          let params = @agents.decode_wire_input(input, 1, \"SmartAgent::new\")\n          defer params.abort()\n          let config :String = \n            @agents.decode_wire_param(params, 0, \"SmartAgent::new\")\n          params.finish()\n          let agent = SmartAgent::new(config)\n          let constructed = @agents.ConstructedAgent::{\n            raw: agent,\n            snapshottable: None,\n            snapshot_format: None,\n            multipart_snapshottable: None,\n          }\n          Ok(constructed)\n        } catch{\n          @common.AgentError::InvalidInput(value) => \n            Err(@common.AgentError::InvalidInput(value))\n          @common.AgentError::InvalidMethod(value) => \n            Err(@common.AgentError::InvalidMethod(value))\n          @common.AgentError::InvalidType(value) => \n            Err(@common.AgentError::InvalidType(value))\n          @common.AgentError::InvalidAgentId(value) => \n            Err(@common.AgentError::InvalidAgentId(value))\n          @common.AgentError::CustomError(value) => \n            Err(@common.AgentError::CustomError(value))\n          e => raise  e\n        }\n      },\n      load_snapshot: None,\n    },\n  )\n}\n\n///|\n///\n#warnings(\"-partial_match\")\nimpl @agents.RawAgent for SmartAgent with fn invoke(\n  self,\n  method_name,\n  input,\n  context,\n) {\n  let _ = context\n  try {\n    match method_name {\n      \"process\" => {\n        let params = @agents.decode_wire_input(input, 1, \"SmartAgent.process\")\n        defer params.abort()\n        let text :String = \n          @agents.decode_wire_param(params, 0, \"SmartAgent.process\")\n        params.finish()\n        let result = self.process(text)\n        Ok(Some(@agents.encode_wire_output(result)))\n      }\n      other => {\n        @agents.discard_wire_value(input)\n        Err(@common.AgentError::InvalidMethod(other))\n      }\n    }\n  } catch{\n    @common.AgentError::InvalidInput(message) => \n      Err(@common.AgentError::InvalidInput(message))\n    @common.AgentError::InvalidMethod(method_name) => \n      Err(@common.AgentError::InvalidMethod(method_name))\n    @common.AgentError::InvalidType(message) => \n      Err(@common.AgentError::InvalidType(message))\n    @common.AgentError::InvalidAgentId(message) => \n      Err(@common.AgentError::InvalidAgentId(message))\n    @common.AgentError::CustomError(value) => \n      Err(@common.AgentError::CustomError(value))\n  }\n}\n\n"
     ),
   )
 }
@@ -686,7 +706,7 @@ test "end-to-end: agent with complex param types" {
   debug_inspect(
     output,
     content=(
-      #|"///|\n///\nfn init {\n  let schema_encoder = @schema.WireTypeEncoder::new()\n  let schema_root = schema_encoder.push(@types.RecordType([]))\n  let processor_type_def :@common.AgentType = {\n    type_name: \"Processor\",\n    kind: @common.AgentTypeKind::REGULAR,\n    description: \"A data processor\",\n    source_language: \"moonbit\",\n    constructor_: {\n      name: Some(\"new\"),\n      description: \"Creates a new Processor\",\n      prompt_hint: None,\n      input_schema: @common.InputSchema::Parameters(\n        [\n          {\n            name: \"name\",\n            source: @common.FieldSource::UserSupplied,\n            schema: @schema.append_wire_type_with(\n              schema_encoder,\n              (@schema.TypeTag::{  } : @schema.TypeTag[String]),\n            ),\n            metadata: @schema.empty_wire_metadata(),\n          },\n        ],\n      ),\n    },\n    methods: [\n      {\n        name: \"batch\",\n        description: \"Processes a batch of items\",\n        http_endpoint: [],\n        prompt_hint: None,\n        input_schema: @common.InputSchema::Parameters(\n          [\n            {\n              name: \"items\",\n              source: @common.FieldSource::UserSupplied,\n              schema: @schema.append_wire_type_with(\n                schema_encoder,\n                (@schema.TypeTag::{  } : @schema.TypeTag[Array[String]]),\n              ),\n              metadata: @schema.empty_wire_metadata(),\n            },\n            {\n              name: \"count\",\n              source: @common.FieldSource::UserSupplied,\n              schema: @schema.append_wire_type_with(\n                schema_encoder,\n                (@schema.TypeTag::{  } : @schema.TypeTag[UInt64?]),\n              ),\n              metadata: @schema.empty_wire_metadata(),\n            },\n          ],\n        ),\n        output_schema: @common.OutputSchema::Single(\n          @schema.append_wire_type_with(\n            schema_encoder,\n            (@schema.TypeTag::{  } : @schema.TypeTag[Array[String]]),\n          ),\n        ),\n        read_only: None,\n      },\n    ],\n    dependencies: [],\n    mode: @common.AgentMode::DURABLE,\n    http_mount: None,\n    snapshotting: @common.Snapshotting::Disabled,\n    config: [],\n    schema: {\n      type_nodes: schema_encoder.nodes,\n      defs: schema_encoder.defs,\n      root: schema_root,\n    },\n  }\n  @agents.register_agent(\n    {\n      name: \"Processor\",\n      agent_type: processor_type_def,\n      construct: async fn(input, principal) {\n        let _ = principal\n        try {\n          let params = @agents.decode_wire_input(input, 1, \"Processor::new\")\n          defer params.abort()\n          let name :String = \n            @agents.decode_wire_param(params, 0, \"Processor::new\")\n          params.finish()\n          let agent = Processor::new(name)\n          let constructed = @agents.ConstructedAgent::{\n            raw: agent,\n            snapshottable: None,\n            snapshot_format: None,\n            multipart_snapshottable: None,\n          }\n          Ok(constructed)\n        } catch{\n          @common.AgentError::InvalidInput(value) => \n            Err(@common.AgentError::InvalidInput(value))\n          @common.AgentError::InvalidMethod(value) => \n            Err(@common.AgentError::InvalidMethod(value))\n          @common.AgentError::InvalidType(value) => \n            Err(@common.AgentError::InvalidType(value))\n          @common.AgentError::InvalidAgentId(value) => \n            Err(@common.AgentError::InvalidAgentId(value))\n          @common.AgentError::CustomError(value) => \n            Err(@common.AgentError::CustomError(value))\n          e => raise  e\n        }\n      },\n      load_snapshot: None,\n    },\n  )\n}\n\n///|\n///\n#warnings(\"-partial_match\")\nimpl @agents.RawAgent for Processor with fn invoke(\n  self,\n  method_name,\n  input,\n  principal,\n) {\n  let _ = principal\n  try {\n    match method_name {\n      \"batch\" => {\n        let params = @agents.decode_wire_input(input, 2, \"Processor.batch\")\n        defer params.abort()\n        let items :Array[String] = \n          @agents.decode_wire_param(params, 0, \"Processor.batch\")\n        let count :UInt64? = \n          @agents.decode_wire_param(params, 1, \"Processor.batch\")\n        params.finish()\n        let result = self.batch(items, count)\n        Ok(Some(@agents.encode_wire_output(result)))\n      }\n      other => {\n        @agents.discard_wire_value(input)\n        Err(@common.AgentError::InvalidMethod(other))\n      }\n    }\n  } catch{\n    @common.AgentError::InvalidInput(message) => \n      Err(@common.AgentError::InvalidInput(message))\n    @common.AgentError::InvalidMethod(method_name) => \n      Err(@common.AgentError::InvalidMethod(method_name))\n    @common.AgentError::InvalidType(message) => \n      Err(@common.AgentError::InvalidType(message))\n    @common.AgentError::InvalidAgentId(message) => \n      Err(@common.AgentError::InvalidAgentId(message))\n    @common.AgentError::CustomError(value) => \n      Err(@common.AgentError::CustomError(value))\n  }\n}\n\n"
+      #|"///|\n///\nfn init {\n  let schema_encoder = @schema.WireTypeEncoder::new()\n  let schema_root = schema_encoder.push(@types.RecordType([]))\n  let processor_type_def :@common.AgentType = {\n    type_name: \"Processor\",\n    kind: @common.AgentTypeKind::REGULAR,\n    description: \"A data processor\",\n    source_language: \"moonbit\",\n    constructor_: {\n      name: Some(\"new\"),\n      description: \"Creates a new Processor\",\n      prompt_hint: None,\n      input_schema: @common.InputSchema::Parameters(\n        [\n          {\n            name: \"name\",\n            source: @common.FieldSource::UserSupplied,\n            schema: @schema.append_wire_type_with(\n              schema_encoder,\n              (@schema.TypeTag::{  } : @schema.TypeTag[String]),\n            ),\n            metadata: @schema.empty_wire_metadata(),\n          },\n        ],\n      ),\n    },\n    methods: [\n      {\n        name: \"batch\",\n        description: \"Processes a batch of items\",\n        http_endpoint: [],\n        prompt_hint: None,\n        input_schema: @common.InputSchema::Parameters(\n          [\n            {\n              name: \"items\",\n              source: @common.FieldSource::UserSupplied,\n              schema: @schema.append_wire_type_with(\n                schema_encoder,\n                (@schema.TypeTag::{  } : @schema.TypeTag[Array[String]]),\n              ),\n              metadata: @schema.empty_wire_metadata(),\n            },\n            {\n              name: \"count\",\n              source: @common.FieldSource::UserSupplied,\n              schema: @schema.append_wire_type_with(\n                schema_encoder,\n                (@schema.TypeTag::{  } : @schema.TypeTag[UInt64?]),\n              ),\n              metadata: @schema.empty_wire_metadata(),\n            },\n          ],\n        ),\n        output_schema: @common.OutputSchema::Single(\n          @schema.append_wire_type_with(\n            schema_encoder,\n            (@schema.TypeTag::{  } : @schema.TypeTag[Array[String]]),\n          ),\n        ),\n        read_only: None,\n      },\n    ],\n    dependencies: [],\n    mode: @common.AgentMode::DURABLE,\n    serial: true,\n    http_mount: None,\n    snapshotting: @common.Snapshotting::Disabled,\n    config: [],\n    a2a: None,\n    schema: {\n      type_nodes: schema_encoder.nodes,\n      defs: schema_encoder.defs,\n      root: schema_root,\n    },\n  }\n  @agents.register_agent(\n    {\n      name: \"Processor\",\n      agent_type: processor_type_def,\n      construct: async fn(input, context) {\n        let _ = context\n        try {\n          let params = @agents.decode_wire_input(input, 1, \"Processor::new\")\n          defer params.abort()\n          let name :String = \n            @agents.decode_wire_param(params, 0, \"Processor::new\")\n          params.finish()\n          let agent = Processor::new(name)\n          let constructed = @agents.ConstructedAgent::{\n            raw: agent,\n            snapshottable: None,\n            snapshot_format: None,\n            multipart_snapshottable: None,\n          }\n          Ok(constructed)\n        } catch{\n          @common.AgentError::InvalidInput(value) => \n            Err(@common.AgentError::InvalidInput(value))\n          @common.AgentError::InvalidMethod(value) => \n            Err(@common.AgentError::InvalidMethod(value))\n          @common.AgentError::InvalidType(value) => \n            Err(@common.AgentError::InvalidType(value))\n          @common.AgentError::InvalidAgentId(value) => \n            Err(@common.AgentError::InvalidAgentId(value))\n          @common.AgentError::CustomError(value) => \n            Err(@common.AgentError::CustomError(value))\n          e => raise  e\n        }\n      },\n      load_snapshot: None,\n    },\n  )\n}\n\n///|\n///\n#warnings(\"-partial_match\")\nimpl @agents.RawAgent for Processor with fn invoke(\n  self,\n  method_name,\n  input,\n  context,\n) {\n  let _ = context\n  try {\n    match method_name {\n      \"batch\" => {\n        let params = @agents.decode_wire_input(input, 2, \"Processor.batch\")\n        defer params.abort()\n        let items :Array[String] = \n          @agents.decode_wire_param(params, 0, \"Processor.batch\")\n        let count :UInt64? = \n          @agents.decode_wire_param(params, 1, \"Processor.batch\")\n        params.finish()\n        let result = self.batch(items, count)\n        Ok(Some(@agents.encode_wire_output(result)))\n      }\n      other => {\n        @agents.discard_wire_value(input)\n        Err(@common.AgentError::InvalidMethod(other))\n      }\n    }\n  } catch{\n    @common.AgentError::InvalidInput(message) => \n      Err(@common.AgentError::InvalidInput(message))\n    @common.AgentError::InvalidMethod(method_name) => \n      Err(@common.AgentError::InvalidMethod(method_name))\n    @common.AgentError::InvalidType(message) => \n      Err(@common.AgentError::InvalidType(message))\n    @common.AgentError::InvalidAgentId(message) => \n      Err(@common.AgentError::InvalidAgentId(message))\n    @common.AgentError::CustomError(value) => \n      Err(@common.AgentError::CustomError(value))\n  }\n}\n\n"
     ),
   )
 }
@@ -714,7 +734,7 @@ test "end-to-end: agent with no constructor params" {
   debug_inspect(
     output,
     content=(
-      #|"///|\n///\nfn init {\n  let schema_encoder = @schema.WireTypeEncoder::new()\n  let schema_root = schema_encoder.push(@types.RecordType([]))\n  let worker_type_def :@common.AgentType = {\n    type_name: \"Worker\",\n    kind: @common.AgentTypeKind::REGULAR,\n    description: \"A simple worker\",\n    source_language: \"moonbit\",\n    constructor_: {\n      name: Some(\"new\"),\n      description: \"Creates a default worker\",\n      prompt_hint: None,\n      input_schema: @common.InputSchema::Parameters([]),\n    },\n    methods: [\n      {\n        name: \"run\",\n        description: \"Does work\",\n        http_endpoint: [],\n        prompt_hint: None,\n        input_schema: @common.InputSchema::Parameters([]),\n        output_schema: @common.OutputSchema::Single(\n          @schema.append_wire_type_with(\n            schema_encoder,\n            (@schema.TypeTag::{  } : @schema.TypeTag[Int]),\n          ),\n        ),\n        read_only: None,\n      },\n    ],\n    dependencies: [],\n    mode: @common.AgentMode::DURABLE,\n    http_mount: None,\n    snapshotting: @common.Snapshotting::Disabled,\n    config: [],\n    schema: {\n      type_nodes: schema_encoder.nodes,\n      defs: schema_encoder.defs,\n      root: schema_root,\n    },\n  }\n  @agents.register_agent(\n    {\n      name: \"Worker\",\n      agent_type: worker_type_def,\n      construct: async fn(input, principal) {\n        let _ = principal\n        try {\n          let params = @agents.decode_wire_input(input, 0, \"Worker::new\")\n          defer params.abort()\n          params.finish()\n          let agent = Worker::new()\n          let constructed = @agents.ConstructedAgent::{\n            raw: agent,\n            snapshottable: None,\n            snapshot_format: None,\n            multipart_snapshottable: None,\n          }\n          Ok(constructed)\n        } catch{\n          @common.AgentError::InvalidInput(value) => \n            Err(@common.AgentError::InvalidInput(value))\n          @common.AgentError::InvalidMethod(value) => \n            Err(@common.AgentError::InvalidMethod(value))\n          @common.AgentError::InvalidType(value) => \n            Err(@common.AgentError::InvalidType(value))\n          @common.AgentError::InvalidAgentId(value) => \n            Err(@common.AgentError::InvalidAgentId(value))\n          @common.AgentError::CustomError(value) => \n            Err(@common.AgentError::CustomError(value))\n          e => raise  e\n        }\n      },\n      load_snapshot: None,\n    },\n  )\n}\n\n///|\n///\n#warnings(\"-partial_match\")\nimpl @agents.RawAgent for Worker with fn invoke(\n  self,\n  method_name,\n  input,\n  principal,\n) {\n  let _ = principal\n  try {\n    match method_name {\n      \"run\" => {\n        let params = @agents.decode_wire_input(input, 0, \"Worker.run\")\n        defer params.abort()\n        params.finish()\n        let result = self.run()\n        Ok(Some(@agents.encode_wire_output(result)))\n      }\n      other => {\n        @agents.discard_wire_value(input)\n        Err(@common.AgentError::InvalidMethod(other))\n      }\n    }\n  } catch{\n    @common.AgentError::InvalidInput(message) => \n      Err(@common.AgentError::InvalidInput(message))\n    @common.AgentError::InvalidMethod(method_name) => \n      Err(@common.AgentError::InvalidMethod(method_name))\n    @common.AgentError::InvalidType(message) => \n      Err(@common.AgentError::InvalidType(message))\n    @common.AgentError::InvalidAgentId(message) => \n      Err(@common.AgentError::InvalidAgentId(message))\n    @common.AgentError::CustomError(value) => \n      Err(@common.AgentError::CustomError(value))\n  }\n}\n\n"
+      #|"///|\n///\nfn init {\n  let schema_encoder = @schema.WireTypeEncoder::new()\n  let schema_root = schema_encoder.push(@types.RecordType([]))\n  let worker_type_def :@common.AgentType = {\n    type_name: \"Worker\",\n    kind: @common.AgentTypeKind::REGULAR,\n    description: \"A simple worker\",\n    source_language: \"moonbit\",\n    constructor_: {\n      name: Some(\"new\"),\n      description: \"Creates a default worker\",\n      prompt_hint: None,\n      input_schema: @common.InputSchema::Parameters([]),\n    },\n    methods: [\n      {\n        name: \"run\",\n        description: \"Does work\",\n        http_endpoint: [],\n        prompt_hint: None,\n        input_schema: @common.InputSchema::Parameters([]),\n        output_schema: @common.OutputSchema::Single(\n          @schema.append_wire_type_with(\n            schema_encoder,\n            (@schema.TypeTag::{  } : @schema.TypeTag[Int]),\n          ),\n        ),\n        read_only: None,\n      },\n    ],\n    dependencies: [],\n    mode: @common.AgentMode::DURABLE,\n    serial: true,\n    http_mount: None,\n    snapshotting: @common.Snapshotting::Disabled,\n    config: [],\n    a2a: None,\n    schema: {\n      type_nodes: schema_encoder.nodes,\n      defs: schema_encoder.defs,\n      root: schema_root,\n    },\n  }\n  @agents.register_agent(\n    {\n      name: \"Worker\",\n      agent_type: worker_type_def,\n      construct: async fn(input, context) {\n        let _ = context\n        try {\n          let params = @agents.decode_wire_input(input, 0, \"Worker::new\")\n          defer params.abort()\n          params.finish()\n          let agent = Worker::new()\n          let constructed = @agents.ConstructedAgent::{\n            raw: agent,\n            snapshottable: None,\n            snapshot_format: None,\n            multipart_snapshottable: None,\n          }\n          Ok(constructed)\n        } catch{\n          @common.AgentError::InvalidInput(value) => \n            Err(@common.AgentError::InvalidInput(value))\n          @common.AgentError::InvalidMethod(value) => \n            Err(@common.AgentError::InvalidMethod(value))\n          @common.AgentError::InvalidType(value) => \n            Err(@common.AgentError::InvalidType(value))\n          @common.AgentError::InvalidAgentId(value) => \n            Err(@common.AgentError::InvalidAgentId(value))\n          @common.AgentError::CustomError(value) => \n            Err(@common.AgentError::CustomError(value))\n          e => raise  e\n        }\n      },\n      load_snapshot: None,\n    },\n  )\n}\n\n///|\n///\n#warnings(\"-partial_match\")\nimpl @agents.RawAgent for Worker with fn invoke(\n  self,\n  method_name,\n  input,\n  context,\n) {\n  let _ = context\n  try {\n    match method_name {\n      \"run\" => {\n        let params = @agents.decode_wire_input(input, 0, \"Worker.run\")\n        defer params.abort()\n        params.finish()\n        let result = self.run()\n        Ok(Some(@agents.encode_wire_output(result)))\n      }\n      other => {\n        @agents.discard_wire_value(input)\n        Err(@common.AgentError::InvalidMethod(other))\n      }\n    }\n  } catch{\n    @common.AgentError::InvalidInput(message) => \n      Err(@common.AgentError::InvalidInput(message))\n    @common.AgentError::InvalidMethod(method_name) => \n      Err(@common.AgentError::InvalidMethod(method_name))\n    @common.AgentError::InvalidType(message) => \n      Err(@common.AgentError::InvalidType(message))\n    @common.AgentError::InvalidAgentId(message) => \n      Err(@common.AgentError::InvalidAgentId(message))\n    @common.AgentError::CustomError(value) => \n      Err(@common.AgentError::CustomError(value))\n  }\n}\n\n"
     ),
   )
 }
@@ -743,7 +763,7 @@ test "end-to-end: agent split across multiple files" {
   debug_inspect(
     output,
     content=(
-      #|"///|\n///\nfn init {\n  let schema_encoder = @schema.WireTypeEncoder::new()\n  let schema_root = schema_encoder.push(@types.RecordType([]))\n  let multiAgent_type_def :@common.AgentType = {\n    type_name: \"MultiAgent\",\n    kind: @common.AgentTypeKind::REGULAR,\n    description: \"A multi-file agent\",\n    source_language: \"moonbit\",\n    constructor_: {\n      name: Some(\"new\"),\n      description: \"Creates a new MultiAgent\",\n      prompt_hint: None,\n      input_schema: @common.InputSchema::Parameters(\n        [\n          {\n            name: \"id\",\n            source: @common.FieldSource::UserSupplied,\n            schema: @schema.append_wire_type_with(\n              schema_encoder,\n              (@schema.TypeTag::{  } : @schema.TypeTag[UInt64]),\n            ),\n            metadata: @schema.empty_wire_metadata(),\n          },\n        ],\n      ),\n    },\n    methods: [\n      {\n        name: \"get_id\",\n        description: \"Gets the ID\",\n        http_endpoint: [],\n        prompt_hint: None,\n        input_schema: @common.InputSchema::Parameters([]),\n        output_schema: @common.OutputSchema::Single(\n          @schema.append_wire_type_with(\n            schema_encoder,\n            (@schema.TypeTag::{  } : @schema.TypeTag[UInt64]),\n          ),\n        ),\n        read_only: None,\n      },\n    ],\n    dependencies: [],\n    mode: @common.AgentMode::DURABLE,\n    http_mount: None,\n    snapshotting: @common.Snapshotting::Disabled,\n    config: [],\n    schema: {\n      type_nodes: schema_encoder.nodes,\n      defs: schema_encoder.defs,\n      root: schema_root,\n    },\n  }\n  @agents.register_agent(\n    {\n      name: \"MultiAgent\",\n      agent_type: multiAgent_type_def,\n      construct: async fn(input, principal) {\n        let _ = principal\n        try {\n          let params = @agents.decode_wire_input(input, 1, \"MultiAgent::new\")\n          defer params.abort()\n          let id :UInt64 = \n            @agents.decode_wire_param(params, 0, \"MultiAgent::new\")\n          params.finish()\n          let agent = MultiAgent::new(id)\n          let constructed = @agents.ConstructedAgent::{\n            raw: agent,\n            snapshottable: None,\n            snapshot_format: None,\n            multipart_snapshottable: None,\n          }\n          Ok(constructed)\n        } catch{\n          @common.AgentError::InvalidInput(value) => \n            Err(@common.AgentError::InvalidInput(value))\n          @common.AgentError::InvalidMethod(value) => \n            Err(@common.AgentError::InvalidMethod(value))\n          @common.AgentError::InvalidType(value) => \n            Err(@common.AgentError::InvalidType(value))\n          @common.AgentError::InvalidAgentId(value) => \n            Err(@common.AgentError::InvalidAgentId(value))\n          @common.AgentError::CustomError(value) => \n            Err(@common.AgentError::CustomError(value))\n          e => raise  e\n        }\n      },\n      load_snapshot: None,\n    },\n  )\n}\n\n///|\n///\n#warnings(\"-partial_match\")\nimpl @agents.RawAgent for MultiAgent with fn invoke(\n  self,\n  method_name,\n  input,\n  principal,\n) {\n  let _ = principal\n  try {\n    match method_name {\n      \"get_id\" => {\n        let params = @agents.decode_wire_input(input, 0, \"MultiAgent.get_id\")\n        defer params.abort()\n        params.finish()\n        let result = self.get_id()\n        Ok(Some(@agents.encode_wire_output(result)))\n      }\n      other => {\n        @agents.discard_wire_value(input)\n        Err(@common.AgentError::InvalidMethod(other))\n      }\n    }\n  } catch{\n    @common.AgentError::InvalidInput(message) => \n      Err(@common.AgentError::InvalidInput(message))\n    @common.AgentError::InvalidMethod(method_name) => \n      Err(@common.AgentError::InvalidMethod(method_name))\n    @common.AgentError::InvalidType(message) => \n      Err(@common.AgentError::InvalidType(message))\n    @common.AgentError::InvalidAgentId(message) => \n      Err(@common.AgentError::InvalidAgentId(message))\n    @common.AgentError::CustomError(value) => \n      Err(@common.AgentError::CustomError(value))\n  }\n}\n\n"
+      #|"///|\n///\nfn init {\n  let schema_encoder = @schema.WireTypeEncoder::new()\n  let schema_root = schema_encoder.push(@types.RecordType([]))\n  let multiAgent_type_def :@common.AgentType = {\n    type_name: \"MultiAgent\",\n    kind: @common.AgentTypeKind::REGULAR,\n    description: \"A multi-file agent\",\n    source_language: \"moonbit\",\n    constructor_: {\n      name: Some(\"new\"),\n      description: \"Creates a new MultiAgent\",\n      prompt_hint: None,\n      input_schema: @common.InputSchema::Parameters(\n        [\n          {\n            name: \"id\",\n            source: @common.FieldSource::UserSupplied,\n            schema: @schema.append_wire_type_with(\n              schema_encoder,\n              (@schema.TypeTag::{  } : @schema.TypeTag[UInt64]),\n            ),\n            metadata: @schema.empty_wire_metadata(),\n          },\n        ],\n      ),\n    },\n    methods: [\n      {\n        name: \"get_id\",\n        description: \"Gets the ID\",\n        http_endpoint: [],\n        prompt_hint: None,\n        input_schema: @common.InputSchema::Parameters([]),\n        output_schema: @common.OutputSchema::Single(\n          @schema.append_wire_type_with(\n            schema_encoder,\n            (@schema.TypeTag::{  } : @schema.TypeTag[UInt64]),\n          ),\n        ),\n        read_only: None,\n      },\n    ],\n    dependencies: [],\n    mode: @common.AgentMode::DURABLE,\n    serial: true,\n    http_mount: None,\n    snapshotting: @common.Snapshotting::Disabled,\n    config: [],\n    a2a: None,\n    schema: {\n      type_nodes: schema_encoder.nodes,\n      defs: schema_encoder.defs,\n      root: schema_root,\n    },\n  }\n  @agents.register_agent(\n    {\n      name: \"MultiAgent\",\n      agent_type: multiAgent_type_def,\n      construct: async fn(input, context) {\n        let _ = context\n        try {\n          let params = @agents.decode_wire_input(input, 1, \"MultiAgent::new\")\n          defer params.abort()\n          let id :UInt64 = \n            @agents.decode_wire_param(params, 0, \"MultiAgent::new\")\n          params.finish()\n          let agent = MultiAgent::new(id)\n          let constructed = @agents.ConstructedAgent::{\n            raw: agent,\n            snapshottable: None,\n            snapshot_format: None,\n            multipart_snapshottable: None,\n          }\n          Ok(constructed)\n        } catch{\n          @common.AgentError::InvalidInput(value) => \n            Err(@common.AgentError::InvalidInput(value))\n          @common.AgentError::InvalidMethod(value) => \n            Err(@common.AgentError::InvalidMethod(value))\n          @common.AgentError::InvalidType(value) => \n            Err(@common.AgentError::InvalidType(value))\n          @common.AgentError::InvalidAgentId(value) => \n            Err(@common.AgentError::InvalidAgentId(value))\n          @common.AgentError::CustomError(value) => \n            Err(@common.AgentError::CustomError(value))\n          e => raise  e\n        }\n      },\n      load_snapshot: None,\n    },\n  )\n}\n\n///|\n///\n#warnings(\"-partial_match\")\nimpl @agents.RawAgent for MultiAgent with fn invoke(\n  self,\n  method_name,\n  input,\n  context,\n) {\n  let _ = context\n  try {\n    match method_name {\n      \"get_id\" => {\n        let params = @agents.decode_wire_input(input, 0, \"MultiAgent.get_id\")\n        defer params.abort()\n        params.finish()\n        let result = self.get_id()\n        Ok(Some(@agents.encode_wire_output(result)))\n      }\n      other => {\n        @agents.discard_wire_value(input)\n        Err(@common.AgentError::InvalidMethod(other))\n      }\n    }\n  } catch{\n    @common.AgentError::InvalidInput(message) => \n      Err(@common.AgentError::InvalidInput(message))\n    @common.AgentError::InvalidMethod(method_name) => \n      Err(@common.AgentError::InvalidMethod(method_name))\n    @common.AgentError::InvalidType(message) => \n      Err(@common.AgentError::InvalidType(message))\n    @common.AgentError::InvalidAgentId(message) => \n      Err(@common.AgentError::InvalidAgentId(message))\n    @common.AgentError::CustomError(value) => \n      Err(@common.AgentError::CustomError(value))\n  }\n}\n\n"
     ),
   )
 }
@@ -794,12 +814,13 @@ test "build_raw_agent_impl for counter-like agent" {
     fields: [],
     http_mount: None,
     config_type: None,
+    a2a: None,
   }
   let output = @formatter.impls_to_string(generate_agent_registration([agent]))
   debug_inspect(
     output,
     content=(
-      #|"///|\n///\nfn init {\n  let schema_encoder = @schema.WireTypeEncoder::new()\n  let schema_root = schema_encoder.push(@types.RecordType([]))\n  let counter_type_def :@common.AgentType = {\n    type_name: \"Counter\",\n    kind: @common.AgentTypeKind::REGULAR,\n    description: \"A counter agent\",\n    source_language: \"moonbit\",\n    constructor_: {\n      name: Some(\"new\"),\n      description: \"Creates a new counter\",\n      prompt_hint: None,\n      input_schema: @common.InputSchema::Parameters(\n        [\n          {\n            name: \"name\",\n            source: @common.FieldSource::UserSupplied,\n            schema: @schema.append_wire_type_with(\n              schema_encoder,\n              (@schema.TypeTag::{  } : @schema.TypeTag[String]),\n            ),\n            metadata: @schema.empty_wire_metadata(),\n          },\n        ],\n      ),\n    },\n    methods: [\n      {\n        name: \"increment\",\n        description: \"Increments the counter\",\n        http_endpoint: [],\n        prompt_hint: None,\n        input_schema: @common.InputSchema::Parameters([]),\n        output_schema: @common.OutputSchema::Unit,\n        read_only: None,\n      },\n      {\n        name: \"get_value\",\n        description: \"Gets the current value\",\n        http_endpoint: [],\n        prompt_hint: None,\n        input_schema: @common.InputSchema::Parameters([]),\n        output_schema: @common.OutputSchema::Single(\n          @schema.append_wire_type_with(\n            schema_encoder,\n            (@schema.TypeTag::{  } : @schema.TypeTag[UInt64]),\n          ),\n        ),\n        read_only: None,\n      },\n      {\n        name: \"add\",\n        description: \"Adds a value\",\n        http_endpoint: [],\n        prompt_hint: None,\n        input_schema: @common.InputSchema::Parameters(\n          [\n            {\n              name: \"value\",\n              source: @common.FieldSource::UserSupplied,\n              schema: @schema.append_wire_type_with(\n                schema_encoder,\n                (@schema.TypeTag::{  } : @schema.TypeTag[UInt64]),\n              ),\n              metadata: @schema.empty_wire_metadata(),\n            },\n          ],\n        ),\n        output_schema: @common.OutputSchema::Single(\n          @schema.append_wire_type_with(\n            schema_encoder,\n            (@schema.TypeTag::{  } : @schema.TypeTag[UInt64]),\n          ),\n        ),\n        read_only: None,\n      },\n    ],\n    dependencies: [],\n    mode: @common.AgentMode::DURABLE,\n    http_mount: None,\n    snapshotting: @common.Snapshotting::Disabled,\n    config: [],\n    schema: {\n      type_nodes: schema_encoder.nodes,\n      defs: schema_encoder.defs,\n      root: schema_root,\n    },\n  }\n  @agents.register_agent(\n    {\n      name: \"Counter\",\n      agent_type: counter_type_def,\n      construct: async fn(input, principal) {\n        let _ = principal\n        try {\n          let params = @agents.decode_wire_input(input, 1, \"Counter::new\")\n          defer params.abort()\n          let name :String = \n            @agents.decode_wire_param(params, 0, \"Counter::new\")\n          params.finish()\n          let agent = Counter::new(name)\n          let constructed = @agents.ConstructedAgent::{\n            raw: agent,\n            snapshottable: None,\n            snapshot_format: None,\n            multipart_snapshottable: None,\n          }\n          Ok(constructed)\n        } catch{\n          @common.AgentError::InvalidInput(value) => \n            Err(@common.AgentError::InvalidInput(value))\n          @common.AgentError::InvalidMethod(value) => \n            Err(@common.AgentError::InvalidMethod(value))\n          @common.AgentError::InvalidType(value) => \n            Err(@common.AgentError::InvalidType(value))\n          @common.AgentError::InvalidAgentId(value) => \n            Err(@common.AgentError::InvalidAgentId(value))\n          @common.AgentError::CustomError(value) => \n            Err(@common.AgentError::CustomError(value))\n          e => raise  e\n        }\n      },\n      load_snapshot: None,\n    },\n  )\n}\n\n///|\n///\n#warnings(\"-partial_match\")\nimpl @agents.RawAgent for Counter with fn invoke(\n  self,\n  method_name,\n  input,\n  principal,\n) {\n  let _ = principal\n  try {\n    match method_name {\n      \"increment\" => {\n        let params = @agents.decode_wire_input(input, 0, \"Counter.increment\")\n        defer params.abort()\n        params.finish()\n        self.increment()\n        Ok(None)\n      }\n      \"get_value\" => {\n        let params = @agents.decode_wire_input(input, 0, \"Counter.get_value\")\n        defer params.abort()\n        params.finish()\n        let result = self.get_value()\n        Ok(Some(@agents.encode_wire_output(result)))\n      }\n      \"add\" => {\n        let params = @agents.decode_wire_input(input, 1, \"Counter.add\")\n        defer params.abort()\n        let value :UInt64 = @agents.decode_wire_param(params, 0, \"Counter.add\")\n        params.finish()\n        let result = self.add(value)\n        Ok(Some(@agents.encode_wire_output(result)))\n      }\n      other => {\n        @agents.discard_wire_value(input)\n        Err(@common.AgentError::InvalidMethod(other))\n      }\n    }\n  } catch{\n    @common.AgentError::InvalidInput(message) => \n      Err(@common.AgentError::InvalidInput(message))\n    @common.AgentError::InvalidMethod(method_name) => \n      Err(@common.AgentError::InvalidMethod(method_name))\n    @common.AgentError::InvalidType(message) => \n      Err(@common.AgentError::InvalidType(message))\n    @common.AgentError::InvalidAgentId(message) => \n      Err(@common.AgentError::InvalidAgentId(message))\n    @common.AgentError::CustomError(value) => \n      Err(@common.AgentError::CustomError(value))\n  }\n}\n\n"
+      #|"///|\n///\nfn init {\n  let schema_encoder = @schema.WireTypeEncoder::new()\n  let schema_root = schema_encoder.push(@types.RecordType([]))\n  let counter_type_def :@common.AgentType = {\n    type_name: \"Counter\",\n    kind: @common.AgentTypeKind::REGULAR,\n    description: \"A counter agent\",\n    source_language: \"moonbit\",\n    constructor_: {\n      name: Some(\"new\"),\n      description: \"Creates a new counter\",\n      prompt_hint: None,\n      input_schema: @common.InputSchema::Parameters(\n        [\n          {\n            name: \"name\",\n            source: @common.FieldSource::UserSupplied,\n            schema: @schema.append_wire_type_with(\n              schema_encoder,\n              (@schema.TypeTag::{  } : @schema.TypeTag[String]),\n            ),\n            metadata: @schema.empty_wire_metadata(),\n          },\n        ],\n      ),\n    },\n    methods: [\n      {\n        name: \"increment\",\n        description: \"Increments the counter\",\n        http_endpoint: [],\n        prompt_hint: None,\n        input_schema: @common.InputSchema::Parameters([]),\n        output_schema: @common.OutputSchema::Unit,\n        read_only: None,\n      },\n      {\n        name: \"get_value\",\n        description: \"Gets the current value\",\n        http_endpoint: [],\n        prompt_hint: None,\n        input_schema: @common.InputSchema::Parameters([]),\n        output_schema: @common.OutputSchema::Single(\n          @schema.append_wire_type_with(\n            schema_encoder,\n            (@schema.TypeTag::{  } : @schema.TypeTag[UInt64]),\n          ),\n        ),\n        read_only: None,\n      },\n      {\n        name: \"add\",\n        description: \"Adds a value\",\n        http_endpoint: [],\n        prompt_hint: None,\n        input_schema: @common.InputSchema::Parameters(\n          [\n            {\n              name: \"value\",\n              source: @common.FieldSource::UserSupplied,\n              schema: @schema.append_wire_type_with(\n                schema_encoder,\n                (@schema.TypeTag::{  } : @schema.TypeTag[UInt64]),\n              ),\n              metadata: @schema.empty_wire_metadata(),\n            },\n          ],\n        ),\n        output_schema: @common.OutputSchema::Single(\n          @schema.append_wire_type_with(\n            schema_encoder,\n            (@schema.TypeTag::{  } : @schema.TypeTag[UInt64]),\n          ),\n        ),\n        read_only: None,\n      },\n    ],\n    dependencies: [],\n    mode: @common.AgentMode::DURABLE,\n    serial: true,\n    http_mount: None,\n    snapshotting: @common.Snapshotting::Disabled,\n    config: [],\n    a2a: None,\n    schema: {\n      type_nodes: schema_encoder.nodes,\n      defs: schema_encoder.defs,\n      root: schema_root,\n    },\n  }\n  @agents.register_agent(\n    {\n      name: \"Counter\",\n      agent_type: counter_type_def,\n      construct: async fn(input, context) {\n        let _ = context\n        try {\n          let params = @agents.decode_wire_input(input, 1, \"Counter::new\")\n          defer params.abort()\n          let name :String = \n            @agents.decode_wire_param(params, 0, \"Counter::new\")\n          params.finish()\n          let agent = Counter::new(name)\n          let constructed = @agents.ConstructedAgent::{\n            raw: agent,\n            snapshottable: None,\n            snapshot_format: None,\n            multipart_snapshottable: None,\n          }\n          Ok(constructed)\n        } catch{\n          @common.AgentError::InvalidInput(value) => \n            Err(@common.AgentError::InvalidInput(value))\n          @common.AgentError::InvalidMethod(value) => \n            Err(@common.AgentError::InvalidMethod(value))\n          @common.AgentError::InvalidType(value) => \n            Err(@common.AgentError::InvalidType(value))\n          @common.AgentError::InvalidAgentId(value) => \n            Err(@common.AgentError::InvalidAgentId(value))\n          @common.AgentError::CustomError(value) => \n            Err(@common.AgentError::CustomError(value))\n          e => raise  e\n        }\n      },\n      load_snapshot: None,\n    },\n  )\n}\n\n///|\n///\n#warnings(\"-partial_match\")\nimpl @agents.RawAgent for Counter with fn invoke(\n  self,\n  method_name,\n  input,\n  context,\n) {\n  let _ = context\n  try {\n    match method_name {\n      \"increment\" => {\n        let params = @agents.decode_wire_input(input, 0, \"Counter.increment\")\n        defer params.abort()\n        params.finish()\n        self.increment()\n        Ok(None)\n      }\n      \"get_value\" => {\n        let params = @agents.decode_wire_input(input, 0, \"Counter.get_value\")\n        defer params.abort()\n        params.finish()\n        let result = self.get_value()\n        Ok(Some(@agents.encode_wire_output(result)))\n      }\n      \"add\" => {\n        let params = @agents.decode_wire_input(input, 1, \"Counter.add\")\n        defer params.abort()\n        let value :UInt64 = @agents.decode_wire_param(params, 0, \"Counter.add\")\n        params.finish()\n        let result = self.add(value)\n        Ok(Some(@agents.encode_wire_output(result)))\n      }\n      other => {\n        @agents.discard_wire_value(input)\n        Err(@common.AgentError::InvalidMethod(other))\n      }\n    }\n  } catch{\n    @common.AgentError::InvalidInput(message) => \n      Err(@common.AgentError::InvalidInput(message))\n    @common.AgentError::InvalidMethod(method_name) => \n      Err(@common.AgentError::InvalidMethod(method_name))\n    @common.AgentError::InvalidType(message) => \n      Err(@common.AgentError::InvalidType(message))\n    @common.AgentError::InvalidAgentId(message) => \n      Err(@common.AgentError::InvalidAgentId(message))\n    @common.AgentError::CustomError(value) => \n      Err(@common.AgentError::CustomError(value))\n  }\n}\n\n"
     ),
   )
 }
@@ -1019,6 +1040,7 @@ test "generate_agent_registration with cross-package types" {
       fields: [],
       http_mount: None,
       config_type: None,
+      a2a: None,
     },
   ]
   let impls = generate_agent_registration(agents)
@@ -1026,7 +1048,7 @@ test "generate_agent_registration with cross-package types" {
   debug_inspect(
     output,
     content=(
-      #|"///|\n///\nfn init {\n  let schema_encoder = @schema.WireTypeEncoder::new()\n  let schema_root = schema_encoder.push(@types.RecordType([]))\n  let orderAgent_type_def :@common.AgentType = {\n    type_name: \"OrderAgent\",\n    kind: @common.AgentTypeKind::REGULAR,\n    description: \"An order agent\",\n    source_language: \"moonbit\",\n    constructor_: {\n      name: Some(\"new\"),\n      description: \"Creates an order agent\",\n      prompt_hint: None,\n      input_schema: @common.InputSchema::Parameters(\n        [\n          {\n            name: \"config\",\n            source: @common.FieldSource::UserSupplied,\n            schema: @schema.append_wire_type_with(\n              schema_encoder,\n              (@schema.TypeTag::{  } : @schema.TypeTag[@types.Config]),\n            ),\n            metadata: @schema.empty_wire_metadata(),\n          },\n        ],\n      ),\n    },\n    methods: [\n      {\n        name: \"process\",\n        description: \"Processes an order\",\n        http_endpoint: [],\n        prompt_hint: None,\n        input_schema: @common.InputSchema::Parameters(\n          [\n            {\n              name: \"order\",\n              source: @common.FieldSource::UserSupplied,\n              schema: @schema.append_wire_type_with(\n                schema_encoder,\n                (@schema.TypeTag::{  } : @schema.TypeTag[@types.Order]),\n              ),\n              metadata: @schema.empty_wire_metadata(),\n            },\n          ],\n        ),\n        output_schema: @common.OutputSchema::Single(\n          @schema.append_wire_type_with(\n            schema_encoder,\n            (@schema.TypeTag::{  } : @schema.TypeTag[@types.Result]),\n          ),\n        ),\n        read_only: None,\n      },\n    ],\n    dependencies: [],\n    mode: @common.AgentMode::DURABLE,\n    http_mount: None,\n    snapshotting: @common.Snapshotting::Disabled,\n    config: [],\n    schema: {\n      type_nodes: schema_encoder.nodes,\n      defs: schema_encoder.defs,\n      root: schema_root,\n    },\n  }\n  @agents.register_agent(\n    {\n      name: \"OrderAgent\",\n      agent_type: orderAgent_type_def,\n      construct: async fn(input, principal) {\n        let _ = principal\n        try {\n          let params = @agents.decode_wire_input(input, 1, \"OrderAgent::new\")\n          defer params.abort()\n          let config :@types.Config = \n            @agents.decode_wire_param(params, 0, \"OrderAgent::new\")\n          params.finish()\n          let agent = OrderAgent::new(config)\n          let constructed = @agents.ConstructedAgent::{\n            raw: agent,\n            snapshottable: None,\n            snapshot_format: None,\n            multipart_snapshottable: None,\n          }\n          Ok(constructed)\n        } catch{\n          @common.AgentError::InvalidInput(value) => \n            Err(@common.AgentError::InvalidInput(value))\n          @common.AgentError::InvalidMethod(value) => \n            Err(@common.AgentError::InvalidMethod(value))\n          @common.AgentError::InvalidType(value) => \n            Err(@common.AgentError::InvalidType(value))\n          @common.AgentError::InvalidAgentId(value) => \n            Err(@common.AgentError::InvalidAgentId(value))\n          @common.AgentError::CustomError(value) => \n            Err(@common.AgentError::CustomError(value))\n          e => raise  e\n        }\n      },\n      load_snapshot: None,\n    },\n  )\n}\n\n///|\n///\n#warnings(\"-partial_match\")\nimpl @agents.RawAgent for OrderAgent with fn invoke(\n  self,\n  method_name,\n  input,\n  principal,\n) {\n  let _ = principal\n  try {\n    match method_name {\n      \"process\" => {\n        let params = @agents.decode_wire_input(input, 1, \"OrderAgent.process\")\n        defer params.abort()\n        let order :@types.Order = \n          @agents.decode_wire_param(params, 0, \"OrderAgent.process\")\n        params.finish()\n        let result = self.process(order)\n        Ok(Some(@agents.encode_wire_output(result)))\n      }\n      other => {\n        @agents.discard_wire_value(input)\n        Err(@common.AgentError::InvalidMethod(other))\n      }\n    }\n  } catch{\n    @common.AgentError::InvalidInput(message) => \n      Err(@common.AgentError::InvalidInput(message))\n    @common.AgentError::InvalidMethod(method_name) => \n      Err(@common.AgentError::InvalidMethod(method_name))\n    @common.AgentError::InvalidType(message) => \n      Err(@common.AgentError::InvalidType(message))\n    @common.AgentError::InvalidAgentId(message) => \n      Err(@common.AgentError::InvalidAgentId(message))\n    @common.AgentError::CustomError(value) => \n      Err(@common.AgentError::CustomError(value))\n  }\n}\n\n"
+      #|"///|\n///\nfn init {\n  let schema_encoder = @schema.WireTypeEncoder::new()\n  let schema_root = schema_encoder.push(@types.RecordType([]))\n  let orderAgent_type_def :@common.AgentType = {\n    type_name: \"OrderAgent\",\n    kind: @common.AgentTypeKind::REGULAR,\n    description: \"An order agent\",\n    source_language: \"moonbit\",\n    constructor_: {\n      name: Some(\"new\"),\n      description: \"Creates an order agent\",\n      prompt_hint: None,\n      input_schema: @common.InputSchema::Parameters(\n        [\n          {\n            name: \"config\",\n            source: @common.FieldSource::UserSupplied,\n            schema: @schema.append_wire_type_with(\n              schema_encoder,\n              (@schema.TypeTag::{  } : @schema.TypeTag[@types.Config]),\n            ),\n            metadata: @schema.empty_wire_metadata(),\n          },\n        ],\n      ),\n    },\n    methods: [\n      {\n        name: \"process\",\n        description: \"Processes an order\",\n        http_endpoint: [],\n        prompt_hint: None,\n        input_schema: @common.InputSchema::Parameters(\n          [\n            {\n              name: \"order\",\n              source: @common.FieldSource::UserSupplied,\n              schema: @schema.append_wire_type_with(\n                schema_encoder,\n                (@schema.TypeTag::{  } : @schema.TypeTag[@types.Order]),\n              ),\n              metadata: @schema.empty_wire_metadata(),\n            },\n          ],\n        ),\n        output_schema: @common.OutputSchema::Single(\n          @schema.append_wire_type_with(\n            schema_encoder,\n            (@schema.TypeTag::{  } : @schema.TypeTag[@types.Result]),\n          ),\n        ),\n        read_only: None,\n      },\n    ],\n    dependencies: [],\n    mode: @common.AgentMode::DURABLE,\n    serial: true,\n    http_mount: None,\n    snapshotting: @common.Snapshotting::Disabled,\n    config: [],\n    a2a: None,\n    schema: {\n      type_nodes: schema_encoder.nodes,\n      defs: schema_encoder.defs,\n      root: schema_root,\n    },\n  }\n  @agents.register_agent(\n    {\n      name: \"OrderAgent\",\n      agent_type: orderAgent_type_def,\n      construct: async fn(input, context) {\n        let _ = context\n        try {\n          let params = @agents.decode_wire_input(input, 1, \"OrderAgent::new\")\n          defer params.abort()\n          let config :@types.Config = \n            @agents.decode_wire_param(params, 0, \"OrderAgent::new\")\n          params.finish()\n          let agent = OrderAgent::new(config)\n          let constructed = @agents.ConstructedAgent::{\n            raw: agent,\n            snapshottable: None,\n            snapshot_format: None,\n            multipart_snapshottable: None,\n          }\n          Ok(constructed)\n        } catch{\n          @common.AgentError::InvalidInput(value) => \n            Err(@common.AgentError::InvalidInput(value))\n          @common.AgentError::InvalidMethod(value) => \n            Err(@common.AgentError::InvalidMethod(value))\n          @common.AgentError::InvalidType(value) => \n            Err(@common.AgentError::InvalidType(value))\n          @common.AgentError::InvalidAgentId(value) => \n            Err(@common.AgentError::InvalidAgentId(value))\n          @common.AgentError::CustomError(value) => \n            Err(@common.AgentError::CustomError(value))\n          e => raise  e\n        }\n      },\n      load_snapshot: None,\n    },\n  )\n}\n\n///|\n///\n#warnings(\"-partial_match\")\nimpl @agents.RawAgent for OrderAgent with fn invoke(\n  self,\n  method_name,\n  input,\n  context,\n) {\n  let _ = context\n  try {\n    match method_name {\n      \"process\" => {\n        let params = @agents.decode_wire_input(input, 1, \"OrderAgent.process\")\n        defer params.abort()\n        let order :@types.Order = \n          @agents.decode_wire_param(params, 0, \"OrderAgent.process\")\n        params.finish()\n        let result = self.process(order)\n        Ok(Some(@agents.encode_wire_output(result)))\n      }\n      other => {\n        @agents.discard_wire_value(input)\n        Err(@common.AgentError::InvalidMethod(other))\n      }\n    }\n  } catch{\n    @common.AgentError::InvalidInput(message) => \n      Err(@common.AgentError::InvalidInput(message))\n    @common.AgentError::InvalidMethod(method_name) => \n      Err(@common.AgentError::InvalidMethod(method_name))\n    @common.AgentError::InvalidType(message) => \n      Err(@common.AgentError::InvalidType(message))\n    @common.AgentError::InvalidAgentId(message) => \n      Err(@common.AgentError::InvalidAgentId(message))\n    @common.AgentError::CustomError(value) => \n      Err(@common.AgentError::CustomError(value))\n  }\n}\n\n"
     ),
   )
 }
@@ -1179,6 +1201,7 @@ test "generate_agent_registration with ephemeral mode" {
       fields: [],
       http_mount: None,
       config_type: None,
+      a2a: None,
     },
   ]
   let impls = generate_agent_registration(agents)
@@ -1186,7 +1209,7 @@ test "generate_agent_registration with ephemeral mode" {
   debug_inspect(
     output,
     content=(
-      #|"///|\n///\nfn init {\n  let schema_encoder = @schema.WireTypeEncoder::new()\n  let schema_root = schema_encoder.push(@types.RecordType([]))\n  let worker_type_def :@common.AgentType = {\n    type_name: \"Worker\",\n    kind: @common.AgentTypeKind::REGULAR,\n    description: \"An ephemeral worker\",\n    source_language: \"moonbit\",\n    constructor_: {\n      name: Some(\"new\"),\n      description: \"Creates a worker\",\n      prompt_hint: None,\n      input_schema: @common.InputSchema::Parameters([]),\n    },\n    methods: [],\n    dependencies: [],\n    mode: @common.AgentMode::EPHEMERAL,\n    http_mount: None,\n    snapshotting: @common.Snapshotting::Disabled,\n    config: [],\n    schema: {\n      type_nodes: schema_encoder.nodes,\n      defs: schema_encoder.defs,\n      root: schema_root,\n    },\n  }\n  @agents.register_agent(\n    {\n      name: \"Worker\",\n      agent_type: worker_type_def,\n      construct: async fn(input, principal) {\n        let _ = principal\n        try {\n          let params = @agents.decode_wire_input(input, 0, \"Worker::new\")\n          defer params.abort()\n          params.finish()\n          let agent = Worker::new()\n          let constructed = @agents.ConstructedAgent::{\n            raw: agent,\n            snapshottable: None,\n            snapshot_format: None,\n            multipart_snapshottable: None,\n          }\n          Ok(constructed)\n        } catch{\n          @common.AgentError::InvalidInput(value) => \n            Err(@common.AgentError::InvalidInput(value))\n          @common.AgentError::InvalidMethod(value) => \n            Err(@common.AgentError::InvalidMethod(value))\n          @common.AgentError::InvalidType(value) => \n            Err(@common.AgentError::InvalidType(value))\n          @common.AgentError::InvalidAgentId(value) => \n            Err(@common.AgentError::InvalidAgentId(value))\n          @common.AgentError::CustomError(value) => \n            Err(@common.AgentError::CustomError(value))\n          e => raise  e\n        }\n      },\n      load_snapshot: None,\n    },\n  )\n}\n\n///|\n///\n#warnings(\"-partial_match\")\nimpl @agents.RawAgent for Worker with fn invoke(\n  self,\n  method_name,\n  input,\n  principal,\n) {\n  let _ = principal\n  try {\n    match method_name {\n      other => {\n        @agents.discard_wire_value(input)\n        Err(@common.AgentError::InvalidMethod(other))\n      }\n    }\n  } catch{\n    @common.AgentError::InvalidInput(message) => \n      Err(@common.AgentError::InvalidInput(message))\n    @common.AgentError::InvalidMethod(method_name) => \n      Err(@common.AgentError::InvalidMethod(method_name))\n    @common.AgentError::InvalidType(message) => \n      Err(@common.AgentError::InvalidType(message))\n    @common.AgentError::InvalidAgentId(message) => \n      Err(@common.AgentError::InvalidAgentId(message))\n    @common.AgentError::CustomError(value) => \n      Err(@common.AgentError::CustomError(value))\n  }\n}\n\n"
+      #|"///|\n///\nfn init {\n  let schema_encoder = @schema.WireTypeEncoder::new()\n  let schema_root = schema_encoder.push(@types.RecordType([]))\n  let worker_type_def :@common.AgentType = {\n    type_name: \"Worker\",\n    kind: @common.AgentTypeKind::REGULAR,\n    description: \"An ephemeral worker\",\n    source_language: \"moonbit\",\n    constructor_: {\n      name: Some(\"new\"),\n      description: \"Creates a worker\",\n      prompt_hint: None,\n      input_schema: @common.InputSchema::Parameters([]),\n    },\n    methods: [],\n    dependencies: [],\n    mode: @common.AgentMode::EPHEMERAL,\n    serial: true,\n    http_mount: None,\n    snapshotting: @common.Snapshotting::Disabled,\n    config: [],\n    a2a: None,\n    schema: {\n      type_nodes: schema_encoder.nodes,\n      defs: schema_encoder.defs,\n      root: schema_root,\n    },\n  }\n  @agents.register_agent(\n    {\n      name: \"Worker\",\n      agent_type: worker_type_def,\n      construct: async fn(input, context) {\n        let _ = context\n        try {\n          let params = @agents.decode_wire_input(input, 0, \"Worker::new\")\n          defer params.abort()\n          params.finish()\n          let agent = Worker::new()\n          let constructed = @agents.ConstructedAgent::{\n            raw: agent,\n            snapshottable: None,\n            snapshot_format: None,\n            multipart_snapshottable: None,\n          }\n          Ok(constructed)\n        } catch{\n          @common.AgentError::InvalidInput(value) => \n            Err(@common.AgentError::InvalidInput(value))\n          @common.AgentError::InvalidMethod(value) => \n            Err(@common.AgentError::InvalidMethod(value))\n          @common.AgentError::InvalidType(value) => \n            Err(@common.AgentError::InvalidType(value))\n          @common.AgentError::InvalidAgentId(value) => \n            Err(@common.AgentError::InvalidAgentId(value))\n          @common.AgentError::CustomError(value) => \n            Err(@common.AgentError::CustomError(value))\n          e => raise  e\n        }\n      },\n      load_snapshot: None,\n    },\n  )\n}\n\n///|\n///\n#warnings(\"-partial_match\")\nimpl @agents.RawAgent for Worker with fn invoke(\n  self,\n  method_name,\n  input,\n  context,\n) {\n  let _ = context\n  try {\n    match method_name {\n      other => {\n        @agents.discard_wire_value(input)\n        Err(@common.AgentError::InvalidMethod(other))\n      }\n    }\n  } catch{\n    @common.AgentError::InvalidInput(message) => \n      Err(@common.AgentError::InvalidInput(message))\n    @common.AgentError::InvalidMethod(method_name) => \n      Err(@common.AgentError::InvalidMethod(method_name))\n    @common.AgentError::InvalidType(message) => \n      Err(@common.AgentError::InvalidType(message))\n    @common.AgentError::InvalidAgentId(message) => \n      Err(@common.AgentError::InvalidAgentId(message))\n    @common.AgentError::CustomError(value) => \n      Err(@common.AgentError::CustomError(value))\n  }\n}\n\n"
     ),
   )
 }
@@ -1710,6 +1733,7 @@ test "generate_agent_registration with snapshotting periodic" {
       fields: [],
       http_mount: None,
       config_type: None,
+      a2a: None,
     },
   ]
   let impls = generate_agent_registration(agents)
@@ -1717,7 +1741,7 @@ test "generate_agent_registration with snapshotting periodic" {
   debug_inspect(
     output,
     content=(
-      #|"///|\n///\nfn init {\n  let schema_encoder = @schema.WireTypeEncoder::new()\n  let schema_root = schema_encoder.push(@types.RecordType([]))\n  let worker_type_def :@common.AgentType = {\n    type_name: \"Worker\",\n    kind: @common.AgentTypeKind::REGULAR,\n    description: \"A worker\",\n    source_language: \"moonbit\",\n    constructor_: {\n      name: Some(\"new\"),\n      description: \"Creates a worker\",\n      prompt_hint: None,\n      input_schema: @common.InputSchema::Parameters([]),\n    },\n    methods: [],\n    dependencies: [],\n    mode: @common.AgentMode::DURABLE,\n    http_mount: None,\n    snapshotting: @common.Snapshotting::Enabled(\n      @common.SnapshottingConfig::Periodic(100UL),\n    ),\n    config: [],\n    schema: {\n      type_nodes: schema_encoder.nodes,\n      defs: schema_encoder.defs,\n      root: schema_root,\n    },\n  }\n  @agents.register_agent(\n    {\n      name: \"Worker\",\n      agent_type: worker_type_def,\n      construct: async fn(input, principal) {\n        let _ = principal\n        try {\n          let params = @agents.decode_wire_input(input, 0, \"Worker::new\")\n          defer params.abort()\n          params.finish()\n          let agent = Worker::new()\n          let constructed = @agents.ConstructedAgent::{\n            raw: agent,\n            snapshottable: None,\n            snapshot_format: None,\n            multipart_snapshottable: None,\n          }\n          Ok(constructed)\n        } catch{\n          @common.AgentError::InvalidInput(value) => \n            Err(@common.AgentError::InvalidInput(value))\n          @common.AgentError::InvalidMethod(value) => \n            Err(@common.AgentError::InvalidMethod(value))\n          @common.AgentError::InvalidType(value) => \n            Err(@common.AgentError::InvalidType(value))\n          @common.AgentError::InvalidAgentId(value) => \n            Err(@common.AgentError::InvalidAgentId(value))\n          @common.AgentError::CustomError(value) => \n            Err(@common.AgentError::CustomError(value))\n          e => raise  e\n        }\n      },\n      load_snapshot: None,\n    },\n  )\n}\n\n///|\n///\n#warnings(\"-partial_match\")\nimpl @agents.RawAgent for Worker with fn invoke(\n  self,\n  method_name,\n  input,\n  principal,\n) {\n  let _ = principal\n  try {\n    match method_name {\n      other => {\n        @agents.discard_wire_value(input)\n        Err(@common.AgentError::InvalidMethod(other))\n      }\n    }\n  } catch{\n    @common.AgentError::InvalidInput(message) => \n      Err(@common.AgentError::InvalidInput(message))\n    @common.AgentError::InvalidMethod(method_name) => \n      Err(@common.AgentError::InvalidMethod(method_name))\n    @common.AgentError::InvalidType(message) => \n      Err(@common.AgentError::InvalidType(message))\n    @common.AgentError::InvalidAgentId(message) => \n      Err(@common.AgentError::InvalidAgentId(message))\n    @common.AgentError::CustomError(value) => \n      Err(@common.AgentError::CustomError(value))\n  }\n}\n\n"
+      #|"///|\n///\nfn init {\n  let schema_encoder = @schema.WireTypeEncoder::new()\n  let schema_root = schema_encoder.push(@types.RecordType([]))\n  let worker_type_def :@common.AgentType = {\n    type_name: \"Worker\",\n    kind: @common.AgentTypeKind::REGULAR,\n    description: \"A worker\",\n    source_language: \"moonbit\",\n    constructor_: {\n      name: Some(\"new\"),\n      description: \"Creates a worker\",\n      prompt_hint: None,\n      input_schema: @common.InputSchema::Parameters([]),\n    },\n    methods: [],\n    dependencies: [],\n    mode: @common.AgentMode::DURABLE,\n    serial: true,\n    http_mount: None,\n    snapshotting: @common.Snapshotting::Enabled(\n      @common.SnapshottingConfig::Periodic(100UL),\n    ),\n    config: [],\n    a2a: None,\n    schema: {\n      type_nodes: schema_encoder.nodes,\n      defs: schema_encoder.defs,\n      root: schema_root,\n    },\n  }\n  @agents.register_agent(\n    {\n      name: \"Worker\",\n      agent_type: worker_type_def,\n      construct: async fn(input, context) {\n        let _ = context\n        try {\n          let params = @agents.decode_wire_input(input, 0, \"Worker::new\")\n          defer params.abort()\n          params.finish()\n          let agent = Worker::new()\n          let constructed = @agents.ConstructedAgent::{\n            raw: agent,\n            snapshottable: None,\n            snapshot_format: None,\n            multipart_snapshottable: None,\n          }\n          Ok(constructed)\n        } catch{\n          @common.AgentError::InvalidInput(value) => \n            Err(@common.AgentError::InvalidInput(value))\n          @common.AgentError::InvalidMethod(value) => \n            Err(@common.AgentError::InvalidMethod(value))\n          @common.AgentError::InvalidType(value) => \n            Err(@common.AgentError::InvalidType(value))\n          @common.AgentError::InvalidAgentId(value) => \n            Err(@common.AgentError::InvalidAgentId(value))\n          @common.AgentError::CustomError(value) => \n            Err(@common.AgentError::CustomError(value))\n          e => raise  e\n        }\n      },\n      load_snapshot: None,\n    },\n  )\n}\n\n///|\n///\n#warnings(\"-partial_match\")\nimpl @agents.RawAgent for Worker with fn invoke(\n  self,\n  method_name,\n  input,\n  context,\n) {\n  let _ = context\n  try {\n    match method_name {\n      other => {\n        @agents.discard_wire_value(input)\n        Err(@common.AgentError::InvalidMethod(other))\n      }\n    }\n  } catch{\n    @common.AgentError::InvalidInput(message) => \n      Err(@common.AgentError::InvalidInput(message))\n    @common.AgentError::InvalidMethod(method_name) => \n      Err(@common.AgentError::InvalidMethod(method_name))\n    @common.AgentError::InvalidType(message) => \n      Err(@common.AgentError::InvalidType(message))\n    @common.AgentError::InvalidAgentId(message) => \n      Err(@common.AgentError::InvalidAgentId(message))\n    @common.AgentError::CustomError(value) => \n      Err(@common.AgentError::CustomError(value))\n  }\n}\n\n"
     ),
   )
 }
@@ -1741,6 +1765,7 @@ test "generate_agent_registration with snapshotting default" {
       fields: [],
       http_mount: None,
       config_type: None,
+      a2a: None,
     },
   ]
   let impls = generate_agent_registration(agents)
@@ -1748,7 +1773,7 @@ test "generate_agent_registration with snapshotting default" {
   debug_inspect(
     output,
     content=(
-      #|"///|\n///\nfn init {\n  let schema_encoder = @schema.WireTypeEncoder::new()\n  let schema_root = schema_encoder.push(@types.RecordType([]))\n  let worker_type_def :@common.AgentType = {\n    type_name: \"Worker\",\n    kind: @common.AgentTypeKind::REGULAR,\n    description: \"A worker\",\n    source_language: \"moonbit\",\n    constructor_: {\n      name: Some(\"new\"),\n      description: \"Creates a worker\",\n      prompt_hint: None,\n      input_schema: @common.InputSchema::Parameters([]),\n    },\n    methods: [],\n    dependencies: [],\n    mode: @common.AgentMode::DURABLE,\n    http_mount: None,\n    snapshotting: @common.Snapshotting::Enabled(\n      @common.SnapshottingConfig::Default,\n    ),\n    config: [],\n    schema: {\n      type_nodes: schema_encoder.nodes,\n      defs: schema_encoder.defs,\n      root: schema_root,\n    },\n  }\n  @agents.register_agent(\n    {\n      name: \"Worker\",\n      agent_type: worker_type_def,\n      construct: async fn(input, principal) {\n        let _ = principal\n        try {\n          let params = @agents.decode_wire_input(input, 0, \"Worker::new\")\n          defer params.abort()\n          params.finish()\n          let agent = Worker::new()\n          let constructed = @agents.ConstructedAgent::{\n            raw: agent,\n            snapshottable: None,\n            snapshot_format: None,\n            multipart_snapshottable: None,\n          }\n          Ok(constructed)\n        } catch{\n          @common.AgentError::InvalidInput(value) => \n            Err(@common.AgentError::InvalidInput(value))\n          @common.AgentError::InvalidMethod(value) => \n            Err(@common.AgentError::InvalidMethod(value))\n          @common.AgentError::InvalidType(value) => \n            Err(@common.AgentError::InvalidType(value))\n          @common.AgentError::InvalidAgentId(value) => \n            Err(@common.AgentError::InvalidAgentId(value))\n          @common.AgentError::CustomError(value) => \n            Err(@common.AgentError::CustomError(value))\n          e => raise  e\n        }\n      },\n      load_snapshot: None,\n    },\n  )\n}\n\n///|\n///\n#warnings(\"-partial_match\")\nimpl @agents.RawAgent for Worker with fn invoke(\n  self,\n  method_name,\n  input,\n  principal,\n) {\n  let _ = principal\n  try {\n    match method_name {\n      other => {\n        @agents.discard_wire_value(input)\n        Err(@common.AgentError::InvalidMethod(other))\n      }\n    }\n  } catch{\n    @common.AgentError::InvalidInput(message) => \n      Err(@common.AgentError::InvalidInput(message))\n    @common.AgentError::InvalidMethod(method_name) => \n      Err(@common.AgentError::InvalidMethod(method_name))\n    @common.AgentError::InvalidType(message) => \n      Err(@common.AgentError::InvalidType(message))\n    @common.AgentError::InvalidAgentId(message) => \n      Err(@common.AgentError::InvalidAgentId(message))\n    @common.AgentError::CustomError(value) => \n      Err(@common.AgentError::CustomError(value))\n  }\n}\n\n"
+      #|"///|\n///\nfn init {\n  let schema_encoder = @schema.WireTypeEncoder::new()\n  let schema_root = schema_encoder.push(@types.RecordType([]))\n  let worker_type_def :@common.AgentType = {\n    type_name: \"Worker\",\n    kind: @common.AgentTypeKind::REGULAR,\n    description: \"A worker\",\n    source_language: \"moonbit\",\n    constructor_: {\n      name: Some(\"new\"),\n      description: \"Creates a worker\",\n      prompt_hint: None,\n      input_schema: @common.InputSchema::Parameters([]),\n    },\n    methods: [],\n    dependencies: [],\n    mode: @common.AgentMode::DURABLE,\n    serial: true,\n    http_mount: None,\n    snapshotting: @common.Snapshotting::Enabled(\n      @common.SnapshottingConfig::Default,\n    ),\n    config: [],\n    a2a: None,\n    schema: {\n      type_nodes: schema_encoder.nodes,\n      defs: schema_encoder.defs,\n      root: schema_root,\n    },\n  }\n  @agents.register_agent(\n    {\n      name: \"Worker\",\n      agent_type: worker_type_def,\n      construct: async fn(input, context) {\n        let _ = context\n        try {\n          let params = @agents.decode_wire_input(input, 0, \"Worker::new\")\n          defer params.abort()\n          params.finish()\n          let agent = Worker::new()\n          let constructed = @agents.ConstructedAgent::{\n            raw: agent,\n            snapshottable: None,\n            snapshot_format: None,\n            multipart_snapshottable: None,\n          }\n          Ok(constructed)\n        } catch{\n          @common.AgentError::InvalidInput(value) => \n            Err(@common.AgentError::InvalidInput(value))\n          @common.AgentError::InvalidMethod(value) => \n            Err(@common.AgentError::InvalidMethod(value))\n          @common.AgentError::InvalidType(value) => \n            Err(@common.AgentError::InvalidType(value))\n          @common.AgentError::InvalidAgentId(value) => \n            Err(@common.AgentError::InvalidAgentId(value))\n          @common.AgentError::CustomError(value) => \n            Err(@common.AgentError::CustomError(value))\n          e => raise  e\n        }\n      },\n      load_snapshot: None,\n    },\n  )\n}\n\n///|\n///\n#warnings(\"-partial_match\")\nimpl @agents.RawAgent for Worker with fn invoke(\n  self,\n  method_name,\n  input,\n  context,\n) {\n  let _ = context\n  try {\n    match method_name {\n      other => {\n        @agents.discard_wire_value(input)\n        Err(@common.AgentError::InvalidMethod(other))\n      }\n    }\n  } catch{\n    @common.AgentError::InvalidInput(message) => \n      Err(@common.AgentError::InvalidInput(message))\n    @common.AgentError::InvalidMethod(method_name) => \n      Err(@common.AgentError::InvalidMethod(method_name))\n    @common.AgentError::InvalidType(message) => \n      Err(@common.AgentError::InvalidType(message))\n    @common.AgentError::InvalidAgentId(message) => \n      Err(@common.AgentError::InvalidAgentId(message))\n    @common.AgentError::CustomError(value) => \n      Err(@common.AgentError::CustomError(value))\n  }\n}\n\n"
     ),
   )
 }
@@ -1772,6 +1797,7 @@ test "generate_agent_registration with snapshotting every_n" {
       fields: [],
       http_mount: None,
       config_type: None,
+      a2a: None,
     },
   ]
   let impls = generate_agent_registration(agents)
@@ -1779,7 +1805,7 @@ test "generate_agent_registration with snapshotting every_n" {
   debug_inspect(
     output,
     content=(
-      #|"///|\n///\nfn init {\n  let schema_encoder = @schema.WireTypeEncoder::new()\n  let schema_root = schema_encoder.push(@types.RecordType([]))\n  let worker_type_def :@common.AgentType = {\n    type_name: \"Worker\",\n    kind: @common.AgentTypeKind::REGULAR,\n    description: \"A worker\",\n    source_language: \"moonbit\",\n    constructor_: {\n      name: Some(\"new\"),\n      description: \"Creates a worker\",\n      prompt_hint: None,\n      input_schema: @common.InputSchema::Parameters([]),\n    },\n    methods: [],\n    dependencies: [],\n    mode: @common.AgentMode::DURABLE,\n    http_mount: None,\n    snapshotting: @common.Snapshotting::Enabled(\n      @common.SnapshottingConfig::EveryNInvocation(5U),\n    ),\n    config: [],\n    schema: {\n      type_nodes: schema_encoder.nodes,\n      defs: schema_encoder.defs,\n      root: schema_root,\n    },\n  }\n  @agents.register_agent(\n    {\n      name: \"Worker\",\n      agent_type: worker_type_def,\n      construct: async fn(input, principal) {\n        let _ = principal\n        try {\n          let params = @agents.decode_wire_input(input, 0, \"Worker::new\")\n          defer params.abort()\n          params.finish()\n          let agent = Worker::new()\n          let constructed = @agents.ConstructedAgent::{\n            raw: agent,\n            snapshottable: None,\n            snapshot_format: None,\n            multipart_snapshottable: None,\n          }\n          Ok(constructed)\n        } catch{\n          @common.AgentError::InvalidInput(value) => \n            Err(@common.AgentError::InvalidInput(value))\n          @common.AgentError::InvalidMethod(value) => \n            Err(@common.AgentError::InvalidMethod(value))\n          @common.AgentError::InvalidType(value) => \n            Err(@common.AgentError::InvalidType(value))\n          @common.AgentError::InvalidAgentId(value) => \n            Err(@common.AgentError::InvalidAgentId(value))\n          @common.AgentError::CustomError(value) => \n            Err(@common.AgentError::CustomError(value))\n          e => raise  e\n        }\n      },\n      load_snapshot: None,\n    },\n  )\n}\n\n///|\n///\n#warnings(\"-partial_match\")\nimpl @agents.RawAgent for Worker with fn invoke(\n  self,\n  method_name,\n  input,\n  principal,\n) {\n  let _ = principal\n  try {\n    match method_name {\n      other => {\n        @agents.discard_wire_value(input)\n        Err(@common.AgentError::InvalidMethod(other))\n      }\n    }\n  } catch{\n    @common.AgentError::InvalidInput(message) => \n      Err(@common.AgentError::InvalidInput(message))\n    @common.AgentError::InvalidMethod(method_name) => \n      Err(@common.AgentError::InvalidMethod(method_name))\n    @common.AgentError::InvalidType(message) => \n      Err(@common.AgentError::InvalidType(message))\n    @common.AgentError::InvalidAgentId(message) => \n      Err(@common.AgentError::InvalidAgentId(message))\n    @common.AgentError::CustomError(value) => \n      Err(@common.AgentError::CustomError(value))\n  }\n}\n\n"
+      #|"///|\n///\nfn init {\n  let schema_encoder = @schema.WireTypeEncoder::new()\n  let schema_root = schema_encoder.push(@types.RecordType([]))\n  let worker_type_def :@common.AgentType = {\n    type_name: \"Worker\",\n    kind: @common.AgentTypeKind::REGULAR,\n    description: \"A worker\",\n    source_language: \"moonbit\",\n    constructor_: {\n      name: Some(\"new\"),\n      description: \"Creates a worker\",\n      prompt_hint: None,\n      input_schema: @common.InputSchema::Parameters([]),\n    },\n    methods: [],\n    dependencies: [],\n    mode: @common.AgentMode::DURABLE,\n    serial: true,\n    http_mount: None,\n    snapshotting: @common.Snapshotting::Enabled(\n      @common.SnapshottingConfig::EveryNInvocation(5U),\n    ),\n    config: [],\n    a2a: None,\n    schema: {\n      type_nodes: schema_encoder.nodes,\n      defs: schema_encoder.defs,\n      root: schema_root,\n    },\n  }\n  @agents.register_agent(\n    {\n      name: \"Worker\",\n      agent_type: worker_type_def,\n      construct: async fn(input, context) {\n        let _ = context\n        try {\n          let params = @agents.decode_wire_input(input, 0, \"Worker::new\")\n          defer params.abort()\n          params.finish()\n          let agent = Worker::new()\n          let constructed = @agents.ConstructedAgent::{\n            raw: agent,\n            snapshottable: None,\n            snapshot_format: None,\n            multipart_snapshottable: None,\n          }\n          Ok(constructed)\n        } catch{\n          @common.AgentError::InvalidInput(value) => \n            Err(@common.AgentError::InvalidInput(value))\n          @common.AgentError::InvalidMethod(value) => \n            Err(@common.AgentError::InvalidMethod(value))\n          @common.AgentError::InvalidType(value) => \n            Err(@common.AgentError::InvalidType(value))\n          @common.AgentError::InvalidAgentId(value) => \n            Err(@common.AgentError::InvalidAgentId(value))\n          @common.AgentError::CustomError(value) => \n            Err(@common.AgentError::CustomError(value))\n          e => raise  e\n        }\n      },\n      load_snapshot: None,\n    },\n  )\n}\n\n///|\n///\n#warnings(\"-partial_match\")\nimpl @agents.RawAgent for Worker with fn invoke(\n  self,\n  method_name,\n  input,\n  context,\n) {\n  let _ = context\n  try {\n    match method_name {\n      other => {\n        @agents.discard_wire_value(input)\n        Err(@common.AgentError::InvalidMethod(other))\n      }\n    }\n  } catch{\n    @common.AgentError::InvalidInput(message) => \n      Err(@common.AgentError::InvalidInput(message))\n    @common.AgentError::InvalidMethod(method_name) => \n      Err(@common.AgentError::InvalidMethod(method_name))\n    @common.AgentError::InvalidType(message) => \n      Err(@common.AgentError::InvalidType(message))\n    @common.AgentError::InvalidAgentId(message) => \n      Err(@common.AgentError::InvalidAgentId(message))\n    @common.AgentError::CustomError(value) => \n      Err(@common.AgentError::CustomError(value))\n  }\n}\n\n"
     ),
   )
 }
@@ -1900,6 +1926,7 @@ test "generate_agent_registration restores complete JSON-deserialized agent" {
       fields: [("name", false), ("value", true)],
       http_mount: None,
       config_type: None,
+      a2a: None,
     },
   ]
   let impls = generate_agent_registration(agents)
@@ -1939,6 +1966,7 @@ test "generate_agent_registration delegates custom loading to static factory" {
       fields: [("name", false), ("value", true)],
       http_mount: None,
       config_type: None,
+      a2a: None,
     },
   ]
   let output = @formatter.impls_to_string(generate_agent_registration(agents))
@@ -1992,6 +2020,7 @@ test "generate_agent_registration emits HTTP endpoint + mount metadata" {
             auth: None,
             cors: [],
             durable_streams: None,
+            mode: None,
           }),
           read_only: None,
         },
@@ -2011,6 +2040,7 @@ test "generate_agent_registration emits HTTP endpoint + mount metadata" {
             auth: None,
             cors: [],
             durable_streams: None,
+            mode: None,
           }),
           read_only: None,
         },
@@ -2025,7 +2055,8 @@ test "generate_agent_registration emits HTTP endpoint + mount metadata" {
         path: "/api/{city}/weather",
         auth: Some(false),
         phantom: false,
-        phantom_id_binding: None,
+        agent_id_binding: None,
+        create_route: None,
         cors: ["https://app.acme.com"],
         webhook_suffix: None,
         router: false,
@@ -2035,13 +2066,20 @@ test "generate_agent_registration emits HTTP endpoint + mount metadata" {
         openapi_provider_method: None,
       }),
       config_type: None,
+      a2a: None,
     },
   ]
   let output = @formatter.impls_to_string(generate_agent_registration(agents))
   // GET endpoint with a query variable.
-  assert_true(output.contains("http_method: @common.HttpMethod::Get"))
   assert_true(
-    output.contains("path_suffix: [@common.PathSegment::Literal(\"current\")]"),
+    output.contains(
+      "http_method: @common.HttpMethod::Method(@coreHttp.HttpMethod::Get)",
+    ),
+  )
+  assert_true(
+    strip_whitespace(output).contains(
+      "path_suffix:[@common.PathSegment::Segment(@coreHttp.PathSegment::Literal(\"current\"),),]",
+    ),
   )
   assert_true(
     output.contains(
@@ -2049,7 +2087,11 @@ test "generate_agent_registration emits HTTP endpoint + mount metadata" {
     ),
   )
   // POST endpoint with a header variable.
-  assert_true(output.contains("http_method: @common.HttpMethod::Post"))
+  assert_true(
+    output.contains(
+      "http_method: @common.HttpMethod::Method(@coreHttp.HttpMethod::Post)",
+    ),
+  )
   assert_true(
     output.contains("{ header_name: \"X-Source\", variable_name: \"source\" }"),
   )
@@ -2057,13 +2099,13 @@ test "generate_agent_registration emits HTTP endpoint + mount metadata" {
   // (the formatter appends a trailing comma to single-field record literals,
   // so match only up to the field value, not the closing brace)
   assert_true(
-    output.contains(
-      "@common.PathSegment::PathVariable({ variable_name: \"city\"",
+    strip_whitespace(output).contains(
+      "@common.PathSegment::Segment(@coreHttp.PathSegment::PathVariable({variable_name:\"city\"",
     ),
   )
   assert_true(output.contains("auth_details: Some({ required: false"))
   assert_true(output.contains("phantom_agent: false"))
-  assert_true(output.contains("phantom_id_binding: None"))
+  assert_true(output.contains("agent_id_binding: None"))
   assert_true(output.contains("allowed_patterns: [\"https://app.acme.com\"]"))
   assert_true(output.contains("static_bindings: []"))
   assert_true(output.contains("filesystem_bindings: []"))
@@ -2094,6 +2136,7 @@ test "generate_agent_registration emits remaining/system path vars, required aut
             auth: Some(true),
             cors: [],
             durable_streams: None,
+            mode: None,
           }),
           read_only: None,
         },
@@ -2108,7 +2151,8 @@ test "generate_agent_registration emits remaining/system path vars, required aut
         path: "/files",
         auth: Some(true),
         phantom: true,
-        phantom_id_binding: None,
+        agent_id_binding: None,
+        create_route: None,
         cors: [],
         webhook_suffix: Some("/events/{id}"),
         router: false,
@@ -2118,6 +2162,7 @@ test "generate_agent_registration emits remaining/system path vars, required aut
         openapi_provider_method: None,
       }),
       config_type: None,
+      a2a: None,
     },
   ]
   // The formatter wraps long array literals across multiple lines, so
@@ -2139,7 +2184,7 @@ test "generate_agent_registration emits remaining/system path vars, required aut
   // Remaining-path variable ({*rest}).
   assert_true(
     output.contains(
-      "@common.PathSegment::RemainingPathVariable({variable_name:\"rest\"",
+      "@common.PathSegment::Segment(@coreHttp.PathSegment::RemainingPathVariable({variable_name:\"rest\"",
     ),
   )
   // Required auth on the endpoint.
@@ -2148,7 +2193,7 @@ test "generate_agent_registration emits remaining/system path vars, required aut
   assert_true(output.contains("phantom_agent:true"))
   assert_true(
     output.contains(
-      "webhook_suffix:[@common.PathSegment::Literal(\"events\"),@common.PathSegment::PathVariable({variable_name:\"id\"",
+      "webhook_suffix:[@common.PathSegment::Segment(@coreHttp.PathSegment::Literal(\"events\")),@common.PathSegment::Segment(@coreHttp.PathSegment::PathVariable({variable_name:\"id\"",
     ),
   )
 }
@@ -2160,10 +2205,10 @@ test "durable stream all-options source emits route metadata" {
     #|#derive.mount("/streams")
     #|struct Streams {}
     #|fn Streams::new() -> Streams { {} }
-    #|#derive.endpoint(post="/events")
+    #|#derive.endpoint(post="/events", mode="sse")
     #|#derive.durable_stream_slot(input="input", name="messages")
     #|#derive.durable_stream_slot(output="$result", name="results", content_type="application/vnd.golem.events")
-    #|#derive.durable_streams(allow_external_writes=true, allow_stream_delete=false, allow_invocation_delete=false, max_concurrent_readers_per_stream=8, max_append_requests_per_second_per_stream=25)
+    #|#derive.durable_streams(max_concurrent_readers_per_stream="8", max_append_requests_per_second_per_stream="25")
     #|pub fn Streams::events(self : Self, input : String) -> String { input }
   let agents = parse_agents([("streams.mbt", source)])
   let endpoint = agents[0].methods[0].http_endpoint.unwrap()
@@ -2180,9 +2225,6 @@ test "durable stream all-options source emits route metadata" {
       #|        content_type: Some("application/vnd.golem.events"),
       #|      },
       #|    ],
-      #|    allow_external_writes: Some(true),
-      #|    allow_stream_delete: Some(false),
-      #|    allow_invocation_delete: Some(false),
       #|    max_concurrent_readers_per_stream: Some(8),
       #|    max_append_requests_per_second_per_stream: Some(25),
       #|  },
@@ -2195,14 +2237,14 @@ test "durable stream all-options source emits route metadata" {
   assert_true(
     compact.contains(
       strip_whitespace(
-        "source: @common.DurableStreamSlotSource::Input(\"input\")",
+        "source: @coreHttp.DurableStreamSlotSource::Input(\"input\")",
       ),
     ),
   )
   assert_true(
     compact.contains(
       strip_whitespace(
-        "source: @common.DurableStreamSlotSource::Output(\"$result\")",
+        "source: @coreHttp.DurableStreamSlotSource::Output(\"$result\")",
       ),
     ),
   )
@@ -2211,6 +2253,8 @@ test "durable stream all-options source emits route metadata" {
       strip_whitespace("max_append_requests_per_second_per_stream: Some(25)"),
     ),
   )
+  assert_eq(endpoint.mode, Some("sse"))
+  assert_true(compact.contains("mode:Some(@coreHttp.HttpRouteMode::SSE)"))
 }
 
 ///|
@@ -2235,7 +2279,7 @@ test "durable stream limits preserve u32 maximum and reject overflow" {
     #|struct Streams {}
     #|fn Streams::new() -> Streams { {} }
     #|#derive.endpoint(post="/events")
-    #|#derive.durable_streams(max_append_requests_per_second_per_stream=4294967295)
+    #|#derive.durable_streams(max_append_requests_per_second_per_stream="4294967295")
     #|pub fn Streams::events(self : Self, input : String) -> Unit {}
   let route = parse_agents([("streams.mbt", source)])[0].methods[0].http_endpoint.unwrap().durable_streams.unwrap()
   assert_eq(route.max_append_requests_per_second_per_stream, Some(4294967295U))
@@ -2272,7 +2316,7 @@ test "durable stream attributes reject conflicts, duplicates, and malformed prop
   let attributes = [
     "#derive.durable_stream_slot(input=\"input\", output=\"$result\")", "#derive.durable_streams()\n#derive.durable_streams()",
     "#derive.durable_stream_slot(input=\"input\", mystery=\"x\")", "#derive.durable_streams(allow_stream_delete=maybe)",
-    "#derive.durable_streams(max_concurrent_readers_per_stream=\"8\")", "#derive.durable_streams(max_concurrent_readers_per_stream=4294967296)",
+    "#derive.durable_streams(max_concurrent_readers_per_stream=\"-1\")", "#derive.durable_streams(max_concurrent_readers_per_stream=\"4294967296\")",
   ]
   for attribute in attributes {
     let source = "#derive.agent\nstruct Streams {}\nfn Streams::new() -> Streams { {} }\n#derive.endpoint(post=\"/events\")\n" +
@@ -2286,23 +2330,19 @@ test "durable stream attributes reject conflicts, duplicates, and malformed prop
 }
 
 ///|
-test "phantom selector annotations preserve source requiredness and constructor coverage" {
-  for
-    item in [
-      ("path", "/c/{customer}/{instance}", "Path"),
-      ("query", "/c/{customer}", "Query"),
-    ] {
+test "agent ID annotations preserve exclusive selection and full create paths" {
+  for item in [("path", "/c/{instance}", "Path"), ("query", "/c", "Query")] {
     let (source, path, variant) = item
-    for optional in [false, true] {
-      let text = "#derive.agent\n#derive.mount(\"\{path}\")\n#derive.mount_phantom_id(\{source}=\"instance\",optional=\{optional})\nstruct Selected { customer: String }\nfn Selected::new(customer: String) -> Selected { { customer } }\n#derive.endpoint(get=\"/read\")\npub fn Selected::read(self: Self) -> String { self.customer }"
+    for create in ["", "#derive.mount_create(\"/new/{agent-type}\")"] {
+      let text = "#derive.agent\n#derive.mount(\"\{path}\")\n#derive.mount_agent_id(\{source}=\"instance\")\n\{create}\n#derive.expose_files(\"/*\",\"/public/$1\")\nstruct Selected { customer: String }\nfn Selected::new(customer: String) -> Selected { { customer } }\n#derive.endpoint(get=\"/read\")\npub fn Selected::read(self: Self) -> String { self.customer }"
       let agents = parse_agents([("selected.mbt", text)])
-      let binding = agents[0].http_mount.unwrap().phantom_id_binding
+      let binding = agents[0].http_mount.unwrap().agent_id_binding
       assert_eq(
         binding,
         if source == "path" {
-          Some(Path("instance", optional))
+          Some(Path("instance"))
         } else {
-          Some(Query("instance", optional))
+          Some(Query("instance"))
         },
       )
       let output = strip_whitespace(
@@ -2310,7 +2350,17 @@ test "phantom selector annotations preserve source requiredness and constructor 
       )
       assert_true(
         output.contains(
-          "phantom_id_binding:Some(@common.PhantomIdBinding::\{variant}({name:\"instance\",optional:\{optional}})",
+          "agent_id_binding:Some(@common.AgentIdBinding::\{variant}({name:\"instance\",})",
+        ),
+        msg=output,
+      )
+      assert_true(
+        output.contains(
+          if create == "" {
+            "create_route:None"
+          } else {
+            "create_route:Some([@common.PathSegment::Segment(@coreHttp.PathSegment::Literal(\"new\")),@common.PathSegment::SystemVariable(@common.SystemVariable::AGENT_TYPE,),],)"
+          },
         ),
         msg=output,
       )
@@ -2319,29 +2369,36 @@ test "phantom selector annotations preserve source requiredness and constructor 
 }
 
 ///|
-test "phantom selectors reject malformed declarations and invalid ownership" {
+test "agent ID bindings reject malformed declarations and invalid ownership" {
   for
     item in [
-      ("#derive.mount_phantom_id()", "/c", ""),
-      ("#derive.mount_phantom_id(query=\"\")", "/c", ""),
+      ("#derive.mount_agent_id()", "/c", ""),
+      ("#derive.mount_agent_id(query=\"\")", "/c", ""),
+      ("#derive.mount_agent_id(path=\"instance\",query=\"instance\")", "/c", ""),
+      ("#derive.mount_agent_id(query=\"instance\",optional=true)", "/c", ""),
       (
-        "#derive.mount_phantom_id(path=\"instance\",query=\"instance\")", "/c", "",
-      ),
-      (
-        "#derive.mount_phantom_id(query=\"instance\",optional=\"true\")", "/c", "",
-      ),
-      (
-        "#derive.mount_phantom_id(query=\"instance\")\n#derive.mount_phantom_id(query=\"instance\")",
+        "#derive.mount_agent_id(query=\"instance\")\n#derive.mount_agent_id(query=\"instance\")",
         "/c", "",
       ),
-      ("#derive.mount_phantom_id(path=\"instance\")", "/c", ""),
+      ("#derive.mount_agent_id(path=\"instance\")", "/c", ""),
+      ("#derive.mount_agent_id(path=\"instance\")", "/c/{instance}/{other}", ""),
+      ("#derive.mount_agent_id(query=\"instance\")", "/c/{instance}", ""),
+      ("#derive.mount_agent_id(query=\"instance\")", "/c", "\"ephemeral\""),
       (
-        "#derive.mount_phantom_id(path=\"instance\")", "/c/{instance}/{other}", "",
+        "#derive.mount_agent_id(query=\"instance\")\n#derive.mount_phantom(true)",
+        "/c", "",
       ),
-      ("#derive.mount_phantom_id(query=\"instance\")", "/c/{instance}", ""),
-      ("#derive.mount_phantom_id(query=\"instance\")", "/c", "\"ephemeral\""),
+      ("#derive.mount_create(\"/new\")", "/c", ""),
       (
-        "#derive.mount_phantom_id(query=\"instance\")\n#derive.expose_files(\"/*\",\"/public/$1\")",
+        "#derive.mount_agent_id(query=\"instance\")\n#derive.mount_create(\"/new/{key}\")",
+        "/c", "",
+      ),
+      (
+        "#derive.mount_agent_id(query=\"instance\")\n#derive.mount_create(\"/new/{*rest}\")",
+        "/c", "",
+      ),
+      (
+        "#derive.mount_agent_id(query=\"instance\")\n#derive.mount_create(\"/new?x={x}\")",
         "/c", "",
       ),
     ] {
@@ -2351,6 +2408,99 @@ test "phantom selectors reject malformed declarations and invalid ownership" {
       capture_agent_parse_error(() => parse_agents([("selected.mbt", text)]))
       is Err(_),
       msg=text,
+    )
+  }
+}
+
+///|
+test "query ID permits body inputs and reserves implicit query inputs" {
+  for method in ["get", "head", "delete", "post", "put", "patch"] {
+    let source = "#derive.agent\n#derive.mount(\"/c\")\n#derive.mount_agent_id(query=\"instance\")\nstruct Selected {}\nfn Selected::new(customer: String) -> Selected { {} }\n#derive.endpoint(\{method}=\"/read\")\npub fn Selected::read(self: Self, instance: String) -> String { instance }"
+    let result = capture_agent_parse_error(() => {
+      parse_agents([("selected.mbt", source)])
+    })
+    if ["get", "head", "delete"].contains(method) {
+      assert_true(result is Err(_), msg=source)
+    } else {
+      assert_true(result is Ok(_), msg=source)
+    }
+  }
+}
+
+///|
+test "query ID excludes native stream inputs but reserves explicit query wire names" {
+  for method in ["get", "head", "delete"] {
+    for stream in ["AgentStream[String]", "@schema.AgentStream[Byte]"] {
+      let source = "#derive.agent\n#derive.mount(\"/c\")\n#derive.mount_agent_id(query=\"instance\")\nstruct Selected {}\nfn Selected::new(customer: String) -> Selected { {} }\n#derive.endpoint(\{method}=\"/read\")\npub fn Selected::read(self: Self, instance: \{stream}) -> Unit { () }"
+      let agents = parse_agents([("selected.mbt", source)])
+      @lib.validate_http_routes(agents)
+      let explicit = source.replace(
+        old="/read",
+        new="/read?instance={instance}",
+      )
+      assert_true(
+        capture_agent_parse_error(() => {
+          parse_agents([("selected.mbt", explicit)])
+        })
+        is Err(_),
+      )
+    }
+  }
+}
+
+///|
+test "query ID rejects explicit query wire name conflicts for every method" {
+  for method in ["get", "head", "delete", "post", "put", "patch"] {
+    let source = "#derive.agent\n#derive.mount(\"/c\")\n#derive.mount_agent_id(query=\"instance\")\nstruct Selected {}\nfn Selected::new(customer: String) -> Selected { {} }\n#derive.endpoint(\{method}=\"/read?instance={value}\")\npub fn Selected::read(self: Self, value: String) -> String { value }"
+    assert_true(
+      capture_agent_parse_error(() => parse_agents([("selected.mbt", source)]))
+      is Err(_),
+      msg=source,
+    )
+  }
+}
+
+///|
+test "query ID permits inputs explicitly bound to other sources" {
+  for method in ["get", "head", "delete", "post", "put", "patch"] {
+    for
+      binding in [
+        "#derive.endpoint(\{method}=\"/read/{instance}\")",
+        "#derive.endpoint(\{method}=\"/read\")\n#derive.endpoint_header(\"X-Instance\",\"instance\")",
+        "#derive.endpoint(\{method}=\"/read?other={instance}\")",
+      ] {
+      let source = "#derive.agent\n#derive.mount(\"/c\")\n#derive.mount_agent_id(query=\"instance\")\nstruct Selected {}\nfn Selected::new(customer: String) -> Selected { {} }\n\{binding}\npub fn Selected::read(self: Self, instance: String) -> String { instance }"
+      assert_true(
+        capture_agent_parse_error(() => parse_agents([("selected.mbt", source)]))
+        is Ok(_),
+        msg=source,
+      )
+    }
+  }
+}
+
+///|
+test "ID and create annotations require a mount and reject malformed create declarations" {
+  for
+    annotation in [
+      "#derive.mount_agent_id(query=\"id\")", "#derive.mount_create(\"/new\")",
+    ] {
+    let source = "#derive.agent\n\{annotation}\nstruct Selected {}\nfn Selected::new() -> Selected { {} }"
+    assert_true(
+      capture_agent_parse_error(() => parse_agents([("selected.mbt", source)]))
+      is Err(_),
+    )
+  }
+  for
+    create in [
+      "#derive.mount_create()", "#derive.mount_create(true)", "#derive.mount_create(\"relative\")",
+      "#derive.mount_create(\"/new\")\n#derive.mount_create(\"/other\")",
+    ] {
+    let source = "#derive.agent\n#derive.mount(\"/c\")\n#derive.mount_agent_id(query=\"id\")\n\{create}\nstruct Selected {}\nfn Selected::new() -> Selected { {} }"
+    assert_true(
+      capture_agent_parse_error(() => parse_agents([("selected.mbt", source)]))
+      is Err(_),
+      msg=source,
     )
   }
 }
@@ -2366,4 +2516,166 @@ fn strip_whitespace(s : String) -> String {
     }
   }
   sb.to_string()
+}
+
+///|
+/// A Principal, Caller or TokenProvenance is a live value: it is refused in a
+/// method parameter, a return type and a constructor parameter.
+test "parse_agents refuses live values in method and constructor signatures" {
+  let agent =
+    #|#derive.agent
+    #|pub(all) struct Holder {
+    #|  mut value : UInt64
+    #|}
+  let cases = [
+    (
+      agent +
+      "\npub fn Holder::new() -> Holder { { value: 0 } }\npub fn Holder::act(self : Self, who : @common.Principal) -> Unit { () }\n",
+      "Parameter 'who' of method 'act' of agent 'Holder'",
+    ),
+    (
+      agent +
+      "\npub fn Holder::new() -> Holder { { value: 0 } }\npub fn Holder::act(self : Self) -> @agents.Caller { abort(\"x\") }\n",
+      "Return type of method 'act' of agent 'Holder'",
+    ),
+    (
+      agent +
+      "\npub fn Holder::new(who : TokenProvenance) -> Holder { { value: 0 } }\n",
+      "Constructor parameter 'who' of agent 'Holder'",
+    ),
+    (
+      agent +
+      "\npub fn Holder::new() -> Holder { { value: 0 } }\npub fn Holder::act(self : Self, who : Array[@common.Principal]) -> Unit { () }\n",
+      "Parameter 'who' of method 'act' of agent 'Holder'",
+    ),
+  ]
+  for c in cases {
+    let result = capture_agent_parse_error(fn() raise AgentParseError {
+      parse_agents([("holder.mbt", c.0)]) |> ignore
+    })
+    match result {
+      Err(AgentParseError(msg)) => {
+        assert_true(msg.contains(c.1))
+        assert_true(msg.contains(live_value_message))
+      }
+      Ok(_) => abort("expected a live value to be refused: " + c.1)
+    }
+  }
+}
+
+///|
+fn a2a_agent_source(handler : String, params : String) -> String {
+  a2a_agent_source_with(
+    "#derive.a2a(handler=\"\{handler}\", accepts(\"text/plain\", \"application/json\"), skill(id=\"order-help\", name=\"Order help\", tags(\"orders\")), skill(id=\"refunds\", name=\"Refunds\", description=\"Handles refunds\", examples(\"refund order 7\")))",
+    params,
+  )
+}
+
+///|
+fn a2a_agent_source_with(attribute : String, params : String) -> String {
+  (
+    $|#derive.agent
+    $|\{attribute}
+    $|pub(all) struct Desk {
+    $|  value : String
+    $|}
+    $|
+    $|pub fn Desk::new() -> Desk {
+    $|  { value: "" }
+    $|}
+    $|
+    $|pub fn Desk::on_message(self : Self, \{params}) -> @multimodal.Standard {
+    $|  ignore(self)
+    $|  @multimodal.Standard::new([])
+    $|}
+  )
+}
+
+///|
+test "parse_agents reads #derive.a2a and emits it on the agent type" {
+  let agents = parse_agents([
+    (
+      "desk.mbt",
+      a2a_agent_source(
+        "on_message", "message : @multimodal.Standard, ctx : @agents.InvocationContext",
+      ),
+    ),
+  ])
+  assert_eq(
+    agents[0].a2a,
+    Some({
+      handler: "on_message",
+      accepts: ["text/plain", "application/json"],
+      produces: [],
+      skills: [
+        {
+          id: "order-help",
+          name: "Order help",
+          description: None,
+          tags: ["orders"],
+          examples: [],
+        },
+        {
+          id: "refunds",
+          name: "Refunds",
+          description: Some("Handles refunds"),
+          tags: [],
+          examples: ["refund order 7"],
+        },
+      ],
+    }),
+  )
+  let output = @formatter.impls_to_string(generate_agent_registration(agents))
+  assert_true(
+    output.contains(
+      "a2a: Some(\n      {\n        handler: \"on_message\",\n        accepts: [\"text/plain\", \"application/json\"],\n        produces: [],",
+    ),
+  )
+  assert_true(output.contains("description: Some(\"Handles refunds\")"))
+}
+
+///|
+test "parse_agents rejects an A2A handler that is not a method or has the wrong input" {
+  let cases = [
+    (
+      a2a_agent_source("on_mesage", "message : @multimodal.Standard"),
+      "Agent 'Desk' declares A2A handler 'on_mesage', but it has no method with that name",
+    ),
+    (
+      a2a_agent_source(
+        "on_message", "message : @multimodal.Standard, extra : String",
+      ),
+      "Agent 'Desk' A2A handler 'on_message' must take exactly one @multimodal.Standard parameter",
+    ),
+    (
+      a2a_agent_source("on_message", "message : String"),
+      "Agent 'Desk' A2A handler 'on_message' must take exactly one @multimodal.Standard parameter",
+    ),
+    (
+      a2a_agent_source_with("#derive.a2a", "message : @multimodal.Standard"),
+      "#derive.a2a is malformed; write #derive.a2a(handler=\"method\", ...)",
+    ),
+    (
+      a2a_agent_source_with(
+        "#derive.a2a(handler=\"on_message\" accepts(\"text/plain\"))", "message : @multimodal.Standard",
+      ),
+      "#derive.a2a is malformed; write #derive.a2a(handler=\"method\", ...)",
+    ),
+    (
+      a2a_agent_source_with(
+        "#derive.a2a(handler=\"on_message\", handler=\"other\")", "message : @multimodal.Standard",
+      ),
+      "#derive.a2a takes one handler=",
+    ),
+  ]
+  for case in cases {
+    let (source, expected) = case
+    match
+      capture_agent_parse_error(fn() raise AgentParseError {
+        parse_agents([("desk.mbt", source)])
+      }) {
+      Err(AgentParseError(msg)) => assert_eq(msg, expected)
+      Ok(_) => fail("expected an A2A handler error")
+    }
+  }
 }

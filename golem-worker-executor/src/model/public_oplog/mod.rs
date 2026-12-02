@@ -21,15 +21,16 @@ mod reading;
 mod snapshots;
 
 use attribution::PublicOplogAttributionResolver;
+pub use conversion::PublicEntryError;
 #[cfg(test)]
 use conversion::host_response_to_public_value;
-use invocation::{
-    agent_invocation_result_to_public, agent_invocation_to_public, enrich_golem_rpc_invoke,
-    enrich_golem_rpc_scheduled_invocation,
-};
+pub(crate) use conversion::with_expected_request;
+use invocation::{agent_invocation_result_to_public, agent_invocation_to_public};
 pub use reading::{
-    find_component_revision_at, get_public_oplog_chunk, get_public_oplog_entry,
-    get_public_oplog_page, search_public_oplog, search_public_oplog_page,
+    PublicOplogRangePage, check_oplog_cursor_query, find_component_revision_at,
+    get_guest_oplog_chunk, get_public_oplog_chunk, get_public_oplog_entry, get_public_oplog_page,
+    get_public_oplog_range_page, guest_search_start, oplog_page_cursor, oplog_page_start,
+    oplog_range_allowance, search_guest_oplog, search_public_oplog, search_public_oplog_page,
 };
 use snapshots::raw_snapshot_to_public;
 
@@ -40,7 +41,8 @@ use crate::services::component::ComponentService;
 use crate::services::oplog::OplogService;
 use crate::services::oplog::OplogServiceOps;
 use async_trait::async_trait;
-use golem_common::model::agent::{AgentMode, AgentTypeName, OwnerKind, ParsedAgentId};
+use golem_common::base_model::caller::{ClaimVisibility, PublicCaller};
+use golem_common::model::agent::{AgentMode, AgentTypeName, OwnerKind};
 use golem_common::model::component::ComponentId;
 use golem_common::model::component::{ComponentRevision, InstalledPlugin};
 use golem_common::model::entity::{
@@ -50,20 +52,21 @@ use golem_common::model::invocation_context::InvocationContextStack;
 use golem_common::model::lucene::Query;
 use golem_common::model::oplog::host_functions::HostFunctionName;
 use golem_common::model::oplog::public_oplog_entry::{
-    ActivatePluginParams, AgentInvocationFinishedParams, AgentInvocationStartedParams,
-    BeginRemoteTransactionParams, CancelPendingInvocationParams, CancelledParams,
-    CardDerivedParams, CardEventQueuedParams, CardExpiredParams, CardInstallFailedParams,
-    CardInstalledParams, CardRevokedCascadeParams, CardRevokedParams, CardTransferConfirmedParams,
-    CardTransferStartedParams, CardTransferredParams, CommittedRemoteTransactionParams,
-    CompletionDeliveredParams, CompletionDiscardedParams, CreateParams, CreateResourceParams,
-    DeactivatePluginParams, DropResourceParams, EndParams, ErrorParams, ExitedParams,
-    FailedUpdateParams, GrowMemoryParams, HostStreamFrameParams, InterruptedParams, JumpParams,
+    ActivatePluginParams, AgentInvocationFailedParams, AgentInvocationFinishedParams,
+    AgentInvocationSettledParams, AgentInvocationStartedParams, BeginRemoteTransactionParams,
+    CancelPendingInvocationParams, CancelledParams, CardDerivedParams, CardEventQueuedParams,
+    CardExpiredParams, CardInstallFailedParams, CardInstalledParams, CardRevokedCascadeParams,
+    CardRevokedParams, CardTransferConfirmedParams, CardTransferStartedParams,
+    CardTransferredParams, CommittedRemoteTransactionParams, CompletionDeliveredParams,
+    CompletionDiscardedParams, CreateParams, CreateResourceParams, DeactivatePluginParams,
+    DropResourceParams, EndParams, ErrorParams, ExitedParams, FailedUpdateParams,
+    FilesystemOrderingPointParams, GrowMemoryParams, HostStreamFrameParams, InterruptedParams,
     LogParams, OplogProcessorCheckpointParams, PendingAgentInvocationParams, PendingUpdateParams,
     PreCommitRemoteTransactionParams, PreRollbackRemoteTransactionParams, RecoverySucceededParams,
     RemoveRetryPolicyParams, RestartParams, ResumedParams, RevertParams,
-    RolledBackRemoteTransactionParams, SetRetryPolicyParams, SnapshotConfirmedParams,
-    SnapshotParams, SpanClosedParams, StartParams, StreamCancelParams, StreamEndParams,
-    StreamItemsParams, StreamRegisteredParams, StreamSessionParams, SuccessfulUpdateParams,
+    RolledBackRemoteTransactionParams, SecretStandInCreatedParams, SetRetryPolicyParams,
+    SnapshotConfirmedParams, SnapshotParams, SpanClosedParams, StartParams, StreamItemsParams,
+    StreamRegisteredParams, StreamSessionParams, StreamTerminalParams, SuccessfulUpdateParams,
     SuspendParams,
 };
 use golem_common::model::oplog::public_oplog_entry::{
@@ -74,34 +77,31 @@ use golem_common::model::oplog::types::encode_span_data;
 use golem_common::model::oplog::{
     AgentInitializationParameters, AgentInvocationOutputParameters,
     AgentMethodInvocationParameters, ExternalToolInvocationParameters,
-    ExternalToolResultParameters, FallibleResultParameters, HostRequest, HostRequestGolemRpcInvoke,
-    HostRequestGolemRpcScheduledInvocation, HostResponse, HostResponseEntityInvocation,
-    JsonSnapshotData, LoadSnapshotParameters, ManualUpdateParameters, MultipartPartData,
-    MultipartSnapshotData, MultipartSnapshotPart, OmittedOplogEntry, OplogEntry, OplogIndex,
-    PluginInstallationDescription, ProcessOplogEntriesParameters,
+    ExternalToolResultParameters, FallibleResultParameters, HostRequest, HostResponse,
+    HostResponseEntityInvocation, JsonSnapshotData, LoadSnapshotParameters, ManualUpdateParameters,
+    MultipartPartData, MultipartSnapshotData, MultipartSnapshotPart, OmittedOplogEntry, OplogEntry,
+    OplogIndex, PluginInstallationDescription, ProcessOplogEntriesParameters,
     ProcessOplogEntriesResultParameters, PublicAgentEntity, PublicAgentEntityKind,
     PublicAgentInvocation, PublicAgentInvocationResult, PublicAttribute, PublicEntityCallMode,
     PublicEntityInvocation, PublicEntityInvocationContext, PublicEntityInvocationOperation,
     PublicExternalToolResult, PublicFailedSnapshotAssistedUpdateDetails, PublicOplogEntry,
     PublicOplogEntryAttribution, PublicOplogEntryWithIndex, PublicOplogPageEntry,
     PublicSnapshotAssistedUpdateDetails, PublicSnapshotData, PublicToolInvocationOperation,
-    PublicTypedAgentConfigEntry, PublicUpdateDescription, RawSnapshotData,
+    PublicTypedAgentConfigEntry, PublicUpdateDescription, RawSnapshotData, SaveSnapshotParameters,
     SaveSnapshotResultParameters, SnapshotAssistedAutomaticUpdateParameters,
     SnapshotBasedUpdateParameters, UpdateDescription,
 };
 use golem_common::model::oplog::{
-    SpanAttributes, SpanFinished, SpanKind, SpanOutcome, SpanStarted,
+    OplogPayload, ReplayDivergence, ReplayStep, SpanAttributes, SpanFinished, SpanKind,
+    SpanOutcome, SpanStarted,
 };
-use golem_common::model::{
-    AgentId, AgentInvocation, AgentInvocationPayload, AgentInvocationResult, Empty, OwnedAgentId,
-    Timestamp,
-};
-use golem_common::schema::agent::FieldSource;
+use golem_common::model::{AgentInvocation, AgentInvocationResult, OwnedAgentId};
 use golem_common::schema::graph::reachable_defs;
 use golem_common::schema::{
     InputSchema, IntoTypedSchemaValue, NamedFieldType, OutputSchema, SchemaGraph, SchemaType,
     SchemaValue, TypedSchemaValue,
 };
+use golem_schema::Empty;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -137,11 +137,17 @@ pub struct PublicOplogSearchResult<E = PublicOplogEntryWithIndex> {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PublicOplogSearchQuery<'a> {
-    pub text: Option<&'a str>,
-    pub from: Option<Timestamp>,
-    pub to: Option<Timestamp>,
+    pub text: Option<&'a Query>,
+    pub from: Option<golem_common::model::Timestamp>,
+    pub to: Option<golem_common::model::Timestamp>,
 }
 
+/// The public form of the raw oplog entries. `claims` says whether the callers of the public
+/// entries hold the users' verified claims. Standalone Create projections and checkpoints need
+/// `pinned_plugins` from the owner's persisted activation. A range-scoped reader must authorize
+/// the Create index before disclosing those descriptors, even if it already resolved the owner.
+/// A stored payload of the entry that does not read gives [`PublicEntryError::Unreadable`] at
+/// `oplog_index`.
 #[async_trait]
 pub trait PublicOplogEntryOps: Sized {
     async fn from_oplog_entry(
@@ -155,7 +161,9 @@ pub trait PublicOplogEntryOps: Sized {
         owner_kind: OwnerKind,
         agent_type: Option<&AgentTypeName>,
         component_revision: ComponentRevision,
-    ) -> Result<Self, String> {
+        claims: ClaimVisibility,
+        pinned_plugins: Option<&[InstalledPlugin]>,
+    ) -> Result<Self, PublicEntryError> {
         Self::from_enrichment_entry(
             oplog_index,
             value.into(),
@@ -167,6 +175,8 @@ pub trait PublicOplogEntryOps: Sized {
             owner_kind,
             agent_type,
             component_revision,
+            claims,
+            pinned_plugins,
         )
         .await
     }
@@ -182,7 +192,9 @@ pub trait PublicOplogEntryOps: Sized {
         owner_kind: OwnerKind,
         agent_type: Option<&AgentTypeName>,
         component_revision: ComponentRevision,
-    ) -> Result<Self, String>;
+        claims: ClaimVisibility,
+        pinned_plugins: Option<&[InstalledPlugin]>,
+    ) -> Result<Self, PublicEntryError>;
 }
 
 fn public_attributes(attributes: golem_common::model::oplog::AttributeMap) -> Vec<PublicAttribute> {

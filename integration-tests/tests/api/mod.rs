@@ -14,10 +14,13 @@
 
 mod account;
 mod account_usage;
+mod agent_identity;
 mod agent_secret;
 mod application;
+mod audit;
 mod auth;
 mod component;
+mod denials;
 mod deployment;
 mod domain_registration;
 mod environment;
@@ -28,6 +31,7 @@ mod plugin_registration;
 mod reports;
 mod resource_definition;
 mod retry_policies;
+mod revision_reads;
 mod rpc_auth;
 mod security_schemes;
 pub(crate) mod streaming_rpc;

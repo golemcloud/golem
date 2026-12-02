@@ -92,40 +92,52 @@ impl RedisKeyValueStorage {
             // Per-agent hash: each agent's split status fields live in their own hash so that
             // `hkeys`/`hdel` operate on a single agent's fields and multi-field writes are atomic.
             KeyValueStorageNamespace::AgentStatus {
-                agent_id,
+                owned_agent_id,
                 fingerprint,
             } => Some(format!(
                 "agent-status:{}:{fingerprint}",
-                agent_id.to_redis_key()
+                owned_agent_id.storage_key()
             )),
             KeyValueStorageNamespace::AgentInvocationResultIndex {
-                agent_id,
+                owned_agent_id,
                 fingerprint,
             } => Some(format!(
                 "agent-invocation-result-index:{}:{fingerprint}",
-                agent_id.to_redis_key()
+                owned_agent_id.storage_key()
             )),
             // Per-agent clean checkpoint hash; same per-agent isolation as `AgentStatus`.
             KeyValueStorageNamespace::AgentStatusCheckpoint {
-                agent_id,
+                owned_agent_id,
                 fingerprint,
             } => Some(format!(
                 "agent-status-checkpoint:{}:{fingerprint}",
-                agent_id.to_redis_key(),
+                owned_agent_id.storage_key(),
             )),
             KeyValueStorageNamespace::AgentDurableStreamSessionIndex {
-                agent_id,
+                owned_agent_id,
                 fingerprint,
             } => Some(format!(
                 "agent:durable_stream_session_index:{}:{fingerprint}",
-                agent_id.to_redis_key()
+                owned_agent_id.storage_key()
             )),
-            KeyValueStorageNamespace::AgentRejectedPeriodicSnapshots { agent_id } => Some(format!(
-                "agent:rejected_periodic_snapshots:{}",
-                agent_id.to_redis_key()
+            KeyValueStorageNamespace::AgentRejectedPeriodicSnapshots { owned_agent_id } => {
+                Some(format!(
+                    "agent:rejected_periodic_snapshots:{}",
+                    owned_agent_id.storage_key()
+                ))
+            }
+            KeyValueStorageNamespace::AgentOplogRetention { owned_agent_id } => Some(format!(
+                "agent:oplog_retention:{}",
+                owned_agent_id.storage_key()
             )),
             KeyValueStorageNamespace::RunningWorkers => None,
-            KeyValueStorageNamespace::Promise { .. } => Some("promises".to_string()),
+            KeyValueStorageNamespace::Promise {
+                owned_agent_id,
+                fingerprint,
+            } => Some(format!(
+                "promises:{}:{fingerprint}",
+                owned_agent_id.storage_key()
+            )),
             KeyValueStorageNamespace::Schedule => None,
             KeyValueStorageNamespace::UserDefined {
                 environment_id,
@@ -136,6 +148,7 @@ impl RedisKeyValueStorage {
 }
 
 #[async_trait]
+#[golem_async_trait::region_simple]
 impl KeyValueStorage for RedisKeyValueStorage {
     async fn set(
         &self,

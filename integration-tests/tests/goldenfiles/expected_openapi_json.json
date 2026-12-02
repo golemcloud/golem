@@ -557,6 +557,17 @@
               "type": "string"
             },
             "style": "simple"
+          },
+          {
+            "description": "External invocation key. Without caller scope, repeated ordinary HTTP requests remain separate invocations.",
+            "explode": false,
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "style": "simple"
           }
         ],
         "responses": {
@@ -568,7 +579,23 @@
                 }
               }
             },
-            "description": "Response 200"
+            "description": "Response 200",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "400": {
             "content": {
@@ -578,10 +605,46 @@
                 }
               }
             },
-            "description": "Response 400"
+            "description": "Response 400",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Request or invocation failure",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           }
         },
-        "security": []
+        "security": [],
+        "x-golem-route-mode": "plain"
       },
       "options": {
         "responses": {
@@ -689,6 +752,17 @@
               "type": "string"
             },
             "style": "simple"
+          },
+          {
+            "description": "External invocation key. Without caller scope, repeated ordinary HTTP requests remain separate invocations.",
+            "explode": false,
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "style": "simple"
           }
         ],
         "requestBody": {
@@ -720,7 +794,23 @@
                 }
               }
             },
-            "description": "Response 200"
+            "description": "Response 200",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "400": {
             "content": {
@@ -730,10 +820,46 @@
                 }
               }
             },
-            "description": "Response 400"
+            "description": "Response 400",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Request or invocation failure",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           }
         },
-        "security": []
+        "security": [],
+        "x-golem-route-mode": "plain"
       }
     },
     "/cors-agents/{agent-name}/wildcard": {
@@ -751,6 +877,17 @@
               "type": "string"
             },
             "style": "simple"
+          },
+          {
+            "description": "External invocation key. Without caller scope, repeated ordinary HTTP requests remain separate invocations.",
+            "explode": false,
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "style": "simple"
           }
         ],
         "responses": {
@@ -762,7 +899,23 @@
                 }
               }
             },
-            "description": "Response 200"
+            "description": "Response 200",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "400": {
             "content": {
@@ -772,10 +925,46 @@
                 }
               }
             },
-            "description": "Response 400"
+            "description": "Response 400",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Request or invocation failure",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           }
         },
-        "security": []
+        "security": [],
+        "x-golem-route-mode": "plain"
       },
       "options": {
         "responses": {
@@ -885,6 +1074,17 @@
               "type": "string"
             },
             "style": "simple"
+          },
+          {
+            "description": "External invocation key. Without caller scope, repeated ordinary HTTP requests remain separate invocations.",
+            "explode": false,
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "style": "simple"
           }
         ],
         "requestBody": {
@@ -924,7 +1124,23 @@
                 }
               }
             },
-            "description": "Response 200"
+            "description": "Response 200",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "400": {
             "content": {
@@ -934,10 +1150,46 @@
                 }
               }
             },
-            "description": "Response 400"
+            "description": "Response 400",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Request or invocation failure",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           }
         },
-        "security": []
+        "security": [],
+        "x-golem-route-mode": "plain"
       }
     },
     "/http-agents/{agent-name}/multi-path-vars/{first}/{second}": {
@@ -977,6 +1229,17 @@
               "type": "string"
             },
             "style": "simple"
+          },
+          {
+            "description": "External invocation key. Without caller scope, repeated ordinary HTTP requests remain separate invocations.",
+            "explode": false,
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "style": "simple"
           }
         ],
         "responses": {
@@ -988,7 +1251,23 @@
                 }
               }
             },
-            "description": "Response 200"
+            "description": "Response 200",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "400": {
             "content": {
@@ -998,10 +1277,46 @@
                 }
               }
             },
-            "description": "Response 400"
+            "description": "Response 400",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Request or invocation failure",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           }
         },
-        "security": []
+        "security": [],
+        "x-golem-route-mode": "plain"
       }
     },
     "/http-agents/{agent-name}/path-and-header/{resource-id}": {
@@ -1041,6 +1356,17 @@
               "type": "string"
             },
             "style": "simple"
+          },
+          {
+            "description": "External invocation key. Without caller scope, repeated ordinary HTTP requests remain separate invocations.",
+            "explode": false,
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "style": "simple"
           }
         ],
         "responses": {
@@ -1052,7 +1378,23 @@
                 }
               }
             },
-            "description": "Response 200"
+            "description": "Response 200",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "400": {
             "content": {
@@ -1062,10 +1404,46 @@
                 }
               }
             },
-            "description": "Response 400"
+            "description": "Response 400",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Request or invocation failure",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           }
         },
-        "security": []
+        "security": [],
+        "x-golem-route-mode": "plain"
       }
     },
     "/http-agents/{agent-name}/path-and-query/{item-id}": {
@@ -1098,7 +1476,7 @@
           {
             "allowEmptyValue": false,
             "description": "Query parameter: limit",
-            "explode": false,
+            "explode": true,
             "in": "query",
             "name": "limit",
             "required": true,
@@ -1110,6 +1488,17 @@
               "x-golem-minimum": "0"
             },
             "style": "form"
+          },
+          {
+            "description": "External invocation key. Without caller scope, repeated ordinary HTTP requests remain separate invocations.",
+            "explode": false,
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "style": "simple"
           }
         ],
         "responses": {
@@ -1121,7 +1510,23 @@
                 }
               }
             },
-            "description": "Response 200"
+            "description": "Response 200",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "400": {
             "content": {
@@ -1131,10 +1536,810 @@
                 }
               }
             },
-            "description": "Response 400"
+            "description": "Response 400",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Request or invocation failure",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           }
         },
-        "security": []
+        "security": [],
+        "x-golem-route-mode": "plain"
+      }
+    },
+    "/http-agents/{agent-name}/query-body": {
+      "post": {
+        "description": "",
+        "operationId": "HttpAgent-query_body",
+        "parameters": [
+          {
+            "description": "Path parameter: agent-name",
+            "explode": false,
+            "in": "path",
+            "name": "agent-name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "description": "External invocation key. Without caller scope, repeated ordinary HTTP requests remain separate invocations.",
+            "explode": false,
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "labels": {
+                    "items": {
+                      "items": false,
+                      "maxItems": 2,
+                      "minItems": 2,
+                      "prefixItems": [
+                        {
+                          "maximum": 4294967295,
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        {
+                          "type": "boolean"
+                        }
+                      ],
+                      "type": "array"
+                    },
+                    "type": "array"
+                  },
+                  "values": {
+                    "items": {
+                      "maximum": 4294967295,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "values",
+                  "labels"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "description": "JSON body",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Response 200",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorsBody"
+                }
+              }
+            },
+            "description": "Response 400",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Request or invocation failure",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [],
+        "x-golem-route-mode": "plain"
+      }
+    },
+    "/http-agents/{agent-name}/query-delete": {
+      "delete": {
+        "description": "",
+        "operationId": "HttpAgent-query_scalar",
+        "parameters": [
+          {
+            "description": "Path parameter: agent-name",
+            "explode": false,
+            "in": "path",
+            "name": "agent-name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "allowEmptyValue": false,
+            "description": "Query parameter: value",
+            "explode": true,
+            "in": "query",
+            "name": "value",
+            "required": true,
+            "schema": {
+              "maximum": 4294967295,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "style": "form"
+          },
+          {
+            "description": "External invocation key. Without caller scope, repeated ordinary HTTP requests remain separate invocations.",
+            "explode": false,
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "maximum": 4294967295,
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              }
+            },
+            "description": "Response 200",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorsBody"
+                }
+              }
+            },
+            "description": "Response 400",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Request or invocation failure",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [],
+        "x-golem-route-mode": "plain"
+      }
+    },
+    "/http-agents/{agent-name}/query-explicit": {
+      "post": {
+        "description": "",
+        "operationId": "HttpAgent-query_explicit",
+        "parameters": [
+          {
+            "description": "Path parameter: agent-name",
+            "explode": false,
+            "in": "path",
+            "name": "agent-name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "allowEmptyValue": false,
+            "description": "Query parameter: values",
+            "explode": true,
+            "in": "query",
+            "name": "values",
+            "required": true,
+            "schema": {
+              "items": {
+                "maximum": 4294967295,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            "style": "form"
+          },
+          {
+            "allowEmptyValue": false,
+            "description": "Query parameter: labels",
+            "explode": true,
+            "in": "query",
+            "name": "labels",
+            "required": true,
+            "schema": {
+              "additionalProperties": {
+                "type": "boolean"
+              },
+              "minProperties": 1,
+              "propertyNames": {
+                "minLength": 1,
+                "pattern": "^[^\\[\\]]+$",
+                "type": "string"
+              },
+              "type": "object",
+              "x-golem-key-schema": {
+                "maximum": 4294967295,
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "style": "deepObject"
+          },
+          {
+            "description": "External invocation key. Without caller scope, repeated ordinary HTTP requests remain separate invocations.",
+            "explode": false,
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Response 200",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorsBody"
+                }
+              }
+            },
+            "description": "Response 400",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Request or invocation failure",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [],
+        "x-golem-route-mode": "plain"
+      }
+    },
+    "/http-agents/{agent-name}/query-optional": {
+      "get": {
+        "description": "",
+        "operationId": "HttpAgent-query_optional",
+        "parameters": [
+          {
+            "description": "Path parameter: agent-name",
+            "explode": false,
+            "in": "path",
+            "name": "agent-name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "allowEmptyValue": false,
+            "description": "Query parameter: values",
+            "explode": true,
+            "in": "query",
+            "name": "values",
+            "required": false,
+            "schema": {
+              "items": {
+                "maximum": 4294967295,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            "style": "form"
+          },
+          {
+            "allowEmptyValue": false,
+            "description": "Query parameter: labels",
+            "explode": true,
+            "in": "query",
+            "name": "labels",
+            "required": false,
+            "schema": {
+              "additionalProperties": {
+                "type": "boolean"
+              },
+              "minProperties": 1,
+              "propertyNames": {
+                "minLength": 1,
+                "pattern": "^[^\\[\\]]+$",
+                "type": "string"
+              },
+              "type": "object",
+              "x-golem-key-schema": {
+                "maximum": 4294967295,
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "style": "deepObject"
+          },
+          {
+            "description": "External invocation key. Without caller scope, repeated ordinary HTTP requests remain separate invocations.",
+            "explode": false,
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Response 200",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorsBody"
+                }
+              }
+            },
+            "description": "Response 400",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Request or invocation failure",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [],
+        "x-golem-route-mode": "plain"
+      }
+    },
+    "/http-agents/{agent-name}/query/{item}": {
+      "get": {
+        "description": "",
+        "operationId": "HttpAgent-query_values",
+        "parameters": [
+          {
+            "description": "Path parameter: agent-name",
+            "explode": false,
+            "in": "path",
+            "name": "agent-name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "description": "Path parameter: item",
+            "explode": false,
+            "in": "path",
+            "name": "item",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "allowEmptyValue": false,
+            "description": "Query parameter: values",
+            "explode": true,
+            "in": "query",
+            "name": "values",
+            "required": true,
+            "schema": {
+              "items": {
+                "maximum": 4294967295,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            "style": "form"
+          },
+          {
+            "allowEmptyValue": false,
+            "description": "Query parameter: q",
+            "explode": true,
+            "in": "query",
+            "name": "q",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "style": "form"
+          },
+          {
+            "allowEmptyValue": false,
+            "description": "Query parameter: labels",
+            "explode": true,
+            "in": "query",
+            "name": "labels",
+            "required": true,
+            "schema": {
+              "additionalProperties": {
+                "type": "boolean"
+              },
+              "minProperties": 1,
+              "propertyNames": {
+                "minLength": 1,
+                "pattern": "^[^\\[\\]]+$",
+                "type": "string"
+              },
+              "type": "object",
+              "x-golem-key-schema": {
+                "maximum": 4294967295,
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "style": "deepObject"
+          },
+          {
+            "description": "Header parameter: x-request-id",
+            "explode": false,
+            "in": "header",
+            "name": "x-request-id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "description": "External invocation key. Without caller scope, repeated ordinary HTTP requests remain separate invocations.",
+            "explode": false,
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "style": "simple"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Response 200",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorsBody"
+                }
+              }
+            },
+            "description": "Response 400",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Request or invocation failure",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [],
+        "x-golem-route-mode": "plain"
       }
     },
     "/http-agents/{agent-name}/resource/{id}": {
@@ -1159,6 +2364,17 @@
             "in": "path",
             "name": "id",
             "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "description": "External invocation key. Without caller scope, repeated ordinary HTTP requests remain separate invocations.",
+            "explode": false,
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
             "schema": {
               "type": "string"
             },
@@ -1194,7 +2410,23 @@
                 }
               }
             },
-            "description": "Response 200"
+            "description": "Response 200",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "400": {
             "content": {
@@ -1204,10 +2436,46 @@
                 }
               }
             },
-            "description": "Response 400"
+            "description": "Response 400",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Request or invocation failure",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           }
         },
-        "security": []
+        "security": [],
+        "x-golem-route-mode": "plain"
       }
     },
     "/http-agents/{agent-name}/resource/{id}/partial": {
@@ -1236,6 +2504,17 @@
               "type": "string"
             },
             "style": "simple"
+          },
+          {
+            "description": "External invocation key. Without caller scope, repeated ordinary HTTP requests remain separate invocations.",
+            "explode": false,
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "style": "simple"
           }
         ],
         "responses": {
@@ -1247,7 +2526,23 @@
                 }
               }
             },
-            "description": "Response 200"
+            "description": "Response 200",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "400": {
             "content": {
@@ -1257,10 +2552,46 @@
                 }
               }
             },
-            "description": "Response 400"
+            "description": "Response 400",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Request or invocation failure",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           }
         },
-        "security": []
+        "security": [],
+        "x-golem-route-mode": "plain"
       }
     },
     "/http-agents/{agent-name}/resp/binary": {
@@ -1278,6 +2609,17 @@
               "type": "string"
             },
             "style": "simple"
+          },
+          {
+            "description": "External invocation key. Without caller scope, repeated ordinary HTTP requests remain separate invocations.",
+            "explode": false,
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "style": "simple"
           }
         ],
         "responses": {
@@ -1290,11 +2632,41 @@
                 }
               }
             },
-            "description": "Response 200"
+            "description": "Response 200",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "307": {
             "description": "Response 307",
             "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
               "Location": {
                 "description": "Response header: Location",
                 "required": true,
@@ -1313,10 +2685,46 @@
                 }
               }
             },
-            "description": "Response 400"
+            "description": "Response 400",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Request or invocation failure",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           }
         },
-        "security": []
+        "security": [],
+        "x-golem-route-mode": "plain"
       }
     },
     "/http-agents/{agent-name}/resp/guarded-binary/{state}": {
@@ -1345,6 +2753,17 @@
               "type": "string"
             },
             "style": "simple"
+          },
+          {
+            "description": "External invocation key. Without caller scope, repeated ordinary HTTP requests remain separate invocations.",
+            "explode": false,
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "style": "simple"
           }
         ],
         "responses": {
@@ -1357,11 +2776,41 @@
                 }
               }
             },
-            "description": "Response 200"
+            "description": "Response 200",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "307": {
             "description": "Response 307",
             "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
               "Location": {
                 "description": "Response header: Location",
                 "required": true,
@@ -1380,10 +2829,42 @@
                 }
               }
             },
-            "description": "Response 400"
+            "description": "Response 400",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "404": {
-            "description": "Response 404"
+            "description": "Response 404",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "500": {
             "content": {
@@ -1393,10 +2874,46 @@
                 }
               }
             },
-            "description": "Response 500"
+            "description": "Response 500",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Request or invocation failure",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           }
         },
-        "security": []
+        "security": [],
+        "x-golem-route-mode": "plain"
       }
     },
     "/http-agents/{agent-name}/resp/guarded-text/{state}": {
@@ -1425,6 +2942,17 @@
               "type": "string"
             },
             "style": "simple"
+          },
+          {
+            "description": "External invocation key. Without caller scope, repeated ordinary HTTP requests remain separate invocations.",
+            "explode": false,
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "style": "simple"
           }
         ],
         "responses": {
@@ -1448,12 +2976,40 @@
                   "type": "string"
                 },
                 "style": "simple"
+              },
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
               }
             }
           },
           "307": {
             "description": "Response 307",
             "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
               "Location": {
                 "description": "Response header: Location",
                 "required": true,
@@ -1472,10 +3028,42 @@
                 }
               }
             },
-            "description": "Response 400"
+            "description": "Response 400",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "404": {
-            "description": "Response 404"
+            "description": "Response 404",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "500": {
             "content": {
@@ -1485,10 +3073,46 @@
                 }
               }
             },
-            "description": "Response 500"
+            "description": "Response 500",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Request or invocation failure",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           }
         },
-        "security": []
+        "security": [],
+        "x-golem-route-mode": "plain"
       }
     },
     "/http-agents/{agent-name}/resp/json": {
@@ -1506,6 +3130,17 @@
               "type": "string"
             },
             "style": "simple"
+          },
+          {
+            "description": "External invocation key. Without caller scope, repeated ordinary HTTP requests remain separate invocations.",
+            "explode": false,
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "style": "simple"
           }
         ],
         "responses": {
@@ -1517,7 +3152,23 @@
                 }
               }
             },
-            "description": "Response 200"
+            "description": "Response 200",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "400": {
             "content": {
@@ -1527,10 +3178,46 @@
                 }
               }
             },
-            "description": "Response 400"
+            "description": "Response 400",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Request or invocation failure",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           }
         },
-        "security": []
+        "security": [],
+        "x-golem-route-mode": "plain"
       }
     },
     "/http-agents/{agent-name}/resp/no-content": {
@@ -1548,11 +3235,38 @@
               "type": "string"
             },
             "style": "simple"
+          },
+          {
+            "description": "External invocation key. Without caller scope, repeated ordinary HTTP requests remain separate invocations.",
+            "explode": false,
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "style": "simple"
           }
         ],
         "responses": {
           "204": {
-            "description": "Response 204"
+            "description": "Response 204",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "400": {
             "content": {
@@ -1562,10 +3276,46 @@
                 }
               }
             },
-            "description": "Response 400"
+            "description": "Response 400",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Request or invocation failure",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           }
         },
-        "security": []
+        "security": [],
+        "x-golem-route-mode": "plain"
       }
     },
     "/http-agents/{agent-name}/resp/optional-binary/{found}": {
@@ -1594,6 +3344,17 @@
               "type": "boolean"
             },
             "style": "simple"
+          },
+          {
+            "description": "External invocation key. Without caller scope, repeated ordinary HTTP requests remain separate invocations.",
+            "explode": false,
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "style": "simple"
           }
         ],
         "responses": {
@@ -1606,11 +3367,41 @@
                 }
               }
             },
-            "description": "Response 200"
+            "description": "Response 200",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "307": {
             "description": "Response 307",
             "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
               "Location": {
                 "description": "Response header: Location",
                 "required": true,
@@ -1629,13 +3420,65 @@
                 }
               }
             },
-            "description": "Response 400"
+            "description": "Response 400",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "404": {
-            "description": "Response 404"
+            "description": "Response 404",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Request or invocation failure",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           }
         },
-        "security": []
+        "security": [],
+        "x-golem-route-mode": "plain"
       }
     },
     "/http-agents/{agent-name}/resp/optional/{found}": {
@@ -1664,6 +3507,17 @@
               "type": "boolean"
             },
             "style": "simple"
+          },
+          {
+            "description": "External invocation key. Without caller scope, repeated ordinary HTTP requests remain separate invocations.",
+            "explode": false,
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "style": "simple"
           }
         ],
         "responses": {
@@ -1675,7 +3529,23 @@
                 }
               }
             },
-            "description": "Response 200"
+            "description": "Response 200",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "400": {
             "content": {
@@ -1685,13 +3555,65 @@
                 }
               }
             },
-            "description": "Response 400"
+            "description": "Response 400",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "404": {
-            "description": "Response 404"
+            "description": "Response 404",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Request or invocation failure",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           }
         },
-        "security": []
+        "security": [],
+        "x-golem-route-mode": "plain"
       }
     },
     "/http-agents/{agent-name}/resp/result-json-json/{ok}": {
@@ -1720,6 +3642,17 @@
               "type": "boolean"
             },
             "style": "simple"
+          },
+          {
+            "description": "External invocation key. Without caller scope, repeated ordinary HTTP requests remain separate invocations.",
+            "explode": false,
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "style": "simple"
           }
         ],
         "responses": {
@@ -1731,7 +3664,23 @@
                 }
               }
             },
-            "description": "Response 200"
+            "description": "Response 200",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "400": {
             "content": {
@@ -1741,7 +3690,23 @@
                 }
               }
             },
-            "description": "Response 400"
+            "description": "Response 400",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "500": {
             "content": {
@@ -1751,10 +3716,46 @@
                 }
               }
             },
-            "description": "Response 500"
+            "description": "Response 500",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Request or invocation failure",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           }
         },
-        "security": []
+        "security": [],
+        "x-golem-route-mode": "plain"
       }
     },
     "/http-agents/{agent-name}/resp/result-json-void": {
@@ -1772,6 +3773,17 @@
               "type": "string"
             },
             "style": "simple"
+          },
+          {
+            "description": "External invocation key. Without caller scope, repeated ordinary HTTP requests remain separate invocations.",
+            "explode": false,
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "style": "simple"
           }
         ],
         "responses": {
@@ -1783,7 +3795,23 @@
                 }
               }
             },
-            "description": "Response 200"
+            "description": "Response 200",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "400": {
             "content": {
@@ -1793,13 +3821,65 @@
                 }
               }
             },
-            "description": "Response 400"
+            "description": "Response 400",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "500": {
-            "description": "Response 500"
+            "description": "Response 500",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Request or invocation failure",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           }
         },
-        "security": []
+        "security": [],
+        "x-golem-route-mode": "plain"
       }
     },
     "/http-agents/{agent-name}/resp/result-void-json": {
@@ -1817,11 +3897,38 @@
               "type": "string"
             },
             "style": "simple"
+          },
+          {
+            "description": "External invocation key. Without caller scope, repeated ordinary HTTP requests remain separate invocations.",
+            "explode": false,
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "style": "simple"
           }
         ],
         "responses": {
           "204": {
-            "description": "Response 204"
+            "description": "Response 204",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "400": {
             "content": {
@@ -1831,7 +3938,23 @@
                 }
               }
             },
-            "description": "Response 400"
+            "description": "Response 400",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "500": {
             "content": {
@@ -1841,10 +3964,46 @@
                 }
               }
             },
-            "description": "Response 500"
+            "description": "Response 500",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Request or invocation failure",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           }
         },
-        "security": []
+        "security": [],
+        "x-golem-route-mode": "plain"
       }
     },
     "/http-agents/{agent-name}/rest/{tail}": {
@@ -1874,6 +4033,17 @@
               "type": "string"
             },
             "style": "simple"
+          },
+          {
+            "description": "External invocation key. Without caller scope, repeated ordinary HTTP requests remain separate invocations.",
+            "explode": false,
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "style": "simple"
           }
         ],
         "responses": {
@@ -1885,7 +4055,23 @@
                 }
               }
             },
-            "description": "Response 200"
+            "description": "Response 200",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "400": {
             "content": {
@@ -1895,10 +4081,46 @@
                 }
               }
             },
-            "description": "Response 400"
+            "description": "Response 400",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Request or invocation failure",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           }
         },
-        "security": []
+        "security": [],
+        "x-golem-route-mode": "plain"
       }
     },
     "/http-agents/{agent-name}/restricted-unstructured-binary/{bucket}": {
@@ -1923,6 +4145,17 @@
             "in": "path",
             "name": "bucket",
             "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "description": "External invocation key. Without caller scope, repeated ordinary HTTP requests remain separate invocations.",
+            "explode": false,
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
             "schema": {
               "type": "string"
             },
@@ -1954,7 +4187,23 @@
                 }
               }
             },
-            "description": "Response 200"
+            "description": "Response 200",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "400": {
             "content": {
@@ -1964,10 +4213,46 @@
                 }
               }
             },
-            "description": "Response 400"
+            "description": "Response 400",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Request or invocation failure",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           }
         },
-        "security": []
+        "security": [],
+        "x-golem-route-mode": "plain"
       }
     },
     "/http-agents/{agent-name}/string-path-var/{path-var}": {
@@ -1996,6 +4281,17 @@
               "type": "string"
             },
             "style": "simple"
+          },
+          {
+            "description": "External invocation key. Without caller scope, repeated ordinary HTTP requests remain separate invocations.",
+            "explode": false,
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "style": "simple"
           }
         ],
         "responses": {
@@ -2007,7 +4303,23 @@
                 }
               }
             },
-            "description": "Response 200"
+            "description": "Response 200",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "400": {
             "content": {
@@ -2017,10 +4329,46 @@
                 }
               }
             },
-            "description": "Response 400"
+            "description": "Response 400",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Request or invocation failure",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           }
         },
-        "security": []
+        "security": [],
+        "x-golem-route-mode": "plain"
       }
     },
     "/http-agents/{agent-name}/unrestricted-unstructured-binary/{bucket}": {
@@ -2045,6 +4393,17 @@
             "in": "path",
             "name": "bucket",
             "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "description": "External invocation key. Without caller scope, repeated ordinary HTTP requests remain separate invocations.",
+            "explode": false,
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
             "schema": {
               "type": "string"
             },
@@ -2076,7 +4435,23 @@
                 }
               }
             },
-            "description": "Response 200"
+            "description": "Response 200",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "400": {
             "content": {
@@ -2086,10 +4461,46 @@
                 }
               }
             },
-            "description": "Response 400"
+            "description": "Response 400",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Request or invocation failure",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           }
         },
-        "security": []
+        "security": [],
+        "x-golem-route-mode": "plain"
       }
     },
     "/webhook-agents/{agent-name}/set-test-server-url": {
@@ -2103,6 +4514,17 @@
             "in": "path",
             "name": "agent-name",
             "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "style": "simple"
+          },
+          {
+            "description": "External invocation key. Without caller scope, repeated ordinary HTTP requests remain separate invocations.",
+            "explode": false,
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
             "schema": {
               "type": "string"
             },
@@ -2131,7 +4553,23 @@
         },
         "responses": {
           "204": {
-            "description": "Response 204"
+            "description": "Response 204",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "400": {
             "content": {
@@ -2141,10 +4579,46 @@
                 }
               }
             },
-            "description": "Response 400"
+            "description": "Response 400",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Request or invocation failure",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           }
         },
-        "security": []
+        "security": [],
+        "x-golem-route-mode": "plain"
       }
     },
     "/webhook-agents/{agent-name}/test-webhook": {
@@ -2162,6 +4636,17 @@
               "type": "string"
             },
             "style": "simple"
+          },
+          {
+            "description": "External invocation key. Without caller scope, repeated ordinary HTTP requests remain separate invocations.",
+            "explode": false,
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "style": "simple"
           }
         ],
         "responses": {
@@ -2173,7 +4658,23 @@
                 }
               }
             },
-            "description": "Response 200"
+            "description": "Response 200",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "400": {
             "content": {
@@ -2183,10 +4684,46 @@
                 }
               }
             },
-            "description": "Response 400"
+            "description": "Response 400",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Request or invocation failure",
+            "headers": {
+              "Golem-Environment-Id": {
+                "description": "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Golem-Invocation-Id": {
+                "description": "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+                "required": false,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           }
         },
-        "security": []
+        "security": [],
+        "x-golem-route-mode": "plain"
       }
     },
     "/webhooks/cors-agent/{promise-id}": {

@@ -19,20 +19,23 @@ use crate::base_model::component::{ComponentId, ComponentRevision};
 use crate::base_model::deployment::{CurrentDeploymentRevision, DeploymentRevision};
 use crate::base_model::diff::Hash as DiffHash;
 use crate::base_model::environment::EnvironmentId;
-use crate::model::Empty;
 use crate::schema::AgentTypeSchema;
+use golem_schema::Empty;
+pub use golem_schema::http::{
+    DurableStreamInputSlotSource, DurableStreamOutputSlotSource, DurableStreamRouteLoadOptions,
+    DurableStreamRouteOptions, DurableStreamSlotOptions, DurableStreamSlotSource, HttpRouteMode,
+};
+use golem_schema::http::{FileMapping, FileResponseHeader, HeaderVariable, QueryVariable};
 use golem_schema_derive::{FromSchema, IntoSchema};
 use serde::{Deserialize, Serialize};
 use std::fmt::{Display, Formatter};
 use std::str::FromStr;
 use uuid::Uuid;
 
-pub mod http_files;
-
 /// Authoritative kind of an execution owner.
 ///
-/// This is persisted at creation time. In particular, an instance name that
-/// happens to use a reserved owner namespace never grants that authority.
+/// This is persisted at creation time. External-tool and oplog-processor owners share the
+/// reserved type tag, so only this value grants their authority.
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, IntoSchema, FromSchema,
 )]
@@ -44,51 +47,73 @@ pub enum OwnerKind {
     ComponentAgent,
     EphemeralExternalTool,
     OplogProcessor,
+    StandaloneTool,
+}
+
+/// How an agent came to exist.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, IntoSchema, FromSchema,
+)]
+#[cfg_attr(feature = "full", derive(poem_openapi::Enum))]
+#[cfg_attr(feature = "full", oai(rename_all = "kebab-case"))]
+#[serde(rename_all = "kebab-case")]
+pub enum AgentOrigin {
+    /// A keyed agent, created by an upsert or a keyed create. Upserts of its key reach it.
+    Keyed,
+    /// Created without a key. Only its ID reaches it. Ephemeral agents and owners without an
+    /// agent type have this origin too.
+    Created,
+    /// A fork of another agent. It has no key.
+    Forked,
+}
+
+impl Display for AgentOrigin {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Keyed => write!(f, "keyed"),
+            Self::Created => write!(f, "created"),
+            Self::Forked => write!(f, "forked"),
+        }
+    }
+}
+
+impl TryFrom<i32> for AgentOrigin {
+    type Error = String;
+
+    fn try_from(value: i32) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::Keyed),
+            1 => Ok(Self::Created),
+            2 => Ok(Self::Forked),
+            _ => Err(format!("unknown agent origin: {value}")),
+        }
+    }
+}
+
+impl From<AgentOrigin> for i32 {
+    fn from(value: AgentOrigin) -> Self {
+        match value {
+            AgentOrigin::Keyed => 0,
+            AgentOrigin::Created => 1,
+            AgentOrigin::Forked => 2,
+        }
+    }
 }
 
 impl OwnerKind {
-    pub const EXTERNAL_TOOL_INSTANCE_PREFIX: &'static str = "~golem-external-tool-owner-";
-    pub const OPLOG_PROCESSOR_INSTANCE_PREFIX: &'static str = "~golem-oplog-processor-";
-
-    pub fn is_reserved_instance_name(name: &str) -> bool {
-        name.starts_with(Self::EXTERNAL_TOOL_INSTANCE_PREFIX)
-            || name.starts_with(Self::OPLOG_PROCESSOR_INSTANCE_PREFIX)
-    }
-
-    /// Derives the stable virtual owner name solely from ordinary request
-    /// idempotency. Input, deployment revision, credentials and incarnation
-    /// fingerprint deliberately do not participate.
-    pub fn external_tool_instance_name(
-        idempotency_key: &crate::base_model::IdempotencyKey,
-    ) -> String {
-        const NAMESPACE: Uuid = uuid::uuid!("29e775df-87cf-48aa-a53d-a1bc52e8f950");
-        let id = Uuid::new_v5(&NAMESPACE, idempotency_key.value.as_bytes());
-        format!("{}{id}", Self::EXTERNAL_TOOL_INSTANCE_PREFIX)
-    }
-
-    pub fn oplog_processor_instance_name(id: Uuid) -> String {
-        format!("{}{id}", Self::OPLOG_PROCESSOR_INSTANCE_PREFIX)
-    }
-
-    pub fn validate_instance_name(self, name: &str) -> Result<(), String> {
+    /// Component agents and standalone tools have their type's tag.
+    pub fn validate_agent_id(self, agent_id: &AgentId) -> Result<(), String> {
+        if !agent_id.is_issued() {
+            return Err(format!("{agent_id} is not a version 8 agent ID"));
+        }
+        let reserved = agent_id.type_tag() == crate::base_model::RESERVED_TYPE_TAG;
         match self {
-            Self::ComponentAgent if Self::is_reserved_instance_name(name) => {
-                Err("agent instance names in reserved owner namespaces are not allowed".to_string())
-            }
-            Self::EphemeralExternalTool
-                if !name.starts_with(Self::EXTERNAL_TOOL_INSTANCE_PREFIX) =>
-            {
-                Err(
-                    "external-tool owner metadata does not agree with its reserved instance name"
-                        .to_string(),
-                )
-            }
-            Self::OplogProcessor if !name.starts_with(Self::OPLOG_PROCESSOR_INSTANCE_PREFIX) => {
-                Err(
-                    "oplog processor owner metadata does not agree with its reserved instance name"
-                        .to_string(),
-                )
-            }
+            Self::ComponentAgent | Self::StandaloneTool if reserved => Err(format!(
+                "a {self:?} owner cannot have the reserved type tag"
+            )),
+            Self::EphemeralExternalTool | Self::OplogProcessor if !reserved => Err(format!(
+                "a {self:?} owner must have the reserved type tag, got {agent_id}"
+            )),
             _ => Ok(()),
         }
     }
@@ -102,6 +127,7 @@ impl TryFrom<i32> for OwnerKind {
             0 => Ok(Self::ComponentAgent),
             1 => Ok(Self::EphemeralExternalTool),
             2 => Ok(Self::OplogProcessor),
+            3 => Ok(Self::StandaloneTool),
             _ => Err(format!("unknown owner kind: {value}")),
         }
     }
@@ -113,6 +139,7 @@ impl From<OwnerKind> for i32 {
             OwnerKind::ComponentAgent => 0,
             OwnerKind::EphemeralExternalTool => 1,
             OwnerKind::OplogProcessor => 2,
+            OwnerKind::StandaloneTool => 3,
         }
     }
 }
@@ -493,7 +520,6 @@ pub enum BinaryReference {
 #[serde(rename_all = "camelCase")]
 pub struct ReadOnlyConfig {
     pub cache_policy: CachePolicy,
-    pub uses_principal: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, IntoSchema, FromSchema)]
@@ -571,11 +597,59 @@ impl AgentTypeName {
 #[cfg_attr(feature = "full", desert(evolution()))]
 #[cfg_attr(feature = "full", oai(rename_all = "camelCase"))]
 #[serde(rename_all = "camelCase")]
+/// The A2A handler declaration of an agent type.
+pub struct A2aDetails {
+    /// Name of the method that handles A2A messages.
+    pub handler: String,
+    /// Media types the handler accepts. Empty when not declared.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "full", oai(default))]
+    pub accepts: Vec<String>,
+    /// Media types the handler produces. Empty when not declared.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "full", oai(default))]
+    pub produces: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "full", oai(default))]
+    pub skills: Vec<A2aSkill>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, IntoSchema, FromSchema)]
+#[cfg_attr(
+    feature = "full",
+    derive(desert_rust::BinaryCodec, poem_openapi::Object)
+)]
+#[cfg_attr(feature = "full", desert(evolution()))]
+#[cfg_attr(feature = "full", oai(rename_all = "camelCase"))]
+#[serde(rename_all = "camelCase")]
+/// One skill listed on the agent type's A2A Agent Card.
+pub struct A2aSkill {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "full", oai(default))]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "full", oai(default))]
+    pub examples: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, IntoSchema, FromSchema)]
+#[cfg_attr(
+    feature = "full",
+    derive(desert_rust::BinaryCodec, poem_openapi::Object)
+)]
+#[cfg_attr(feature = "full", desert(evolution()))]
+#[cfg_attr(feature = "full", oai(rename_all = "camelCase"))]
+#[serde(rename_all = "camelCase")]
 pub struct HttpMountDetails {
     pub path_prefix: Vec<PathSegment>,
     pub auth_details: Option<AgentHttpAuthDetails>,
     pub phantom_agent: bool,
-    pub phantom_id_binding: Option<PhantomIdBinding>,
+    pub agent_id_binding: Option<AgentIdBinding>,
+    pub create_route: Option<Vec<PathSegment>>,
     pub cors_options: CorsOptions,
     pub webhook_suffix: Vec<PathSegment>,
     pub static_bindings: Vec<FileMapping>,
@@ -589,9 +663,9 @@ pub struct HttpMountDetails {
 #[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
 #[cfg_attr(feature = "full", desert(evolution()))]
 #[serde(tag = "type")]
-pub enum PhantomIdBinding {
-    Path(PhantomIdBindingDetails),
-    Query(PhantomIdBindingDetails),
+pub enum AgentIdBinding {
+    Path(AgentIdBindingDetails),
+    Query(AgentIdBindingDetails),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, IntoSchema, FromSchema)]
@@ -602,61 +676,8 @@ pub enum PhantomIdBinding {
 #[cfg_attr(feature = "full", desert(evolution()))]
 #[cfg_attr(feature = "full", oai(rename_all = "camelCase"))]
 #[serde(rename_all = "camelCase")]
-pub struct PhantomIdBindingDetails {
+pub struct AgentIdBindingDetails {
     pub name: String,
-    pub optional: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, IntoSchema, FromSchema)]
-#[cfg_attr(
-    feature = "full",
-    derive(desert_rust::BinaryCodec, poem_openapi::Object)
-)]
-#[cfg_attr(feature = "full", desert(evolution()))]
-#[cfg_attr(feature = "full", oai(rename_all = "camelCase"))]
-#[serde(rename_all = "camelCase")]
-pub struct FileResponseHeader {
-    pub name: String,
-    pub value: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, IntoSchema, FromSchema)]
-#[cfg_attr(
-    feature = "full",
-    derive(desert_rust::BinaryCodec, poem_openapi::Union)
-)]
-#[cfg_attr(feature = "full", desert(evolution()))]
-#[cfg_attr(feature = "full", oai(discriminator_name = "type", one_of = true))]
-#[serde(tag = "type")]
-pub enum FileMapping {
-    Exact(ExactFileMapping),
-    Subtree(SubtreeFileMapping),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, IntoSchema, FromSchema)]
-#[cfg_attr(
-    feature = "full",
-    derive(desert_rust::BinaryCodec, poem_openapi::Object)
-)]
-#[cfg_attr(feature = "full", desert(evolution()))]
-#[cfg_attr(feature = "full", oai(rename_all = "camelCase"))]
-#[serde(rename_all = "camelCase")]
-pub struct ExactFileMapping {
-    pub public_path: Vec<String>,
-    pub file_path: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, IntoSchema, FromSchema)]
-#[cfg_attr(
-    feature = "full",
-    derive(desert_rust::BinaryCodec, poem_openapi::Object)
-)]
-#[cfg_attr(feature = "full", desert(evolution()))]
-#[cfg_attr(feature = "full", oai(rename_all = "camelCase"))]
-#[serde(rename_all = "camelCase")]
-pub struct SubtreeFileMapping {
-    pub public_prefix: Vec<String>,
-    pub filesystem_root: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, IntoSchema, FromSchema)]
@@ -674,86 +695,8 @@ pub struct HttpEndpointDetails {
     pub query_vars: Vec<QueryVariable>,
     pub auth_details: Option<AgentHttpAuthDetails>,
     pub cors_options: CorsOptions,
+    pub mode: Option<HttpRouteMode>,
     pub durable_streams: Option<DurableStreamRouteOptions>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, IntoSchema, FromSchema)]
-#[cfg_attr(
-    feature = "full",
-    derive(desert_rust::BinaryCodec, poem_openapi::Object)
-)]
-#[cfg_attr(feature = "full", desert(evolution()))]
-#[cfg_attr(feature = "full", oai(rename_all = "camelCase"))]
-#[serde(rename_all = "camelCase")]
-pub struct DurableStreamRouteOptions {
-    pub slots: Vec<DurableStreamSlotOptions>,
-    pub allow_external_writes: Option<bool>,
-    pub allow_stream_delete: Option<bool>,
-    pub allow_invocation_delete: Option<bool>,
-    pub load: Option<DurableStreamRouteLoadOptions>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, IntoSchema, FromSchema)]
-#[cfg_attr(
-    feature = "full",
-    derive(desert_rust::BinaryCodec, poem_openapi::Object)
-)]
-#[cfg_attr(feature = "full", desert(evolution()))]
-#[cfg_attr(feature = "full", oai(rename_all = "camelCase"))]
-#[serde(rename_all = "camelCase")]
-pub struct DurableStreamSlotOptions {
-    pub source: DurableStreamSlotSource,
-    pub name: Option<String>,
-    pub content_type: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, IntoSchema, FromSchema)]
-#[cfg_attr(
-    feature = "full",
-    derive(desert_rust::BinaryCodec, poem_openapi::Union)
-)]
-#[cfg_attr(feature = "full", desert(evolution()))]
-#[cfg_attr(
-    feature = "full",
-    oai(discriminator_name = "type", one_of = true, rename_all = "camelCase")
-)]
-#[serde(tag = "type", rename_all = "camelCase")]
-pub enum DurableStreamSlotSource {
-    Input(DurableStreamInputSlotSource),
-    Output(DurableStreamOutputSlotSource),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, IntoSchema, FromSchema)]
-#[cfg_attr(
-    feature = "full",
-    derive(desert_rust::BinaryCodec, poem_openapi::Object)
-)]
-#[cfg_attr(feature = "full", desert(evolution()))]
-pub struct DurableStreamInputSlotSource {
-    pub name: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, IntoSchema, FromSchema)]
-#[cfg_attr(
-    feature = "full",
-    derive(desert_rust::BinaryCodec, poem_openapi::Object)
-)]
-#[cfg_attr(feature = "full", desert(evolution()))]
-pub struct DurableStreamOutputSlotSource {
-    pub name: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, IntoSchema, FromSchema)]
-#[cfg_attr(
-    feature = "full",
-    derive(desert_rust::BinaryCodec, poem_openapi::Object)
-)]
-#[cfg_attr(feature = "full", desert(evolution()))]
-#[cfg_attr(feature = "full", oai(rename_all = "camelCase"))]
-#[serde(rename_all = "camelCase")]
-pub struct DurableStreamRouteLoadOptions {
-    pub max_concurrent_readers_per_stream: Option<u32>,
-    pub max_append_requests_per_second_per_stream: Option<u32>,
 }
 
 #[derive(
@@ -771,22 +714,12 @@ pub struct DurableStreamRouteLoadOptions {
 )]
 #[cfg_attr(
     feature = "full",
-    derive(desert_rust::BinaryCodec, poem_openapi::Union)
+    derive(desert_rust::BinaryCodec, golem_schema_derive::PoemSchema)
 )]
 #[cfg_attr(feature = "full", desert(evolution()))]
-#[cfg_attr(feature = "full", oai(discriminator_name = "type", one_of = true))]
-#[serde(tag = "type")]
+#[serde(rename = "AgentHttpMethod", tag = "type", content = "value")]
 pub enum HttpMethod {
-    Get(Empty),
-    Head(Empty),
-    Post(Empty),
-    Put(Empty),
-    Delete(Empty),
-    Connect(Empty),
-    Options(Empty),
-    Trace(Empty),
-    Patch(Empty),
-    Custom(CustomHttpMethod),
+    Method(golem_schema::http::HttpMethod),
     Any(Empty),
 }
 
@@ -796,48 +729,12 @@ impl TryFrom<HttpMethod> for http::Method {
 
     fn try_from(value: HttpMethod) -> Result<Self, Self::Error> {
         match value {
-            HttpMethod::Get(_) => Ok(http::Method::GET),
-            HttpMethod::Head(_) => Ok(http::Method::HEAD),
-            HttpMethod::Post(_) => Ok(http::Method::POST),
-            HttpMethod::Put(_) => Ok(http::Method::PUT),
-            HttpMethod::Delete(_) => Ok(http::Method::DELETE),
-            HttpMethod::Connect(_) => Ok(http::Method::CONNECT),
-            HttpMethod::Options(_) => Ok(http::Method::OPTIONS),
-            HttpMethod::Trace(_) => Ok(http::Method::TRACE),
-            HttpMethod::Patch(_) => Ok(http::Method::PATCH),
-            HttpMethod::Custom(custom) => {
-                let converted = http::Method::from_bytes(custom.value.as_bytes())?;
-                Ok(converted)
-            }
+            HttpMethod::Method(method) => Ok(method.try_into()?),
             HttpMethod::Any(_) => {
                 anyhow::bail!("Any is a route matcher, not an HTTP request method")
             }
         }
     }
-}
-
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Eq,
-    Hash,
-    PartialOrd,
-    Ord,
-    Serialize,
-    Deserialize,
-    IntoSchema,
-    FromSchema,
-)]
-#[cfg_attr(
-    feature = "full",
-    derive(desert_rust::BinaryCodec, poem_openapi::Object)
-)]
-#[cfg_attr(feature = "full", oai(rename_all = "camelCase"))]
-#[serde(rename_all = "camelCase")]
-#[cfg_attr(feature = "full", desert(transparent))]
-pub struct CustomHttpMethod {
-    pub value: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, IntoSchema, FromSchema)]
@@ -855,28 +752,13 @@ pub struct CorsOptions {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, IntoSchema, FromSchema)]
 #[cfg_attr(
     feature = "full",
-    derive(desert_rust::BinaryCodec, poem_openapi::Union)
+    derive(desert_rust::BinaryCodec, golem_schema_derive::PoemSchema)
 )]
-#[cfg_attr(feature = "full", oai(discriminator_name = "type", one_of = true))]
-#[serde(tag = "type")]
+#[serde(rename = "AgentPathSegment", tag = "type", content = "value")]
 #[cfg_attr(feature = "full", desert(evolution()))]
 pub enum PathSegment {
-    Literal(LiteralSegment),
+    Segment(golem_schema::http::PathSegment),
     SystemVariable(SystemVariableSegment),
-    PathVariable(PathVariable),
-    RemainingPathVariable(PathVariable),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, IntoSchema, FromSchema)]
-#[cfg_attr(
-    feature = "full",
-    derive(desert_rust::BinaryCodec, poem_openapi::Object)
-)]
-#[cfg_attr(feature = "full", oai(rename_all = "camelCase"))]
-#[serde(rename_all = "camelCase")]
-#[cfg_attr(feature = "full", desert(transparent))]
-pub struct LiteralSegment {
-    pub value: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, IntoSchema, FromSchema)]
@@ -908,44 +790,6 @@ impl Display for SystemVariable {
         };
         write!(f, "{s}")
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, IntoSchema, FromSchema)]
-#[cfg_attr(
-    feature = "full",
-    derive(desert_rust::BinaryCodec, poem_openapi::Object)
-)]
-#[cfg_attr(feature = "full", desert(evolution()))]
-#[cfg_attr(feature = "full", oai(rename_all = "camelCase"))]
-#[serde(rename_all = "camelCase")]
-pub struct PathVariable {
-    pub variable_name: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, IntoSchema, FromSchema)]
-#[cfg_attr(
-    feature = "full",
-    derive(desert_rust::BinaryCodec, poem_openapi::Object)
-)]
-#[cfg_attr(feature = "full", desert(evolution()))]
-#[cfg_attr(feature = "full", oai(rename_all = "camelCase"))]
-#[serde(rename_all = "camelCase")]
-pub struct HeaderVariable {
-    pub header_name: String,
-    pub variable_name: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, IntoSchema, FromSchema)]
-#[cfg_attr(
-    feature = "full",
-    derive(desert_rust::BinaryCodec, poem_openapi::Object)
-)]
-#[cfg_attr(feature = "full", desert(evolution()))]
-#[cfg_attr(feature = "full", oai(rename_all = "camelCase"))]
-#[serde(rename_all = "camelCase")]
-pub struct QueryVariable {
-    pub query_param_name: String,
-    pub variable_name: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, IntoSchema, FromSchema)]
@@ -1024,72 +868,6 @@ pub struct AgentHttpAuthDetails {
     pub required: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(
-    feature = "full",
-    derive(desert_rust::BinaryCodec, poem_openapi::Union)
-)]
-#[cfg_attr(feature = "full", oai(discriminator_name = "type", one_of = true))]
-#[serde(tag = "type")]
-pub enum Principal {
-    Oidc(OidcPrincipal),
-    Agent(AgentPrincipal),
-    GolemUser(GolemUserPrincipal),
-    Anonymous(Empty),
-}
-
-impl Principal {
-    pub fn anonymous() -> Self {
-        Self::Anonymous(Empty {})
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(
-    feature = "full",
-    derive(desert_rust::BinaryCodec, poem_openapi::Object)
-)]
-#[cfg_attr(feature = "full", desert(evolution()))]
-#[cfg_attr(feature = "full", oai(rename_all = "camelCase"))]
-#[serde(rename_all = "camelCase")]
-// Meaning of the various claims: https://openid.net/specs/openid-connect-core-1_0.html#StandardClaims
-pub struct OidcPrincipal {
-    pub sub: String,
-    pub issuer: String,
-    pub email: Option<String>,
-    pub name: Option<String>,
-    pub email_verified: Option<bool>,
-    pub given_name: Option<String>,
-    pub family_name: Option<String>,
-    pub picture: Option<String>,
-    pub preferred_username: Option<String>,
-    pub claims: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(
-    feature = "full",
-    derive(desert_rust::BinaryCodec, poem_openapi::Object)
-)]
-#[cfg_attr(feature = "full", desert(evolution()))]
-#[cfg_attr(feature = "full", oai(rename_all = "camelCase"))]
-#[serde(rename_all = "camelCase")]
-pub struct AgentPrincipal {
-    pub agent_id: AgentId,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(
-    feature = "full",
-    derive(desert_rust::BinaryCodec, poem_openapi::Object)
-)]
-#[cfg_attr(feature = "full", desert(evolution()))]
-#[cfg_attr(feature = "full", oai(rename_all = "camelCase"))]
-#[serde(rename_all = "camelCase")]
-pub struct GolemUserPrincipal {
-    pub account_id: AccountId,
-}
-
 #[cfg(test)]
 mod tests {
     use test_r::test;
@@ -1128,9 +906,11 @@ mod tests {
             methods,
             dependencies: Vec::new(),
             mode,
+            serial: true,
             http_mount: None,
             snapshotting: Snapshotting::Disabled(Empty {}),
             config: Vec::new(),
+            a2a: None,
         }
     }
 
@@ -1142,7 +922,6 @@ mod tests {
                 "get",
                 Some(ReadOnlyConfig {
                     cache_policy: CachePolicy::UntilWrite(Empty {}),
-                    uses_principal: false,
                 }),
             )],
         );
@@ -1163,7 +942,6 @@ mod tests {
                 "get",
                 Some(ReadOnlyConfig {
                     cache_policy: CachePolicy::UntilWrite(Empty {}),
-                    uses_principal: false,
                 }),
             )],
         );
@@ -1234,15 +1012,12 @@ mod tests {
     fn all_read_only_methods() -> Vec<AgentMethodSchema> {
         let mut out = vec![mock_method("not-read-only", None)];
         for policy in all_cache_policies() {
-            for uses_principal in [false, true] {
-                out.push(mock_method(
-                    "ro",
-                    Some(ReadOnlyConfig {
-                        cache_policy: policy.clone(),
-                        uses_principal,
-                    }),
-                ));
-            }
+            out.push(mock_method(
+                "ro",
+                Some(ReadOnlyConfig {
+                    cache_policy: policy.clone(),
+                }),
+            ));
         }
         out
     }
@@ -1300,7 +1075,9 @@ mod tests {
 
     fn durable_stream_endpoints() -> Vec<HttpEndpointDetails> {
         let base = HttpEndpointDetails {
-            http_method: HttpMethod::Post(Empty {}),
+            http_method: HttpMethod::Method(golem_schema::http::HttpMethod::Post(
+                Default::default(),
+            )),
             path_suffix: Vec::new(),
             header_vars: Vec::new(),
             query_vars: Vec::new(),
@@ -1308,6 +1085,7 @@ mod tests {
             cors_options: CorsOptions {
                 allowed_patterns: Vec::new(),
             },
+            mode: None,
             durable_streams: None,
         };
 
@@ -1316,9 +1094,6 @@ mod tests {
             HttpEndpointDetails {
                 durable_streams: Some(DurableStreamRouteOptions {
                     slots: Vec::new(),
-                    allow_external_writes: Some(false),
-                    allow_stream_delete: None,
-                    allow_invocation_delete: Some(true),
                     load: Some(DurableStreamRouteLoadOptions {
                         max_concurrent_readers_per_stream: None,
                         max_append_requests_per_second_per_stream: None,
@@ -1346,9 +1121,6 @@ mod tests {
                             content_type: Some("application/octet-stream".to_string()),
                         },
                     ],
-                    allow_external_writes: None,
-                    allow_stream_delete: Some(false),
-                    allow_invocation_delete: None,
                     load: Some(DurableStreamRouteLoadOptions {
                         max_concurrent_readers_per_stream: Some(8),
                         max_append_requests_per_second_per_stream: Some(25),

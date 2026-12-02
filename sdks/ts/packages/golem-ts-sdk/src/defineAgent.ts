@@ -21,9 +21,9 @@
 import { StandardSchemaV1 } from './schema/standardSchema';
 import { MethodSpec } from './method';
 import type { InputRecord, MethodHasHttpOf } from './method';
-import { bindAgentClient, ParsedAgentId, type AgentClientBinding } from './agentId';
-import { Principal } from './principal';
-import { Uuid } from './uuid';
+import type { AgentId } from './agentId';
+import type { InvocationContext } from './caller';
+import type { RejectLiveValues } from './liveValues';
 import { registerAgentInitiator, registerAgentType, RegisteredAgent } from './runtime';
 import { ConfigSpec } from './config';
 import { HttpMountSpec } from './http';
@@ -102,6 +102,7 @@ export interface AgentMetadataSpec {
   readonly description?: string;
   readonly promptHint?: string;
   readonly mode?: 'durable' | 'ephemeral';
+  readonly serial?: boolean;
   readonly dependencies?: readonly string[];
   readonly snapshotting?: SnapshottingSpec;
   readonly config?: ConfigSpec;
@@ -109,26 +110,44 @@ export interface AgentMetadataSpec {
   readonly http?: HttpMountSpec;
   /** @internal Compiled by the dedicated router authoring surface. */
   readonly router?: RouterMountOptions;
+  /** A2A handler declaration; surfaced as `agent-type.a2a`. */
+  readonly a2a?: A2aSpec;
+}
+
+/** A skill that the agent card of an A2A handler advertises. */
+export interface A2aSkillSpec {
+  id: string;
+  name: string;
+  description?: string;
+  tags?: string[];
+  examples?: string[];
+}
+
+/**
+ * The A2A handler of an agent type. `handler` names the method that handles A2A
+ * messages: it takes one `s.multimodal()` input and returns a multimodal value,
+ * a stream of them or a stream of `s.taskUpdate()`, optionally inside
+ * `s.result(...)`. `accepts` and `produces` are the media types the agent card
+ * advertises by default.
+ */
+export interface A2aSpec<Handler extends string = string> {
+  handler: Handler;
+  accepts?: string[];
+  produces?: string[];
+  skills?: A2aSkillSpec[];
 }
 
 type InferRecord<R extends Record<string, StandardSchemaV1>> = {
   [K in keyof R]: StandardSchemaV1.InferOutput<R[K]>;
 };
 
-/** Keys whose values are supplied by the host rather than an RPC caller. */
-type AutoInjectedKeys<R extends Record<string, StandardSchemaV1>> = {
-  [K in keyof R & string]: [MarkerKindOf<R[K]>] extends ['principal'] ? K : never;
-}[keyof R & string];
-
-/** The schema fields an RPC caller supplies after host-injected fields are removed. */
-export type CallerInput<R extends Record<string, StandardSchemaV1>> = Omit<R, AutoInjectedKeys<R>>;
-
-/** The handler signature inferred for a method spec (no-arg when input is empty). */
+/**
+ * The handler signature inferred for a method spec: the decoded input record, then the
+ * {@link InvocationContext} of the call. A method with no input receives `{}` first.
+ */
 type HandlerFor<M> =
   M extends MethodSpec<infer Input, infer Output, boolean>
-    ? keyof Input extends never
-      ? () => Output | Promise<Output>
-      : (input: InferRecord<Input>) => Output | Promise<Output>
+    ? (input: InferRecord<Input>, ctx: InvocationContext) => Output | Promise<Output>
     : never;
 
 /** SDK helpers available on a handler's `this` (alongside state). */
@@ -139,10 +158,7 @@ export interface AgentContext<Config extends ConfigSpec = {}> {
    * identify the child, including within the same invocation. Identity values
    * explicitly stored in application state are not rewritten.
    */
-  getId(): ParsedAgentId;
-  /** Read the phantom ID from the current durable identity observation. */
-  getPhantomId(): Uuid | undefined;
-  getPrincipal(): Principal;
+  getId(): AgentId;
   /**
    * The agent's config accessor: one fresh-reading getter per declared field.
    * Local fields read their decoded value directly; secret fields yield a lazy
@@ -151,10 +167,11 @@ export interface AgentContext<Config extends ConfigSpec = {}> {
   readonly config: ConfigView<Config>;
 }
 
-export interface InitContext<Id extends IdRecord, Config extends ConfigSpec = {}> {
+export interface InitContext<
+  Id extends IdRecord,
+  Config extends ConfigSpec = {},
+> extends InvocationContext {
   readonly id: InferRecord<Id>;
-  readonly principal: Principal;
-  readonly phantomId: Uuid | undefined;
   /** The agent's config accessor (see {@link AgentContext.config}). */
   readonly config: ConfigView<Config>;
 }
@@ -164,7 +181,7 @@ export interface SnapshotRestoreContext<
   Id extends IdRecord,
   Config extends ConfigSpec = {},
 > extends InitContext<Id, Config> {
-  readonly agentId: ParsedAgentId;
+  readonly agentId: AgentId;
 }
 
 export type AgentImplementation<
@@ -230,13 +247,17 @@ export interface FullAgentClientShape<
   readonly config?: Config;
 }
 
-export interface MethodOnlyAgentClientDefinition<
-  Methods extends MethodsRecord,
-> extends AgentClientBinding<
-  import('./client').RemoteClient<Methods>,
-  readonly import('./client').AgentConfigEntry[]
-> {
+export interface MethodOnlyAgentClientDefinition<Methods extends MethodsRecord> {
   readonly methods: Methods;
+  /**
+   * Address the existing durable agent with this ID; its type comes from the ID's type tag.
+   * Never creates the agent: an ID whose tag names no deployed agent type, or an unknown agent,
+   * throws a `not-found` {@link import('./client').RemoteCallError}.
+   */
+  getById(
+    agentId: AgentId,
+    options?: import('./client').RemoteClientOptions,
+  ): import('./client').RemoteClient<Methods>;
 }
 
 export interface FullAgentClientDefinition<
@@ -245,17 +266,8 @@ export interface FullAgentClientDefinition<
   Config extends ConfigSpec = {},
   Mode extends 'durable' | 'ephemeral' = 'durable',
 > extends FullAgentClientShape<Id, Methods, Config, Mode> {
-  /** Construct the environment-scoped identity for an agent addressed by this definition. */
-  readonly agentId: Mode extends 'ephemeral'
-    ? (id: InferRecord<CallerInput<Id>>, phantomId: Uuid) => ParsedAgentId
-    : (id: InferRecord<CallerInput<Id>>, phantomId?: Uuid) => ParsedAgentId;
   /** A client factory compiled from this definition's local schemas. */
   readonly client: FullAgentClientFactory<Id, Methods, Config, Mode>;
-  [bindAgentClient](
-    agentId: ParsedAgentId,
-    config?: import('./client').ConfigOverrides<Config>,
-    options?: import('./client').RemoteClientOptions,
-  ): import('./client').RemoteClient<Methods, Mode>;
 }
 
 export interface AgentDefinition<
@@ -313,7 +325,7 @@ interface AgentSpecBase<
 > {
   /** The wire-level agent type name. */
   name: string;
-  id: Id;
+  id: Id & RejectLiveValues<[InferRecord<Id>]>;
   methods: Methods;
   /** Human-readable description, surfaced as `agent-type.description`. */
   description?: string;
@@ -328,12 +340,19 @@ interface AgentSpecBase<
   /** Snapshotting policy; defaults to `'disabled'`. Surfaced as `agent-type.snapshotting`. */
   snapshotting?: SnapshottingSpec<StateSchema>;
   /**
+   * Whether the agent starts an invocation only while it is idle. Every agent is serial; the
+   * flag defaults to `true`. Surfaced as `agent-type.serial`.
+   */
+  serial?: true;
+  /**
    * Named config fields, one Standard Schema value each. Mark a field with
    * `s.secret(inner)` to declare it to the host as `secret<inner>`; any other
    * field is a plain local field. Surfaced as `agent-type.config` and typed on
    * `this.config` / `InitContext.config` via {@link ConfigView}.
    */
   config?: Config;
+  /** Declares one of the methods as the agent's A2A handler. */
+  a2a?: A2aSpec<keyof Methods & string>;
 }
 
 type AgentModeSpec<Mode extends 'durable' | 'ephemeral'> = {
@@ -448,12 +467,14 @@ export function defineAgent<
       description: spec.description,
       promptHint: spec.promptHint,
       mode: spec.mode,
+      serial: spec.serial,
       dependencies: (spec.dependencies ?? []).map((d) => d.name),
       snapshotting: spec.snapshotting,
       config: spec.config,
       // The branded `MountSpecCovering<…>` type is a compile-time gate only; strip
       // the phantom brands back to the wide registration-side `HttpMountSpec`.
       http: spec.http as HttpMountSpec | undefined,
+      a2a: spec.a2a,
     });
   } catch (error) {
     AgentTypeRegistry.recordRegistrationError(
@@ -474,29 +495,12 @@ export function defineAgent<
     config: spec.config,
   };
   let implemented = false;
-  let surface:
-    | {
-        client: FullAgentClientFactory<Id, Methods, Config, Mode>;
-        agentId: FullAgentClientDefinition<Id, Methods, Config, Mode>['agentId'];
-        [bindAgentClient]: FullAgentClientDefinition<
-          Id,
-          Methods,
-          Config,
-          Mode
-        >[typeof bindAgentClient];
-      }
-    | undefined;
-  const getSurface = () => (surface ??= buildAgentClientSurface(clientDefinition, false));
+  let surface: { client: FullAgentClientFactory<Id, Methods, Config, Mode> } | undefined;
+  const getSurface = () => (surface ??= buildAgentClientSurface(clientDefinition));
   return {
     ...clientDefinition,
-    get agentId() {
-      return getSurface().agentId;
-    },
     get client() {
       return getSurface().client;
-    },
-    [bindAgentClient](agentId, config) {
-      return getSurface()[bindAgentClient](agentId, config);
     },
     implement(impl) {
       if (implemented) {

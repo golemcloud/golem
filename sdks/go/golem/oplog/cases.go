@@ -30,19 +30,20 @@ const (
 	Cancelled = oplogwit.PublicOplogEntryCancelled
 	// The agent has been invoked
 	AgentInvocationStarted = oplogwit.PublicOplogEntryAgentInvocationStarted
+	// The export returned a value before its returned streams ended.
+	AgentInvocationReturned = oplogwit.PublicOplogEntryAgentInvocationReturned
 	// The agent has completed an invocation
 	AgentInvocationFinished = oplogwit.PublicOplogEntryAgentInvocationFinished
+	// A method failed without failing the agent.
+	AgentInvocationFailed = oplogwit.PublicOplogEntryAgentInvocationFailed
+	// The background work of an agent invocation ended after its result was recorded
+	AgentInvocationSettled = oplogwit.PublicOplogEntryAgentInvocationSettled
 	// Agent suspended
 	Suspend = oplogwit.PublicOplogEntrySuspend
 	// Agent failed
 	Error = oplogwit.PublicOplogEntryError
 	// A previously failed startup or replay completed successfully.
 	RecoverySucceeded = oplogwit.PublicOplogEntryRecoverySucceeded
-	// The agent needs to recover up to the given target oplog index and continue running from
-	// the source oplog index from there
-	// `jump` is an oplog region representing that from the end of that region we want to go back to the start and
-	// ignore all recorded operations in between.
-	Jump = oplogwit.PublicOplogEntryJump
 	// Indicates that the agent has been interrupted at this point.
 	// Only used to recompute the agent's (cached) status, has no effect on execution.
 	Interrupted = oplogwit.PublicOplogEntryInterrupted
@@ -56,8 +57,10 @@ const (
 	SuccessfulUpdate = oplogwit.PublicOplogEntrySuccessfulUpdate
 	// An update failed to be applied
 	FailedUpdate = oplogwit.PublicOplogEntryFailedUpdate
-	// Increased total linear memory size
+	// Increased allocated linear memory and GC heap capacity
 	GrowMemory = oplogwit.PublicOplogEntryGrowMemory
+	// Replaced the reload requirement with the reconstructed allocation
+	MemorySizeReconciled = oplogwit.PublicOplogEntryMemorySizeReconciled
 	// Created a resource instance
 	CreateResource = oplogwit.PublicOplogEntryCreateResource
 	// Dropped a resource instance
@@ -90,6 +93,8 @@ const (
 	Snapshot = oplogwit.PublicOplogEntrySnapshot
 	// Checkpoint for oplog processor plugin delivery tracking
 	OplogProcessorCheckpoint = oplogwit.PublicOplogEntryOplogProcessorCheckpoint
+	// A committed secret stand-in, with its token redacted by the host.
+	SecretStandInCreated = oplogwit.PublicOplogEntrySecretStandInCreated
 	// Sets or overwrites a named retry policy
 	SetRetryPolicy = oplogwit.PublicOplogEntrySetRetryPolicy
 	// Removes a named retry policy by name
@@ -115,10 +120,8 @@ const (
 	StreamRegistered = oplogwit.PublicOplogEntryStreamRegistered
 	// Records committed durable stream values or a packed-u8 batch
 	StreamItems = oplogwit.PublicOplogEntryStreamItems
-	// Records a durable stream end terminal
-	StreamEnd = oplogwit.PublicOplogEntryStreamEnd
-	// Records a durable stream cancellation terminal
-	StreamCancel = oplogwit.PublicOplogEntryStreamCancel
+	// Records the selected durable stream terminal
+	StreamTerminal = oplogwit.PublicOplogEntryStreamTerminal
 	// Records durable Stream Session state and consumer-journal facts
 	StreamSession = oplogwit.PublicOplogEntryStreamSession
 	// The successful completion of the durable host call started by the matching `start`
@@ -134,4 +137,7 @@ const (
 	// The agent released a host resource and its span closed; the release is not a
 	// durable call
 	SpanClosed = oplogwit.PublicOplogEntrySpanClosed
+	// An ordering point of a filesystem operation took place at this point in the
+	// recorded execution
+	FilesystemOrderingPoint = oplogwit.PublicOplogEntryFilesystemOrderingPoint
 )

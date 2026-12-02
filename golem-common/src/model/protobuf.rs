@@ -17,21 +17,23 @@ use crate::base_model::agent::AgentFileContentHash;
 use crate::model::component::{AgentFilePath, InitialAgentFile};
 use crate::model::oplog::{AgentResourceId, OplogIndex};
 use crate::model::{
-    AgentCreatedAtFilter, AgentEnvFilter, AgentEvent, AgentFilePermissions, AgentFilter, AgentId,
-    AgentModeFilter, AgentNameFilter, AgentNotFilter, AgentRevisionFilter, AgentStatus,
-    AgentStatusFilter, FilterComparator, IdempotencyKey, LogLevel, NumberOfShards, Pod, PromiseId,
-    RoutingTable, RoutingTableEntry, ScanCursor, ShardEpoch, ShardId, StringFilterComparator,
-    Timestamp,
+    AgentCreatedAtFilter, AgentEnvFilter, AgentEvent, AgentFilePermissions, AgentFilter,
+    AgentFingerprint, AgentIdFilter, AgentKeyFilter, AgentModeFilter, AgentNotFilter,
+    AgentRevisionFilter, AgentStatus, AgentStatusFilter, FilterComparator, IdempotencyKey,
+    IdempotencyScope, InvocationId, InvocationRequestKey, LogLevel, NumberOfShards, PageScanGrant,
+    PageScanRequest, Pod, PromiseId, RoutingTable, RoutingTableEntry, ScanCursor, ShardEpoch,
+    ShardId, StringFilterComparator, Timestamp,
 };
 use applying::Apply;
-use chrono::{DateTime, TimeDelta, Utc};
 use golem_api_grpc::proto::golem;
 use golem_api_grpc::proto::golem::shardmanager::{
     IpAddress as GrpcIpAddress, Pod as GrpcPod, RoutingTable as GrpcRoutingTable,
     RoutingTableEntry as GrpcRoutingTableEntry,
 };
 use golem_api_grpc::proto::golem::worker::Cursor;
+use jiff::{SignedDuration, Timestamp as JiffTimestamp};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::num::NonZeroUsize;
 use std::ops::Add;
 use std::time::{Duration, Instant};
 
@@ -85,33 +87,11 @@ impl TryFrom<golem::common::Hash> for diff::Hash {
     }
 }
 
-impl From<AgentId> for golem::worker::AgentId {
-    fn from(value: AgentId) -> Self {
-        Self {
-            component_id: Some(value.component_id.into()),
-            name: value.agent_id,
-        }
-    }
-}
-
-impl TryFrom<golem::worker::AgentId> for AgentId {
-    type Error = String;
-
-    fn try_from(value: golem::worker::AgentId) -> Result<Self, Self::Error> {
-        Ok(Self {
-            component_id: value
-                .component_id
-                .ok_or("Missing AgentId.component_id")?
-                .try_into()?,
-            agent_id: value.name,
-        })
-    }
-}
-
 impl From<PromiseId> for golem::worker::PromiseId {
     fn from(value: PromiseId) -> Self {
         Self {
             agent_id: Some(value.agent_id.into()),
+            fingerprint: Some(value.fingerprint.0.into()),
             oplog_idx: value.oplog_idx.into(),
         }
     }
@@ -123,6 +103,7 @@ impl TryFrom<golem::worker::PromiseId> for PromiseId {
     fn try_from(value: golem::worker::PromiseId) -> Result<Self, Self::Error> {
         Ok(Self {
             agent_id: value.agent_id.ok_or("Missing agent_id")?.try_into()?,
+            fingerprint: AgentFingerprint(value.fingerprint.ok_or("Missing fingerprint")?.into()),
             oplog_idx: OplogIndex::from_u64(value.oplog_idx),
         })
     }
@@ -169,6 +150,19 @@ pub fn shard_epochs_from_proto<C: FromIterator<(ShardId, ShardEpoch)>>(
         .collect()
 }
 
+pub fn executor_count_to_proto(count: usize, field: &str) -> Result<u32, String> {
+    if count == 0 {
+        return Err(format!("{field} must not be 0"));
+    }
+    u32::try_from(count).map_err(|_| format!("{field} {count} does not fit a u32"))
+}
+
+pub fn executor_count_from_proto(count: u32, field: &str) -> Result<NonZeroUsize, String> {
+    let count =
+        usize::try_from(count).map_err(|_| format!("{field} {count} does not fit a usize"))?;
+    NonZeroUsize::new(count).ok_or_else(|| format!("{field} must not be 0"))
+}
+
 /// Decodes a lease TTL off the wire into an expiry on the receiver's own
 /// monotonic clock.
 ///
@@ -213,10 +207,10 @@ pub fn lease_expiry_from_ttl(
 /// Encodes a lease expiry for the wire as the time left on it, floored at zero:
 /// a lease that has already lapsed goes out as a zero TTL, which the receiver
 /// reads as expired on arrival.
-pub fn lease_ttl_to_proto(expires_at: DateTime<Utc>, now: DateTime<Utc>) -> prost_types::Duration {
-    let remaining = expires_at.signed_duration_since(now).max(TimeDelta::zero());
+pub fn lease_ttl_to_proto(expires_at: JiffTimestamp, now: JiffTimestamp) -> prost_types::Duration {
+    let remaining = expires_at.duration_since(now).max(SignedDuration::ZERO);
     prost_types::Duration {
-        seconds: remaining.num_seconds(),
+        seconds: remaining.as_secs(),
         nanos: remaining.subsec_nanos(),
     }
 }
@@ -337,6 +331,129 @@ impl From<IdempotencyKey> for golem::worker::IdempotencyKey {
     }
 }
 
+impl From<golem_schema::proto::golem::common::Uuid> for InvocationId {
+    fn from(value: golem_schema::proto::golem::common::Uuid) -> Self {
+        Self(value.into())
+    }
+}
+
+impl From<InvocationId> for golem_schema::proto::golem::common::Uuid {
+    fn from(value: InvocationId) -> Self {
+        value.0.into()
+    }
+}
+
+impl From<IdempotencyScope> for golem::worker::CallerIdempotencyScope {
+    fn from(value: IdempotencyScope) -> Self {
+        use golem::worker::caller_idempotency_scope::Value;
+
+        Self {
+            value: Some(match value {
+                IdempotencyScope::Pair { issuer, subject } => {
+                    Value::Pair(golem::worker::PairIdempotencyScope { issuer, subject })
+                }
+                IdempotencyScope::AdminImpersonation {
+                    admin,
+                    issuer,
+                    subject,
+                } => Value::AdminImpersonation(golem::worker::AdminImpersonationIdempotencyScope {
+                    admin: Some(admin.into()),
+                    target: Some(golem::worker::PairIdempotencyScope { issuer, subject }),
+                }),
+                IdempotencyScope::Tokens(ids) => {
+                    Value::Tokens(golem::worker::TokenSetIdempotencyScope {
+                        ids: ids.into_iter().map(Into::into).collect(),
+                    })
+                }
+            }),
+        }
+    }
+}
+
+impl TryFrom<golem::worker::CallerIdempotencyScope> for IdempotencyScope {
+    type Error = String;
+
+    fn try_from(value: golem::worker::CallerIdempotencyScope) -> Result<Self, Self::Error> {
+        use golem::worker::caller_idempotency_scope::Value;
+
+        match value.value.ok_or("missing caller idempotency scope")? {
+            Value::Pair(pair) => Ok(Self::Pair {
+                issuer: pair.issuer,
+                subject: pair.subject,
+            }),
+            Value::AdminImpersonation(scope) => {
+                let target = scope.target.ok_or("missing target idempotency pair")?;
+                Ok(Self::AdminImpersonation {
+                    admin: scope
+                        .admin
+                        .ok_or("missing admin idempotency account")?
+                        .try_into()?,
+                    issuer: target.issuer,
+                    subject: target.subject,
+                })
+            }
+            // The token IDs get their normal form: ascending order, each ID one time.
+            Value::Tokens(tokens) => Self::tokens(tokens.ids.into_iter().map(Into::into))
+                .ok_or_else(|| "a token idempotency scope has no token".to_string()),
+        }
+    }
+}
+
+impl From<InvocationRequestKey> for golem::worker::InvocationRequestKey {
+    fn from(value: InvocationRequestKey) -> Self {
+        use golem::worker::invocation_request_key::Value;
+
+        Self {
+            value: Some(match value {
+                InvocationRequestKey::External { scope, key } => {
+                    Value::External(golem::worker::ExternalInvocationRequestKey {
+                        scope: Some(scope.into()),
+                        key: Some(key.into()),
+                    })
+                }
+                InvocationRequestKey::Internal(key) => Value::Internal(key.into()),
+                InvocationRequestKey::RouteSession { scope, key } => {
+                    Value::RouteSession(golem::worker::RouteSessionInvocationRequestKey {
+                        scope,
+                        key: Some(key.into()),
+                    })
+                }
+                InvocationRequestKey::Unkeyed(seed) => Value::Unkeyed(seed.into()),
+            }),
+        }
+    }
+}
+
+impl TryFrom<golem::worker::InvocationRequestKey> for InvocationRequestKey {
+    type Error = String;
+
+    fn try_from(value: golem::worker::InvocationRequestKey) -> Result<Self, Self::Error> {
+        use golem::worker::invocation_request_key::Value;
+
+        match value
+            .value
+            .ok_or("missing invocation request key provenance")?
+        {
+            Value::External(request) => Ok(Self::External {
+                scope: request
+                    .scope
+                    .ok_or("missing external invocation scope")?
+                    .try_into()?,
+                key: request.key.ok_or("missing external invocation key")?.into(),
+            }),
+            Value::Internal(key) => Ok(Self::Internal(key.into())),
+            Value::RouteSession(request) => Ok(Self::RouteSession {
+                scope: request.scope,
+                key: request
+                    .key
+                    .ok_or("missing route session invocation key")?
+                    .into(),
+            }),
+            Value::Unkeyed(seed) => Ok(Self::Unkeyed(seed.into())),
+        }
+    }
+}
+
 impl From<AgentStatus> for golem::worker::AgentStatus {
     fn from(value: AgentStatus) -> Self {
         match value {
@@ -347,6 +464,7 @@ impl From<AgentStatus> for golem::worker::AgentStatus {
             AgentStatus::Retrying => golem::worker::AgentStatus::Retrying,
             AgentStatus::Failed => golem::worker::AgentStatus::Failed,
             AgentStatus::Exited => golem::worker::AgentStatus::Exited,
+            AgentStatus::Sandboxed => golem::worker::AgentStatus::Sandboxed,
         }
     }
 }
@@ -357,9 +475,16 @@ impl TryFrom<golem::worker::AgentFilter> for AgentFilter {
     fn try_from(value: golem::worker::AgentFilter) -> Result<Self, Self::Error> {
         match value.filter {
             Some(filter) => match filter {
-                golem::worker::agent_filter::Filter::Name(filter) => Ok(AgentFilter::new_name(
+                golem::worker::agent_filter::Filter::Key(filter) => Ok(AgentFilter::new_key(
                     filter.comparator.try_into()?,
                     filter.value,
+                )),
+                golem::worker::agent_filter::Filter::Id(filter) => Ok(AgentFilter::new_id(
+                    filter.comparator.try_into()?,
+                    filter
+                        .value
+                        .ok_or_else(|| "Missing agent ID".to_string())?
+                        .try_into()?,
                 )),
                 golem::worker::agent_filter::Filter::Revision(filter) => {
                     Ok(AgentFilter::new_revision(
@@ -436,10 +561,16 @@ impl TryFrom<golem::worker::AgentFilter> for AgentFilter {
 impl From<AgentFilter> for golem::worker::AgentFilter {
     fn from(value: AgentFilter) -> Self {
         let filter = match value {
-            AgentFilter::Name(AgentNameFilter { comparator, value }) => {
-                golem::worker::agent_filter::Filter::Name(golem::worker::AgentNameFilter {
+            AgentFilter::Key(AgentKeyFilter { comparator, value }) => {
+                golem::worker::agent_filter::Filter::Key(golem::worker::AgentKeyFilter {
                     comparator: comparator.into(),
                     value,
+                })
+            }
+            AgentFilter::Id(AgentIdFilter { comparator, value }) => {
+                golem::worker::agent_filter::Filter::Id(golem::worker::AgentIdFilter {
+                    comparator: comparator.into(),
+                    value: Some(value.into()),
                 })
             }
             AgentFilter::Revision(AgentRevisionFilter { comparator, value }) => {
@@ -554,6 +685,44 @@ impl From<ScanCursor> for Cursor {
     }
 }
 
+impl From<golem::workerexecutor::v1::PageScanRequest> for PageScanRequest {
+    fn from(value: golem::workerexecutor::v1::PageScanRequest) -> Self {
+        Self {
+            keys: value.keys,
+            millis: value.millis,
+        }
+    }
+}
+
+impl From<PageScanRequest> for golem::workerexecutor::v1::PageScanRequest {
+    fn from(value: PageScanRequest) -> Self {
+        Self {
+            keys: value.keys,
+            millis: value.millis,
+        }
+    }
+}
+
+impl From<golem::workerexecutor::v1::PageScanGrant> for PageScanGrant {
+    fn from(value: golem::workerexecutor::v1::PageScanGrant) -> Self {
+        Self {
+            calls: value.calls,
+            keys: value.keys,
+            millis: value.millis,
+        }
+    }
+}
+
+impl From<PageScanGrant> for golem::workerexecutor::v1::PageScanGrant {
+    fn from(value: PageScanGrant) -> Self {
+        Self {
+            calls: value.calls,
+            keys: value.keys,
+            millis: value.millis,
+        }
+    }
+}
+
 impl From<golem::worker::Level> for LogLevel {
     fn from(value: golem::worker::Level) -> Self {
         match value {
@@ -589,35 +758,32 @@ impl TryFrom<golem::worker::LogEvent> for AgentEvent {
                 golem::worker::log_event::Event::Stdout(event) => Ok(AgentEvent::StdOut {
                     timestamp: event.timestamp.ok_or("Missing timestamp")?.into(),
                     bytes: event.message.into_bytes(),
+                    invocation_id: event.invocation_id.map(Into::into),
                 }),
                 golem::worker::log_event::Event::Stderr(event) => Ok(AgentEvent::StdErr {
                     timestamp: event.timestamp.ok_or("Missing timestamp")?.into(),
                     bytes: event.message.into_bytes(),
+                    invocation_id: event.invocation_id.map(Into::into),
                 }),
                 golem::worker::log_event::Event::Log(event) => Ok(AgentEvent::Log {
                     timestamp: event.timestamp.ok_or("Missing timestamp")?.into(),
                     level: event.level().into(),
                     context: event.context,
                     message: event.message,
+                    invocation_id: event.invocation_id.map(Into::into),
                 }),
                 golem::worker::log_event::Event::InvocationStarted(event) => {
                     Ok(AgentEvent::InvocationStart {
                         timestamp: event.timestamp.ok_or("Missing timestamp")?.into(),
                         function: event.function,
-                        idempotency_key: event
-                            .idempotency_key
-                            .ok_or("Missing idempotency key")?
-                            .into(),
+                        invocation_id: event.invocation_id.ok_or("Missing invocation ID")?.into(),
                     })
                 }
                 golem::worker::log_event::Event::InvocationFinished(event) => {
                     Ok(AgentEvent::InvocationFinished {
                         timestamp: event.timestamp.ok_or("Missing timestamp")?.into(),
                         function: event.function,
-                        idempotency_key: event
-                            .idempotency_key
-                            .ok_or("Missing idempotency key")?
-                            .into(),
+                        invocation_id: event.invocation_id.ok_or("Missing invocation ID")?.into(),
                     })
                 }
                 golem::worker::log_event::Event::ClientLagged(event) => {
@@ -656,19 +822,29 @@ impl TryFrom<AgentEvent> for golem::worker::LogEvent {
 
     fn try_from(value: AgentEvent) -> Result<Self, Self::Error> {
         match value {
-            AgentEvent::StdOut { timestamp, bytes } => Ok(golem::worker::LogEvent {
+            AgentEvent::StdOut {
+                timestamp,
+                bytes,
+                invocation_id,
+            } => Ok(golem::worker::LogEvent {
                 event: Some(golem::worker::log_event::Event::Stdout(
                     golem::worker::StdOutLog {
                         message: String::from_utf8_lossy(&bytes).to_string(),
                         timestamp: Some(timestamp.into()),
+                        invocation_id: invocation_id.map(Into::into),
                     },
                 )),
             }),
-            AgentEvent::StdErr { timestamp, bytes } => Ok(golem::worker::LogEvent {
+            AgentEvent::StdErr {
+                timestamp,
+                bytes,
+                invocation_id,
+            } => Ok(golem::worker::LogEvent {
                 event: Some(golem::worker::log_event::Event::Stderr(
                     golem::worker::StdErrLog {
                         message: String::from_utf8_lossy(&bytes).to_string(),
                         timestamp: Some(timestamp.into()),
+                        invocation_id: invocation_id.map(Into::into),
                     },
                 )),
             }),
@@ -677,6 +853,7 @@ impl TryFrom<AgentEvent> for golem::worker::LogEvent {
                 level,
                 context,
                 message,
+                invocation_id,
             } => Ok(golem::worker::LogEvent {
                 event: Some(golem::worker::log_event::Event::Log(golem::worker::Log {
                     level: match level {
@@ -690,17 +867,18 @@ impl TryFrom<AgentEvent> for golem::worker::LogEvent {
                     context,
                     message,
                     timestamp: Some(timestamp.into()),
+                    invocation_id: invocation_id.map(Into::into),
                 })),
             }),
             AgentEvent::InvocationStart {
                 timestamp,
                 function,
-                idempotency_key,
+                invocation_id,
             } => Ok(golem::worker::LogEvent {
                 event: Some(golem::worker::log_event::Event::InvocationStarted(
                     golem::worker::InvocationStarted {
                         function,
-                        idempotency_key: Some(idempotency_key.into()),
+                        invocation_id: Some(invocation_id.into()),
                         timestamp: Some(timestamp.into()),
                     },
                 )),
@@ -708,12 +886,12 @@ impl TryFrom<AgentEvent> for golem::worker::LogEvent {
             AgentEvent::InvocationFinished {
                 timestamp,
                 function,
-                idempotency_key,
+                invocation_id,
             } => Ok(golem::worker::LogEvent {
                 event: Some(golem::worker::log_event::Event::InvocationFinished(
                     golem::worker::InvocationFinished {
                         function,
-                        idempotency_key: Some(idempotency_key.into()),
+                        invocation_id: Some(invocation_id.into()),
                         timestamp: Some(timestamp.into()),
                     },
                 )),
@@ -846,6 +1024,9 @@ impl From<golem_api_grpc::proto::golem::worker::InvocationStatus> for Invocation
             golem_api_grpc::proto::golem::worker::InvocationStatus::Complete => {
                 InvocationStatus::Complete
             }
+            golem_api_grpc::proto::golem::worker::InvocationStatus::Cancelled => {
+                InvocationStatus::Cancelled
+            }
         }
     }
 }
@@ -861,6 +1042,9 @@ impl From<InvocationStatus> for golem_api_grpc::proto::golem::worker::Invocation
             }
             InvocationStatus::Complete => {
                 golem_api_grpc::proto::golem::worker::InvocationStatus::Complete
+            }
+            InvocationStatus::Cancelled => {
+                golem_api_grpc::proto::golem::worker::InvocationStatus::Cancelled
             }
         }
     }
@@ -878,6 +1062,37 @@ pub fn from_protobuf_resource_description(
     Ok((key, value))
 }
 
+impl TryFrom<golem_api_grpc::proto::golem::registry::v1::TypeIdKind>
+    for crate::model::type_id::TypeIdKind
+{
+    type Error = String;
+
+    fn try_from(
+        value: golem_api_grpc::proto::golem::registry::v1::TypeIdKind,
+    ) -> Result<Self, Self::Error> {
+        use golem_api_grpc::proto::golem::registry::v1::TypeIdKind as Proto;
+
+        match value {
+            Proto::Unspecified => Err("Unspecified type ID kind".to_string()),
+            Proto::AgentType => Ok(Self::AgentType),
+            Proto::Tool => Ok(Self::Tool),
+        }
+    }
+}
+
+impl From<crate::model::type_id::TypeIdKind>
+    for golem_api_grpc::proto::golem::registry::v1::TypeIdKind
+{
+    fn from(value: crate::model::type_id::TypeIdKind) -> Self {
+        use crate::model::type_id::TypeIdKind;
+
+        match value {
+            TypeIdKind::AgentType => Self::AgentType,
+            TypeIdKind::Tool => Self::Tool,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -887,6 +1102,137 @@ mod tests {
     use test_r::test;
 
     test_r::enable!();
+
+    #[test]
+    fn invocation_request_key_protobuf_preserves_provenance_and_retry_identity() {
+        use crate::model::AgentFingerprint;
+        use crate::model::account::AccountId;
+        use uuid::Uuid;
+
+        let account = AccountId(Uuid::from_u128(11));
+        let agent_id = crate::base_model::AgentId::from_parts(7, 13);
+        let fingerprint = AgentFingerprint(Uuid::from_u128(14));
+        let key = IdempotencyKey::from("same-key");
+        let mut requests = vec![
+            InvocationRequestKey::Internal(key.clone()),
+            InvocationRequestKey::RouteSession {
+                scope: "route/internal/雪".to_string(),
+                key: key.clone(),
+            },
+            InvocationRequestKey::external(None, Some(&key)),
+        ];
+        for scope in [
+            IdempotencyScope::Pair {
+                issuer: "https://issuer.example/雪".to_string(),
+                subject: "alice".to_string(),
+            },
+            IdempotencyScope::AdminImpersonation {
+                admin: account,
+                issuer: "https://issuer.example/雪".to_string(),
+                subject: "alice".to_string(),
+            },
+            IdempotencyScope::Tokens(vec![Uuid::from_u128(5), Uuid::from_u128(7)]),
+        ] {
+            requests.push(InvocationRequestKey::External {
+                scope,
+                key: key.clone(),
+            });
+        }
+
+        for request in requests {
+            let expected = request.finalize(agent_id, fingerprint, "method");
+            let owner_key = request.owner_key("method");
+            let wire: golem::worker::InvocationRequestKey = request.clone().into();
+            let decoded = InvocationRequestKey::try_from(wire).unwrap();
+            assert_eq!(decoded, request);
+            assert_eq!(decoded.owner_key("method"), owner_key);
+            assert_eq!(decoded.finalize(agent_id, fingerprint, "method"), expected);
+        }
+    }
+
+    #[test]
+    fn invocation_request_key_protobuf_rejects_missing_provenance_and_scope_fields() {
+        use crate::model::account::AccountId;
+        use golem::worker::caller_idempotency_scope::Value as Scope;
+        use golem::worker::invocation_request_key::Value;
+        use uuid::Uuid;
+
+        let account = AccountId(Uuid::from_u128(11));
+        let pair = golem::worker::PairIdempotencyScope {
+            issuer: "https://issuer.example".to_string(),
+            subject: "alice".to_string(),
+        };
+        let scope = golem::worker::CallerIdempotencyScope {
+            value: Some(Scope::Pair(pair.clone())),
+        };
+        let key = Some(IdempotencyKey::from("key").into());
+        for value in [
+            None,
+            Some(Value::External(
+                golem::worker::ExternalInvocationRequestKey {
+                    scope: None,
+                    key: key.clone(),
+                },
+            )),
+            Some(Value::External(
+                golem::worker::ExternalInvocationRequestKey {
+                    scope: Some(scope),
+                    key: None,
+                },
+            )),
+            Some(Value::External(
+                golem::worker::ExternalInvocationRequestKey {
+                    scope: Some(golem::worker::CallerIdempotencyScope { value: None }),
+                    key: key.clone(),
+                },
+            )),
+            Some(Value::RouteSession(
+                golem::worker::RouteSessionInvocationRequestKey {
+                    scope: "route".to_string(),
+                    key: None,
+                },
+            )),
+        ] {
+            assert!(
+                InvocationRequestKey::try_from(golem::worker::InvocationRequestKey { value })
+                    .is_err()
+            );
+        }
+        for (admin, target) in [(None, Some(pair)), (Some(account.into()), None)] {
+            let scope = golem::worker::CallerIdempotencyScope {
+                value: Some(Scope::AdminImpersonation(
+                    golem::worker::AdminImpersonationIdempotencyScope { admin, target },
+                )),
+            };
+            assert!(IdempotencyScope::try_from(scope).is_err());
+        }
+        // A token scope without a token is not a scope.
+        assert!(
+            IdempotencyScope::try_from(golem::worker::CallerIdempotencyScope {
+                value: Some(Scope::Tokens(Default::default()))
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn a_token_scope_from_protobuf_gets_its_normal_form() {
+        use golem::worker::caller_idempotency_scope::Value as Scope;
+        use uuid::Uuid;
+
+        let wire = golem::worker::CallerIdempotencyScope {
+            value: Some(Scope::Tokens(golem::worker::TokenSetIdempotencyScope {
+                ids: [7u128, 5, 7]
+                    .into_iter()
+                    .map(|id| Uuid::from_u128(id).into())
+                    .collect(),
+            })),
+        };
+        assert_eq!(
+            IdempotencyScope::try_from(wire).unwrap(),
+            IdempotencyScope::Tokens(vec![Uuid::from_u128(5), Uuid::from_u128(7)])
+        );
+    }
 
     #[test]
     fn scan_cursor_preserves_opaque_value_through_protobuf_conversion() {
@@ -926,6 +1272,7 @@ mod tests {
                 incarnation: manager,
                 number: 1,
             },
+            NonZeroUsize::MIN,
         );
 
         assert_eq!(assignment.epoch_of(&ShardId::new(0)), Some(ShardEpoch(1)));
@@ -954,8 +1301,8 @@ mod tests {
         assert!(decoded.is_err());
     }
 
-    fn fixed_now() -> DateTime<Utc> {
-        DateTime::from_timestamp(1_764_000_000, 0).unwrap()
+    fn fixed_now() -> JiffTimestamp {
+        JiffTimestamp::new(1_764_000_000, 0).unwrap()
     }
 
     /// A lease TTL is required on the wire. `None` is the executor's
@@ -1018,7 +1365,7 @@ mod tests {
     #[test]
     fn a_lease_expiry_survives_the_round_trip_to_the_wire_and_back() {
         let now = fixed_now();
-        let granted = now + TimeDelta::new(60, 123_456_789).unwrap();
+        let granted = now + SignedDuration::new(60, 123_456_789);
 
         let on_the_wire = lease_ttl_to_proto(granted, now);
         assert_eq!(
@@ -1064,12 +1411,12 @@ mod tests {
     /// flight does not appear, because the decode does not depend on it.
     #[test]
     fn an_executors_lease_never_outlives_the_managers() {
-        let lease = TimeDelta::seconds(60);
+        let lease = SignedDuration::from_secs(60);
         let request_sent = fixed_now();
         let anchor = Instant::now();
 
-        for request_transit in [0, 1, 5, 30].map(TimeDelta::seconds) {
-            for write_time in [0, 1, 4].map(TimeDelta::seconds) {
+        for request_transit in [0, 1, 5, 30].map(SignedDuration::from_secs) {
+            for write_time in [0, 1, 4].map(SignedDuration::from_secs) {
                 let granted_at = request_sent + request_transit;
                 let managers_expiry = granted_at + lease;
                 let on_the_wire = lease_ttl_to_proto(managers_expiry, granted_at + write_time);
@@ -1079,7 +1426,7 @@ mod tests {
 
                 // both measured from the moment the request was sent
                 let executor_holds = executors_expiry - anchor;
-                let manager_holds = (managers_expiry - request_sent).to_std().unwrap();
+                let manager_holds = Duration::try_from(managers_expiry - request_sent).unwrap();
                 assert!(
                     executor_holds <= manager_holds,
                     "request transit {request_transit}, write {write_time}: the executor holds \
@@ -1095,7 +1442,7 @@ mod tests {
     #[test]
     fn a_lapsed_lease_is_sent_as_a_zero_ttl_and_arrives_expired() {
         let now = fixed_now();
-        let lapsed = now - TimeDelta::seconds(5);
+        let lapsed = now - SignedDuration::from_secs(5);
 
         let on_the_wire = lease_ttl_to_proto(lapsed, now);
         assert_eq!(

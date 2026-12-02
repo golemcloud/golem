@@ -13,8 +13,7 @@
 // limitations under the License.
 
 use super::lexer::{LexError, Lexer, Token};
-use chrono::DateTime;
-use golem_common::schema::agent::{FieldSource, NamedField};
+use golem_common::schema::agent::NamedField;
 use golem_common::schema::canonical::{
     binary as canon_binary, datetime as canon_datetime, duration as canon_duration,
     path as canon_path, permission_card as canon_permission_card, quantity as canon_quantity,
@@ -26,6 +25,7 @@ use golem_common::schema::schema_type::{
     NamedFieldType, ResultSpec, SchemaType, UnionBranch, VariantCaseType,
 };
 use golem_common::schema::schema_value::{DurationValuePayload, SchemaValue, UnionValuePayload};
+use jiff::Timestamp;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParseError {
@@ -165,12 +165,7 @@ pub(super) fn parse_input_schema_params<D: Dialect>(
 ) -> Result<SchemaValue, ParseError> {
     let mut lexer = Lexer::new(input);
     let mut values = Vec::with_capacity(fields.len());
-    // Auto-injected fields (the principal) are filled by the host and are not
-    // part of an agent id.
-    let fields = fields
-        .iter()
-        .filter(|field| matches!(field.source, FieldSource::UserSupplied));
-    for (i, field) in fields.enumerate() {
+    for (i, field) in fields.iter().enumerate() {
         if i > 0 {
             lexer.expect(&Token::Comma)?;
         }
@@ -242,6 +237,12 @@ fn parse_cm_value_inner<D: Dialect>(
         SchemaType::String { .. } => {
             let (s, _, _) = lexer.expect_string()?;
             Ok(SchemaValue::String(s))
+        }
+        SchemaType::Json { .. } => {
+            let text = parse_rich_constructor(lexer, "Json")?;
+            serde_json::from_str::<serde_json::Value>(&text)
+                .map_err(|error| perr(lexer.position(), &format!("invalid JSON value: {error}")))?;
+            Ok(SchemaValue::Json(text))
         }
         SchemaType::List { element, .. } => D::parse_list(lexer, graph, element),
         SchemaType::Tuple { elements, .. } => D::parse_tuple(lexer, graph, elements),
@@ -503,7 +504,6 @@ pub(super) fn duration_value_from_nanos(nanos: i64) -> SchemaValue {
 
 pub(super) fn datetime_value_from_text(pos: usize, s: &str) -> Result<SchemaValue, ParseError> {
     let value = canon_datetime::from_text(s)
-        .or_else(|_| DateTime::parse_from_rfc3339(s).map(|d| d.with_timezone(&chrono::Utc)))
         .map_err(|e| perr(pos, &format!("invalid datetime value: {e}")))?;
     Ok(SchemaValue::Datetime { value })
 }
@@ -512,7 +512,7 @@ pub(super) fn datetime_value_from_millis(
     pos: usize,
     millis: i64,
 ) -> Result<SchemaValue, ParseError> {
-    let value = DateTime::<chrono::Utc>::from_timestamp_millis(millis).ok_or_else(|| {
+    let value = Timestamp::from_millisecond(millis).map_err(|_| {
         perr(
             pos,
             &format!("datetime out of range for epoch millis {millis}"),
@@ -526,7 +526,10 @@ pub(super) fn datetime_value_from_secs_nanos(
     secs: i64,
     nanos: u32,
 ) -> Result<SchemaValue, ParseError> {
-    let value = DateTime::<chrono::Utc>::from_timestamp(secs, nanos).ok_or_else(|| {
+    if nanos >= 1_000_000_000 {
+        return Err(perr(pos, "datetime nanoseconds must be below 1000000000"));
+    }
+    let value = Timestamp::new(secs, nanos as i32).map_err(|_| {
         perr(
             pos,
             &format!("datetime out of range for epoch seconds {secs}"),
@@ -541,7 +544,7 @@ pub(super) fn datetime_value_from_secs_nanos(
 /// values are rejected rather than silently coerced to the epoch.
 ///
 /// The split is done in floating-point *seconds* (not total nanoseconds) so the
-/// supported range matches `chrono`'s own range rather than being clipped to the
+/// supported range matches Jiff's own range rather than being clipped to the
 /// ±292-year window where epoch nanoseconds happen to fit in `i64`.
 pub(super) fn datetime_value_from_epoch_millis_f64(
     pos: usize,

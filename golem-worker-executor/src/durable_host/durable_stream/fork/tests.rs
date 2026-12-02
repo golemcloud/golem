@@ -13,26 +13,31 @@ use crate::durable_host::durable_stream::{
     RegisteredStream,
     tests::{attachment_key, identity},
 };
+use crate::services::oplog::OplogOps;
+use crate::services::oplog::retention::OplogRetention;
 use crate::services::worker_fork::lineage::StreamForkLineage;
 use golem_common::base_model::durable_stream::{
     AttachmentId, AttemptId, DURABLE_STREAM_FORMAT_VERSION, LocalStreamId, LocalStreamReaderId,
-    SessionStreamRole, StreamEndRecord, StreamEndResult, StreamItemsPayload, StreamItemsRecord,
-    StreamRecordReference, StreamRegistrationInvocation, StreamRootKind,
-    StreamSessionFinishedRecord, StreamSessionMapping, StreamSourceKind, StreamTerminalAuthor,
+    SessionStreamRole, StreamItemsPayload, StreamItemsRecord, StreamRecordReference,
+    StreamRegistrationInvocation, StreamRootKind, StreamSessionFinishedRecord,
+    StreamSessionMapping, StreamSourceKind, StreamTerminal, StreamTerminalAuthor,
+    StreamTerminalOrigin, StreamTerminalRecord,
 };
 use golem_common::base_model::durable_stream::{
     ExternalProducerId, StreamAttachmentActivatedRecord, StreamAttachmentPreparedRecord,
     StreamBindingRecord, StreamCascadeDependentResult, StreamConsumerItemValueRecord,
-    StreamConsumerTerminal, StreamConsumerTerminalRecord, StreamOffset,
-    StreamSessionMappingUpdateRecord, StreamSessionRecord, StreamSourceUnavailableRecord,
+    StreamConsumerTerminalRecord, StreamOffset, StreamSessionMappingUpdateRecord,
+    StreamSessionRecord, StreamSourceUnavailableRecord,
 };
-use golem_common::base_model::{AgentFingerprint, AgentId, IdempotencyKey, OplogIndex};
+use golem_common::base_model::{AgentFingerprint, AgentId, OplogIndex};
+use golem_common::model::InvocationRequestOperation;
 use golem_common::model::OwnedAgentId;
+use golem_common::model::StoredAgentInvocationPayload;
 use test_r::test;
 use uuid::Uuid;
 
 #[test]
-async fn complete_revert_fold_retains_jump_items_and_discards_suffix_streams() {
+async fn complete_revert_fold_retains_prefix_items_and_discards_suffix_streams() {
     use crate::durable_host::durable_stream::tests::TestOplog;
     use crate::services::oplog::DurableStreamOplogRecord;
     use crate::services::worker_fork::lineage::tests::prepared;
@@ -45,7 +50,7 @@ async fn complete_revert_fold_retains_jump_items_and_discards_suffix_streams() {
     let producer = DurableStreamStore::load(
         oplog.clone(),
         owner.environment_id,
-        owner.agent_id.clone(),
+        owner.agent_id,
         identity.fingerprint,
         None,
     )
@@ -74,17 +79,7 @@ async fn complete_revert_fold_retains_jump_items_and_discards_suffix_streams() {
         .await
         .unwrap()
         .value;
-    let batch = oplog.current_oplog_index().await;
-    let cut_index = oplog
-        .add(OplogEntry::jump(
-            None,
-            OplogRegion {
-                start: batch,
-                end: batch,
-            },
-        ))
-        .await
-        .unwrap();
+    let cut_index = oplog.current_oplog_index().await;
     producer
         .write_items(
             None,
@@ -127,7 +122,7 @@ async fn complete_revert_fold_retains_jump_items_and_discards_suffix_streams() {
     let rebuilt = DurableStreamStore::load(
         oplog.clone(),
         owner.environment_id,
-        owner.agent_id.clone(),
+        owner.agent_id,
         identity.fingerprint,
         None,
     )
@@ -187,7 +182,7 @@ async fn reverted_consumer_tail_does_not_advance_source_unavailable_overlay() {
     let handle = registered_stream(
         OplogIndex::from_u64(50),
         source_identity.environment_id,
-        source_identity.agent_id.clone(),
+        source_identity.agent_id,
         source_identity.fingerprint,
         super_registration(&source_identity.invocation, 0),
     )
@@ -199,7 +194,7 @@ async fn reverted_consumer_tail_does_not_advance_source_unavailable_overlay() {
     let consumer = DurableStreamStore::load(
         oplog.clone(),
         owner.environment_id,
-        owner.agent_id.clone(),
+        owner.agent_id,
         fingerprint,
         None,
     )
@@ -217,9 +212,7 @@ async fn reverted_consumer_tail_does_not_advance_source_unavailable_overlay() {
             None,
             StreamSessionRecord::Mapping(StreamSessionMappingUpdateRecord {
                 format_version: DURABLE_STREAM_FORMAT_VERSION,
-                session_key: StreamRegistrationInvocation::Local(
-                    key.session_key.idempotency_key.clone(),
-                ),
+                session_key: StreamRegistrationInvocation::Local(key.session_key.idempotency_key),
                 mapping: StreamBindingRecord {
                     transport_stream_id: 0,
                     source: StreamRecordReference::Foreign(handle),
@@ -239,9 +232,7 @@ async fn reverted_consumer_tail_does_not_advance_source_unavailable_overlay() {
             format_version:
                 golem_common::base_model::durable_stream::STREAM_CONSUMER_RECORD_FORMAT_VERSION,
             observation: golem_common::base_model::durable_stream::StreamConsumerObservation::Host,
-            session_key: StreamRegistrationInvocation::Local(
-                key.session_key.idempotency_key.clone(),
-            ),
+            session_key: StreamRegistrationInvocation::Local(key.session_key.idempotency_key),
             reader_id,
             source_offset: StreamOffset::new(OplogIndex::from_u64(50), ordinal as u32),
             consumer_read_ordinal: ordinal,
@@ -286,7 +277,7 @@ async fn reverted_consumer_tail_does_not_advance_source_unavailable_overlay() {
     let rebuilt = DurableStreamStore::load(
         oplog.clone(),
         owner.environment_id,
-        owner.agent_id.clone(),
+        owner.agent_id,
         fingerprint,
         None,
     )
@@ -323,7 +314,7 @@ async fn fork_marker_preparation_discards_nested_suffix_and_prevalidates() {
     let producer = DurableStreamStore::load(
         oplog.clone(),
         source.environment_id,
-        source.agent_id.clone(),
+        source.agent_id,
         identity.fingerprint,
         None,
     )
@@ -376,10 +367,7 @@ async fn fork_marker_preparation_discards_nested_suffix_and_prevalidates() {
     for number in 0..2 {
         let target = OwnedAgentId::new(
             identity.environment_id,
-            &AgentId {
-                component_id: identity.agent_id.component_id,
-                agent_id: format!("fork-{number}"),
-            },
+            &crate::test_agent_id(&format!("fork-{number}")),
         );
         let target_fingerprint = AgentFingerprint(Uuid::from_u128(600 + number));
         let horizon = history.current_oplog_index().await;
@@ -485,7 +473,7 @@ async fn fork_marker_preparation_uses_exact_prefix_and_owner_relative_ids() {
     let producer = DurableStreamStore::load(
         oplog.clone(),
         identity.environment_id,
-        identity.agent_id.clone(),
+        identity.agent_id,
         identity.fingerprint,
         None,
     )
@@ -525,7 +513,7 @@ async fn fork_marker_preparation_uses_exact_prefix_and_owner_relative_ids() {
         .await
         .unwrap();
     let mut later_session = identity.invocation.clone();
-    later_session.idempotency_key = IdempotencyKey::new("later".into());
+    later_session.idempotency_key = uuid::Uuid::from_u128(201).into();
     producer
         .append_session_record(
             None,
@@ -538,13 +526,7 @@ async fn fork_marker_preparation_uses_exact_prefix_and_owner_relative_ids() {
         .await
         .unwrap();
 
-    let target = OwnedAgentId::new(
-        identity.environment_id,
-        &AgentId {
-            component_id: identity.agent_id.component_id,
-            agent_id: "fork".into(),
-        },
-    );
+    let target = OwnedAgentId::new(identity.environment_id, &AgentId::from_parts(7, 1));
     let fingerprint = AgentFingerprint(Uuid::from_u128(420));
     let cut = DurableStreamStore::prepare_fork_cut(
         oplog.as_ref(),
@@ -579,7 +561,7 @@ async fn fork_marker_preparation_uses_exact_prefix_and_owner_relative_ids() {
     let forked = DurableStreamStore::load(
         copied.clone(),
         target.environment_id,
-        target.agent_id.clone(),
+        target.agent_id,
         fingerprint,
         None,
     )
@@ -609,13 +591,7 @@ async fn fork_marker_preparation_uses_exact_prefix_and_owner_relative_ids() {
     );
 
     // Cutting before the parent's own marker still resolves the retained local registration.
-    let next = OwnedAgentId::new(
-        identity.environment_id,
-        &AgentId {
-            component_id: identity.agent_id.component_id,
-            agent_id: "next-fork".into(),
-        },
-    );
+    let next = OwnedAgentId::new(identity.environment_id, &AgentId::from_parts(7, 2));
     let next_fingerprint = AgentFingerprint(Uuid::from_u128(421));
     let before_marker = DurableStreamStore::prepare_fork_cut(
         copied.as_ref(),
@@ -661,7 +637,7 @@ async fn fork_marker_preparation_uses_exact_prefix_and_owner_relative_ids() {
                     Box::new(StreamSessionRecord::ResumeAttempt(
                         StreamSessionResumeAttemptRecord {
                             format_version: DURABLE_STREAM_FORMAT_VERSION,
-                            session_key: session.idempotency_key.clone(),
+                            session_key: session.idempotency_key,
                             attempt: ResumeAttemptDescriptor {
                                 format_version: DURABLE_STREAM_FORMAT_VERSION,
                                 operation: StreamResumeOperation::Resume,
@@ -715,7 +691,7 @@ async fn fork_marker_preparation_uses_exact_prefix_and_owner_relative_ids() {
         let rebuilt = DurableStreamStore::load(
             copied.clone(),
             target.environment_id,
-            target.agent_id.clone(),
+            target.agent_id,
             fingerprint,
             None,
         )
@@ -814,7 +790,9 @@ async fn fork_marker_preparation_uses_exact_prefix_and_owner_relative_ids() {
                 None,
                 Box::new(StreamSessionRecord::Attached(StreamSessionAttachedRecord {
                     format_version: DURABLE_STREAM_FORMAT_VERSION,
-                    session_key: session.idempotency_key.clone(),
+                    session_key: session.idempotency_key,
+                    acceptance: crate::services::worker_fork::lineage::tests::prepared(&session)
+                        .acceptance(),
                     attachment_id: AttachmentId::primary(
                         target.environment_id,
                         &target.agent_id,
@@ -864,7 +842,8 @@ async fn revert_epoch_fences_a_deleted_session_prepared_again_under_the_same_key
     let attached = |epoch| {
         StreamSessionRecord::Attached(StreamSessionAttachedRecord {
             format_version: DURABLE_STREAM_FORMAT_VERSION,
-            session_key: identity.invocation.idempotency_key.clone(),
+            session_key: identity.invocation.idempotency_key,
+            acceptance: prepared(&identity.invocation).acceptance(),
             attachment_id: AttachmentId::primary(
                 owner.environment_id,
                 &owner.agent_id,
@@ -946,7 +925,7 @@ async fn fork_cut_validation_rejects_a_malformed_request_hash() {
 
     cut.request_hash.clear();
     assert!(
-        StreamForkLineage::validate_fork_cut(&oplog, cut)
+        StreamForkLineage::validate_fork_cut(&oplog, &owner, cut)
             .await
             .is_err(),
         "the persisted request hash must remain a 32-byte digest"
@@ -957,7 +936,6 @@ async fn fork_cut_validation_rejects_a_malformed_request_hash() {
 async fn streaming_acceptance_cuts_preserve_the_whole_batch() {
     use crate::durable_host::durable_stream::tests::TestOplog;
     use crate::services::worker_fork::lineage::tests::prepared;
-    use golem_common::model::AgentInvocationPayload;
     use golem_common::model::invocation_context::TraceId;
     use golem_common::model::oplog::OplogPayload;
     use std::sync::Arc;
@@ -984,8 +962,11 @@ async fn streaming_acceptance_cuts_preserve_the_whole_batch() {
         .collect();
     let pending = OplogEntry::pending_agent_invocation(
         None,
-        identity.invocation.idempotency_key.clone(),
-        OplogPayload::Inline(Box::new(AgentInvocationPayload::SaveSnapshot)),
+        identity.invocation.idempotency_key,
+        Box::new(InvocationRequestOperation::SaveSnapshot),
+        OplogPayload::Inline(Box::new(StoredAgentInvocationPayload::SaveSnapshot {
+            caller: golem_common::model::caller::Caller::anonymous(),
+        })),
         TraceId::generate(),
         vec![],
         vec![],
@@ -994,7 +975,7 @@ async fn streaming_acceptance_cuts_preserve_the_whole_batch() {
         let producer = DurableStreamStore::load(
             oplog.clone(),
             owner.environment_id,
-            owner.agent_id.clone(),
+            owner.agent_id,
             identity.fingerprint,
             None,
         )
@@ -1070,13 +1051,7 @@ async fn fork_after_bare_revert_uses_the_fixed_horizon() {
 
     let identity = identity();
     let owner = OwnedAgentId::new(identity.environment_id, &identity.agent_id);
-    let target = OwnedAgentId::new(
-        owner.environment_id,
-        &AgentId {
-            component_id: owner.agent_id.component_id,
-            agent_id: "bare-revert-fork".into(),
-        },
-    );
+    let target = OwnedAgentId::new(owner.environment_id, &AgentId::from_parts(7, 3));
     let fingerprint = AgentFingerprint(Uuid::from_u128(422));
     let oplog = TestOplog::default();
     for _ in 0..3 {
@@ -1157,7 +1132,7 @@ fn register(
     let record = registration_record(
         oplog_index,
         identity.environment_id,
-        identity.agent_id.clone(),
+        identity.agent_id,
         identity.fingerprint,
         request,
         local_parent,
@@ -1219,7 +1194,10 @@ fn fork_cut_is_marker_time_partial_transition_and_discards_nested_suffix() {
     let identity = identity();
     let source_session = identity.invocation.clone();
     let target_session = continuation_session(&source_session, "fork");
-    let mut index = ProducerStreamIndex::default();
+    let mut index = ProducerStreamIndex::retained_by(
+        crate::durable_host::durable_stream::tests::identity().agent_id,
+        OplogRetention::FULL,
+    );
     let root = register(
         &mut index,
         2,
@@ -1229,9 +1207,7 @@ fn fork_cut_is_marker_time_partial_transition_and_discards_nested_suffix() {
                 root_kind: StreamRootKind::MethodResult,
                 recursive_value_path: Vec::new(),
             },
-            source_invocation: StreamRegistrationInvocation::Local(
-                source_session.idempotency_key.clone(),
-            ),
+            source_invocation: StreamRegistrationInvocation::Local(source_session.idempotency_key),
             entity_parent_start_index: None,
             component_revision: golem_common::base_model::component::ComponentRevision::INITIAL,
             element_schema_fingerprint: golem_schema::schema::SchemaFingerprintV1([7; 32]),
@@ -1280,9 +1256,7 @@ fn fork_cut_is_marker_time_partial_transition_and_discards_nested_suffix() {
                 parent_producer_sequence: 3,
                 recursive_value_path: Vec::new(),
             },
-            source_invocation: StreamRegistrationInvocation::Local(
-                source_session.idempotency_key.clone(),
-            ),
+            source_invocation: StreamRegistrationInvocation::Local(source_session.idempotency_key),
             entity_parent_start_index: None,
             component_revision: root.component_revision,
             element_schema_fingerprint: root.element_schema_fingerprint,
@@ -1316,10 +1290,10 @@ fn fork_cut_is_marker_time_partial_transition_and_discards_nested_suffix() {
         (8, LocalStreamId(OplogIndex::from_u64(5)), 0),
     ] {
         let event = index
-            .apply_end(
+            .apply_terminal(
                 OplogIndex::from_u64(oplog_index),
                 None,
-                StreamEndRecord {
+                StreamTerminalRecord {
                     format_version: DURABLE_STREAM_FORMAT_VERSION,
                     stream_id,
                     sequence,
@@ -1327,8 +1301,9 @@ fn fork_cut_is_marker_time_partial_transition_and_discards_nested_suffix() {
                         OplogIndex::from_u64(oplog_index),
                         0,
                     ),
-                    result: StreamEndResult::Ok,
+                    terminal: StreamTerminal::Finished,
                     authored_by: StreamTerminalAuthor::Protocol,
+                    origin: StreamTerminalOrigin::Source,
                 },
                 identity.fingerprint,
             )
@@ -1345,9 +1320,7 @@ fn fork_cut_is_marker_time_partial_transition_and_discards_nested_suffix() {
         .apply_finished(
             &StreamSessionFinishedRecord {
                 format_version: DURABLE_STREAM_FORMAT_VERSION,
-                session_key: StreamRegistrationInvocation::Local(
-                    source_session.idempotency_key.clone(),
-                ),
+                session_key: StreamRegistrationInvocation::Local(source_session.idempotency_key),
                 result: Ok(()),
             },
             identity.environment_id,
@@ -1429,20 +1402,23 @@ fn fork_cut_preserves_unrelated_completed_stream_and_clears_live_state() {
     let source_session = identity.invocation.clone();
     let target_session = continuation_session(&source_session, "fork-output-only");
     let mut output_only_source = source_session.clone();
-    output_only_source.idempotency_key = IdempotencyKey::new("output-only".to_string());
+    output_only_source.idempotency_key = uuid::Uuid::from_u128(202).into();
     let mut output_only_target = output_only_source.clone();
-    output_only_target.callee = target_session.callee.clone();
+    output_only_target.callee = target_session.callee;
     output_only_target.callee_fingerprint = target_session.callee_fingerprint;
-    let mut index = ProducerStreamIndex::default();
+    let mut index = ProducerStreamIndex::retained_by(
+        crate::durable_host::durable_stream::tests::identity().agent_id,
+        OplogRetention::FULL,
+    );
     let first = register(&mut index, 5, super_registration(&source_session, 0));
     let second = register(&mut index, 6, super_registration(&source_session, 1));
     for (oplog_index, stream_id) in [(7, first.stream_id), (8, second.stream_id)] {
         let local_stream_id = index.local_stream_id(stream_id).unwrap();
         let event = index
-            .apply_end(
+            .apply_terminal(
                 OplogIndex::from_u64(oplog_index),
                 None,
-                StreamEndRecord {
+                StreamTerminalRecord {
                     format_version: DURABLE_STREAM_FORMAT_VERSION,
                     stream_id: local_stream_id,
                     sequence: 0,
@@ -1450,8 +1426,9 @@ fn fork_cut_preserves_unrelated_completed_stream_and_clears_live_state() {
                         OplogIndex::from_u64(oplog_index),
                         0,
                     ),
-                    result: StreamEndResult::Ok,
+                    terminal: StreamTerminal::Finished,
                     authored_by: StreamTerminalAuthor::Protocol,
+                    origin: StreamTerminalOrigin::Source,
                 },
                 identity.fingerprint,
             )
@@ -1494,7 +1471,7 @@ fn fork_cut_preserves_unrelated_completed_stream_and_clears_live_state() {
     );
     assert_eq!(
         terminal.payload,
-        CommittedProducerStreamEventPayload::End(StreamEndResult::Ok)
+        CommittedProducerStreamEventPayload::Terminal(StreamTerminal::Finished)
     );
     assert!(!index.streams[&first_next.stream_id].terminal);
     assert!(index.registrations.contains_key(&first.stream_id));
@@ -1509,9 +1486,12 @@ fn fork_cut_preserves_foreign_dependency_journals_and_clears_live_authority() {
     let local = identity.invocation.clone();
     let target = continuation_session(&local, "dependencies");
     let mut remote = local.clone();
-    remote.callee.agent_id = "remote".into();
+    remote.callee = crate::test_agent_id("remote");
     remote.callee_fingerprint = AgentFingerprint(Uuid::from_u128(700));
-    let mut index = ProducerStreamIndex::default();
+    let mut index = ProducerStreamIndex::retained_by(
+        crate::durable_host::durable_stream::tests::identity().agent_id,
+        OplogRetention::FULL,
+    );
     let mut request = super_registration(&remote, 0);
     request.source_kind = StreamSourceKind::AgentHostedInput;
     request.source_invocation = StreamRegistrationInvocation::Remote(remote.clone());
@@ -1523,19 +1503,18 @@ fn fork_cut_preserves_foreign_dependency_journals_and_clears_live_authority() {
     let input = register(&mut index, 2, request);
     let input_next = continuation(&input, "dependencies");
     let mut foreign = input.clone();
-    foreign.producer = remote.callee.clone();
+    foreign.producer = remote.callee;
     foreign.expected_producer_fingerprint = remote.callee_fingerprint;
     foreign.stream_id = StreamId::derive(
         remote.callee_environment_id,
         &remote.callee,
         remote.callee_fingerprint,
         OplogIndex::from_u64(7),
-    )
-    .unwrap();
+    );
     for (binding_slot, session) in [&local, &remote].into_iter().enumerate() {
         let attribution = (session == &local).then_some(OplogIndex::from_u64(1));
         let session_reference = if session == &local {
-            StreamRegistrationInvocation::Local(session.idempotency_key.clone())
+            StreamRegistrationInvocation::Local(session.idempotency_key)
         } else {
             StreamRegistrationInvocation::Remote(session.clone())
         };
@@ -1593,14 +1572,15 @@ fn fork_cut_preserves_foreign_dependency_journals_and_clears_live_authority() {
                     golem_common::base_model::durable_stream::STREAM_CONSUMER_RECORD_FORMAT_VERSION,
                 observation:
                     golem_common::base_model::durable_stream::StreamConsumerObservation::Host,
-                session_key: StreamRegistrationInvocation::Local(local.idempotency_key.clone()),
+                session_key: StreamRegistrationInvocation::Local(local.idempotency_key),
                 reader_id: LocalStreamReaderId {
                     introducing_oplog_index: OplogIndex::from_u64(1),
                     binding_slot: 0,
                 },
                 source_offset: StreamOffset::new(OplogIndex::from_u64(9), 0),
                 consumer_read_ordinal: 3,
-                terminal: StreamConsumerTerminal::End(StreamEndResult::Ok),
+                authored_by: StreamTerminalAuthor::Guest,
+                terminal: StreamTerminal::Finished,
             }),
             identity.environment_id,
             &identity.agent_id,
@@ -1656,11 +1636,9 @@ fn fork_cut_preserves_foreign_dependency_journals_and_clears_live_authority() {
         key.attachment_id,
         key.stream_id,
         key.consumer_environment_id,
-        key.consumer.clone(),
+        key.consumer,
     );
-    index
-        .attachment_pages
-        .insert(0, vec![attachment_tuple.clone()]);
+    index.attachment_pages.insert(0, vec![attachment_tuple]);
     index.attachment_positions.insert(attachment_tuple, Some(0));
     index.active_attachment_count = 1;
     index
@@ -1745,18 +1723,18 @@ async fn fork_cut_source_unavailable_remains_queryable_by_continuation_consumer(
     let local = identity.invocation.clone();
     let target = continuation_session(&local, "unavailable");
     let mut remote = local.clone();
-    remote.callee.agent_id = "remote".into();
+    remote.callee = crate::test_agent_id("remote");
     remote.callee_fingerprint = AgentFingerprint(Uuid::from_u128(701));
     let handle = registered_stream(
         OplogIndex::from_u64(2),
         identity.environment_id,
-        identity.agent_id.clone(),
+        identity.agent_id,
         identity.fingerprint,
         super_registration(&identity.invocation, 0),
     )
     .handle;
     let mut remote_handle = handle.clone();
-    remote_handle.producer = remote.callee.clone();
+    remote_handle.producer = remote.callee;
     remote_handle.expected_producer_fingerprint = remote.callee_fingerprint;
     let reader_id = LocalStreamReaderId {
         introducing_oplog_index: OplogIndex::from_u64(1),
@@ -1764,10 +1742,10 @@ async fn fork_cut_source_unavailable_remains_queryable_by_continuation_consumer(
     };
     for session in [&local, &remote] {
         let mut key = attachment_key(&identity, handle.stream_id);
-        key.producer = remote.callee.clone();
+        key.producer = remote.callee;
         key.expected_producer_fingerprint = remote.callee_fingerprint;
         key.consumer_environment_id = identity.environment_id;
-        key.consumer = identity.agent_id.clone();
+        key.consumer = identity.agent_id;
         key.expected_consumer_fingerprint = identity.fingerprint;
         key.consumer_invocation = local.clone();
         key.session_key = session.clone();
@@ -1779,7 +1757,10 @@ async fn fork_cut_source_unavailable_remains_queryable_by_continuation_consumer(
         )
         .unwrap();
         let offset = StreamOffset::new(OplogIndex::from_u64(8), 3);
-        let mut index = ProducerStreamIndex::default();
+        let mut index = ProducerStreamIndex::retained_by(
+            crate::durable_host::durable_stream::tests::identity().agent_id,
+            OplogRetention::FULL,
+        );
         index.apply_session_attribution(&local, None).unwrap();
         index
             .apply_session_references(
@@ -1787,7 +1768,7 @@ async fn fork_cut_source_unavailable_remains_queryable_by_continuation_consumer(
                 &StreamSessionRecord::Mapping(StreamSessionMappingUpdateRecord {
                     format_version: DURABLE_STREAM_FORMAT_VERSION,
                     session_key: if session == &local {
-                        StreamRegistrationInvocation::Local(session.idempotency_key.clone())
+                        StreamRegistrationInvocation::Local(session.idempotency_key)
                     } else {
                         StreamRegistrationInvocation::Remote(session.clone())
                     },
@@ -1807,7 +1788,7 @@ async fn fork_cut_source_unavailable_remains_queryable_by_continuation_consumer(
                 &StreamSessionRecord::SourceUnavailable(StreamSourceUnavailableRecord {
                     format_version: DURABLE_STREAM_FORMAT_VERSION,
                     session_key: if session == &local {
-                        StreamRegistrationInvocation::Local(session.idempotency_key.clone())
+                        StreamRegistrationInvocation::Local(session.idempotency_key)
                     } else {
                         StreamRegistrationInvocation::Remote(session.clone())
                     },
@@ -1829,7 +1810,7 @@ async fn fork_cut_source_unavailable_remains_queryable_by_continuation_consumer(
         let producer = DurableStreamStore::from_index(
             Arc::new(TestOplog::default()),
             identity.environment_id,
-            identity.agent_id.clone(),
+            identity.agent_id,
             identity.fingerprint,
             8,
             Arc::new(|_| Box::pin(async {})),
@@ -1854,18 +1835,15 @@ async fn fork_cut_full_reconstruction_qualifies_copied_records_and_retains_later
     use golem_common::model::{Timestamp, oplog::OplogEntry};
 
     let identity = identity();
-    let target_agent = AgentId {
-        component_id: identity.agent_id.component_id,
-        agent_id: "fork-reconstruction".into(),
-    };
+    let target_agent = AgentId::from_parts(7, 4);
     let target_fingerprint = AgentFingerprint(Uuid::from_u128(300));
     let mut target_session = identity.invocation.clone();
-    target_session.callee = target_agent.clone();
+    target_session.callee = target_agent;
     target_session.callee_fingerprint = target_fingerprint;
     let registration = registered_stream(
         OplogIndex::from_u64(2),
         identity.environment_id,
-        identity.agent_id.clone(),
+        identity.agent_id,
         identity.fingerprint,
         super_registration(&identity.invocation, 0),
     );
@@ -1884,10 +1862,9 @@ async fn fork_cut_full_reconstruction_qualifies_copied_records_and_retains_later
                 &target_agent,
                 target_fingerprint,
                 OplogIndex::from_u64(2),
-            )
-            .unwrap(),
+            ),
             producer_environment_id: identity.environment_id,
-            producer: target_agent.clone(),
+            producer: target_agent,
             expected_producer_fingerprint: target_fingerprint,
             producer_generation: OplogIndex::NONE,
             source_invocation: target_session.clone(),
@@ -2009,11 +1986,72 @@ fn super_registration(session: &StreamSessionKey, path: u32) -> ProducerRegistra
                 golem_common::base_model::durable_stream::StreamValuePathStep::TupleElement(path),
             ],
         },
-        source_invocation: StreamRegistrationInvocation::Local(session.idempotency_key.clone()),
+        source_invocation: StreamRegistrationInvocation::Local(session.idempotency_key),
         entity_parent_start_index: None,
         component_revision: golem_common::base_model::component::ComponentRevision::INITIAL,
         element_schema_fingerprint: golem_schema::schema::SchemaFingerprintV1([7; 32]),
         source_kind: StreamSourceKind::InvocationOutput,
         session_mapping: None,
     }
+}
+
+#[test]
+async fn fork_cut_keeps_the_index_and_class_of_an_unreadable_lineage_record() {
+    use crate::durable_host::durable_stream::tests::TestOplog;
+    use crate::services::oplog::OplogReadError;
+    use golem_common::model::Timestamp;
+    use golem_common::model::oplog::OplogPayload;
+
+    let identity = identity();
+    let owner = OwnedAgentId::new(identity.environment_id, &identity.agent_id);
+    let oplog = TestOplog::default();
+    let appends = &oplog;
+    futures::StreamExt::for_each(futures::stream::iter(1..=3), |size| async move {
+        appends.add(OplogEntry::grow_memory(size)).await.unwrap();
+    })
+    .await;
+    let unreadable_index = oplog
+        .add(OplogEntry::StreamSession {
+            timestamp: Timestamp::now_utc(),
+            entity_parent_start_index: None,
+            summary: None,
+            record: OplogPayload::SerializedInline {
+                bytes: vec![255, 7, 7],
+                cached: None,
+            },
+        })
+        .await
+        .unwrap();
+    let cut_index = oplog.add(OplogEntry::recovery_succeeded()).await.unwrap();
+
+    let error = DurableStreamStore::prepare_fork_cut(
+        &oplog,
+        (&owner, identity.fingerprint),
+        (&owner, identity.fingerprint),
+        cut_index,
+        cut_index,
+        None,
+        [0; 32],
+        false,
+    )
+    .await
+    .expect_err("an undecodable lineage record must fail the fork cut");
+
+    let StreamStoreError::Unreadable(unreadable) = &error else {
+        panic!("expected an unreadable oplog, got {error:?}");
+    };
+    assert_eq!(unreadable.agent_id, identity.agent_id);
+    assert!(matches!(
+        unreadable.error,
+        OplogReadError::Corruption { .. }
+    ));
+    let text = unreadable.to_string();
+    assert!(
+        text.contains(&format!("at oplog index {unreadable_index}:")),
+        "{text}"
+    );
+    assert!(
+        text.contains("unknown serialization version: 255"),
+        "{text}"
+    );
 }

@@ -13,19 +13,19 @@
 // limitations under the License.
 
 use crate::custom_api::openapi::OpenApiDocument;
-use chrono::{DateTime, Utc};
 use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::agent::{BinarySource, TextSource};
 use golem_common::model::deployment::DeploymentRevision;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::schema::SchemaValue;
 use golem_service_base::custom_api::{
-    AgentFilesystemBehaviour, CallAgentBehaviour, CorsOptions, CorsPreflightBehaviour,
-    HttpRouterBehaviour, OpenApiSpecBehaviour, OpenApiSpecFormat, RouteMatch,
-    SecuritySchemeDetails, SessionFromHeaderRouteSecurity, WebhookCallbackBehaviour,
+    CallAgentBehaviour, CorsOptions, CorsPreflightBehaviour, CreateAgentBehaviour, MountBehaviour,
+    OpenApiSpecBehaviour, OpenApiSpecFormat, RouteMatch, SecuritySchemeDetails,
+    SessionFromHeaderRouteSecurity, WebhookCallbackBehaviour,
 };
 use golem_service_base::custom_api::{PathSegment, RouteBehaviour, RouteId};
 use http::{HeaderMap, StatusCode};
+use jiff::Timestamp;
 use openidconnect::Scope;
 use openidconnect::core::CoreIdTokenClaims;
 use std::collections::HashSet;
@@ -47,12 +47,12 @@ pub struct OidcSession {
 
     pub claims: CoreIdTokenClaims,
     pub scopes: HashSet<Scope>,
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: Timestamp,
 }
 
 impl OidcSession {
     pub fn is_expired(&self) -> bool {
-        Utc::now() >= self.expires_at
+        Timestamp::now() >= self.expires_at
     }
 
     pub fn scopes(&self) -> &HashSet<Scope> {
@@ -78,25 +78,25 @@ pub struct RichCompiledRoute {
 #[derive(Debug)]
 pub enum RichRouteBehaviour {
     CallAgent(CallAgentBehaviour),
+    CreateAgent(CreateAgentBehaviour),
     CorsPreflight(CorsPreflightBehaviour),
     WebhookCallback(WebhookCallbackBehaviour),
     OpenApiSpec(OpenApiSpecBehaviour),
     OidcCallback(OidcCallbackBehaviour),
     OidcPkceAuthorize(OidcPkceBehaviour),
     OidcPkceToken(OidcPkceBehaviour),
-    HttpRouter(HttpRouterBehaviour),
-    AgentFilesystem(AgentFilesystemBehaviour),
+    Mount(MountBehaviour),
 }
 
 impl From<RouteBehaviour> for RichRouteBehaviour {
     fn from(value: RouteBehaviour) -> Self {
         match value {
             RouteBehaviour::CallAgent(inner) => Self::CallAgent(inner),
+            RouteBehaviour::CreateAgent(inner) => Self::CreateAgent(inner),
             RouteBehaviour::CorsPreflight(inner) => Self::CorsPreflight(inner),
             RouteBehaviour::WebhookCallback(inner) => Self::WebhookCallback(inner),
             RouteBehaviour::OpenApiSpec(inner) => Self::OpenApiSpec(inner),
-            RouteBehaviour::HttpRouter(inner) => Self::HttpRouter(inner),
-            RouteBehaviour::AgentFilesystem(inner) => Self::AgentFilesystem(inner),
+            RouteBehaviour::Mount(inner) => Self::Mount(inner),
         }
     }
 }

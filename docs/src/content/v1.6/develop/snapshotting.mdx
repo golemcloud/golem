@@ -791,6 +791,21 @@ If loading fails, partial state is discarded:
 - If an automatic snapshot is rejected by its loader, or loading or subsequent replay fails deterministically, Golem rejects only that snapshot record and recreates the component. The next start uses the previous usable automatic snapshot, if Golem keeps one and it is not the rejected record. When no usable automatic snapshot is left, Golem starts from the authoritative recovery baseline, or from the beginning if none exists. Transient failures and resource-limit failures can instead propagate or cause recovery to retry.
 - Failure to load the authoritative recovery baseline of an already completed manual update or snapshot-assisted update cannot fall back to pre-update history.
 
+## A restored agent must behave like the live agent
+
+After loading a snapshot, Golem replays the invocations recorded after it and compares every result with the oplog. A restored agent must therefore return exactly what the live agent returned, for every later method result and host call. It is not enough that the snapshot holds the data: `load` must rebuild every value that a later result depends on in the same way that the live code keeps it. When a replayed result differs, the replay diverges with `Unexpected oplog entry during replay: expected …, got …`. When the failing replay started from a snapshot, such as the snapshot of the last manual update, the error names the oplog index of that snapshot. When the failing replay started without a snapshot because recovery rejected the automatic snapshots it could use, the error names the oplog indexes of the rejected snapshots.
+
+Common causes:
+
+- **A derived or cached value that `load` computes differently.** For example, live code keeps a running sum of the written sizes, and `load` sets it to the size of the snapshot bytes. Rebuild such values from the restored data exactly as the live code computes them, or save them.
+- **A field that a custom `save` leaves out.** `load` then resets it to an initial value. Typed state snapshotting in TypeScript refuses to save undeclared fields; a custom `save`/`load` pair has no such check.
+- **Approximate counters and statistics** that `load` resets or estimates.
+- **Order-dependent results after a rebuild**, such as the iteration order of a map or set that `load` fills in a different order, or a sort without a total order, where equal keys can come out in another order.
+
+When the replay after an automatic snapshot diverges, Golem rejects that snapshot and starts again from an older restore point. This recovers the agent while its recorded history does not depend on a faulty load. When the agent has already run live from a faulty restore, for example after a restart right after a snapshot, its recorded results come from the restored state. A replay from an older restore point cannot reproduce them, and the agent fails with a `Recovery` error, possibly long after the faulty snapshot was taken. A faulty restore with no later invocations to replay does not fail: the agent continues with the wrong state.
+
+Test restoration by behavior, not only by bytes: apply the same operations to a live state and to a state restored from its snapshot, and compare the results of every method that reads state. Comparing `save(load(save(x)))` with `save(x)` does not find a value that `save` leaves out.
+
 ## Configuring snapshot-based recovery
 
 Choose when Golem takes automatic snapshots in the agent definition. Disabling automatic snapshot creation does not discard the authoritative recovery baseline of the last successful update, if one exists.
@@ -820,7 +835,7 @@ Choose when Golem takes automatic snapshots in the agent definition. Disabling a
         | `'disabled'` | Disables automatic snapshot creation. Omitting `snapshotting` also disables it. |
         | `'default'` | Uses the server's default schedule, which may be disabled. |
         | `{ everyNInvocations: 10 }` | Takes a snapshot every 10 successful invocations. |
-        | `{ periodicSeconds: 5 }` | Schedules snapshots at safe invocation boundaries after each 5-second interval. |
+        | `{ periodicSeconds: 5 }` | Takes a snapshot at a safe invocation boundary 5 seconds after the last one, when a state-changing invocation completed since then. |
 
         For custom byte snapshots, pass the policy directly as `snapshotting` instead of wrapping it in `{ state, policy }`.
     </Tabs.Tab>
@@ -841,7 +856,7 @@ Choose when Golem takes automatic snapshots in the agent definition. Disabling a
         | Omit `snapshotting` | Disables automatic snapshot creation. There is no `Snapshot.policy.disabled`. |
         | `Snapshot.policy.default` | Uses the server's default schedule, which may be disabled. |
         | `Snapshot.policy.everyN(10)` | Takes a snapshot every 10 successful invocations. |
-        | `Snapshot.policy.periodic("5 seconds")` | Schedules snapshots at safe invocation boundaries after each 5-second interval. |
+        | `Snapshot.policy.periodic("5 seconds")` | Takes a snapshot at a safe invocation boundary 5 seconds after the last one, when a state-changing invocation completed since then. |
     </Tabs.Tab>
     <Tabs.Tab>
         Set `snapshotting` on `#[agent_definition]`:
@@ -855,7 +870,7 @@ Choose when Golem takes automatic snapshots in the agent definition. Disabling a
         | `"disabled"` | Disables automatic snapshot creation. This is also the default when the attribute argument is omitted. |
         | `"enabled"` | Uses the server's default schedule, which may be disabled. |
         | `"every(10)"` | Takes a snapshot every 10 successful invocations. |
-        | `"periodic(5s)"` | Schedules snapshots at safe invocation boundaries after each 5-second interval. Durations also accept units such as `1m`. |
+        | `"periodic(5s)"` | Takes a snapshot at a safe invocation boundary 5 seconds after the last one, when a state-changing invocation completed since then. Durations also accept units such as `1m`. |
     </Tabs.Tab>
     <Tabs.Tab>
         Set `snapshotting` on `@agentDefinition`:
@@ -869,7 +884,7 @@ Choose when Golem takes automatic snapshots in the agent definition. Disabling a
         | `"disabled"` | Disables automatic snapshot creation. This is also the default when the annotation argument is omitted. |
         | `"enabled"` | Uses the server's default schedule, which may be disabled. |
         | `"every(10)"` | Takes a snapshot every 10 successful invocations. |
-        | `"periodic(5 seconds)"` | Schedules snapshots at safe invocation boundaries after each 5-second interval. Use a finite Scala duration, such as `500 millis` or `1 minute`. |
+        | `"periodic(5 seconds)"` | Takes a snapshot at a safe invocation boundary 5 seconds after the last one, when a state-changing invocation completed since then. Use a finite Scala duration, such as `500 millis` or `1 minute`. |
     </Tabs.Tab>
     <Tabs.Tab>
         Set `snapshotting` on `#derive.agent`:
@@ -883,7 +898,7 @@ Choose when Golem takes automatic snapshots in the agent definition. Disabling a
         | `"disabled"` | Disables automatic snapshot creation. This is also the default when the attribute argument is omitted. |
         | `"default"` | Uses the server's default schedule, which may be disabled. |
         | `"every_n(10)"` | Takes a snapshot every 10 successful invocations. |
-        | `"periodic(5 seconds)"` | Schedules snapshots at safe invocation boundaries after each 5-second interval. A bare number, such as `periodic(5)`, is also measured in seconds. |
+        | `"periodic(5 seconds)"` | Takes a snapshot at a safe invocation boundary 5 seconds after the last one, when a state-changing invocation completed since then. A bare number, such as `periodic(5)`, is also measured in seconds. |
     </Tabs.Tab>
     <Tabs.Tab>
         Set `Snapshot` on the agent's `Spec` to one of `golem.SnapshotDisabled`, `golem.SnapshotDefault`, `golem.SnapshotEveryN(n)` or `golem.SnapshotPeriodic(d)`:
@@ -900,9 +915,11 @@ Choose when Golem takes automatic snapshots in the agent definition. Disabling a
         | `golem.SnapshotDisabled` | Disables automatic snapshot creation. This is also the zero value when `Spec.Snapshot` is omitted. |
         | `golem.SnapshotDefault` | Uses the server's default schedule, which may be disabled. |
         | `golem.SnapshotEveryN(10)` | Takes a snapshot every 10 successful invocations. |
-        | `golem.SnapshotPeriodic(5 * time.Second)` | Schedules snapshots at safe invocation boundaries after each 5-second interval. The argument is a positive `time.Duration`. |
+        | `golem.SnapshotPeriodic(5 * time.Second)` | Takes a snapshot at a safe invocation boundary 5 seconds after the last one, when a state-changing invocation completed since then. The argument is a positive `time.Duration`. |
     </Tabs.Tab>
 </Tabs>
+
+A periodic policy takes a snapshot only when the state of the agent can have changed since the last snapshot, that is, when at least one invocation that is not a read-only method completed after it. Once the period has passed since the last snapshot, Golem takes the snapshot at the next safe invocation boundary, also when the agent is idle. An agent that stays idle, or that serves only read-only invocations, takes no more periodic snapshots. A snapshot that a restart cannot use does not count: when the upload of its filesystem snapshot fails, or when a start cannot load it, Golem takes the snapshot again after the next period. The entries of read-only invocations stay in the replay tail until the next state-changing invocation and its snapshot. When the agent starts again after a restart, the state-changing invocations that it replays after its last snapshot count as changes, so the snapshot that was pending before the restart is still taken.
 
 ## Agent files and snapshots
 

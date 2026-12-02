@@ -12,7 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-pub use crate::golem_agentic::golem::agent::common::Principal;
+pub use crate::caller::{
+    AccountAuthentication, AccountPrincipal, AgentPrincipal, Caller, InvocationContext, Principal,
+    PrincipalKind, PrincipalRef, PrincipalRefParseError, TokenProvenance, ToolPrincipal,
+    UserPrincipal,
+};
 pub type InputStream = wit_bindgen::StreamReader<
     Result<Vec<u8>, crate::golem_agentic::golem::tool::streams::ByteStreamFailure>,
 >;
@@ -24,17 +28,17 @@ pub use agent_initiator::*;
 pub use agent_registry::*;
 pub use agent_stream::*;
 pub use ambient_tool_rpc::*;
-pub use async_utils::*;
 pub use errors::*;
 #[doc(hidden)]
 pub use exports::Component;
 pub use extended_agent_type::*;
 pub use extended_tool_type::*;
-pub use golem_tool_metadata::{WireToolSchema, WireTypeRef};
+pub use golem_tool_metadata::{WireCanonicalInputModel, WireToolSchema, WireTypeRef};
 pub use http::*;
 #[doc(hidden)]
 pub use identity::{
-    __agent_proxy, __agent_proxy_or_panic, __connect_agent, __connect_agent_or_panic,
+    __agent_id, __bind_self, __create_agent, __get_agent_by_id, __upsert_agent,
+    __upsert_agent_or_panic,
 };
 pub use multimodal::*;
 pub use resolved_agent::*;
@@ -57,12 +61,6 @@ pub use unstructured_text::*;
 pub use webhook::*;
 pub use wit_bindgen::spawn_local;
 
-#[derive(Debug)]
-pub struct EphemeralInvocationResult<T> {
-    pub metadata: crate::golem_agentic::golem::agent::host::InvocationMetadata,
-    pub value: T,
-}
-
 mod agent;
 mod agent_config;
 #[cfg(feature = "export_golem_agentic")]
@@ -71,7 +69,6 @@ mod agent_initiator;
 mod agent_registry;
 mod agent_stream;
 pub mod ambient_tool_rpc;
-mod async_utils;
 mod errors;
 pub(crate) mod exports;
 mod extended_agent_type;

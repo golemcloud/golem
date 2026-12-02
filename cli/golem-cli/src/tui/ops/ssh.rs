@@ -235,17 +235,19 @@ impl SshState {
             }
             EmbeddedSshResult::Failed {
                 message,
-                idempotency_key,
+                invocation_id,
                 elapsed,
                 fatal,
                 ..
             } => {
                 self.push(SshLineKind::Error, message.clone());
                 if fatal {
-                    self.push(
-                        SshLineKind::Status,
-                        format!("Outcome lookup key {idempotency_key}"),
-                    );
+                    if let Some(invocation_id) = invocation_id {
+                        self.push(
+                            SshLineKind::Status,
+                            format!("Outcome lookup key {invocation_id}"),
+                        );
+                    }
                     self.session = None;
                     self.status = SshStatus::Failed;
                 } else {
@@ -255,7 +257,7 @@ impl SshState {
             }
             EmbeddedSshResult::Interrupted {
                 message,
-                idempotency_key,
+                invocation_id,
                 elapsed,
                 command_running,
             } => {
@@ -263,7 +265,15 @@ impl SshState {
                 if command_running {
                     self.push(
                         SshLineKind::Status,
-                        format!("The command may still be running · lookup key {idempotency_key}"),
+                        match invocation_id {
+                            Some(invocation_id) => format!(
+                                "The command may still be running · lookup key {invocation_id}"
+                            ),
+                            None => {
+                                "The command may still be running · acceptance was not received"
+                                    .to_string()
+                            }
+                        },
                     );
                 }
                 self.error = Some(format!("{} · {}", message, elapsed_label(elapsed)));

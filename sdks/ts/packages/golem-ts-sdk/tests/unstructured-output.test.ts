@@ -36,6 +36,9 @@ import {
   schemaValueToWit,
   v,
 } from '../src/internal/schema-model';
+import { hostInvocationResult } from './invocationMetadataTestSupport';
+import { selectSelfAgent } from './selfAgentTestSupport';
+import { anonymousContext } from './callerTestSupport';
 
 const Pending = z.object({ tag: z.literal('pending'), retryAfter: z.number() });
 type Pending = z.infer<typeof Pending>;
@@ -99,16 +102,17 @@ const outputType = (name: string) => {
 
 const guestInvoke = async (name: string, id: string) => {
   const idValue = v.record([]);
-  (globalThis as any).currentAgentId =
-    `UnstructuredOutputs(${JSON.stringify(schemaValueToWit(idValue))})`;
+  selectSelfAgent('UnstructuredOutputs');
   const initiated = await AgentInitiatorRegistry.lookup('UnstructuredOutputs')!.initiate(
     schemaValueToWit(idValue),
-    { tag: 'anonymous' },
+    anonymousContext,
   );
   if (initiated.tag !== 'ok') throw new Error('initiate failed');
-  const result = await initiated.val.invoke(name, schemaValueToWit(v.record([v.string(id)])), {
-    tag: 'anonymous',
-  });
+  const result = await initiated.val.invoke(
+    name,
+    schemaValueToWit(v.record([v.string(id)])),
+    anonymousContext,
+  );
   if (result.tag !== 'ok') throw new Error(`invoke failed: ${JSON.stringify(result.val)}`);
   return result.val!;
 };
@@ -154,10 +158,12 @@ describe('unstructured outputs under option and result', () => {
   });
 
   it('round-trips every case through the guest and a remote client', async () => {
-    const client = defineAgentClient({ name: 'UnstructuredOutputs', id: {}, methods }).client.get(
-      {},
-    );
-    const rpc = vi.mocked(WasmRpc.create).mock.results.at(-1)!.value;
+    const client = defineAgentClient({
+      name: 'UnstructuredOutputs',
+      id: {},
+      methods,
+    }).client.upsert({});
+    const rpc = vi.mocked(WasmRpc.upsert).mock.results.at(-1)!.value;
     for (const [name, cases] of Object.entries(outputs)) {
       const codec = compileSchema(returns[name as keyof typeof returns]);
       for (const [id, expected] of Object.entries(cases)) {
@@ -170,10 +176,7 @@ describe('unstructured outputs under option and result', () => {
         const ref = new SchemaRef({ defs: decoded.defs, root: decoded.roots[0]! });
         expect(ref.validateValue(value)).toMatchObject({ success: true });
 
-        rpc.asyncInvokeAndAwait.mockReturnValue({
-          metadata: { agentId: 'unstructured', idempotencyKey: 'key' },
-          future: { get: vi.fn().mockResolvedValue(tree), cancel: vi.fn() },
-        });
+        rpc.invokeAndAwait.mockResolvedValue(hostInvocationResult(tree));
         const remote = await (client as any)[name]({ id });
         expect(remote).toEqual(expected);
       }

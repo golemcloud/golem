@@ -12,8 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub mod agents;
 pub mod benchmarks;
 pub mod chaos;
+pub mod fault_matrix;
 pub mod invocation_session;
 pub mod mcp_client;
 

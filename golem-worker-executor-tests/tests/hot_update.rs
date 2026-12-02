@@ -22,17 +22,21 @@ use futures::stream::BoxStream;
 use futures::{StreamExt as _, TryStreamExt as _};
 use golem_common::base_model::oplog::PublicUpdateDescription;
 use golem_common::model::agent::{
-    AgentUpdateMode, RevertToOplogIndex, RevertWorkerTarget, UpdateRecord,
+    AgentUpdateMode, ParsedAgentKey, RevertToOplogIndex, RevertWorkerTarget, UpdateRecord,
 };
 use golem_common::model::component::{ComponentDto, ComponentRevision};
 use golem_common::model::environment::EnvironmentId;
+use golem_common::model::oplog::host_functions::HostFunctionName;
 use golem_common::model::oplog::{
-    OplogErrorKind, OplogIndex, PublicAgentInvocation, PublicOplogEntry,
+    DurableFunctionType, OplogEntry, OplogErrorKind, OplogIndex, PublicAgentInvocation,
+    PublicOplogEntry, UpdateFailureClass,
 };
-use golem_common::model::{AgentEvent, AgentId, AgentStatus, OwnedAgentId, ScanCursor};
-use golem_common::{agent_id, data_value, phantom_agent_id};
+use golem_common::model::{AgentEvent, AgentStatus, OwnedAgentId, ScanCursor, Timestamp};
+use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::{TestDsl, update_counts};
 
+use golem_common::model::account::AccountId;
+use golem_common::model::caller::{Caller, ClaimVisibility, PublicCaller};
 use golem_common::model::component::{AgentFilePermissions, CanonicalFilePath};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::replayable_stream::ErasedReplayableStream;
@@ -50,6 +54,7 @@ use golem_worker_executor::services::golem_config::{
     FilesystemSnapshotUploadConfig, OplogConfig, SnapshotPolicy,
 };
 use golem_worker_executor::services::key_value::KeyValueService;
+use golem_worker_executor_test_utils::callers;
 use golem_worker_executor_test_utils::{
     LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides, TestWorkerExecutor,
     WorkerExecutorTestDependencies, start, start_customized, start_with_overrides,
@@ -58,7 +63,7 @@ use golem_worker_executor_test_utils::{
 use http::StatusCode;
 use log::info;
 use pretty_assertions::{assert_eq, assert_ne};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -83,6 +88,10 @@ inherit_test_dep!(
 );
 inherit_test_dep!(
     #[tagged_as("http_update_effect")]
+    PrecompiledComponent
+);
+inherit_test_dep!(
+    #[tagged_as("constructor_parameter_echo")]
     PrecompiledComponent
 );
 inherit_test_dep!(Tracing);
@@ -207,14 +216,14 @@ impl AgentFiles {
     async fn reject_record_after(
         &self,
         executor: &TestWorkerExecutor,
-        worker_id: &AgentId,
+        worker_id: &OwnedAgentId,
         method: &str,
     ) -> anyhow::Result<()> {
         if self.snapshotted() {
             let after = last_start_of(executor, worker_id, method).await?;
             let record = wait_for_snapshot_after(executor, worker_id, after).await?;
             executor
-                .reject_automatic_snapshots(worker_id, [record])
+                .reject_automatic_snapshots(&worker_id.agent_id, [record])
                 .await?;
         }
         Ok(())
@@ -259,7 +268,7 @@ impl AgentFiles {
         &self,
         executor: &TestWorkerExecutor,
         component: &ComponentDto,
-        agent_id: &golem_common::model::agent::ParsedAgentId,
+        agent_id: &golem_common::model::agent::ParsedAgentKey,
         path: &str,
     ) -> anyhow::Result<()> {
         if self.snapshotted() {
@@ -281,21 +290,22 @@ impl AgentFiles {
         &self,
         executor: &TestWorkerExecutor,
         component: &ComponentDto,
-        agent_id: &golem_common::model::agent::ParsedAgentId,
+        agent_id: &OwnedAgentId,
         paths: &[&str],
     ) -> anyhow::Result<()> {
         if self.snapshotted() {
             let read = futures::stream::iter(paths)
                 .then(|path| async move {
-                    executor
-                        .invoke_and_await_agent(
-                            component,
-                            agent_id,
-                            "read_file",
-                            data_value!(path.to_string()),
-                        )
-                        .await?
-                        .into_typed::<Option<String>>()
+                    crate::agent::invoke_and_await_agent_by_id(
+                        executor,
+                        component,
+                        agent_id,
+                        None,
+                        "read_file",
+                        data_value!(path.to_string()),
+                    )
+                    .await?
+                    .into_typed::<Option<String>>()
                 })
                 .try_collect::<Vec<_>>()
                 .await?;
@@ -316,7 +326,7 @@ impl AgentFiles {
     async fn selected_record(
         &self,
         executor: &TestWorkerExecutor,
-        worker_id: &AgentId,
+        worker_id: &OwnedAgentId,
         untouched_after: OplogIndex,
         method: &str,
     ) -> anyhow::Result<OplogIndex> {
@@ -332,7 +342,7 @@ impl AgentFiles {
 /// The index of the last start of an invocation of `method`.
 async fn last_start_of(
     executor: &TestWorkerExecutor,
-    worker_id: &AgentId,
+    worker_id: &OwnedAgentId,
     method: &str,
 ) -> anyhow::Result<OplogIndex> {
     executor
@@ -357,7 +367,7 @@ async fn last_start_of(
 
 pub(crate) async fn wait_for_snapshot_after(
     executor: &TestWorkerExecutor,
-    worker_id: &AgentId,
+    worker_id: &OwnedAgentId,
     after: OplogIndex,
 ) -> anyhow::Result<OplogIndex> {
     tokio::time::timeout(Duration::from_secs(30), async {
@@ -376,7 +386,7 @@ pub(crate) async fn wait_for_snapshot_after(
 
 async fn wait_for_update_counts(
     executor: &TestWorkerExecutor,
-    worker_id: &AgentId,
+    worker_id: &OwnedAgentId,
     expected: (usize, usize, usize),
 ) -> anyhow::Result<golem_common::model::agent::AgentMetadataDto> {
     tokio::time::timeout(Duration::from_secs(30), async {
@@ -410,7 +420,7 @@ async fn auto_update_on_running(
         .component_dep(&context.default_environment_id, agent_update_v1)
         .store()
         .await?;
-    let agent_id = agent_id!("UpdateTest");
+    let agent_id = agent_key!("UpdateTest");
     let worker_id = executor
         .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
         .await?;
@@ -488,7 +498,7 @@ async fn auto_update_on_idle(
         .component_dep(&context.default_environment_id, agent_update_v1)
         .store()
         .await?;
-    let agent_id = agent_id!("UpdateTest");
+    let agent_id = agent_key!("UpdateTest");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
@@ -521,6 +531,135 @@ async fn auto_update_on_idle(
     assert_eq!(result.into_typed::<u64>()?, 0);
     assert_eq!(metadata.component_revision, updated_component.revision);
     assert_eq!(update_counts(&metadata), (0, 1, 0));
+    Ok(())
+}
+
+#[test]
+#[timeout("120s")]
+async fn automatic_http_write_layout_updates_keep_indexed_divergence(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    use anyhow::Context;
+
+    for scenario in [2u8, 0, 1] {
+        let uploads = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let received = uploads.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let router = Router::new().route(
+            "/writes",
+            post(move |body: Bytes| {
+                received.lock().unwrap().push(body.to_vec());
+                async { "accepted" }
+            }),
+        );
+        let _server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        }));
+        let context = TestContext::new(last_unique_id);
+        let executor = start(deps, &context).await?;
+        let component = executor
+            .component_dep(&context.default_environment_id, agent_update_v1)
+            .store()
+            .await?;
+        let agent = agent_key!("UpdateTest");
+        let worker = executor
+            .start_agent_with(
+                &component.id,
+                agent.clone(),
+                HashMap::from([("PORT".to_string(), port.to_string())]),
+                Vec::new(),
+            )
+            .await?;
+        let status = executor
+            .invoke_and_await_agent(&component, &agent, "http_write", data_value!(scenario))
+            .await?
+            .into_typed::<u16>()?;
+        assert_eq!(status, 200);
+        let body = if scenario == 1 {
+            b"".as_slice()
+        } else {
+            b"abcd"
+        };
+        assert_eq!(*uploads.lock().unwrap(), vec![body.to_vec()]);
+        let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+        let recorded_function = if scenario == 1 {
+            "http::types::request::trailers-write"
+        } else {
+            "http::types::request::contents-write"
+        };
+        let recorded_index = history
+            .iter()
+            .find_map(|entry| match &entry.entry {
+                PublicOplogEntry::Start(start) if start.function_name == recorded_function => {
+                    Some(entry.oplog_index)
+                }
+                _ => None,
+            })
+            .expect("the source must record its write");
+        let target = executor
+            .update_component(&component.id, "it_agent_update_v2_release")
+            .await?;
+        executor
+            .auto_update_worker(&worker, target.revision, false)
+            .await?;
+        let succeeds = scenario == 2;
+        let metadata = wait_for_update_counts(
+            &executor,
+            &worker,
+            if succeeds { (0, 1, 0) } else { (0, 0, 1) },
+        )
+        .await
+        .with_context(|| format!("HTTP write update scenario {scenario} must settle"))?;
+        assert_eq!(
+            metadata.component_revision,
+            if succeeds {
+                target.revision
+            } else {
+                component.revision
+            }
+        );
+        let failure = metadata.updates.iter().find_map(|record| match record {
+            UpdateRecord::FailedUpdate(update) => Some(update),
+            _ => None,
+        });
+        if let Some(failure) = failure {
+            assert_eq!(failure.failure_class, UpdateFailureClass::Divergence);
+            let divergence = failure.divergence.as_ref().expect("indexed divergence");
+            assert_eq!(divergence.oplog_index, recorded_index);
+            assert_ne!(divergence.expected, divergence.actual);
+            if scenario == 0 {
+                assert!(divergence.expected.to_string().contains("offered 4"));
+                assert!(divergence.actual.to_string().contains("offered 2"));
+            } else {
+                assert!(divergence.expected.to_string().contains("trailers-write"));
+                assert!(divergence.actual.to_string().contains("contents-write"));
+            }
+        }
+        assert_eq!(*uploads.lock().unwrap(), vec![body.to_vec()]);
+        drop(executor);
+        let executor = start(deps, &context).await?;
+        let recovered = executor.get_worker_metadata(&worker).await?;
+        assert_eq!(update_counts(&recovered), update_counts(&metadata));
+        assert_eq!(recovered.component_revision, metadata.component_revision);
+        let recovered_failure = recovered.updates.iter().find_map(|record| match record {
+            UpdateRecord::FailedUpdate(update) => Some(update),
+            _ => None,
+        });
+        assert_eq!(
+            recovered_failure.map(|failure| (&failure.failure_class, &failure.divergence)),
+            failure.map(|failure| (&failure.failure_class, &failure.divergence))
+        );
+        let status = executor
+            .invoke_and_await_agent(&component, &agent, "http_write", data_value!(scenario))
+            .await?
+            .into_typed::<u16>()?;
+        assert_eq!(status, 200);
+        assert_eq!(*uploads.lock().unwrap(), vec![body.to_vec(), body.to_vec()]);
+    }
     Ok(())
 }
 
@@ -571,7 +710,7 @@ async fn incompatible_http_timeout_update_rejects_and_recovers_queued_work(
         .component_dep(&context.default_environment_id, baseline)
         .store()
         .await?;
-    let id = agent_id!("HttpUpdateProbe", "http-history");
+    let id = agent_key!("HttpUpdateProbe", "http-history");
     let worker = executor.start_agent(&component.id, id.clone()).await?;
     let result = executor
         .invoke_and_await_agent(&component, &id, "run", data_value!(url.clone()))
@@ -579,7 +718,7 @@ async fn incompatible_http_timeout_update_rejects_and_recovers_queued_work(
     assert_eq!(result.into_typed::<String>()?, "response-1");
     assert_eq!(requests.load(Ordering::SeqCst), 1);
 
-    let control_id = agent_id!("HttpUpdateProbe", "no-http-history");
+    let control_id = agent_key!("HttpUpdateProbe", "no-http-history");
     let control = executor
         .start_agent(&component.id, control_id.clone())
         .await?;
@@ -604,7 +743,10 @@ async fn incompatible_http_timeout_update_rejects_and_recovers_queued_work(
         .await?;
     fetch_entered.await?;
     let ping_key = golem_common::model::IdempotencyKey::fresh();
-    let mut result_wait = crate::invocation_waits::result_wait(&worker, &ping_key);
+    let stored_ping_key = executor
+        .external_invocation_key(&worker.agent_id, &ping_key, "ping")
+        .await?;
+    let mut result_wait = crate::invocation_waits::result_wait(&worker.agent_id, &stored_ping_key);
     let ping = {
         let executor = executor.clone();
         let component = component.clone();
@@ -650,7 +792,7 @@ async fn incompatible_http_timeout_update_rejects_and_recovers_queued_work(
             PublicOplogEntry::PendingAgentInvocation(params)
                 if matches!(&params.invocation,
                     PublicAgentInvocation::AgentMethodInvocation(method)
-                        if method.idempotency_key == ping_key) =>
+                        if method.invocation_id == stored_ping_key) =>
             {
                 Some(entry.oplog_index)
             }
@@ -717,7 +859,7 @@ async fn automatic_update_promotes_snapshot_from_previous_revision(
         .component_dep(&context.default_environment_id, agent_update_v1)
         .store()
         .await?;
-    let agent_id = agent_id!("SnapshotUpdateTest");
+    let agent_id = agent_key!("SnapshotUpdateTest");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
@@ -812,7 +954,7 @@ async fn snapshot_after_auto_update_recovers_with_updated_component_context(
         .component_dep(&context.default_environment_id, agent_update_v1)
         .store()
         .await?;
-    let agent_id = agent_id!("SnapshotUpdateTest");
+    let agent_id = agent_key!("SnapshotUpdateTest");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
@@ -928,7 +1070,7 @@ async fn skips_pre_snapshot_history_and_replays_in_flight_tail(
         .component_dep(&context.default_environment_id, agent_update_v1)
         .store()
         .await?;
-    let agent_id = agent_id!("SnapshotUpdateTest");
+    let agent_id = agent_key!("SnapshotUpdateTest");
     let worker_id = executor
         .start_agent_with(
             &component.id,
@@ -1106,13 +1248,16 @@ async fn skips_pre_snapshot_history_and_replays_in_flight_tail(
         PublicOplogEntry::FailedUpdate(_) | PublicOplogEntry::Error(_)
     )));
 
-    let fork = phantom_agent_id!("SnapshotUpdateTest", uuid::Uuid::new_v4());
-    executor
-        .fork_worker(&worker_id, &fork.to_string(), success_index)
-        .await?;
-    let fork_value = executor
-        .invoke_and_await_agent(&component, &fork, "accumulated_value", data_value!())
-        .await?;
+    let fork = executor.fork_worker(&worker_id, success_index).await?;
+    let fork_value = crate::agent::invoke_and_await_agent_by_id(
+        &executor,
+        &component,
+        &fork,
+        None,
+        "accumulated_value",
+        data_value!(),
+    )
+    .await?;
     assert_eq!(fork_value.into_typed::<u32>()?, 111);
     files
         .assert_files(&executor, &component, &fork, &["/before.txt", "/tail.txt"])
@@ -1120,9 +1265,9 @@ async fn skips_pre_snapshot_history_and_replays_in_flight_tail(
 
     let later_snapshot = wait_for_snapshot_after(&executor, &worker_id, success_index).await?;
     executor
-        .return_empty_snapshot_payload(&worker_id, later_snapshot)
+        .return_empty_snapshot_payload(&worker_id.agent_id, later_snapshot)
         .await?;
-    let owned = OwnedAgentId::new(context.default_environment_id, &worker_id);
+    let owned = OwnedAgentId::new(context.default_environment_id, &worker_id.agent_id);
     tokio::time::timeout(Duration::from_secs(10), async {
         while !executor.stop_worker_if_idle(&owned).await? {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1161,7 +1306,7 @@ async fn skips_pre_snapshot_history_and_replays_in_flight_tail(
         .assert_files(
             &executor,
             &component,
-            &agent_id,
+            &crate::agent::keyed_agent_id(component.environment_id, &agent_id),
             &["/before.txt", "/tail.txt"],
         )
         .await?;
@@ -1243,12 +1388,10 @@ async fn gol838_save_hook_mutations_publish_owner_wallet_before_snapshot(
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use golem_common::model::IdempotencyKey;
     use golem_common::model::card::{
         Card, CardId, CardManagedByRuntimeDerived, PolymorphicPermissionPattern, StoredCard,
         parse_permission_fields, parse_polymorphic_permission,
     };
-    use golem_common::model::oplog::OplogEntry;
     use golem_schema::model::CardId as SchemaCardId;
     use golem_worker_executor::services::card::CardService;
 
@@ -1276,10 +1419,16 @@ async fn gol838_save_hook_mutations_publish_owner_wallet_before_snapshot(
                 grants.push(
                     parse_polymorphic_permission("config(?agent) @ * : read : control").unwrap(),
                 );
+                // The save hook revokes the queued card, or installs it into the target.
+                let card_verb = if revoke { "revoke" } else { "install" };
+                grants.push(
+                    parse_polymorphic_permission(&format!("card(*) @ * : {card_verb} : *"))
+                        .unwrap(),
+                );
             })
             .store()
             .await?;
-        let agent = agent_id!("WalletSnapshotProbe", format!("save-hook-{revoke}"));
+        let agent = agent_key!("WalletSnapshotProbe", format!("save-hook-{revoke}"));
         let worker = executor.start_agent(&component.id, agent.clone()).await?;
         let card_id = CardId::new();
         let schema_id = SchemaCardId { uuid: card_id.0 };
@@ -1296,7 +1445,7 @@ async fn gol838_save_hook_mutations_publish_owner_wallet_before_snapshot(
             lower_negative: Vec::new(),
             upper_positive: Vec::new(),
             upper_negative: Vec::new(),
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             expires_at: None,
             system_card: false,
             managed_by: None,
@@ -1306,29 +1455,35 @@ async fn gol838_save_hook_mutations_publish_owner_wallet_before_snapshot(
                 card.clone(),
                 CardManagedByRuntimeDerived {
                     environment_id: context.default_environment_id,
-                    agent_id: worker.clone(),
-                    invocation_key: IdempotencyKey::fresh(),
+                    agent_id: worker.agent_id,
+                    invocation_key: golem_common::model::InvocationId(uuid::Uuid::new_v4()),
                     oplog_index: OplogIndex::INITIAL,
                 },
             )
             .await?;
-        executor.queue_card_install(&worker, card).await?;
+        executor.queue_card_install(&worker.agent_id, card).await?;
+        // A transfer reaches only an existing agent, so the target exists before the change.
         let target = if revoke {
-            String::new()
+            None
         } else {
-            agent_id!("WalletSnapshotProbe", "target").to_string()
+            Some(
+                executor
+                    .start_agent(&component.id, agent_key!("WalletSnapshotProbe", "target"))
+                    .await?
+                    .agent_id,
+            )
         };
         executor
             .invoke_and_await_agent(
                 &component,
                 &agent,
                 "arm_snapshot_change",
-                data_value!(schema_id, component.id, target),
+                data_value!(schema_id, target),
             )
             .await?;
         let before = last_start_of(&executor, &worker, "arm_snapshot_change").await?;
         let snapshot_index = wait_for_snapshot_after(&executor, &worker, before).await?;
-        let entries = executor.stored_oplog(&worker).await;
+        let entries = executor.stored_oplog(&worker.agent_id).await;
         let OplogEntry::Snapshot {
             active_cards,
             wallet_generation,
@@ -1430,7 +1585,7 @@ async fn gol838_primary_reconstruction_retains_cancelled_accessor_preparation(
                 })
                 .store()
                 .await?;
-        let agent = agent_id!("WalletReplayProbe", "primary-preparation-cancellation");
+        let agent = agent_key!("WalletReplayProbe", "primary-preparation-cancellation");
         let worker_id = executor.start_agent(&component.id, agent.clone()).await?;
         let promise = executor
             .invoke_and_await_agent(&component, &agent, "create_release_promise", data_value!())
@@ -1438,7 +1593,7 @@ async fn gol838_primary_reconstruction_retains_cancelled_accessor_preparation(
             .into_typed::<PromiseId>()?;
         let key = IdempotencyKey::fresh();
         let params = data_value!(promise);
-        let mut end = executor.gate_next_call_end(&worker_id, true).await;
+        let mut end = executor.gate_next_call_end(&worker_id.agent_id, true).await;
         executor
             .invoke_agent_with_key(
                 &component,
@@ -1452,7 +1607,7 @@ async fn gol838_primary_reconstruction_retains_cancelled_accessor_preparation(
         let clock_start = end.start_index();
         let invocation_start = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                executor.commit_oplog(&worker_id).await?;
+                executor.commit_oplog(&worker_id.agent_id).await?;
                 let entries = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
                 assert!(entries.iter().any(|entry| entry.oplog_index == clock_start
                     && matches!(&entry.entry, PublicOplogEntry::Start(call) if call.function_name == CLOCK)));
@@ -1507,26 +1662,33 @@ async fn gol838_primary_reconstruction_retains_cancelled_accessor_preparation(
                 source
             );
         }
+        // Persist the update before restart so background recovery cannot enter source replay
+        // and consume the admission gates before the target revision's startup preflight.
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            executor.auto_update_worker(&worker_id, target.revision, false),
+        )
+        .await??;
         end.abort();
         executor.shutdown_and_wait_for_invocation_loops().await?;
         drop(end);
         drop(executor);
 
+        let (startup_entered, startup_release) = outage.gate_component(target.revision);
         let executor = start_with_overrides(deps, &context, overrides).await?;
+        tokio::time::timeout(Duration::from_secs(30), startup_entered).await??;
         let mut a = executor.gate_next_replay_access_admission(
-            &worker_id,
+            &worker_id.agent_id,
             PROMISE,
             ReplayAdmissionStage::AfterStart,
         );
         let mut c = executor.gate_next_replay_access_admission(
-            &worker_id,
+            &worker_id.agent_id,
             CLOCK,
             ReplayAdmissionStage::AfterStart,
         );
         let mut events = executor.capture_output(&worker_id).await?;
-        executor
-            .auto_update_worker(&worker_id, target.revision, false)
-            .await?;
+        startup_release.send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(30), async {
             tokio::join!(a.entered(), c.entered());
         })
@@ -1547,7 +1709,7 @@ async fn gol838_primary_reconstruction_retains_cancelled_accessor_preparation(
             anyhow::bail!("log stream ended before the guest dropped its accessor")
         })
         .await??;
-        executor.commit_oplog(&worker_id).await?;
+        executor.commit_oplog(&worker_id.agent_id).await?;
         let held = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
         assert!(
             !held.iter().any(|entry| entry.oplog_index > invocation_start
@@ -1645,7 +1807,7 @@ async fn gol838_primary_reconstruction_retains_cancelled_accessor_preparation(
                 creations_before,
                 "the same Store must finish after helping"
             );
-            executor.commit_oplog(&worker_id).await?;
+            executor.commit_oplog(&worker_id.agent_id).await?;
             let completed = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
             assert_eq!(
                 completed
@@ -1684,7 +1846,7 @@ async fn automatic_update_without_snapshot_falls_back_to_full_replay(
         .component_dep(&context.default_environment_id, agent_update_v1)
         .store()
         .await?;
-    let agent_id = agent_id!("SnapshotUpdateTest");
+    let agent_id = agent_key!("SnapshotUpdateTest");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
@@ -1755,7 +1917,7 @@ async fn an_interrupt_during_the_full_replay_of_a_pending_automatic_update_of_an
         .component_dep(&context.default_environment_id, agent_update_v1)
         .store()
         .await?;
-    let agent_id = agent_id!("SnapshotUpdateTest");
+    let agent_id = agent_key!("SnapshotUpdateTest");
     let worker_id = executor
         .start_agent_with(
             &component.id,
@@ -1777,7 +1939,7 @@ async fn an_interrupt_during_the_full_replay_of_a_pending_automatic_update_of_an
         .await?;
 
     let mut replaying = executor.gate_next_replay_access_admission(
-        &worker_id,
+        &worker_id.agent_id,
         "client::send",
         golem_worker_executor_test_utils::ReplayAdmissionStage::BeforeScope,
     );
@@ -1833,7 +1995,7 @@ async fn assert_automatic_update_rejects_agent_mode_change(
         .component_dep(&context.default_environment_id, agent_update_v1)
         .store()
         .await?;
-    let agent_id = agent_id!("SnapshotUpdateTest");
+    let agent_id = agent_key!("SnapshotUpdateTest");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
@@ -1878,9 +2040,17 @@ async fn assert_automatic_update_rejects_agent_mode_change(
     } else {
         assert!(failure.snapshot_assisted_details.is_none());
     }
-    let source_value = executor
-        .invoke_and_await_agent(&component, &agent_id, "replay_revision", data_value!())
-        .await?;
+    // The latest revision declares the type ephemeral, so a key no longer names the agent;
+    // its ID still reaches the existing durable agent at its original revision.
+    let source_value = crate::agent::invoke_and_await_agent_by_id(
+        &executor,
+        &component,
+        &worker_id,
+        None,
+        "replay_revision",
+        data_value!(),
+    )
+    .await?;
     assert_eq!(source_value.into_typed::<u32>()?, 0);
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
     assert_eq!(
@@ -1947,7 +2117,7 @@ async fn snapshot_assisted_replay_mismatch_fails_once_and_preserves_source(
         .component_dep(&context.default_environment_id, agent_update_v1)
         .store()
         .await?;
-    let agent_id = agent_id!("SnapshotUpdateTest");
+    let agent_id = agent_key!("SnapshotUpdateTest");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
@@ -2039,7 +2209,7 @@ async fn assert_snapshot_assisted_suffix_failure(
         .component_dep(&context.default_environment_id, agent_update_v1)
         .store()
         .await?;
-    let agent_id = agent_id!("SnapshotUpdateTest");
+    let agent_id = agent_key!("SnapshotUpdateTest");
     let worker_id = executor
         .start_agent_with(
             &component.id,
@@ -2065,12 +2235,26 @@ async fn assert_snapshot_assisted_suffix_failure(
         .write(&executor, &component, &agent_id, "/tail.txt")
         .await?;
 
-    let (function, input, expected_cause) = match failure {
-        SnapshotAssistedSuffixFailure::HostCallDivergence => {
-            ("suffix_host_value", data_value!(), "unexpected oplog entry")
-        }
-        SnapshotAssistedSuffixFailure::Trap => ("suffix_trap", data_value!(), "component trapped"),
-        SnapshotAssistedSuffixFailure::Exit => ("suffix_exit", data_value!(), "exit"),
+    // An exit is a lifecycle failure, not a failure of the target code.
+    let (function, input, expected_cause, expected_class) = match failure {
+        SnapshotAssistedSuffixFailure::HostCallDivergence => (
+            "suffix_host_value",
+            data_value!(),
+            "unexpected oplog entry",
+            UpdateFailureClass::Divergence,
+        ),
+        SnapshotAssistedSuffixFailure::Trap => (
+            "suffix_trap",
+            data_value!(),
+            "component trapped",
+            UpdateFailureClass::TargetTrap,
+        ),
+        SnapshotAssistedSuffixFailure::Exit => (
+            "suffix_exit",
+            data_value!(),
+            "exit",
+            UpdateFailureClass::Interrupted,
+        ),
     };
     let source_result = executor
         .invoke_and_await_agent(&component, &agent_id, function, input)
@@ -2109,6 +2293,17 @@ async fn assert_snapshot_assisted_suffix_failure(
         details.contains(expected_cause),
         "unexpected assisted failure: {details}"
     );
+    assert_eq!(failed.failure_class, expected_class, "{details}");
+    // The target code decides the divergence of an update replay, not the snapshot load.
+    assert_eq!(
+        failed
+            .divergence
+            .as_ref()
+            .and_then(|divergence| divergence.replay_start.clone()),
+        None,
+        "{details}"
+    );
+    assert!(!details.contains("replay started"), "{details}");
     assert_eq!(
         failed
             .snapshot_assisted_details
@@ -2138,7 +2333,7 @@ async fn assert_snapshot_assisted_suffix_failure(
         .assert_files(
             &executor,
             &component,
-            &agent_id,
+            &crate::agent::keyed_agent_id(component.environment_id, &agent_id),
             &["/before.txt", "/before-2.txt", "/tail.txt"],
         )
         .await?;
@@ -2240,7 +2435,7 @@ async fn snapshot_assisted_schema_rejection_fails_once_and_allows_later_update(
         .component_dep(&context.default_environment_id, agent_update_v1)
         .store()
         .await?;
-    let agent_id = agent_id!("SnapshotUpdateTest");
+    let agent_id = agent_key!("SnapshotUpdateTest");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
@@ -2308,7 +2503,7 @@ async fn snapshot_assisted_payload_download_failure_retries_the_same_record(
         .component_dep(&context.default_environment_id, agent_update_v1)
         .store()
         .await?;
-    let agent_id = agent_id!("ExternalSnapshotUpdateTest");
+    let agent_id = agent_key!("ExternalSnapshotUpdateTest");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
@@ -2322,7 +2517,7 @@ async fn snapshot_assisted_payload_download_failure_retries_the_same_record(
         .await?;
     let snapshot_index =
         wait_for_snapshot_after(&executor, &worker_id, OplogIndex::INITIAL).await?;
-    executor.fail_snapshot_download_once(&worker_id, snapshot_index);
+    executor.fail_snapshot_download_once(&worker_id.agent_id, snapshot_index);
 
     let updated_component = executor
         .update_component(&component.id, "it_agent_update_v2_release")
@@ -2374,7 +2569,7 @@ async fn snapshot_assisted_missing_payload_fails_the_update_once(
         .component_dep(&context.default_environment_id, agent_update_v1)
         .store()
         .await?;
-    let agent_id = agent_id!("ExternalSnapshotUpdateTest");
+    let agent_id = agent_key!("ExternalSnapshotUpdateTest");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
@@ -2388,7 +2583,7 @@ async fn snapshot_assisted_missing_payload_fails_the_update_once(
         .await?;
     let snapshot_index =
         wait_for_snapshot_after(&executor, &worker_id, OplogIndex::INITIAL).await?;
-    executor.lose_snapshot_payload(&worker_id, snapshot_index);
+    executor.lose_snapshot_payload(&worker_id.agent_id, snapshot_index);
 
     let updated_component = executor
         .update_component(&component.id, "it_agent_update_v2_release")
@@ -2463,7 +2658,7 @@ async fn automatic_and_manual_update_contracts_remain_distinct(
         .component_dep(&strict_context.default_environment_id, agent_update_v1)
         .store()
         .await?;
-    let agent_id = agent_id!("SnapshotUpdateTest");
+    let agent_id = agent_key!("SnapshotUpdateTest");
     let strict_worker = strict
         .start_agent(&strict_component.id, agent_id.clone())
         .await?;
@@ -2556,6 +2751,246 @@ async fn automatic_and_manual_update_contracts_remain_distinct(
 
 #[test]
 #[timeout("120s")]
+async fn queued_methods_validate_against_the_selected_update_revision(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    use golem_common::model::caller::Caller;
+    use golem_common::model::invocation_context::InvocationContextStack;
+    use golem_common::model::{AgentInvocation, InvocationId};
+    use golem_common::schema::SchemaValue;
+    use golem_worker_executor::worker::ResultOrSubscription;
+
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let mut http_server = TestHttpServer::start().await;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_update_v1)
+        .store()
+        .await?;
+    let agent_id = agent_key!("SnapshotUpdateTest");
+    let worker_id = executor
+        .start_agent_with(
+            &component.id,
+            agent_id.clone(),
+            HashMap::from([("PORT".to_string(), http_server.port().to_string())]),
+            Vec::new(),
+        )
+        .await?;
+    assert_eq!(
+        executor
+            .invoke_and_await_agent(&component, &agent_id, "revision_one_only", data_value!())
+            .await?
+            .into_typed::<u32>()?,
+        1
+    );
+    let target = executor
+        .update_component(&component.id, "it_agent_update_v2_release")
+        .await?;
+    let mut control = http_server.f1_control(2117).await;
+    let executor_clone = executor.clone();
+    let component_clone = component.clone();
+    let agent_clone = agent_id.clone();
+    let held = spawn(async move {
+        executor_clone
+            .invoke_and_await_agent(
+                &component_clone,
+                &agent_clone,
+                "blocking_stable",
+                data_value!(2117u64),
+            )
+            .await
+    });
+    control.await_reached().await;
+    executor
+        .manual_update_worker(&worker_id, target.revision, false)
+        .await?;
+    let pending = wait_for_update_counts(&executor, &worker_id, (1, 0, 0)).await?;
+    assert_eq!(pending.component_revision, component.revision);
+
+    let invocation = |method_name: &str| AgentInvocation::AgentMethod {
+        idempotency_key: InvocationId(uuid::Uuid::new_v4()),
+        method_name: method_name.to_string(),
+        allow_streams: false,
+        input: SchemaValue::Record { fields: vec![] }.try_into().unwrap(),
+        invocation_context: InvocationContextStack::fresh(),
+        caller: Caller::anonymous(),
+        scope_card: None,
+    };
+    let removed = invocation("revision_one_only");
+    let added = invocation("revision_two_only");
+    let worker = executor.active_agent(&worker_id).await.unwrap().primary();
+    for request in [&removed, &added] {
+        assert!(matches!(
+            worker.clone().invoke(request.clone()).await?,
+            ResultOrSubscription::Pending(_)
+        ));
+    }
+    // Both observations use revision one's read-only policy while the update is
+    // pending. Revision two makes the method mutating, so neither caller may
+    // borrow the other key's execution result.
+    let mut reads = [
+        Box::pin(
+            worker
+                .clone()
+                .invoke_and_await(invocation("revision_cache_probe")),
+        ),
+        Box::pin(
+            worker
+                .clone()
+                .invoke_and_await(invocation("revision_cache_probe")),
+        ),
+    ];
+    for read in &mut reads {
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), read)
+                .await
+                .is_err(),
+            "a cache miss cannot complete while the gate is held"
+        );
+    }
+    assert!(!held.is_finished());
+    control.resume();
+    assert_eq!(held.await??.into_typed::<u32>()?, 100);
+
+    assert!(matches!(
+        worker.clone().invoke_and_await(removed).await,
+        Err(WorkerExecutorError::InvalidRequest { details })
+            if details.contains("revision_one_only") && details.contains("not found")
+    ));
+    let output = worker.clone().invoke_and_await(added).await?;
+    assert_eq!(output.component_revision, Some(target.revision));
+    assert!(matches!(
+        output.result,
+        golem_common::model::AgentInvocationResult::AgentMethod {
+            output: SchemaValue::U32(2)
+        }
+    ));
+    let mut values = Vec::new();
+    for read in reads {
+        let output = read.await?;
+        assert_eq!(output.component_revision, Some(target.revision));
+        let golem_common::model::AgentInvocationResult::AgentMethod {
+            output: SchemaValue::U32(value),
+        } = output.result
+        else {
+            panic!("expected the selected revision's counter result");
+        };
+        values.push(value);
+    }
+    values.sort();
+    assert_eq!(values, vec![101, 102]);
+    assert_eq!(
+        executor
+            .invoke_and_await_agent(&component, &agent_id, "accumulated_value", data_value!())
+            .await?
+            .into_typed::<u32>()?,
+        102
+    );
+    http_server.abort();
+    Ok(())
+}
+
+/// A repeated trigger with an accepted key is answered by the retained invocation, even after an
+/// update removed its method.
+#[test]
+#[timeout("120s")]
+async fn repeated_trigger_after_an_update_keeps_the_retained_invocation(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    use golem_api_grpc::proto::golem::worker::{
+        AgentInvocationMode, InvocationFreshnessDisposition, InvocationStart,
+    };
+    use golem_common::model::{IdempotencyKey, InvocationRequestKey};
+
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let http_server = TestHttpServer::start().await;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_update_v1)
+        .store()
+        .await?;
+    let agent_id = agent_key!("SnapshotUpdateTest");
+    let worker_id = executor
+        .start_agent_with(
+            &component.id,
+            agent_id.clone(),
+            HashMap::from([("PORT".to_string(), http_server.port().to_string())]),
+            Vec::new(),
+        )
+        .await?;
+    let key = IdempotencyKey::fresh();
+    let (_, input) = data_value!().into_parts();
+    let trigger = |method_name: &str| -> anyhow::Result<InvocationStart> {
+        Ok(InvocationStart {
+            target: Some(crate::agent::id_target(&worker_id)),
+            component_id: Some(component.id.into()),
+            method_name: Some(method_name.to_string()),
+            input: Some(input.clone().try_into().map_err(anyhow::Error::msg)?),
+            mode: AgentInvocationMode::Schedule as i32,
+            idempotency_key: Some(key.clone().into()),
+            component_owner_account_id: Some(component.account_id.into()),
+            environment_id: Some(component.environment_id.into()),
+            auth_ctx: Some(executor.auth_ctx().into()),
+            caller: Some(golem_worker_executor_test_utils::callers::anonymous().into()),
+            freshness_disposition: InvocationFreshnessDisposition::MayExist as i32,
+            request_key: Some(
+                InvocationRequestKey::external(executor.idempotency_scope(), Some(&key)).into(),
+            ),
+            ..Default::default()
+        })
+    };
+    let starts = |entries: &[golem_common::model::oplog::PublicOplogEntryWithIndex]| {
+        entries
+            .iter()
+            .filter(|entry| {
+                matches!(&entry.entry,
+                    PublicOplogEntry::AgentInvocationStarted(start)
+                        if matches!(&start.invocation,
+                            PublicAgentInvocation::AgentMethodInvocation(call)
+                                if call.method_name == "revision_one_only"))
+            })
+            .count()
+    };
+
+    executor
+        .invoke_agent_session(trigger("revision_one_only")?)
+        .await?;
+    // Invocations run in order, so this read returns after the trigger finished.
+    executor
+        .invoke_and_await_agent(&component, &agent_id, "accumulated_value", data_value!())
+        .await?;
+    // Revision two cannot replay the removed method, so the update restores a snapshot.
+    let target = executor
+        .update_component(&component.id, "it_agent_update_v2_release")
+        .await?;
+    executor
+        .manual_update_worker(&worker_id, target.revision, false)
+        .await?;
+    executor
+        .wait_for_component_revision(&worker_id, target.revision, Duration::from_secs(30))
+        .await?;
+
+    executor
+        .invoke_agent_session(trigger("revision_one_only")?)
+        .await?;
+    assert_eq!(
+        starts(&executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?),
+        1,
+        "the repeated trigger must not execute the method again"
+    );
+
+    http_server.abort();
+    Ok(())
+}
+
+#[test]
+#[timeout("120s")]
 async fn snapshot_assisted_restart_before_attempt_and_later_update_modes_succeed(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
@@ -2605,7 +3040,7 @@ async fn restart_before_attempt_and_later_update_modes_succeed(
         .component_dep(&context.default_environment_id, agent_update_v1)
         .store()
         .await?;
-    let agent_id = agent_id!("SnapshotUpdateTest");
+    let agent_id = agent_key!("SnapshotUpdateTest");
     let mut http_server = TestHttpServer::start().await;
     let worker_id = executor
         .start_agent_with(
@@ -2670,8 +3105,17 @@ async fn restart_before_attempt_and_later_update_modes_succeed(
     let assisted = executor
         .update_component(&component.id, "it_agent_update_v2_release")
         .await?;
-    executor
-        .auto_update_worker(&worker_id, assisted.revision, true)
+    // The strategy entry of this update is written after the restart: it must still name the
+    // requester of the admission.
+    let assisted_requester = callers::account(AccountId::new());
+    let assisted_attempt = executor
+        .update_worker_as_caller(
+            &worker_id,
+            AgentUpdateMode::Automatic,
+            assisted.revision,
+            true,
+            assisted_requester.clone(),
+        )
         .await?;
     let pending = wait_for_update_counts(&executor, &worker_id, (1, 0, 0)).await?;
     assert_eq!(pending.component_revision, component.revision);
@@ -2716,8 +3160,15 @@ async fn restart_before_attempt_and_later_update_modes_succeed(
     let manual = executor
         .update_component(&component.id, "it_agent_update_v2_release")
         .await?;
-    executor
-        .manual_update_worker(&worker_id, manual.revision, false)
+    let manual_requester = callers::account(AccountId::new());
+    let manual_attempt = executor
+        .update_worker_as_caller(
+            &worker_id,
+            AgentUpdateMode::Manual,
+            manual.revision,
+            false,
+            manual_requester.clone(),
+        )
         .await?;
     executor
         .wait_for_component_revision(&worker_id, manual.revision, Duration::from_secs(30))
@@ -2748,11 +3199,16 @@ async fn restart_before_attempt_and_later_update_modes_succeed(
         update_counts(&executor.get_worker_metadata(&worker_id).await?),
         (0, 4, 0)
     );
+    // The admission and the strategy entry of the first update, and the queued manual update
+    // and its `PendingUpdate`, each name their own requester.
+    let requesters = update_requesters(&executor, &worker_id).await?;
+    assert_requested_by(&requesters, assisted_attempt, &assisted_requester, 2);
+    assert_requested_by(&requesters, manual_attempt, &manual_requester, 2);
     files
         .assert_files(
             &executor,
             &component,
-            &agent_id,
+            &crate::agent::keyed_agent_id(component.environment_id, &agent_id),
             &["/before.txt", "/before-2.txt", "/tail.txt"],
         )
         .await?;
@@ -2779,7 +3235,7 @@ async fn queued_automatic_targets_select_strategy_when_each_reaches_queue_head(
         .component_dep(&context.default_environment_id, agent_update_v1)
         .store()
         .await?;
-    let agent_id = agent_id!("SnapshotUpdateTest");
+    let agent_id = agent_key!("SnapshotUpdateTest");
     let mut http_server = TestHttpServer::start().await;
     let worker_id = executor
         .start_agent_with(
@@ -2829,11 +3285,27 @@ async fn queued_automatic_targets_select_strategy_when_each_reaches_queue_head(
     let revision_three = executor
         .update_component(&component.id, "it_agent_update_v2_release")
         .await?;
-    executor
-        .auto_update_worker(&worker_id, revision_two.revision, true)
+    // Two accounts each queue one update. The executor writes the strategy entry of each when it
+    // reaches the head of the queue, with the requester of that update's own admission.
+    let first_requester = callers::account(AccountId::new());
+    let second_requester = callers::account(AccountId::new());
+    let first_attempt = executor
+        .update_worker_as_caller(
+            &worker_id,
+            AgentUpdateMode::Automatic,
+            revision_two.revision,
+            true,
+            first_requester.clone(),
+        )
         .await?;
-    executor
-        .auto_update_worker(&worker_id, revision_three.revision, true)
+    let second_attempt = executor
+        .update_worker_as_caller(
+            &worker_id,
+            AgentUpdateMode::Automatic,
+            revision_three.revision,
+            true,
+            second_requester.clone(),
+        )
         .await?;
 
     let pending = wait_for_update_counts(&executor, &worker_id, (2, 0, 0)).await?;
@@ -2874,6 +3346,9 @@ async fn queued_automatic_targets_select_strategy_when_each_reaches_queue_head(
             .collect::<HashSet<_>>(),
         pending_attempts,
     );
+    let requesters = update_requesters(&executor, &worker_id).await?;
+    assert_requested_by(&requesters, first_attempt, &first_requester, 2);
+    assert_requested_by(&requesters, second_attempt, &second_requester, 2);
     http_server.abort();
     Ok(())
 }
@@ -2934,7 +3409,7 @@ async fn revert_retries_retained_successful_and_failed_requests(
             .component_dep(&context.default_environment_id, agent_update_v1)
             .store()
             .await?;
-        let agent_id = agent_id!("SnapshotUpdateTest");
+        let agent_id = agent_key!("SnapshotUpdateTest");
         let worker_id = executor
             .start_agent(&component.id, agent_id.clone())
             .await?;
@@ -3077,7 +3552,7 @@ async fn revert_retries_retained_successful_and_failed_requests(
             .assert_files(
                 &executor,
                 &component,
-                &agent_id,
+                &crate::agent::keyed_agent_id(component.environment_id, &agent_id),
                 &["/before.txt", "/tail.txt"],
             )
             .await?;
@@ -3095,12 +3570,12 @@ async fn manual_update_with_periodic_snapshot(
     executor: &TestWorkerExecutor,
     context: &TestContext,
     agent_update_v1: &PrecompiledComponent,
-) -> anyhow::Result<(ComponentDto, AgentId, OplogIndex)> {
+) -> anyhow::Result<(ComponentDto, OwnedAgentId, OplogIndex)> {
     let component = executor
         .component_dep(&context.default_environment_id, agent_update_v1)
         .store()
         .await?;
-    let agent_id = agent_id!("SnapshotUpdateTest");
+    let agent_id = agent_key!("SnapshotUpdateTest");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
@@ -3170,6 +3645,171 @@ async fn manual_update_with_periodic_snapshot(
 
 #[test]
 #[timeout("120s")]
+async fn snapshot_only_recovery_reconciles_memory_before_subsequent_growth(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    with_snapshot_store(|store| async move {
+        let files = AgentFiles::Snapshotted(store);
+        let context = TestContext::new(last_unique_id);
+        let executor = files
+            .start(
+                deps,
+                &context,
+                SnapshotPolicy::EveryNInvocation { count: 1 },
+            )
+            .await?;
+        let component = executor
+            .component_dep(&context.default_environment_id, agent_update_v1)
+            .store()
+            .await?;
+        let agent_id = agent_key!("SnapshotUpdateTest");
+        let worker_id = executor
+            .start_agent(&component.id, agent_id.clone())
+            .await?;
+
+        // The file survives in the filesystem snapshot, but its transient input allocation does
+        // not belong to the application snapshot. Recovery must replace this larger requirement.
+        executor
+            .invoke_and_await_agent(
+                &component,
+                &agent_id,
+                "write_file",
+                data_value!("/large-input".to_string(), "a".repeat(8 * 1024 * 1024)),
+            )
+            .await?;
+        let write_start = last_start_of(&executor, &worker_id, "write_file").await?;
+        let snapshot_index = wait_for_snapshot_after(&executor, &worker_id, write_start).await?;
+        let before = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+        assert!(
+            before
+                .iter()
+                .all(|entry| entry.oplog_index <= snapshot_index
+                    || !matches!(entry.entry, PublicOplogEntry::AgentInvocationStarted(_)))
+        );
+        let saved = executor
+            .get_worker_metadata(&worker_id)
+            .await?
+            .total_linear_memory_size;
+        assert!(saved >= 8 * 1024 * 1024);
+        drop(executor);
+
+        // Disable new snapshots so that the second restart exercises the ordinary replay suffix.
+        let executor = files
+            .start(deps, &context, SnapshotPolicy::Disabled)
+            .await?;
+        let mut events = executor.capture_output(&worker_id).await?;
+        let restored = executor
+            .invoke_and_await_agent(
+                &component,
+                &agent_id,
+                "loaded_snapshot_revision",
+                data_value!(),
+            )
+            .await?;
+        assert_eq!(restored.into_typed::<u32>()?, 1);
+        assert_snapshot_recovery_loaded(&mut events).await;
+        let fresh_start = last_start_of(&executor, &worker_id, "loaded_snapshot_revision").await?;
+        let recovered = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+        let baseline = recovered
+            .iter()
+            .filter(|entry| entry.oplog_index > snapshot_index && entry.oplog_index < fresh_start)
+            .rev()
+            .find_map(|entry| match &entry.entry {
+                PublicOplogEntry::MemorySizeReconciled(params) => Some(params.bytes),
+                _ => None,
+            })
+            .expect("snapshot reconstruction must persist its allocation before fresh work starts");
+        assert!(
+            baseline > 0 && baseline < saved,
+            "baseline={baseline}, saved={saved}"
+        );
+        assert_eq!(
+            executor
+                .get_worker_metadata(&worker_id)
+                .await?
+                .total_linear_memory_size,
+            baseline
+        );
+
+        executor
+            .invoke_and_await_agent(
+                &component,
+                &agent_id,
+                "write_file",
+                data_value!("/large-input".to_string(), "b".repeat(16 * 1024 * 1024)),
+            )
+            .await?;
+        let grown = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+        let growth: u64 = grown
+            .iter()
+            .filter(|entry| entry.oplog_index > fresh_start)
+            .filter_map(|entry| match &entry.entry {
+                PublicOplogEntry::GrowMemory(params) => Some(params.delta),
+                _ => None,
+            })
+            .sum();
+        assert!(
+            growth > 0,
+            "fresh allocation must record growth after the snapshot baseline"
+        );
+        assert_eq!(
+            executor
+                .get_worker_metadata(&worker_id)
+                .await?
+                .total_linear_memory_size,
+            baseline + growth
+        );
+        drop(executor);
+
+        let executor = files
+            .start(deps, &context, SnapshotPolicy::Disabled)
+            .await?;
+        let mut events = executor.capture_output(&worker_id).await?;
+        let restored = executor
+            .invoke_and_await_agent(
+                &component,
+                &agent_id,
+                "loaded_snapshot_revision",
+                data_value!(),
+            )
+            .await?;
+        assert_eq!(restored.into_typed::<u32>()?, 1);
+        assert_snapshot_recovery_loaded(&mut events).await;
+        let replayed = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+        let replayed_growth: u64 = replayed
+            .iter()
+            .filter(|entry| entry.oplog_index > fresh_start)
+            .filter_map(|entry| match &entry.entry {
+                PublicOplogEntry::GrowMemory(params) => Some(params.delta),
+                _ => None,
+            })
+            .sum();
+        assert_eq!(
+            replayed_growth, growth,
+            "replay must not record additive growth for old work"
+        );
+        let file = executor
+            .invoke_and_await_agent(
+                &component,
+                &agent_id,
+                "read_file",
+                data_value!("/large-input".to_string()),
+            )
+            .await?;
+        assert_eq!(
+            file.into_typed::<Option<String>>()?,
+            Some("b".repeat(16 * 1024 * 1024))
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[test]
+#[timeout("120s")]
 async fn manual_periodic_snapshot_valid_tail_recovers(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
@@ -3181,7 +3821,7 @@ async fn manual_periodic_snapshot_valid_tail_recovers(
     let executor = start_with_snapshot_policy(deps, &context, policy.clone()).await?;
     let (component, worker_id, snapshot_index) =
         manual_update_with_periodic_snapshot(&executor, &context, agent_update_v1).await?;
-    let agent_id = agent_id!("SnapshotUpdateTest");
+    let agent_id = agent_key!("SnapshotUpdateTest");
     let tail = executor
         .invoke_and_await_agent(&component, &agent_id, "revision_two_only", data_value!())
         .await?;
@@ -3230,7 +3870,7 @@ async fn manual_periodic_snapshot_result_divergence_uses_manual_baseline(
     let executor = start_with_snapshot_policy(deps, &context, policy.clone()).await?;
     let (component, worker_id, snapshot_index) =
         manual_update_with_periodic_snapshot(&executor, &context, agent_update_v1).await?;
-    let agent_id = agent_id!("SnapshotUpdateTest");
+    let agent_id = agent_key!("SnapshotUpdateTest");
     let tail = executor
         .invoke_and_await_agent(
             &component,
@@ -3321,11 +3961,11 @@ async fn assert_manual_periodic_snapshot_rejection(
         start_customized(deps, &context, None, None, None, None, Some(config.clone())).await?;
     let (component, worker_id, rejected_index) =
         manual_update_with_periodic_snapshot(&executor, &context, agent_update_v1).await?;
-    let agent_id = agent_id!("SnapshotUpdateTest");
+    let agent_id = agent_key!("SnapshotUpdateTest");
     executor
-        .return_empty_snapshot_payload(&worker_id, rejected_index)
+        .return_empty_snapshot_payload(&worker_id.agent_id, rejected_index)
         .await?;
-    let owned = OwnedAgentId::new(context.default_environment_id, &worker_id);
+    let owned = OwnedAgentId::new(context.default_environment_id, &worker_id.agent_id);
     tokio::time::timeout(Duration::from_secs(10), async {
         while !executor.stop_worker_if_idle(&owned).await? {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -3369,7 +4009,7 @@ async fn assert_manual_periodic_snapshot_rejection(
             }
         })
         .await??;
-        let owned = OwnedAgentId::new(context.default_environment_id, &worker_id);
+        let owned = OwnedAgentId::new(context.default_environment_id, &worker_id.agent_id);
         tokio::time::timeout(Duration::from_secs(10), async {
             while !executor.stop_worker_if_idle(&owned).await? {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -3479,12 +4119,12 @@ async fn manual_periodic_snapshot_failed_manual_baseline_returns_error_without_l
         .unwrap()
         .oplog_index;
     executor
-        .return_empty_snapshot_payload(&worker_id, periodic_index)
+        .return_empty_snapshot_payload(&worker_id.agent_id, periodic_index)
         .await?;
     executor
-        .return_empty_snapshot_payload(&worker_id, manual_index)
+        .return_empty_snapshot_payload(&worker_id.agent_id, manual_index)
         .await?;
-    let owned = OwnedAgentId::new(context.default_environment_id, &worker_id);
+    let owned = OwnedAgentId::new(context.default_environment_id, &worker_id.agent_id);
     tokio::time::timeout(Duration::from_secs(10), async {
         while !executor.stop_worker_if_idle(&owned).await? {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -3494,7 +4134,7 @@ async fn manual_periodic_snapshot_failed_manual_baseline_returns_error_without_l
     .await??;
 
     let mut events = executor.capture_output(&worker_id).await?;
-    let agent_id = agent_id!("SnapshotUpdateTest");
+    let agent_id = agent_key!("SnapshotUpdateTest");
     let invocation =
         executor.invoke_and_await_agent(&component, &agent_id, "revision_two_only", data_value!());
     tokio::pin!(invocation);
@@ -3557,11 +4197,11 @@ async fn manual_periodic_snapshot_temporary_download_failure_is_retryable_on_cac
         .unwrap()
         .oplog_index;
     executor
-        .return_empty_snapshot_payload(&worker_id, manual_index)
+        .return_empty_snapshot_payload(&worker_id.agent_id, manual_index)
         .await?;
-    executor.fail_snapshot_download_once(&worker_id, periodic_index);
+    executor.fail_snapshot_download_once(&worker_id.agent_id, periodic_index);
 
-    let owned = OwnedAgentId::new(context.default_environment_id, &worker_id);
+    let owned = OwnedAgentId::new(context.default_environment_id, &worker_id.agent_id);
     tokio::time::timeout(Duration::from_secs(10), async {
         while !executor.stop_worker_if_idle(&owned).await? {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -3570,7 +4210,7 @@ async fn manual_periodic_snapshot_temporary_download_failure_is_retryable_on_cac
     })
     .await??;
 
-    let agent_id = agent_id!("SnapshotUpdateTest");
+    let agent_id = agent_key!("SnapshotUpdateTest");
     let mut events = executor.capture_output(&worker_id).await?;
     let first = executor
         .invoke_and_await_agent(&component, &agent_id, "revision_two_only", data_value!())
@@ -3689,7 +4329,7 @@ async fn assert_promoted_automatic_snapshot_load_failure_retries_required_baseli
         .component_dep(&context.default_environment_id, agent_update_v1)
         .store()
         .await?;
-    let agent_id = agent_id!("SnapshotUpdateTest");
+    let agent_id = agent_key!("SnapshotUpdateTest");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
@@ -3742,7 +4382,7 @@ async fn assert_promoted_automatic_snapshot_load_failure_retries_required_baseli
     })
     .await??;
 
-    let owned = OwnedAgentId::new(context.default_environment_id, &worker_id);
+    let owned = OwnedAgentId::new(context.default_environment_id, &worker_id.agent_id);
     tokio::time::timeout(Duration::from_secs(10), async {
         while !executor.stop_worker_if_idle(&owned).await? {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -3754,11 +4394,11 @@ async fn assert_promoted_automatic_snapshot_load_failure_retries_required_baseli
     let expected_error = match failure {
         AutomaticSnapshotLoadFailure::InvalidEntry => {
             // Context initialization reads the snapshot boundary once before recovery loads it.
-            executor.return_non_snapshot_after_oplog_reads(&worker_id, snapshot_index, 1);
+            executor.return_non_snapshot_after_oplog_reads(&worker_id.agent_id, snapshot_index, 1);
             "Expected Snapshot entry"
         }
         AutomaticSnapshotLoadFailure::PayloadDownload => {
-            executor.fail_snapshot_download_once(&worker_id, snapshot_index);
+            executor.fail_snapshot_download_once(&worker_id.agent_id, snapshot_index);
             "Failed to download snapshot payload"
         }
     };
@@ -3840,7 +4480,7 @@ async fn automatic_update_does_not_fallback_after_selected_snapshot_is_rejected(
         .component_dep(&context.default_environment_id, agent_update_v1)
         .store()
         .await?;
-    let agent_id = agent_id!("SnapshotUpdateTest");
+    let agent_id = agent_key!("SnapshotUpdateTest");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
@@ -3946,7 +4586,7 @@ async fn failing_auto_update_on_idle(
         .component_dep(&context.default_environment_id, agent_update_v1)
         .store()
         .await?;
-    let agent_id = agent_id!("UpdateTest");
+    let agent_id = agent_key!("UpdateTest");
     let worker_id = executor
         .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
         .await?;
@@ -4006,7 +4646,7 @@ async fn auto_update_on_idle_with_non_diverging_history(
         .component_dep(&context.default_environment_id, agent_update_v1)
         .store()
         .await?;
-    let agent_id = agent_id!("UpdateTest");
+    let agent_id = agent_key!("UpdateTest");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
@@ -4072,7 +4712,7 @@ async fn failing_auto_update_on_running(
         .component_dep(&context.default_environment_id, agent_update_v1)
         .store()
         .await?;
-    let agent_id = agent_id!("UpdateTest");
+    let agent_id = agent_key!("UpdateTest");
     let worker_id = executor
         .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
         .await?;
@@ -4160,7 +4800,7 @@ async fn manual_update_on_idle(
         .component_dep(&context.default_environment_id, agent_update_v2)
         .store()
         .await?;
-    let agent_id = agent_id!("UpdateTest");
+    let agent_id = agent_key!("UpdateTest");
     let worker_id = executor
         .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
         .await?;
@@ -4183,8 +4823,17 @@ async fn manual_update_on_idle(
         .invoke_and_await_agent(&component, &agent_id, "f2", data_value!())
         .await?;
 
-    executor
-        .manual_update_worker(&worker_id, updated_component.revision, false)
+    // An account requests the update: the queued manual update and its `PendingUpdate` both
+    // record it.
+    let requester = callers::account(AccountId::new());
+    let attempt = executor
+        .update_worker_as_caller(
+            &worker_id,
+            AgentUpdateMode::Manual,
+            updated_component.revision,
+            false,
+            requester.clone(),
+        )
         .await?;
 
     let after_update = executor
@@ -4192,6 +4841,7 @@ async fn manual_update_on_idle(
         .await?;
 
     let metadata = executor.get_worker_metadata(&worker_id).await?;
+    let requesters = update_requesters(&executor, &worker_id).await?;
 
     executor.check_oplog_is_queryable(&worker_id).await?;
 
@@ -4205,6 +4855,7 @@ async fn manual_update_on_idle(
     assert_eq!(before_update, after_update);
     assert_eq!(metadata.component_revision, updated_component.revision);
     assert_eq!(update_counts(&metadata), (0, 1, 0));
+    assert_requested_by(&requesters, attempt, &requester, 2);
 
     Ok(())
 }
@@ -4235,7 +4886,7 @@ async fn a_stop_racing_a_manual_update_never_deadlocks(
         .component_dep(&context.default_environment_id, agent_update_v2)
         .store()
         .await?;
-    let agent_id = agent_id!("UpdateTest");
+    let agent_id = agent_key!("UpdateTest");
     let worker_id = executor
         .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
         .await?;
@@ -4252,7 +4903,9 @@ async fn a_stop_racing_a_manual_update_never_deadlocks(
 
     // The loop is held inside its enqueue of the update, under the worker lifecycle lock, and
     // the interrupt is issued while it waits there.
-    let mut gate = executor.gate_next_pending_update_enqueue(&worker_id).await;
+    let mut gate = executor
+        .gate_next_pending_update_enqueue(&worker_id.agent_id)
+        .await;
     let update = {
         let executor = executor.clone();
         let worker_id = worker_id.clone();
@@ -4336,7 +4989,7 @@ async fn manual_update_on_idle_without_save_snapshot(
         .component_dep(&context.default_environment_id, agent_update_v1)
         .store()
         .await?;
-    let agent_id = agent_id!("UpdateTest");
+    let agent_id = agent_key!("UpdateTest");
     let worker_id = executor
         .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
         .await?;
@@ -4355,8 +5008,17 @@ async fn manual_update_on_idle_without_save_snapshot(
         .invoke_and_await_agent(&component, &agent_id, "f1", data_value!(0u64))
         .await?;
 
-    executor
-        .manual_update_worker(&worker_id, updated_component.revision, false)
+    // The save fails, so no `PendingUpdate` exists: the queued manual update alone records the
+    // requester.
+    let requester = callers::account(AccountId::new());
+    let attempt = executor
+        .update_worker_as_caller(
+            &worker_id,
+            AgentUpdateMode::Manual,
+            updated_component.revision,
+            false,
+            requester.clone(),
+        )
         .await?;
 
     let result = executor
@@ -4364,6 +5026,7 @@ async fn manual_update_on_idle_without_save_snapshot(
         .await?;
 
     let metadata = executor.get_worker_metadata(&worker_id).await?;
+    let requesters = update_requesters(&executor, &worker_id).await?;
 
     executor.check_oplog_is_queryable(&worker_id).await?;
 
@@ -4373,10 +5036,12 @@ async fn manual_update_on_idle_without_save_snapshot(
     // Explanation: We are trying to update v1 to v3 using snapshots, but v1 does not
     // export a save function, so the update attempt fails and the worker continues running
     // the original version which we can invoke.
-    // f3 returns args.len() + env_vars.len(); agents get an extra GOLEM_AGENT_ID env var
-    assert_eq!(result.into_typed::<u64>()?, 6);
+    // f3 returns args.len() + env_vars.len(): no args, PORT, and the GOLEM_AGENT_ID,
+    // GOLEM_AGENT_KEY, GOLEM_AGENT_TYPE and GOLEM_COMPONENT_REVISION that Golem sets
+    assert_eq!(result.into_typed::<u64>()?, 5);
     assert_eq!(metadata.component_revision, ComponentRevision::INITIAL);
     assert_eq!(update_counts(&metadata), (0, 0, 1));
+    assert_requested_by(&requesters, attempt, &requester, 1);
 
     Ok(())
 }
@@ -4400,7 +5065,7 @@ async fn auto_update_on_running_followed_by_manual(
         .component_dep(&context.default_environment_id, agent_update_v1)
         .store()
         .await?;
-    let agent_id = agent_id!("UpdateTest");
+    let agent_id = agent_key!("UpdateTest");
     let worker_id = executor
         .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
         .await?;
@@ -4499,7 +5164,7 @@ async fn manual_update_on_idle_with_failing_load(
         .component_dep(&context.default_environment_id, agent_update_v2)
         .store()
         .await?;
-    let agent_id = agent_id!("UpdateTest");
+    let agent_id = agent_key!("UpdateTest");
     let worker_id = executor
         .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
         .await?;
@@ -4535,11 +5200,222 @@ async fn manual_update_on_idle_with_failing_load(
 
     // Explanation: We try to update v2 to v4, but v4's load function always fails. So
     // the component must stay on v2, on which we can invoke f3.
-    // f3 returns args.len() + env_vars.len(); agents get an extra GOLEM_AGENT_ID env var
-    assert_eq!(result.into_typed::<u64>()?, 6);
+    // f3 returns args.len() + env_vars.len(): no args, PORT, and the GOLEM_AGENT_ID,
+    // GOLEM_AGENT_KEY, GOLEM_AGENT_TYPE and GOLEM_COMPONENT_REVISION that Golem sets
+    assert_eq!(result.into_typed::<u64>()?, 5);
     assert_eq!(metadata.component_revision, ComponentRevision::INITIAL);
     assert_eq!(update_counts(&metadata), (0, 0, 1));
 
+    Ok(())
+}
+
+/// Starts a resident `SaveFaultAgent` whose save hook asks a local server whether to fail: the
+/// server answers with `faults` in order and "ok" after them. Gives the agent, a new revision of
+/// its component to update to, and the count of saves that asked the server.
+async fn start_save_fault_agent(
+    deps: &WorkerExecutorTestDependencies,
+    context: &TestContext,
+    constructor_parameter_echo: &PrecompiledComponent,
+    faults: &'static [&'static str],
+) -> anyhow::Result<SaveFaultAgent> {
+    let saves = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await?;
+    let port = listener.local_addr()?.port();
+    let fault_server = spawn({
+        let saves = saves.clone();
+        async move {
+            let route = Router::new().route(
+                "/save-fault",
+                axum::routing::get(move || {
+                    let save = saves.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    async move { faults.get(save).copied().unwrap_or("ok") }
+                }),
+            );
+            axum::serve(listener, route).await.unwrap();
+        }
+    });
+
+    let executor = start_with_overrides(
+        deps,
+        context,
+        TestExecutorOverrides {
+            configure: Some(Arc::new(|config| {
+                config.memory.system_memory_override = Some(256 * 1024 * 1024);
+                config.memory.worker_memory_ratio = 1.0;
+                config.memory.component_size_coefficient = 0.0;
+            })),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, constructor_parameter_echo)
+        .store()
+        .await?;
+    let agent_id = agent_key!("SaveFaultAgent", "resident");
+    let worker_id = executor
+        .start_agent(&component.id, agent_id.clone())
+        .await?;
+    executor
+        .invoke_and_await_agent(
+            &component,
+            &agent_id,
+            "setFaultPort",
+            data_value!(port as f64),
+        )
+        .await?;
+    for _ in 0..2 {
+        executor
+            .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
+            .await?;
+    }
+    let target = executor
+        .update_component(&component.id, "golem_it_constructor_parameter_echo")
+        .await?;
+    Ok(SaveFaultAgent {
+        executor,
+        component,
+        agent_id,
+        worker_id,
+        target_revision: target.revision,
+        saves,
+        fault_server,
+    })
+}
+
+struct SaveFaultAgent {
+    executor: TestWorkerExecutor,
+    component: ComponentDto,
+    agent_id: ParsedAgentKey,
+    worker_id: OwnedAgentId,
+    target_revision: ComponentRevision,
+    saves: Arc<std::sync::atomic::AtomicUsize>,
+    fault_server: JoinHandle<()>,
+}
+
+impl SaveFaultAgent {
+    /// Requests a manual update, waits until it fails, and gives the details of the failure.
+    async fn failed_update(&self) -> anyhow::Result<String> {
+        self.executor
+            .manual_update_worker(&self.worker_id, self.target_revision, false)
+            .await?;
+        let failed = wait_for_update_counts(&self.executor, &self.worker_id, (0, 0, 1)).await?;
+        Ok(failed
+            .updates
+            .iter()
+            .find_map(|record| match record {
+                UpdateRecord::FailedUpdate(update) => update.details.clone(),
+                _ => None,
+            })
+            .unwrap_or_default())
+    }
+
+    /// Requests the manual update again at once and checks that it succeeds with the second save.
+    async fn retried_update_succeeds(&self) -> anyhow::Result<()> {
+        self.executor
+            .manual_update_worker(&self.worker_id, self.target_revision, false)
+            .await?;
+        let settled = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let metadata = self.executor.get_worker_metadata(&self.worker_id).await?;
+                let (pending, successful, failed) = update_counts(&metadata);
+                if pending == 0 && successful + failed == 2 {
+                    break anyhow::Ok(metadata);
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await??;
+        let failures: Vec<_> = settled
+            .updates
+            .iter()
+            .filter_map(|record| match record {
+                UpdateRecord::FailedUpdate(update) => update.details.clone(),
+                _ => None,
+            })
+            .collect();
+        let saves = self.saves.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            update_counts(&settled),
+            (0, 1, 1),
+            "{failures:?}, saves: {saves}"
+        );
+        assert_eq!(settled.component_revision, self.target_revision);
+        assert_eq!(saves, 2);
+
+        let count = self
+            .executor
+            .invoke_and_await_agent(&self.component, &self.agent_id, "get", data_value!())
+            .await?;
+        assert_eq!(count.into_typed::<f64>()?, 2.0);
+        self.executor
+            .check_oplog_is_queryable(&self.worker_id)
+            .await?;
+        self.fault_server.abort();
+        Ok(())
+    }
+}
+
+/// A save hook that runs out of memory fails the manual update. A second manual update requested
+/// right after it, with no invocation, interrupt or eviction in between, takes its snapshot and
+/// succeeds: the agent restarts with new memory permits, so the save does not run on the instance
+/// that trapped.
+#[test]
+#[tracing::instrument]
+#[timeout("2m")]
+async fn a_manual_update_after_a_save_hook_ran_out_of_memory_succeeds(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("constructor_parameter_echo")] constructor_parameter_echo: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let agent =
+        start_save_fault_agent(deps, &context, constructor_parameter_echo, &["oom"]).await?;
+    assert_eq!(
+        agent.failed_update().await?,
+        "failed to get a snapshot for manual update: Out of memory"
+    );
+    agent.retried_update_succeeds().await
+}
+
+/// A save hook that throws traps the guest (the SDK turns the uncaught error into a panic), and
+/// it throws on every save: a restart would not heal it. So the agent keeps its instance after the
+/// failed update, and a second update requested right after it fails without running the hook
+/// again, as before the out-of-memory restart. The server counts each save that reached the hook.
+#[test]
+#[tracing::instrument]
+#[timeout("2m")]
+async fn a_manual_update_whose_save_hook_threw_keeps_the_instance(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("constructor_parameter_echo")] constructor_parameter_echo: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let agent = start_save_fault_agent(
+        deps,
+        &context,
+        constructor_parameter_echo,
+        &["throw", "throw"],
+    )
+    .await?;
+    let failure = agent.failed_update().await?;
+    assert!(
+        failure.starts_with("failed to get a snapshot for manual update: ")
+            && failure.contains("save fault"),
+        "{failure}"
+    );
+
+    agent
+        .executor
+        .manual_update_worker(&agent.worker_id, agent.target_revision, false)
+        .await?;
+    let settled = wait_for_update_counts(&agent.executor, &agent.worker_id, (0, 0, 2)).await?;
+    let saves = agent.saves.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(saves, 1, "{:?}", settled.updates);
+    assert_ne!(settled.component_revision, agent.target_revision);
+    agent.fault_server.abort();
     Ok(())
 }
 
@@ -4633,31 +5509,32 @@ impl KeyValueService for SnapshotLoadKeyValueService {
 }
 
 /// The update agent of a manual update test, on revision 2 with `f1` called once, so its state is
-/// 150. The env of the agent steers the load of the target revision 3 (`LOAD_SNAPSHOT`).
-async fn manual_update_agent_with_load(
+/// 150. The env variable `snapshot_env` of the agent steers the save of revision 2
+/// (`SAVE_SNAPSHOT`) or the load of the target revision 3 (`LOAD_SNAPSHOT`).
+async fn manual_update_agent_with_snapshot_env(
     executor: &TestWorkerExecutor,
     context: &TestContext,
     agent_update_v2: &PrecompiledComponent,
     http_server: &TestHttpServer,
-    load: &str,
+    snapshot_env: (&str, &str),
 ) -> anyhow::Result<(
     ComponentDto,
-    golem_common::model::agent::ParsedAgentId,
-    AgentId,
+    golem_common::model::agent::ParsedAgentKey,
+    OwnedAgentId,
     ComponentDto,
 )> {
     let component = executor
         .component_dep(&context.default_environment_id, agent_update_v2)
         .store()
         .await?;
-    let agent_id = agent_id!("UpdateTest");
+    let agent_id = agent_key!("UpdateTest");
     let worker_id = executor
         .start_agent_with(
             &component.id,
             agent_id.clone(),
             HashMap::from([
                 ("PORT".to_string(), http_server.port().to_string()),
-                ("LOAD_SNAPSHOT".to_string(), load.to_string()),
+                (snapshot_env.0.to_string(), snapshot_env.1.to_string()),
             ]),
             Vec::new(),
         )
@@ -4703,19 +5580,19 @@ async fn an_interrupted_snapshot_load_keeps_a_manual_update_pending_and_the_next
     )
     .await?;
     let http_server = TestHttpServer::start().await;
-    let (component, agent_id, worker_id, target) = manual_update_agent_with_load(
+    let (component, agent_id, worker_id, target) = manual_update_agent_with_snapshot_env(
         &executor,
         &context,
         agent_update_v2,
         &http_server,
-        "read-key",
+        ("LOAD_SNAPSHOT", "read-key"),
     )
     .await?;
     let before_update = executor
         .invoke_and_await_agent(&component, &agent_id, "f2", data_value!())
         .await?;
 
-    let owned_agent_id = OwnedAgentId::new(context.default_environment_id, &worker_id);
+    let owned_agent_id = OwnedAgentId::new(context.default_environment_id, &worker_id.agent_id);
     let snapshot_key = before_update.clone().into_typed::<u64>()?.to_string();
     executor
         .manual_update_worker(&worker_id, target.revision, false)
@@ -4726,8 +5603,8 @@ async fn an_interrupted_snapshot_load_keeps_a_manual_update_pending_and_the_next
     );
     executor
         .interrupt_loaded_worker(
-            &worker_id,
-            golem_service_base::error::worker_executor::InterruptKind::Interrupt(
+            &worker_id.agent_id,
+            golem_common::model::InterruptKind::Interrupt(
                 golem_common::model::Timestamp::now_utc(),
             ),
         )
@@ -4790,9 +5667,14 @@ async fn a_guest_exit_during_the_snapshot_load_fails_a_manual_update_and_keeps_t
     let context = TestContext::new(last_unique_id);
     let executor = start(deps, &context).await?;
     let http_server = TestHttpServer::start().await;
-    let (component, agent_id, worker_id, target) =
-        manual_update_agent_with_load(&executor, &context, agent_update_v2, &http_server, "exit")
-            .await?;
+    let (component, agent_id, worker_id, target) = manual_update_agent_with_snapshot_env(
+        &executor,
+        &context,
+        agent_update_v2,
+        &http_server,
+        ("LOAD_SNAPSHOT", "exit"),
+    )
+    .await?;
 
     executor
         .manual_update_worker(&worker_id, target.revision, false)
@@ -4806,22 +5688,74 @@ async fn a_guest_exit_during_the_snapshot_load_fails_a_manual_update_and_keeps_t
     executor.check_oplog_is_queryable(&worker_id).await?;
     http_server.abort();
 
-    let details = failed
+    let (details, class) = failed
         .updates
         .iter()
         .find_map(|record| match record {
-            UpdateRecord::FailedUpdate(update) => update.details.clone(),
+            UpdateRecord::FailedUpdate(update) => Some((
+                update.details.clone().unwrap_or_default(),
+                update.failure_class,
+            )),
             _ => None,
         })
-        .unwrap_or_default();
+        .expect("the exit must record a failed update");
     assert_eq!(
         details,
         "Manual update failed to load snapshot: the agent exited during the snapshot load"
     );
+    assert_eq!(class, UpdateFailureClass::Interrupted);
     assert_eq!(state, 150);
     assert_eq!(metadata.component_revision, component.revision);
     assert_eq!(metadata.status, AgentStatus::Idle);
     assert_eq!(update_counts(&metadata), (0, 0, 1));
+    Ok(())
+}
+
+/// A guest exit during the snapshot save of a manual update is a lifecycle event: the update fails
+/// with the class `Interrupted`, and the agent stays on its source revision.
+#[test]
+#[timeout("120s")]
+async fn a_guest_exit_during_the_snapshot_save_fails_a_manual_update_as_interrupted(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_update_v2")] agent_update_v2: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let http_server = TestHttpServer::start().await;
+    let (component, _agent_id, worker_id, target) = manual_update_agent_with_snapshot_env(
+        &executor,
+        &context,
+        agent_update_v2,
+        &http_server,
+        ("SAVE_SNAPSHOT", "exit"),
+    )
+    .await?;
+
+    executor
+        .manual_update_worker(&worker_id, target.revision, false)
+        .await?;
+    let failed = wait_for_update_counts(&executor, &worker_id, (0, 0, 1)).await?;
+    http_server.abort();
+
+    let (details, class) = failed
+        .updates
+        .iter()
+        .find_map(|record| match record {
+            UpdateRecord::FailedUpdate(update) => Some((
+                update.details.clone().unwrap_or_default(),
+                update.failure_class,
+            )),
+            _ => None,
+        })
+        .expect("the exit must record a failed update");
+    assert_eq!(
+        details,
+        "failed to get a snapshot for manual update: it called exit"
+    );
+    assert_eq!(class, UpdateFailureClass::Interrupted);
+    assert_eq!(failed.component_revision, component.revision);
     Ok(())
 }
 
@@ -4844,7 +5778,7 @@ async fn manual_update_on_idle_using_v11(
         .component_dep(&context.default_environment_id, agent_update_v2)
         .store()
         .await?;
-    let agent_id = agent_id!("UpdateTest");
+    let agent_id = agent_key!("UpdateTest");
     let worker_id = executor
         .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
         .await?;
@@ -4912,7 +5846,7 @@ async fn manual_update_on_idle_using_golem_rust_sdk(
         .component_dep(&context.default_environment_id, agent_update_v2)
         .store()
         .await?;
-    let agent_id = agent_id!("UpdateTest");
+    let agent_id = agent_key!("UpdateTest");
     let worker_id = executor
         .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
         .await?;
@@ -4976,7 +5910,7 @@ async fn auto_update_on_idle_to_non_existing(
         .component_dep(&context.default_environment_id, agent_update_v1)
         .store()
         .await?;
-    let agent_id = agent_id!("UpdateTest");
+    let agent_id = agent_key!("UpdateTest");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
@@ -5401,7 +6335,7 @@ async fn target_get_regression(
         .component_dep(&context.default_environment_id, agent_update_v1)
         .store()
         .await?;
-    let agent_id = agent_id!("SnapshotUpdateTest");
+    let agent_id = agent_key!("SnapshotUpdateTest");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
@@ -5516,7 +6450,7 @@ async fn restart_target_get_retries_update_without_resume(
         deps,
         agent_update_v1,
         Some(WorkerExecutorError::Interrupted {
-            kind: golem_service_base::error::worker_executor::InterruptKind::Restart,
+            kind: golem_common::model::InterruptKind::Restart,
         }),
     )
     .await
@@ -5565,7 +6499,7 @@ async fn refused_shared_target_readmits_the_next_queued_target(
         .component_dep(&context.default_environment_id, agent_update_v1)
         .store()
         .await?;
-    let agent_id = agent_id!("SnapshotUpdateTest");
+    let agent_id = agent_key!("SnapshotUpdateTest");
     let mut http_server = TestHttpServer::start().await;
     let worker_id = executor
         .start_agent_with(
@@ -5692,7 +6626,7 @@ async fn an_unavailable_component_service_delays_the_update_and_fails_nothing(
         .component_dep(&context.default_environment_id, agent_update_v1)
         .store()
         .await?;
-    let agent_id = agent_id!("UpdateTest");
+    let agent_id = agent_key!("UpdateTest");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
@@ -5779,7 +6713,7 @@ async fn a_failure_at_the_update_point_fails_the_update_once_and_keeps_the_sourc
         .component_dep(&context.default_environment_id, agent_update_v1)
         .store()
         .await?;
-    let agent_id = agent_id!("SnapshotUpdateTest");
+    let agent_id = agent_key!("SnapshotUpdateTest");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
@@ -5866,7 +6800,7 @@ async fn an_unavailable_component_service_at_a_host_call_update_point_retries_an
         .component_dep(&context.default_environment_id, agent_update_v1)
         .store()
         .await?;
-    let agent_id = agent_id!("UpdateTest");
+    let agent_id = agent_key!("UpdateTest");
     let worker_id = executor
         .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
         .await?;
@@ -5977,7 +6911,7 @@ async fn a_transient_initial_file_download_at_a_host_call_update_point_retries_a
         .component_dep(&context.default_environment_id, agent_update_v1)
         .store()
         .await?;
-    let agent_id = agent_id!("UpdateTest");
+    let agent_id = agent_key!("UpdateTest");
     let worker_id = executor
         .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
         .await?;
@@ -6117,12 +7051,12 @@ async fn cold_initial_file_starts_wait_for_an_outage_but_fail_for_a_refusal(
             )
             .store()
             .await?;
-        let id = agent_id!("RevisionEnvAgent");
+        let id = agent_key!("RevisionEnvAgent");
         let worker = executor.start_agent(&component.id, id.clone()).await?;
         executor
             .invoke_and_await_agent(&component, &id, "get_revision_from_env_var", data_value!())
             .await?;
-        let owned = OwnedAgentId::new(context.default_environment_id, &worker);
+        let owned = OwnedAgentId::new(context.default_environment_id, &worker.agent_id);
         tokio::time::timeout(Duration::from_secs(10), async {
             while !executor.stop_worker_if_idle(&owned).await? {
                 tokio::task::yield_now().await;
@@ -6253,7 +7187,7 @@ async fn refusing_initial_files_of_both_revisions_fails_the_update_then_the_sour
         .with_files("UpdateTest", std::slice::from_ref(&source_file))
         .store()
         .await?;
-    let id = agent_id!("UpdateTest");
+    let id = agent_key!("UpdateTest");
     let worker = executor
         .start_agent_with(&component.id, id.clone(), env, Vec::new())
         .await?;
@@ -6352,7 +7286,7 @@ async fn a_manual_update_whose_target_initial_file_does_not_load_fails_only_the_
             .component_dep(&context.default_environment_id, agent_update_v2)
             .store()
             .await?;
-        let agent_id = agent_id!("UpdateTest");
+        let agent_id = agent_key!("UpdateTest");
         let worker_id = executor
             .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
             .await?;
@@ -6454,11 +7388,8 @@ async fn a_start_with_an_initial_file_under_another_declared_file_fails_once_and
         .with_files("RevisionEnvAgent", &nested_initial_files()?)
         .store()
         .await?;
-    let id = agent_id!("RevisionEnvAgent");
-    let worker = AgentId {
-        component_id: component.id,
-        agent_id: id.to_string(),
-    };
+    let id = agent_key!("RevisionEnvAgent");
+    let worker = crate::agent::keyed_agent_id(component.environment_id, &id);
 
     let error = tokio::time::timeout(
         Duration::from_secs(20),
@@ -6503,7 +7434,7 @@ async fn an_update_to_an_initial_file_under_another_declared_file_fails_only_the
         .component_dep(&context.default_environment_id, agent_update_v1)
         .store()
         .await?;
-    let id = agent_id!("RevisionEnvAgent");
+    let id = agent_key!("RevisionEnvAgent");
     let worker = executor.start_agent(&component.id, id.clone()).await?;
     let before = executor
         .invoke_and_await_agent(&component, &id, "get_revision_from_env_var", data_value!())
@@ -6878,7 +7809,7 @@ async fn update_component_revision_environment_variable(
         .component_dep(&context.default_environment_id, agent_update_v1)
         .store()
         .await?;
-    let agent_id = agent_id!("RevisionEnvAgent");
+    let agent_id = agent_key!("RevisionEnvAgent");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
@@ -6922,19 +7853,22 @@ async fn update_component_revision_environment_variable(
 
     // agent created on the new version sees correct component version
     {
-        let agent_id_2 = phantom_agent_id!("RevisionEnvAgent", uuid::Uuid::new_v4());
-        let _worker2 = executor
-            .start_agent(&component.id, agent_id_2.clone())
-            .await?;
+        let worker2 = crate::agent::create_unkeyed_agent(
+            &executor,
+            &component,
+            &agent_key!("RevisionEnvAgent"),
+        )
+        .await?;
 
-        let result = executor
-            .invoke_and_await_agent(
-                &component,
-                &agent_id_2,
-                "get_revision_from_env_var",
-                data_value!(),
-            )
-            .await?;
+        let result = crate::agent::invoke_and_await_agent_by_id(
+            &executor,
+            &component,
+            &worker2,
+            None,
+            "get_revision_from_env_var",
+            data_value!(),
+        )
+        .await?;
 
         assert_eq!(result.into_typed::<String>()?, "1");
     }
@@ -6983,7 +7917,7 @@ async fn auto_update_with_disable_wakeup_keeps_worker_interrupted(
         .component_dep(&context.default_environment_id, agent_update_v1)
         .store()
         .await?;
-    let agent_id = agent_id!("UpdateTest");
+    let agent_id = agent_key!("UpdateTest");
     let worker_id = executor
         .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
         .await?;
@@ -7076,7 +8010,7 @@ async fn agent_can_be_invoked_after_manual_snapshot_update_and_restart(
         .store()
         .await?;
 
-    let agent_id = agent_id!("UpdateTest");
+    let agent_id = agent_key!("UpdateTest");
 
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
@@ -7152,7 +8086,7 @@ async fn assert_manual_snapshot_load_failure_fails_the_start_and_keeps_the_basel
         .component_dep(&context.default_environment_id, agent_update_v1)
         .store()
         .await?;
-    let agent_id = agent_id!("ExternalSnapshotUpdateTest");
+    let agent_id = agent_key!("ExternalSnapshotUpdateTest");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
@@ -7207,11 +8141,11 @@ async fn assert_manual_snapshot_load_failure_fails_the_start_and_keeps_the_basel
         ManualSnapshotLoadFailure::InvalidEntry => {
             // The start reads the update entry for its filesystem baseline, and context
             // initialization reads the snapshot boundary, before recovery loads it.
-            executor.return_non_snapshot_after_oplog_reads(&worker_id, snapshot_index, 2);
+            executor.return_non_snapshot_after_oplog_reads(&worker_id.agent_id, snapshot_index, 2);
             "Expected Snapshot entry"
         }
         ManualSnapshotLoadFailure::PayloadDownload => {
-            executor.fail_next_oplog_download(&worker_id);
+            executor.fail_next_oplog_download(&worker_id.agent_id);
             "Failed to download snapshot payload"
         }
     };
@@ -7246,7 +8180,17 @@ async fn assert_manual_snapshot_load_failure_fails_the_start_and_keeps_the_basel
     );
 
     let (_, listed) = executor
-        .get_workers_metadata(&component.id, None, ScanCursor::default(), 100, true)
+        .get_workers_metadata(
+            &component.environment_id,
+            failed_metadata
+                .agent_type_name
+                .as_ref()
+                .expect("a component agent has an agent type"),
+            None,
+            ScanCursor::default(),
+            100,
+            true,
+        )
         .await?;
     let listed = listed
         .iter()
@@ -7381,7 +8325,7 @@ async fn manual_update_on_idle_twice(
         .component_dep(&context.default_environment_id, agent_update_v1)
         .store()
         .await?;
-    let agent_id = agent_id!("SnapshotUpdateTest");
+    let agent_id = agent_key!("SnapshotUpdateTest");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
@@ -7468,7 +8412,7 @@ async fn manual_update_on_idle_to_earlier_component(
         .component_dep(&context.default_environment_id, agent_update_v1)
         .store()
         .await?;
-    let agent_id = agent_id!("SnapshotUpdateTest");
+    let agent_id = agent_key!("SnapshotUpdateTest");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
@@ -7560,7 +8504,7 @@ async fn auto_update_on_idle_after_manual_update(
         .component_dep(&context.default_environment_id, agent_counters)
         .store()
         .await?;
-    let counter_id = agent_id!("SnapshotCounter", "auto-after-manual");
+    let counter_id = agent_key!("SnapshotCounter", "auto-after-manual");
     let worker_id = executor
         .start_agent(&component.id, counter_id.clone())
         .await?;
@@ -7607,6 +8551,1232 @@ async fn auto_update_on_idle_after_manual_update(
     Ok(())
 }
 
+/// The `u64` answer of `method` of the `SnapshotCounter` agent `agent_id`.
+async fn snapshot_counter_u64(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    agent_id: &golem_common::model::agent::ParsedAgentKey,
+    method: &str,
+) -> anyhow::Result<u64> {
+    executor
+        .invoke_and_await_agent(component, agent_id, method, data_value!())
+        .await?
+        .into_typed::<u64>()
+}
+
+/// The `u32` answer of `method` of the `SnapshotCounter` agent `agent_id`.
+async fn snapshot_counter_u32(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    agent_id: &golem_common::model::agent::ParsedAgentKey,
+    method: &str,
+) -> anyhow::Result<u32> {
+    executor
+        .invoke_and_await_agent(component, agent_id, method, data_value!())
+        .await?
+        .into_typed::<u32>()
+}
+
+/// The function names of the durable calls whose `Start` entries are in `range` of `oplog`.
+fn starts_in(
+    oplog: &[golem_common::model::oplog::PublicOplogEntryWithIndex],
+    range: std::ops::RangeInclusive<OplogIndex>,
+) -> Vec<String> {
+    oplog
+        .iter()
+        .filter(|entry| range.contains(&entry.oplog_index))
+        .filter_map(|entry| match &entry.entry {
+            PublicOplogEntry::Start(params) => Some(params.function_name.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The index of the first entry of `oplog` that `matches` accepts.
+fn first_index_of(
+    oplog: &[golem_common::model::oplog::PublicOplogEntryWithIndex],
+    matches: impl Fn(&PublicOplogEntry) -> bool,
+) -> OplogIndex {
+    oplog
+        .iter()
+        .find(|entry| matches(&entry.entry))
+        .expect("the oplog has the entry")
+        .oplog_index
+}
+
+/// The durable calls of the core initializer of agent-counters, in the order the constructors
+/// make them. The core initializer runs every constructor of the component. The first agent
+/// registration draws the keys of `RandomState`, and the memory-growth constructor reads the
+/// environment; the standard library keeps both, so the initializer witness reads only the clock.
+const INITIALIZER_CALLS: [&str; 3] = [
+    "random::insecure_seed::insecure_seed",
+    "cli::environment::get-environment",
+    "monotonic_clock::now",
+];
+
+/// The last durable call of the core initializer of agent-counters.
+const LAST_INITIALIZER_CALL: &str = INITIALIZER_CALLS[INITIALIZER_CALLS.len() - 1];
+
+/// A snapshot-based update to a target whose core initializer makes durable calls, the
+/// environment read among them. The update appends the calls of the target's initializer after
+/// its `PendingUpdate` entry and names them in the bootstrap range of its `SuccessfulUpdate`
+/// entry; a restart replays them from that range and reproduces the state that the initializer
+/// derived from them.
+#[test]
+#[timeout("120s")]
+#[tracing::instrument]
+async fn a_snapshot_based_update_runs_a_target_initializer_that_makes_durable_calls(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_counters)
+        .store()
+        .await?;
+    let agent_id = agent_key!("SnapshotCounter", "initializer-calls");
+    let worker_id = executor
+        .start_agent(&component.id, agent_id.clone())
+        .await?;
+    executor
+        .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
+        .await?;
+
+    let target = executor
+        .update_component(&component.id, "it_agent_counters_v2_release")
+        .await?;
+    executor
+        .manual_update_worker(&worker_id, target.revision, false)
+        .await?;
+    executor
+        .wait_for_component_revision(&worker_id, target.revision, Duration::from_secs(30))
+        .await?;
+    let version =
+        snapshot_counter_u32(&executor, &component, &agent_id, "component_version").await?;
+    let count = snapshot_counter_u32(&executor, &component, &agent_id, "increment").await?;
+    let environment_size = snapshot_counter_u32(
+        &executor,
+        &component,
+        &agent_id,
+        "initializer_environment_size",
+    )
+    .await?;
+    let seed_hash =
+        snapshot_counter_u64(&executor, &component, &agent_id, "initializer_seed_hash").await?;
+    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    let metadata = executor.get_worker_metadata(&worker_id).await?;
+    executor.check_oplog_is_queryable(&worker_id).await?;
+    drop(executor);
+
+    let executor = start(deps, &context).await?;
+    let seed_hash_after_restart =
+        snapshot_counter_u64(&executor, &component, &agent_id, "initializer_seed_hash").await?;
+    let count_after_restart = snapshot_counter_u32(&executor, &component, &agent_id, "get").await?;
+    executor.check_oplog_is_queryable(&worker_id).await?;
+    drop(executor);
+
+    let pending_update = first_index_of(&oplog, |entry| {
+        matches!(entry, PublicOplogEntry::PendingUpdate(_))
+    });
+    let (successful_update, bootstrap) = oplog
+        .iter()
+        .find_map(|entry| match &entry.entry {
+            PublicOplogEntry::SuccessfulUpdate(params) => {
+                Some((entry.oplog_index, params.bootstrap.clone()))
+            }
+            _ => None,
+        })
+        .expect("the update succeeded");
+    let bootstrap = bootstrap.expect("the target initializer made durable calls");
+    assert!(
+        pending_update < bootstrap.start && bootstrap.end < successful_update,
+        "the bootstrap range {bootstrap} lies between the update entries {pending_update} and {successful_update}"
+    );
+    assert_eq!(
+        starts_in(&oplog, bootstrap.start..=bootstrap.end),
+        INITIALIZER_CALLS
+    );
+    assert_eq!(version, 2);
+    assert_eq!(count, 2);
+    assert!(environment_size > 0);
+    assert_eq!(update_counts(&metadata), (0, 1, 0));
+    assert_eq!(seed_hash_after_restart, seed_hash);
+    assert_eq!(count_after_restart, 2);
+
+    Ok(())
+}
+
+/// A restart after a snapshot-based update and before the first invocation on the target
+/// recovers from the promoted baseline, and every later recovery reproduces the state that the
+/// target's core initializer derived.
+#[test]
+#[timeout("120s")]
+#[tracing::instrument]
+async fn a_restart_right_after_a_snapshot_based_update_recovers_the_target_initializer_state(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_counters)
+        .store()
+        .await?;
+    let agent_id = agent_key!("SnapshotCounter", "restart-after-update");
+    let worker_id = executor
+        .start_agent(&component.id, agent_id.clone())
+        .await?;
+    executor
+        .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
+        .await?;
+    let target = executor
+        .update_component(&component.id, "it_agent_counters_v2_release")
+        .await?;
+    executor
+        .manual_update_worker(&worker_id, target.revision, false)
+        .await?;
+    executor
+        .wait_for_component_revision(&worker_id, target.revision, Duration::from_secs(30))
+        .await?;
+    drop(executor);
+
+    let executor = start(deps, &context).await?;
+    let version =
+        snapshot_counter_u32(&executor, &component, &agent_id, "component_version").await?;
+    let count = snapshot_counter_u32(&executor, &component, &agent_id, "get").await?;
+    let seed_hash =
+        snapshot_counter_u64(&executor, &component, &agent_id, "initializer_seed_hash").await?;
+    drop(executor);
+
+    let executor = start(deps, &context).await?;
+    let seed_hash_after_second_restart =
+        snapshot_counter_u64(&executor, &component, &agent_id, "initializer_seed_hash").await?;
+    let metadata = executor.get_worker_metadata(&worker_id).await?;
+    executor.check_oplog_is_queryable(&worker_id).await?;
+    drop(executor);
+
+    assert_eq!(version, 2);
+    assert_eq!(count, 1);
+    assert_eq!(seed_hash_after_second_restart, seed_hash);
+    assert_eq!(update_counts(&metadata), (0, 1, 0));
+
+    Ok(())
+}
+
+/// A periodic snapshot that the generation of a snapshot-based update takes names the bootstrap
+/// range of the target's core initializer, so a recovery loads that snapshot rather than the
+/// baseline of the update, and reproduces the initializer state of the update.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_periodic_snapshot_after_a_snapshot_based_update_recovers_from_that_snapshot(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let policy = SnapshotPolicy::EveryNInvocation { count: 2 };
+    let executor = start_with_snapshot_policy(deps, &context, policy.clone()).await?;
+
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_counters)
+        .store()
+        .await?;
+    let agent_id = agent_key!("SnapshotCounter", "periodic-after-manual");
+    let worker_id = executor
+        .start_agent(&component.id, agent_id.clone())
+        .await?;
+    executor
+        .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
+        .await?;
+
+    let target = executor
+        .update_component(&component.id, "it_agent_counters_v2_release")
+        .await?;
+    executor
+        .manual_update_worker(&worker_id, target.revision, false)
+        .await?;
+    executor
+        .wait_for_component_revision(&worker_id, target.revision, Duration::from_secs(30))
+        .await?;
+    let seed_hash =
+        snapshot_counter_u64(&executor, &component, &agent_id, "initializer_seed_hash").await?;
+    for _ in 0..4 {
+        executor
+            .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
+            .await?;
+    }
+    let successful_update = first_index_of(
+        &executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?,
+        |entry| matches!(entry, PublicOplogEntry::SuccessfulUpdate(_)),
+    );
+    wait_for_snapshot_after(&executor, &worker_id, successful_update).await?;
+    drop(executor);
+
+    let executor = start_with_snapshot_policy(deps, &context, policy).await?;
+    let last_snapshot = executor
+        .get_oplog(&worker_id, OplogIndex::INITIAL)
+        .await?
+        .iter()
+        .rfind(|entry| matches!(entry.entry, PublicOplogEntry::Snapshot(_)))
+        .expect("the generation of the update took a periodic snapshot")
+        .oplog_index;
+    let mut events = executor.capture_output(&worker_id).await?;
+    let count = snapshot_counter_u32(&executor, &component, &agent_id, "get").await?;
+    let recovery = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(event) = events.recv().await {
+            match AgentEvent::try_from(event) {
+                Ok(AgentEvent::SnapshotRecoverySucceeded { snapshot_index, .. }) => {
+                    return Ok(snapshot_index);
+                }
+                Ok(AgentEvent::SnapshotRecoveryFailed {
+                    snapshot_index,
+                    error,
+                    ..
+                }) => return Err(format!("{snapshot_index}: {error}")),
+                _ => {}
+            }
+        }
+        Err("the event stream ended".to_string())
+    })
+    .await?;
+    let seed_hash_after_restart =
+        snapshot_counter_u64(&executor, &component, &agent_id, "initializer_seed_hash").await?;
+    executor.check_oplog_is_queryable(&worker_id).await?;
+    drop(executor);
+
+    assert!(last_snapshot > successful_update);
+    assert_eq!(recovery, Ok(last_snapshot));
+    assert_eq!(count, 5);
+    assert_eq!(seed_hash_after_restart, seed_hash);
+
+    Ok(())
+}
+
+/// A snapshot-based update whose snapshot cannot be loaded fails after the target's core
+/// initializer appended its durable calls. The source replays its history without those calls,
+/// before and after a restart, and keeps the state that its own initializer derived.
+#[test]
+#[timeout("120s")]
+#[tracing::instrument]
+async fn a_failed_snapshot_based_update_keeps_the_source_and_its_initializer_state(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let outage = Arc::new(Outage::default());
+    let wrapper_outage = outage.clone();
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            wrap_component_service: Some(Arc::new(move |inner| {
+                Arc::new(FlakyComponentService {
+                    inner,
+                    outage: wrapper_outage.clone(),
+                })
+            })),
+            ..Default::default()
+        },
+    )
+    .await?;
+
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_counters)
+        .store()
+        .await?;
+    let agent_id = agent_key!("SnapshotCounter", "failed-update");
+    let worker_id = executor
+        .start_agent(&component.id, agent_id.clone())
+        .await?;
+    executor
+        .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
+        .await?;
+    let seed_hash =
+        snapshot_counter_u64(&executor, &component, &agent_id, "initializer_seed_hash").await?;
+
+    let target = executor
+        .update_component(&component.id, "it_agent_counters_v2_release")
+        .await?;
+    // The start of the update loads the target only after the update entry is committed. The
+    // entry then gives an empty snapshot, which the load of the update refuses after the
+    // target's core initializer ran.
+    let (fetch_entered, release_fetch) = outage.gate_component(target.revision);
+    executor
+        .manual_update_worker(&worker_id, target.revision, false)
+        .await?;
+    fetch_entered.await?;
+    let pending_update = first_index_of(
+        &executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?,
+        |entry| matches!(entry, PublicOplogEntry::PendingUpdate(_)),
+    );
+    executor
+        .return_empty_snapshot_payload(&worker_id.agent_id, pending_update)
+        .await?;
+    release_fetch.send(()).unwrap();
+    let failed = wait_for_update_counts(&executor, &worker_id, (0, 0, 1)).await?;
+    let version =
+        snapshot_counter_u32(&executor, &component, &agent_id, "component_version").await?;
+    let seed_hash_after_failure =
+        snapshot_counter_u64(&executor, &component, &agent_id, "initializer_seed_hash").await?;
+    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    executor.check_oplog_is_queryable(&worker_id).await?;
+    drop(executor);
+
+    let executor = start(deps, &context).await?;
+    let count_after_restart = snapshot_counter_u32(&executor, &component, &agent_id, "get").await?;
+    let seed_hash_after_restart =
+        snapshot_counter_u64(&executor, &component, &agent_id, "initializer_seed_hash").await?;
+    let version_after_restart =
+        snapshot_counter_u32(&executor, &component, &agent_id, "component_version").await?;
+    let metadata = executor.get_worker_metadata(&worker_id).await?;
+    executor.check_oplog_is_queryable(&worker_id).await?;
+    drop(executor);
+
+    let failed_update = first_index_of(&oplog, |entry| {
+        matches!(entry, PublicOplogEntry::FailedUpdate(_))
+    });
+    let details = failed
+        .updates
+        .iter()
+        .find_map(|record| match record {
+            UpdateRecord::FailedUpdate(update) => update.details.clone(),
+            _ => None,
+        })
+        .unwrap_or_default();
+    assert_eq!(
+        details,
+        "Manual update failed to load snapshot: Snapshot is empty"
+    );
+    assert_eq!(
+        starts_in(&oplog, pending_update.next()..=failed_update.previous()),
+        INITIALIZER_CALLS,
+        "the attempt recorded the durable calls of the target initializer"
+    );
+    assert_eq!(version, 1);
+    assert_eq!(seed_hash_after_failure, seed_hash);
+    assert_eq!(count_after_restart, 1);
+    assert_eq!(seed_hash_after_restart, seed_hash);
+    assert_eq!(version_after_restart, 1);
+    assert_eq!(metadata.component_revision, component.revision);
+    assert_eq!(update_counts(&metadata), (0, 0, 1));
+
+    Ok(())
+}
+
+/// An executor restart interrupts a snapshot-based update after the target's core initializer
+/// committed its durable calls and before the update succeeded. The next attempt replays those
+/// calls instead of recording new ones, and the bootstrap range of its `SuccessfulUpdate` entry
+/// names the calls of the interrupted attempt.
+#[test]
+#[timeout("120s")]
+#[tracing::instrument]
+async fn an_interrupted_snapshot_based_update_attempt_replays_its_initializer_calls_on_the_next_attempt(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_counters)
+        .store()
+        .await?;
+    let agent_id = agent_key!("SnapshotCounter", "interrupted-update");
+    let worker_id = executor
+        .start_agent(&component.id, agent_id.clone())
+        .await?;
+    executor
+        .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
+        .await?;
+
+    let target = executor
+        .update_component(&component.id, "it_agent_counters_v2_release")
+        .await?;
+    // Holds the first attempt at the End of the last durable call of the target initializer,
+    // after the gate committed the prefix and that End, and before the snapshot load.
+    let mut gate = executor.gate_next_call_end(&worker_id.agent_id, true).await;
+    executor
+        .manual_update_worker(&worker_id, target.revision, false)
+        .await?;
+    let last_call_start = loop {
+        tokio::time::timeout(Duration::from_secs(30), gate.entered()).await?;
+        let start = gate.start_index();
+        let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+        if oplog.iter().any(|entry| {
+            entry.oplog_index == start
+                && matches!(&entry.entry, PublicOplogEntry::Start(params)
+                    if params.function_name == LAST_INITIALIZER_CALL)
+        }) {
+            break start;
+        }
+        let next = executor.gate_next_call_end(&worker_id.agent_id, true).await;
+        drop(gate);
+        gate = next;
+    };
+    let first_attempt = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    gate.abort();
+    executor.shutdown_and_wait_for_invocation_loops().await?;
+    drop(gate);
+    drop(executor);
+
+    let executor = start(deps, &context).await?;
+    executor
+        .wait_for_component_revision(&worker_id, target.revision, Duration::from_secs(30))
+        .await?;
+    let version =
+        snapshot_counter_u32(&executor, &component, &agent_id, "component_version").await?;
+    let count = snapshot_counter_u32(&executor, &component, &agent_id, "get").await?;
+    let seed_hash =
+        snapshot_counter_u64(&executor, &component, &agent_id, "initializer_seed_hash").await?;
+    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    let metadata = executor.get_worker_metadata(&worker_id).await?;
+    executor.check_oplog_is_queryable(&worker_id).await?;
+    drop(executor);
+
+    let executor = start(deps, &context).await?;
+    let seed_hash_after_restart =
+        snapshot_counter_u64(&executor, &component, &agent_id, "initializer_seed_hash").await?;
+    executor.check_oplog_is_queryable(&worker_id).await?;
+    drop(executor);
+
+    let pending_update = first_index_of(&first_attempt, |entry| {
+        matches!(entry, PublicOplogEntry::PendingUpdate(_))
+    });
+    let first_attempt_tip = first_attempt
+        .last()
+        .expect("the oplog is not empty")
+        .oplog_index;
+    let last_call_end = first_index_of(&first_attempt, |entry| match entry {
+        PublicOplogEntry::End(params) => params.start_index == last_call_start,
+        _ => false,
+    });
+    let first_attempt_first_call_start = first_attempt
+        .iter()
+        .find(|entry| {
+            entry.oplog_index > pending_update
+                && matches!(&entry.entry, PublicOplogEntry::Start(params)
+                    if params.function_name == INITIALIZER_CALLS[0])
+        })
+        .expect("the first attempt made the first initializer call")
+        .oplog_index;
+    assert_eq!(
+        starts_in(&first_attempt, pending_update.next()..=first_attempt_tip),
+        INITIALIZER_CALLS,
+        "the first attempt committed the durable calls of the target initializer"
+    );
+    assert!(
+        !first_attempt.iter().any(|entry| matches!(
+            entry.entry,
+            PublicOplogEntry::SuccessfulUpdate(_) | PublicOplogEntry::FailedUpdate(_)
+        )),
+        "the first attempt was interrupted before its outcome"
+    );
+    assert!(pending_update < first_attempt_first_call_start);
+    assert_eq!(last_call_end, first_attempt_tip);
+
+    let (successful_update, bootstrap) = oplog
+        .iter()
+        .find_map(|entry| match &entry.entry {
+            PublicOplogEntry::SuccessfulUpdate(params) => {
+                Some((entry.oplog_index, params.bootstrap.clone()))
+            }
+            _ => None,
+        })
+        .expect("the update succeeded");
+    let bootstrap = bootstrap.expect("the target initializer made durable calls");
+    assert!(
+        !oplog
+            .iter()
+            .any(|entry| matches!(entry.entry, PublicOplogEntry::FailedUpdate(_))),
+        "no attempt of the update failed"
+    );
+    assert_eq!(
+        bootstrap.start, first_attempt_first_call_start,
+        "the bootstrap range starts at the first durable call of the interrupted attempt"
+    );
+    assert!(
+        last_call_end <= bootstrap.end && bootstrap.end < successful_update,
+        "the bootstrap range {bootstrap} covers every entry of the interrupted attempt up to {last_call_end}"
+    );
+    assert_eq!(
+        starts_in(&oplog, pending_update.next()..=successful_update.previous()),
+        INITIALIZER_CALLS,
+        "the next attempt replayed the calls of the interrupted attempt instead of recording new ones"
+    );
+    assert_eq!(
+        starts_in(&oplog, bootstrap.start..=bootstrap.end),
+        INITIALIZER_CALLS
+    );
+    assert_eq!(version, 2);
+    assert_eq!(count, 1);
+    assert_eq!(metadata.component_revision, target.revision);
+    assert_eq!(update_counts(&metadata), (0, 1, 0));
+    assert_eq!(seed_hash_after_restart, seed_hash);
+
+    Ok(())
+}
+
+/// The next attempt of an interrupted snapshot-based update finds a durable call after the first
+/// call of the target initializer that the initializer does not make. The replay of the bootstrap
+/// block diverges, which fails the manual update; the source replays its history without the
+/// attempt and keeps the state that its own initializer derived.
+#[test]
+#[timeout("120s")]
+#[tracing::instrument]
+async fn a_divergent_bootstrap_block_fails_the_snapshot_based_update(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_counters)
+        .store()
+        .await?;
+    let agent_id = agent_key!("SnapshotCounter", "divergent-update");
+    let worker_id = executor
+        .start_agent(&component.id, agent_id.clone())
+        .await?;
+    executor
+        .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
+        .await?;
+    let seed_hash =
+        snapshot_counter_u64(&executor, &component, &agent_id, "initializer_seed_hash").await?;
+
+    let target = executor
+        .update_component(&component.id, "it_agent_counters_v2_release")
+        .await?;
+    // Holds the first attempt at the End of the first durable call of the target initializer.
+    let mut gate = executor.gate_next_call_end(&worker_id.agent_id, true).await;
+    executor
+        .manual_update_worker(&worker_id, target.revision, false)
+        .await?;
+    let pending_update = loop {
+        tokio::time::timeout(Duration::from_secs(30), gate.entered()).await?;
+        let start = gate.start_index();
+        let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+        let pending_update = oplog
+            .iter()
+            .find(|entry| matches!(entry.entry, PublicOplogEntry::PendingUpdate(_)))
+            .map(|entry| entry.oplog_index);
+        if let Some(pending_update) = pending_update
+            && start > pending_update
+            && oplog.iter().any(|entry| {
+                entry.oplog_index == start
+                    && matches!(&entry.entry, PublicOplogEntry::Start(params)
+                        if params.function_name == INITIALIZER_CALLS[0])
+            })
+        {
+            break pending_update;
+        }
+        let next = executor.gate_next_call_end(&worker_id.agent_id, true).await;
+        drop(gate);
+        gate = next;
+    };
+    let foreign = executor
+        .add_and_commit_oplog_entry(
+            &worker_id.agent_id,
+            OplogEntry::Start {
+                timestamp: Timestamp::now_utc(),
+                parent_start_index: None,
+                function_name: HostFunctionName::WallClockNow,
+                invocation_id: None,
+                observational_owner: None,
+                request: None,
+                durable_function_type: DurableFunctionType::ReadLocal,
+                span_started: None,
+                denial: None,
+            },
+        )
+        .await?;
+    gate.abort();
+    executor.shutdown_and_wait_for_invocation_loops().await?;
+    drop(gate);
+    drop(executor);
+
+    let executor = start(deps, &context).await?;
+    let failed = wait_for_update_counts(&executor, &worker_id, (0, 0, 1)).await?;
+    let version =
+        snapshot_counter_u32(&executor, &component, &agent_id, "component_version").await?;
+    let seed_hash_after_failure =
+        snapshot_counter_u64(&executor, &component, &agent_id, "initializer_seed_hash").await?;
+    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    executor.check_oplog_is_queryable(&worker_id).await?;
+    drop(executor);
+
+    let executor = start(deps, &context).await?;
+    let count_after_restart = snapshot_counter_u32(&executor, &component, &agent_id, "get").await?;
+    let seed_hash_after_restart =
+        snapshot_counter_u64(&executor, &component, &agent_id, "initializer_seed_hash").await?;
+    let metadata = executor.get_worker_metadata(&worker_id).await?;
+    executor.check_oplog_is_queryable(&worker_id).await?;
+    drop(executor);
+
+    let failed_update = first_index_of(&oplog, |entry| {
+        matches!(entry, PublicOplogEntry::FailedUpdate(_))
+    });
+    let details = failed
+        .updates
+        .iter()
+        .find_map(|record| match record {
+            UpdateRecord::FailedUpdate(update) => update.details.clone(),
+            _ => None,
+        })
+        .unwrap_or_default();
+    assert!(
+        details.starts_with("Manual update failed: "),
+        "the divergence failed the manual update: {details}"
+    );
+    assert!(pending_update < foreign && foreign < failed_update);
+    assert_eq!(version, 1);
+    assert_eq!(seed_hash_after_failure, seed_hash);
+    assert_eq!(count_after_restart, 1);
+    assert_eq!(seed_hash_after_restart, seed_hash);
+    assert_eq!(metadata.component_revision, component.revision);
+    assert_eq!(update_counts(&metadata), (0, 0, 1));
+
+    Ok(())
+}
+
+/// The snapshot policy of the snapshot-assisted update tests of agent-counters: a generation
+/// takes a periodic record after every second invocation that it runs.
+const ASSISTED_POLICY: SnapshotPolicy = SnapshotPolicy::EveryNInvocation { count: 2 };
+
+/// Stores agent-counters v1 and starts its `SnapshotCounter` agent `name` on `executor`, whose
+/// snapshot policy is [`ASSISTED_POLICY`]. The agent initialization and one increment end with the
+/// periodic record that a snapshot-assisted update selects. Gives the component, the agent, its
+/// id and the index of that record.
+async fn assisted_update_source(
+    executor: &TestWorkerExecutor,
+    context: &TestContext,
+    agent_counters: &PrecompiledComponent,
+    name: &str,
+) -> anyhow::Result<(
+    ComponentDto,
+    golem_common::model::agent::ParsedAgentKey,
+    OwnedAgentId,
+    OplogIndex,
+)> {
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_counters)
+        .store()
+        .await?;
+    let agent_id = agent_key!("SnapshotCounter", name);
+    let worker_id = executor
+        .start_agent(&component.id, agent_id.clone())
+        .await?;
+    executor
+        .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
+        .await?;
+    let increment = last_start_of(executor, &worker_id, "increment").await?;
+    let record = wait_for_snapshot_after(executor, &worker_id, increment).await?;
+    Ok((component, agent_id, worker_id, record))
+}
+
+/// The index of the strategy entry of the snapshot-assisted update in `oplog`.
+fn assisted_strategy_entry(
+    oplog: &[golem_common::model::oplog::PublicOplogEntryWithIndex],
+) -> OplogIndex {
+    first_index_of(oplog, |entry| {
+        matches!(entry, PublicOplogEntry::PendingUpdate(params)
+            if matches!(params.description, PublicUpdateDescription::SnapshotAssistedAutomatic(_)))
+    })
+}
+
+/// The index and the bootstrap range of the `SuccessfulUpdate` entry of `oplog`.
+fn successful_update_with_bootstrap(
+    oplog: &[golem_common::model::oplog::PublicOplogEntryWithIndex],
+) -> (
+    OplogIndex,
+    Option<golem_common::model::regions::OplogRegion>,
+) {
+    oplog
+        .iter()
+        .find_map(|entry| match &entry.entry {
+            PublicOplogEntry::SuccessfulUpdate(params) => {
+                Some((entry.oplog_index, params.bootstrap.clone()))
+            }
+            _ => None,
+        })
+        .expect("the update succeeded")
+}
+
+/// The bootstrap range that the `Snapshot` entry at `record` of `oplog` names.
+fn record_bootstrap(
+    oplog: &[golem_common::model::oplog::PublicOplogEntryWithIndex],
+    record: OplogIndex,
+) -> Option<golem_common::model::regions::OplogRegion> {
+    oplog
+        .iter()
+        .find_map(|entry| match &entry.entry {
+            PublicOplogEntry::Snapshot(params) if entry.oplog_index == record => {
+                Some(params.bootstrap.clone())
+            }
+            _ => None,
+        })
+        .expect("the record is a Snapshot entry")
+}
+
+/// The index of the periodic record that the recovery reported by `events` loaded.
+async fn recovered_record(
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<
+        golem_api_grpc::proto::golem::worker::LogEvent,
+    >,
+) -> anyhow::Result<Result<OplogIndex, String>> {
+    Ok(tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(event) = events.recv().await {
+            match AgentEvent::try_from(event) {
+                Ok(AgentEvent::SnapshotRecoverySucceeded { snapshot_index, .. }) => {
+                    return Ok(snapshot_index);
+                }
+                Ok(AgentEvent::SnapshotRecoveryFailed {
+                    snapshot_index,
+                    error,
+                    ..
+                }) => return Err(format!("{snapshot_index}: {error}")),
+                _ => {}
+            }
+        }
+        Err("the event stream ended".to_string())
+    })
+    .await?)
+}
+
+/// A snapshot-assisted update to a target whose core initializer makes the durable calls of the
+/// source's, the environment read among them. The source tail after the selected record was
+/// recorded with the inputs of the record's bootstrap block, so the target's initializer replays
+/// that block: it gets the source's seed and appends no call, and the bootstrap range of the
+/// `SuccessfulUpdate` entry is the record's. A restart from the promoted baseline of the update
+/// replays that block, and so does a restart from a later periodic record.
+#[test]
+#[timeout("180s")]
+#[tracing::instrument]
+async fn a_snapshot_assisted_update_replays_the_source_initializer_block_for_its_target(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start_with_snapshot_policy(deps, &context, ASSISTED_POLICY).await?;
+    let (component, agent_id, worker_id, record) =
+        assisted_update_source(&executor, &context, agent_counters, "assisted-initializer").await?;
+    // The source tail after the record.
+    let source_seed_hash =
+        snapshot_counter_u64(&executor, &component, &agent_id, "initializer_seed_hash").await?;
+
+    let target = executor
+        .update_component(&component.id, "it_agent_counters_v2_release")
+        .await?;
+    executor
+        .auto_update_worker(&worker_id, target.revision, false)
+        .await?;
+    executor
+        .wait_for_component_revision(&worker_id, target.revision, Duration::from_secs(30))
+        .await?;
+    // One invocation of the generation of the update, so it takes no periodic record and a
+    // restart recovers from the promoted baseline of the update.
+    let seed_hash =
+        snapshot_counter_u64(&executor, &component, &agent_id, "initializer_seed_hash").await?;
+    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    executor.check_oplog_is_queryable(&worker_id).await?;
+    drop(executor);
+
+    let executor = start_with_snapshot_policy(deps, &context, ASSISTED_POLICY).await?;
+    let seed_hash_from_promoted_baseline =
+        snapshot_counter_u64(&executor, &component, &agent_id, "initializer_seed_hash").await?;
+    let version =
+        snapshot_counter_u32(&executor, &component, &agent_id, "component_version").await?;
+    let environment_size = snapshot_counter_u32(
+        &executor,
+        &component,
+        &agent_id,
+        "initializer_environment_size",
+    )
+    .await?;
+    let (successful_update, _) = successful_update_with_bootstrap(&oplog);
+    let later_record = wait_for_snapshot_after(&executor, &worker_id, successful_update).await?;
+    let oplog_after_promoted_recovery = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    executor.check_oplog_is_queryable(&worker_id).await?;
+    drop(executor);
+
+    let executor = start_with_snapshot_policy(deps, &context, ASSISTED_POLICY).await?;
+    let mut events = executor.capture_output(&worker_id).await?;
+    let count = snapshot_counter_u32(&executor, &component, &agent_id, "get").await?;
+    let recovery = recovered_record(&mut events).await?;
+    let seed_hash_from_later_record =
+        snapshot_counter_u64(&executor, &component, &agent_id, "initializer_seed_hash").await?;
+    let metadata = executor.get_worker_metadata(&worker_id).await?;
+    executor.check_oplog_is_queryable(&worker_id).await?;
+    drop(executor);
+
+    let strategy = assisted_strategy_entry(&oplog);
+    let (successful_update, bootstrap) = successful_update_with_bootstrap(&oplog);
+    let bootstrap = bootstrap.expect("the target initializer made durable calls");
+    assert_eq!(
+        Some(bootstrap.clone()),
+        record_bootstrap(&oplog, record),
+        "the update names the bootstrap range of its selected record"
+    );
+    assert!(bootstrap.end < record && record < strategy);
+    assert_eq!(
+        starts_in(&oplog, bootstrap.start..=bootstrap.end),
+        INITIALIZER_CALLS
+    );
+    assert_eq!(
+        starts_in(&oplog, strategy.next()..=successful_update.previous()),
+        Vec::<String>::new(),
+        "the target initializer replayed the block of the record instead of recording one"
+    );
+    assert_eq!(
+        starts_in(
+            &oplog_after_promoted_recovery,
+            successful_update.next()..=later_record
+        ),
+        Vec::<String>::new(),
+        "the recovery from the promoted baseline replayed the target initializer's calls"
+    );
+    assert_eq!(update_counts(&metadata), (0, 1, 0));
+    assert_eq!(metadata.component_revision, target.revision);
+    assert_eq!(version, 2);
+    assert!(environment_size > 0);
+    assert_eq!(count, 1);
+    assert_eq!(seed_hash, source_seed_hash);
+    assert_eq!(seed_hash_from_promoted_baseline, seed_hash);
+    assert_eq!(recovery, Ok(later_record));
+    assert_eq!(seed_hash_from_later_record, seed_hash);
+
+    Ok(())
+}
+
+/// A snapshot-assisted update requested right after its record: only hints lie between the
+/// record and the strategy entry, so the source tail that the target replays is empty.
+#[test]
+#[timeout("120s")]
+#[tracing::instrument]
+async fn a_snapshot_assisted_update_requested_right_after_its_record_recovers_the_target_initializer_state(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start_with_snapshot_policy(deps, &context, ASSISTED_POLICY).await?;
+    let (component, agent_id, worker_id, record) =
+        assisted_update_source(&executor, &context, agent_counters, "assisted-right-after").await?;
+
+    let target = executor
+        .update_component(&component.id, "it_agent_counters_v2_release")
+        .await?;
+    executor
+        .auto_update_worker(&worker_id, target.revision, false)
+        .await?;
+    executor
+        .wait_for_component_revision(&worker_id, target.revision, Duration::from_secs(30))
+        .await?;
+    let seed_hash =
+        snapshot_counter_u64(&executor, &component, &agent_id, "initializer_seed_hash").await?;
+    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    executor.check_oplog_is_queryable(&worker_id).await?;
+    drop(executor);
+
+    let executor = start_with_snapshot_policy(deps, &context, ASSISTED_POLICY).await?;
+    let seed_hash_after_restart =
+        snapshot_counter_u64(&executor, &component, &agent_id, "initializer_seed_hash").await?;
+    let count = snapshot_counter_u32(&executor, &component, &agent_id, "get").await?;
+    let version =
+        snapshot_counter_u32(&executor, &component, &agent_id, "component_version").await?;
+    let metadata = executor.get_worker_metadata(&worker_id).await?;
+    executor.check_oplog_is_queryable(&worker_id).await?;
+    drop(executor);
+
+    let strategy = assisted_strategy_entry(&oplog);
+    let (successful_update, bootstrap) = successful_update_with_bootstrap(&oplog);
+    assert_eq!(bootstrap, record_bootstrap(&oplog, record));
+    let bootstrap = bootstrap.expect("the target initializer made durable calls");
+    assert!(
+        !oplog.iter().any(|entry| {
+            record < entry.oplog_index
+                && entry.oplog_index < strategy
+                && matches!(
+                    entry.entry,
+                    PublicOplogEntry::AgentInvocationStarted(_) | PublicOplogEntry::Start(_)
+                )
+        }),
+        "no invocation and no durable call lies between the record {record} and the strategy entry {strategy}"
+    );
+    assert_eq!(
+        starts_in(&oplog, bootstrap.start..=bootstrap.end),
+        INITIALIZER_CALLS
+    );
+    assert_eq!(
+        starts_in(&oplog, strategy.next()..=successful_update.previous()),
+        Vec::<String>::new()
+    );
+    assert_eq!(update_counts(&metadata), (0, 1, 0));
+    assert_eq!(version, 2);
+    assert_eq!(count, 1);
+    assert_eq!(seed_hash_after_restart, seed_hash);
+
+    Ok(())
+}
+
+/// A snapshot-assisted update whose record the target cannot load fails after the target's core
+/// initializer replayed the block of the record. The attempt appends no durable call, and the
+/// source keeps the state that its own initializer derived, before and after a restart.
+#[test]
+#[timeout("120s")]
+#[tracing::instrument]
+async fn a_failed_snapshot_assisted_update_keeps_the_source_and_its_initializer_state(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start_with_snapshot_policy(deps, &context, ASSISTED_POLICY).await?;
+    let (component, agent_id, worker_id, record) =
+        assisted_update_source(&executor, &context, agent_counters, "assisted-failed").await?;
+    let seed_hash =
+        snapshot_counter_u64(&executor, &component, &agent_id, "initializer_seed_hash").await?;
+    // The target cannot load an empty snapshot.
+    executor
+        .return_empty_snapshot_payload(&worker_id.agent_id, record)
+        .await?;
+
+    let target = executor
+        .update_component(&component.id, "it_agent_counters_v2_release")
+        .await?;
+    executor
+        .auto_update_worker(&worker_id, target.revision, false)
+        .await?;
+    wait_for_update_counts(&executor, &worker_id, (0, 0, 1)).await?;
+    let version =
+        snapshot_counter_u32(&executor, &component, &agent_id, "component_version").await?;
+    let seed_hash_after_failure =
+        snapshot_counter_u64(&executor, &component, &agent_id, "initializer_seed_hash").await?;
+    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    executor.check_oplog_is_queryable(&worker_id).await?;
+    drop(executor);
+
+    let executor = start_with_snapshot_policy(deps, &context, ASSISTED_POLICY).await?;
+    let count_after_restart = snapshot_counter_u32(&executor, &component, &agent_id, "get").await?;
+    let seed_hash_after_restart =
+        snapshot_counter_u64(&executor, &component, &agent_id, "initializer_seed_hash").await?;
+    let version_after_restart =
+        snapshot_counter_u32(&executor, &component, &agent_id, "component_version").await?;
+    let metadata = executor.get_worker_metadata(&worker_id).await?;
+    executor.check_oplog_is_queryable(&worker_id).await?;
+    drop(executor);
+
+    let strategy = assisted_strategy_entry(&oplog);
+    let (failed_update, details) = oplog
+        .iter()
+        .find_map(|entry| match &entry.entry {
+            PublicOplogEntry::FailedUpdate(params) => Some((
+                entry.oplog_index,
+                params.details.clone().unwrap_or_default(),
+            )),
+            _ => None,
+        })
+        .expect("the update failed");
+    assert!(
+        details.starts_with("UPDATE_SNAPSHOT_INCOMPATIBLE"),
+        "{details}"
+    );
+    assert_eq!(
+        starts_in(&oplog, strategy.next()..=failed_update.previous()),
+        Vec::<String>::new(),
+        "the attempt appended no durable call"
+    );
+    assert_eq!(version, 1);
+    assert_eq!(seed_hash_after_failure, seed_hash);
+    assert_eq!(count_after_restart, 1);
+    assert_eq!(seed_hash_after_restart, seed_hash);
+    assert_eq!(version_after_restart, 1);
+    assert_eq!(metadata.component_revision, component.revision);
+    assert_eq!(update_counts(&metadata), (0, 0, 1));
+
+    Ok(())
+}
+
+/// A snapshot-assisted update to the same component bytes, whose source tail after the selected
+/// record holds an invocation that makes a durable call only when the initializer seed differs.
+/// The target replays that invocation with the seed of the record's bootstrap block, so it takes
+/// the same branch and the update succeeds.
+#[test]
+#[timeout("120s")]
+#[tracing::instrument]
+async fn a_snapshot_assisted_update_replays_a_source_tail_that_depends_on_the_initializer_seed(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start_with_snapshot_policy(deps, &context, ASSISTED_POLICY).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_counters)
+        .store()
+        .await?;
+    let agent_id = agent_key!("SnapshotCounter", "assisted-seed-tail");
+    let worker_id = executor
+        .start_agent(&component.id, agent_id.clone())
+        .await?;
+    // The agent initialization and this read end with the record that the update selects.
+    let seed_hash =
+        snapshot_counter_u64(&executor, &component, &agent_id, "initializer_seed_hash").await?;
+    let read = last_start_of(&executor, &worker_id, "initializer_seed_hash").await?;
+    let record = wait_for_snapshot_after(&executor, &worker_id, read).await?;
+    let matched = executor
+        .invoke_and_await_agent(
+            &component,
+            &agent_id,
+            "check_initializer_seed",
+            data_value!(seed_hash),
+        )
+        .await?
+        .into_typed::<bool>()?;
+    let check = last_start_of(&executor, &worker_id, "check_initializer_seed").await?;
+
+    let target = executor
+        .update_component(&component.id, "it_agent_counters_release")
+        .await?;
+    executor
+        .auto_update_worker(&worker_id, target.revision, false)
+        .await?;
+    let metadata = wait_for_update_counts(&executor, &worker_id, (0, 1, 0)).await?;
+    let seed_hash_after_update =
+        snapshot_counter_u64(&executor, &component, &agent_id, "initializer_seed_hash").await?;
+    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    executor.check_oplog_is_queryable(&worker_id).await?;
+    drop(executor);
+
+    let executor = start_with_snapshot_policy(deps, &context, ASSISTED_POLICY).await?;
+    let seed_hash_after_restart =
+        snapshot_counter_u64(&executor, &component, &agent_id, "initializer_seed_hash").await?;
+    executor.check_oplog_is_queryable(&worker_id).await?;
+    drop(executor);
+
+    let strategy = assisted_strategy_entry(&oplog);
+    let selected = oplog.iter().find_map(|entry| match &entry.entry {
+        PublicOplogEntry::SuccessfulUpdate(params) => params
+            .snapshot_assisted_details
+            .as_ref()
+            .map(|details| details.snapshot_index),
+        _ => None,
+    });
+    assert!(matched);
+    assert_eq!(selected, Some(record), "the update selected the record");
+    assert!(
+        record < check && check < strategy,
+        "the source tail between the record {record} and the strategy entry {strategy} holds the check at {check}"
+    );
+    assert_eq!(metadata.component_revision, target.revision);
+    assert_eq!(seed_hash_after_update, seed_hash);
+    assert_eq!(seed_hash_after_restart, seed_hash);
+
+    Ok(())
+}
+
+/// A snapshot-based update whose target's core initializer makes a durable call that is not a
+/// read fails: every later start from the update would replay the target's bootstrap block on a
+/// strict cursor, which admits only direct reads. The source keeps running with the state that
+/// its own initializer derived.
+#[test]
+#[timeout("120s")]
+#[tracing::instrument]
+async fn a_manual_update_whose_target_initializer_makes_a_write_fails_and_keeps_the_source(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_counters)
+        .with_env(
+            "SnapshotCounter",
+            vec![(
+                "INITIALIZER_GENERATES_IDEMPOTENCY_KEY".to_string(),
+                "1".to_string(),
+            )],
+        )
+        .store()
+        .await?;
+    let agent_id = agent_key!("SnapshotCounter", "manual-initializer-write");
+    let worker_id = executor
+        .start_agent(&component.id, agent_id.clone())
+        .await?;
+    executor
+        .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
+        .await?;
+    let seed_hash =
+        snapshot_counter_u64(&executor, &component, &agent_id, "initializer_seed_hash").await?;
+
+    let target = executor
+        .update_component(&component.id, "it_agent_counters_release")
+        .await?;
+    executor
+        .manual_update_worker(&worker_id, target.revision, false)
+        .await?;
+    let failed = wait_for_update_counts(&executor, &worker_id, (0, 0, 1)).await?;
+    let count = snapshot_counter_u32(&executor, &component, &agent_id, "get").await?;
+    let seed_hash_after_failure =
+        snapshot_counter_u64(&executor, &component, &agent_id, "initializer_seed_hash").await?;
+    executor.check_oplog_is_queryable(&worker_id).await?;
+    drop(executor);
+
+    let executor = start(deps, &context).await?;
+    let count_after_restart = snapshot_counter_u32(&executor, &component, &agent_id, "get").await?;
+    let seed_hash_after_restart =
+        snapshot_counter_u64(&executor, &component, &agent_id, "initializer_seed_hash").await?;
+    let metadata = executor.get_worker_metadata(&worker_id).await?;
+    executor.check_oplog_is_queryable(&worker_id).await?;
+    drop(executor);
+
+    let details = failed
+        .updates
+        .iter()
+        .find_map(|record| match record {
+            UpdateRecord::FailedUpdate(update) => update.details.clone(),
+            _ => None,
+        })
+        .unwrap_or_default();
+    assert!(
+        details.starts_with("Manual update failed: ")
+            && details.contains("may make only direct reads")
+            && details.contains("golem::api::generate_idempotency-key"),
+        "the write of the target initializer failed the manual update: {details}"
+    );
+    assert_eq!(failed.component_revision, component.revision);
+    assert_eq!(count, 1);
+    assert_eq!(seed_hash_after_failure, seed_hash);
+    assert_eq!(count_after_restart, 1);
+    assert_eq!(seed_hash_after_restart, seed_hash);
+    assert_eq!(metadata.component_revision, component.revision);
+    assert_eq!(update_counts(&metadata), (0, 0, 1));
+
+    Ok(())
+}
+
 /// Stores agent-updates v1 and starts its `SnapshotUpdateTest` agent with the port of
 /// `http_server`. The agent writes `/before.txt` with its path as its content before its first
 /// snapshot boundary, so an executor without filesystem snapshots writes no snapshot record for
@@ -7618,14 +9788,14 @@ async fn agent_with_a_written_file(
     http_server: &TestHttpServer,
 ) -> anyhow::Result<(
     ComponentDto,
-    golem_common::model::agent::ParsedAgentId,
-    AgentId,
+    golem_common::model::agent::ParsedAgentKey,
+    OwnedAgentId,
 )> {
     let component = executor
         .component_dep(&context.default_environment_id, agent_update_v1)
         .store()
         .await?;
-    let agent_id = agent_id!("SnapshotUpdateTest");
+    let agent_id = agent_key!("SnapshotUpdateTest");
     let worker_id = executor
         .start_agent_with(
             &component.id,
@@ -7649,7 +9819,7 @@ async fn agent_with_a_written_file(
 async fn written_file(
     executor: &TestWorkerExecutor,
     component: &ComponentDto,
-    agent_id: &golem_common::model::agent::ParsedAgentId,
+    agent_id: &golem_common::model::agent::ParsedAgentKey,
 ) -> anyhow::Result<Option<String>> {
     executor
         .invoke_and_await_agent(
@@ -7666,7 +9836,7 @@ async fn written_file(
 /// snapshot record.
 async fn update_entries(
     executor: &TestWorkerExecutor,
-    worker_id: &AgentId,
+    worker_id: &OwnedAgentId,
 ) -> anyhow::Result<(Vec<PublicUpdateDescription>, bool)> {
     let oplog = executor.get_oplog(worker_id, OplogIndex::INITIAL).await?;
     Ok((
@@ -7983,7 +10153,7 @@ async fn a_revert_of_an_automatic_update_after_a_file_write_without_filesystem_s
 /// entry, in oplog order.
 async fn failures_and_strategies(
     executor: &TestWorkerExecutor,
-    worker_id: &AgentId,
+    worker_id: &OwnedAgentId,
 ) -> anyhow::Result<(Vec<String>, Vec<PublicUpdateDescription>)> {
     let oplog = executor.get_oplog(worker_id, OplogIndex::INITIAL).await?;
     Ok((
@@ -8025,7 +10195,7 @@ async fn a_snapshot_the_target_cannot_load_makes_the_next_request_of_the_same_up
         .component_dep(&context.default_environment_id, agent_update_v1)
         .store()
         .await?;
-    let agent_id = agent_id!("SnapshotUpdateTest");
+    let agent_id = agent_key!("SnapshotUpdateTest");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
@@ -8036,7 +10206,7 @@ async fn a_snapshot_the_target_cannot_load_makes_the_next_request_of_the_same_up
         wait_for_snapshot_after(&executor, &worker_id, OplogIndex::INITIAL).await?;
     // The target cannot load an empty snapshot; a full replay does not read it.
     executor
-        .return_empty_snapshot_payload(&worker_id, snapshot_index)
+        .return_empty_snapshot_payload(&worker_id.agent_id, snapshot_index)
         .await?;
     let target = executor
         .update_component(&component.id, "it_agent_update_v2_release")
@@ -8098,7 +10268,7 @@ async fn an_automatic_update_from_a_promoted_snapshot_that_the_target_cannot_loa
         .component_dep(&context.default_environment_id, agent_update_v1)
         .store()
         .await?;
-    let agent_id = agent_id!("SnapshotUpdateTest");
+    let agent_id = agent_key!("SnapshotUpdateTest");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
@@ -8143,5 +10313,276 @@ async fn an_automatic_update_from_a_promoted_snapshot_that_the_target_cannot_loa
     ));
     assert_eq!(metadata.component_revision, assisted.revision);
     assert_eq!(accumulated, 10);
+    Ok(())
+}
+
+/// The requester of every `PendingUpdate` and of every queued manual update of the agent, by the
+/// update attempt that each belongs to, in oplog order.
+async fn update_requesters(
+    executor: &impl TestDsl,
+    worker_id: &OwnedAgentId,
+) -> anyhow::Result<BTreeMap<OplogIndex, Vec<PublicCaller>>> {
+    let mut requesters: BTreeMap<OplogIndex, Vec<PublicCaller>> = BTreeMap::new();
+    for entry in executor.get_oplog(worker_id, OplogIndex::INITIAL).await? {
+        match entry.entry {
+            PublicOplogEntry::PendingUpdate(params) => requesters
+                .entry(params.update_attempt_index)
+                .or_default()
+                .push(params.requester),
+            PublicOplogEntry::PendingAgentInvocation(params) => {
+                if let PublicAgentInvocation::ManualUpdate(manual) = params.invocation {
+                    requesters
+                        .entry(entry.oplog_index)
+                        .or_default()
+                        .push(manual.requester);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(requesters)
+}
+
+/// Every record of update attempt `attempt` names `requester`, and there are `count` of them.
+fn assert_requested_by(
+    requesters: &BTreeMap<OplogIndex, Vec<PublicCaller>>,
+    attempt: OplogIndex,
+    requester: &Caller,
+    count: usize,
+) {
+    let expected = PublicCaller::new(requester, ClaimVisibility::Hidden);
+    assert_eq!(
+        requesters.get(&attempt).cloned().unwrap_or_default(),
+        vec![expected; count],
+        "the requesters of update attempt {attempt}"
+    );
+}
+
+/// An automatic update whose target makes a different host call than the recorded one fails with
+/// the class `Divergence` and the divergence at the recorded `Start`. After a real restart, the
+/// agent metadata and the public oplog still show the class, the index, both calls and the
+/// request of the recorded call.
+#[test]
+#[timeout("120s")]
+async fn a_diverging_automatic_update_keeps_its_class_and_divergence_across_a_restart(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    use golem_common::model::oplog::{ReplayStep, StartIdentityField};
+
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_update_v1)
+        .store()
+        .await?;
+    let agent_id = agent_key!("SnapshotUpdateTest");
+    let worker_id = executor
+        .start_agent(&component.id, agent_id.clone())
+        .await?;
+    let source_result = executor
+        .invoke_and_await_agent(&component, &agent_id, "suffix_host_value", data_value!())
+        .await?;
+    assert_eq!(source_result.into_typed::<u32>()?, 7);
+    let updated = executor
+        .update_component(&component.id, "it_agent_update_v2_release")
+        .await?;
+    executor
+        .auto_update_worker(&worker_id, updated.revision, false)
+        .await?;
+    wait_for_update_counts(&executor, &worker_id, (0, 0, 1)).await?;
+    drop(executor);
+
+    let executor = start(deps, &context).await?;
+    let metadata = executor.get_worker_metadata(&worker_id).await?;
+    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+
+    let from_metadata = metadata
+        .updates
+        .iter()
+        .find_map(|record| match record {
+            UpdateRecord::FailedUpdate(update) => Some(update),
+            _ => None,
+        })
+        .expect("the update fails");
+    let from_oplog = oplog
+        .iter()
+        .find_map(|entry| match &entry.entry {
+            PublicOplogEntry::FailedUpdate(params) => Some(params),
+            _ => None,
+        })
+        .expect("the oplog records the failed update");
+    assert_eq!(metadata.component_revision, component.revision);
+    assert_eq!(from_metadata.failure_class, UpdateFailureClass::Divergence);
+    assert_eq!(from_oplog.failure_class, UpdateFailureClass::Divergence);
+    assert!(
+        from_oplog
+            .details
+            .as_deref()
+            .is_some_and(|details| details.starts_with("UPDATE_REPLAY_FAILED")),
+        "{:?}",
+        from_oplog.details
+    );
+    let divergence = from_oplog
+        .divergence
+        .clone()
+        .expect("the oplog keeps the divergence");
+    assert_eq!(from_metadata.divergence.as_ref(), Some(&divergence));
+    // The new code decides the divergence of an update replay, so it names no replay start.
+    assert_eq!(divergence.replay_start, None);
+
+    // The index names the recorded `Start` of the call that the source made.
+    let recorded = oplog
+        .iter()
+        .find(|entry| entry.oplog_index == divergence.oplog_index)
+        .expect("the divergence names an entry of the oplog");
+    let PublicOplogEntry::Start(recorded) = &recorded.entry else {
+        panic!("the divergence names a Start: {:?}", recorded.entry);
+    };
+    let (ReplayStep::HostCall(expected), ReplayStep::HostCall(actual)) =
+        (&divergence.expected, &divergence.actual)
+    else {
+        panic!("both steps are host calls: {divergence:?}");
+    };
+    assert_eq!(expected.function_name, recorded.function_name);
+    assert!(expected.function_name.contains("bytes"), "{expected:?}");
+    assert!(actual.function_name.contains("u64"), "{actual:?}");
+    assert!(
+        divergence
+            .mismatched
+            .contains(&StartIdentityField::FunctionName)
+    );
+    assert!(recorded.request.is_some());
+    assert_eq!(expected.request.as_deref(), recorded.request.as_ref());
+    Ok(())
+}
+
+/// After an update removed its method, a completed invocation stays observable through its
+/// handle: the status is `Completed` and the await returns the result recorded by the old
+/// revision, without running the method again.
+#[test]
+#[timeout("120s")]
+async fn a_handle_reads_a_completed_result_after_an_update_removed_its_method(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    use golem_api_grpc::proto::golem::worker::invocation_session_result;
+    use golem_api_grpc::proto::golem::workerexecutor::v1::{
+        InvocationHandleOperation as Operation, InvocationLifecycleState,
+        invocation_handle_response as response, invocation_handle_success as success,
+    };
+    use golem_common::model::agent::AgentTypeName;
+    use golem_common::model::invocation_context::InvocationContextStack;
+    use golem_common::model::{AgentInvocation, InvocationId};
+
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let http_server = TestHttpServer::start().await;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_update_v1)
+        .store()
+        .await?;
+    let agent_id = agent_key!("SnapshotUpdateTest");
+    let worker_id = executor
+        .start_agent_with(
+            &component.id,
+            agent_id.clone(),
+            HashMap::from([("PORT".to_string(), http_server.port().to_string())]),
+            Vec::new(),
+        )
+        .await?;
+    let worker = executor.active_agent(&worker_id).await.unwrap().primary();
+    let key = InvocationId(uuid::Uuid::new_v4());
+    worker
+        .clone()
+        .invoke(AgentInvocation::AgentMethod {
+            idempotency_key: key,
+            method_name: "revision_one_only".to_string(),
+            input: data_value!().into_parts().1.try_into().unwrap(),
+            allow_streams: false,
+            invocation_context: InvocationContextStack::fresh(),
+            caller: callers::agent_in(
+                worker_id.agent_id,
+                AgentTypeName("SnapshotUpdateTest".to_string()),
+                worker.get_initial_worker_metadata().fingerprint,
+                worker_id.environment_id,
+            ),
+            scope_card: None,
+        })
+        .await?;
+    drop(worker);
+    // Invocations run in order, so this read returns after the invocation finished.
+    executor
+        .invoke_and_await_agent(&component, &agent_id, "accumulated_value", data_value!())
+        .await?;
+    // Revision two has no `revision_one_only`, so the update restores a snapshot.
+    let target = executor
+        .update_component(&component.id, "it_agent_update_v2_release")
+        .await?;
+    executor
+        .manual_update_worker(&worker_id, target.revision, false)
+        .await?;
+    executor
+        .wait_for_component_revision(&worker_id, target.revision, Duration::from_secs(30))
+        .await?;
+
+    let status = crate::invocation_reads::handle_operation(
+        &executor,
+        &worker_id,
+        &worker_id.agent_id,
+        key,
+        Operation::Status,
+    )
+    .await?;
+    assert!(
+        matches!(&status, response::Result::Success(value)
+            if value.result == Some(success::Result::Status(InvocationLifecycleState::Completed as i32))),
+        "{status:?}"
+    );
+    let awaited = crate::invocation_reads::handle_operation(
+        &executor,
+        &worker_id,
+        &worker_id.agent_id,
+        key,
+        Operation::Await,
+    )
+    .await?;
+    let response::Result::Success(value) = &awaited else {
+        anyhow::bail!("the await failed: {awaited:?}");
+    };
+    let Some(success::Result::Output(output)) = &value.result else {
+        anyhow::bail!("expected the recorded result: {value:?}");
+    };
+    assert_eq!(
+        output.result,
+        Some(invocation_session_result::Result::MethodResult(
+            golem_common::schema::SchemaValue::U32(1)
+                .try_into()
+                .unwrap()
+        )),
+        "the result recorded by revision one"
+    );
+    let started = executor
+        .get_oplog(&worker_id, OplogIndex::INITIAL)
+        .await?
+        .iter()
+        .filter(|entry| {
+            matches!(&entry.entry,
+                PublicOplogEntry::AgentInvocationStarted(start)
+                    if matches!(&start.invocation,
+                        PublicAgentInvocation::AgentMethodInvocation(call)
+                            if call.method_name == "revision_one_only"))
+        })
+        .count();
+    assert_eq!(
+        started, 1,
+        "observing the result does not run the method again"
+    );
+
+    http_server.abort();
     Ok(())
 }

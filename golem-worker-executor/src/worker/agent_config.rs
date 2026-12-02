@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use golem_common::model::agent::{AgentConfigEntryDto, TypedAgentConfigEntry};
-use golem_common::model::agent::{AgentConfigSource, ParsedAgentId};
+use golem_common::model::agent::{AgentConfigSource, ParsedAgentKey};
 use golem_common::model::agent_secret::CanonicalAgentSecretPath;
 use golem_common::schema::agent::typed_schema_value_with_projected_defs;
 use golem_common::schema::schema_type::SecretSpec;
@@ -65,7 +65,7 @@ fn secret_config_payload_type<'a>(
 
 pub fn ensure_required_agent_secrets_are_configured(
     agent_secrets: &HashMap<CanonicalAgentSecretPath, AgentSecret>,
-    agent_id: Option<&ParsedAgentId>,
+    agent_id: Option<&ParsedAgentKey>,
     component: &Component,
 ) -> Result<(), WorkerExecutorError> {
     let Some(agent_id) = agent_id else {
@@ -148,7 +148,7 @@ pub fn ensure_required_agent_secrets_are_configured(
 
 pub fn parse_worker_creation_agent_config(
     worker_agent_config: Vec<AgentConfigEntryDto>,
-    agent_id: Option<&ParsedAgentId>,
+    agent_id: Option<&ParsedAgentKey>,
     component: &Component,
 ) -> Result<Vec<TypedAgentConfigEntry>, WorkerExecutorError> {
     let Some(agent_id) = agent_id else {
@@ -304,9 +304,8 @@ pub fn validate_agent_config(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use golem_common::model::Empty;
     use golem_common::model::account::{AccountEmail, AccountId};
-    use golem_common::model::agent::{AgentMode, AgentTypeName, ParsedAgentId, Snapshotting};
+    use golem_common::model::agent::{AgentMode, AgentTypeName, ParsedAgentKey, Snapshotting};
     use golem_common::model::agent_secret::{
         AgentSecretId, AgentSecretRevision, CanonicalAgentSecretPath,
     };
@@ -319,6 +318,7 @@ mod tests {
         AgentConfigDeclarationSchema, AgentConstructorSchema, InputSchema,
     };
     use golem_common::schema::schema_type::{SecretSpec, UrlRestrictions};
+    use golem_schema::Empty;
     use golem_service_base::model::agent_secret::AgentSecret;
     use golem_service_base::model::component::Component;
     use std::collections::{BTreeMap, HashMap};
@@ -344,6 +344,7 @@ mod tests {
             methods: Vec::new(),
             dependencies: Vec::new(),
             mode: AgentMode::Durable,
+            serial: true,
             http_mount: None,
             snapshotting: Snapshotting::Disabled(Empty {}),
             config: vec![AgentConfigDeclarationSchema {
@@ -354,6 +355,7 @@ mod tests {
                     category: None,
                 }),
             }],
+            a2a: None,
         };
 
         let metadata = ComponentMetadata::from_parts(
@@ -375,17 +377,17 @@ mod tests {
             environment_name: EnvironmentName::try_from("dev").unwrap(),
             component_size: 0,
             metadata,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             wasm_hash: Hash::empty(),
+            package_metadata: None,
             object_store_key: String::new(),
         };
-        let agent_id = ParsedAgentId::new(
+        let agent_id = ParsedAgentKey::new(
             agent_type_name,
             TypedSchemaValue::new(
                 SchemaGraph::anonymous(SchemaType::record(Vec::new())),
                 SchemaValue::Record { fields: vec![] },
             ),
-            None,
         );
         let mut agent_secrets = HashMap::new();
         agent_secrets.insert(
@@ -397,6 +399,8 @@ mod tests {
                 revision: AgentSecretRevision::INITIAL,
                 secret_type,
                 secret_value: Some(SchemaValue::String("present".to_string())),
+                owner: golem_common::model::agent_secret::AgentSecretOwner::Environment,
+                destinations: vec![],
             },
         );
 
@@ -424,6 +428,7 @@ mod tests {
             methods: Vec::new(),
             dependencies: Vec::new(),
             mode: AgentMode::Durable,
+            serial: true,
             http_mount: None,
             snapshotting: Snapshotting::Disabled(Empty {}),
             config: vec![AgentConfigDeclarationSchema {
@@ -434,6 +439,7 @@ mod tests {
                     category: None,
                 }),
             }],
+            a2a: None,
         };
 
         let metadata = ComponentMetadata::from_parts(
@@ -455,17 +461,17 @@ mod tests {
             environment_name: EnvironmentName::try_from("dev").unwrap(),
             component_size: 0,
             metadata,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             wasm_hash: Hash::empty(),
+            package_metadata: None,
             object_store_key: String::new(),
         };
-        let agent_id = ParsedAgentId::new(
+        let agent_id = ParsedAgentKey::new(
             agent_type_name,
             TypedSchemaValue::new(
                 SchemaGraph::anonymous(SchemaType::record(Vec::new())),
                 SchemaValue::Record { fields: vec![] },
             ),
-            None,
         );
         let mut agent_secrets = HashMap::new();
         agent_secrets.insert(
@@ -477,6 +483,8 @@ mod tests {
                 revision: AgentSecretRevision::INITIAL,
                 secret_type,
                 secret_value: Some(SchemaValue::Bool(true)),
+                owner: golem_common::model::agent_secret::AgentSecretOwner::Environment,
+                destinations: vec![],
             },
         );
 
@@ -520,6 +528,7 @@ mod tests {
             methods: Vec::new(),
             dependencies: Vec::new(),
             mode: AgentMode::Durable,
+            serial: true,
             http_mount: None,
             snapshotting: Snapshotting::Disabled(Empty {}),
             config: vec![AgentConfigDeclarationSchema {
@@ -530,6 +539,7 @@ mod tests {
                     category: None,
                 }),
             }],
+            a2a: None,
         };
 
         let metadata = ComponentMetadata::from_parts(
@@ -551,17 +561,17 @@ mod tests {
             environment_name: EnvironmentName::try_from("dev").unwrap(),
             component_size: 0,
             metadata,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             wasm_hash: Hash::empty(),
+            package_metadata: None,
             object_store_key: String::new(),
         };
-        let agent_id = ParsedAgentId::new(
+        let agent_id = ParsedAgentKey::new(
             agent_type_name,
             TypedSchemaValue::new(
                 SchemaGraph::anonymous(SchemaType::record(Vec::new())),
                 SchemaValue::Record { fields: vec![] },
             ),
-            None,
         );
         let mut agent_secrets = HashMap::new();
         agent_secrets.insert(
@@ -575,6 +585,8 @@ mod tests {
                 secret_value: Some(SchemaValue::Url {
                     url: SECRET_PLAINTEXT.to_string(),
                 }),
+                owner: golem_common::model::agent_secret::AgentSecretOwner::Environment,
+                destinations: vec![],
             },
         );
 

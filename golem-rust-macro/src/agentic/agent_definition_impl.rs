@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use crate::agentic::agent_definition_attributes::{
-    AgentDefinitionAttributes, AgentDefinitionKind, parse_agent_definition_attributes,
+    AgentDefinitionAttributes, AgentDefinitionKind, ParsedA2a, parse_agent_definition_attributes,
 };
 use crate::agentic::agent_definition_http_endpoint::{
     ParsedDurableStreamSlotSource, ParsedHttpEndpointDetails, extract_http_endpoints,
@@ -21,13 +21,14 @@ use crate::agentic::agent_definition_http_endpoint::{
 use crate::agentic::agent_definition_read_only::extract_read_only;
 use crate::agentic::helpers::{
     AgentConfigAttrRemover, has_agent_config_attr, is_async_trait_attr, is_constructor_method,
+    takes_mut_self,
 };
 use crate::agentic::{
     async_trait_in_agent_definition_error, endpoint_on_constructor_method_error,
     endpoint_on_static_method_error, generic_type_in_agent_method_error,
     generic_type_in_agent_return_type_error, generic_type_in_constructor_error, get_remote_client,
     invalid_static_method_in_agent_error, multiple_constructor_methods_error,
-    no_constructor_method_error,
+    mut_self_in_non_serial_agent_error, no_constructor_method_error,
 };
 use crate::rpc_client_common::is_static_method;
 use proc_macro::TokenStream;
@@ -59,6 +60,8 @@ pub(crate) fn expand_agent_definition(
         http_mount,
         snapshotting,
         snapshotting_enabled,
+        serial,
+        a2a,
     } = match parse_agent_definition_attributes(attrs, definition_kind) {
         Ok(v) => v,
         Err(err) => return err.to_compile_error(),
@@ -74,6 +77,15 @@ pub(crate) fn expand_agent_definition(
     let type_name = name
         .map(|name| name.value())
         .unwrap_or_else(|| agent_definition_trait.ident.to_string());
+    if let Some(a2a) = &a2a
+        && let Err(error) = validate_a2a_handler(&agent_definition_trait, &type_name, a2a)
+    {
+        return error.to_compile_error();
+    }
+    let a2a = match &a2a {
+        Some(a2a) => a2a.to_tokens(),
+        None => quote! { None },
+    };
     if !agent_is_durable && snapshotting_enabled {
         return syn::Error::new_spanned(
             &agent_definition_trait.ident,
@@ -89,6 +101,18 @@ pub(crate) fn expand_agent_definition(
         .map(|tp| tp.ident.to_string())
         .collect::<Vec<_>>();
 
+    if !serial
+        && let Some(method) = agent_definition_trait
+            .items
+            .iter()
+            .find_map(|item| match item {
+                syn::TraitItem::Fn(method) if takes_mut_self(&method.sig) => Some(&method.sig),
+                _ => None,
+            })
+    {
+        return mut_self_in_non_serial_agent_error(method);
+    }
+
     let has_async_trait_attribute = agent_definition_trait.attrs.iter().any(is_async_trait_attr);
 
     if has_async_trait_attribute {
@@ -103,6 +127,8 @@ pub(crate) fn expand_agent_definition(
         agent_is_durable,
         http_mount,
         snapshotting,
+        serial,
+        a2a,
         &type_parameters,
     ) {
         Ok(agent_type_with_remote_client) => {
@@ -312,6 +338,8 @@ fn get_agent_type_with_remote_client(
     agent_is_durable: bool,
     http_options: Option<proc_macro2::TokenStream>,
     snapshotting_value: proc_macro2::TokenStream,
+    serial: bool,
+    a2a_value: proc_macro2::TokenStream,
     type_parameters: &[String],
 ) -> Result<AgentTypeWithRemoteClient, TokenStream> {
     let mut constructor_methods = vec![];
@@ -403,24 +431,11 @@ fn get_agent_type_with_remote_client(
                 );
             }
 
-            let mut uses_principal = false;
-            for input in &trait_fn.sig.inputs {
-                if let syn::FnArg::Typed(pat_type) = input
-                    && let syn::Type::Path(type_path) = &*pat_type.ty
-                    && let Some(last) = type_path.path.segments.last()
-                    && last.ident == "Principal"
-                {
-                    uses_principal = true;
-                    break;
-                }
-            }
-
             let read_only_tokens = if let Some(parsed) = parsed_read_only {
                 let cache_policy = parsed.cache_policy;
                 quote! {
                     Some(golem_rust::golem_agentic::golem::agent::common::ReadOnlyConfig {
                         cache_policy: #cache_policy,
-                        uses_principal: #uses_principal,
                     })
                 }
             } else {
@@ -442,39 +457,46 @@ fn get_agent_type_with_remote_client(
                     quote! { (#k.to_string(), #v.to_string()) }
                 });
 
+                let mode = parsed.mode.as_deref().map_or_else(|| quote! { None }, |mode| {
+                    let variant = match mode {
+                        "durableStreams" => quote! { DurableStreams },
+                        "plain" => quote! { Plain },
+                        "sse" => quote! { Sse },
+                        "webSocket" => quote! { WebSocket },
+                        _ => unreachable!("validated route mode"),
+                    };
+                    quote! { Some(golem_rust::golem_schema::http::wit::wire::HttpRouteMode::#variant) }
+                });
+
                 let durable_streams = if let Some(options) = &parsed.durable_streams {
                     let slots = options.slots.iter().map(|slot| {
                         let selector = &slot.slot;
                         let source = match slot.source {
                             ParsedDurableStreamSlotSource::Input => quote! {
-                                golem_rust::golem_agentic::golem::agent::common::DurableStreamSlotSource::Input(#selector.to_string())
+                                golem_rust::golem_schema::http::wit::wire::DurableStreamSlotSource::Input(#selector.to_string())
                             },
                             ParsedDurableStreamSlotSource::Output => quote! {
-                                golem_rust::golem_agentic::golem::agent::common::DurableStreamSlotSource::Output(#selector.to_string())
+                                golem_rust::golem_schema::http::wit::wire::DurableStreamSlotSource::Output(#selector.to_string())
                             },
                         };
                         let name = slot.name.as_ref().map_or_else(|| quote! { None }, |value| quote! { Some(#value.to_string()) });
                         let content_type = slot.content_type.as_ref().map_or_else(|| quote! { None }, |value| quote! { Some(#value.to_string()) });
                         quote! {
-                            golem_rust::golem_agentic::golem::agent::common::DurableStreamSlotOptions {
+                            golem_rust::golem_schema::http::wit::wire::DurableStreamSlotOptions {
                                 source: #source,
                                 name: #name,
                                 content_type: #content_type,
                             }
                         }
                     });
-                    let bool_option = |value: Option<bool>| value.map_or_else(|| quote! { None }, |value| quote! { Some(#value) });
                     let u32_option = |value: Option<u32>| value.map_or_else(|| quote! { None }, |value| quote! { Some(#value) });
-                    let allow_external_writes = bool_option(options.allow_external_writes);
-                    let allow_stream_delete = bool_option(options.allow_stream_delete);
-                    let allow_invocation_delete = bool_option(options.allow_invocation_delete);
                     let has_load = options.max_concurrent_readers_per_stream.is_some()
                         || options.max_append_requests_per_second_per_stream.is_some();
                     let readers = u32_option(options.max_concurrent_readers_per_stream);
                     let appends = u32_option(options.max_append_requests_per_second_per_stream);
                     let load = if has_load {
                         quote! {
-                            Some(golem_rust::golem_agentic::golem::agent::common::DurableStreamRouteLoadOptions {
+                            Some(golem_rust::golem_schema::http::wit::wire::DurableStreamRouteLoadOptions {
                                 max_concurrent_readers_per_stream: #readers,
                                 max_append_requests_per_second_per_stream: #appends,
                             })
@@ -483,11 +505,8 @@ fn get_agent_type_with_remote_client(
                         quote! { None }
                     };
                     quote! {
-                        Some(golem_rust::golem_agentic::golem::agent::common::DurableStreamRouteOptions {
+                        Some(golem_rust::golem_schema::http::wit::wire::DurableStreamRouteOptions {
                             slots: vec![#(#slots),*],
-                            allow_external_writes: #allow_external_writes,
-                            allow_stream_delete: #allow_stream_delete,
-                            allow_invocation_delete: #allow_invocation_delete,
                             load: #load,
                         })
                     }
@@ -495,16 +514,18 @@ fn get_agent_type_with_remote_client(
                     quote! { None }
                 };
 
-                quote! {
-                    golem_rust::agentic::get_http_endpoint_details(
+                quote! {{
+                    let mut endpoint = golem_rust::agentic::get_http_endpoint_details(
                         #method,
                         #path,
                         #auth,
                         vec![#(#cors_options_tokens),*],
                         vec![#(#header_vars_tokens),*],
                         #durable_streams,
-                    ).expect("Invalid HTTP endpoint configuration")
-                }
+                    ).expect("Invalid HTTP endpoint configuration");
+                    endpoint.mode = #mode;
+                    endpoint
+                }}
             });
 
             let endpoint_details = quote! {
@@ -544,8 +565,11 @@ fn get_agent_type_with_remote_client(
                     if !has_agent_config_attr(pat_type) {
                         let ty = &pat_type.ty;
                         input_schema_logic.push(quote! {
-                            default_inputs.push((&golem_rust::agentic::AgentParameterProbe::<#ty>(::std::marker::PhantomData))
-                                .parameter_schema(#param_name, &mut __golem_schema));
+                            if let Some(field) = (&golem_rust::agentic::AgentParameterProbe::<#ty>(::std::marker::PhantomData))
+                                .parameter_schema(#param_name, &mut __golem_schema)
+                            {
+                                default_inputs.push(field);
+                            }
                         });
                     }
                 }
@@ -635,7 +659,7 @@ fn get_agent_type_with_remote_client(
     let mut agent_config_types = Vec::new();
     let mut client_data_value_param_defs = Vec::new();
     let mut client_data_value_param_idents = Vec::new();
-    let mut client_agent_config_param_defs = Vec::new();
+    let mut client_agent_config_param_types = Vec::new();
     let mut client_agent_config_param_idents = Vec::new();
 
     let high_level_description =
@@ -672,11 +696,11 @@ fn get_agent_type_with_remote_client(
                         if has_agent_config_attr(pat_type) {
                             agent_config_types.push(pat_type.ty.clone());
 
-                            client_agent_config_param_defs.push(quote! {
-                                #param_ident: <<#ty as ::golem_rust::agentic::InnerTypeHelper>::Type as ::golem_rust::agentic::ConfigSchema>::RpcType
+                            client_agent_config_param_types.push(quote! {
+                                <<#ty as ::golem_rust::agentic::InnerTypeHelper>::Type as ::golem_rust::agentic::ConfigSchema>::RpcType
                             });
                             client_agent_config_param_idents.push(param_ident.clone());
-                        } else if type_name != "Principal" {
+                        } else if type_name != "InvocationContext" {
                             client_data_value_param_defs.push(quote! {
                                 #param_ident: #ty
                             });
@@ -695,8 +719,11 @@ fn get_agent_type_with_remote_client(
                             !(&golem_rust::agentic::AgentParameterProbe::<#ty>(::std::marker::PhantomData)).parameter_contains_stream(),
                             "AgentStream cannot be used in an agent constructor parameter"
                         );
-                        constructor_default_inputs.push((&golem_rust::agentic::AgentParameterProbe::<#ty>(::std::marker::PhantomData))
-                            .parameter_schema(#param_name, &mut __golem_schema));
+                        if let Some(field) = (&golem_rust::agentic::AgentParameterProbe::<#ty>(::std::marker::PhantomData))
+                            .parameter_schema(#param_name, &mut __golem_schema)
+                        {
+                            constructor_default_inputs.push(field);
+                        }
                     });
                 }
             }
@@ -724,7 +751,7 @@ fn get_agent_type_with_remote_client(
             agent_definition_trait,
             &client_data_value_param_defs,
             &client_data_value_param_idents,
-            &client_agent_config_param_defs,
+            &client_agent_config_param_types,
             &client_agent_config_param_idents,
             type_parameters,
             agent_is_durable,
@@ -793,15 +820,73 @@ fn get_agent_type_with_remote_client(
                 dependencies: vec![],
                 constructor,
                 mode: #mode_value,
+                serial: #serial,
                 http_mount: #http_options,
                 snapshotting: #snapshotting_value,
                 config,
+                a2a: #a2a_value,
                 schema: __golem_schema.finish(root),
             }
             }
         },
         remote_client,
     })
+}
+
+/// Check what the definition shows of the A2A handler: it is a method of the
+/// agent, not the constructor, and it takes one `Multimodal` parameter. The
+/// host checks the rest of the handler's signature at deploy time.
+fn validate_a2a_handler(
+    agent_definition_trait: &ItemTrait,
+    type_name: &str,
+    a2a: &ParsedA2a,
+) -> Result<(), syn::Error> {
+    let handler = a2a.handler.value();
+    let method = agent_definition_trait
+        .items
+        .iter()
+        .find_map(|item| match item {
+            syn::TraitItem::Fn(trait_fn) if trait_fn.sig.ident == handler => Some(trait_fn),
+            _ => None,
+        });
+    let Some(method) = method else {
+        return Err(syn::Error::new_spanned(
+            &a2a.handler,
+            format!("a2a handler `{handler}` is not a method of agent `{type_name}`"),
+        ));
+    };
+    if is_constructor_method(&method.sig, None) {
+        return Err(syn::Error::new_spanned(
+            &a2a.handler,
+            format!(
+                "a2a handler `{handler}` is the constructor of agent `{type_name}`; name a method"
+            ),
+        ));
+    }
+    let parameters = method
+        .sig
+        .inputs
+        .iter()
+        .filter_map(|input| match input {
+            syn::FnArg::Typed(typed) => Some(&*typed.ty),
+            syn::FnArg::Receiver(_) => None,
+        })
+        .collect::<Vec<_>>();
+    let takes_multimodal = matches!(
+        parameters.as_slice(),
+        [syn::Type::Path(path)]
+            if path.qself.is_none()
+                && path.path.segments.last().is_some_and(|segment| {
+                    segment.ident == "Multimodal" && segment.arguments.is_none()
+                })
+    );
+    if !takes_multimodal {
+        return Err(syn::Error::new_spanned(
+            &method.sig,
+            format!("a2a handler `{handler}` must take exactly one parameter of type `Multimodal`"),
+        ));
+    }
+    Ok(())
 }
 
 fn extract_description(attrs: &[syn::Attribute]) -> Option<String> {
@@ -854,6 +939,90 @@ mod tests {
             assert!(
                 expanded.contains("compile_error")
                     && expanded.contains("agent `CounterAgent` is ephemeral"),
+                "{attrs}: {expanded}"
+            );
+        }
+    }
+
+    fn expand_a2a(attrs: proc_macro2::TokenStream) -> String {
+        expand_agent_definition(
+            attrs,
+            quote! {
+                trait SupportAgent {
+                    fn new(id: String) -> Self;
+                    fn on_message(&mut self, message: golem_rust::agentic::Multimodal) -> Multimodal;
+                    fn two(&mut self, message: Multimodal, extra: String) -> Multimodal;
+                    fn list(&mut self, message: Vec<Multimodal>) -> Multimodal;
+                    fn text(&mut self, message: String) -> String;
+                }
+            },
+            AgentDefinitionKind::Regular,
+        )
+        .to_string()
+    }
+
+    #[test]
+    fn a2a_handler_is_emitted_with_its_details() {
+        let expanded = expand_a2a(quote! {
+            a2a(
+                handler = "on_message",
+                accepts = ["text/plain"],
+                skills = [skill(id = "order-help", name = "Order help", tags = ["orders"])]
+            )
+        });
+        assert!(!expanded.contains("compile_error"), "{expanded}");
+        for expected in [
+            "A2aDetails { handler : \"on_message\" . to_string ()",
+            "accepts : vec ! [\"text/plain\" . to_string ()]",
+            "produces : vec ! []",
+            "id : \"order-help\" . to_string ()",
+            "description : None",
+        ] {
+            assert!(expanded.contains(expected), "{expected}: {expanded}");
+        }
+        assert!(expand(quote! {}).contains("a2a : None"));
+    }
+
+    #[test]
+    fn a2a_handler_must_be_a_method_taking_one_multimodal() {
+        for (attrs, message) in [
+            (
+                quote! { a2a(handler = "missing") },
+                "a2a handler `missing` is not a method of agent `SupportAgent`",
+            ),
+            (
+                quote! { a2a(handler = "new") },
+                "a2a handler `new` is the constructor",
+            ),
+            (
+                quote! { a2a(handler = "two") },
+                "a2a handler `two` must take exactly one parameter of type `Multimodal`",
+            ),
+            (
+                quote! { a2a(handler = "list") },
+                "a2a handler `list` must take exactly one parameter of type `Multimodal`",
+            ),
+            (
+                quote! { a2a(handler = "text") },
+                "a2a handler `text` must take exactly one parameter of type `Multimodal`",
+            ),
+            (quote! { a2a(accepts = []) }, "a2a requires a handler"),
+            (
+                quote! { a2a(handler = "on_message", mode = "x") },
+                "unknown a2a option `mode`",
+            ),
+            (
+                quote! { a2a(handler = "on_message", skills = [skill(id = "x")]) },
+                "skill requires `name`",
+            ),
+            (
+                quote! { a2a(handler = "on_message"), a2a(handler = "on_message") },
+                "duplicate agent option",
+            ),
+        ] {
+            let expanded = expand_a2a(attrs.clone());
+            assert!(
+                expanded.contains("compile_error") && expanded.contains(message),
                 "{attrs}: {expanded}"
             );
         }

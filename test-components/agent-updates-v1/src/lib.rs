@@ -1,8 +1,9 @@
 use golem_rust::agentic::Config;
 use golem_rust::wasip3::http::{client, types};
 use golem_rust::wasip3::{wit_future, wit_stream};
-use golem_rust::{ConfigSchema, agent_definition, agent_implementation, description};
+use golem_rust::{ConfigSchema, agent_definition, agent_implementation, description, read_only};
 
+mod overlap_flip;
 mod wallet_replay;
 
 #[derive(ConfigSchema)]
@@ -49,7 +50,7 @@ impl CounterAgent for CounterImpl {
 #[agent_definition]
 pub trait Caller {
     fn new() -> Self;
-    async fn call(&self, name: String) -> u32;
+    async fn call(&self, agent_id: golem_rust::AgentId) -> u32;
 }
 
 struct CallerImpl {}
@@ -60,8 +61,8 @@ impl Caller for CallerImpl {
         Self {}
     }
 
-    async fn call(&self, name: String) -> u32 {
-        let mut client = CounterAgentClient::get(name);
+    async fn call(&self, agent_id: golem_rust::AgentId) -> u32 {
+        let mut client = CounterAgentClient::get_by_id(&agent_id).expect("counter must exist");
         client.increment().await
     }
 }
@@ -70,6 +71,7 @@ impl Caller for CallerImpl {
 pub trait UpdateTest {
     fn new() -> Self;
     async fn f1(&mut self, speed_ms: u64) -> u64;
+    async fn http_write(&self, scenario: u8) -> u16;
     fn f2(&self) -> u64;
     fn f3(&self) -> u64;
 }
@@ -100,6 +102,19 @@ impl UpdateTest for UpdateTestImpl {
 
         self.last = current; // In v2, we replace this to current/2
         current
+    }
+
+    async fn http_write(&self, scenario: u8) -> u16 {
+        let port = std::env::var("PORT").unwrap();
+        let chunks = if scenario == 1 {
+            Vec::new()
+        } else {
+            vec![b"abcd".to_vec()]
+        };
+        send_http_post(&port, "/writes", chunks)
+            .await
+            .unwrap()
+            .get_status_code()
     }
 
     fn f2(&self) -> u64 {
@@ -157,6 +172,9 @@ pub trait SnapshotUpdateTest {
     fn suffix_trap(&self) -> u32;
     fn suffix_exit(&self) -> u32;
     fn accumulated_value(&self) -> u32;
+    fn revision_one_only(&self) -> u32;
+    #[read_only]
+    fn revision_cache_probe(&self) -> u32;
     fn write_file(&mut self, path: String, content: String);
     fn read_file(&self, path: String) -> Option<String>;
 }
@@ -223,6 +241,14 @@ impl SnapshotUpdateTest for SnapshotUpdateTestImpl {
     }
 
     fn accumulated_value(&self) -> u32 {
+        self.accumulated_value
+    }
+
+    fn revision_one_only(&self) -> u32 {
+        1
+    }
+
+    fn revision_cache_probe(&self) -> u32 {
         self.accumulated_value
     }
 
@@ -314,7 +340,7 @@ async fn report_f1(current: u64) {
 
     println!("Sending POST http://localhost:{port}/f1");
 
-    let response = send_http_post(&port, "/f1", current.to_string().into_bytes())
+    let response = send_http_post(&port, "/f1", vec![current.to_string().into_bytes()])
         .await
         .expect("Request failed");
 
@@ -328,7 +354,7 @@ async fn report_f1(current: u64) {
 async fn send_http_post(
     port: &str,
     path_with_query: &str,
-    body: Vec<u8>,
+    chunks: Vec<Vec<u8>>,
 ) -> Result<types::Response, types::ErrorCode> {
     let headers = types::Fields::new();
 
@@ -347,8 +373,10 @@ async fn send_http_post(
         async { client::send(request).await },
         async { transmit.await },
         async {
-            let remaining = body_tx.write_all(body).await;
-            assert!(remaining.is_empty());
+            for chunk in chunks {
+                let remaining = body_tx.write_all(chunk).await;
+                assert!(remaining.is_empty());
+            }
             let _ = trailers_tx.write(Ok(None)).await;
             drop(body_tx);
         }

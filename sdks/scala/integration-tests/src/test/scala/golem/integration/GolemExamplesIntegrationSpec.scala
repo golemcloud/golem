@@ -454,7 +454,10 @@ object GolemExamplesIntegrationSpec extends ZIOSpec[GolemServer] {
       Custom { output =>
         assertTrue(
           output.contains("pong"),
-          output.contains("10")
+          output.contains("10"),
+          "Completed:false:5:pong:Scheduled:true:Cancelled:Cancelled:(Running|Waiting):CannotCancelRunning:5".r
+            .findFirstIn(output)
+            .isDefined
         )
       }
     ),
@@ -542,12 +545,12 @@ object GolemExamplesIntegrationSpec extends ZIOSpec[GolemServer] {
     Sample(
       "agent-registry-query",
       "samples/agent-registry/repl-agent-query.ts",
-      Contains("agentType=", "agentName=")
+      Contains("agentType=", "agentId=")
     ),
     Sample(
-      "agent-registry-phantom",
-      "samples/agent-registry/repl-phantom.ts",
-      Contains("phantom counter")
+      "agent-registry-create",
+      "samples/agent-registry/repl-create.ts",
+      Contains("created counter", "getById counter.increment() = 2")
     ),
 
     // --- Host API explorer ---
@@ -618,7 +621,7 @@ object GolemExamplesIntegrationSpec extends ZIOSpec[GolemServer] {
       }
     ),
 
-    // --- Principal injection ---
+    // --- InvocationContext injection ---
     Sample(
       "principal",
       "samples/principal/principal.ts",

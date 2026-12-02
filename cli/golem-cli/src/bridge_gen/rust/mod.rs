@@ -86,7 +86,6 @@ struct GuestMethodNames {
     await_name: Ident,
     trigger_name: Ident,
     schedule_name: Ident,
-    schedule_cancelable_name: Ident,
     internal_name: Ident,
     scheduled_time_param: Ident,
     scope_card_param: Ident,
@@ -115,12 +114,12 @@ impl RustRuntimeConfig {
     }
 
     /// Datetimes outside the four-digit, non-negative RFC 3339 year range have no
-    /// canonical text form, and a `TimeDelta` can exceed the s64 nanosecond range of a
+    /// canonical text form, and a `SignedDuration` can exceed the s64 nanosecond range of a
     /// `duration` value, so both codecs check these before encoding and after decoding.
     fn scalar_checks() -> TokenStream {
         quote! {
-            pub fn check_datetime(value: &chrono::DateTime<chrono::Utc>) -> Result<chrono::DateTime<chrono::Utc>, String> {
-                let year = chrono::Datelike::year(value);
+            pub fn check_datetime(value: &jiff::Timestamp) -> Result<jiff::Timestamp, String> {
+                let year = value.to_zoned_datetime(jiff::tz::TimeZone::UTC).year();
                 if (0..=9999).contains(&year) {
                     Ok(*value)
                 } else {
@@ -128,8 +127,8 @@ impl RustRuntimeConfig {
                 }
             }
 
-            pub fn duration_nanoseconds(value: &chrono::TimeDelta) -> Result<i64, String> {
-                value.num_nanoseconds().ok_or_else(|| {
+            pub fn duration_nanoseconds(value: &jiff::SignedDuration) -> Result<i64, String> {
+                i64::try_from(value.as_nanos()).map_err(|_| {
                     format!("Duration {value} does not fit the signed 64-bit nanosecond range")
                 })
             }
@@ -157,57 +156,202 @@ impl RustRuntimeConfig {
                     #root_reconnect_policy_reexport
 
                     pub mod __golem_bridge_runtime {
-                    pub use golem_client::bridge::ClientError;
                     pub use golem_client::bridge::GolemServer;
                     pub use golem_client::bridge::ReconnectPolicy;
 
                     #scalar_checks
 
+                    /// The failure of a call of the client.
+                    #[derive(Debug, Clone)]
+                    pub enum ClientError {
+                        InvocationFailed { message: String },
+                        /// The agent does not exist: an unknown ID, the ID of an agent of another
+                        /// type, or an agent that no longer has the fingerprint its client pinned.
+                        NotFound { message: String },
+                        /// A keyed create found an existing agent with the key.
+                        Conflict { message: String },
+                        /// A streaming call could not reach the server within its reconnect window.
+                        Unreachable {
+                            endpoint: String,
+                            window: std::time::Duration,
+                            last_cause: String,
+                        },
+                    }
+
+                    impl std::fmt::Display for ClientError {
+                        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                            match self {
+                                ClientError::InvocationFailed { message }
+                                | ClientError::NotFound { message }
+                                | ClientError::Conflict { message } => write!(f, "{message}"),
+                                ClientError::Unreachable { endpoint, window, last_cause } => {
+                                    write!(f, "{endpoint} was unreachable for {window:?}: {last_cause}")
+                                }
+                            }
+                        }
+                    }
+
+                    impl std::error::Error for ClientError {}
+
+                    impl From<golem_client::bridge::ClientError> for ClientError {
+                        fn from(error: golem_client::bridge::ClientError) -> Self {
+                            match error {
+                                golem_client::bridge::ClientError::InvocationFailed { message } => {
+                                    ClientError::InvocationFailed { message }
+                                }
+                                golem_client::bridge::ClientError::Unreachable { endpoint, window, last_cause } => {
+                                    ClientError::Unreachable { endpoint, window, last_cause }
+                                }
+                            }
+                        }
+                    }
+
+                    impl From<golem_client::invocation_session::SessionTransportError> for ClientError {
+                        fn from(error: golem_client::invocation_session::SessionTransportError) -> Self {
+                            golem_client::bridge::ClientError::from(error).into()
+                        }
+                    }
+
+                    impl From<golem_client::Error<golem_client::api::AgentError>> for ClientError {
+                        fn from(error: golem_client::Error<golem_client::api::AgentError>) -> Self {
+                            let message = error.to_string();
+                            match error {
+                                golem_client::Error::Item(golem_client::api::AgentError::Error404(_)) => ClientError::NotFound { message },
+                                golem_client::Error::Item(golem_client::api::AgentError::Error409(_)) => ClientError::Conflict { message },
+                                _ => ClientError::InvocationFailed { message },
+                            }
+                        }
+                    }
+
+                    impl From<golem_client::Error<golem_client::api::WorkerError>> for ClientError {
+                        fn from(error: golem_client::Error<golem_client::api::WorkerError>) -> Self {
+                            let message = error.to_string();
+                            match error {
+                                golem_client::Error::Item(golem_client::api::WorkerError::Error404(_)) => ClientError::NotFound { message },
+                                _ => ClientError::InvocationFailed { message },
+                            }
+                        }
+                    }
+
+                    /// Options of `create`. `C` is the agent type's local configuration: `()`
+                    /// without one, the `Option` of the value of one declaration, or a tuple of
+                    /// these in declaration order.
+                    #[derive(Debug, Clone, Default)]
+                    pub struct CreateOptions<C = ()> {
+                        /// Creates the keyed agent of the constructor parameters, which fails with
+                        /// [`ClientError::Conflict`] when that agent exists. Without it, each create
+                        /// makes a new agent with a new ID.
+                        pub keyed: bool,
+                        /// Overrides of the local configuration values; `None` keeps a value.
+                        pub config: C,
+                        /// Environment variables added to the ones the manifest defines.
+                        pub env: std::collections::HashMap<String, String>,
+                    }
+
+                    pub(super) fn api_context(config: &golem_client::bridge::Configuration) -> golem_client::Context {
+                        golem_client::Context {
+                            client: reqwest_middleware::ClientWithMiddleware::from(
+                                reqwest::Client::builder().build().unwrap(),
+                            ),
+                            base_url: config.server.url(),
+                            security_token: config.server.token(),
+                        }
+                    }
+
+                    /// Resolves the ID of the configured environment of the configured application
+                    /// in the account of the server token.
+                    pub(super) async fn environment_id(config: &golem_client::bridge::Configuration) -> Result<uuid::Uuid, ClientError> {
+                        golem_client::bridge::environment_id(&config.server.url(), &config.server.token(), &config.app_name, &config.env_name)
+                            .await
+                            .map_err(|error| ClientError::InvocationFailed { message: error.to_string() })
+                    }
+
                     pub(super) async fn create_agent(
                         config: &golem_client::bridge::Configuration,
                         agent_type_name: &str,
                         constructor_parameters: schema::SchemaValue,
-                        phantom_id: Option<uuid::Uuid>,
+                        keyed: bool,
                         agent_config: Vec<golem_client::model::AgentConfigEntryDto>,
-                    ) -> Result<golem_client::model::AgentId, ClientError> {
-                        let client = reqwest_middleware::ClientWithMiddleware::from(
-                            reqwest::Client::builder().build().unwrap()
-                        );
-                        let context = golem_client::Context {
-                            client,
-                            base_url: config.server.url(),
-                            security_token: config.server.token(),
+                        env: std::collections::HashMap<String, String>,
+                    ) -> Result<golem_client::model::AgentReference, ClientError> {
+                        let environment_id = environment_id(config).await?;
+                        let api_client = golem_client::api::AgentClientLive {
+                            context: api_context(config),
                         };
-                        let api_client = golem_client::api::AgentClientLive { context };
-                        let response = golem_client::api::AgentClient::create_agent(
+                        Ok(golem_client::api::AgentClient::create_agent(
                             &api_client,
+                            &environment_id,
+                            agent_type_name,
+                            None,
                             &golem_client::model::CreateAgentRequest {
-                                app_name: config.app_name.to_string(),
-                                env_name: config.env_name.to_string(),
-                                agent_type_name: agent_type_name.to_string(),
-                                parameters: schema::ExternalSchemaValue::try_from(
-                                    constructor_parameters,
-                                ).map_err(|__e| ClientError::InvocationFailed {
-                                    message: format!("Failed to validate constructor parameters: {__e}"),
-                                })?,
-                                phantom_id,
+                                parameters: schema::ExternalSchemaValue::try_from(constructor_parameters)
+                                    .map_err(|__e| ClientError::InvocationFailed {
+                                        message: format!("Failed to validate constructor parameters: {__e}"),
+                                    })?,
                                 config: Some(agent_config),
+                                env: Some(env),
+                                keyed: Some(keyed),
                             },
+                        ).await?)
+                    }
+
+                    pub(super) async fn upsert_agent(
+                        config: &golem_client::bridge::Configuration,
+                        agent_type_name: &str,
+                        constructor_parameters: schema::SchemaValue,
+                    ) -> Result<golem_client::model::AgentReference, ClientError> {
+                        let environment_id = environment_id(config).await?;
+                        let api_client = golem_client::api::AgentClientLive {
+                            context: api_context(config),
+                        };
+                        Ok(golem_client::api::AgentClient::upsert_agent(
+                            &api_client,
+                            &environment_id,
+                            agent_type_name,
+                            &golem_client::model::AgentKeyRequest {
+                                parameters: schema::ExternalSchemaValue::try_from(constructor_parameters)
+                                    .map_err(|__e| ClientError::InvocationFailed {
+                                        message: format!("Failed to validate constructor parameters: {__e}"),
+                                    })?,
+                            },
+                        ).await?)
+                    }
+
+                    /// The fingerprint of the existing agent of `agent_type_name` with the ID.
+                    pub(super) async fn agent_fingerprint(
+                        config: &golem_client::bridge::Configuration,
+                        agent_type_name: &str,
+                        agent_id: golem_common::model::AgentId,
+                    ) -> Result<uuid::Uuid, ClientError> {
+                        let environment_id = environment_id(config).await?;
+                        let api_client = golem_client::api::WorkerClientLive {
+                            context: api_context(config),
+                        };
+                        let metadata = golem_client::api::WorkerClient::get_worker_metadata(
+                            &api_client,
+                            &environment_id,
+                            &agent_id.0,
+                            None,
                         ).await?;
-                        Ok(response.agent_id)
+                        if metadata.agent_type_name.as_ref().map(|name| name.0.as_str()) != Some(agent_type_name) {
+                            return Err(ClientError::NotFound {
+                                message: format!("Agent {} is not a {agent_type_name} agent", agent_id.0),
+                            });
+                        }
+                        Ok(metadata.fingerprint.0)
                     }
 
                     #[derive(Debug, Clone)]
                     pub struct EphemeralInvocationResult<T> {
-                        pub agent_id: golem_client::model::AgentId,
-                        pub idempotency_key: String,
+                        pub agent_id: golem_common::model::AgentId,
+                        pub idempotency_key: uuid::Uuid,
                         pub value: T,
                     }
 
                     #[derive(Debug, Clone)]
                     pub struct EphemeralInvocationReceipt {
-                        pub agent_id: golem_client::model::AgentId,
-                        pub idempotency_key: String,
+                        pub agent_id: golem_common::model::AgentId,
+                        pub idempotency_key: uuid::Uuid,
                     }
 
                     pub mod schema {
@@ -223,8 +367,6 @@ impl RustRuntimeConfig {
             RustBridgeMode::GuestWasmRpc => quote! {
                 use golem_rust::schema::wit::wire as __wire;
                 pub mod __golem_bridge_runtime {
-                    pub use golem_rust::agentic::EphemeralInvocationResult;
-
                     #scalar_checks
 
                     #[derive(Debug, Clone)]
@@ -234,6 +376,42 @@ impl RustRuntimeConfig {
                         RpcFailed { message: String },
                         MissingResult { method: String },
                         ConfigEncodingFailed { message: String },
+                        /// The agent does not exist: an unknown ID, or the ID of an agent of
+                        /// another type.
+                        NotFound { message: String },
+                        /// A keyed create found an existing agent with the key.
+                        Conflict { message: String },
+                        /// The caller lacks the permission for the operation. Creating an agent
+                        /// and invoking a method need the applicable permission on the target.
+                        /// Observing or cancelling an invocation needs the caller to be the
+                        /// starter of the invocation or a manager of its target.
+                        PermissionDenied { message: String },
+                        /// The awaited invocation was cancelled.
+                        Cancelled { message: String },
+                        /// The invocation is already running, and running invocations cannot be
+                        /// cancelled.
+                        CannotCancelRunning { message: String },
+                    }
+
+                    impl From<golem_rust::golem_agentic::golem::agent::host::RpcError> for ClientError {
+                        fn from(error: golem_rust::golem_agentic::golem::agent::host::RpcError) -> Self {
+                            golem_rust::agentic::reflection::agentic_rpc_error_to_reflect(error).into()
+                        }
+                    }
+
+                    impl From<golem_rust::GolemReflectError> for ClientError {
+                        fn from(error: golem_rust::GolemReflectError) -> Self {
+                            match error {
+                                golem_rust::GolemReflectError::RemoteNotFound(message) => ClientError::NotFound { message },
+                                golem_rust::GolemReflectError::Conflict(message) => ClientError::Conflict { message },
+                                golem_rust::GolemReflectError::Denied(message) => ClientError::PermissionDenied { message },
+                                golem_rust::GolemReflectError::Cancelled(message) => ClientError::Cancelled { message },
+                                golem_rust::GolemReflectError::CannotCancelRunning(message) => ClientError::CannotCancelRunning { message },
+                                golem_rust::GolemReflectError::SchemaEncode(message) => ClientError::SchemaEncodeFailed { message },
+                                golem_rust::GolemReflectError::SchemaDecode(message) => ClientError::SchemaDecodeFailed { message },
+                                error => ClientError::RpcFailed { message: error.to_string() },
+                            }
+                        }
                     }
 
                     pub mod schema {
@@ -394,6 +572,7 @@ impl RustBridgeGenerator {
                     "__golem_bridge_types",
                     "AgentBinary",
                     "AgentText",
+                    "CreateOptions",
                     "Quantity",
                     "QuantityUnit",
                     "QuantityValue",
@@ -477,13 +656,12 @@ impl RustBridgeGenerator {
                     "dep:golem-common",
                     "dep:reqwest",
                     "dep:reqwest-middleware",
-                    "dep:serde_json",
                     "uuid/v4",
                 ]);
                 doc["features"]["serde"] =
-                    string_array(&["dep:serde", "chrono/serde", "url/serde", "uuid/serde"]);
+                    string_array(&["dep:serde", "jiff/serde", "url/serde", "uuid/serde"]);
 
-                doc["dependencies"]["chrono"] = dep("0.4.44", &[]);
+                doc["dependencies"]["jiff"] = dep("1.0.1", &[]);
                 doc["dependencies"]["golem-client"] =
                     optional(golem_source.dep_item("golem-client", &[])?)?;
                 doc["dependencies"]["golem-common"] =
@@ -491,7 +669,7 @@ impl RustBridgeGenerator {
                 doc["dependencies"]["reqwest"] = optional_dep("0.13", &["rustls"]);
                 doc["dependencies"]["reqwest-middleware"] = optional_dep("0.5", &[]);
                 doc["dependencies"]["serde"] = optional_dep("1", &["derive", "std"]);
-                doc["dependencies"]["serde_json"] = optional_dep("1", &[]);
+                doc["dependencies"]["serde_json"] = dep("1", &[]);
                 doc["dependencies"]["url"] = dep("2.5.7", &[]);
                 doc["dependencies"]["uuid"] = dep("1.18.1", &[]);
             }
@@ -501,9 +679,12 @@ impl RustBridgeGenerator {
                 } else {
                     sdk_overrides()?.golem_rust_dependency()
                 };
-                doc["dependencies"]["chrono"] = dep("0.4.42", &[]);
-                doc["dependencies"]["golem-rust"] =
-                    sdk_dependency.as_toml_item(&["export_golem_agentic", "macro"])?;
+                doc["dependencies"]["jiff"] = dep("1.0.1", &[]);
+                doc["dependencies"]["golem-rust"] = sdk_dependency.as_toml_item(&[
+                    "export_golem_agentic",
+                    "macro",
+                    "serde_json_types",
+                ])?;
                 doc["dependencies"]["serde"] = dep("1", &["derive"]);
                 doc["dependencies"]["url"] = dep("2.5.7", &[]);
                 doc["dependencies"]["uuid"] = dep("1.18.1", &["v4"]);
@@ -557,7 +738,8 @@ impl RustBridgeGenerator {
             .cloned()
             .collect();
 
-        let mut config_param_defs = Vec::new();
+        let mut config_param_names = Vec::new();
+        let mut config_param_types = Vec::new();
         let mut config_encode_stmts = Vec::new();
         for config in &local_configs {
             let param_name_str = format!(
@@ -571,7 +753,8 @@ impl RustBridgeGenerator {
             );
             let param_name = Ident::new(&self.to_rust_ident(&param_name_str), Span::call_site());
             let param_type = self.type_reference(&config.value_type, false)?;
-            config_param_defs.push(quote! { #param_name: Option<#param_type> });
+            config_param_names.push(param_name.clone());
+            config_param_types.push(quote! { Option<#param_type> });
 
             let path_segments: Vec<TokenStream> = config
                 .path
@@ -601,10 +784,6 @@ impl RustBridgeGenerator {
                         &__config_graph.root,
                         &__config_value,
                     ).map_err(|__e| crate::__golem_bridge_runtime::ClientError::InvocationFailed { message: format!("Failed to render config value: {__e}") })?;
-                    session_config.push(golem_common::model::invocation_session_public::PublicConfigEntry {
-                        path: vec![#(#path_segments),*],
-                        value: __config_json.clone(),
-                    });
                     agent_config.push(golem_client::model::AgentConfigEntryDto {
                         path: vec![#(#path_segments),*],
                         value: __config_json.into(),
@@ -613,107 +792,119 @@ impl RustBridgeGenerator {
             });
         }
 
-        let get_with_config_method = if self.agent_type.mode == AgentMode::Durable
-            && !local_configs.is_empty()
-        {
-            quote! {
-                pub async fn get_with_config(#(#constructor_param_defs,)* #(#config_param_defs,)*) -> Result<Self, crate::__golem_bridge_runtime::ClientError> {
-                    let constructor_parameters: crate::__golem_bridge_runtime::schema::SchemaValue = #constructor_params_value;
-                    let mut agent_config = Vec::new();
-                    let mut session_config = Vec::new();
-                    #(#config_encode_stmts)*
-                    Self::__create(constructor_parameters, None, agent_config, session_config).await
-                }
-            }
-        } else {
-            quote! {}
+        let durable = self.agent_type.mode == AgentMode::Durable;
+        let config_type = match config_param_types.as_slice() {
+            [] => quote! { () },
+            [config_type] => quote! { #config_type },
+            config_types => quote! { (#(#config_types),*) },
         };
-
-        let new_phantom_doc = if self.agent_type.mode == AgentMode::Durable {
-            "Creates a new agent instance with a fresh random phantom id."
-        } else {
-            "Creates a local logical proxy; each invocation receives a fresh final identity."
+        let bind_config = match config_param_names.as_slice() {
+            [] => quote! {},
+            [name] => quote! { let #name = options.config; },
+            names => quote! { let (#(#names),*) = options.config; },
         };
-        let with_config_methods = if !local_configs.is_empty() {
-            let get_phantom_with_config = (self.agent_type.mode == AgentMode::Durable).then(|| quote! {
-                pub async fn get_phantom_with_config(uuid: uuid::Uuid, #(#constructor_param_defs,)* #(#config_param_defs,)*) -> Result<Self, crate::__golem_bridge_runtime::ClientError> {
-                    let constructor_parameters: crate::__golem_bridge_runtime::schema::SchemaValue = #constructor_params_value;
-                    let mut agent_config = Vec::new();
-                    let mut session_config = Vec::new();
-                    #(#config_encode_stmts)*
-                    Self::__create(constructor_parameters, Some(uuid), agent_config, session_config).await
-                }
-            });
-            let new_phantom_id = if self.agent_type.mode == AgentMode::Durable {
-                quote! { Some(uuid::Uuid::new_v4()) }
-            } else {
-                quote! { None }
-            };
-            quote! {
-                #get_with_config_method
-                #get_phantom_with_config
-
-                #[doc = #new_phantom_doc]
-                pub async fn new_phantom_with_config(#(#constructor_param_defs,)* #(#config_param_defs,)*) -> Result<Self, crate::__golem_bridge_runtime::ClientError> {
-                    let constructor_parameters: crate::__golem_bridge_runtime::schema::SchemaValue = #constructor_params_value;
-                    let mut agent_config = Vec::new();
-                    let mut session_config = Vec::new();
-                    #(#config_encode_stmts)*
-                    Self::__create(constructor_parameters, #new_phantom_id, agent_config, session_config).await
-                }
-            }
-        } else {
-            quote! {}
-        };
-
         let global_config = self.global_config();
 
-        let get_method = if self.agent_type.mode == AgentMode::Durable {
+        let upsert_doc = if durable {
+            "Addresses the keyed agent of the constructor parameters. It does not contact the server: the server creates the agent on the first invocation when it is missing."
+        } else {
+            "Addresses the agent type; each invocation runs on a new one-shot instance."
+        };
+        let durable_constructors = durable.then(|| {
             quote! {
-                pub async fn get(#(#constructor_param_defs),*) -> Result<Self, crate::__golem_bridge_runtime::ClientError> {
+                /// Creates an agent, and returns after its initialization.
+                ///
+                /// With `keyed`, it creates the keyed agent of the constructor parameters and fails
+                /// with [`ClientError::Conflict`](crate::__golem_bridge_runtime::ClientError::Conflict)
+                /// when that agent exists; otherwise the new agent has no key and a new ID. `config`
+                /// overrides local configuration values, and `env` adds environment variables to the
+                /// ones the manifest defines.
+                pub async fn create(#(#constructor_param_defs,)* options: crate::__golem_bridge_runtime::CreateOptions<#config_type>) -> Result<Self, crate::__golem_bridge_runtime::ClientError> {
                     let constructor_parameters: crate::__golem_bridge_runtime::schema::SchemaValue = #constructor_params_value;
-                    Self::__create(constructor_parameters, None, vec![], vec![]).await
+                    let mut agent_config = Vec::new();
+                    #bind_config
+                    #(#config_encode_stmts)*
+                    let config = CONFIG.get().expect("Configuration has not been set");
+                    let reference = crate::__golem_bridge_runtime::create_agent(
+                        config,
+                        #agent_type_name,
+                        constructor_parameters,
+                        options.keyed,
+                        agent_config,
+                        options.env,
+                    ).await?;
+                    let agent_id = golem_common::model::AgentId(reference.agent_id);
+                    Ok(Self {
+                        constructor_parameters: None,
+                        target: Some((agent_id, reference.agent_fingerprint)),
+                        agent_id: std::sync::Arc::new(std::sync::OnceLock::from(agent_id)),
+                    })
+                }
+
+                /// Addresses the existing agent with the ID. It never creates the agent: an unknown
+                /// ID, or the ID of an agent of another type, fails with
+                /// [`ClientError::NotFound`](crate::__golem_bridge_runtime::ClientError::NotFound).
+                pub async fn get_by_id(agent_id: golem_common::model::AgentId) -> Result<Self, crate::__golem_bridge_runtime::ClientError> {
+                    let config = CONFIG.get().expect("Configuration has not been set");
+                    let fingerprint = crate::__golem_bridge_runtime::agent_fingerprint(config, #agent_type_name, agent_id).await?;
+                    Ok(Self {
+                        constructor_parameters: None,
+                        target: Some((agent_id, fingerprint)),
+                        agent_id: std::sync::Arc::new(std::sync::OnceLock::from(agent_id)),
+                    })
+                }
+
+                /// Returns the ID of the agent. A client of `upsert` asks the server the first time,
+                /// and the server creates the agent when it is missing.
+                pub async fn agent_id(&self) -> Result<golem_common::model::AgentId, crate::__golem_bridge_runtime::ClientError> {
+                    if let Some(agent_id) = self.agent_id.get() {
+                        return Ok(*agent_id);
+                    }
+                    let config = CONFIG.get().expect("Configuration has not been set");
+                    let reference = crate::__golem_bridge_runtime::upsert_agent(
+                        config,
+                        #agent_type_name,
+                        self.keyed_parameters()?.clone(),
+                    ).await?;
+                    let agent_id = golem_common::model::AgentId(reference.agent_id);
+                    Ok(*self.agent_id.get_or_init(|| agent_id))
                 }
             }
-        } else {
-            quote! {}
-        };
-        let get_phantom_method = (self.agent_type.mode == AgentMode::Durable).then(|| quote! {
-            pub async fn get_phantom(uuid: uuid::Uuid, #(#constructor_param_defs),*) -> Result<Self, crate::__golem_bridge_runtime::ClientError> {
-                let constructor_parameters: crate::__golem_bridge_runtime::schema::SchemaValue = #constructor_params_value;
-                Self::__create(constructor_parameters, Some(uuid), vec![], vec![]).await
-            }
         });
-        let new_phantom_id = if self.agent_type.mode == AgentMode::Durable {
-            quote! { Some(uuid::Uuid::new_v4()) }
-        } else {
-            quote! { None }
-        };
-        let agent_id_field = (self.agent_type.mode == AgentMode::Durable)
-            .then(|| quote! { agent_id: golem_client::model::AgentId, });
-        let agent_config_field = (self.agent_type.mode == AgentMode::Ephemeral).then(|| {
-            quote! { agent_config: Vec<golem_client::model::AgentConfigEntryDto>, }
-        });
-        let agent_id_accessor = (self.agent_type.mode == AgentMode::Durable).then(|| {
+        let client_fields = if durable {
             quote! {
-                pub fn agent_id(&self) -> &golem_client::model::AgentId { &self.agent_id }
+                /// The constructor parameters used by a client of `upsert` to address the agent by key.
+                constructor_parameters: Option<crate::__golem_bridge_runtime::schema::SchemaValue>,
+                /// The ID and the fingerprint of the agent of a client of `create` or `get_by_id`;
+                /// its invocations name the agent by them.
+                target: Option<(golem_common::model::AgentId, uuid::Uuid)>,
+                agent_id: std::sync::Arc<std::sync::OnceLock<golem_common::model::AgentId>>,
             }
-        });
-        let ephemeral_local_return = (self.agent_type.mode == AgentMode::Ephemeral).then(|| {
+        } else {
             quote! {
-                return Ok(Self { constructor_parameters, phantom_id: None, agent_config, session_config });
+                constructor_parameters: Option<crate::__golem_bridge_runtime::schema::SchemaValue>,
             }
-        });
-        let invocation_config = if self.agent_type.mode == AgentMode::Ephemeral {
-            quote! { Some(self.agent_config.clone()) }
-        } else {
-            quote! { None }
         };
-        let created_fields = if self.agent_type.mode == AgentMode::Durable {
-            quote! { constructor_parameters, phantom_id, agent_id, session_config }
+        let upsert_fields = if durable {
+            quote! {
+                constructor_parameters: Some(constructor_parameters),
+                target: None,
+                agent_id: std::sync::Arc::new(std::sync::OnceLock::new()),
+            }
         } else {
-            {
-                quote! { constructor_parameters, phantom_id: None, agent_config, session_config }
+            quote! { constructor_parameters: Some(constructor_parameters), }
+        };
+        let invocation_target = if durable {
+            quote! {
+                let (agent_id, parameters, expected_fingerprint) = match &self.target {
+                    Some((agent_id, fingerprint)) => (Some(agent_id.0), None, Some(*fingerprint)),
+                    None => (None, Some(self.keyed_parameters()?.clone()), None),
+                };
+            }
+        } else {
+            quote! {
+                let (agent_id, parameters, expected_fingerprint) =
+                    (None, Some(self.keyed_parameters()?.clone()), None);
             }
         };
 
@@ -766,27 +957,17 @@ impl RustBridgeGenerator {
 
             #[derive(Debug, Clone)]
             pub struct #client_struct_name {
-                constructor_parameters: crate::__golem_bridge_runtime::schema::SchemaValue,
-                phantom_id: Option<uuid::Uuid>,
-                session_config: Vec<golem_common::model::invocation_session_public::PublicConfigEntry>,
-                #agent_config_field
-                #agent_id_field
+                #client_fields
             }
 
             impl #client_struct_name {
-                #get_method
-
-                #get_phantom_method
-
-                #[doc = #new_phantom_doc]
-                pub async fn new_phantom(#(#constructor_param_defs),*) -> Result<Self, crate::__golem_bridge_runtime::ClientError> {
+                #[doc = #upsert_doc]
+                pub fn upsert(#(#constructor_param_defs),*) -> Result<Self, crate::__golem_bridge_runtime::ClientError> {
                     let constructor_parameters: crate::__golem_bridge_runtime::schema::SchemaValue = #constructor_params_value;
-                    Self::__create(constructor_parameters, #new_phantom_id, vec![], vec![]).await
+                    Ok(Self { #upsert_fields })
                 }
 
-                #with_config_methods
-
-                #agent_id_accessor
+                #durable_constructors
 
                 /// Returns the configured worker service URL.
                 pub fn worker_service_url() -> reqwest::Url {
@@ -798,23 +979,11 @@ impl RustBridgeGenerator {
                     CONFIG.get().expect("Configuration has not been set").server.token()
                 }
 
-                async fn __create(
-                    constructor_parameters: crate::__golem_bridge_runtime::schema::SchemaValue,
-                    phantom_id: Option<uuid::Uuid>,
-                    agent_config: Vec<golem_client::model::AgentConfigEntryDto>,
-                    session_config: Vec<golem_common::model::invocation_session_public::PublicConfigEntry>,
-                ) -> Result<Self, crate::__golem_bridge_runtime::ClientError> {
-                    #ephemeral_local_return
-                    let config = CONFIG.get().expect("Configuration has not been set");
-                    let agent_id = crate::__golem_bridge_runtime::create_agent(
-                        config,
-                        #agent_type_name,
-                        constructor_parameters.clone(),
-                        phantom_id,
-                        agent_config,
-                    ).await?;
-
-                    Ok(Self { #created_fields })
+                /// The constructor parameters that name a keyed agent.
+                fn keyed_parameters(&self) -> Result<&crate::__golem_bridge_runtime::schema::SchemaValue, crate::__golem_bridge_runtime::ClientError> {
+                    self.constructor_parameters.as_ref().ok_or_else(|| crate::__golem_bridge_runtime::ClientError::InvocationFailed {
+                        message: format!("The {} client addresses an agent by ID and has no constructor parameters", #agent_type_name),
+                    })
                 }
 
                 #(#methods)*
@@ -824,34 +993,28 @@ impl RustBridgeGenerator {
                     method_name: &str,
                     method_parameters: crate::__golem_bridge_runtime::schema::SchemaValue,
                     mode: golem_client::model::AgentInvocationMode,
-                    schedule_at: Option<chrono::DateTime<chrono::Utc>>,
+                    schedule_at: Option<jiff::Timestamp>,
                 ) -> Result<golem_client::model::AgentInvocationResult, crate::__golem_bridge_runtime::ClientError> {
                     let config = CONFIG.get().expect("Configuration has not been set");
-
-                    let client = reqwest_middleware::ClientWithMiddleware::from(
-                        reqwest::Client::builder().build().unwrap()
-                    );
-                    let context = golem_client::Context {
-                        client,
-                        base_url: config.server.url(),
-                        security_token: config.server.token(),
+                    #invocation_target
+                    let environment_id = crate::__golem_bridge_runtime::environment_id(config).await?;
+                    let client = golem_client::api::AgentClientLive {
+                        context: crate::__golem_bridge_runtime::api_context(config),
                     };
-                    let client = golem_client::api::AgentClientLive { context };
                     let response = golem_client::api::AgentClient::invoke_agent(
                         &client,
+                        &environment_id,
+                        #agent_type_name,
                         None,
                         &golem_client::model::AgentInvocationRequest {
-                            app_name: config.app_name.to_string(),
-                            env_name: config.env_name.to_string(),
-                            agent_type_name: #agent_type_name.to_string(),
-                            parameters: crate::__golem_bridge_runtime::schema::ExternalSchemaValue::try_from(
-                                self.constructor_parameters.clone(),
-                            ).map_err(|__e| crate::__golem_bridge_runtime::ClientError::InvocationFailed {
-                                message: format!("Failed to validate constructor parameters: {__e}"),
-                            })?,
-                            phantom_id: self.phantom_id,
-                            config: #invocation_config,
-                            method_name: method_name.to_string(),
+                            agent_id,
+                            parameters: parameters
+                                .map(crate::__golem_bridge_runtime::schema::ExternalSchemaValue::try_from)
+                                .transpose()
+                                .map_err(|__e| crate::__golem_bridge_runtime::ClientError::InvocationFailed {
+                                    message: format!("Failed to validate constructor parameters: {__e}"),
+                                })?,
+                            method: method_name.to_string(),
                             method_parameters: crate::__golem_bridge_runtime::schema::ExternalSchemaValue::try_from(
                                 method_parameters,
                             ).map_err(|__e| crate::__golem_bridge_runtime::ClientError::InvocationFailed {
@@ -859,9 +1022,7 @@ impl RustBridgeGenerator {
                             })?,
                             mode,
                             schedule_at,
-                            idempotency_key: None,
-                            deployment_revision: None,
-                            owner_account_email: None,
+                            expected_fingerprint,
                         },
                     )
                     .await?;
@@ -870,6 +1031,8 @@ impl RustBridgeGenerator {
             }
 
             #global_config
+
+            pub use crate::__golem_bridge_runtime::CreateOptions;
             }
 
             #[cfg(feature = "client")]
@@ -890,8 +1053,6 @@ impl RustBridgeGenerator {
         let constructor_param_names = self.input_param_ident_names_unique(&constructor_input)?;
         let constructor_param_defs =
             self.input_param_defs_with_ident_names(&constructor_input, &constructor_param_names)?;
-        let constructor_param_refs =
-            self.input_param_refs_with_ident_names(&constructor_param_names);
         let constructor_params_value =
             self.guest_input_wire(&constructor_input, &constructor_param_names, false)?;
 
@@ -905,28 +1066,13 @@ impl RustBridgeGenerator {
 
         let mut impl_names = ParameterNaming::new();
         let guest_method_names = self.allocate_guest_method_names(&mut impl_names)?;
-        let has_get_method = guest_method_names
-            .iter()
-            .any(|names| names.await_name == "get");
-        let get_method_name = (self.agent_type.mode == AgentMode::Durable).then(|| {
-            if has_get_method {
-                Self::ident_from_name(impl_names.fresh("get_"))
-            } else {
-                Self::ident_from_name(impl_names.fresh("get"))
-            }
-        });
-        let get_phantom_method_name = (self.agent_type.mode == AgentMode::Durable)
-            .then(|| Self::ident_from_name(impl_names.fresh("get_phantom")));
-        let new_phantom_method_name = Self::ident_from_name(impl_names.fresh("new_phantom"));
-        let get_with_config_method_name = (self.agent_type.mode == AgentMode::Durable
-            && !local_configs.is_empty())
-        .then(|| Self::ident_from_name(impl_names.fresh("get_with_config")));
-        let get_phantom_with_config_method_name = (self.agent_type.mode == AgentMode::Durable
-            && !local_configs.is_empty())
-        .then(|| Self::ident_from_name(impl_names.fresh("get_phantom_with_config")));
-        let new_phantom_with_config_method_name = (!local_configs.is_empty())
-            .then(|| Self::ident_from_name(impl_names.fresh("new_phantom_with_config")));
-        let create_method_name = Self::ident_from_name(impl_names.fresh("__create"));
+        let durable = self.agent_type.mode == AgentMode::Durable;
+        let upsert_method_name = Self::ident_from_name(impl_names.fresh("upsert"));
+        let create_method_name = durable.then(|| Self::ident_from_name(impl_names.fresh("create")));
+        let get_by_id_method_name =
+            durable.then(|| Self::ident_from_name(impl_names.fresh("get_by_id")));
+        let agent_id_method_name =
+            durable.then(|| Self::ident_from_name(impl_names.fresh("agent_id")));
         let with_scope_card_method_name =
             Self::ident_from_name(impl_names.fresh("with_scope_card"));
         let set_default_scope_card_method_name =
@@ -956,20 +1102,13 @@ impl RustBridgeGenerator {
             )?);
         }
 
-        let mut create_signature_names = ParameterNaming::new();
-        create_signature_names.reserve_many(constructor_param_names.clone());
-        let phantom_id_param = Self::ident_from_name(
-            create_signature_names.fresh(self.to_rust_ident("__golem_bridge_phantom_id")),
-        );
-        let agent_config_param = Self::ident_from_name(
-            create_signature_names.fresh(self.to_rust_ident("__golem_bridge_agent_config")),
-        );
-
-        let mut config_param_defs = Vec::new();
+        let mut config_param_names = Vec::new();
+        let mut config_param_types = Vec::new();
         let mut config_encode_stmts = Vec::new();
         let mut config_names = ParameterNaming::new();
         config_names.reserve_many(constructor_param_names.clone());
-        config_names.reserve(phantom_id_param.to_string());
+        let options_param =
+            Self::ident_from_name(config_names.fresh(self.to_rust_ident("__golem_bridge_options")));
         let agent_config_values = Self::ident_from_name(
             config_names.fresh(self.to_rust_ident("__golem_bridge_agent_config_values")),
         );
@@ -986,7 +1125,8 @@ impl RustBridgeGenerator {
             let param_name =
                 Self::ident_from_name(config_names.fresh(self.to_rust_ident(&param_name_str)));
             let param_type = self.type_reference(&config.value_type, false)?;
-            config_param_defs.push(quote! { #param_name: Option<#param_type> });
+            config_param_names.push(param_name.clone());
+            config_param_types.push(quote! { Option<#param_type> });
 
             let path_segments: Vec<TokenStream> = config
                 .path
@@ -1013,88 +1153,78 @@ impl RustBridgeGenerator {
             });
         }
 
-        let get_with_config_method = if self.agent_type.mode == AgentMode::Durable
-            && !local_configs.is_empty()
-        {
-            let get_with_config_method_name = get_with_config_method_name
-                .as_ref()
-                .expect("durable agents with local config allocate get_with_config");
+        let config_type = match config_param_types.as_slice() {
+            [] => quote! { () },
+            [config_type] => quote! { #config_type },
+            config_types => quote! { (#(#config_types),*) },
+        };
+        let bind_config = match config_param_names.as_slice() {
+            [] => quote! {},
+            [name] => quote! { let #name = #options_param.config; },
+            names => quote! { let (#(#names),*) = #options_param.config; },
+        };
+        let upsert_doc = if durable {
+            "Connects to the keyed agent of the constructor parameters, and creates it when it is missing. An initialized agent is reused without rerunning its constructor."
+        } else {
+            "Connects to the agent type; each invocation runs on a new one-shot instance."
+        };
+        let new_client = quote! {
+            Self {
+                wasm_rpc,
+                __golem_default_scope_card: ::core::default::Default::default(),
+            }
+        };
+        let durable_constructors = durable.then(|| {
+            let create_method_name = create_method_name.as_ref().expect("durable agents allocate create");
+            let get_by_id_method_name = get_by_id_method_name.as_ref().expect("durable agents allocate get_by_id");
+            let agent_id_method_name = agent_id_method_name.as_ref().expect("durable agents allocate agent_id");
             quote! {
-                pub fn #get_with_config_method_name(#(#constructor_param_defs,)* #(#config_param_defs,)*) -> Result<Self, crate::__golem_bridge_runtime::ClientError> {
+                /// Creates a durable agent, and returns after its successful initialization.
+                ///
+                /// With `keyed`, it creates the keyed agent of the constructor parameters and fails
+                /// with [`golem_rust::GolemReflectError::Conflict`] when it already exists. Otherwise
+                /// the new agent has no key and a new ID. `config` overrides the agent's local
+                /// configuration, and `env` adds environment variables to the ones the manifest defines.
+                pub async fn #create_method_name(
+                    #(#constructor_param_defs,)*
+                    #options_param: golem_rust::CreateOptions<#config_type>,
+                ) -> Result<Self, crate::__golem_bridge_runtime::ClientError> {
                     let mut #agent_config_values = Vec::new();
+                    #bind_config
                     #(#config_encode_stmts)*
-                    Self::#create_method_name(None, #agent_config_values, #(#constructor_param_refs),*)
+                    let constructor_value = #constructor_params_value;
+                    let wasm_rpc = golem_rust::agentic::__create_agent(
+                        #agent_type_name,
+                        constructor_value,
+                        golem_rust::CreateOptions {
+                            keyed: #options_param.keyed,
+                            config: #agent_config_values,
+                            env: #options_param.env,
+                        },
+                    )
+                    .await
+                    .map_err(crate::__golem_bridge_runtime::ClientError::from)?;
+                    Ok(#new_client)
                 }
-            }
-        } else {
-            quote! {}
-        };
 
-        let new_phantom_doc = if self.agent_type.mode == AgentMode::Durable {
-            "Creates a new agent instance with a fresh random phantom id."
-        } else {
-            "Creates a local logical proxy; each invocation receives a fresh final identity."
-        };
-        let with_config_methods = if !local_configs.is_empty() {
-            let new_phantom_with_config_method_name = new_phantom_with_config_method_name
-                .as_ref()
-                .expect("agents with local config allocate new_phantom_with_config");
-            let get_phantom_with_config_method = get_phantom_with_config_method_name
-                .as_ref()
-                .map(|get_phantom_with_config_method_name| {
-                    quote! {
-                        pub fn #get_phantom_with_config_method_name(#phantom_id_param: golem_rust::Uuid, #(#constructor_param_defs,)* #(#config_param_defs,)*) -> Result<Self, crate::__golem_bridge_runtime::ClientError> {
-                            let mut #agent_config_values = Vec::new();
-                            #(#config_encode_stmts)*
-                            Self::#create_method_name(Some(#phantom_id_param), #agent_config_values, #(#constructor_param_refs),*)
-                        }
-                    }
-                });
-            let new_phantom_id = if self.agent_type.mode == AgentMode::Durable {
-                quote! { Some(golem_rust::Uuid::new_v4()) }
-            } else {
-                quote! { None }
-            };
-            quote! {
-                #get_with_config_method
-
-                #get_phantom_with_config_method
-
-                #[doc = #new_phantom_doc]
-                pub fn #new_phantom_with_config_method_name(#(#constructor_param_defs,)* #(#config_param_defs,)*) -> Result<Self, crate::__golem_bridge_runtime::ClientError> {
-                    let mut #agent_config_values = Vec::new();
-                    #(#config_encode_stmts)*
-                    Self::#create_method_name(#new_phantom_id, #agent_config_values, #(#constructor_param_refs),*)
+                /// Connects to the existing agent with the ID. It never creates the agent: an
+                /// unknown ID, or the ID of an agent of another type, fails with
+                /// [`golem_rust::GolemReflectError::RemoteNotFound`].
+                pub fn #get_by_id_method_name(agent_id: &golem_rust::AgentId) -> Result<Self, crate::__golem_bridge_runtime::ClientError> {
+                    let wasm_rpc = golem_rust::agentic::__get_agent_by_id(#agent_type_name, agent_id)
+                        .map_err(crate::__golem_bridge_runtime::ClientError::from)?;
+                    Ok(#new_client)
                 }
-            }
-        } else {
-            quote! {}
-        };
 
-        let get_method = if self.agent_type.mode == AgentMode::Durable {
-            let get_method_name = get_method_name
-                .as_ref()
-                .expect("durable agents allocate get");
-            quote! {
-                pub fn #get_method_name(#(#constructor_param_defs),*) -> Result<Self, crate::__golem_bridge_runtime::ClientError> {
-                    Self::#create_method_name(None, Vec::new(), #(#constructor_param_refs),*)
-                }
-            }
-        } else {
-            quote! {}
-        };
-        let get_phantom_method = get_phantom_method_name.as_ref().map(|get_phantom_method_name| {
-            quote! {
-                pub fn #get_phantom_method_name(#phantom_id_param: golem_rust::Uuid, #(#constructor_param_defs),*) -> Result<Self, crate::__golem_bridge_runtime::ClientError> {
-                    Self::#create_method_name(Some(#phantom_id_param), Vec::new(), #(#constructor_param_refs),*)
+                /// Returns the ID of the agent. On a client of `upsert` it creates the agent when it
+                /// is missing, without invoking a method.
+                pub async fn #agent_id_method_name(&self) -> Result<golem_rust::AgentId, crate::__golem_bridge_runtime::ClientError> {
+                    golem_rust::agentic::__agent_id(&self.wasm_rpc)
+                        .await
+                        .map_err(crate::__golem_bridge_runtime::ClientError::from)
                 }
             }
         });
-        let new_phantom_id = if self.agent_type.mode == AgentMode::Durable {
-            quote! { Some(golem_rust::Uuid::new_v4()) }
-        } else {
-            quote! { None }
-        };
 
         let type_definitions = self.type_definitions()?;
         let multimodals = self.multimodals()?;
@@ -1122,35 +1252,15 @@ impl RustBridgeGenerator {
             }
 
             impl #client_struct_name {
-                #get_method
-
-                #get_phantom_method
-
-                #[doc = #new_phantom_doc]
-                pub fn #new_phantom_method_name(#(#constructor_param_defs),*) -> Result<Self, crate::__golem_bridge_runtime::ClientError> {
-                    Self::#create_method_name(#new_phantom_id, Vec::new(), #(#constructor_param_refs),*)
-                }
-
-                #with_config_methods
-
-                fn #create_method_name(
-                    #phantom_id_param: Option<golem_rust::Uuid>,
-                    #agent_config_param: Vec<golem_rust::golem_agentic::golem::agent::common::TypedAgentConfigValue>,
-                    #(#constructor_param_defs),*
-                ) -> Result<Self, crate::__golem_bridge_runtime::ClientError> {
+                #[doc = #upsert_doc]
+                pub fn #upsert_method_name(#(#constructor_param_defs),*) -> Result<Self, crate::__golem_bridge_runtime::ClientError> {
                     let constructor_value = #constructor_params_value;
-                    let wasm_rpc = golem_rust::golem_agentic::golem::agent::host::WasmRpc::new(
-                        #agent_type_name,
-                        constructor_value,
-                        #phantom_id_param.map(Into::into),
-                        #agent_config_param,
-                    );
-
-                    Ok(Self {
-                        wasm_rpc,
-                        __golem_default_scope_card: ::core::default::Default::default(),
-                    })
+                    let wasm_rpc = golem_rust::agentic::__upsert_agent(#agent_type_name, constructor_value)
+                        .map_err(crate::__golem_bridge_runtime::ClientError::from)?;
+                    Ok(#new_client)
                 }
+
+                #durable_constructors
 
                 /// Returns a view of this client whose awaited method calls lend
                 /// `scope_card` to the callee for the duration of each invocation.
@@ -1808,6 +1918,29 @@ impl RustBridgeGenerator {
             },
         };
         let agent_type_name = self.agent_type.type_name.0.as_str();
+        let key_target = quote! {
+            golem_common::model::invocation_session_public::PublicAgentTarget::Key {
+                constructor_parameters: golem_client::invocation_session::encode_generated_streamless_value(
+                    &__constructor_graph,
+                    self.keyed_parameters()?,
+                ).map_err(|__error| crate::__golem_bridge_runtime::ClientError::InvocationFailed {
+                    message: format!("Failed to encode constructor parameters: {__error}"),
+                })?,
+            }
+        };
+        let target = if self.agent_type.mode == AgentMode::Durable {
+            quote! {
+                match &self.target {
+                    Some((agent_id, fingerprint)) => golem_common::model::invocation_session_public::PublicAgentTarget::Id {
+                        agent_id: *agent_id,
+                        expected_fingerprint: Some(golem_common::model::AgentFingerprint(*fingerprint)),
+                    },
+                    None => #key_target,
+                }
+            }
+        } else {
+            key_target
+        };
 
         Ok(quote! {
             pub async fn #name(
@@ -1828,13 +1961,7 @@ impl RustBridgeGenerator {
                     golem_client::invocation_session::GeneratedEncodeContext::new(__input_graph.clone());
                 let method_parameters: crate::__golem_bridge_runtime::schema::SchemaValue =
                     #method_parameters;
-                let constructor_parameters =
-                    golem_client::invocation_session::encode_generated_streamless_value(
-                        &__constructor_graph,
-                        &self.constructor_parameters,
-                    ).map_err(|__error| crate::__golem_bridge_runtime::ClientError::InvocationFailed {
-                        message: format!("Failed to encode constructor parameters: {__error}"),
-                    })?;
+                let target = #target;
                 let config = CONFIG.get().expect("Configuration has not been set");
                 let request = golem_client::invocation_session::GeneratedInvocationRequest {
                     base_url: config.server.url(),
@@ -1842,12 +1969,11 @@ impl RustBridgeGenerator {
                     selector: golem_common::model::invocation_session_public::InvocationSelector {
                         agent_type: #agent_type_name.to_string(),
                         application: config.app_name.clone(),
-                        constructor_parameters,
+                        target,
                         environment: config.env_name.clone(),
                         method: #method_name.to_string(),
-                        phantom_id: self.phantom_id,
                     },
-                    config: self.session_config.clone(),
+                    config: Vec::new(),
                     idempotency_key: uuid::Uuid::new_v4().to_string(),
                     input_graph: __input_graph,
                     output_graph: #output_graph,
@@ -1939,7 +2065,6 @@ impl RustBridgeGenerator {
             self.guest_await_method(method, names)?,
             self.guest_trigger_method(method, names)?,
             self.guest_schedule_method(method, names)?,
-            self.guest_schedule_cancelable_method(method, names)?,
             self.guest_internal_method(method, names)?,
         ])
     }
@@ -1968,8 +2093,6 @@ impl RustBridgeGenerator {
                     Self::ident_from_name(impl_names.fresh(format!("trigger_{base}")));
                 let schedule_name =
                     Self::ident_from_name(impl_names.fresh(format!("schedule_{base}")));
-                let schedule_cancelable_name =
-                    Self::ident_from_name(impl_names.fresh(format!("schedule_cancelable_{base}")));
                 let internal_name = Self::ident_from_name(
                     impl_names.fresh(format!("__golem_bridge_invoke_{base}")),
                 );
@@ -1987,7 +2110,6 @@ impl RustBridgeGenerator {
                     await_name,
                     trigger_name,
                     schedule_name,
-                    schedule_cancelable_name,
                     internal_name,
                     scheduled_time_param,
                     scope_card_param,
@@ -2045,10 +2167,10 @@ impl RustBridgeGenerator {
 
         match return_type {
             Some(return_type) if ephemeral => Ok(quote! {
-                pub async fn #name(&self, #(#param_defs),*) -> Result<crate::__golem_bridge_runtime::EphemeralInvocationResult<#return_type>, crate::__golem_bridge_runtime::ClientError> {
+                pub async fn #name(&self, #(#param_defs),*) -> Result<golem_rust::InvocationOutput<#return_type>, crate::__golem_bridge_runtime::ClientError> {
                     let (metadata, result) = #client.#internal_name(#(#param_refs,)* #scope_card).await?;
                     let value = result.ok_or_else(|| crate::__golem_bridge_runtime::ClientError::MissingResult { method: #name_lit.to_string() })?;
-                    Ok(crate::__golem_bridge_runtime::EphemeralInvocationResult { metadata, value })
+                    Ok(golem_rust::InvocationOutput { metadata, value })
                 }
             }),
             Some(return_type) => Ok(quote! {
@@ -2058,9 +2180,9 @@ impl RustBridgeGenerator {
                 }
             }),
             None if ephemeral => Ok(quote! {
-                pub async fn #name(&self, #(#param_defs),*) -> Result<crate::__golem_bridge_runtime::EphemeralInvocationResult<()>, crate::__golem_bridge_runtime::ClientError> {
+                pub async fn #name(&self, #(#param_defs),*) -> Result<golem_rust::InvocationOutput<()>, crate::__golem_bridge_runtime::ClientError> {
                     let (metadata, _) = #client.#internal_name(#(#param_refs,)* #scope_card).await?;
-                    Ok(crate::__golem_bridge_runtime::EphemeralInvocationResult { metadata, value: () })
+                    Ok(golem_rust::InvocationOutput { metadata, value: () })
                 }
             }),
             None => Ok(quote! {
@@ -2082,23 +2204,13 @@ impl RustBridgeGenerator {
             self.input_param_defs_with_ident_names(&method.input_schema, &names.param_names)?;
         let name_lit = method.name.as_str();
         let params_wire = self.guest_input_wire(&method.input_schema, &names.param_names, false)?;
-
-        if self.agent_type.mode == AgentMode::Ephemeral {
-            return Ok(quote! {
-                pub fn #name(&self, #(#param_defs),*) -> Result<golem_rust::golem_agentic::golem::agent::host::InvocationMetadata, crate::__golem_bridge_runtime::ClientError> {
-                    let method_parameters = #params_wire;
-                    self.wasm_rpc.invoke(#name_lit, method_parameters, None)
-                        .map_err(|__e| crate::__golem_bridge_runtime::ClientError::RpcFailed { message: format!("{__e:?}") })
-                }
-            });
-        }
+        let (handle_type, decoder) = self.guest_handle_decoder(method)?;
 
         Ok(quote! {
-            pub fn #name(&self, #(#param_defs),*) -> Result<(), crate::__golem_bridge_runtime::ClientError> {
+            pub async fn #name(&self, #(#param_defs),*) -> Result<golem_rust::Invocation<#handle_type>, crate::__golem_bridge_runtime::ClientError> {
                 let method_parameters = #params_wire;
-                self.wasm_rpc.invoke(#name_lit, method_parameters, None)
-                    .map(|_| ())
-                    .map_err(|__e| crate::__golem_bridge_runtime::ClientError::RpcFailed { message: format!("{__e:?}") })
+                let invocation = self.wasm_rpc.trigger(#name_lit.to_string(), method_parameters).await?;
+                Ok(golem_rust::Invocation::__from_agentic(invocation, #decoder)?)
             }
         })
     }
@@ -2114,58 +2226,55 @@ impl RustBridgeGenerator {
             self.input_param_defs_with_ident_names(&method.input_schema, &names.param_names)?;
         let name_lit = method.name.as_str();
         let params_wire = self.guest_input_wire(&method.input_schema, &names.param_names, false)?;
-
-        if self.agent_type.mode == AgentMode::Ephemeral {
-            return Ok(quote! {
-                pub fn #name(&self, #(#param_defs,)* #scheduled_time_param: golem_rust::ScheduledTime) -> Result<golem_rust::golem_agentic::golem::agent::host::InvocationMetadata, crate::__golem_bridge_runtime::ClientError> {
-                    let method_parameters = #params_wire;
-                    self.wasm_rpc.schedule_invocation(#scheduled_time_param, #name_lit, method_parameters, None)
-                        .map(|__receipt| __receipt.metadata)
-                        .map_err(|__e| crate::__golem_bridge_runtime::ClientError::RpcFailed { message: format!("{__e:?}") })
-                }
-            });
-        }
+        let (handle_type, decoder) = self.guest_handle_decoder(method)?;
 
         Ok(quote! {
-            pub fn #name(&self, #(#param_defs,)* #scheduled_time_param: golem_rust::ScheduledTime) -> Result<(), crate::__golem_bridge_runtime::ClientError> {
+            pub async fn #name(&self, #(#param_defs,)* #scheduled_time_param: golem_rust::ScheduledTime) -> Result<golem_rust::Invocation<#handle_type>, crate::__golem_bridge_runtime::ClientError> {
                 let method_parameters = #params_wire;
-                self.wasm_rpc.schedule_invocation(#scheduled_time_param, #name_lit, method_parameters, None)
-                    .map(|_| ())
-                    .map_err(|__e| crate::__golem_bridge_runtime::ClientError::RpcFailed { message: format!("{__e:?}") })
+                let invocation = self.wasm_rpc.schedule(#scheduled_time_param, #name_lit.to_string(), method_parameters).await?;
+                Ok(golem_rust::Invocation::__from_agentic(invocation, #decoder)?)
             }
         })
     }
 
-    fn guest_schedule_cancelable_method(
+    /// The result type of the handle `trigger_*` and `schedule_*` return, and the decoder of its
+    /// result.
+    fn guest_handle_decoder(
         &mut self,
         method: &AgentMethodSchema,
-        names: &GuestMethodNames,
-    ) -> anyhow::Result<TokenStream> {
-        let name = &names.schedule_cancelable_name;
-        let scheduled_time_param = &names.scheduled_time_param;
-        let param_defs =
-            self.input_param_defs_with_ident_names(&method.input_schema, &names.param_names)?;
+    ) -> anyhow::Result<(TokenStream, TokenStream)> {
         let name_lit = method.name.as_str();
-        let params_wire = self.guest_input_wire(&method.input_schema, &names.param_names, false)?;
-
-        if self.agent_type.mode == AgentMode::Ephemeral {
-            return Ok(quote! {
-                pub fn #name(&self, #(#param_defs,)* #scheduled_time_param: golem_rust::ScheduledTime) -> Result<golem_rust::golem_agentic::golem::agent::host::CancelableScheduledInvocationReceipt, crate::__golem_bridge_runtime::ClientError> {
-                    let method_parameters = #params_wire;
-                    self.wasm_rpc.schedule_cancelable_invocation(#scheduled_time_param, #name_lit, method_parameters, None)
-                        .map_err(|__e| crate::__golem_bridge_runtime::ClientError::RpcFailed { message: format!("{__e:?}") })
-                }
-            });
-        }
-
-        Ok(quote! {
-            pub fn #name(&self, #(#param_defs,)* #scheduled_time_param: golem_rust::ScheduledTime) -> Result<golem_rust::golem_agentic::golem::agent::host::CancellationToken, crate::__golem_bridge_runtime::ClientError> {
-                let method_parameters = #params_wire;
-                self.wasm_rpc.schedule_cancelable_invocation(#scheduled_time_param, #name_lit, method_parameters, None)
-                    .map(|__receipt| __receipt.cancellation_token)
-                    .map_err(|__e| crate::__golem_bridge_runtime::ClientError::RpcFailed { message: format!("{__e:?}") })
+        match self.output_return_type(&method.output_schema)? {
+            Some(return_type) => {
+                let decode_body = self.guest_output_wire(&method.output_schema)?;
+                Ok((
+                    return_type.clone(),
+                    quote! {
+                        |__response: Option<golem_rust::schema::wit::wire::SchemaValueTree>| -> Result<#return_type, golem_rust::GolemReflectError> {
+                            let __value = __response.ok_or_else(|| golem_rust::GolemReflectError::MalformedRemoteOutput(
+                                format!("method `{}` returned unit instead of a value", #name_lit),
+                            ))?;
+                            (|| -> Result<#return_type, String> {
+                                #decode_body
+                            })().map_err(golem_rust::GolemReflectError::SchemaDecode)
+                        }
+                    },
+                ))
             }
-        })
+            None => Ok((
+                quote! { () },
+                quote! {
+                    |__response: Option<golem_rust::schema::wit::wire::SchemaValueTree>| -> Result<(), golem_rust::GolemReflectError> {
+                        match __response {
+                            None => Ok(()),
+                            Some(_) => Err(golem_rust::GolemReflectError::MalformedRemoteOutput(
+                                format!("method `{}` returned a value instead of unit", #name_lit),
+                            )),
+                        }
+                    }
+                },
+            )),
+        }
     }
 
     fn guest_internal_method(
@@ -2186,14 +2295,12 @@ impl RustBridgeGenerator {
             Some(return_type) if ephemeral => {
                 let decode_body = self.guest_output_wire(&method.output_schema)?;
                 Ok(quote! {
-                    async fn #name(&self, #(#param_defs,)* #scope_card_param: Option<&golem_rust::permissions::ScopeCard>) -> Result<(golem_rust::golem_agentic::golem::agent::host::InvocationMetadata, Option<#return_type>), crate::__golem_bridge_runtime::ClientError> {
+                    async fn #name(&self, #(#param_defs,)* #scope_card_param: Option<&golem_rust::permissions::ScopeCard>) -> Result<(golem_rust::InvocationMetadata, Option<#return_type>), crate::__golem_bridge_runtime::ClientError> {
                         let #scope_card_param = self.__golem_default_scope_card.resolve(#scope_card_param);
                         let method_parameters = #params_wire;
-                        let invocation = golem_rust::permissions::__async_invoke_and_await(&self.wasm_rpc, #name_lit, method_parameters, #scope_card_param.as_ref());
-                        let metadata = invocation.metadata;
-                        let response = invocation.future.get().await
-                            .map_err(|__e| crate::__golem_bridge_runtime::ClientError::RpcFailed { message: format!("{__e:?}") })?;
-                        match response {
+                        let completed = golem_rust::permissions::__invoke_and_await(&self.wasm_rpc, #name_lit, method_parameters, #scope_card_param.as_ref()).await?;
+                        let metadata = golem_rust::InvocationMetadata::from(completed.metadata);
+                        match completed.result {
                             Some(__value) => {
                                 let __decoded: #return_type = (|| -> Result<#return_type, String> {
                                     #decode_body
@@ -2211,10 +2318,8 @@ impl RustBridgeGenerator {
                     async fn #name(&self, #(#param_defs,)* #scope_card_param: Option<&golem_rust::permissions::ScopeCard>) -> Result<Option<#return_type>, crate::__golem_bridge_runtime::ClientError> {
                         let #scope_card_param = self.__golem_default_scope_card.resolve(#scope_card_param);
                         let method_parameters = #params_wire;
-                        let rpc_result_future = golem_rust::permissions::__async_invoke_and_await(&self.wasm_rpc, #name_lit, method_parameters, #scope_card_param.as_ref()).future;
-                        let response = rpc_result_future.get().await
-                            .map_err(|__e| crate::__golem_bridge_runtime::ClientError::RpcFailed { message: format!("{__e:?}") })?;
-                        match response {
+                        let completed = golem_rust::permissions::__invoke_and_await(&self.wasm_rpc, #name_lit, method_parameters, #scope_card_param.as_ref()).await?;
+                        match completed.result {
                             Some(__value) => {
                                 let __decoded: #return_type = (|| -> Result<#return_type, String> {
                                     #decode_body
@@ -2227,23 +2332,18 @@ impl RustBridgeGenerator {
                 })
             }
             None if ephemeral => Ok(quote! {
-                async fn #name(&self, #(#param_defs,)* #scope_card_param: Option<&golem_rust::permissions::ScopeCard>) -> Result<(golem_rust::golem_agentic::golem::agent::host::InvocationMetadata, Option<()>), crate::__golem_bridge_runtime::ClientError> {
+                async fn #name(&self, #(#param_defs,)* #scope_card_param: Option<&golem_rust::permissions::ScopeCard>) -> Result<(golem_rust::InvocationMetadata, Option<()>), crate::__golem_bridge_runtime::ClientError> {
                     let #scope_card_param = self.__golem_default_scope_card.resolve(#scope_card_param);
-                        let method_parameters = #params_wire;
-                    let invocation = golem_rust::permissions::__async_invoke_and_await(&self.wasm_rpc, #name_lit, method_parameters, #scope_card_param.as_ref());
-                    let metadata = invocation.metadata;
-                    let _response = invocation.future.get().await
-                        .map_err(|__e| crate::__golem_bridge_runtime::ClientError::RpcFailed { message: format!("{__e:?}") })?;
-                    Ok((metadata, Some(())))
+                    let method_parameters = #params_wire;
+                    let completed = golem_rust::permissions::__invoke_and_await(&self.wasm_rpc, #name_lit, method_parameters, #scope_card_param.as_ref()).await?;
+                    Ok((golem_rust::InvocationMetadata::from(completed.metadata), Some(())))
                 }
             }),
             None => Ok(quote! {
                 async fn #name(&self, #(#param_defs,)* #scope_card_param: Option<&golem_rust::permissions::ScopeCard>) -> Result<Option<()>, crate::__golem_bridge_runtime::ClientError> {
                     let #scope_card_param = self.__golem_default_scope_card.resolve(#scope_card_param);
-                        let method_parameters = #params_wire;
-                    let rpc_result_future = golem_rust::permissions::__async_invoke_and_await(&self.wasm_rpc, #name_lit, method_parameters, #scope_card_param.as_ref()).future;
-                    let _response = rpc_result_future.get().await
-                        .map_err(|__e| crate::__golem_bridge_runtime::ClientError::RpcFailed { message: format!("{__e:?}") })?;
+                    let method_parameters = #params_wire;
+                    golem_rust::permissions::__invoke_and_await(&self.wasm_rpc, #name_lit, method_parameters, #scope_card_param.as_ref()).await?;
                     Ok(Some(()))
                 }
             }),
@@ -2317,14 +2417,14 @@ impl RustBridgeGenerator {
 
         if self.agent_type.mode == AgentMode::Ephemeral {
             return Ok(quote! {
-                pub async fn #name(&self, when: chrono::DateTime<chrono::Utc>, #(#param_defs),*) -> Result<crate::__golem_bridge_runtime::EphemeralInvocationReceipt, crate::__golem_bridge_runtime::ClientError> {
+                pub async fn #name(&self, when: jiff::Timestamp, #(#param_defs),*) -> Result<crate::__golem_bridge_runtime::EphemeralInvocationReceipt, crate::__golem_bridge_runtime::ClientError> {
                     let (agent_id, idempotency_key, _) = self.#internal_name(golem_client::model::AgentInvocationMode::Schedule, Some(when), #(#param_refs),*).await?;
                     Ok(crate::__golem_bridge_runtime::EphemeralInvocationReceipt { agent_id, idempotency_key })
                 }
             });
         }
         Ok(quote! {
-            pub async fn #name(&self, when: chrono::DateTime<chrono::Utc>, #(#param_defs),*) -> Result<(), crate::__golem_bridge_runtime::ClientError> {
+            pub async fn #name(&self, when: jiff::Timestamp, #(#param_defs),*) -> Result<(), crate::__golem_bridge_runtime::ClientError> {
                 let _ = self.#internal_name(golem_client::model::AgentInvocationMode::Schedule, Some(when), #(#param_refs),*).await?;
                 Ok(())
             }
@@ -2342,10 +2442,10 @@ impl RustBridgeGenerator {
             Some(return_type) => {
                 let decode_body = self.output_decode_expr(&method.output_schema)?;
                 Ok(quote! {
-                    async fn #name(&self, mode: golem_client::model::AgentInvocationMode, when: Option<chrono::DateTime<chrono::Utc>>, #(#param_defs),*) -> Result<(golem_client::model::AgentId, String, Option<#return_type>), crate::__golem_bridge_runtime::ClientError> {
+                    async fn #name(&self, mode: golem_client::model::AgentInvocationMode, when: Option<jiff::Timestamp>, #(#param_defs),*) -> Result<(golem_common::model::AgentId, uuid::Uuid, Option<#return_type>), crate::__golem_bridge_runtime::ClientError> {
                         let method_parameters: crate::__golem_bridge_runtime::schema::SchemaValue = #params_value;
                         let response = self.invoke(#name_lit, method_parameters, mode, when).await?;
-                        let agent_id = response.agent_id;
+                        let agent_id = golem_common::model::AgentId(response.agent_id);
                         let idempotency_key = response.idempotency_key;
                         match response.result {
                             Some(__typed) => {
@@ -2361,10 +2461,10 @@ impl RustBridgeGenerator {
                 })
             }
             None => Ok(quote! {
-                async fn #name(&self, mode: golem_client::model::AgentInvocationMode, when: Option<chrono::DateTime<chrono::Utc>>, #(#param_defs),*) -> Result<(golem_client::model::AgentId, String, Option<()>), crate::__golem_bridge_runtime::ClientError> {
+                async fn #name(&self, mode: golem_client::model::AgentInvocationMode, when: Option<jiff::Timestamp>, #(#param_defs),*) -> Result<(golem_common::model::AgentId, uuid::Uuid, Option<()>), crate::__golem_bridge_runtime::ClientError> {
                     let method_parameters: crate::__golem_bridge_runtime::schema::SchemaValue = #params_value;
                     let response = self.invoke(#name_lit, method_parameters, mode, when).await?;
-                    Ok((response.agent_id, response.idempotency_key, response.result.map(|_| ())))
+                    Ok((golem_common::model::AgentId(response.agent_id), response.idempotency_key, response.result.map(|_| ())))
                 }
             }),
         }
@@ -3592,6 +3692,13 @@ impl RustBridgeGenerator {
         }
     }
 
+    fn json_type_tokens(&self) -> TokenStream {
+        match self.mode {
+            RustBridgeMode::ExternalRest => quote! { serde_json::Value },
+            RustBridgeMode::GuestWasmRpc => quote! { golem_rust::serde_json::Value },
+        }
+    }
+
     fn emit_encode_expr_mode(
         &mut self,
         val: TokenStream,
@@ -3769,6 +3876,9 @@ impl RustBridgeGenerator {
             }
             SchemaType::String { .. } => {
                 quote! { Ok(crate::__golem_bridge_runtime::schema::SchemaValue::String(#val)) }
+            }
+            SchemaType::Json { .. } => {
+                quote! { Ok(crate::__golem_bridge_runtime::schema::SchemaValue::Json(#val.to_string())) }
             }
             SchemaType::Option { inner, .. } => {
                 let inner_enc = self.emit_encode_expr_mode(
@@ -4085,6 +4195,15 @@ impl RustBridgeGenerator {
             SchemaType::String { .. } => quote! {
                 match #val { crate::__golem_bridge_runtime::schema::SchemaValue::String(__b) => Ok(__b), __other => Err(format!("Expected string value, got {:?}", __other)) }
             },
+            SchemaType::Json { .. } => {
+                let json_type = self.json_type_tokens();
+                quote! {
+                    match #val {
+                        crate::__golem_bridge_runtime::schema::SchemaValue::Json(__b) => __b.parse::<#json_type>().map_err(|__error| __error.to_string()),
+                        __other => Err(format!("Expected json value, got {:?}", __other)),
+                    }
+                }
+            }
             SchemaType::Option { inner, .. } => {
                 let inner_dec = self.emit_decode_expr_mode(
                     quote! { #e },
@@ -4292,7 +4411,7 @@ impl RustBridgeGenerator {
                 match #val { crate::__golem_bridge_runtime::schema::SchemaValue::Datetime { value } => crate::__golem_bridge_runtime::check_datetime(&value), __other => Err(format!("Expected datetime value, got {:?}", __other)) }
             },
             SchemaType::Duration { .. } => quote! {
-                match #val { crate::__golem_bridge_runtime::schema::SchemaValue::Duration(__p) => Ok(chrono::TimeDelta::nanoseconds(__p.nanoseconds)), __other => Err(format!("Expected duration value, got {:?}", __other)) }
+                match #val { crate::__golem_bridge_runtime::schema::SchemaValue::Duration(__p) => Ok(jiff::SignedDuration::from_nanos(__p.nanoseconds)), __other => Err(format!("Expected duration value, got {:?}", __other)) }
             },
             SchemaType::Secret { .. } if self.mode == RustBridgeMode::GuestWasmRpc => quote! {
                 <golem_rust::secrets::GuestSecretHandle as golem_rust::FromSchema>::from_value(&#val)
@@ -4418,6 +4537,7 @@ impl RustBridgeGenerator {
             SchemaType::F64 { .. } => Ok(quote! { f64 }),
             SchemaType::Char { .. } => Ok(quote! { char }),
             SchemaType::String { .. } => Ok(quote! { String }),
+            SchemaType::Json { .. } => Ok(self.json_type_tokens()),
             SchemaType::Option { inner, .. } => {
                 let inner = self.type_reference(inner, box_recursive)?;
                 Ok(quote! { Option<#inner> })
@@ -4469,8 +4589,8 @@ impl RustBridgeGenerator {
             SchemaType::Path { .. } => Ok(quote! { String }),
             SchemaType::Url { .. } => Ok(quote! { url::Url }),
             SchemaType::Uuid { .. } => Ok(self.uuid_type_tokens()),
-            SchemaType::Datetime { .. } => Ok(quote! { chrono::DateTime<chrono::Utc> }),
-            SchemaType::Duration { .. } => Ok(quote! { chrono::TimeDelta }),
+            SchemaType::Datetime { .. } => Ok(quote! { jiff::Timestamp }),
+            SchemaType::Duration { .. } => Ok(quote! { jiff::SignedDuration }),
             SchemaType::Secret { .. } if self.mode == RustBridgeMode::GuestWasmRpc => {
                 Ok(quote! { golem_rust::secrets::GuestSecretHandle })
             }
@@ -4990,12 +5110,12 @@ fn path_dep(path: &str, features: &[&str]) -> Item {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use golem_common::model::Empty;
     use golem_common::model::agent::{AgentMode, AgentTypeName, Snapshotting};
     use golem_common::schema::{
         AgentConstructorSchema, AgentMethodSchema, InputSchema, NamedField, OutputSchema,
         SchemaGraph, SchemaType,
     };
+    use golem_schema::Empty;
     use test_r::test;
 
     #[test]
@@ -5019,23 +5139,6 @@ mod tests {
     }
 
     #[test]
-    fn external_runtime_prelude_preserves_rest_runtime_paths() {
-        let mut generator =
-            RustBridgeGenerator::new(minimal_agent_type("AlphaAgent"), Utf8Path::new("."), true)
-                .unwrap();
-
-        let rendered = generator.generate_lib_rs_tokens().unwrap().to_string();
-
-        assert!(rendered.contains("pub use golem_client :: bridge :: ClientError"));
-        assert!(rendered.contains("pub mod __golem_bridge_runtime"));
-        assert!(rendered.contains("pub use golem_client :: bridge :: GolemServer"));
-        assert!(rendered.contains("pub use golem_common :: schema :: *"));
-        assert!(rendered.contains("pub use golem_common :: agentic :: *"));
-        assert!(rendered.contains("golem_client :: api :: AgentClient :: create_agent"));
-        assert!(rendered.contains("reqwest_middleware :: ClientWithMiddleware"));
-    }
-
-    #[test]
     fn external_generation_preserves_rest_cargo_dependencies_and_api_shape() {
         let dir = tempfile::TempDir::new().unwrap();
         let target_path =
@@ -5054,7 +5157,7 @@ mod tests {
         let cargo_toml = std::fs::read_to_string(target_path.join("Cargo.toml")).unwrap();
         assert!(cargo_toml.contains("name = \"alpha-agent-client\""));
         for dependency in [
-            "chrono",
+            "jiff",
             "golem-client",
             "golem-common",
             "reqwest",
@@ -5071,9 +5174,8 @@ mod tests {
         assert!(cargo_toml.contains("[features]"));
         assert!(cargo_toml.contains("default = [\"client\"]"));
         assert!(
-            cargo_toml.contains(
-                "serde = [\"dep:serde\", \"chrono/serde\", \"url/serde\", \"uuid/serde\"]"
-            )
+            cargo_toml
+                .contains("serde = [\"dep:serde\", \"jiff/serde\", \"url/serde\", \"uuid/serde\"]")
         );
         assert!(cargo_toml.contains("uuid = \"1.18.1\""));
         assert!(cargo_toml.contains("\"uuid/v4\""));
@@ -5082,17 +5184,21 @@ mod tests {
 
         let lib_rs = std::fs::read_to_string(target_path.join("src/lib.rs")).unwrap();
         for rest_shape in [
-            "pub async fn get(",
-            "pub async fn get_phantom(",
-            "pub async fn new_phantom(",
+            "pub fn upsert(",
+            "pub async fn create(",
+            "pub async fn get_by_id(",
+            "pub async fn agent_id(",
             "pub fn configure(",
             "server: golem_client::bridge::GolemServer",
             "pub mod __golem_bridge_runtime",
             "pub use golem_client::bridge::GolemServer",
-            "pub use golem_client::bridge::ClientError",
+            "pub enum ClientError",
+            "pub struct CreateOptions",
             "pub use golem_common::schema::*",
             "pub use golem_common::agentic::*",
+            "golem_client::bridge::environment_id(",
             "golem_client::api::AgentClient::create_agent",
+            "golem_client::api::AgentClient::upsert_agent",
             "golem_client::api::AgentClient::invoke_agent",
             "reqwest_middleware::ClientWithMiddleware",
         ] {
@@ -5150,6 +5256,8 @@ mod tests {
         assert!(rendered.contains("invoke_generated("));
         assert!(rendered.contains("register_input("));
         assert!(rendered.contains("register_output("));
+        assert!(rendered.contains("PublicAgentTarget::Key"));
+        assert!(!rendered.contains("Streaming calls name their agent"));
         assert!(!rendered.contains("pub async fn trigger_exchange("));
         assert!(!rendered.contains("pub async fn schedule_exchange("));
         assert!(rendered.contains("pub async fn trigger_status("));
@@ -5205,7 +5313,7 @@ mod tests {
     }
 
     #[test]
-    fn ephemeral_guest_generation_does_not_reserve_absent_get_with_config_helper() {
+    fn ephemeral_guest_generation_does_not_reserve_absent_create_helper() {
         let dir = tempfile::TempDir::new().unwrap();
         let target_path =
             Utf8PathBuf::from_path_buf(dir.path().join("alpha-agent-guest-client")).unwrap();
@@ -5216,7 +5324,7 @@ mod tests {
             value_type: SchemaType::string(),
         });
         agent_type.methods.push(AgentMethodSchema {
-            name: "get_with_config".to_string(),
+            name: "create".to_string(),
             description: String::new(),
             prompt_hint: None,
             input_schema: InputSchema::parameters(vec![]),
@@ -5236,18 +5344,18 @@ mod tests {
 
         let lib_rs = std::fs::read_to_string(target_path.join("src/lib.rs")).unwrap();
         assert!(
-            lib_rs.contains("pub async fn get_with_config(\n        &self"),
-            "ephemeral agents do not generate a get_with_config constructor, so the user method should keep that public name; generated source:\n{lib_rs}"
+            lib_rs.contains("pub async fn create(\n        &self"),
+            "ephemeral agents do not generate a create constructor, so the user method should keep that public name; generated source:\n{lib_rs}"
         );
     }
 
     #[test]
-    fn guest_generation_schedule_cancelable_name_matches_macro_collision_order() {
+    fn guest_generation_schedule_name_matches_macro_collision_order() {
         let dir = tempfile::TempDir::new().unwrap();
         let target_path =
             Utf8PathBuf::from_path_buf(dir.path().join("alpha-agent-guest-client")).unwrap();
         let mut agent_type = minimal_agent_type("AlphaAgent");
-        for method_name in ["run", "cancelable_run"] {
+        for method_name in ["run", "schedule_run"] {
             agent_type.methods.push(AgentMethodSchema {
                 name: method_name.to_string(),
                 description: String::new(),
@@ -5270,8 +5378,8 @@ mod tests {
 
         let lib_rs = std::fs::read_to_string(target_path.join("src/lib.rs")).unwrap();
         let method_start = lib_rs
-            .find("pub fn schedule_cancelable_run(")
-            .expect("generated guest client should expose schedule_cancelable_run");
+            .find("pub async fn schedule_run1(")
+            .expect("generated guest client should expose the deconflicted schedule_run1");
         let body_start = method_start
             + lib_rs[method_start..]
                 .find('{')
@@ -5294,16 +5402,25 @@ mod tests {
         let method_src = &lib_rs[method_start..method_end.expect("method body should close")];
 
         assert!(
-            method_src.contains("CancelableScheduledInvocationReceipt"),
-            "schedule_cancelable_run should be the cancelable wrapper for run, not another method's plain schedule wrapper:\n{method_src}"
+            method_src.contains("golem_rust::Invocation<()>"),
+            "schedule_run1 should return the handle of the scheduled invocation:\n{method_src}"
         );
         assert!(
-            method_src.contains("schedule_cancelable_invocation"),
-            "schedule_cancelable_run should call the cancelable scheduler:\n{method_src}"
+            method_src.contains(".schedule(golem_bridge_scheduled_time"),
+            "schedule_run1 should call the scheduler:\n{method_src}"
         );
         assert!(
             method_src.contains("\"run\""),
-            "schedule_cancelable_run should target the run method to match macro client name allocation:\n{method_src}"
+            "schedule_run1 should target the run method to match macro client name allocation:\n{method_src}"
+        );
+        assert!(
+            method_src.contains("MalformedRemoteOutput")
+                && method_src.contains("returned a value instead of unit"),
+            "the unit handle decoder of schedule_run1 should reject a value:\n{method_src}"
+        );
+        assert!(
+            !lib_rs.contains("schedule_cancelable"),
+            "generated guest client must not expose cancelable schedule wrappers:\n{lib_rs}"
         );
     }
 
@@ -5323,9 +5440,11 @@ mod tests {
             methods: vec![],
             dependencies: vec![],
             mode: AgentMode::Ephemeral,
+            serial: true,
             http_mount: None,
             snapshotting: Snapshotting::Disabled(Empty {}),
             config: vec![],
+            a2a: None,
         }
     }
 }

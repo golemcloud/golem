@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::base_model::Empty;
 use crate::base_model::account::AccountId;
 use crate::base_model::agent::{
     AgentMode, AgentTypeName, CorsOptions, DurableStreamInputSlotSource,
@@ -23,15 +22,15 @@ use crate::base_model::agent::{
 use crate::base_model::component::{ComponentId, ComponentRevision};
 use crate::model::account::AccountEmail;
 use crate::schema::agent::{
-    AgentConstructorSchema, AgentDependencySchema, AgentMethodSchema, AgentTypeSchema,
-    AutoInjectedKind, FieldSource, InputSchema, NamedField, OutputSchema,
-    RegisteredAgentTypeSchema,
+    AgentConstructorSchema, AgentDependencySchema, AgentMethodSchema, AgentTypeSchema, FieldSource,
+    InputSchema, NamedField, OutputSchema, RegisteredAgentTypeSchema,
 };
 use crate::schema::graph::{SchemaGraph, SchemaTypeDef, TypedSchemaValue};
 use crate::schema::metadata::{MetadataEnvelope, Role, TypeId};
 use crate::schema::proptest_strategies as strategies;
 use crate::schema::schema_type::{PermissionCardSpec, SchemaType};
 use crate::schema::schema_value::{PermissionCardValuePayload, SchemaValue};
+use golem_schema::Empty;
 use proptest::prelude::*;
 use strategies::{
     schema_graph_strategy, schema_value_strategy, schema_values_eq, typed_schema_value_strategy,
@@ -103,11 +102,7 @@ fn sample_agent_type_schema() -> AgentTypeSchema {
             prompt_hint: Some("hint".to_string()),
             input_schema: InputSchema::parameters([
                 NamedField::user_supplied("location", SchemaType::ref_to(TypeId::new("city"))),
-                NamedField::auto_injected(
-                    "principal",
-                    AutoInjectedKind::Principal,
-                    SchemaType::string(),
-                ),
+                NamedField::user_supplied("principal", SchemaType::string()),
             ]),
         },
         methods: vec![AgentMethodSchema {
@@ -125,7 +120,9 @@ fn sample_agent_type_schema() -> AgentTypeSchema {
                 },
             ))),
             http_endpoint: vec![HttpEndpointDetails {
-                http_method: HttpMethod::Post(Empty {}),
+                http_method: HttpMethod::Method(golem_schema::http::HttpMethod::Post(
+                    Default::default(),
+                )),
                 path_suffix: vec![],
                 header_vars: vec![],
                 query_vars: vec![],
@@ -133,6 +130,7 @@ fn sample_agent_type_schema() -> AgentTypeSchema {
                 cors_options: CorsOptions {
                     allowed_patterns: vec![],
                 },
+                mode: Some(golem_schema::http::HttpRouteMode::Sse),
                 durable_streams: Some(DurableStreamRouteOptions {
                     slots: vec![
                         DurableStreamSlotOptions {
@@ -152,9 +150,6 @@ fn sample_agent_type_schema() -> AgentTypeSchema {
                             content_type: Some("application/vnd.golem.events".to_string()),
                         },
                     ],
-                    allow_external_writes: Some(false),
-                    allow_stream_delete: None,
-                    allow_invocation_delete: Some(false),
                     load: Some(DurableStreamRouteLoadOptions {
                         max_concurrent_readers_per_stream: Some(8),
                         max_append_requests_per_second_per_stream: None,
@@ -187,18 +182,30 @@ fn sample_agent_type_schema() -> AgentTypeSchema {
             }],
         }],
         mode: AgentMode::Durable,
+        serial: true,
         http_mount: None,
         snapshotting: Snapshotting::Disabled(Empty {}),
         config: vec![],
+        a2a: None,
     }
 }
 
 #[test]
 fn agent_type_schema_proto_round_trip() {
-    let schema = sample_agent_type_schema();
-    let proto: golem_api_grpc::proto::golem::schema::AgentTypeSchema = schema.clone().into();
-    let back: AgentTypeSchema = proto.try_into().expect("decode");
-    assert_eq!(schema, back);
+    use golem_schema::http::HttpRouteMode;
+    for mode in [
+        None,
+        Some(HttpRouteMode::DurableStreams),
+        Some(HttpRouteMode::Plain),
+        Some(HttpRouteMode::Sse),
+        Some(HttpRouteMode::WebSocket),
+    ] {
+        let mut schema = sample_agent_type_schema();
+        schema.methods[0].http_endpoint[0].mode = mode;
+        let proto: golem_api_grpc::proto::golem::schema::AgentTypeSchema = schema.clone().into();
+        let back: AgentTypeSchema = proto.try_into().expect("decode");
+        assert_eq!(schema, back);
+    }
 }
 
 fn sample_registered_agent_type_schema() -> RegisteredAgentTypeSchema {
@@ -259,14 +266,16 @@ fn deployed_registered_agent_type_preserves_type_id() {
 
 #[test]
 fn field_source_round_trips() {
-    for source in [
-        FieldSource::UserSupplied,
-        FieldSource::AutoInjected(AutoInjectedKind::Principal),
-    ] {
-        let proto: golem_api_grpc::proto::golem::schema::FieldSource = source.clone().into();
-        let back: FieldSource = proto.try_into().expect("decode");
-        assert_eq!(source, back);
-    }
+    let source = FieldSource::UserSupplied;
+    let proto: golem_api_grpc::proto::golem::schema::FieldSource = source.clone().into();
+    let back: FieldSource = proto.try_into().expect("decode");
+    assert_eq!(source, back);
+}
+
+#[test]
+fn field_source_without_a_source_is_an_error() {
+    let proto = golem_api_grpc::proto::golem::schema::FieldSource { source: None };
+    assert!(FieldSource::try_from(proto).is_err());
 }
 
 #[test]
@@ -281,7 +290,7 @@ fn permission_card_type_and_value_proto_round_trip() {
     let value = SchemaValue::PermissionCard(PermissionCardValuePayload {
         card_id: Uuid::from_u128(1),
         parent_ids: vec![Uuid::from_u128(2), Uuid::from_u128(3)],
-        expires_at: Some(chrono::DateTime::from_timestamp(1_700_000_000, 123_456_789).unwrap()),
+        expires_at: Some(jiff::Timestamp::new(1_700_000_000, 123_456_789).unwrap()),
         polymorphic: true,
     });
     let value_proto: golem_schema::proto::golem::schema::SchemaValue = value

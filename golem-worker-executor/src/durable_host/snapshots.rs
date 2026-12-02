@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use crate::golem_started::GolemStartedWork;
 
 impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     /// Best-effort mid-invocation clean status checkpoint. Called from `end_durable_function` after
@@ -60,12 +61,19 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                     );
                     return Self::perform_start_action(store, action).await;
                 }
+                store
+                    .as_context()
+                    .data()
+                    .durable_ctx()
+                    .reconcile_memory_accounting(true)
+                    .await?;
                 let component_metadata = store.as_context().data().component_metadata().clone();
                 let agent_type_provision_config = store
                     .as_context()
                     .data()
                     .agent_type_provision_config()
                     .cloned();
+                let bootstrap = store.as_context().data().durable_ctx().bootstrap_range();
 
                 store
                     .as_context_mut()
@@ -77,9 +85,10 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                             agent_type_provision_config
                                 .into_iter()
                                 .flat_map(|c| c.plugins)
-                                .map(|installation| installation.environment_plugin_grant_id),
+                                .map(|installation| installation.installation_id),
                         ),
                         start_outcome::success_details_of(&reference),
+                        bootstrap,
                     )
                     .await?;
                 Ok(None)
@@ -122,23 +131,28 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             .metadata
             .clone();
 
-        let idempotency_key = IdempotencyKey::fresh();
+        let idempotency_key = golem_common::model::InvocationId::from(Uuid::new_v4());
         store
             .as_context_mut()
             .data_mut()
             .durable_ctx_mut()
-            .set_current_idempotency_key(idempotency_key.clone())
+            .set_current_idempotency_key(idempotency_key)
             .await;
 
+        let caller = GolemStartedWork::SelfInvocation {
+            agent: store.as_context().data().durable_ctx().self_principal(),
+        }
+        .caller();
         let load_snapshot_invocation = AgentInvocation::LoadSnapshot {
             idempotency_key,
             snapshot: RawSnapshotData { data, mime_type },
+            caller,
         };
-        let agent_id = store.as_context().data().parsed_agent_id();
         let lowered = lower_invocation(
             load_snapshot_invocation,
             &component_metadata,
-            agent_id.as_ref(),
+            store.as_context().data().durable_ctx().owner_context(),
+            None,
         )
         .map_err(|err| {
             ManualLoadResult::Failed(format!(
@@ -166,7 +180,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             .durable_ctx_mut()
             .begin_call_snapshotting_function();
 
-        let load_result = invoke_observed_and_traced(lowered, store, instance, None).await;
+        let load_result = invoke_observed_and_traced(lowered, store, instance, None, None).await;
         store.as_context_mut().data().set_suspended();
 
         store
@@ -190,7 +204,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             Err(error) => Err(ManualLoadResult::Failed(format!(
                 "Manual update failed to load snapshot: {error}"
             ))),
-            Ok(InvokeResult::Failed { error, .. }) => {
+            Ok(InvokeResult::Failed { error, .. } | InvokeResult::MethodFailed { error, .. }) => {
                 let stderr = store
                     .as_context()
                     .data()
@@ -340,7 +354,10 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                     false,
                     Some(error.clone()),
                 );
-                return SnapshotRecoveryResult::Failed(WorkerExecutorError::runtime(error));
+                return SnapshotRecoveryResult::Failed(
+                    WorkerExecutorError::runtime(error),
+                    FailureProvenance::Host,
+                );
             }
         };
 
@@ -392,7 +409,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 false,
                 Some(error.to_string()),
             );
-            return SnapshotRecoveryResult::Failed(error);
+            return SnapshotRecoveryResult::Failed(error, FailureProvenance::Host);
         }
 
         let component_metadata = store
@@ -402,23 +419,28 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             .metadata
             .clone();
 
-        let idempotency_key = IdempotencyKey::fresh();
+        let idempotency_key = golem_common::model::InvocationId::from(Uuid::new_v4());
         store
             .as_context_mut()
             .data_mut()
             .durable_ctx_mut()
-            .set_current_idempotency_key(idempotency_key.clone())
+            .set_current_idempotency_key(idempotency_key)
             .await;
 
+        let caller = GolemStartedWork::SelfInvocation {
+            agent: store.as_context().data().durable_ctx().self_principal(),
+        }
+        .caller();
         let load_snapshot_invocation = AgentInvocation::LoadSnapshot {
             idempotency_key,
             snapshot: RawSnapshotData { data, mime_type },
+            caller,
         };
-        let agent_id = store.as_context().data().parsed_agent_id();
         let lowered = match lower_invocation(
             load_snapshot_invocation,
             &component_metadata,
-            agent_id.as_ref(),
+            store.as_context().data().durable_ctx().owner_context(),
+            None,
         ) {
             Ok(lowered) => lowered,
             Err(err) => {
@@ -430,7 +452,10 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                     false,
                     Some(error.clone()),
                 );
-                return SnapshotRecoveryResult::Failed(WorkerExecutorError::runtime(error));
+                return SnapshotRecoveryResult::Failed(
+                    WorkerExecutorError::runtime(error),
+                    FailureProvenance::Host,
+                );
             }
         };
 
@@ -445,7 +470,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         {
             let error = format!("Snapshot recovery failed to install invocation context: {err}");
             Self::emit_snapshot_recovery_event(store, snapshot_index, false, Some(error));
-            return SnapshotRecoveryResult::Unavailable(err);
+            return SnapshotRecoveryResult::Unavailable(err, FailureProvenance::Host);
         }
 
         store
@@ -454,7 +479,14 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             .durable_ctx_mut()
             .begin_call_snapshotting_function();
 
-        let load_result = invoke_observed_and_traced(lowered, store, instance, None).await;
+        // A snapshot-only recovery cursor may already have published liveness.
+        store
+            .as_context_mut()
+            .data_mut()
+            .durable_ctx_mut()
+            .state
+            .recovery_snapshot_load = true;
+        let load_result = invoke_observed_and_traced(lowered, store, instance, None, None).await;
         store.as_context_mut().data().set_suspended();
 
         store
@@ -485,16 +517,23 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             return SnapshotRecoveryResult::Retry(decision);
         }
         let failed = match load_result {
-            Err(error) => return SnapshotRecoveryResult::Unavailable(error),
-            Ok(InvokeResult::Failed { error, .. }) if !snapshot_divergence => {
+            Err(error) => {
+                return SnapshotRecoveryResult::Unavailable(error, FailureProvenance::Host);
+            }
+            Ok(InvokeResult::Failed {
+                error, provenance, ..
+            }) if !snapshot_divergence => {
                 return SnapshotRecoveryResult::Unavailable(
                     WorkerExecutorError::InvocationFailed {
                         error,
                         stderr: String::new(),
                     },
+                    provenance,
                 );
             }
-            Ok(InvokeResult::Failed { error, .. }) => {
+            Ok(InvokeResult::Failed {
+                error, provenance, ..
+            }) => {
                 let stderr = store
                     .as_context()
                     .data()
@@ -502,26 +541,52 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                     .event_service()
                     .get_last_invocation_errors();
                 let error = error.to_string(&stderr);
-                Some(format!(
-                    "Snapshot recovery failed to load snapshot: {error}"
+                Some((
+                    format!("Snapshot recovery failed to load snapshot: {error}"),
+                    provenance,
                 ))
             }
             Ok(InvokeResult::Succeeded { result, .. }) => match *result {
-                AgentInvocationResult::LoadSnapshot { error } => {
-                    error.map(|e| format!("Snapshot recovery load-snapshot returned error: {e}"))
-                }
-                _ => Some("Unexpected result value from load-snapshot function".to_string()),
+                AgentInvocationResult::LoadSnapshot { error } => error.map(|e| {
+                    (
+                        format!("Snapshot recovery load-snapshot returned error: {e}"),
+                        FailureProvenance::TargetReturned,
+                    )
+                }),
+                _ => Some((
+                    "Unexpected result value from load-snapshot function".to_string(),
+                    FailureProvenance::Host,
+                )),
             },
-            Ok(_) => Some("Snapshot recovery interrupted".to_string()),
+            Ok(InvokeResult::MethodFailed { .. }) => Some((
+                "Snapshot recovery interrupted".to_string(),
+                FailureProvenance::TargetReturned,
+            )),
+            Ok(InvokeResult::Exited { .. } | InvokeResult::Interrupted { .. }) => Some((
+                "Snapshot recovery interrupted".to_string(),
+                FailureProvenance::Lifecycle,
+            )),
         };
 
-        if let Some(error) = failed {
+        if let Some((error, provenance)) = failed {
             warn!(%error, %snapshot_index, "Snapshot recovery failed");
             Self::emit_snapshot_recovery_event(store, snapshot_index, false, Some(error.clone()));
-            SnapshotRecoveryResult::Failed(WorkerExecutorError::runtime(format!(
-                "Snapshot recovery at {snapshot_index} failed: {error}"
-            )))
+            SnapshotRecoveryResult::Failed(
+                WorkerExecutorError::runtime(format!(
+                    "Snapshot recovery at {snapshot_index} failed: {error}"
+                )),
+                provenance,
+            )
         } else {
+            let ctx = store.as_context();
+            let ctx = ctx.data().durable_ctx();
+            // A snapshot-only cursor can already be live before loading the guest state.
+            // The load suppresses growth hints, so replace that earlier accounting baseline.
+            if ctx.is_live()
+                && let Err(error) = ctx.reconcile_memory_accounting(true).await
+            {
+                return SnapshotRecoveryResult::Unavailable(error, FailureProvenance::Host);
+            }
             debug!("Snapshot loaded successfully from oplog index {snapshot_index}");
             Self::emit_snapshot_recovery_event(store, snapshot_index, true, None);
             SnapshotRecoveryResult::Success
@@ -544,6 +609,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                     start_outcome::RawStartError::Replay {
                         error,
                         diverged: true,
+                        provenance: None,
                     },
                 ),
                 start_outcome::StartAction::RejectPeriodic(_)
@@ -630,10 +696,9 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     }
 }
 
-#[async_trait]
 impl<Ctx: WorkerCtx> UpdateManagement for DurableWorkerCtx<Ctx> {
     fn snapshot_boundary_blocker(&self) -> Option<SnapshotBoundaryBlocker> {
-        self.state.snapshot_boundary_blocker()
+        self.state.snapshot_boundary_blocker(self.holds_file_lock())
     }
 
     fn begin_call_snapshotting_function(&mut self) {
@@ -650,6 +715,7 @@ impl<Ctx: WorkerCtx> UpdateManagement for DurableWorkerCtx<Ctx> {
     fn end_call_snapshotting_function(&mut self) {
         if self.state.snapshotting_mode {
             self.state.snapshotting_mode = false;
+            self.state.recovery_snapshot_load = false;
         } else {
             warn!(
                 "end_call_snapshotting_function called without a matching begin_call_snapshotting_function"
@@ -671,10 +737,9 @@ impl<Ctx: WorkerCtx> UpdateManagement for DurableWorkerCtx<Ctx> {
         &self,
         target_revision: ComponentRevision,
         new_component_size: u64,
-        new_active_plugins: HashSet<
-            golem_common::base_model::environment_plugin_grant::EnvironmentPluginGrantId,
-        >,
+        new_active_plugins: HashSet<golem_common::base_model::component::PluginInstallationId>,
         snapshot_assisted_details: Option<SnapshotAssistedUpdateDetails>,
+        bootstrap: Option<OplogRegion>,
     ) -> Result<(), WorkerExecutorError> {
         info!("Worker update to {} finished successfully", target_revision);
         let worker = self.public_state.worker();
@@ -685,6 +750,7 @@ impl<Ctx: WorkerCtx> UpdateManagement for DurableWorkerCtx<Ctx> {
                 new_component_size,
                 new_active_plugins,
                 snapshot_assisted_details,
+                bootstrap,
             )
             .await?;
         Ok(())
@@ -729,12 +795,16 @@ impl PrivateDurableWorkerState {
     /// The sampled conditions must stay in sync with [`Self::at_clean_checkpoint_boundary`]:
     /// `blocker() == None` is equivalent to
     /// a clean checkpoint with no in-flight host call or open tool attachment.
-    pub fn snapshot_boundary_blocker(&self) -> Option<SnapshotBoundaryBlocker> {
+    pub fn snapshot_boundary_blocker(
+        &self,
+        held_file_lock: bool,
+    ) -> Option<SnapshotBoundaryBlocker> {
         SnapshotBoundaryConditions {
             replaying: !self.is_live(),
             snapshotting: self.snapshotting_mode,
             in_flight_host_call: self.has_in_flight_live_host_calls(),
             open_tool_attachment: self.replay_state.has_open_tool_attachments(),
+            held_file_lock,
         }
         .blocker()
     }
@@ -752,6 +822,8 @@ impl SnapshotBoundaryConditions {
             Some(SnapshotBoundaryBlocker::InFlightHostCall)
         } else if self.open_tool_attachment {
             Some(SnapshotBoundaryBlocker::OpenToolAttachment)
+        } else if self.held_file_lock {
+            Some(SnapshotBoundaryBlocker::HeldFileLock)
         } else {
             None
         }
@@ -768,9 +840,9 @@ pub(in crate::durable_host) fn snapshot_entry_read_failure(
     let transient = error.is_transient();
     let error = WorkerExecutorError::from(error);
     if transient {
-        SnapshotRecoveryResult::Unavailable(error)
+        SnapshotRecoveryResult::Unavailable(error, FailureProvenance::Host)
     } else {
-        SnapshotRecoveryResult::Failed(error)
+        SnapshotRecoveryResult::Failed(error, FailureProvenance::Host)
     }
 }
 
@@ -794,20 +866,25 @@ pub(in crate::durable_host) fn payload_download_failure(
         SnapshotReplayPurpose::AssistedUpdate if lost => {
             SnapshotRecoveryResult::Lost(WorkerExecutorError::runtime(error))
         }
-        SnapshotReplayPurpose::AssistedUpdate => {
-            SnapshotRecoveryResult::Unavailable(WorkerExecutorError::RecoveryRequired {
+        SnapshotReplayPurpose::AssistedUpdate => SnapshotRecoveryResult::Unavailable(
+            WorkerExecutorError::RecoveryRequired {
                 retry_from: None,
                 details: error,
-            })
-        }
-        SnapshotReplayPurpose::AutomaticUpdate if !lost => {
-            SnapshotRecoveryResult::Unavailable(WorkerExecutorError::RecoveryRequired {
+            },
+            FailureProvenance::Host,
+        ),
+        SnapshotReplayPurpose::AutomaticUpdate if !lost => SnapshotRecoveryResult::Unavailable(
+            WorkerExecutorError::RecoveryRequired {
                 retry_from: None,
                 details: error,
-            })
-        }
+            },
+            FailureProvenance::Host,
+        ),
         SnapshotReplayPurpose::None | SnapshotReplayPurpose::AutomaticUpdate => {
-            SnapshotRecoveryResult::Unavailable(WorkerExecutorError::runtime(error))
+            SnapshotRecoveryResult::Unavailable(
+                WorkerExecutorError::runtime(error),
+                FailureProvenance::Host,
+            )
         }
     }
 }

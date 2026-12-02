@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::durable_host::replay_state::{InvocationOverlap, ReplayOverlap, ReplayState};
+use crate::worker::filesystem_snapshots::InitializerReplay;
+use crate::worker::instance::{InstanceCreationFailure, InstanceCreationStage};
 use crate::worker::*;
 
 impl<Runtime, Adapter: SandboxFilesystemAdapter> PreparedAgent<Runtime, Adapter> {
@@ -188,6 +191,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             admitted_startup_bytes,
             self.agent_mode(),
             replaying,
+            replaying,
             Arc::clone(&self.resource_entry),
             retained_memory_grant,
             self.config().effective_resource_usage_metering().memory,
@@ -248,7 +252,6 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             self.http_connection_pool(),
             self.websocket_connection_pool(),
             None,
-            worker_metadata.original_phantom_id,
             runtime,
             Some(execution_mode),
             self.owner_execution(),
@@ -414,7 +417,7 @@ impl RunningWorker {
         (
             PreparedAgent<RunningAgentRuntime<Ctx>>,
             monthly_limits::ExecutionWindow,
-            Option<RetryDecision>,
+            crate::workerctx::PreparedInstance,
         ),
         CreateWorkerInstanceError,
     > {
@@ -458,10 +461,12 @@ impl RunningWorker {
             admission_index,
         } = decision
         {
+            let requester = parent.requester_of_admission(admission_index).await?;
             parent
                 .add_and_commit_oplog(OplogEntry::pending_update(
                     description,
                     Some(admission_index),
+                    Box::new(requester),
                 ))
                 .await
                 .map_err(WorkerExecutorError::from)?;
@@ -473,10 +478,12 @@ impl RunningWorker {
                 description,
                 admission_index,
             } => {
+                let requester = parent.requester_of_admission(admission_index).await?;
                 parent
                     .add_and_commit_oplog(OplogEntry::pending_update(
                         description,
                         Some(admission_index),
+                        Box::new(requester),
                     ))
                     .await
                     .map_err(WorkerExecutorError::from)?;
@@ -730,6 +737,51 @@ impl RunningWorker {
         let skipped_regions = start_filesystem
             .replay()
             .skipped_regions(&worker_metadata.last_known_status.skipped_regions);
+        // A replay waits for the records of other open invocations only when the agent's
+        // invocations may overlap: its agent type is not serial. The flag can change in an
+        // update, so replay takes the mode of every revision an update in the history targets.
+        // An owner without an agent type is serial in every revision.
+        let successful_updates = &worker_metadata.last_known_status.successful_updates;
+        let overlap = match &parent.parsed_agent_id {
+            None => ReplayOverlap::new(
+                InvocationOverlap::Serial,
+                successful_updates
+                    .iter()
+                    .map(|update| (update.target_revision, InvocationOverlap::Serial))
+                    .collect(),
+            ),
+            Some(agent_id) => {
+                let overlap_in = |metadata: &golem_service_base::model::component::Component| {
+                    InvocationOverlap::of_agent_type(
+                        metadata
+                            .metadata
+                            .find_agent_type_by_name_ref(&agent_id.agent_type),
+                    )
+                };
+                let mut updates = BTreeMap::new();
+                for update in successful_updates {
+                    let revision = update.target_revision;
+                    if updates.contains_key(&revision) {
+                        continue;
+                    }
+                    let overlap = if revision == component_metadata_for_replay.revision {
+                        overlap_in(&component_metadata_for_replay)
+                    } else if revision == component_metadata.revision {
+                        overlap_in(&component_metadata)
+                    } else {
+                        overlap_in(
+                            &parent
+                                .component_service()
+                                .get_metadata(component_id, Some(revision))
+                                .await
+                                .map_err(start_outcome::component_startup_error)?,
+                        )
+                    };
+                    updates.insert(revision, overlap);
+                }
+                ReplayOverlap::new(overlap_in(&component_metadata_for_replay), updates)
+            }
+        };
 
         let filesystems = parent.active_agents().agent_filesystems();
         let initial_files = parent
@@ -789,14 +841,14 @@ impl RunningWorker {
         created.observe_release(&parent.release_scope());
         let retained_memory_grant = parent.linear_memory_grant();
         let admitted_startup_bytes = retained_memory_grant.lock().unwrap().bytes();
-        // The tracker starts in replay mode so the admitted startup reservation stays protected
-        // and prepays the growth replayed from the oplog; `DurableWorkerCtx::create` switches it
-        // to live once the replay state is known to be live.
+        // Allocation starts at zero; the admission grant separately prepays reconstruction.
+        // `DurableWorkerCtx::create` switches fresh instances to live once replay state is known.
         let linear_memory = LinearMemoryTracker::new_with_metering(
             parent.startup_linear_memory_bytes(),
             admitted_startup_bytes,
             parent.agent_mode(),
             true,
+            false,
             Arc::clone(&parent.resource_entry),
             retained_memory_grant,
             parent.config().effective_resource_usage_metering().memory,
@@ -886,7 +938,6 @@ impl RunningWorker {
                 .await);
             }
         };
-        let replays_a_snapshot = replay.snapshot.is_some();
         let reconstruction_generation_handle =
             match reconstruction_generation_handle(&reconstructing) {
                 Ok(generation_handle) => generation_handle,
@@ -920,6 +971,10 @@ impl RunningWorker {
                 .commit_oplog_and_update_state(CommitLevel::Always)
                 .await?;
             let horizon = parent.oplog.current_oplog_index().await;
+            let mut main_regions = skipped_regions.clone();
+            if let Some(attempt) = replay.attempt_region(horizon) {
+                main_regions.add(attempt);
+            }
             let snapshot_index = replay.snapshot.map(|(index, _)| index);
             let baseline = owner_wallet::WalletBaseline::new(
                 parent.owned_agent_id.clone(),
@@ -934,30 +989,36 @@ impl RunningWorker {
             parent
                 .owner_execution
                 .install_replay_generation_locked(
-                    skipped_regions.clone(),
+                    main_regions.clone(),
                     snapshot_index,
                     baseline,
                     horizon,
                     parent.tasks.clone(),
+                    overlap,
                     &wallet_installation_guard,
                 )
-                .await
+                .await?;
+            Ok::<_, WorkerExecutorError>((horizon, main_regions))
         }
         .await;
-        if let Err(error) = install_wallet {
-            drop(filesystem_context);
-            return Err(
-                cleanup_reconstructing_agent_filesystem(reconstructing, window, error).await,
-            );
-        }
+        let (horizon, main_regions) = match install_wallet {
+            Ok(installed) => installed,
+            Err(error) => {
+                drop(filesystem_context);
+                return Err(
+                    cleanup_reconstructing_agent_filesystem(reconstructing, window, error).await,
+                );
+            }
+        };
+        let initializer = replay.initializer_replay(horizon);
+        let bootstrap_regions = replay.bootstrap_skipped_regions(
+            &worker_metadata.last_known_status.skipped_regions,
+            &worker_metadata.last_known_status.deleted_regions,
+        );
         drop(wallet_installation_guard);
         {
             let mut lifecycle = parent.instance.lock().await;
-            if let WorkerInstance::Running(running) = lifecycle.deletion_runtime_mut()
-                && running.start_attempt == start_attempt
-            {
-                running.owner_generation_started = true;
-            }
+            lifecycle.owner_generation_started(start_attempt);
         }
         let mut context = match Ctx::create(
             worker_metadata.created_by,
@@ -987,7 +1048,7 @@ impl RunningWorker {
             filesystem_context,
             linear_memory,
             AgentConfig::new(
-                skipped_regions,
+                main_regions,
                 worker_metadata.last_known_status.total_linear_memory_size,
                 component_version_for_replay,
                 worker_metadata.created_by,
@@ -1010,7 +1071,6 @@ impl RunningWorker {
             parent.http_connection_pool(),
             parent.websocket_connection_pool(),
             pending_update,
-            worker_metadata.original_phantom_id,
             OwnerRuntime::Agent,
             None,
             parent.owner_execution(),
@@ -1042,26 +1102,92 @@ impl RunningWorker {
                 );
             }
         };
-        if replays_a_snapshot {
-            // Core initializers run before load-snapshot, but their recorded host calls are
-            // already inside the skipped snapshot history. Recreate that runtime state with
-            // the same durability suppression as snapshot loading, without consuming the tail.
-            context.begin_call_snapshotting_function();
-        }
+        // A start replays the core initializer on a bootstrap cursor over the durable calls that
+        // its baseline names, or on the main cursor in its position; either way the bootstrap
+        // phase observes the range of those calls.
+        let cursor = match initializer {
+            InitializerReplay::Bootstrap {
+                skip_through,
+                target,
+                tail,
+            } => match ReplayState::new_for_bootstrap(
+                parent.owned_agent_id.clone(),
+                parent.oplog.clone(),
+                parent.owner_execution().tool_operations(),
+                &bootstrap_regions,
+                skip_through,
+                target,
+                tail,
+            )
+            .await
+            {
+                Ok(cursor) => Some(cursor),
+                Err(error) => {
+                    drop(context);
+                    return Err(cleanup_reconstructing_agent_filesystem(
+                        reconstructing,
+                        window,
+                        error,
+                    )
+                    .await);
+                }
+            },
+            InitializerReplay::Positional => None,
+        };
+        context
+            .durable_ctx_mut()
+            .enter_bootstrap_phase(cursor)
+            .await;
         let runtime = async {
             let mut hosted = instance_host.instantiate(context, &component).await?;
-            instance_host.reconcile_linear_memories(&mut hosted).await?;
-            Ok::<_, WorkerExecutorError>(hosted.into_parts())
+            instance_host
+                .reconcile_linear_memories(&mut hosted)
+                .await
+                .map_err(|error| {
+                    InstanceCreationFailure::host(InstanceCreationStage::Storage, error)
+                })?;
+            Ok::<_, InstanceCreationFailure>(hosted.into_parts())
         }
         .await;
+        // A divergence of the core initializer from its recorded durable calls, inside
+        // `instantiate` or in an unconsumed bootstrap block, is a replay divergence of the start.
+        let runtime = match runtime {
+            Ok((instance, mut store)) => {
+                match store
+                    .data_mut()
+                    .durable_ctx_mut()
+                    .finish_bootstrap_phase()
+                    .await
+                {
+                    Ok(()) => Ok((instance, store)),
+                    Err(error) => Err(InstanceCreationFailure::host(
+                        InstanceCreationStage::Initializer,
+                        error,
+                    )),
+                }
+            }
+            Err(failure) => Err(failure),
+        };
         let (instance, mut store) = match runtime {
             Ok(runtime) => runtime,
-            Err(error) => {
+            Err(failure) => {
+                let diverged = matches!(
+                    failure.error,
+                    WorkerExecutorError::UnexpectedOplogEntry { .. }
+                );
                 return Err(Self::end_failed_start(
                     &parent,
                     &role,
                     pending_update_ref.as_ref(),
-                    start_outcome::RawStartError::Instantiation(&error),
+                    if diverged {
+                        start_outcome::RawStartError::Replay {
+                            error: &failure.error,
+                            diverged: true,
+                            provenance: None,
+                        }
+                    } else {
+                        start_outcome::RawStartError::Instantiation(&failure)
+                    },
                     async move |error| {
                         cleanup_reconstructing_agent_filesystem(reconstructing, window, error).await
                     },
@@ -1069,9 +1195,6 @@ impl RunningWorker {
                 .await);
             }
         };
-        if replays_a_snapshot {
-            store.data_mut().end_call_snapshotting_function();
-        }
         {
             let (active_agent, generation) = entity_generation;
             let establishment = parent.interrupt_establishment_tail.lock().unwrap().clone();
@@ -1104,8 +1227,8 @@ impl RunningWorker {
         }
         let prepare_result =
             Ctx::prepare_instance(&parent.owned_agent_id.agent_id, &instance, &mut store).await;
-        let decision = match prepare_result {
-            Ok(decision) => decision,
+        let prepared_instance = match prepare_result {
+            Ok(prepared_instance) => prepared_instance,
             Err(error) => {
                 drop(store);
                 return Err(
@@ -1116,10 +1239,11 @@ impl RunningWorker {
         let prepared = match PreparedAgent::finish(
             RunningAgentRuntime {
                 instance,
-                store: store.map(async_lock::Mutex::new),
+                store: store
+                    .map(|store| async_lock::Mutex::new(instance::PrimaryStore::new(store))),
             },
             reconstructing,
-            &decision,
+            &prepared_instance.retry_decision(),
         )
         .await
         {
@@ -1150,7 +1274,7 @@ impl RunningWorker {
                 .activate_resident_generation_handle(filesystem_generation.clone());
             filesystem_publication.commit(filesystem_generation);
         }
-        Ok((prepared, window, decision))
+        Ok((prepared, window, prepared_instance))
     }
 }
 

@@ -2,18 +2,19 @@ use super::*;
 use anyhow::{Context as _, ensure};
 use futures::FutureExt;
 use golem_api_grpc::proto::golem::worker::{
-    ExternalToolInvocation, InputStreamEnd, InputStreamItem, InvocationRequest, InvocationStart,
-    ToolByteStreamRole, input_stream_item, invocation_request, invocation_response,
-    invocation_session_completion, invocation_session_result,
+    ExternalToolInvocation, InputStreamItem, InvocationRequest, InvocationStart, StreamDirection,
+    StreamEnd, StreamTerminalAuthor, ToolByteStreamRole, input_stream_item, invocation_request,
+    invocation_response, invocation_session_completion, invocation_session_result, stream_terminal,
 };
+use golem_common::model::agent::AgentMode;
 use golem_common::model::agent::extraction::extract_component_metadata;
-use golem_common::model::agent::{AgentMode, GolemUserPrincipal, Principal};
 use golem_common::model::durable_stream::StreamSessionRecord;
 use golem_common::model::oplog::OplogEntry;
 use golem_common::schema::{SchemaGraph, SchemaType, TypedSchemaValue};
 use golem_worker_executor::services::oplog::OplogOps;
 use golem_worker_executor::services::{HasOplog, HasOplogService};
 use golem_worker_executor_test_utils::agent_deployments_service::TestEnvironmentStateService;
+use golem_worker_executor_test_utils::callers;
 use golem_worker_executor_test_utils::start_with_resource_limits_and_overrides;
 use test_r::{inherit_test_dep, test};
 use tokio_stream::wrappers::ReceiverStream;
@@ -98,12 +99,12 @@ async fn durable_native_stdin_memory_quota_preserves_accepted_session(
     let id = executor
         .start_agent(
             &caller_component.id,
-            agent_id!("ToolStreamingCaller", "monthly-quiet-stdin"),
+            agent_key!("ToolStreamingCaller", "monthly-quiet-stdin"),
         )
         .await?;
-    wait_for_invocation_pair(&executor, &id, OplogIndex::INITIAL).await?;
+    wait_for_invocation_pair(&executor, &id.agent_id, OplogIndex::INITIAL).await?;
     let worker = executor
-        .production_active_agent(&OwnedAgentId::new(context.default_environment_id, &id))
+        .production_active_agent(&id.clone())
         .await
         .unwrap()
         .primary();
@@ -115,7 +116,14 @@ async fn durable_native_stdin_memory_quota_preserves_accepted_session(
     .await?;
     let fingerprint = executor.get_worker_metadata(&id).await?.fingerprint;
     let key = IdempotencyKey::fresh();
-    let mut result_wait = crate::invocation_waits::result_wait(&id, &key);
+    let request_key = golem_common::model::InvocationRequestKey::external(
+        executor.idempotency_scope(),
+        Some(&key),
+    );
+    let stored_key = executor
+        .finalized_invocation_key(&id.agent_id, &request_key, "tool:streaming/run")
+        .await?;
+    let mut result_wait = crate::invocation_waits::result_wait(&id.agent_id, &stored_key);
     let input = TypedSchemaValue::new(
         SchemaGraph::anonymous(SchemaType::record(vec![
             golem_common::schema::NamedFieldType {
@@ -132,15 +140,10 @@ async fn durable_native_stdin_memory_quota_preserves_accepted_session(
     sender
         .send(InvocationRequest {
             request: Some(invocation_request::Request::Start(InvocationStart {
-                agent_id: Some(id.clone().into()),
+                target: Some(crate::agent::id_target(&id)),
                 idempotency_key: Some(key.clone().into()),
                 auth_ctx: Some(executor.auth_ctx().into()),
-                principal: Some(
-                    Principal::GolemUser(GolemUserPrincipal {
-                        account_id: context.account_id,
-                    })
-                    .into(),
-                ),
+                caller: Some(callers::account(context.account_id).into()),
                 environment_id: Some(context.default_environment_id.into()),
                 component_owner_account_id: Some(context.account_id.into()),
                 expected_callee_fingerprint: Some(fingerprint.0.into()),
@@ -155,6 +158,7 @@ async fn durable_native_stdin_memory_quota_preserves_accepted_session(
                     fresh_owner: false,
                     expected_deployment_revision: None,
                 }),
+                request_key: Some(request_key.into()),
                 ..Default::default()
             })),
         })
@@ -237,11 +241,17 @@ async fn durable_native_stdin_memory_quota_preserves_accepted_session(
         .await?;
     sender
         .send(InvocationRequest {
-            request: Some(invocation_request::Request::InputEnd(InputStreamEnd {
+            request: Some(invocation_request::Request::StreamEnd(StreamEnd {
                 transport_stream_id: stdin_id,
-                sequence: bytes.len() as u64,
+                producer_sequence: bytes.len() as u64,
+                direction: StreamDirection::Input as i32,
+                authored_by: StreamTerminalAuthor::Guest as i32,
+                outcome: Some(golem_api_grpc::proto::golem::worker::StreamTerminal {
+                    terminal: Some(stream_terminal::Terminal::Finished(Default::default())),
+                }),
                 durable_stream_id,
                 epoch: accepted.epoch,
+                ..Default::default()
             })),
         })
         .await?;
@@ -274,10 +284,10 @@ async fn durable_native_stdin_memory_quota_preserves_accepted_session(
                     item.transport_stream_id, item.durable_stream_id, item.epoch,
                     item.producer_sequence, item.logical_item_count, item.packed_u8.len(), item.durable_offset,
                 ),
-                Some(invocation_response::Response::OutputEnd(end)) => format!(
-                    "OutputEnd stream={} durable_stream={:?} epoch={} sequence={} offset={:?}",
+                Some(invocation_response::Response::StreamEnd(end)) => format!(
+                    "StreamEnd stream={} durable_stream={:?} epoch={} sequence={} offset={:?} outcome={:?}",
                     end.transport_stream_id, end.durable_stream_id, end.epoch,
-                    end.producer_sequence, end.durable_offset,
+                    end.producer_sequence, end.durable_offset, end.outcome,
                 ),
                 Some(invocation_response::Response::Result(result)) => format!(
                     "Result agent={:?} key={:?} fingerprint={:?} index={:?} tool_result={}",
@@ -295,7 +305,9 @@ async fn durable_native_stdin_memory_quota_preserves_accepted_session(
                 Some(invocation_response::Response::OutputItem(item)) => {
                     output.extend(item.packed_u8)
                 }
-                Some(invocation_response::Response::OutputEnd(_)) => {}
+                Some(invocation_response::Response::StreamEnd(end)) => {
+                    assert!(matches!(end.outcome.and_then(|outcome| outcome.terminal), Some(stream_terminal::Terminal::Finished(_))));
+                }
                 Some(invocation_response::Response::Result(result)) => {
                     let Some(invocation_session_result::Result::ToolResult(result)) = result.result
                     else {
@@ -353,7 +365,7 @@ async fn durable_native_stdin_memory_quota_preserves_accepted_session(
             .await?
             == stopped_prefix
     );
-    let owned = OwnedAgentId::new(context.default_environment_id, &id);
+    let owned = id.clone();
     let service = worker.oplog_service();
     let tip = service.get_last_index(&owned, AgentMode::Durable).await?;
     let committed = service
@@ -368,7 +380,8 @@ async fn durable_native_stdin_memory_quota_preserves_accepted_session(
     for (index, entry) in committed {
         match entry {
             OplogEntry::AgentInvocationStarted {
-                idempotency_key, ..
+                invocation_id: idempotency_key,
+                ..
             } => eprintln!(
                 "STDIN_COMMITTED index={index} kind=AgentInvocationStarted key={idempotency_key:?}"
             ),
@@ -401,13 +414,18 @@ async fn durable_native_stdin_memory_quota_preserves_accepted_session(
                     "STDIN_COMMITTED index={index} kind=StreamItems payload_inspection_failed=true"
                 ),
             },
-            OplogEntry::StreamEnd { record, .. } => match oplog.download_payload(record).await {
+            OplogEntry::StreamTerminal { record, .. } => match oplog.download_payload(record).await
+            {
                 Ok(record) => eprintln!(
-                    "STDIN_COMMITTED index={index} kind=StreamEnd stream={:?} sequence={} offset={:?}",
-                    record.stream_id, record.sequence, record.offset,
+                    "STDIN_COMMITTED index={index} kind=StreamTerminal stream={:?} sequence={} offset={:?} authored_by={:?} terminal={:?}",
+                    record.stream_id,
+                    record.sequence,
+                    record.offset,
+                    record.authored_by,
+                    record.terminal,
                 ),
                 Err(_) => eprintln!(
-                    "STDIN_COMMITTED index={index} kind=StreamEnd payload_inspection_failed=true"
+                    "STDIN_COMMITTED index={index} kind=StreamTerminal payload_inspection_failed=true"
                 ),
             },
             OplogEntry::StreamSession { record, .. } => {
@@ -442,7 +460,7 @@ async fn durable_native_stdin_memory_quota_preserves_accepted_session(
                             record.consumer_read_ordinal,
                             record.source_offset,
                         ),
-                        StreamSessionRecord::InvocationResult(record) => eprintln!(
+                        StreamSessionRecord::RemoteResult(record) => eprintln!(
                             "STDIN_COMMITTED index={index} kind=InvocationResult key={:?}",
                             record.session_key,
                         ),

@@ -1,6 +1,5 @@
 use super::*;
 use crate::repo::model::deployment::{CompiledMcpData, DeploymentCompiledMcpRecord};
-use golem_common::model::Empty;
 use golem_common::model::account::{AccountEmail, AccountId, AccountSummary};
 use golem_common::model::agent::{AgentFileContentHash, AgentMode, Snapshotting};
 use golem_common::model::agent_secret::{AgentSecretId, AgentSecretPath, AgentSecretRevision};
@@ -21,8 +20,8 @@ use golem_common::model::tool::{
 };
 use golem_common::model::tool_middleware::ToolMiddlewareMergeMode;
 use golem_common::model::tool_release::{
-    ToolRelease, ToolReleaseById, ToolReleaseId, ToolReleaseLifecycle, ToolReleaseOrigin,
-    ToolReleaseReference,
+    SystemToolAvailability, ToolRelease, ToolReleaseById, ToolReleaseId, ToolReleaseLifecycle,
+    ToolReleaseOrigin, ToolReleaseReference,
 };
 use golem_common::schema::RegisteredAgentTypeSchema;
 use golem_common::schema::agent::{
@@ -35,6 +34,8 @@ use golem_common::schema::schema_value::SchemaValue;
 use golem_common::schema::tool::{
     CommandBody, CommandIndex, CommandNode, CommandTree, Doc, Globals, Positionals, Tool,
 };
+use golem_schema::Empty;
+use golem_service_base::custom_api::{MountBehaviour, MountFileSource, MountTarget};
 use golem_service_base::mcp::CompiledMcp;
 use golem_service_base::repo::Blob;
 use serde_json::json;
@@ -64,7 +65,7 @@ fn test_security_scheme(name: SecuritySchemeName) -> SecuritySchemeDetails {
         id: golem_common::model::security_scheme::SecuritySchemeId::new(),
         revision: golem_common::model::security_scheme::SecuritySchemeRevision::INITIAL,
         name,
-        provider_type: golem_common::model::security_scheme::Provider::Google(Empty {}),
+        provider_type: golem_common::model::security_scheme::Provider::Google(Default::default()),
         client_id: openidconnect::ClientId::new("test-client".into()),
         client_secret: openidconnect::ClientSecret::new("test-secret".into()),
         redirect_url: openidconnect::RedirectUrl::new(
@@ -72,7 +73,7 @@ fn test_security_scheme(name: SecuritySchemeName) -> SecuritySchemeDetails {
         )
         .unwrap(),
         scopes: vec![],
-        login: golem_common::model::security_scheme::SecuritySchemeLogin::Cookie(Empty {}),
+        login: golem_common::model::security_scheme::SecuritySchemeLogin::Cookie(Default::default()),
     }
 }
 
@@ -105,7 +106,7 @@ fn http_context(agents: Vec<AgentTypeSchema>) -> DeploymentContext {
             .collect(),
         webhooks_prefix: "/webhooks".into(),
         openapi_endpoint_prefix: "/".into(),
-        created_at: chrono::Utc::now(),
+        created_at: jiff::Timestamp::now(),
     };
     DeploymentContext {
         environment,
@@ -129,7 +130,8 @@ fn http_context(agents: Vec<AgentTypeSchema>) -> DeploymentContext {
 }
 
 fn router_agent(name: &str, path: &str) -> AgentTypeSchema {
-    use golem_common::model::agent::{CorsOptions, HttpMountDetails, LiteralSegment, PathSegment};
+    use golem_common::model::agent::{CorsOptions, HttpMountDetails, PathSegment};
+    use golem_schema::http::LiteralSegment;
     let mut agent = agent_type_with_secret_config(
         AgentTypeName(name.into()),
         vec!["key".into()],
@@ -142,14 +144,15 @@ fn router_agent(name: &str, path: &str) -> AgentTypeSchema {
             .split('/')
             .filter(|part| !part.is_empty())
             .map(|value| {
-                PathSegment::Literal(LiteralSegment {
+                PathSegment::Segment(golem_schema::http::PathSegment::Literal(LiteralSegment {
                     value: value.into(),
-                })
+                }))
             })
             .collect(),
         auth_details: None,
         phantom_agent: false,
-        phantom_id_binding: None,
+        agent_id_binding: None,
+        create_route: None,
         cors_options: CorsOptions {
             allowed_patterns: vec![],
         },
@@ -163,44 +166,50 @@ fn router_agent(name: &str, path: &str) -> AgentTypeSchema {
 }
 
 fn selector_test_path(path: &str) -> Vec<golem_common::model::agent::PathSegment> {
-    use golem_common::model::agent::{LiteralSegment, PathSegment, PathVariable};
+    use golem_common::model::agent::PathSegment;
+    use golem_schema::http::{LiteralSegment, PathVariable};
     path.split('/')
         .filter(|s| !s.is_empty())
         .map(|s| {
             if let Some(name) = s.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
                 if let Some(name) = name.strip_prefix('*') {
-                    PathSegment::RemainingPathVariable(PathVariable {
-                        variable_name: name.into(),
-                    })
+                    PathSegment::Segment(golem_schema::http::PathSegment::RemainingPathVariable(
+                        PathVariable {
+                            variable_name: name.into(),
+                        },
+                    ))
                 } else {
-                    PathSegment::PathVariable(PathVariable {
-                        variable_name: name.into(),
-                    })
+                    PathSegment::Segment(golem_schema::http::PathSegment::PathVariable(
+                        PathVariable {
+                            variable_name: name.into(),
+                        },
+                    ))
                 }
             } else {
-                PathSegment::Literal(LiteralSegment { value: s.into() })
+                PathSegment::Segment(golem_schema::http::PathSegment::Literal(LiteralSegment {
+                    value: s.into(),
+                }))
             }
         })
         .collect()
 }
 
-fn selector_test_agent(path: &str, optional: bool) -> AgentTypeSchema {
+fn selector_test_agent(path: &str) -> AgentTypeSchema {
     use golem_common::model::agent::{
-        CorsOptions, HttpEndpointDetails, HttpMethod, PhantomIdBinding, PhantomIdBindingDetails,
+        AgentIdBinding, AgentIdBindingDetails, CorsOptions, HttpEndpointDetails, HttpMethod,
     };
     let mut agent = router_agent("selected", "/unused");
     agent.kind = golem_common::schema::AgentTypeKind::Regular;
     agent.mode = AgentMode::Durable;
     let mount = agent.http_mount.as_mut().unwrap();
     mount.path_prefix = selector_test_path(path);
-    mount.phantom_agent = true;
-    mount.phantom_id_binding = Some(PhantomIdBinding::Path(PhantomIdBindingDetails {
+    mount.phantom_agent = false;
+    mount.agent_id_binding = Some(AgentIdBinding::Path(AgentIdBindingDetails {
         name: "instance".into(),
-        optional,
     }));
     let mut method = provider_method("compare");
     method.http_endpoint = vec![HttpEndpointDetails {
-        http_method: HttpMethod::Get(Empty {}),
+        http_method: HttpMethod::Method(golem_schema::http::HttpMethod::Get(Empty {})),
         path_suffix: vec![],
         header_vars: vec![],
         query_vars: vec![],
@@ -208,6 +217,7 @@ fn selector_test_agent(path: &str, optional: bool) -> AgentTypeSchema {
         cors_options: CorsOptions {
             allowed_patterns: vec![],
         },
+        mode: None,
         durable_streams: None,
     }];
     agent.methods = vec![method];
@@ -215,16 +225,94 @@ fn selector_test_agent(path: &str, optional: bool) -> AgentTypeSchema {
 }
 
 #[test]
-fn required_phantom_mount_emits_only_the_selector_path() {
-    use golem_service_base::custom_api::{PhantomSelection, RouteBehaviour};
-    for phantom in [false, true] {
-        let mut agent = selector_test_agent("/decisions/{instance}/state", false);
-        agent.http_mount.as_mut().unwrap().phantom_agent = phantom;
+fn http_compilation_preserves_route_modes_and_rejects_unserved_redeployment() {
+    use golem_common::schema::{NamedField, NamedFieldType, OutputSchema};
+    use golem_schema::http::HttpRouteMode;
+    use golem_service_base::custom_api::RouteBehaviour;
+
+    for shape in 0..4 {
+        let mut agent = selector_test_agent("/events/{instance}");
+        let stream = SchemaType::stream(Some(SchemaType::string()));
+        match shape {
+            0 => {
+                agent.methods[0].input_schema =
+                    InputSchema::parameters([NamedField::user_supplied("events", stream)])
+            }
+            1 => agent.methods[0].output_schema = OutputSchema::Single(Box::new(stream)),
+            2 => {
+                agent.methods[0].output_schema =
+                    OutputSchema::Single(Box::new(SchemaType::record(vec![NamedFieldType {
+                        name: "events".into(),
+                        body: stream,
+                        metadata: Default::default(),
+                    }])))
+            }
+            _ => {}
+        }
+        let mut context = http_context(vec![agent]);
+        let mut errors = vec![];
+        let routes = context.compile_http_api_routes(
+            &HashMap::new(),
+            &mut errors,
+            &mut vec![],
+            &Default::default(),
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        let calls: Vec<_> = routes
+            .iter()
+            .filter_map(|route| match &route.behaviour {
+                RouteBehaviour::CallAgent(call) => Some(call),
+                _ => None,
+            })
+            .collect();
+        assert!(!calls.is_empty());
+        let expected = if shape == 3 {
+            HttpRouteMode::Plain
+        } else {
+            HttpRouteMode::DurableStreams
+        };
+        assert!(calls.iter().all(|call| call.route_mode == expected));
+
+        let agent = &mut context
+            .registered_agent_types
+            .values_mut()
+            .next()
+            .unwrap()
+            .agent_type;
+        agent.methods[0].http_endpoint[0].mode = Some(if shape == 3 {
+            HttpRouteMode::DurableStreams
+        } else {
+            HttpRouteMode::Plain
+        });
+        context.compile_http_api_routes(
+            &HashMap::new(),
+            &mut errors,
+            &mut vec![],
+            &Default::default(),
+        );
+        assert!(!errors.is_empty());
+        if shape != 3 {
+            assert!(format!("{errors:?}").contains("mode not served yet"));
+        }
+    }
+}
+
+#[test]
+fn id_mount_emits_only_the_selector_path_without_constructor_bindings() {
+    use golem_service_base::custom_api::{AgentSelection, RouteBehaviour};
+    {
+        let mut agent = selector_test_agent("/decisions/{instance}/state");
+        agent.constructor.input_schema =
+            InputSchema::parameters([golem_common::schema::NamedField::user_supplied(
+                "instance",
+                SchemaType::string(),
+            )]);
         let mut errors = vec![];
         let routes = http_context(vec![agent]).compile_http_api_routes(
             &HashMap::new(),
             &mut errors,
             &mut vec![],
+            &Default::default(),
         );
         assert!(errors.is_empty(), "{errors:?}");
         let calls: Vec<_> = routes
@@ -237,17 +325,20 @@ fn required_phantom_mount_emits_only_the_selector_path() {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].0.path.len(), 3);
         assert_eq!(
-            calls[0].1.phantom_selection,
-            PhantomSelection::Path { index: 0.into() }
+            calls[0].1.agent_selection,
+            AgentSelection::Path { index: 0.into() }
         );
+        assert!(calls[0].1.constructor_parameters.is_empty());
+        assert_eq!(calls[0].1.constructor_input.input_schema.fields().len(), 1);
     }
 }
 
 #[test]
-fn phantom_mount_validation_preserves_application_binding_ownership() {
-    use golem_common::model::agent::{PhantomIdBinding, PhantomIdBindingDetails, QueryVariable};
+fn id_mount_validation_preserves_application_binding_ownership() {
+    use golem_common::model::agent::{AgentIdBinding, AgentIdBindingDetails};
     use golem_common::schema::NamedField;
-    let valid = selector_test_agent("/decisions/{instance}", true);
+    use golem_schema::http::QueryVariable;
+    let valid = selector_test_agent("/decisions/{instance}");
     let mut invalid = vec![];
     for path in ["/decisions", "/{instance}/{instance}", "/{*instance}"] {
         let mut agent = valid.clone();
@@ -255,17 +346,18 @@ fn phantom_mount_validation_preserves_application_binding_ownership() {
         invalid.push(agent);
     }
     let mut agent = valid.clone();
+    agent.http_mount.as_mut().unwrap().path_prefix =
+        selector_test_path("/decisions/{decision}/{instance}");
     agent.constructor.input_schema =
-        InputSchema::parameters([NamedField::user_supplied("instance", SchemaType::string())]);
+        InputSchema::parameters([NamedField::user_supplied("decision", SchemaType::string())]);
     invalid.push(agent);
     let mut agent = valid.clone();
     agent.methods[0].http_endpoint[0].path_suffix = selector_test_path("/{instance}");
     invalid.push(agent);
     let mut agent = valid.clone();
-    agent.http_mount.as_mut().unwrap().phantom_id_binding =
-        Some(PhantomIdBinding::Query(PhantomIdBindingDetails {
+    agent.http_mount.as_mut().unwrap().agent_id_binding =
+        Some(AgentIdBinding::Query(AgentIdBindingDetails {
             name: "instance".into(),
-            optional: true,
         }));
     agent.methods[0].http_endpoint[0].query_vars = vec![QueryVariable {
         query_param_name: "instance".into(),
@@ -273,8 +365,7 @@ fn phantom_mount_validation_preserves_application_binding_ownership() {
     }];
     invalid.push(agent);
     let mut agent = valid;
-    agent.constructor.input_schema =
-        InputSchema::parameters([NamedField::user_supplied("decision", SchemaType::string())]);
+    agent.http_mount.as_mut().unwrap().phantom_agent = true;
     invalid.push(agent);
     for agent in invalid {
         let mut errors = vec![];
@@ -282,20 +373,18 @@ fn phantom_mount_validation_preserves_application_binding_ownership() {
             &HashMap::new(),
             &mut errors,
             &mut vec![],
+            &Default::default(),
         );
         assert!(!errors.is_empty());
     }
 }
 
 #[test]
-fn optional_phantom_mount_rebinds_captures_and_stream_families() {
+fn id_mount_preserves_method_captures_and_stream_families() {
     use golem_common::schema::{NamedField, OutputSchema};
-    use golem_service_base::custom_api::{
-        ConstructorParameter, MethodParameter, PhantomSelection, RouteBehaviour,
-    };
+    use golem_service_base::custom_api::{AgentSelection, MethodParameter, RouteBehaviour};
     for streams in [false, true] {
-        let mut agent =
-            selector_test_agent("/decisions/{decision}/{instance}/literal/{tenant}", true);
+        let mut agent = selector_test_agent("/decisions/{instance}/literal");
         agent.constructor.input_schema = InputSchema::parameters([
             NamedField::user_supplied("decision", SchemaType::string()),
             NamedField::user_supplied("tenant", SchemaType::string()),
@@ -326,7 +415,12 @@ fn optional_phantom_mount_rebinds_captures_and_stream_families() {
             vec!["callbacks".into(), "selected".into()],
         ));
         let mut errors = vec![];
-        let routes = context.compile_http_api_routes(&HashMap::new(), &mut errors, &mut vec![]);
+        let routes = context.compile_http_api_routes(
+            &HashMap::new(),
+            &mut errors,
+            &mut vec![],
+            &Default::default(),
+        );
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(
             routes
@@ -335,31 +429,18 @@ fn optional_phantom_mount_rebinds_captures_and_stream_families() {
                 .count(),
             1
         );
-        let mut counts = [0, 0];
+        let mut count = 0;
         for route in &routes {
             let RouteBehaviour::CallAgent(call) = &route.behaviour else {
                 continue;
             };
-            let absent = match call.phantom_selection {
-                PhantomSelection::Path { index } => {
-                    assert_eq!(u32::from(index), 1);
-                    false
-                }
-                PhantomSelection::Original => true,
-                _ => panic!("unexpected selection"),
-            };
-            counts[usize::from(absent)] += 1;
-            assert_eq!(call.base_path_variables, if absent { 4 } else { 5 });
-            let constructors: Vec<_> = call
-                .constructor_parameters
-                .iter()
-                .map(|p| match p {
-                    ConstructorParameter::Path {
-                        path_segment_index, ..
-                    } => u32::from(*path_segment_index),
-                })
-                .collect();
-            assert_eq!(constructors, if absent { vec![0, 1] } else { vec![0, 2] });
+            assert_eq!(
+                call.agent_selection,
+                AgentSelection::Path { index: 0.into() }
+            );
+            count += 1;
+            assert_eq!(call.base_path_variables, 3);
+            assert!(call.constructor_parameters.is_empty());
             let methods: Vec<_> = call
                 .method_parameters
                 .iter()
@@ -370,20 +451,20 @@ fn optional_phantom_mount_rebinds_captures_and_stream_families() {
                     _ => None,
                 })
                 .collect();
-            assert_eq!(methods, if absent { vec![2, 3] } else { vec![3, 4] });
+            assert_eq!(methods, vec![1, 2]);
         }
-        assert_eq!(counts, if streams { [17, 17] } else { [1, 1] });
+        assert_eq!(count, if streams { 17 } else { 1 });
         let ids: HashSet<_> = routes.iter().map(|r| r.route_id).collect();
         assert_eq!(ids.len(), routes.len());
     }
 }
 
 #[test]
-fn optional_phantom_mount_rejects_new_overlap_without_changing_existing_precedence() {
+fn id_mount_keeps_existing_exact_route_precedence() {
     use golem_common::model::agent::HttpMethod;
     use golem_common::schema::NamedField;
-    for optional in [false, true] {
-        let mut selected = selector_test_agent("/x/{instance}/tail", optional);
+    {
+        let mut selected = selector_test_agent("/x/{instance}/tail");
         selected.methods[0].http_endpoint[0].path_suffix = selector_test_path("/{*rest}");
         selected.methods[0].input_schema =
             InputSchema::parameters([NamedField::user_supplied("rest", SchemaType::string())]);
@@ -392,46 +473,53 @@ fn optional_phantom_mount_rejects_new_overlap_without_changing_existing_preceden
             &HashMap::new(),
             &mut errors,
             &mut vec![],
+            &Default::default(),
         );
-        assert_eq!(errors.is_empty(), !optional, "{errors:?}");
+        assert!(errors.is_empty(), "{errors:?}");
     }
     for same_method in [false, true] {
-        let selected = selector_test_agent("/x/{instance}/tail", true);
-        let mut literal = selector_test_agent("/x/tail", false);
+        let selected = selector_test_agent("/x/{instance}/tail");
+        let mut literal = selector_test_agent("/x/tail");
         literal.type_name = AgentTypeName("literal".into());
-        literal.http_mount.as_mut().unwrap().phantom_id_binding = None;
+        literal.http_mount.as_mut().unwrap().agent_id_binding = None;
         if !same_method {
-            literal.methods[0].http_endpoint[0].http_method = HttpMethod::Post(Empty {});
+            literal.methods[0].http_endpoint[0].http_method =
+                HttpMethod::Method(golem_schema::http::HttpMethod::Post(Empty {}));
         }
         let mut errors = vec![];
         http_context(vec![selected, literal]).compile_http_api_routes(
             &HashMap::new(),
             &mut errors,
             &mut vec![],
+            &Default::default(),
         );
-        assert_eq!(errors.is_empty(), !same_method, "{errors:?}");
+        assert!(errors.is_empty(), "{errors:?}");
     }
-    let mut selected = selector_test_agent("/x/{instance}", true);
+    let mut selected = selector_test_agent("/x/{instance}");
     selected.methods[0].http_endpoint[0].path_suffix = selector_test_path("/{value}");
     selected.methods[0].input_schema =
         InputSchema::parameters([NamedField::user_supplied("value", SchemaType::string())]);
     let mut errors = vec![];
-    http_context(vec![selected]).compile_http_api_routes(&HashMap::new(), &mut errors, &mut vec![]);
+    http_context(vec![selected]).compile_http_api_routes(
+        &HashMap::new(),
+        &mut errors,
+        &mut vec![],
+        &Default::default(),
+    );
     assert!(errors.is_empty(), "{errors:?}");
 }
 
 #[test]
-fn query_phantom_mount_compiles_requiredness_and_reserves_stream_controls() {
-    use golem_common::model::agent::{PhantomIdBinding, PhantomIdBindingDetails};
-    use golem_service_base::custom_api::{PhantomSelection, RouteBehaviour};
-    for optional in [false, true] {
+fn query_id_mount_reserves_stream_controls() {
+    use golem_common::model::agent::{AgentIdBinding, AgentIdBindingDetails};
+    use golem_service_base::custom_api::{AgentSelection, RouteBehaviour};
+    {
         for name in ["instance", "offset", "live", "cursor"] {
             for streams in [false, true] {
-                let mut agent = selector_test_agent("/decisions", false);
-                agent.http_mount.as_mut().unwrap().phantom_id_binding =
-                    Some(PhantomIdBinding::Query(PhantomIdBindingDetails {
+                let mut agent = selector_test_agent("/decisions");
+                agent.http_mount.as_mut().unwrap().agent_id_binding =
+                    Some(AgentIdBinding::Query(AgentIdBindingDetails {
                         name: name.into(),
-                        optional,
                     }));
                 if streams {
                     agent.methods[0].output_schema = golem_common::schema::OutputSchema::Single(
@@ -443,6 +531,7 @@ fn query_phantom_mount_compiles_requiredness_and_reserves_stream_controls() {
                     &HashMap::new(),
                     &mut errors,
                     &mut vec![],
+                    &Default::default(),
                 );
                 if streams && name != "instance" {
                     assert!(
@@ -461,11 +550,8 @@ fn query_phantom_mount_compiles_requiredness_and_reserves_stream_controls() {
                     for route in &routes {
                         if let RouteBehaviour::CallAgent(call) = &route.behaviour {
                             assert_eq!(
-                                call.phantom_selection,
-                                PhantomSelection::Query {
-                                    name: name.into(),
-                                    optional
-                                }
+                                call.agent_selection,
+                                AgentSelection::Query { name: name.into() }
                             );
                         }
                     }
@@ -473,6 +559,202 @@ fn query_phantom_mount_compiles_requiredness_and_reserves_stream_controls() {
             }
         }
     }
+}
+
+#[test]
+fn id_file_and_create_routes_keep_constructor_schema_security_and_location() {
+    use golem_common::model::agent::{AgentHttpAuthDetails, AgentIdBinding, AgentIdBindingDetails};
+    use golem_common::model::http_api_deployment::{
+        HttpApiDeploymentAgentSecurity, TestSessionHeaderAgentSecurity,
+    };
+    use golem_common::schema::NamedField;
+    use golem_service_base::custom_api::{AgentSelection, PathSegment, RouteBehaviour, RouteMatch};
+    for query in [false, true] {
+        let mut agent = selector_test_agent(if query {
+            "/decisions"
+        } else {
+            "/decisions/{instance}"
+        });
+        agent.constructor.input_schema =
+            InputSchema::parameters([NamedField::user_supplied("decision", SchemaType::string())]);
+        let mount = agent.http_mount.as_mut().unwrap();
+        if query {
+            mount.agent_id_binding = Some(AgentIdBinding::Query(AgentIdBindingDetails {
+                name: "instance".into(),
+            }));
+        }
+        mount.create_route = Some(selector_test_path("/decisions/create"));
+        for variable in [
+            golem_common::model::agent::SystemVariable::AgentVersion,
+            golem_common::model::agent::SystemVariable::AgentType,
+        ] {
+            let segment = golem_common::model::agent::PathSegment::SystemVariable(
+                golem_common::model::agent::SystemVariableSegment { value: variable },
+            );
+            mount.path_prefix.insert(0, segment.clone());
+            mount.create_route.as_mut().unwrap().insert(0, segment);
+        }
+        mount.filesystem_bindings =
+            vec![golem_schema::http::FileMapping::compile("/*", "/public/$1").unwrap()];
+        mount.auth_details = Some(AgentHttpAuthDetails { required: true });
+        mount.cors_options.allowed_patterns = vec!["https://client.example".into()];
+        let mut context = http_context(vec![agent]);
+        context.environment.security_overrides = true;
+        context
+            .http_api_deployments
+            .values_mut()
+            .next()
+            .unwrap()
+            .agents
+            .values_mut()
+            .next()
+            .unwrap()
+            .security = Some(HttpApiDeploymentAgentSecurity::TestSessionHeader(
+            TestSessionHeaderAgentSecurity {
+                header_name: "X-Session".into(),
+            },
+        ));
+        let mut errors = vec![];
+        let routes = context.compile_http_api_routes(
+            &HashMap::new(),
+            &mut errors,
+            &mut vec![],
+            &Default::default(),
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        let expected = if query {
+            AgentSelection::Query {
+                name: "instance".into(),
+            }
+        } else {
+            AgentSelection::Path { index: 0.into() }
+        };
+        let create = routes
+            .iter()
+            .find(|route| matches!(route.behaviour, RouteBehaviour::CreateAgent(_)))
+            .unwrap();
+        assert!(matches!(
+            &create.route_match,
+            RouteMatch::Method {
+                method: golem_common::model::agent::HttpMethod::Method(
+                    golem_schema::http::HttpMethod::Post(_)
+                ),
+                trailing_slash: false
+            }
+        ));
+        assert_eq!(
+            create.path,
+            vec![
+                PathSegment::Literal {
+                    value: "selected".into()
+                },
+                PathSegment::Literal { value: "0".into() },
+                PathSegment::Literal {
+                    value: "decisions".into()
+                },
+                PathSegment::Literal {
+                    value: "create".into()
+                }
+            ]
+        );
+        let RouteBehaviour::CreateAgent(creation) = &create.behaviour else {
+            unreachable!()
+        };
+        assert_eq!(creation.agent.agent_selection, expected);
+        assert!(creation.agent.constructor_parameters.is_empty());
+        assert_eq!(
+            creation.agent.constructor_input.input_schema.fields().len(),
+            1
+        );
+        let files = routes
+            .iter()
+            .find(|route| matches!(route.behaviour, RouteBehaviour::Mount(_)))
+            .unwrap();
+        let RouteBehaviour::Mount(files_mount) = &files.behaviour else {
+            unreachable!()
+        };
+        assert_eq!(files_mount.files.agent().agent_selection, expected);
+        assert!(files_mount.files.agent().constructor_parameters.is_empty());
+        assert_eq!(creation.location, files.path);
+        for route in [create, files] {
+            assert!(
+                matches!(&route.security, crate::model::api_definition::UnboundRouteSecurity::SessionFromHeader(header) if header.header_name == "X-Session")
+            );
+            assert_eq!(route.cors.allowed_patterns[0].0, "https://client.example");
+        }
+        let preflight = routes
+            .iter()
+            .find(|route| {
+                route.path == create.path
+                    && matches!(route.behaviour, RouteBehaviour::CorsPreflight(_))
+            })
+            .unwrap();
+        let RouteBehaviour::CorsPreflight(preflight) = &preflight.behaviour else {
+            unreachable!()
+        };
+        assert!(preflight.method_policies.iter().any(|policy| {
+            policy.allowed_headers.contains("content-type")
+                && policy.allowed_headers.contains("idempotency-key")
+                && policy.allowed_headers.contains("x-session")
+        }));
+    }
+}
+
+#[test]
+fn create_routes_reject_key_binding_capture_paths_and_duplicate_posts() {
+    use golem_common::model::agent::HttpMethod;
+    for invalid in 0..3 {
+        let mut agent = selector_test_agent("/decisions/{instance}");
+        let mount = agent.http_mount.as_mut().unwrap();
+        mount.create_route = Some(selector_test_path("/decisions/create"));
+        match invalid {
+            0 => {
+                mount.agent_id_binding = None;
+                mount.path_prefix = selector_test_path("/decisions");
+            }
+            1 => mount.create_route = Some(selector_test_path("/decisions/{other}")),
+            _ => {
+                agent.methods[0].http_endpoint[0].http_method =
+                    HttpMethod::Method(golem_schema::http::HttpMethod::Post(Empty {}));
+                agent.http_mount.as_mut().unwrap().create_route =
+                    Some(selector_test_path("/decisions"));
+                agent.http_mount.as_mut().unwrap().path_prefix = selector_test_path("/decisions");
+                agent.http_mount.as_mut().unwrap().agent_id_binding =
+                    Some(golem_common::model::agent::AgentIdBinding::Query(
+                        golem_common::model::agent::AgentIdBindingDetails {
+                            name: "instance".into(),
+                        },
+                    ));
+            }
+        }
+        let mut errors = vec![];
+        http_context(vec![agent]).compile_http_api_routes(
+            &HashMap::new(),
+            &mut errors,
+            &mut vec![],
+            &Default::default(),
+        );
+        assert!(!errors.is_empty(), "case {invalid}");
+    }
+    let mut first = selector_test_agent("/first/{instance}");
+    let mut second = selector_test_agent("/second/{instance}");
+    second.type_name = AgentTypeName("second".into());
+    for agent in [&mut first, &mut second] {
+        agent.http_mount.as_mut().unwrap().create_route = Some(selector_test_path("/create"));
+    }
+    let mut errors = vec![];
+    http_context(vec![first, second]).compile_http_api_routes(
+        &HashMap::new(),
+        &mut errors,
+        &mut vec![],
+        &Default::default(),
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|error| matches!(error, DeployValidationError::RouteIsAmbiguous { .. })),
+        "{errors:?}"
+    );
 }
 
 fn provider_method(name: &str) -> golem_common::schema::AgentMethodSchema {
@@ -489,8 +771,8 @@ fn provider_method(name: &str) -> golem_common::schema::AgentMethodSchema {
 
 #[test]
 fn tooling_corpus_keeps_router_provisioning_and_secret_config() {
-    use golem_common::model::agent::FileMapping;
     use golem_common::schema::schema_type::SecretSpec;
+    use golem_schema::http::FileMapping;
 
     let corpus: serde_json::Value = serde_json::from_str(include_str!(
         "../../../../../golem-service-base/tests/fixtures/http-handlers/corpus.json"
@@ -516,8 +798,12 @@ fn tooling_corpus_keeps_router_provisioning_and_secret_config() {
     let context = http_context(vec![router]);
 
     let mut route_errors = vec![];
-    let routes =
-        context.compile_http_api_routes(&HashMap::new(), &mut route_errors, &mut Vec::new());
+    let routes = context.compile_http_api_routes(
+        &HashMap::new(),
+        &mut route_errors,
+        &mut Vec::new(),
+        &Default::default(),
+    );
     assert!(
         route_errors.is_empty(),
         "tooling-router-provisioning: {route_errors:?}"
@@ -525,8 +811,8 @@ fn tooling_corpus_keeps_router_provisioning_and_secret_config() {
     assert!(
         routes.iter().any(|route| matches!(
             &route.behaviour,
-            golem_service_base::custom_api::RouteBehaviour::HttpRouter(router)
-                if router.static_bindings.len() == 1
+            golem_service_base::custom_api::RouteBehaviour::Mount(mount)
+                if matches!(mount.files, MountFileSource::Router { .. }) && mount.file_bindings.len() == 1
         )),
         "tooling-router-provisioning"
     );
@@ -549,7 +835,7 @@ fn tooling_corpus_keeps_router_provisioning_and_secret_config() {
 
 #[test]
 fn http_mount_compilation_loads_metadata_corpus() {
-    use golem_common::model::agent::FileMapping;
+    use golem_schema::http::FileMapping;
     use golem_service_base::custom_api::RouteBehaviour;
     let corpus: serde_json::Value = serde_json::from_str(include_str!(
         "../../../../../golem-service-base/tests/fixtures/http-handlers/corpus.json"
@@ -600,7 +886,12 @@ fn http_mount_compilation_loads_metadata_corpus() {
         }
         let context = http_context(vec![agent]);
         let mut errors = vec![];
-        let routes = context.compile_http_api_routes(&HashMap::new(), &mut errors, &mut vec![]);
+        let routes = context.compile_http_api_routes(
+            &HashMap::new(),
+            &mut errors,
+            &mut vec![],
+            &Default::default(),
+        );
         if let Some(expected_error) = case["expect"]["error"].as_str() {
             let expected_message = match expected_error {
                 "router-mode" => "HTTP router agents must be ephemeral",
@@ -615,22 +906,22 @@ fn http_mount_compilation_loads_metadata_corpus() {
             );
         } else {
             assert!(errors.is_empty(), "{id}: {errors:?}");
-            let RouteBehaviour::HttpRouter(router) = &routes[0].behaviour else {
+            let RouteBehaviour::Mount(router) = &routes[0].behaviour else {
                 panic!("{id}: expected router")
             };
             assert_eq!(
                 router
                     .handler
                     .as_ref()
-                    .map(|method| method.method_name.as_str()),
+                    .map(|MountTarget::AgentMethod(target)| target.method.method_name.as_str()),
                 case["expect"]["handler"].as_str(),
                 "{id}"
             );
             assert_eq!(
                 router
-                    .openapi_provider_method
+                    .openapi_provider
                     .as_ref()
-                    .map(|method| method.method_name.as_str()),
+                    .map(|MountTarget::AgentMethod(target)| target.method.method_name.as_str()),
                 case["expect"]["provider"].as_str(),
                 "{id}"
             );
@@ -687,7 +978,7 @@ async fn router_index_preparation_reuses_upload_hash_and_pins_policy() {
             lower_negative: vec![],
             upper_positive: vec![],
             upper_negative: vec![],
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             expires_at: None,
             system_card: false,
         },
@@ -711,40 +1002,47 @@ async fn router_index_preparation_reuses_upload_hash_and_pins_policy() {
         .components
         .insert(component.component_name.clone(), component.clone());
     let mut errors = vec![];
-    let mut routes = context.compile_http_api_routes(&HashMap::new(), &mut errors, &mut vec![]);
+    let mut routes = context.compile_http_api_routes(
+        &HashMap::new(),
+        &mut errors,
+        &mut vec![],
+        &Default::default(),
+    );
     assert!(errors.is_empty(), "{errors:?}");
     drop(files);
     prepare_router_file_indexes(&context, &mut routes).unwrap();
-    let RouteBehaviour::HttpRouter(router) = &routes[0].behaviour else {
+    let RouteBehaviour::Mount(MountBehaviour {
+        files: MountFileSource::Router { agent, file_index },
+        ..
+    }) = &routes[0].behaviour
+    else {
         unreachable!()
     };
     assert_eq!(
-        router
-            .file_index
+        file_index
             .iter()
             .map(|file| file.path.as_str())
             .collect::<Vec<_>>(),
         vec!["/public/a"]
     );
-    assert_eq!(router.component_revision, component.revision);
-    assert_eq!(router.file_index[0].size, 3);
+    assert_eq!(agent.component_revision, component.revision);
+    assert_eq!(file_index[0].size, 3);
     assert_eq!(
-        router.file_index[0]
-            .blob_key
-            .0
-            .as_blake3_hash()
-            .to_hex()
-            .as_str(),
+        file_index[0].blob_key.0.as_blake3_hash().to_hex().as_str(),
         "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
     );
 
     let bytes = desert_rust::serialize_to_byte_vec(&routes).unwrap();
     let reloaded: Vec<UnboundCompiledRoute> = desert_rust::deserialize(&bytes).unwrap();
-    let RouteBehaviour::HttpRouter(router) = &reloaded[0].behaviour else {
+    let RouteBehaviour::Mount(MountBehaviour {
+        files: MountFileSource::Router { file_index, .. },
+        ..
+    }) = &reloaded[0].behaviour
+    else {
         unreachable!()
     };
-    assert_eq!(router.file_index[0].blob_key, key);
-    assert_eq!(router.file_index[0].size, 3);
+    assert_eq!(file_index[0].blob_key, key);
+    assert_eq!(file_index[0].size, 3);
     context
         .components
         .get_mut(&component.component_name)
@@ -783,7 +1081,12 @@ fn http_mount_compilation_provider_limit_and_order() {
     for count in [64, 65] {
         let context = http_context(agents[..count].to_vec());
         let mut errors = vec![];
-        let routes = context.compile_http_api_routes(&HashMap::new(), &mut errors, &mut vec![]);
+        let routes = context.compile_http_api_routes(
+            &HashMap::new(),
+            &mut errors,
+            &mut vec![],
+            &Default::default(),
+        );
         assert_eq!(errors.is_empty(), count == 64, "{errors:?}");
         if count == 64 {
             assert!(
@@ -797,7 +1100,12 @@ fn http_mount_compilation_provider_limit_and_order() {
     }
     let context = http_context(vec![router_agent("a", "/a/b"), router_agent("z", "/a-")]);
     let mut errors = vec![];
-    let routes = context.compile_http_api_routes(&HashMap::new(), &mut errors, &mut vec![]);
+    let routes = context.compile_http_api_routes(
+        &HashMap::new(),
+        &mut errors,
+        &mut vec![],
+        &Default::default(),
+    );
     assert!(errors.is_empty(), "{errors:?}");
     assert_eq!(routes[0].path[0].literal_value(), Some("a-"));
     assert!(routes[0].route_id < routes[1].route_id);
@@ -805,17 +1113,18 @@ fn http_mount_compilation_provider_limit_and_order() {
 
 #[test]
 fn http_mount_compilation_rejects_equal_not_nested_or_literal_parameter_overlap() {
-    use golem_common::model::agent::{FileMapping, PathSegment, PathVariable};
+    use golem_common::model::agent::PathSegment;
+    use golem_schema::http::{FileMapping, PathVariable};
     let live = |name: &str| {
         let mut agent = router_agent(name, "/site");
         agent.kind = golem_common::schema::AgentTypeKind::Regular;
         agent.mode = AgentMode::Durable;
         let mount = agent.http_mount.as_mut().unwrap();
-        mount
-            .path_prefix
-            .push(PathSegment::PathVariable(PathVariable {
+        mount.path_prefix.push(PathSegment::Segment(
+            golem_schema::http::PathSegment::PathVariable(PathVariable {
                 variable_name: "id".into(),
-            }));
+            }),
+        ));
         mount.filesystem_bindings = vec![FileMapping::compile("/*", "/public/$1").unwrap()];
         agent.constructor.input_schema =
             InputSchema::Parameters(vec![golem_common::schema::NamedField::user_supplied(
@@ -838,14 +1147,20 @@ fn http_mount_compilation_rejects_equal_not_nested_or_literal_parameter_overlap(
     ] {
         let context = http_context(agents);
         let mut errors = vec![];
-        context.compile_http_api_routes(&HashMap::new(), &mut errors, &mut vec![]);
+        context.compile_http_api_routes(
+            &HashMap::new(),
+            &mut errors,
+            &mut vec![],
+            &Default::default(),
+        );
         assert_eq!(errors.is_empty(), accepted, "{errors:?}");
     }
 }
 
 #[test]
 fn http_mount_compilation_typed_filesystem_overlap_and_reserved_bindings() {
-    use golem_common::model::agent::{CorsOptions, FileMapping, HttpEndpointDetails, HttpMethod};
+    use golem_common::model::agent::{CorsOptions, HttpEndpointDetails, HttpMethod};
+    use golem_schema::http::FileMapping;
     use golem_service_base::custom_api::{PathSegment, RouteBehaviour};
     let mut agent = router_agent("site", "/site");
     agent.kind = golem_common::schema::AgentTypeKind::Regular;
@@ -854,7 +1169,7 @@ fn http_mount_compilation_typed_filesystem_overlap_and_reserved_bindings() {
         vec![FileMapping::compile("/*", "/public/$1").unwrap()];
     let mut method = provider_method("typed");
     method.http_endpoint = vec![HttpEndpointDetails {
-        http_method: HttpMethod::Get(Empty {}),
+        http_method: HttpMethod::Method(golem_schema::http::HttpMethod::Get(Empty {})),
         path_suffix: vec![],
         header_vars: vec![],
         query_vars: vec![],
@@ -862,17 +1177,23 @@ fn http_mount_compilation_typed_filesystem_overlap_and_reserved_bindings() {
         cors_options: CorsOptions {
             allowed_patterns: vec![],
         },
+        mode: None,
         durable_streams: None,
     }];
     agent.methods = vec![method];
     let context = http_context(vec![agent]);
     let mut errors = vec![];
-    let routes = context.compile_http_api_routes(&HashMap::new(), &mut errors, &mut vec![]);
+    let routes = context.compile_http_api_routes(
+        &HashMap::new(),
+        &mut errors,
+        &mut vec![],
+        &Default::default(),
+    );
     assert!(errors.is_empty(), "{errors:?}");
     assert!(
         routes
             .iter()
-            .any(|route| matches!(route.behaviour, RouteBehaviour::AgentFilesystem(_)))
+            .any(|route| matches!(&route.behaviour, RouteBehaviour::Mount(mount) if matches!(mount.files, MountFileSource::Live { .. })))
     );
     assert!(
         routes
@@ -900,21 +1221,21 @@ fn http_mount_compilation_typed_filesystem_overlap_and_reserved_bindings() {
             vec![PathSegment::Literal {
                 value: "openapi.json".into(),
             }],
-            HttpMethod::Get(Empty {}),
+            HttpMethod::Method(golem_schema::http::HttpMethod::Get(Empty {})),
             false,
         ),
         (
             vec![PathSegment::Literal {
                 value: "openapi.json".into(),
             }],
-            HttpMethod::Post(Empty {}),
+            HttpMethod::Method(golem_schema::http::HttpMethod::Post(Empty {})),
             true,
         ),
         (
             vec![PathSegment::Variable {
                 display_name: "other".into(),
             }],
-            HttpMethod::Get(Empty {}),
+            HttpMethod::Method(golem_schema::http::HttpMethod::Get(Empty {})),
             true,
         ),
     ] {
@@ -959,11 +1280,12 @@ fn http_mount_compilation_typed_filesystem_overlap_and_reserved_bindings() {
             },
             last,
         ];
-        typed.route_match = HttpMethod::Post(Empty {}).into();
+        typed.route_match =
+            HttpMethod::Method(golem_schema::http::HttpMethod::Post(Empty {})).into();
         routes.push(UnboundCompiledRoute {
             domain: Domain("example.com".into()),
             route_id: 99,
-            route_match: HttpMethod::Post(Empty {}).into(),
+            route_match: HttpMethod::Method(golem_schema::http::HttpMethod::Post(Empty {})).into(),
             path: vec![
                 PathSegment::Literal {
                     value: "hooks".into(),
@@ -1001,13 +1323,17 @@ fn http_mount_compilation_typed_filesystem_overlap_and_reserved_bindings() {
             id: golem_common::model::security_scheme::SecuritySchemeId::new(),
             revision: golem_common::model::security_scheme::SecuritySchemeRevision::INITIAL,
             name: name.clone(),
-            provider_type: golem_common::model::security_scheme::Provider::Google(Empty {}),
+            provider_type: golem_common::model::security_scheme::Provider::Google(
+                Default::default(),
+            ),
             client_id: openidconnect::ClientId::new("test-client".into()),
             client_secret: openidconnect::ClientSecret::new("test-secret".into()),
             redirect_url: openidconnect::RedirectUrl::new(format!("https://example.com{callback}"))
                 .unwrap(),
             scopes: vec![],
-            login: golem_common::model::security_scheme::SecuritySchemeLogin::Cookie(Empty {}),
+            login: golem_common::model::security_scheme::SecuritySchemeLogin::Cookie(
+                Default::default(),
+            ),
         };
         let mut routes: Vec<UnboundCompiledRoute> = desert_rust::deserialize(&encoded).unwrap();
         let typed = routes
@@ -1023,9 +1349,9 @@ fn http_mount_compilation_typed_filesystem_overlap_and_reserved_bindings() {
             },
         ];
         typed.route_match = if post {
-            HttpMethod::Post(Empty {})
+            HttpMethod::Method(golem_schema::http::HttpMethod::Post(Empty {}))
         } else {
-            HttpMethod::Get(Empty {})
+            HttpMethod::Method(golem_schema::http::HttpMethod::Get(Empty {}))
         }
         .into();
         typed.security = crate::model::api_definition::UnboundRouteSecurity::SecurityScheme(
@@ -1156,7 +1482,7 @@ fn http_mount_compilation_typed_filesystem_overlap_and_reserved_bindings() {
                     origins: vec!["https://frontend.example".into()],
                 },
             );
-        let endpoint = golem_common::model::agent::http_files::HttpRequestTarget::parse(
+        let endpoint = golem_schema::http::HttpRequestTarget::parse(
             &golem_service_base::custom_api::pkce_authorization_path(&scheme.id),
         )
         .unwrap();
@@ -1172,7 +1498,8 @@ fn http_mount_compilation_typed_filesystem_overlap_and_reserved_bindings() {
                 value: value.clone(),
             })
             .collect();
-        typed.route_match = HttpMethod::Get(Empty {}).into();
+        typed.route_match =
+            HttpMethod::Method(golem_schema::http::HttpMethod::Get(Empty {})).into();
         typed.security = crate::model::api_definition::UnboundRouteSecurity::SecurityScheme(
             crate::model::api_definition::UnboundSecuritySchemeRouteSecurity {
                 security_scheme: name.clone(),
@@ -1196,11 +1523,12 @@ fn http_mount_compilation_typed_filesystem_overlap_and_reserved_bindings() {
 
 #[test]
 fn http_mounts_compile_only_when_selected_for_deployment() {
-    use golem_common::model::agent::{CorsOptions, FileMapping, HttpMountDetails};
+    use golem_common::model::agent::{CorsOptions, HttpMountDetails};
     use golem_common::model::http_api_deployment::{
         HttpApiDeploymentId, HttpApiDeploymentRevision,
     };
     use golem_common::schema::AgentTypeKind;
+    use golem_schema::http::FileMapping;
 
     for (kind, static_files, live_files) in [
         (AgentTypeKind::HttpRouter, false, false),
@@ -1223,7 +1551,8 @@ fn http_mounts_compile_only_when_selected_for_deployment() {
             path_prefix: vec![],
             auth_details: None,
             phantom_agent: false,
-            phantom_id_binding: None,
+            agent_id_binding: None,
+            create_route: None,
             cors_options: CorsOptions {
                 allowed_patterns: vec![],
             },
@@ -1257,7 +1586,12 @@ fn http_mounts_compile_only_when_selected_for_deployment() {
         let mut warnings = vec![];
         assert!(
             context
-                .compile_http_api_routes(&HashMap::new(), &mut errors, &mut warnings)
+                .compile_http_api_routes(
+                    &HashMap::new(),
+                    &mut errors,
+                    &mut warnings,
+                    &Default::default()
+                )
                 .is_empty()
         );
         assert!(errors.is_empty());
@@ -1274,10 +1608,15 @@ fn http_mounts_compile_only_when_selected_for_deployment() {
                 agents: BTreeMap::from([(name, Default::default())]),
                 webhooks_prefix: "/webhooks".into(),
                 openapi_endpoint_prefix: "/".into(),
-                created_at: chrono::Utc::now(),
+                created_at: jiff::Timestamp::now(),
             },
         );
-        let routes = context.compile_http_api_routes(&HashMap::new(), &mut errors, &mut warnings);
+        let routes = context.compile_http_api_routes(
+            &HashMap::new(),
+            &mut errors,
+            &mut warnings,
+            &Default::default(),
+        );
         assert!(errors.is_empty(), "{errors:?}");
         if kind == AgentTypeKind::HttpRouter || live_files {
             assert_eq!(routes.len(), 3);
@@ -1286,12 +1625,16 @@ fn http_mounts_compile_only_when_selected_for_deployment() {
                 golem_service_base::custom_api::RouteMatch::MountPrefix
             ));
             match &routes[0].behaviour {
-                golem_service_base::custom_api::RouteBehaviour::HttpRouter(router) => {
+                golem_service_base::custom_api::RouteBehaviour::Mount(router)
+                    if kind == AgentTypeKind::HttpRouter =>
+                {
                     assert!(router.handler.is_none());
-                    assert_eq!(router.static_bindings.len(), usize::from(static_files));
+                    assert!(matches!(router.files, MountFileSource::Router { .. }));
+                    assert_eq!(router.file_bindings.len(), usize::from(static_files));
                 }
-                golem_service_base::custom_api::RouteBehaviour::AgentFilesystem(filesystem) => {
-                    assert_eq!(filesystem.filesystem_bindings.len(), 1)
+                golem_service_base::custom_api::RouteBehaviour::Mount(filesystem) => {
+                    assert!(matches!(filesystem.files, MountFileSource::Live { .. }));
+                    assert_eq!(filesystem.file_bindings.len(), 1)
                 }
                 _ => panic!("expected fallback descriptor"),
             }
@@ -1321,13 +1664,15 @@ fn agent_type_with_secret_config(
         methods: Vec::new(),
         dependencies: Vec::new(),
         mode: AgentMode::Durable,
+        serial: true,
         http_mount: None,
-        snapshotting: Snapshotting::Disabled(Empty {}),
+        snapshotting: Snapshotting::Disabled(Default::default()),
         config: vec![AgentConfigDeclarationSchema {
             source: AgentConfigSource::Secret,
             path,
             value_type,
         }],
+        a2a: None,
     }
 }
 
@@ -1338,6 +1683,8 @@ fn stored_agent_secret(
 ) -> AgentSecret {
     AgentSecret {
         id: AgentSecretId::new(),
+        owner: golem_common::model::agent_secret::AgentSecretOwner::Environment,
+        destinations: vec![],
         environment_id: EnvironmentId::new(),
         path: CanonicalAgentSecretPath::from_path_in_unknown_casing(path),
         revision: AgentSecretRevision::INITIAL,
@@ -1350,11 +1697,13 @@ fn test_tool(name: &str) -> Tool {
     Tool {
         version: "1.0.0".to_string(),
         requires_filesystem: false,
+        http_mount: None,
         commands: CommandTree {
             nodes: vec![CommandNode {
                 name: name.to_string(),
                 aliases: Vec::new(),
                 doc: Doc::default(),
+                http: None,
                 globals: Globals::default(),
                 subcommands: Vec::new(),
                 body: None,
@@ -1369,6 +1718,7 @@ fn executable_test_tool(root: &str, command: &str) -> Tool {
         name: name.to_string(),
         aliases: Vec::new(),
         doc: Doc::default(),
+        http: None,
         globals: Globals::default(),
         subcommands,
         body,
@@ -1388,6 +1738,7 @@ fn executable_test_tool(root: &str, command: &str) -> Tool {
     Tool {
         version: "1.0.0".to_string(),
         requires_filesystem: false,
+        http_mount: None,
         commands: CommandTree {
             nodes: vec![
                 node(root, vec![CommandIndex(1)], None),
@@ -1431,7 +1782,7 @@ fn mcp_deployment(
         hash: diff::Hash::empty(),
         agents,
         tools,
-        created_at: chrono::Utc::now(),
+        created_at: jiff::Timestamp::now(),
     }
 }
 
@@ -1458,8 +1809,9 @@ fn test_tool_component(name: &str, tools: BTreeMap<ToolName, ToolDeploymentMetad
             BTreeMap::new(),
             tools,
         ),
-        created_at: chrono::Utc::now(),
+        created_at: jiff::Timestamp::now(),
         wasm_hash: diff::Hash::empty(),
+        package_metadata: None,
         object_store_key: String::new(),
     }
 }
@@ -1495,9 +1847,9 @@ fn test_remote_tool(
         lifecycle: ToolReleaseLifecycle::Published,
         origin: ToolReleaseOrigin::Ordinary,
         system_availability: None,
-        created_at: chrono::Utc::now(),
+        created_at: jiff::Timestamp::now(),
         created_by: owner_account_id,
-        state_changed_at: chrono::Utc::now(),
+        state_changed_at: jiff::Timestamp::now(),
         state_changed_by: owner_account_id,
     };
     (
@@ -1623,7 +1975,7 @@ fn compile_test_mcp() -> (CompiledMcp, Vec<RegisteredAgentTypeSchema>) {
             (agent_a_name.clone(), McpDeploymentAgentOptions::default()),
         ]),
         tools: BTreeMap::new(),
-        created_at: chrono::Utc::now(),
+        created_at: jiff::Timestamp::now(),
     };
     let context = DeploymentContext {
         environment,
@@ -1676,7 +2028,7 @@ fn compile_mcp_rejects_a_domain_that_also_has_an_http_api_deployment() {
                 agents: BTreeMap::new(),
                 webhooks_prefix: "/webhooks".into(),
                 openapi_endpoint_prefix: "/".into(),
-                created_at: chrono::Utc::now(),
+                created_at: jiff::Timestamp::now(),
             },
         )]),
         mcp_deployments: BTreeMap::from([
@@ -2074,13 +2426,132 @@ fn compile_mcp_rejects_cross_tool_normalized_name_collision_and_auth_conflict() 
         &mut errors,
     );
 
-    assert!(errors.iter().any(|e| matches!(e, DeployValidationError::McpDeploymentToolNameCollision { name, .. } if name == "foo_bar_baz")), "{errors:?}");
+    assert!(errors.iter().any(|e| matches!(e, DeployValidationError::McpDeploymentToolNameCollision { name, first, second, .. } if name == "foo_bar_baz" && first == "tool command `foo bar-baz`" && second == "tool command `foo-bar baz`")), "{errors:?}");
     assert!(
         errors.iter().any(|e| matches!(
             e,
             DeployValidationError::McpDeploymentConflictingSecuritySchemes { .. }
         )),
         "{errors:?}"
+    );
+}
+
+#[test]
+fn compile_mcp_names_the_alias_in_a_cross_tool_name_collision() {
+    let environment = test_environment();
+    let mut aliased = executable_test_tool("foo", "run");
+    aliased.commands.nodes[1].aliases = vec!["bar-baz".to_string()];
+    let first = native_tool_component("first", "foo", aliased);
+    let second = native_tool_component("second", "foo-bar", executable_test_tool("foo-bar", "baz"));
+    let tool_options = |component: &Component| McpDeploymentToolOptions {
+        owner_component: component.component_name.clone(),
+        security_scheme: None,
+        include: None,
+        exclude: None,
+    };
+    let deployment = mcp_deployment(
+        environment.id,
+        "alias-collision.example.com",
+        BTreeMap::new(),
+        BTreeMap::from([
+            (ToolName::try_from("foo").unwrap(), tool_options(&first)),
+            (
+                ToolName::try_from("foo-bar").unwrap(),
+                tool_options(&second),
+            ),
+        ]),
+    );
+    let context = DeploymentContext {
+        environment,
+        components: BTreeMap::from([
+            (first.component_name.clone(), first),
+            (second.component_name.clone(), second),
+        ]),
+        http_api_deployments: BTreeMap::new(),
+        mcp_deployments: BTreeMap::from([(deployment.domain.clone(), deployment)]),
+        registered_agent_types: HashMap::new(),
+    };
+    let mut errors = Vec::new();
+    let tools = context.compile_tools(
+        golem_common::model::deployment::DeploymentRevision::INITIAL,
+        &mut errors,
+        &mut Vec::new(),
+    );
+    context.compile_mcp_deployments(
+        AccountId::new(),
+        golem_common::model::deployment::DeploymentRevision::INITIAL,
+        &HashMap::new(),
+        &tools,
+        &[],
+        &mut errors,
+    );
+
+    assert_eq!(
+        errors,
+        vec![DeployValidationError::McpDeploymentToolNameCollision {
+            mcp_deployment_domain: Domain("alias-collision.example.com".to_string()),
+            name: "foo_bar_baz".to_string(),
+            first: "tool command `foo bar-baz`".to_string(),
+            second: "tool command `foo-bar baz`".to_string(),
+        }]
+    );
+}
+
+#[test]
+fn compile_mcp_names_the_owning_tool_of_a_root_alias_in_a_cross_tool_name_collision() {
+    let environment = test_environment();
+    let mut aliased = executable_test_tool("grep", "run");
+    aliased.commands.nodes[0].aliases = vec!["search".to_string()];
+    let first = native_tool_component("first", "grep", aliased);
+    let second = native_tool_component("second", "search", executable_test_tool("search", "run"));
+    let tool_options = |component: &Component| McpDeploymentToolOptions {
+        owner_component: component.component_name.clone(),
+        security_scheme: None,
+        include: None,
+        exclude: None,
+    };
+    let deployment = mcp_deployment(
+        environment.id,
+        "root-alias-collision.example.com",
+        BTreeMap::new(),
+        BTreeMap::from([
+            (ToolName::try_from("grep").unwrap(), tool_options(&first)),
+            (ToolName::try_from("search").unwrap(), tool_options(&second)),
+        ]),
+    );
+    let context = DeploymentContext {
+        environment,
+        components: BTreeMap::from([
+            (first.component_name.clone(), first),
+            (second.component_name.clone(), second),
+        ]),
+        http_api_deployments: BTreeMap::new(),
+        mcp_deployments: BTreeMap::from([(deployment.domain.clone(), deployment)]),
+        registered_agent_types: HashMap::new(),
+    };
+    let mut errors = Vec::new();
+    let tools = context.compile_tools(
+        golem_common::model::deployment::DeploymentRevision::INITIAL,
+        &mut errors,
+        &mut Vec::new(),
+    );
+    context.compile_mcp_deployments(
+        AccountId::new(),
+        golem_common::model::deployment::DeploymentRevision::INITIAL,
+        &HashMap::new(),
+        &tools,
+        &[],
+        &mut errors,
+    );
+
+    assert_eq!(
+        errors,
+        vec![DeployValidationError::McpDeploymentToolNameCollision {
+            mcp_deployment_domain: Domain("root-alias-collision.example.com".to_string()),
+            name: "search_run".to_string(),
+            first: "tool command `search run` of tool `grep`".to_string(),
+            second: "tool command `search run`".to_string(),
+        }]
     );
 }
 
@@ -2132,6 +2603,77 @@ fn compile_tools_registers_unbound_tool_without_agent_bindings() {
         component_bindings
     );
     assert!(compiled.agent_tool_bindings.is_empty());
+}
+
+#[test]
+fn compile_tools_rejects_uuid_names_for_every_source() {
+    for (name, rejected) in [
+        ("abcdef01-2345-6789-abcd-ef0123456789", true),
+        ("abcdef0123456789abcdef0123456789", true),
+        ("abcdef01-2345-6789-abcd-ef012345678", false),
+    ] {
+        for source in ["component", "remote", "host"] {
+            let tool_name: ToolName = name.parse().unwrap();
+            let component = test_tool_component(
+                "tools",
+                BTreeMap::from([(
+                    tool_name.clone(),
+                    ToolDeploymentMetadata {
+                        definition: test_tool(name),
+                        provision: ToolProvisionConfig::default(),
+                        environment_binding: None,
+                        component_bindings: BTreeMap::new(),
+                        agent_bindings: BTreeMap::new(),
+                    },
+                )]),
+            );
+            let remote_tools = if source == "component" {
+                Vec::new()
+            } else {
+                let mut remote = test_remote_tool(name, None, BTreeMap::new());
+                if source == "host" {
+                    remote.1.as_mut().unwrap().release.source = ToolSource::Host {
+                        host_tool_id: golem_common::model::tool::HostToolId::try_from(
+                            "host-tool".to_string(),
+                        )
+                        .unwrap(),
+                        implementation_version: "1.0.0".to_string(),
+                    };
+                }
+                vec![remote]
+            };
+            let context = DeploymentContext {
+                environment: test_environment(),
+                components: if source == "component" {
+                    BTreeMap::from([(component.component_name.clone(), component)])
+                } else {
+                    BTreeMap::new()
+                },
+                http_api_deployments: BTreeMap::new(),
+                mcp_deployments: BTreeMap::new(),
+                registered_agent_types: HashMap::new(),
+            };
+            let mut errors = Vec::new();
+            let compiled = context.compile_tools_with_remote(
+                golem_common::model::deployment::DeploymentRevision::INITIAL,
+                &remote_tools,
+                &mut errors,
+                &mut Vec::new(),
+            );
+            if rejected {
+                assert_eq!(
+                    errors,
+                    vec![DeployValidationError::UuidToolName { tool_name }],
+                    "{source}: {name}"
+                );
+                assert!(compiled.registered_tools.is_empty());
+            } else {
+                assert!(errors.is_empty(), "{source}: {name}: {errors:?}");
+                assert_eq!(compiled.registered_tools.len(), 1);
+                assert_eq!(compiled.registered_tools[0].definition.name(), Some(name));
+            }
+        }
+    }
 }
 
 #[test]
@@ -2268,6 +2810,51 @@ fn compile_tools_registers_remote_source_with_consumer_provision_and_bindings() 
     );
     assert_eq!(compiled.registered_tools.len(), 1);
     assert!(compiled.agent_tool_bindings.is_empty());
+}
+
+#[test]
+fn compile_tools_marks_only_the_builtin_bash_release_as_the_shell() {
+    let (agent_name, agent) = test_registered_agent_type("AgentA");
+    let context = DeploymentContext {
+        environment: test_environment(),
+        components: BTreeMap::new(),
+        http_api_deployments: BTreeMap::new(),
+        mcp_deployments: BTreeMap::new(),
+        registered_agent_types: HashMap::from([(agent_name, agent)]),
+    };
+    let release = |name: &str, origin: ToolReleaseOrigin| {
+        let mut remote = test_remote_tool(name, Some(ToolBindingInput::default()), BTreeMap::new());
+        let resolved = remote.1.as_mut().unwrap();
+        resolved.release.origin = origin;
+        if origin == ToolReleaseOrigin::ProtectedSystem {
+            resolved.release.system_availability = Some(SystemToolAvailability::Grantable);
+        }
+        remote
+    };
+    let shell_of = |remote: (RemoteToolDeployment, Option<ResolvedGrantedToolRelease>)| {
+        let mut errors = Vec::new();
+        let compiled = context.compile_tools_with_remote(
+            golem_common::model::deployment::DeploymentRevision::INITIAL,
+            &[remote],
+            &mut errors,
+            &mut Vec::new(),
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(compiled.agent_tool_bindings.len(), 1);
+        compiled.agent_tool_bindings[0].shell
+    };
+
+    assert!(shell_of(release(
+        "bash",
+        ToolReleaseOrigin::ProtectedSystem
+    )));
+    // A user's release that is also called `bash` is an ordinary tool.
+    assert!(!shell_of(release("bash", ToolReleaseOrigin::Ordinary)));
+    // Another built-in tool is not the shell.
+    assert!(!shell_of(release(
+        "python",
+        ToolReleaseOrigin::ProtectedSystem
+    )));
 }
 
 #[test]
@@ -2530,7 +3117,7 @@ fn zero_agent_remote_component_binding_hash_uses_effective_binding_and_matches_c
                     owner_account_email: remote.1.as_ref().unwrap().owner.email.clone(),
                     metadata_version: release.metadata_version.clone(),
                     metadata_digest: release.metadata_digest,
-                    provision: remote.0.provision.clone(),
+                    provision: (&remote.0.provision).into(),
                     component_bindings: BTreeMap::from([(
                         component.component_name.0.clone(),
                         effective,
@@ -3186,6 +3773,7 @@ fn compile_tool_binding_merges_parameters_and_narrows_revealable_secrets() {
         "1.0.0",
         TOOL_METADATA_WIT_VERSION,
         Default::default(),
+        false,
         &mut warnings,
     )
     .unwrap();
@@ -3487,4 +4075,86 @@ fn optional_secret_declaration_accepts_existing_stored_plaintext_schema() {
     assert_eq!(creations.len(), 0);
     assert_eq!(updates.len(), 0);
     assert_eq!(replacements.len(), 0);
+}
+
+#[test]
+fn compile_mcp_checks_reserved_arguments_only_on_exported_commands() {
+    let environment = test_environment();
+    let mut definition = executable_test_tool("foo", "search");
+    definition.commands.nodes[1]
+        .body
+        .as_mut()
+        .unwrap()
+        .options
+        .push(golem_common::schema::tool::OptionSpec {
+            long: "idempotency-key".to_string(),
+            short: None,
+            aliases: Vec::new(),
+            doc: Doc::default(),
+            value_name: None,
+            shape: golem_common::schema::tool::OptionShape::Scalar(SchemaType::string()),
+            default: None,
+            required: false,
+            env_var: None,
+        });
+    definition.commands.nodes[0]
+        .subcommands
+        .push(CommandIndex(2));
+    definition.commands.nodes.push(CommandNode {
+        name: "list".to_string(),
+        ..definition.commands.nodes[1].clone()
+    });
+    definition.commands.nodes[2]
+        .body
+        .as_mut()
+        .unwrap()
+        .options
+        .clear();
+    let component = native_tool_component("owner", "foo", definition);
+    let compile = |exclude: Option<Vec<String>>| {
+        let deployment = mcp_deployment(
+            environment.id,
+            "reserved.example.com",
+            BTreeMap::new(),
+            BTreeMap::from([(
+                ToolName::try_from("foo").unwrap(),
+                McpDeploymentToolOptions {
+                    owner_component: component.component_name.clone(),
+                    security_scheme: None,
+                    include: None,
+                    exclude,
+                },
+            )]),
+        );
+        let context = DeploymentContext {
+            environment: environment.clone(),
+            components: BTreeMap::from([(component.component_name.clone(), component.clone())]),
+            http_api_deployments: BTreeMap::new(),
+            mcp_deployments: BTreeMap::from([(deployment.domain.clone(), deployment)]),
+            registered_agent_types: HashMap::new(),
+        };
+        let mut errors = Vec::new();
+        let tools = context.compile_tools(
+            golem_common::model::deployment::DeploymentRevision::INITIAL,
+            &mut errors,
+            &mut Vec::new(),
+        );
+        let compiled = context.compile_mcp_deployments(
+            AccountId::new(),
+            golem_common::model::deployment::DeploymentRevision::INITIAL,
+            &HashMap::new(),
+            &tools,
+            &[],
+            &mut errors,
+        );
+        (compiled, errors)
+    };
+
+    let (_, errors) = compile(None);
+    assert!(errors.iter().any(|e| matches!(e, DeployValidationError::McpDeploymentInvalidTool { error, .. } if error.contains("`foo search`") && error.contains("`idempotency-key`"))), "{errors:?}");
+
+    let (compiled, errors) = compile(Some(vec!["search".to_string()]));
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(compiled[0].tools.len(), 1);
+    assert_eq!(compiled[0].tools[0].mcp_name, "foo_list");
 }

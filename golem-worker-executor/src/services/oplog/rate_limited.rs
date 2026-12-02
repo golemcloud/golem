@@ -14,10 +14,12 @@
 
 use crate::metrics::oplog::record_oplog_rate_limited;
 use crate::model::ExecutionStatus;
+use crate::services::oplog::retention::OplogRetention;
 use crate::services::oplog::{
     CommitLevel, DurableStreamBatchBuilder, IndexedReservedStartBuilder, Oplog, OplogAddReceipt,
     OplogCloseCompletion, OplogError, OplogLifecycleGuard, OplogService, OrderedOplogStart,
-    RawOplogPayloadDownloadError, ReservedRawStartBuilder, StagePublication, UnreadableOplog,
+    RawOplogPayloadDownloadError, ReservedRawStartBuilder, ScanPage, StagePublication,
+    UnreadableOplog,
 };
 use crate::services::resource_limits::{AtomicResourceEntry, ResourceLimits};
 use arc_swap::ArcSwap;
@@ -25,9 +27,9 @@ use async_trait::async_trait;
 use golem_common::model::ShardEpoch;
 use golem_common::model::account::AccountId;
 use golem_common::model::agent::AgentMode;
-use golem_common::model::component::ComponentId;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::oplog::{OplogEntry, OplogIndex, PayloadId, RawOplogPayload};
+use golem_common::model::type_id::TypeId;
 use golem_common::model::{AgentId, AgentMetadata, AgentStatusRecord, OwnedAgentId, ScanCursor};
 use golem_common::read_only_lock;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
@@ -117,8 +119,12 @@ impl RateLimitedOplog {
         environment_id: &EnvironmentId,
     ) {
         if limiter.check().is_err() {
-            debug!("RateLimitedOplog: back-pressure applied (rate={rate} writes/sec)");
-            record_oplog_rate_limited(&account_id.to_string(), &environment_id.to_string());
+            debug!(
+                %account_id,
+                %environment_id,
+                "RateLimitedOplog: back-pressure applied (rate={rate} writes/sec)"
+            );
+            record_oplog_rate_limited();
         }
         limiter.until_ready().await;
     }
@@ -175,6 +181,7 @@ impl Debug for RateLimitedOplog {
 }
 
 #[async_trait]
+#[golem_async_trait::region_simple]
 impl Oplog for RateLimitedOplog {
     fn retire(&self) {
         self.inner.retire();
@@ -417,6 +424,7 @@ impl std::fmt::Debug for RateLimitedOplogService {
 }
 
 #[async_trait]
+#[golem_async_trait::region_simple]
 impl OplogService for RateLimitedOplogService {
     async fn lock_lifecycle(&self, agent_id: &AgentId) -> OplogLifecycleGuard {
         self.inner.lock_lifecycle(agent_id).await
@@ -598,7 +606,7 @@ impl OplogService for RateLimitedOplogService {
         &self,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
-    ) -> Result<OplogIndex, String> {
+    ) -> Result<OplogIndex, UnreadableOplog> {
         self.inner
             .try_get_last_index(owned_agent_id, agent_mode)
             .await
@@ -613,6 +621,14 @@ impl OplogService for RateLimitedOplogService {
         self.inner
             .assert_owning_epoch(owned_agent_id, agent_mode, expected_epoch)
             .await
+    }
+
+    async fn retention(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        agent_mode: AgentMode,
+    ) -> Result<OplogRetention, UnreadableOplog> {
+        self.inner.retention(owned_agent_id, agent_mode).await
     }
 
     async fn delete(
@@ -667,16 +683,16 @@ impl OplogService for RateLimitedOplogService {
         self.inner.try_exists(owned_agent_id, agent_mode).await
     }
 
-    async fn scan_for_component(
+    async fn scan_for_type(
         &self,
         environment_id: &EnvironmentId,
-        component_id: &ComponentId,
+        type_id: TypeId,
         modes: Option<AgentMode>,
         cursor: ScanCursor,
         count: u64,
-    ) -> Result<(ScanCursor, Vec<OwnedAgentId>), WorkerExecutorError> {
+    ) -> Result<ScanPage, WorkerExecutorError> {
         self.inner
-            .scan_for_component(environment_id, component_id, modes, cursor, count)
+            .scan_for_type(environment_id, type_id, modes, cursor, count)
             .await
     }
 
@@ -730,9 +746,7 @@ mod tests {
     use async_trait::async_trait;
     use golem_common::model::account::{AccountEmail, AccountId};
     use golem_common::model::agent::AgentMode;
-    use golem_common::model::component::ComponentId;
     use golem_common::model::environment::EnvironmentId;
-    use golem_common::model::regions::OplogRegion;
     use golem_common::model::{
         AgentFingerprint, AgentId, AgentMetadata, AgentStatusRecord, OwnedAgentId, Timestamp,
     };
@@ -742,7 +756,6 @@ mod tests {
     use std::sync::RwLock;
     use std::time::Instant;
     use test_r::test;
-    use uuid::Uuid;
 
     test_r::enable!();
 
@@ -752,7 +765,8 @@ mod tests {
         environment_id: EnvironmentId,
     ) -> AgentMetadata {
         AgentMetadata {
-            component_id: agent_id.component_id,
+            standalone_tool: None,
+            component_id: golem_common::model::component::ComponentId(uuid::Uuid::nil()),
             agent_type_name: None,
             canonical_key: None,
             agent_id,
@@ -765,9 +779,15 @@ mod tests {
             created_at: Timestamp::now_utc(),
             parent: None,
             last_known_status: AgentStatusRecord::default(),
-            original_phantom_id: None,
+            constructor_parameters: None,
             fingerprint: AgentFingerprint::new(),
             agent_mode: AgentMode::Durable,
+            create_request: golem_common::model::oplog::CreateRequest::new(
+                golem_common::model::oplog::CreateRequestKind::GetOrCreate,
+                None,
+                golem_common::model::caller::Caller::anonymous(),
+                &golem_common::model::invocation_context::InvocationContextStack::fresh_rounded(),
+            ),
         }
     }
 
@@ -778,6 +798,7 @@ mod tests {
     }
 
     #[async_trait]
+    #[golem_async_trait::region_simple]
     impl ResourceLimits for FixedResourceLimits {
         async fn initialize_account(
             &self,
@@ -830,10 +851,7 @@ mod tests {
 
         let account_id = AccountId::new();
         let env_id = EnvironmentId::new();
-        let agent_id = AgentId {
-            component_id: ComponentId(Uuid::new_v4()),
-            agent_id: "test".to_string(),
-        };
+        let agent_id = AgentId::from_parts(7, 1);
         let owned = OwnedAgentId::new(env_id, &agent_id);
 
         let last_known_status = read_only_lock::arc_swap::ReadOnlyView::new(Arc::new(
@@ -862,13 +880,7 @@ mod tests {
     }
 
     fn dummy_entry() -> OplogEntry {
-        OplogEntry::jump(
-            None,
-            OplogRegion {
-                start: OplogIndex::from_u64(1),
-                end: OplogIndex::from_u64(1),
-            },
-        )
+        OplogEntry::grow_memory(1)
     }
 
     // When writes exceed the configured rate, subsequent adds are delayed.

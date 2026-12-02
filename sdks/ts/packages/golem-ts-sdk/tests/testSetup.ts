@@ -15,19 +15,26 @@
 import { AgentTypeRegistry } from '../src/internal/registry/agentTypeRegistry';
 import { AgentClassName } from '../src/agentClassName';
 
-// The production runtime boundary now targets `golem:agent/host@2.0.0`. Mock its
-// registry and RPC surfaces; tests that inspect an agent ID configure the exact
-// canonical host result they expect.
-const makeWasmRpc = () => ({
-  invokeAndAwait: vi.fn(),
-  invoke: vi.fn(),
-  asyncInvokeAndAwait: vi.fn(),
-  scheduleInvocation: vi.fn(),
-  scheduleCancelableInvocation: vi.fn(),
-});
+// The production runtime boundary targets `golem:agent/host@2.0.0`. Mock its registry
+// and RPC surfaces; tests that inspect an agent ID configure the host result they expect.
+export const MOCK_REMOTE_AGENT_ID = {
+  uuid: { highBits: 0x00000007_0000_8000n, lowBits: 0x8000_0000_0000_0004n },
+};
 
-const MockWasmRpc = Object.assign(vi.fn(makeWasmRpc), {
-  create: vi.fn(makeWasmRpc),
+function makeWasmRpc() {
+  return {
+    agentId: vi.fn(async () => MOCK_REMOTE_AGENT_ID),
+    invokeAndAwait: vi.fn(),
+    trigger: vi.fn(),
+    schedule: vi.fn(),
+  };
+}
+
+const MockWasmRpc = Object.assign(vi.fn(), {
+  bindSelf: vi.fn(),
+  upsert: vi.fn(makeWasmRpc),
+  getById: vi.fn(makeWasmRpc),
+  create: vi.fn(async () => ({ client: makeWasmRpc(), agentId: MOCK_REMOTE_AGENT_ID })),
 });
 
 vi.mock('golem:agent/durable-streams@2.0.0', () => ({
@@ -43,46 +50,39 @@ vi.mock('golem:agent/host@2.0.0', () => ({
       if (!agentType) {
         throw new Error('Missing FooAgent in registry');
       }
-      return {
-        agentType,
-        implementedBy: { uuid: { lowBits: BigInt(0), highBits: BigInt(0) } },
-      };
+      return { agentType };
     }
     return undefined;
   }),
   getAgentTypeByAgentId: vi.fn(() => undefined),
-  makeAgentId: vi.fn(() => 'MockAgent()'),
-  parseAgentId: vi.fn((agentId: string) => {
-    const match = agentId.match(/^(.*)\((.*)\)(\[(\d+)-(\d+)])?$/);
-    if (!match) {
-      throw new Error(`Invalid agent ID: ${agentId}`);
-    }
-    const [, typeName, inputJson, , hiBits, loBits] = match;
-    // The graph is a structurally-required placeholder; the SDK only reads the
-    // value tree and re-derives types from its own registry.
-    const typed = {
-      graph: { typeNodes: [], defs: [], root: 0 },
-      value: JSON.parse(inputJson),
-    };
-    let phantomId: { highBits: bigint; lowBits: bigint } | undefined = undefined;
-    if (hiBits !== undefined) {
-      phantomId = { highBits: BigInt(hiBits), lowBits: BigInt(loBits) };
-    }
-    return [typeName, typed, phantomId];
-  }),
+  lookupAgentId: vi.fn(() => undefined),
   getConfigValue: vi.fn(() => {
     throw new Error('getConfigValue is not mocked in this test setup');
   }),
   createWebhook: () => 'https://example.com/webhook',
   WasmRpc: MockWasmRpc,
+  Invocation: { get: vi.fn() },
+}));
+
+// Entry points read the caller from the invocation context. Tests that need a
+// specific caller override `caller` with `mockReturnValue`.
+vi.mock('golem:agent/invocation-context@2.0.0', () => ({
+  invocationId: vi.fn(() => undefined),
+  caller: vi.fn(() => ({
+    original: { tag: 'anonymous' },
+    immediate: { tag: 'anonymous' },
+    tokens: [],
+  })),
 }));
 
 vi.mock('golem:tool/host@0.1.0', () => {
-  const rpc = vi.fn().mockImplementation(() => ({
-    invokeAndAwait: vi.fn(),
-    invoke: vi.fn(),
-    asyncInvokeAndAwait: vi.fn(),
-  }));
+  const rpc = vi.fn(function () {
+    return {
+      invokeAndAwait: vi.fn(),
+      invoke: vi.fn(),
+      asyncInvokeAndAwait: vi.fn(),
+    };
+  });
   return {
     createStdin: vi.fn(),
     createOutput: vi.fn(),
@@ -95,12 +95,16 @@ vi.mock('golem:core/types@2.0.0', () => ({
   // instances; tests build fakes with `fakeRawCard`.
   PermissionCard: class PermissionCard {},
   SchemaValueStream: {
-    unwrap: async (value: { reader: AsyncIterable<unknown> }) => value.reader,
+    unwrap: async (value: { reader: AsyncIterable<unknown>; outcome?: Promise<unknown> }) => [
+      value.reader,
+      value.outcome ?? Promise.resolve({ tag: 'ok' }),
+    ],
     wrap: async (
       reader: AsyncIterable<unknown> & { failWrap?: boolean; onDispose?: () => void },
+      outcome: Promise<unknown>,
     ) => {
       if (reader.failWrap) throw new Error('test schema value stream wrap failure');
-      return { reader, [Symbol.dispose]: () => reader.onDispose?.() };
+      return { reader, outcome, [Symbol.dispose]: () => reader.onDispose?.() };
     },
   },
   parseUuid: (uuid: string) => {
@@ -120,10 +124,9 @@ vi.mock('golem:core/types@2.0.0', () => ({
 
 vi.mock('golem:api/host@1.5.0', () => ({
   getSelfMetadata: vi.fn(() => ({
-    agentId: {
-      componentId: { uuid: { highBits: 0n, lowBits: 1n } },
-      agentId: 'TestAgent()',
-    },
+    agentId: { uuid: { highBits: 0x00000007_0000_8000n, lowBits: 0x8000_0000_0000_0001n } },
+    agentTypeName: 'TestAgent',
+    fingerprint: { highBits: 0n, lowBits: 3n },
     args: [],
     env: [],
     config: [],
@@ -154,10 +157,17 @@ vi.mock('golem:secrets/reveal@0.1.0', () => ({
   }),
 }));
 
-(globalThis as any).currentAgentId = 'foo-agent(123)';
+(globalThis as any).currentAgentId = '00000007-0000-8000-8000-000000000001';
+(globalThis as any).currentAgentType = 'FooAgent';
 
 vi.mock('wasi:cli/environment@0.3.0', () => ({
-  getEnvironment: () => [['GOLEM_AGENT_ID', (globalThis as any).currentAgentId]],
+  getEnvironment: () =>
+    (
+      [
+        ['GOLEM_AGENT_ID', (globalThis as any).currentAgentId],
+        ['GOLEM_AGENT_TYPE', (globalThis as any).currentAgentType],
+      ] as [string, string | undefined][]
+    ).filter((entry): entry is [string, string] => entry[1] !== undefined),
 }));
 
 // Load the package barrel so its side-effecting imports register the schema

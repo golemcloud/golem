@@ -149,12 +149,13 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         let mut first_error = None;
         for (key, metadata) in sessions {
             let session_reference = if metadata.prepared_position().is_some() {
-                StreamRegistrationInvocation::Local(key.idempotency_key.clone())
+                StreamRegistrationInvocation::Local(key.idempotency_key)
             } else {
                 StreamRegistrationInvocation::Remote(key.clone())
             };
+            let producer = self.durable_stream_producer().await?;
             let streams = StreamSession::new(
-                self.durable_stream_producer().await?,
+                producer.clone(),
                 self.oplog.clone(),
                 session_reference.clone(),
                 std::iter::empty(),
@@ -196,51 +197,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 continue;
             }
             if matches!(session_reference, StreamRegistrationInvocation::Local(_)) {
-                if let Some(status) = self
-                    .oplog
-                    .raw_durable_stream_session_status(&key)
+                self.read_local_topology_authority(&producer, &key, &metadata)
                     .await
-                    .status
-                    .map_err(WorkerExecutorError::runtime)?
-                    && let Some(error) = status.lifecycle_error
-                {
-                    return Err(WorkerExecutorError::runtime(error));
-                }
-                let prepared = self
-                    .read_stream_session_record(metadata.prepared_position().ok_or_else(|| {
-                        WorkerExecutorError::runtime(
-                            "local durable topology has no Prepared session authority",
-                        )
-                    })?)
-                    .await?;
-                let attached = self
-                    .read_stream_session_record(metadata.attached_position().ok_or_else(|| {
-                        WorkerExecutorError::runtime(
-                            "local durable topology has no attachment authority",
-                        )
-                    })?)
-                    .await?;
-                let (
-                    StreamSessionRecord::Prepared(prepared),
-                    StreamSessionRecord::Attached(attached),
-                ) = (prepared, attached)
-                else {
-                    return Err(WorkerExecutorError::runtime(
-                        "durable session index references incorrect control records",
-                    ));
-                };
-                if prepared.session_key != key.idempotency_key
-                    || attached.session_key != key.idempotency_key
-                    || attached.attempt_id != prepared.attempt.attempt_id
-                    || attached.epoch == 0
-                    || attached.attachment_id != prepared.attempt.attachment_id
-                    || !matches!(self.oplog.read(attached.pending_invocation_oplog_index).await?,
-                        OplogEntry::PendingAgentInvocation { idempotency_key, .. } if idempotency_key == key.idempotency_key)
-                {
-                    return Err(WorkerExecutorError::runtime(
-                        "durable Attached record does not exactly identify its Prepared attempt and pending invocation",
-                    ));
-                }
+                    .map_err(|error| {
+                        error.into_worker_executor_error(WorkerExecutorError::runtime)
+                    })?;
             }
             recoverable.push((
                 key,
@@ -309,6 +270,56 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             return Err(error.into_worker_executor_error(WorkerExecutorError::runtime));
         }
         Ok(self.durable_topology_recovery.lock().await.needs_recovery())
+    }
+
+    async fn read_local_topology_authority(
+        &self,
+        producer: &DurableStreamStore,
+        key: &StreamSessionKey,
+        metadata: &SessionControlMetadata,
+    ) -> Result<(), SessionError> {
+        if let Some(status) = self
+            .oplog
+            .raw_durable_stream_session_status(key)
+            .await
+            .status?
+            && let Some(error) = status.lifecycle_error
+        {
+            return Err(error.into());
+        }
+        let prepared = producer
+            .read_session_record(
+                metadata
+                    .prepared_position()
+                    .ok_or("local durable topology has no Prepared session authority")?,
+            )
+            .await?;
+        let attached = producer
+            .read_session_record(
+                metadata
+                    .attached_position()
+                    .ok_or("local durable topology has no attachment authority")?,
+            )
+            .await?;
+        let (StreamSessionRecord::Prepared(prepared), StreamSessionRecord::Attached(attached)) =
+            (prepared, attached)
+        else {
+            return Err("durable session index references incorrect control records".into());
+        };
+        if prepared.session_key != key.idempotency_key
+            || attached.session_key != key.idempotency_key
+            || attached.attempt_id != prepared.attempt.attempt_id
+            || attached.epoch == 0
+            || attached.attachment_id != prepared.attempt.attachment_id
+            || !matches!(self.oplog.read(attached.pending_invocation_oplog_index).await?,
+                OplogEntry::PendingAgentInvocation { invocation_id: idempotency_key, .. } if idempotency_key == key.idempotency_key)
+        {
+            return Err(
+                "durable Attached record does not exactly identify its Prepared attempt and pending invocation"
+                    .into(),
+            );
+        }
+        Ok(())
     }
     pub(crate) async fn control_durable_stream_attachment(
         &self,
@@ -391,30 +402,26 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             })?;
         let probe =
             DbDirectStreamAttachmentConsumerProbe::new(self.worker_service(), self.oplog_service());
-        let consumer_status = if let StreamAttachmentControlOperation::Cancel {
-            role,
-            reason,
-            details,
-            ..
-        } = &request.operation
-        {
-            let intent = golem_common::model::durable_stream::StreamConsumerCancelIntentRecord {
-                format_version: DURABLE_STREAM_FORMAT_VERSION,
-                session_key: StreamRegistrationInvocation::Remote(key.session_key.clone()),
-                consumer_invocation: key.consumer_invocation.idempotency_key.clone(),
-                source: StreamRecordReference::Foreign(mapping.handle.clone()),
-                epoch: key.epoch,
-                role: *role,
-                reason: *reason,
-                details: details.clone(),
-            };
-            probe
-                .committed_cancellation_status(key, mapping, &intent)
-                .await
-        } else {
-            probe.status_exact(key, Some(mapping)).await
-        }
-        .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))?;
+        let consumer_status =
+            if let StreamAttachmentControlOperation::Cancel { cancellation, .. } =
+                &request.operation
+            {
+                let intent =
+                    golem_common::model::durable_stream::StreamConsumerCancelIntentRecord {
+                        format_version: DURABLE_STREAM_FORMAT_VERSION,
+                        session_key: StreamRegistrationInvocation::Remote(key.session_key.clone()),
+                        consumer_invocation: key.consumer_invocation.idempotency_key,
+                        source: StreamRecordReference::Foreign(mapping.handle.clone()),
+                        epoch: key.epoch,
+                        cancellation: cancellation.clone(),
+                    };
+                probe
+                    .committed_cancellation_status(key, mapping, &intent)
+                    .await
+            } else {
+                probe.status_exact(key, Some(mapping)).await
+            }
+            .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))?;
         let authorized = match &request.operation {
             StreamAttachmentControlOperation::Prepare { .. } => matches!(
                 consumer_status,
@@ -451,39 +458,17 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             StreamAttachmentControlOperation::Detach { key } => {
                 producer.detach_attachment(&key).await.map(|_| false)
             }
-            StreamAttachmentControlOperation::Cancel {
-                key,
-                role,
-                reason,
-                details,
-            } => {
-                let role_matches = match mapping.role.direction() {
-                    SessionStreamRole::Input => matches!(
-                        role,
-                        golem_common::model::durable_stream::StreamCancelRole::InputProducer
-                            | golem_common::model::durable_stream::StreamCancelRole::InputConsumer
-                    ),
-                    SessionStreamRole::Output => matches!(
-                        role,
-                        golem_common::model::durable_stream::StreamCancelRole::OutputProducer
-                            | golem_common::model::durable_stream::StreamCancelRole::OutputConsumer
-                    ),
-                    SessionStreamRole::ToolStdin
-                    | SessionStreamRole::ToolStdout
-                    | SessionStreamRole::ToolStderr => unreachable!(),
-                };
-                if !role_matches {
+            StreamAttachmentControlOperation::Cancel { key, cancellation } => {
+                if mapping.role.direction() != cancellation.direction {
                     return Err(WorkerExecutorError::invalid_request(
                         "durable stream cancellation role does not match its session mapping",
                     )
                     .into());
                 }
                 let source = &mapping.handle.source_invocation;
-                if matches!(
-                    role,
-                    golem_common::model::durable_stream::StreamCancelRole::OutputConsumer
-                        | golem_common::model::durable_stream::StreamCancelRole::InputConsumer
-                ) && source.callee_environment_id == self.owned_agent_id.environment_id
+                if cancellation.side
+                    == golem_common::model::durable_stream::StreamEndpointSide::Consumer
+                    && source.callee_environment_id == self.owned_agent_id.environment_id
                     && source.callee == self.owned_agent_id.agent_id
                     && source.callee_fingerprint == self.initial_worker_metadata.fingerprint
                     && producer
@@ -497,10 +482,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                         })?
                         .direction()
                         == SessionStreamRole::Output
-                    && let Some(prepared) = self
-                        .prepared_stream_session(&source.idempotency_key)
+                    && self
+                        .stream_output_consumer_is_observer(&source.idempotency_key, &key)
                         .await?
-                    && stream_output_consumer_is_observer(&prepared.attempt, &key)?
                 {
                     return producer
                         .finalize_attachment(
@@ -518,7 +502,12 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                         });
                 }
                 producer
-                    .cancel_open(None, key.stream_id, role, reason, details)
+                    .cancel_open(
+                        None,
+                        key.stream_id,
+                        cancellation.authored_by,
+                        cancellation.terminal,
+                    )
                     .await
                     .map(|_| false)
             }
@@ -840,14 +829,25 @@ impl DurableTopologyRecoveryCache {
         if !self.initialized {
             self.reload(service, owner, mode, fingerprint).await?;
         }
-        'suffix: while self.covered_through < current {
-            let count = (current.as_u64() - self.covered_through.as_u64()).min(1024);
-            let entries = oplog.read_exact(self.covered_through.next(), count).await?;
+        let retention = oplog.retention();
+        'suffix: while let Some(chunk) = retention.chunk(self.covered_through.next(), current, 1024)
+        {
+            let entries = oplog.read_exact(chunk.start, chunk.count).await?;
             for (index, entry) in &entries {
                 let OplogEntry::StreamSession { record, .. } = entry else {
                     continue;
                 };
-                let record = oplog.download_payload(record.clone()).await?;
+                let record = oplog
+                    .download_payload_classified(record.clone())
+                    .await
+                    .map_err(|error| {
+                        UnreadableOplog::of_payload(
+                            &owner.agent_id,
+                            "stream topology history payload",
+                            *index,
+                            error,
+                        )
+                    })?;
                 if !record.has_supported_format() {
                     return Err(
                         "unsupported or malformed durable Stream Session record version".into(),
@@ -884,7 +884,7 @@ impl DurableTopologyRecoveryCache {
                         | StreamSessionRecord::CancelRequested(_)
                         | StreamSessionRecord::Tombstoned(_)
                         | StreamSessionRecord::Mapping(_)
-                        | StreamSessionRecord::InvocationResult(_)
+                        | StreamSessionRecord::RemoteResult(_)
                         | StreamSessionRecord::ConsumerItemValue(_)
                 ) {
                     continue;

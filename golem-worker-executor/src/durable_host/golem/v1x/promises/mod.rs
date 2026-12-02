@@ -27,6 +27,7 @@ use crate::preview2::golem_api_1_x;
 use crate::preview2::golem_api_1_x::host::HostGetPromiseResult;
 use crate::preview2::golem_api_1_x::host::HostGetPromiseResultWithStore;
 use crate::preview2::golem_api_1_x::host::HostWithStore;
+use crate::services::HasWorker;
 use crate::services::promise::PromiseHandle;
 use crate::services::promise::PromiseService;
 use crate::workerctx::WorkerCtx;
@@ -34,6 +35,7 @@ use anyhow::anyhow;
 use async_trait::async_trait;
 use golem_common::model::PromiseId;
 use golem_common::model::agent::AgentMode;
+use golem_common::model::environment::EnvironmentId;
 use golem_common::model::oplog::DurableFunctionType;
 use golem_common::model::oplog::HostRequestNoInput;
 use golem_common::model::oplog::HostResponseGolemApiPromiseId;
@@ -57,12 +59,12 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWithStore<U> for HasSelf<DurableWork
             accessor,
             accessor.getter(),
             DurableFunctionType::WriteLocal,
-            |context, accessor| {
+            |context, mut access| {
                 Box::pin(async move {
                     if context.is_live {
-                        crate::durable_host::call_coordinator::synchronize_live_agent_authority_access(
-                            accessor,
-                            accessor.getter(),
+                        let _ = crate::durable_host::call_coordinator::capture_live_agent_authority_initiation(
+                            &mut access,
+                            |_| (),
                         )
                         .await?;
                     }
@@ -85,16 +87,20 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWithStore<U> for HasSelf<DurableWork
                 }
             }
         }
-        let (promise_service, agent_id) = accessor.with(|mut access| {
+        let (promise_service, owned_agent_id, fingerprint) = accessor.with(|mut access| {
             let ctx = access.get();
             (
                 ctx.public_state.promise_service.clone(),
-                ctx.agent_id().clone(),
+                ctx.owned_agent_id().clone(),
+                ctx.public_state
+                    .worker()
+                    .get_initial_worker_metadata()
+                    .fingerprint,
             )
         });
         // The Start index remains the promise identity across incomplete replay.
         let promise_id = match promise_service
-            .create(&agent_id, handle.start_index())
+            .create(&owned_agent_id, fingerprint, handle.start_index())
             .await
         {
             Ok(promise_id) => promise_id,
@@ -131,13 +137,18 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostGetPromiseResultWithStore<U>
     ) -> anyhow::Result<Vec<u8>> {
         reserve_invocation_id_before_await(accessor, accessor.getter())?;
         let resource_rep = resource.rep();
-        let (entry, self_agent_id) = accessor.with(|mut access| {
+        let (entry, self_agent_id, self_fingerprint) = accessor.with(|mut access| {
             let ctx = access.get();
             let entry = ctx
                 .table()
                 .get(&Resource::<GetPromiseResultEntry>::new_borrow(resource_rep))?
                 .clone();
-            Ok::<_, anyhow::Error>((entry, ctx.agent_id().clone()))
+            let fingerprint = ctx
+                .public_state
+                .worker()
+                .get_initial_worker_metadata()
+                .fingerprint;
+            Ok::<_, anyhow::Error>((entry, *ctx.agent_id(), fingerprint))
         })?;
 
         drain_dropped_call_events_access(accessor, accessor.getter())
@@ -168,8 +179,11 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostGetPromiseResultWithStore<U>
             }
         }
 
-        // Only the agent that originally created the promise is woken up when it is completed.
-        if entry.promise_id.agent_id != self_agent_id {
+        // Only the incarnation that originally created the promise is woken up when it is
+        // completed.
+        if entry.promise_id.agent_id != self_agent_id
+            || entry.promise_id.fingerprint != self_fingerprint
+        {
             return Err(handle.trap(anyhow!(
                 "Tried awaiting a promise not created by the current agent"
             )));
@@ -281,14 +295,21 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostGetPromiseResultWithStore<U>
 
 #[derive(Clone)]
 pub struct GetPromiseResultEntry {
+    environment_id: EnvironmentId,
     promise_id: PromiseId,
     promise_service: Arc<dyn PromiseService>,
     handle: Arc<OnceCell<PromiseHandle>>,
 }
 
 impl GetPromiseResultEntry {
-    pub fn new(promise_id: PromiseId, promise_service: Arc<dyn PromiseService>) -> Self {
+    /// A promise of an agent in `environment_id`, the environment of the agent that polls it.
+    pub fn new(
+        environment_id: EnvironmentId,
+        promise_id: PromiseId,
+        promise_service: Arc<dyn PromiseService>,
+    ) -> Self {
         Self {
+            environment_id,
             promise_id,
             promise_service,
             handle: Arc::new(OnceCell::new()),
@@ -302,7 +323,10 @@ impl GetPromiseResultEntry {
     /// resource's lifetime; every call retries until a handle is resolved.
     pub async fn get_handle(&self) -> Result<&PromiseHandle, WorkerExecutorError> {
         self.handle
-            .get_or_try_init(|| self.promise_service.poll(self.promise_id.clone()))
+            .get_or_try_init(|| {
+                self.promise_service
+                    .poll(self.environment_id, self.promise_id.clone())
+            })
             .await
     }
 
@@ -318,6 +342,7 @@ impl GetPromiseResultEntry {
 }
 
 #[async_trait]
+#[golem_async_trait::region_simple]
 impl wasmtime_wasi::p2::Pollable for GetPromiseResultEntry {
     async fn ready(&mut self) {
         // A failed poll is treated as immediately ready so that the pollable

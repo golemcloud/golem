@@ -2,7 +2,6 @@ use super::*;
 use golem_common::base_model::UntypedJsonBody;
 use golem_common::base_model::retry_policy::{ApiNeverPolicy, ApiPredicateFalse};
 use golem_common::base_model::retry_policy::{ApiPredicate, ApiRetryPolicy};
-use golem_common::model::Empty;
 use golem_common::model::agent::CorsOptions;
 use golem_common::model::agent_secret::{AgentSecretId, AgentSecretPath};
 use golem_common::model::environment::EnvironmentId;
@@ -12,30 +11,82 @@ use golem_common::model::quota::{
 use golem_common::model::retry_policy::{RetryPolicyId, RetryPolicyRevision};
 use golem_common::schema::agent::{InputSchema, NamedField, OutputSchema};
 use golem_common::schema::schema_type::SchemaType;
-use golem_common::schema::{ExternalSchemaValue, SchemaGraph, SchemaTypeDef, SchemaValue, TypeId};
+use golem_common::schema::{SchemaGraph, SchemaTypeDef, SchemaValue, TypeId};
+use golem_schema::Empty;
 use test_r::test;
 use uuid::Uuid;
 
 #[test]
-fn deploy_display_preserves_phantom_selector() {
-    use golem_common::model::agent::{PhantomIdBinding, PhantomIdBindingDetails};
+fn deploy_preview_shows_processor_replacement_under_the_same_name() {
+    let provision = |version: &str, grant_id| diff::AgentTypeProvisionConfig {
+        plugins_by_installation_name: BTreeMap::from([(
+            "audit".into(),
+            diff::PluginInstallation {
+                installation_name: "audit".into(),
+                name: "processor".into(),
+                version: version.into(),
+                grant_id,
+                priority: 0,
+                parameters: BTreeMap::new(),
+            },
+        )]),
+        env: BTreeMap::new(),
+        config: BTreeMap::new(),
+        files_by_path: BTreeMap::new(),
+        initial_permissions: Default::default(),
+    };
+    for (version, grant_id) in [
+        ("v1", Uuid::nil()),
+        ("v2", Uuid::nil()),
+        ("v2", Uuid::from_u128(1)),
+    ] {
+        let preview = serde_json::to_value(display_plugins(
+            MaskingConfig::hide_secrets(),
+            &provision(version, grant_id),
+        ))
+        .unwrap();
+        assert_eq!(
+            preview,
+            serde_json::json!({"audit": {"name": "processor", "version": version, "grantId": grant_id, "priority": 0}})
+        );
+    }
+}
 
-    for optional in [false, true] {
+#[test]
+fn deploy_display_preserves_agent_id_binding_and_create_route() {
+    use golem_common::model::agent::{
+        AgentIdBinding, AgentIdBindingDetails, SystemVariableSegment,
+    };
+
+    for create_route in [
+        None,
+        Some(vec![]),
+        Some(vec![
+            PathSegment::SystemVariable(SystemVariableSegment {
+                value: golem_common::model::agent::SystemVariable::AgentType,
+            }),
+            PathSegment::Segment(golem_schema::http::PathSegment::Literal(
+                golem_schema::http::LiteralSegment {
+                    value: "create".into(),
+                },
+            )),
+        ]),
+    ] {
         for path in [false, true] {
-            let details = PhantomIdBindingDetails {
+            let details = AgentIdBindingDetails {
                 name: "instance".into(),
-                optional,
             };
             let binding = if path {
-                PhantomIdBinding::Path(details)
+                AgentIdBinding::Path(details)
             } else {
-                PhantomIdBinding::Query(details)
+                AgentIdBinding::Query(details)
             };
             let mount = HttpMountDetails {
                 path_prefix: vec![],
                 auth_details: None,
-                phantom_agent: true,
-                phantom_id_binding: Some(binding.clone()),
+                phantom_agent: false,
+                agent_id_binding: Some(binding),
+                create_route: create_route.clone(),
                 cors_options: CorsOptions {
                     allowed_patterns: vec![],
                 },
@@ -47,18 +98,27 @@ fn deploy_display_preserves_phantom_selector() {
             };
             let value = serde_json::to_value(display_http_mount(&mount)).unwrap();
             assert_eq!(
-                value["phantomIdBinding"],
+                value["agentIdBinding"],
                 serde_json::json!({
                     "type": if path { "Path" } else { "Query" },
                     "name": "instance",
-                    "optional": optional,
                 })
             );
+            assert_eq!(value["phantomAgent"], false);
+            assert!(value.get("phantomIdBinding").is_none());
+            match &create_route {
+                None => assert!(value.get("createRoute").is_none()),
+                Some(segments) if segments.is_empty() => assert_eq!(value["createRoute"], "/"),
+                Some(_) => assert_eq!(value["createRoute"], "/{AgentType}/create"),
+            }
             let unbound = HttpMountDetails {
-                phantom_id_binding: None,
+                agent_id_binding: None,
+                create_route: None,
                 ..mount
             };
             let value = serde_json::to_value(display_http_mount(&unbound)).unwrap();
+            assert!(value.get("agentIdBinding").is_none());
+            assert!(value.get("createRoute").is_none());
             assert!(value.get("phantomIdBinding").is_none());
         }
     }
@@ -139,7 +199,7 @@ fn http_method(input: SchemaType, output: OutputSchema) -> AgentMethodSchema {
         input_schema: InputSchema::parameters([NamedField::user_supplied("input", input)]),
         output_schema: output,
         http_endpoint: vec![HttpEndpointDetails {
-            http_method: HttpMethod::Post(Empty {}),
+            http_method: HttpMethod::Method(golem_schema::http::HttpMethod::Post(Empty {})),
             path_suffix: vec![],
             header_vars: vec![],
             query_vars: vec![],
@@ -147,6 +207,7 @@ fn http_method(input: SchemaType, output: OutputSchema) -> AgentMethodSchema {
             cors_options: CorsOptions {
                 allowed_patterns: vec![],
             },
+            mode: None,
             durable_streams: None,
         }],
         read_only: None,
@@ -222,7 +283,8 @@ fn secret_dto(
         ),
         revision: serde_json::from_value(serde_json::json!(0)).unwrap(),
         secret_type,
-        secret_value: value.map(|value| ExternalSchemaValue::try_from(value).unwrap()),
+        has_value: value.is_some(),
+        destinations: Vec::new(),
     }
 }
 
@@ -405,7 +467,7 @@ fn environment_setup_sends_secret_defaults_only_when_needed() {
             secret_dto(
                 &["compatible"],
                 string_schema.clone(),
-                Some(SchemaValue::String("env".to_string())),
+                Some(SchemaValue::String(String::new())),
             ),
             secret_dto(
                 &["incompatible"],

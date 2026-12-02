@@ -29,6 +29,7 @@ import (
 	"github.com/golemcloud/golem/sdks/go/golem/internal/engine"
 	"github.com/golemcloud/golem/sdks/go/golem/internal/link"
 	common "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_agent_common"
+	host "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_agent_host"
 	types "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_core_types"
 	"github.com/golemcloud/golem/sdks/go/golem/internal/witschema"
 	witTypes "go.bytecodealliance.org/pkg/wit/types"
@@ -123,8 +124,8 @@ func TestAMalformedHostSchemaPanicsAtDiscovery(t *testing.T) {
 // it has none of the target's Go types.
 func TestSnapshotDescribesTheAgentType(t *testing.T) {
 	r := snapshotOf(t)
-	if r.Name() != "Greeter" || r.Description() != "Greets people" || r.Mode() != golem.Durable {
-		t.Errorf("snapshot is %q/%q/%v", r.Name(), r.Description(), r.Mode())
+	if r.Name() != "Greeter" || r.Description() != "Greets people" || r.Mode() != golem.Durable || !r.Serial() {
+		t.Errorf("snapshot is %q/%q/%v/serial=%v", r.Name(), r.Description(), r.Mode(), r.Serial())
 	}
 
 	ctor := r.Constructor().Input()
@@ -151,12 +152,6 @@ func TestSnapshotDescribesTheAgentType(t *testing.T) {
 }
 
 // need unwraps a (value, error) pair, failing the test through a panic.
-func need[T any](v T, err error) T {
-	if err != nil {
-		panic(err)
-	}
-	return v
-}
 
 func recordFieldNames(ref core.Ref) []string {
 	record, _ := ref.Type().Body.(core.RecordType)
@@ -246,26 +241,6 @@ func TestInputJSONSchemaDescribesItsArguments(t *testing.T) {
 	}
 }
 
-// TestAutoInjectedFieldsAreNotAskedOfTheCaller — the host fills the principal
-// in, so a caller can neither know it nor override it.
-func TestAutoInjectedFieldsAreNotAskedOfTheCaller(t *testing.T) {
-	in := common.MakeInputSchemaParameters([]common.NamedField{
-		{Name: "name", Source: common.MakeFieldSourceUserSupplied(), Schema: 0},
-		{Name: "principal", Source: common.MakeFieldSourceAutoInjected(common.AutoInjectedKindPrincipal), Schema: 0},
-	})
-	conv, err := witschema.GraphToCore(types.SchemaGraph{
-		TypeNodes: []types.SchemaTypeNode{{Body: types.MakeSchemaTypeBodyStringType()}},
-		Root:      0,
-	})
-	if err != nil {
-		t.Fatalf("GraphToCore: %v", err)
-	}
-	ref := need(parametersRecord(conv, in))
-	if got := recordFieldNames(ref); strings.Join(got, ",") != "name" {
-		t.Errorf("fields are %v, want only the caller-supplied one", got)
-	}
-}
-
 // fakeRPC replays a scripted invocation result and records what was sent.
 type fakeRPC struct {
 	gotMethod string
@@ -275,32 +250,66 @@ type fakeRPC struct {
 	err       error
 	cancelled bool
 	scope     witTypes.Option[*types.PermissionCard]
+	idAsks    int
 }
 
-var fakeID = golem.InvocationID{AgentID: "Greeter(\"ada\")", IdempotencyKey: "k1"}
+var greeterID = golem.AgentIDFromUUID(golem.UUID{0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x80, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04})
 
-func (f *fakeRPC) start(method string, _ types.SchemaValueTree, scope witTypes.Option[*types.PermissionCard]) (pendingRPC, error) {
+var fakeID = golem.InvocationMetadata{
+	AgentID: greeterID,
+	InvocationID: golem.InvocationID{
+		AgentID: greeterID,
+		UUID:    golem.UUID{0x0b, 0x9f, 0x3d, 0x9e, 0x5f, 0x43, 0x4c, 0x3a, 0x9e, 0x7c, 0x0d, 0x6f, 0x1f, 0x2a, 0x3b, 0x4c},
+	},
+}
+
+func (f *fakeRPC) result() witTypes.Option[types.SchemaValueTree] {
+	if !f.has {
+		return witTypes.None[types.SchemaValueTree]()
+	}
+	return witTypes.Some(f.tree)
+}
+
+func (f *fakeRPC) call(method string, _ types.SchemaValueTree, scope witTypes.Option[*types.PermissionCard]) (witTypes.Option[types.SchemaValueTree], golem.InvocationMetadata, error) {
 	f.gotMethod, f.gotForm, f.scope = method, "call", scope
-	return pendingRPC{
-		id: fakeID,
-		wait: func() (witTypes.Option[types.SchemaValueTree], error) {
-			if !f.has {
-				return witTypes.None[types.SchemaValueTree](), f.err
-			}
-			return witTypes.Some(f.tree), f.err
+	if f.err != nil {
+		return witTypes.None[types.SchemaValueTree](), golem.InvocationMetadata{}, f.err
+	}
+	return f.result(), fakeID, nil
+}
+
+// ops is the handle of an accepted invocation of the scripted result, which
+// cancels once.
+func (f *fakeRPC) ops() link.InvocationOps {
+	return link.InvocationOps{
+		ID: types.InvocationId{
+			Owner: types.MakeInvocationOwnerAgent(types.AgentId{Uuid: engine.UUIDToWit(greeterID.UUID())}),
+			Id:    engine.UUIDToWit(fakeID.InvocationID.UUID),
 		},
-		cancel: func() { f.cancelled = true },
-	}, nil
+		Await: func() witTypes.Result[witTypes.Option[types.SchemaValueTree], host.RpcError] {
+			return witTypes.Ok[witTypes.Option[types.SchemaValueTree], host.RpcError](f.result())
+		},
+		Cancel: func() witTypes.Result[bool, host.RpcError] {
+			first := !f.cancelled
+			f.cancelled = true
+			return witTypes.Ok[bool, host.RpcError](first)
+		},
+	}
 }
 
-func (f *fakeRPC) trigger(method string, _ types.SchemaValueTree) (golem.InvocationID, error) {
+func (f *fakeRPC) trigger(method string, _ types.SchemaValueTree) (link.InvocationOps, error) {
 	f.gotMethod, f.gotForm = method, "trigger"
-	return fakeID, f.err
+	return f.ops(), f.err
 }
 
-func (f *fakeRPC) schedule(_ time.Time, method string, _ types.SchemaValueTree) (*golem.ScheduledInvocation, error) {
+func (f *fakeRPC) agentID() (golem.AgentID, error) {
+	f.idAsks++
+	return greeterID, f.err
+}
+
+func (f *fakeRPC) schedule(_ time.Time, method string, _ types.SchemaValueTree) (link.InvocationOps, error) {
 	f.gotMethod, f.gotForm = method, "schedule"
-	return &golem.ScheduledInvocation{ID: fakeID}, f.err
+	return f.ops(), f.err
 }
 
 func greetResult(t *testing.T, r AgentType, value string) types.SchemaValueTree {
@@ -316,7 +325,7 @@ func greetResult(t *testing.T, r AgentType, value string) types.SchemaValueTree 
 func TestReflectedClientCallsAndDecodes(t *testing.T) {
 	r := snapshotOf(t)
 	rpc := &fakeRPC{tree: greetResult(t, r, "hi hi"), has: true}
-	client := &AgentClient{agentType: r, agentID: "greeter-1", rpc: rpc}
+	client := &AgentClient{agentType: r, id: knownAgentID(greeterID), rpc: rpc}
 
 	got, id, err := client.Call("greet", map[string]any{"greeting": "hi", "times": 2})
 	if err != nil {
@@ -326,12 +335,12 @@ func TestReflectedClientCallsAndDecodes(t *testing.T) {
 		t.Errorf("invoked %q, got %v, id %+v", rpc.gotMethod, got, id)
 	}
 
-	id, err = client.Trigger("greet", map[string]any{"greeting": "hi", "times": 1})
-	if err != nil || rpc.gotForm != "trigger" || id != fakeID {
-		t.Errorf("Trigger: %v %q %+v", err, rpc.gotForm, id)
+	triggered, err := client.Trigger("greet", map[string]any{"greeting": "hi", "times": 1})
+	if err != nil || rpc.gotForm != "trigger" || triggered.ID() != fakeID.InvocationID {
+		t.Errorf("Trigger: %v %q %+v", err, rpc.gotForm, triggered)
 	}
 	sched, err := client.Schedule(time.Now(), "greet", map[string]any{"greeting": "hi", "times": 1})
-	if err != nil || rpc.gotForm != "schedule" || sched.ID != fakeID {
+	if err != nil || rpc.gotForm != "schedule" || sched.ID() != fakeID.InvocationID {
 		t.Errorf("Schedule: %v %q %+v", err, rpc.gotForm, sched)
 	}
 }
@@ -342,7 +351,7 @@ func TestReflectedClientCallsAndDecodes(t *testing.T) {
 func TestReflectedClientsSendNoScopeCardUnlessOneIsAttached(t *testing.T) {
 	r := snapshotOf(t)
 	rpc := &fakeRPC{tree: greetResult(t, r, "hi"), has: true}
-	client := &AgentClient{agentType: r, agentID: "greeter-1", rpc: rpc}
+	client := &AgentClient{agentType: r, id: knownAgentID(greeterID), rpc: rpc}
 	rpc.scope = witTypes.Some(&types.PermissionCard{})
 	if _, _, err := client.Call("greet", map[string]any{"greeting": "hi", "times": 1}); err != nil || rpc.scope.IsSome() {
 		t.Errorf("the call sent a scope card: %v", err)
@@ -352,9 +361,9 @@ func TestReflectedClientsSendNoScopeCardUnlessOneIsAttached(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PackJSON: %v", err)
 	}
-	dynamic := &DynamicAgentClient{agentID: "greeter-1", rpc: rpc}
+	dynamic := &DynamicAgentClient{agentID: greeterID, rpc: rpc}
 	rpc.scope = witTypes.Some(&types.PermissionCard{})
-	if _, err := dynamic.CallAsync("greet", input); err != nil || rpc.scope.IsSome() {
+	if _, _, err := dynamic.Call("greet", input); err != nil || rpc.scope.IsSome() {
 		t.Errorf("the dynamic call sent a scope card: %v", err)
 	}
 
@@ -425,11 +434,74 @@ func TestDiscoveryOffTarget(t *testing.T) {
 		t.Error("discovery found an agent type off-target")
 	}
 	r := snapshotOf(t)
-	if _, err := r.Get(map[string]any{"name": "ada"}); err == nil {
-		t.Error("Get succeeded off-target")
+	if _, err := r.Upsert(map[string]any{"name": "ada"}); err == nil {
+		t.Error("Upsert succeeded off-target")
 	}
-	if _, err := r.Bind("Greeter(\"ada\")"); err == nil {
-		t.Error("Bind succeeded off-target")
+	if _, err := r.Create(map[string]any{"name": "ada"}, Keyed()); err == nil {
+		t.Error("Create succeeded off-target")
+	}
+	if _, err := r.GetByID(greeterID); err == nil {
+		t.Error("GetByID succeeded off-target")
+	}
+	if _, err := r.LookupID(map[string]any{"name": "ada"}); err == nil {
+		t.Error("LookupID succeeded off-target")
+	}
+}
+
+// TestReflectedClientAsksTheHostForItsIDOnce — a client of Upsert learns its
+// ID from the host on the first AgentID, and its copies share what it learned;
+// a client that knows its ID never asks.
+func TestReflectedClientAsksTheHostForItsIDOnce(t *testing.T) {
+	r := snapshotOf(t)
+	rpc := &fakeRPC{}
+	client := &AgentClient{agentType: r, id: &agentIDCell{}, rpc: rpc}
+	if got := client.target(); got != r.Name() {
+		t.Errorf("an unknown ID names the target %q", got)
+	}
+	copied := *client
+	for _, c := range []*AgentClient{&copied, client} {
+		if id, err := c.AgentID(); err != nil || id != greeterID {
+			t.Fatalf("AgentID = %v, %v", id, err)
+		}
+	}
+	if rpc.idAsks != 1 || client.target() != greeterID.String() {
+		t.Fatalf("asked %d times, target %q", rpc.idAsks, client.target())
+	}
+	known := &AgentClient{agentType: r, id: knownAgentID(greeterID), rpc: &fakeRPC{}}
+	if id, err := known.AgentID(); err != nil || id != greeterID || known.rpc.(*fakeRPC).idAsks != 0 {
+		t.Fatalf("a known ID was asked for: %v, %v", id, err)
+	}
+	failing := &AgentClient{agentType: r, id: &agentIDCell{}, rpc: &fakeRPC{err: errors.New("denied")}}
+	if _, err := failing.AgentID(); err == nil {
+		t.Fatal("a host failure was lost")
+	}
+}
+
+// TestReflectedCreateOptionsReachTheHost — Keyed, the checked configuration
+// and the environment variables are the host's create options.
+func TestReflectedCreateOptionsReachTheHost(t *testing.T) {
+	r := snapshotNamed(t, "Cfg")
+	for _, keyed := range []bool{false, true} {
+		opts := []CreateOpt{WithConfigJSON([]string{"greeting"}, "hello"), WithEnv("MODE", "test"), WithEnv("LEVEL", "2")}
+		if keyed {
+			opts = append(opts, Keyed())
+		}
+		options, err := r.createOptions(opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if options.Keyed != keyed || len(options.AgentConfig) != 1 || !slices.Equal(options.AgentConfig[0].Path, []string{"greeting"}) {
+			t.Errorf("keyed=%v: options = %+v", keyed, options)
+		}
+		if !slices.Equal(options.Env, []witTypes.Tuple2[string, string]{{F0: "MODE", F1: "test"}, {F0: "LEVEL", F1: "2"}}) {
+			t.Errorf("env = %v", options.Env)
+		}
+	}
+	if options, err := r.createOptions(nil); err != nil || options.Keyed || options.AgentConfig != nil || options.Env != nil {
+		t.Errorf("no options gave %+v, %v", options, err)
+	}
+	if _, err := r.createOptions([]CreateOpt{WithConfigJSON([]string{"greting"}, "typo")}); err == nil {
+		t.Error("an undeclared config path was accepted")
 	}
 }
 
@@ -444,7 +516,7 @@ func TestDynamicAgentClientCallsWithPackedValues(t *testing.T) {
 		t.Fatalf("PackJSON: %v", err)
 	}
 	rpc := &fakeRPC{tree: greetResult(t, r, "hi"), has: true}
-	client := &DynamicAgentClient{agentID: "greeter-1", rpc: rpc}
+	client := &DynamicAgentClient{agentID: greeterID, rpc: rpc}
 
 	got, id, err := client.Call("greet", input)
 	if err != nil {
@@ -457,20 +529,21 @@ func TestDynamicAgentClientCallsWithPackedValues(t *testing.T) {
 	if err != nil || value != "hi" {
 		t.Errorf("result %v (%v)", value, err)
 	}
-	if _, err := client.Trigger("greet", input); err != nil || rpc.gotForm != "trigger" {
-		t.Errorf("Trigger: %v %q", err, rpc.gotForm)
+	triggered, err := client.Trigger("greet", input)
+	if err != nil || rpc.gotForm != "trigger" {
+		t.Fatalf("Trigger: %v %q", err, rpc.gotForm)
+	}
+	if got, err := triggered.AwaitResult(); err != nil || got.IsNone() {
+		t.Errorf("the triggered invocation gave %v, %v", got, err)
 	}
 }
 
-func TestBindingOffTarget(t *testing.T) {
-	if _, err := BindAgentID("anything"); err == nil {
-		t.Error("binding an agent id succeeded off-target")
+func TestGetByIDOffTarget(t *testing.T) {
+	if _, err := GetByID(greeterID); err == nil {
+		t.Error("getting an agent by ID succeeded off-target")
 	}
-	if _, err := ParseRawAgentID("anything"); err == nil {
-		t.Error("parsing an agent id succeeded off-target")
-	}
-	if _, err := MakeAgentID("Greeter", golem.TypedValue{}, golem.None[golem.UUID]()); err == nil {
-		t.Error("making an agent id succeeded off-target")
+	if _, found := DiscoverAgentTypeByID(greeterID); found {
+		t.Error("discovery by ID found an agent type off-target")
 	}
 }
 
@@ -525,28 +598,46 @@ func TestReflectedConfigOverridesAreChecked(t *testing.T) {
 	}
 }
 
-// TestAPendingCallIsCancelledOrAwaited — a pending call identifies itself
-// before its result, and cancelling it stops the wait.
-func TestAPendingCallIsCancelledOrAwaited(t *testing.T) {
+// TestATriggeredInvocationIsAwaitedOrCancelled — the handle of a triggered
+// call reads its result against the snapshot, and cancels through the host.
+func TestATriggeredInvocationIsAwaitedOrCancelled(t *testing.T) {
 	r := snapshotOf(t)
 	rpc := &fakeRPC{tree: greetResult(t, r, "hi"), has: true}
-	client := &AgentClient{agentType: r, agentID: "greeter-1", rpc: rpc}
+	client := &AgentClient{agentType: r, id: knownAgentID(greeterID), rpc: rpc}
 
-	p, err := client.CallAsync("greet", map[string]any{"greeting": "hi", "times": 1})
-	if err != nil || p.ID != fakeID {
-		t.Fatalf("CallAsync gave %+v, %v", p, err)
+	inv, err := client.Trigger("greet", map[string]any{"greeting": "hi", "times": 1})
+	if err != nil || inv.ID() != fakeID.InvocationID {
+		t.Fatalf("Trigger gave %+v, %v", inv, err)
 	}
-	if got, err := p.Get(); got != "hi" || err != nil {
-		t.Fatalf("Wait gave %v, %v", got, err)
+	if got, err := inv.AwaitResult(); got != "hi" || err != nil {
+		t.Fatalf("AwaitResult gave %v, %v", got, err)
 	}
-	p.Cancel()
-	if rpc.cancelled {
-		t.Error("cancelling an awaited call reached the host")
+	if ok, err := inv.Cancel(); !ok || err != nil || !rpc.cancelled {
+		t.Fatalf("Cancel gave %v, %v", ok, err)
+	}
+	if ok, err := inv.Cancel(); ok || err != nil {
+		t.Fatalf("a repeated Cancel gave %v, %v; want false", ok, err)
 	}
 
-	p, _ = client.CallAsync("greet", map[string]any{"greeting": "hi", "times": 1})
-	p.Cancel()
-	if _, err := p.Get(); !errors.Is(err, golem.ErrCallCancelled) || !rpc.cancelled {
-		t.Errorf("a cancelled call gave %v (cancelled=%v)", err, rpc.cancelled)
+	// The result is read against the snapshot, as Call reads it.
+	rpc.has = false
+	var rce *golem.RemoteCallError
+	if _, err := inv.AwaitResult(); !errors.As(err, &rce) || rce.Kind != golem.RemoteProtocolError {
+		t.Errorf("a missing result gave %v; want a protocol error", err)
+	}
+}
+
+// TestARejectedCallReturnsTheRejection — a call the host rejects returns the
+// rejection, with no invocation identity.
+func TestARejectedCallReturnsTheRejection(t *testing.T) {
+	r := snapshotOf(t)
+	denied := errors.New("denied")
+	rpc := &fakeRPC{err: denied}
+	client := &AgentClient{agentType: r, id: knownAgentID(greeterID), rpc: rpc}
+	if _, id, err := client.Call("greet", map[string]any{"greeting": "hi", "times": 1}); id != (golem.InvocationMetadata{}) || !errors.Is(err, denied) {
+		t.Errorf("Call gave id %v, %v; want no id and the rejection", id, err)
+	}
+	if inv, err := client.Trigger("greet", map[string]any{"greeting": "hi", "times": 1}); inv != nil || !errors.Is(err, denied) {
+		t.Errorf("Trigger gave %v, %v; want the rejection", inv, err)
 	}
 }

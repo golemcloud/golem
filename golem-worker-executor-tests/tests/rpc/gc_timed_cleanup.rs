@@ -24,7 +24,7 @@ inherit_test_dep!(
 );
 
 const WASM_RPC_DROP: &str = "golem::rpc::wasm-rpc::drop";
-const WASM_RPC_NEW: &str = "golem::rpc::wasm-rpc::new";
+const WASM_RPC_NEW: &str = "golem::rpc::wasm-rpc::upsert";
 const REPLAY_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, IntoSchema)]
@@ -94,9 +94,9 @@ fn triangular(n: u64) -> u64 {
 struct Caller {
     executor: TestWorkerExecutor,
     component: ComponentDto,
-    id: ParsedAgentId,
-    agent: AgentId,
-    target: ParsedAgentId,
+    id: ParsedAgentKey,
+    agent: OwnedAgentId,
+    target: ParsedAgentKey,
 }
 
 impl Caller {
@@ -112,14 +112,14 @@ impl Caller {
             .component_dep(&context.default_environment_id, fixture)
             .store()
             .await?;
-        let id = agent_id!("GcTimingCaller", name);
+        let id = agent_key!("GcTimingCaller", name);
         let agent = executor.start_agent(&component.id, id.clone()).await?;
         Ok(Self {
             executor,
             component,
             id,
             agent,
-            target: agent_id!("GcTimingTarget", name),
+            target: agent_key!("GcTimingTarget", name),
         })
     }
 
@@ -199,7 +199,7 @@ impl Caller {
         self.invoke("inspect", data_value!()).await?.into_typed()
     }
 
-    async fn target_count(&self, target: &ParsedAgentId) -> anyhow::Result<u64> {
+    async fn target_count(&self, target: &ParsedAgentKey) -> anyhow::Result<u64> {
         self.executor
             .invoke_and_await_agent(&self.component, target, "get", data_value!())
             .await?
@@ -217,15 +217,8 @@ impl Caller {
 
     async fn oplog(&self) -> anyhow::Result<Vec<PublicOplogEntryWithIndex>> {
         // An unloaded (suspended) agent has committed its whole oplog.
-        if self
-            .executor
-            .worker_is_loaded(&OwnedAgentId::new(
-                self.component.environment_id,
-                &self.agent,
-            ))
-            .await
-        {
-            self.executor.commit_oplog(&self.agent).await?;
+        if self.executor.worker_is_loaded(&self.agent).await {
+            self.executor.commit_oplog(&self.agent.agent_id).await?;
         }
         self.executor
             .get_oplog(&self.agent, OplogIndex::INITIAL)
@@ -248,8 +241,8 @@ fn starts_named<'a>(
 }
 
 /// The settled-history rules every test in this file checks: no `wasm-rpc::drop` call, every
-/// `Start` has a terminal, every `SpanClosed` refers to a `wasm-rpc::new` span, and nothing
-/// positional follows the last `AgentInvocationFinished`.
+/// `Start` has a terminal, every `SpanClosed` refers to a `wasm-rpc::upsert` span, and after the
+/// last settlement only the terminals of earlier `Start`s follow.
 fn assert_settled_history(oplog: &[PublicOplogEntryWithIndex]) {
     assert_eq!(
         starts_named(oplog, WASM_RPC_DROP).count(),
@@ -264,7 +257,7 @@ fn assert_settled_history(oplog: &[PublicOplogEntryWithIndex]) {
                 .expect("a recorded SpanClosed names the Start that opened the span");
             assert!(
                 clients.contains(&start),
-                "the SpanClosed at {} names {start}, which is not a wasm-rpc::new Start",
+                "the SpanClosed at {} names {start}, which is not a wasm-rpc::upsert Start",
                 entry.oplog_index
             );
         }
@@ -289,15 +282,27 @@ fn assert_settled_history(oplog: &[PublicOplogEntryWithIndex]) {
         .find(|entry| matches!(&entry.entry, PublicOplogEntry::AgentInvocationFinished(_)))
         .map(|entry| entry.oplog_index)
         .expect("the history has a finished invocation");
+    // The background work of an invocation that records its result at the export's return lies
+    // after its terminal. A deferred cleanup of an earlier invocation is that invocation's work,
+    // which holds only idle, so its terminal may follow the last settlement; it opens no new call.
+    let last_settled = oplog
+        .iter()
+        .filter(|entry| {
+            entry.oplog_index > last_finished
+                && matches!(&entry.entry, PublicOplogEntry::AgentInvocationSettled(_))
+        })
+        .map(|entry| entry.oplog_index)
+        .max()
+        .unwrap_or(last_finished);
     assert!(
-        !oplog.iter().any(|entry| entry.oplog_index > last_finished
-            && matches!(
-                &entry.entry,
-                PublicOplogEntry::Start(_)
-                    | PublicOplogEntry::End(_)
-                    | PublicOplogEntry::Cancelled(_)
-            )),
-        "no positional entry may follow the last AgentInvocationFinished"
+        !oplog.iter().any(|entry| entry.oplog_index > last_settled
+            && match &entry.entry {
+                PublicOplogEntry::Start(_) => true,
+                PublicOplogEntry::End(end) => end.start_index > last_settled,
+                PublicOplogEntry::Cancelled(cancelled) => cancelled.start_index > last_settled,
+                _ => false,
+            }),
+        "only terminals of earlier Starts may follow the last invocation's settlement"
     );
 }
 
@@ -380,7 +385,14 @@ async fn crash_while_awaiting(
     let caller = caller
         .restart(deps, context, snapshot_every_invocation())
         .await?;
-    caller.executor.complete_promise(&promise, vec![]).await?;
+    caller
+        .executor
+        .complete_promise(
+            &caller.executor.context.default_environment_id,
+            &promise,
+            vec![],
+        )
+        .await?;
     let report = caller.inspect().await?;
     assert_eq!(report.completed, scenario.completed);
     assert_eq!(
@@ -586,7 +598,7 @@ async fn multiple_owners_release_in_different_order(
         },
     )
     .await?;
-    let second = agent_id!("GcTimingTarget", "owners-b");
+    let second = agent_key!("GcTimingTarget", "owners-b");
     assert_eq!(caller.target_count(&second).await?, 3);
     Ok(())
 }
@@ -790,7 +802,14 @@ async fn assert_divergent_snapshot_rejected(
     };
     let caller = caller.restart(deps, &context, overrides).await?;
     let mut events = caller.executor.capture_output(&caller.agent).await?;
-    caller.executor.complete_promise(&promise, vec![]).await?;
+    caller
+        .executor
+        .complete_promise(
+            &caller.executor.context.default_environment_id,
+            &promise,
+            vec![],
+        )
+        .await?;
     let result = tokio::time::timeout(
         REPLAY_TIMEOUT,
         caller.executor.invoke_and_await_agent_with_key(
@@ -832,7 +851,7 @@ async fn assert_divergent_snapshot_rejected(
         "snapshot rejection and full replay must not dispatch another awaited increment"
     );
     if kind == "owner" {
-        let other = agent_id!("GcTimingTarget", format!("{name}-other"));
+        let other = agent_key!("GcTimingTarget", format!("{name}-other"));
         assert_eq!(caller.target_count(&other).await?, 0);
     }
     let history = caller.oplog().await?;
@@ -842,16 +861,18 @@ async fn assert_divergent_snapshot_rejected(
         "only the original increment may have a durable Start"
     );
     assert_eq!(
-        starts_named(&history, "golem::rpc::wasm-rpc::invoke").count(),
+        starts_named(&history, "golem::rpc::wasm-rpc::trigger").count(),
         0,
-        "the changed fire-and-forget call must be rejected before dispatch"
+        "the changed triggered call must be rejected before dispatch"
     );
     assert_settled_history(&history);
     Ok(())
 }
 
-/// Runs `abandon_then_await` (an un-awaited RPC future dropped `live` before or after the next
-/// call) up to its promise, restarts, and replays it with the future dropped `after_restore`.
+/// Runs `abandon_then_await` (the handle of a triggered invocation dropped `live` before or after
+/// the next call) up to its promise, restarts, and replays it with the handle dropped
+/// `after_restore`. Dropping a handle releases only local resources: it records no durable call,
+/// so a changed drop schedule cannot diverge.
 async fn abandon_while_awaiting(
     deps: &WorkerExecutorTestDependencies,
     context: &TestContext,
@@ -874,17 +895,28 @@ async fn abandon_while_awaiting(
             data_value!(blocking, gate, false, promise.clone()),
         )
         .await?;
-    let live_cancelled = usize::from(live.drop_at != NEVER.drop_at);
+    let live = caller.oplog().await?;
     assert_eq!(
-        cancelled_count(&caller.oplog().await?),
-        live_cancelled,
-        "the live run cancels the future once if it drops it"
+        cancelled_count(&live),
+        0,
+        "dropping the handle must not cancel the invocation"
+    );
+    assert_eq!(
+        starts_named(&live, "golem::rpc::wasm-rpc::trigger").count(),
+        1
     );
 
     let caller = caller
         .restart(deps, context, snapshot_every_invocation())
         .await?;
-    caller.executor.complete_promise(&promise, vec![]).await?;
+    caller
+        .executor
+        .complete_promise(
+            &caller.executor.context.default_environment_id,
+            &promise,
+            vec![],
+        )
+        .await?;
     let report = caller.inspect().await?;
     assert_eq!(report.completed, 1);
     assert_eq!(report.checksum, 1);
@@ -894,8 +926,13 @@ async fn abandon_while_awaiting(
     assert_settled_history(&oplog);
     assert_eq!(
         cancelled_count(&oplog),
+        0,
+        "replay must not record a cancellation for a dropped handle"
+    );
+    assert_eq!(
+        starts_named(&oplog, "golem::rpc::wasm-rpc::trigger").count(),
         1,
-        "the future is cancelled exactly once: replay claims a recorded Cancelled, or records it live"
+        "replay must claim the recorded trigger and append none"
     );
     Ok(caller)
 }
@@ -907,11 +944,11 @@ fn cancelled_count(oplog: &[PublicOplogEntryWithIndex]) -> usize {
         .count()
 }
 
-/// The restored heap drops the un-awaited future before the next call; the live run dropped it
-/// after, so the recorded `Cancelled` follows that call.
+/// The restored heap drops the invocation handle before the next call; the live run dropped it
+/// after.
 #[test]
 #[timeout("3 minutes")]
-async fn replay_drops_future_earlier_than_recorded(
+async fn replay_drops_handle_earlier_than_recorded(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_rpc_rust")] fixture: &PrecompiledComponent,
@@ -930,11 +967,11 @@ async fn replay_drops_future_earlier_than_recorded(
     Ok(())
 }
 
-/// The restored heap drops the un-awaited future after the next call; the live run dropped it
+/// The restored heap drops the invocation handle after the next call; the live run dropped it
 /// before.
 #[test]
 #[timeout("3 minutes")]
-async fn replay_drops_future_later_than_recorded(
+async fn replay_drops_handle_later_than_recorded(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_rpc_rust")] fixture: &PrecompiledComponent,
@@ -953,11 +990,11 @@ async fn replay_drops_future_later_than_recorded(
     Ok(())
 }
 
-/// The restored heap never drops the un-awaited future; the agent keeps it in its state and
+/// The restored heap never drops the invocation handle; the agent keeps it in its state and
 /// continues live.
 #[test]
 #[timeout("3 minutes")]
-async fn replay_never_drops_future(
+async fn replay_never_drops_handle(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_rpc_rust")] fixture: &PrecompiledComponent,
@@ -979,11 +1016,11 @@ async fn replay_never_drops_future(
     Ok(())
 }
 
-/// The restored heap drops an un-awaited future the live run kept, so the oplog has no
-/// `Cancelled` for it: replay finishes and the cancellation is recorded live.
+/// The restored heap drops an invocation handle the live run kept: replay finishes without
+/// recording anything for the drop.
 #[test]
 #[timeout("3 minutes")]
-async fn replay_drops_future_the_original_never_dropped(
+async fn replay_drops_handle_the_original_never_dropped(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_rpc_rust")] fixture: &PrecompiledComponent,
@@ -1004,19 +1041,21 @@ async fn replay_drops_future_the_original_never_dropped(
     Ok(())
 }
 
-/// The restored heap drops an un-awaited future one invocation earlier than the live run, whose
-/// `Cancelled` belongs to the next invocation. The earlier invocation must finish without
-/// waiting for it.
+/// The restored heap drops an invocation handle one invocation earlier than the live run. The
+/// drop records nothing, so the earlier invocation finishes without waiting for the later one.
 #[test]
 #[timeout("3 minutes")]
-async fn replay_drops_future_an_invocation_earlier_than_recorded(
+async fn replay_drops_handle_an_invocation_earlier_than_recorded(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_rpc_rust")] fixture: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
-    let overrides = || snapshot_every_nth_invocation(2);
+    // The agent initialization counts as an invocation and a retained invocation handle does not
+    // hold back a snapshot, so the snapshot after the fourth invocation, which creates
+    // `completed`, is the last one before the abandoning invocation.
+    let overrides = || snapshot_every_nth_invocation(4);
     let caller = Caller::start(
         deps,
         &context,
@@ -1030,7 +1069,14 @@ async fn replay_drops_future_an_invocation_earlier_than_recorded(
         .await?;
     let gate = caller.create_promise().await?;
     let completed = caller.create_promise().await?;
-    caller.executor.complete_promise(&completed, vec![]).await?;
+    caller
+        .executor
+        .complete_promise(
+            &caller.executor.context.default_environment_id,
+            &completed,
+            vec![],
+        )
+        .await?;
     caller
         .invoke(
             "abandon_then_await",
@@ -1046,24 +1092,15 @@ async fn replay_drops_future_an_invocation_earlier_than_recorded(
         )
         .await?;
     let oplog = caller.oplog().await?;
-    assert_eq!(cancelled_count(&oplog), 1);
-    let cancelled_at = oplog
-        .iter()
-        .find(|entry| matches!(&entry.entry, PublicOplogEntry::Cancelled(_)))
-        .map(|entry| entry.oplog_index)
-        .unwrap();
+    assert_eq!(cancelled_count(&oplog), 0);
     let invocations = oplog
         .iter()
         .filter(|entry| matches!(&entry.entry, PublicOplogEntry::AgentInvocationStarted(_)))
         .map(|entry| entry.oplog_index)
         .collect::<Vec<_>>();
-    let [.., abandon_started, drop_started] = invocations[..] else {
+    let [.., abandon_started, _drop_started] = invocations[..] else {
         panic!("the history has the abandoning and the dropping invocations");
     };
-    assert!(
-        cancelled_at > drop_started,
-        "the live run records the Cancelled in the dropping invocation"
-    );
     let last_snapshot = oplog
         .iter()
         .rev()
@@ -1076,7 +1113,14 @@ async fn replay_drops_future_an_invocation_earlier_than_recorded(
     );
 
     let caller = caller.restart(deps, &context, overrides()).await?;
-    caller.executor.complete_promise(&promise, vec![]).await?;
+    caller
+        .executor
+        .complete_promise(
+            &caller.executor.context.default_environment_id,
+            &promise,
+            vec![],
+        )
+        .await?;
     let report = caller.inspect().await?;
     assert_eq!(report.completed, 1);
     assert!(report.restored, "the agent was restored from a snapshot");
@@ -1085,8 +1129,8 @@ async fn replay_drops_future_an_invocation_earlier_than_recorded(
     assert_settled_history(&oplog);
     assert_eq!(
         cancelled_count(&oplog),
-        1,
-        "replay claims the recorded Cancelled and appends none"
+        0,
+        "replay must not record a cancellation for a dropped handle"
     );
     Ok(())
 }
@@ -1126,7 +1170,14 @@ async fn cache_futures_replay_with_changed_drop_schedule(
         let caller = caller
             .restart(deps, &context, snapshot_every_invocation())
             .await?;
-        caller.executor.complete_promise(&promise, vec![]).await?;
+        caller
+            .executor
+            .complete_promise(
+                &caller.executor.context.default_environment_id,
+                &promise,
+                vec![],
+            )
+            .await?;
         assert!(
             caller
                 .invoke("inspect_cache", data_value!())
@@ -1163,7 +1214,14 @@ async fn cache_futures_replay_drop_in_an_earlier_invocation(
         .invoke("configure_abandon", data_value!(NEVER, BEFORE_NEXT_CALL))
         .await?;
     let completed = caller.create_promise().await?;
-    caller.executor.complete_promise(&completed, vec![]).await?;
+    caller
+        .executor
+        .complete_promise(
+            &caller.executor.context.default_environment_id,
+            &completed,
+            vec![],
+        )
+        .await?;
     let promise = caller.create_promise().await?;
     caller
         .invoke("abandon_cache_then_await", data_value!(completed))
@@ -1203,7 +1261,14 @@ async fn cache_futures_replay_drop_in_an_earlier_invocation(
     let caller = caller
         .restart(deps, &context, snapshot_every_nth_invocation(2))
         .await?;
-    caller.executor.complete_promise(&promise, vec![]).await?;
+    caller
+        .executor
+        .complete_promise(
+            &caller.executor.context.default_environment_id,
+            &promise,
+            vec![],
+        )
+        .await?;
     assert!(
         caller
             .invoke("inspect_cache", data_value!())
@@ -1248,7 +1313,14 @@ async fn cache_fill_replay_with_changed_drop_schedule(
         let promise = caller.create_promise().await?;
         if cross_invocation {
             let completed = caller.create_promise().await?;
-            caller.executor.complete_promise(&completed, vec![]).await?;
+            caller
+                .executor
+                .complete_promise(
+                    &caller.executor.context.default_environment_id,
+                    &completed,
+                    vec![],
+                )
+                .await?;
             caller
                 .invoke("fill_cache_then_await", data_value!(completed))
                 .await?;
@@ -1323,7 +1395,14 @@ async fn cache_fill_replay_with_changed_drop_schedule(
         let caller = caller
             .restart(deps, &context, snapshot_every_nth_invocation(frequency))
             .await?;
-        caller.executor.complete_promise(&promise, vec![]).await?;
+        caller
+            .executor
+            .complete_promise(
+                &caller.executor.context.default_environment_id,
+                &promise,
+                vec![],
+            )
+            .await?;
         assert!(caller.inspect().await?.restored);
         let observed = caller
             .executor
@@ -1387,7 +1466,14 @@ async fn completed_invocation_cache_drops_repair_inside_next_invocation(
             .invoke("configure_abandon", data_value!(NEVER, BEFORE_NEXT_CALL))
             .await?;
         let completed = caller.create_promise().await?;
-        caller.executor.complete_promise(&completed, vec![]).await?;
+        caller
+            .executor
+            .complete_promise(
+                &caller.executor.context.default_environment_id,
+                &completed,
+                vec![],
+            )
+            .await?;
         caller.invoke(method, data_value!(completed)).await?;
         let original = caller.oplog().await?;
         let a_started = original
@@ -1402,13 +1488,37 @@ async fn completed_invocation_cache_drops_repair_inside_next_invocation(
             .find(|entry| matches!(&entry.entry, PublicOplogEntry::AgentInvocationFinished(_)))
             .unwrap()
             .oplog_index;
+        let a_invocation = original
+            .iter()
+            .find_map(|entry| match &entry.entry {
+                PublicOplogEntry::AgentInvocationFinished(finished)
+                    if entry.oplog_index == a_finished =>
+                {
+                    Some(finished.invocation_id)
+                }
+                _ => None,
+            })
+            .unwrap();
+        let settlements_of = |oplog: &[PublicOplogEntryWithIndex], invocation_id| {
+            oplog
+                .iter()
+                .filter(|entry| {
+                    matches!(&entry.entry, PublicOplogEntry::AgentInvocationSettled(settled)
+                        if settled.invocation_id == invocation_id)
+                })
+                .map(|entry| entry.oplog_index)
+                .collect::<Vec<_>>()
+        };
+        let a_settlements = settlements_of(&original, a_invocation);
+        assert_eq!(a_settlements.len(), 1, "{name}: A settles once");
+        let a_settled = a_settlements[0];
         let baseline = original
             .iter()
             .rev()
             .find(|entry| is_snapshot(entry))
             .unwrap()
             .oplog_index;
-        assert!(baseline < a_started && a_started < a_finished);
+        assert!(baseline < a_started && a_started < a_finished && a_finished < a_settled);
         let pending = original
             .iter()
             .filter_map(|entry| {
@@ -1431,7 +1541,8 @@ async fn completed_invocation_cache_drops_repair_inside_next_invocation(
         assert!(
             pending
                 .iter()
-                .all(|start| a_started < *start && *start < a_finished)
+                .all(|start| a_started < *start && *start < a_settled),
+            "{name}: A's drain records its pending Starts before A settles"
         );
         let key = format!("{name}-{suffix}");
         let before = caller
@@ -1458,7 +1569,23 @@ async fn completed_invocation_cache_drops_repair_inside_next_invocation(
             .restart(deps, &context, snapshot_every_nth_invocation(1_000))
             .await?;
         assert!(caller.inspect().await?.restored);
-        let repaired = caller.oplog().await?;
+        // The parked cleanup is A's work. It repairs live only once B, an invocation that the
+        // recorded history did not close, runs; B's settlement does not wait for it. The serial
+        // gate waits for it before the caller's next invocation, C, starts, so the history
+        // before C's start holds the repair and B's `AgentInvocationSettled`.
+        caller.inspect().await?;
+        let oplog = caller.oplog().await?;
+        let c_started = oplog
+            .iter()
+            .rev()
+            .find(|entry| matches!(&entry.entry, PublicOplogEntry::AgentInvocationStarted(_)))
+            .unwrap()
+            .oplog_index;
+        assert!(a_settled < c_started);
+        let repaired = oplog
+            .into_iter()
+            .filter(|entry| entry.oplog_index < c_started)
+            .collect::<Vec<_>>();
         let b_started = repaired
             .iter()
             .filter(|entry| {
@@ -1477,6 +1604,25 @@ async fn completed_invocation_cache_drops_repair_inside_next_invocation(
             .collect::<Vec<_>>();
         assert_eq!(b_started.len(), 1);
         assert_eq!(b_finished.len(), 1);
+        let b_invocation = repaired
+            .iter()
+            .find_map(|entry| match &entry.entry {
+                PublicOplogEntry::AgentInvocationFinished(finished)
+                    if entry.oplog_index == b_finished[0] =>
+                {
+                    Some(finished.invocation_id)
+                }
+                _ => None,
+            })
+            .unwrap();
+        let b_settlements = settlements_of(&repaired, b_invocation);
+        assert_eq!(b_settlements.len(), 1, "{name}: B settles once");
+        let b_settled = b_settlements[0];
+        assert_eq!(
+            settlements_of(&repaired, a_invocation),
+            vec![a_settled],
+            "{name}: A keeps its one settlement"
+        );
         for start in &pending {
             let terminals = repaired
                 .iter()
@@ -1492,8 +1638,13 @@ async fn completed_invocation_cache_drops_repair_inside_next_invocation(
                 "{name}: exactly one terminal for original Start {start}"
             );
             assert!(
-                b_started[0] < terminals[0].oplog_index && terminals[0].oplog_index < b_finished[0],
-                "{name}: fresh B drives the parked cleanup between its Started and Finished"
+                b_started[0] < terminals[0].oplog_index && terminals[0].oplog_index < c_started,
+                "{name}: the parked cleanup repairs after B starts and before C starts \
+                 (terminal at {}, B started at {}, finished at {}, settled at {b_settled}, \
+                 C started at {c_started})",
+                terminals[0].oplog_index,
+                b_started[0],
+                b_finished[0]
             );
             assert!(if suffix == "fill" {
                 matches!(&terminals[0].entry, PublicOplogEntry::End(_))
@@ -1504,7 +1655,7 @@ async fn completed_invocation_cache_drops_repair_inside_next_invocation(
         assert_eq!(
             repaired
                 .iter()
-                .filter(|entry| entry.oplog_index > a_finished)
+                .filter(|entry| entry.oplog_index > a_settled)
                 .filter_map(|entry| match &entry.entry {
                     PublicOplogEntry::Start(start) => Some(start.function_name.as_str()),
                     _ => None,
@@ -1612,8 +1763,8 @@ async fn ts_snapshot_restore_replays_gc_released_clients(
         .component_dep(&context.default_environment_id, fixture)
         .store()
         .await?;
-    let id = agent_id!("TsGcSnapshotDriver", "ts-gc-snapshot");
-    let target = agent_id!("TsCounter", "ts-gc-snapshot-target");
+    let id = agent_key!("TsGcSnapshotDriver", "ts-gc-snapshot");
+    let target = agent_key!("TsCounter", "ts-gc-snapshot-target");
     let agent = executor.start_agent(&component.id, id.clone()).await?;
     let last_index = |oplog: &[PublicOplogEntryWithIndex], pred: fn(&PublicOplogEntry) -> bool| {
         oplog
@@ -1721,8 +1872,8 @@ async fn ts_snapshot_restore_replays_gc_released_clients(
 
 async fn ts_oplog(
     executor: &TestWorkerExecutor,
-    agent: &AgentId,
+    agent: &OwnedAgentId,
 ) -> anyhow::Result<Vec<PublicOplogEntryWithIndex>> {
-    executor.commit_oplog(agent).await?;
+    executor.commit_oplog(&agent.agent_id).await?;
     executor.get_oplog(agent, OplogIndex::INITIAL).await
 }

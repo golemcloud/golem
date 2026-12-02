@@ -26,20 +26,19 @@ use crate::services::oplog::{
     CommitLevel, DurableStreamBatchBuilder, IndexedReservedStartBuilder, OpenOplogs, Oplog,
     OplogAddReceipt, OplogCloseCompletion, OplogConstructor, OplogError, OplogFence,
     OplogLifecycleGuard, OplogService, OrderedOplogStart, RawOplogPayloadDownloadError,
-    ReservedRawStartBuilder, StagePublication, decode_scan_cursor, downcast_oplog,
+    ReservedRawStartBuilder, ScanPage, StagePublication, decode_scan_cursor, downcast_oplog,
     first_scan_cursor,
 };
 use crate::storage::indexed::{IndexedStorageError, IndexedStorageMetaNamespace};
 use async_trait::async_trait;
 use futures::FutureExt;
 use golem_common::model::ShardEpoch;
-use golem_common::model::account::AccountId;
 use golem_common::model::agent::AgentMode;
-use golem_common::model::component::ComponentId;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::oplog::{
     AtomicOplogIndex, OplogEntry, OplogIndex, PayloadId, RawOplogPayload,
 };
+use golem_common::model::type_id::TypeId;
 use golem_common::model::{AgentId, AgentMetadata, AgentStatusRecord, OwnedAgentId, ScanCursor};
 use golem_common::read_only_lock;
 use golem_common::related_span;
@@ -240,10 +239,10 @@ pub trait OplogArchiveService: Debug + Send + Sync {
     /// `None` scans both modes (durable and ephemeral). When scanning multiple modes the
     /// active mode is encoded into the returned `ScanCursor` so the caller resumes the same
     /// pagination correctly.
-    async fn scan_for_component(
+    async fn scan_for_type(
         &self,
         environment_id: &EnvironmentId,
-        component_id: &ComponentId,
+        type_id: TypeId,
         modes: Option<AgentMode>,
         cursor: ScanCursor,
         count: u64,
@@ -320,8 +319,6 @@ pub(crate) fn layers_fence(
 #[derive(Debug)]
 pub struct InstrumentedOplogArchive {
     inner: Arc<dyn OplogArchive + Send + Sync>,
-    account_id: AccountId,
-    environment_id: EnvironmentId,
 }
 
 #[derive(Debug)]

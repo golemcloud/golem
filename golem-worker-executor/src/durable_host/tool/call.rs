@@ -19,20 +19,20 @@ use super::{
     EntityInvocationPlanReference, EnvironmentName, GolemSpecificWasmTrap,
     GuestCallSettlementError, HasSelf, HostFailureKind, HostRequestGolemToolInvocationRejected,
     ModelTypedSchemaValue, NamedToolErrorSchema, NativeToolTask, Ordering, PreparedToolCall,
-    Principal, ResolvedOwnerContext, Resource, SchemaType, SerializableToolError,
-    SerializableToolRpcError, StoreContextMut, Tool, ToolActivationOutcome, ToolActivationSnapshot,
-    ToolAttachmentCounterparty, ToolBindingOwner, ToolCallDispatch, ToolCallPreparation,
-    ToolCallStdin, ToolCallTarget, ToolDiscoveryError, ToolInputDecodeFailure,
-    ToolInvocationAttempt, ToolInvocationDescriptor, ToolInvocationReplayOutcome,
-    ToolInvokeResponse, ToolName, ToolOutputContract, ToolOutputEntry, ToolOwnerPattern,
-    ToolRpcEntry, ToolRpcOwnerContext, ToolStdinEntry, TypedSchemaValue, UnderlyingToolEntry,
-    WorkerCtx, WorkerExecutorError, admit_tool_response_secret_holds, anyhow,
+    ResolvedOwnerContext, Resource, SchemaType, SerializableToolError, SerializableToolRpcError,
+    StoreContextMut, Tool, ToolActivationOutcome, ToolActivationSnapshot, ToolBindingOwner,
+    ToolCallDispatch, ToolCallPreparation, ToolCallStdin, ToolCallTarget, ToolDiscoveryError,
+    ToolInputDecodeFailure, ToolInvocationAttempt, ToolInvocationDescriptor,
+    ToolInvocationReplayOutcome, ToolInvokeResponse, ToolName, ToolOutputContract, ToolOutputEntry,
+    ToolOwnerPattern, ToolRpcEntry, ToolRpcOwnerContext, ToolStdinEntry, TypedSchemaValue,
+    UnderlyingToolEntry, WorkerCtx, WorkerExecutorError, admit_tool_response_secret_holds, anyhow,
     authorize_live_permissions_at_serialized_access, classify_tool_discovery_error,
     cleanup_failed_tool_dispatch, close_stdin, decode_tool_terminal, decode_typed_tool_value,
     durability, join_or_park_at_runtime_shutdown, mcp, observe_tool_invoke_plans, oneshot,
     operation, record_tool_rejection_access, reject_output, resolve_tool_command,
     run_guest_call_settled, spawn_tool_execution, tool_target, validate_stream_attachments,
 };
+use golem_common::model::caller::Caller;
 
 impl UnderlyingToolEntry {
     pub(crate) fn new(
@@ -172,6 +172,7 @@ pub(super) fn next_tool_attempt_ordinal<Ctx: WorkerCtx>(
     let parent = ctx.owner_invocation_id()?;
     let next = ctx
         .state
+        .invocation_state_mut()
         .tool_invocation_attempt_ordinals
         .entry(parent.clone())
         .or_default();
@@ -368,7 +369,7 @@ pub(super) async fn prepare_tool_call<U, Ctx>(
     stderr_requested: bool,
     call_mode: EntityCallMode,
     pinned_activation: Option<Arc<ToolActivationSnapshot>>,
-    principal: Option<Principal>,
+    caller: Caller,
 ) -> anyhow::Result<ToolCallPreparation>
 where
     U: Send + 'static,
@@ -680,14 +681,13 @@ where
     let descriptor = EntityInvocationDescriptor::Tool(descriptor);
     let operation = accessor.with(|mut access| {
         let ctx = access.get();
-        let principal = principal.unwrap_or_else(|| ctx.invocation_principal());
         ctx.owner_execution
             .tool_operations()
             .create(operation::OwnerToolOperationContext {
                 parent,
                 call_mode,
                 activation,
-                principal,
+                caller,
                 descriptor,
                 input,
             })
@@ -715,8 +715,7 @@ pub(super) async fn dispatch_tool_attempt<U, Ctx>(
     has_stderr: bool,
     call_mode: EntityCallMode,
     pinned_activation: Option<Arc<ToolActivationSnapshot>>,
-    principal: Option<Principal>,
-    attachment_counterparty: ToolAttachmentCounterparty,
+    caller: Caller,
 ) -> anyhow::Result<ToolCallDispatch>
 where
     U: Send + 'static,
@@ -751,7 +750,7 @@ where
                             parent: durability.parent().clone(),
                             call_mode: durability.call_mode(),
                             activation: durability.scope().activation().clone(),
-                            principal: durability.principal().clone(),
+                            caller: durability.caller().clone(),
                             descriptor,
                             input,
                         },
@@ -767,9 +766,7 @@ where
                     durability,
                     operation,
                     stdin,
-                    deferred_admission_inserted: false,
-                    incapable_lane_ticket: None,
-                    attachment_counterparty,
+                    graph_registration: None,
                 })));
             }
             ToolInvocationReplayOutcome::ReplayEnded => {}
@@ -787,7 +784,7 @@ where
         has_stderr,
         call_mode,
         pinned_activation,
-        principal,
+        caller,
     )
     .await?
     {
@@ -813,7 +810,7 @@ where
                 context.parent.clone(),
                 &key_context,
                 context.activation.entity(),
-                context.principal.clone(),
+                context.caller.clone(),
                 context.call_mode,
                 context.descriptor.clone(),
                 prepared.plan.clone(),
@@ -833,9 +830,7 @@ where
                 durability,
                 operation,
                 stdin: prepared.stdin,
-                deferred_admission_inserted: false,
-                incapable_lane_ticket: None,
-                attachment_counterparty,
+                graph_registration: None,
             })))
         }
     }
@@ -855,6 +850,15 @@ where
     U: Send + 'static,
     Ctx: WorkerCtx,
 {
+    // A tool that the code of this Store calls sees it as the immediate caller. A middleware's
+    // call of its next layer keeps the middleware's own caller: no middleware changes the roles.
+    let caller = accessor.with(|mut access| {
+        let ctx = access.get();
+        match &target {
+            ToolCallTarget::Ambient(_) => ctx.outgoing_caller(),
+            ToolCallTarget::Underlying(_) => ctx.invocation_caller(),
+        }
+    });
     let attempt = read_tool_attempt(accessor, target, input)?;
     dispatch_tool_attempt(
         accessor,
@@ -865,8 +869,7 @@ where
         has_stderr,
         call_mode,
         None,
-        None,
-        ToolAttachmentCounterparty::Guest,
+        caller,
     )
     .await
 }
@@ -899,32 +902,83 @@ pub(crate) async fn invoke_external_tool<Ctx: WorkerCtx>(
     stdin: bool,
     stdout: bool,
     stderr: bool,
-    principal: Principal,
+    caller: Caller,
 ) -> Result<anyhow::Result<ToolInvokeResponse>, GuestCallSettlementError> {
-    run_guest_call_settled(
-        store,
-        async move |accessor| -> anyhow::Result<ToolInvokeResponse> {
-            let accessor =
-                accessor.with_getter::<HasSelf<DurableWorkerCtx<Ctx>>>(|ctx| ctx.durable_ctx_mut());
-            let (result, receiver) = oneshot::channel();
-            let task = NativeToolTask {
-                activation,
-                tool_name,
-                command_path,
-                input,
-                stdin,
-                stdout,
-                stderr,
-                principal,
-                result,
-            };
-            accessor.spawn(async move |accessor| task.run(accessor).await)?;
-            receiver
-                .await
-                .map_err(|_| anyhow!("native tool task ended without a result"))
-        },
-    )
-    .await
+    let call = ExternalToolCall {
+        activation,
+        tool_name,
+        command_path,
+        input,
+        stdin,
+        stdout,
+        stderr,
+        caller,
+    };
+    run_guest_call_settled(store, async move |accessor| call.run(accessor).await).await
+}
+
+/// The call of a component-backed tool that the owner invocation driver makes for an
+/// external-tool invocation.
+pub(crate) struct ExternalToolCall {
+    pub activation: Arc<ToolActivationSnapshot>,
+    pub tool_name: ToolName,
+    pub command_path: Vec<String>,
+    pub input: ModelTypedSchemaValue,
+    pub stdin: bool,
+    pub stdout: bool,
+    pub stderr: bool,
+    pub caller: Caller,
+}
+
+impl ExternalToolCall {
+    /// Runs the tool's body as a store task attributed to the invocation of the running host
+    /// code, and gives back its response once the body returned.
+    pub(crate) async fn run<Ctx: WorkerCtx>(
+        self,
+        accessor: &Accessor<Ctx>,
+    ) -> anyhow::Result<ToolInvokeResponse> {
+        let accessor =
+            accessor.with_getter::<HasSelf<DurableWorkerCtx<Ctx>>>(|ctx| ctx.durable_ctx_mut());
+        let (task, receiver) = self.into_task();
+        let captured = accessor.with(|mut access| access.get().attribution.capture());
+        accessor.spawn(async move |accessor| captured.run(task.run(accessor)).await)?;
+        receiver
+            .await
+            .map_err(|_| anyhow!("native tool task ended without a result"))
+    }
+
+    /// Runs the tool's body in the calling store task, which runs under the scope of the
+    /// external-tool invocation. An error of the body's host code is the error of this call, so
+    /// the failure names the tool invocation; like any trap, it still stops every invocation in
+    /// flight.
+    pub(crate) async fn run_in_task<Ctx: WorkerCtx>(
+        self,
+        accessor: &Accessor<Ctx>,
+    ) -> wasmtime::Result<ToolInvokeResponse> {
+        let accessor =
+            accessor.with_getter::<HasSelf<DurableWorkerCtx<Ctx>>>(|ctx| ctx.durable_ctx_mut());
+        let (task, receiver) = self.into_task();
+        task.run(&accessor).await?;
+        receiver
+            .await
+            .map_err(|_| wasmtime::Error::msg("native tool task ended without a result"))
+    }
+
+    fn into_task(self) -> (NativeToolTask, oneshot::Receiver<ToolInvokeResponse>) {
+        let (result, receiver) = oneshot::channel();
+        let task = NativeToolTask {
+            activation: self.activation,
+            tool_name: self.tool_name,
+            command_path: self.command_path,
+            input: self.input,
+            stdin: self.stdin,
+            stdout: self.stdout,
+            stderr: self.stderr,
+            caller: self.caller,
+            result,
+        };
+        (task, receiver)
+    }
 }
 
 pub(super) fn register_tool_admission<U, Ctx>(
@@ -935,30 +989,12 @@ where
     U: Send + 'static,
     Ctx: WorkerCtx,
 {
-    if accepted.operation.context().activation.filesystem()
-        == golem_common::model::entity::FilesystemCapability::Capable
-    {
-        let parent = accepted.durability.parent().clone();
-        let start = accepted.durability.scope().invocation_id().start_index();
-        accepted.deferred_admission_inserted = accessor.with(|mut access| {
-            access
-                .get()
-                .owner_execution
-                .deferred_tool_admission()
-                .insert(parent, start)
-        });
-    } else {
-        let lane = accessor.with(|mut access| access.get().owner_execution.lane());
-        let parent = accepted.durability.parent();
-        let invocation = accepted.durability.scope().invocation_id().clone();
-        let mode = accepted.durability.call_mode();
-        accepted.incapable_lane_ticket = Some(lane.register_entity(
-            parent.clone(),
-            invocation.clone(),
-            mode,
-            golem_common::model::entity::FilesystemCapability::Incapable,
-        )?);
-    }
+    let lane = accessor.with(|mut access| access.get().owner_execution.lane());
+    accepted.graph_registration = Some(lane.register_entity(
+        accepted.durability.parent().clone(),
+        accepted.durability.scope().invocation_id().clone(),
+        accepted.durability.call_mode(),
+    )?);
     Ok(())
 }
 
@@ -1017,6 +1053,7 @@ where
                             accessor,
                             response,
                             crate::durable_host::concurrent::InvocationIdSource::GuestImport,
+                            None,
                         )
                         .await
                     },
@@ -1029,6 +1066,7 @@ where
         accessor,
         response,
         crate::durable_host::concurrent::InvocationIdSource::GuestImport,
+        None,
     )
     .await
 }

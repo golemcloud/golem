@@ -20,7 +20,6 @@ use super::publication::{STREAM_SEGMENT_MAX_EVENTS, STREAM_SEGMENT_TARGET_BYTES}
 use super::registration::{registration_matches, registration_record};
 use super::terminals::fenced_by_terminal;
 use super::*;
-use crate::services::oplog::{OplogPayloadDownloadError, OplogReadError, OplogReadSource};
 
 /// Latest committed position and terminal state of a durable stream.
 pub struct StreamHead {
@@ -71,6 +70,21 @@ impl DurableStreamStore {
             .map(|registration| registration.issue(self.generation())))
     }
 
+    pub(crate) async fn terminal_event(
+        &self,
+        handle: &DurableStreamHandle,
+    ) -> Result<Option<CommittedProducerStreamEvent>, StreamStoreError> {
+        let index = self.index_for_terminal([], handle.stream_id).await?;
+        if index
+            .registrations
+            .get(&handle.stream_id)
+            .is_none_or(|registration| !registration.accepts(handle, self.generation()))
+        {
+            return Err(StreamStoreError::InvalidHandle);
+        }
+        Ok(index.streams[&handle.stream_id].terminal_event.clone())
+    }
+
     /// Returns the latest committed offset and terminal state for a validated handle.
     pub async fn stream_head(
         &self,
@@ -88,7 +102,12 @@ impl DurableStreamStore {
         let cancelled = stream.terminal_event.as_ref().is_some_and(|event| {
             matches!(
                 event.payload,
-                CommittedProducerStreamEventPayload::Cancel { .. }
+                CommittedProducerStreamEventPayload::Terminal(
+                    StreamTerminal::ConsumerCancelled { .. }
+                        | StreamTerminal::Failed(
+                            StreamError::Cancelled | StreamError::Interrupted(_)
+                        )
+                )
             )
         });
         Ok(StreamHead {
@@ -208,31 +227,24 @@ impl DurableStreamStore {
         self.resolve_nested_handles(&record.nested_stream_ids).await
     }
 
-    /// Downloads the payload of a committed record that a reader of the stream history needs. A
-    /// payload store that did not answer is a read of this oplog that can pass later, as an archive
-    /// layer that did not answer is, so it is kept apart from history that does not decode.
+    /// Reads a committed stream payload and identifies its oplog entry on failure.
     async fn download_history_payload<
         T: desert_rust::BinaryCodec + std::fmt::Debug + Clone + PartialEq + Send + Sync + 'static,
     >(
         &self,
+        oplog_index: OplogIndex,
         payload: OplogPayload<T>,
-    ) -> Result<T, StreamStoreError> {
+    ) -> Result<T, UnreadableOplog> {
         self.oplog
             .download_payload_classified(payload)
             .await
-            .map_err(|error| match error {
-                OplogPayloadDownloadError::Backend(error) => {
-                    StreamStoreError::Unreadable(UnreadableOplog::new(
-                        &self.producer,
-                        OplogReadError::source_unavailable(
-                            OplogReadSource::Other("oplog payload store"),
-                            format!("{error:#}"),
-                        ),
-                    ))
-                }
-                OplogPayloadDownloadError::Corrupt(error) => {
-                    StreamStoreError::CorruptHistory(format!("{error:#}"))
-                }
+            .map_err(|error| {
+                UnreadableOplog::of_payload(
+                    &self.producer,
+                    "stream history payload",
+                    oplog_index,
+                    error,
+                )
             })
     }
 
@@ -245,7 +257,7 @@ impl DurableStreamStore {
                 "session metadata points at a non-session record".into(),
             ));
         };
-        let record = self.download_history_payload(record).await?;
+        let record = self.download_history_payload(oplog_index, record).await?;
         if !record.has_supported_format() {
             return Err(StreamStoreError::CorruptHistory(
                 "unsupported or malformed durable Stream Session record version".into(),
@@ -263,7 +275,7 @@ impl DurableStreamStore {
                 "stream batch index points at a non-item record".into(),
             ));
         };
-        let mut record = self.download_history_payload(record).await?;
+        let mut record = self.download_history_payload(oplog_index, record).await?;
         self.fork_lineage
             .project_item_batch(oplog_index, &mut record)
             .map_err(StreamStoreError::CorruptHistory)?;
@@ -367,6 +379,7 @@ impl DurableStreamStore {
                     offset: *offset,
                     packed_u8_batch_end,
                     terminal_author: None,
+                    terminal_origin: None,
                     nested_handles: nested_handles.clone(),
                     nested_references: record.nested_stream_ids.clone(),
                     payload,
@@ -399,6 +412,31 @@ impl DurableStreamStore {
             resulting_offset,
             terminal: stream.terminal,
         }))
+    }
+
+    /// Returns the terminal of an input stream when the host or the session protocol selected
+    /// it, not the client that produces the input.
+    pub async fn input_server_terminal(
+        &self,
+        stream_id: StreamId,
+    ) -> Result<Option<StreamTerminal>, StreamStoreError> {
+        let index = self.index_for_terminal([], stream_id).await?;
+        let stream = index
+            .streams
+            .get(&stream_id)
+            .ok_or(StreamStoreError::UnknownStream(stream_id))?;
+        Ok(stream
+            .terminal_event
+            .as_ref()
+            .filter(|event| {
+                event
+                    .terminal_author
+                    .is_some_and(|author| author != StreamTerminalAuthor::Guest)
+            })
+            .and_then(|event| match &event.payload {
+                CommittedProducerStreamEventPayload::Terminal(terminal) => Some(terminal.clone()),
+                _ => None,
+            }))
     }
 
     /// Returns the input high-water mark while validating the consumer attachment.
@@ -692,6 +730,7 @@ impl DurableStreamStore {
                 .await
         })
         .await
+        .inspect(|_| self.wake_for_input())
     }
 
     /// Resolves an attached source offset to its committed producer sequence.
@@ -871,9 +910,6 @@ impl DurableStreamStore {
             return Err(StreamStoreError::EventConflict);
         }
         index.ensure_producer_write_allowed()?;
-        if session_finished {
-            return Err(StreamStoreError::SessionFinished(session_key));
-        }
         if stream.terminal {
             let terminal = stream
                 .terminal_event
@@ -885,6 +921,9 @@ impl DurableStreamStore {
             self.publish_repair(Some(context), stream_id, vec![terminal])
                 .await?;
             return Err(error);
+        }
+        if session_finished {
+            return Err(StreamStoreError::SessionFinished(session_key));
         }
         if first_sequence != stream.next_sequence {
             return Err(StreamStoreError::SequenceGap {
@@ -1016,7 +1055,7 @@ impl DurableStreamStore {
             .collect::<HashMap<_, _>>();
 
         let environment_id = self.environment_id;
-        let producer = self.producer.clone();
+        let producer = self.producer;
         let producer_fingerprint = self.producer_fingerprint;
         let payload_for_entry = payload.clone();
         let registrations_for_entry = new_nested;
@@ -1038,7 +1077,7 @@ impl DurableStreamStore {
                     let registration = registration_record(
                         oplog_index,
                         environment_id,
-                        producer.clone(),
+                        producer,
                         producer_fingerprint,
                         request,
                         Some((stream_id, local_stream_id)),
@@ -1221,7 +1260,7 @@ impl DurableStreamStore {
                             .collect::<Result<Vec<_>, _>>()?,
                     );
                 }
-                OplogEntry::StreamEnd {
+                OplogEntry::StreamTerminal {
                     entity_parent_start_index,
                     record,
                     ..
@@ -1231,7 +1270,7 @@ impl DurableStreamStore {
                         .download_payload(record)
                         .await
                         .map_err(StreamStoreError::Oplog)?;
-                    events.push(index.apply_end(
+                    events.push(index.apply_terminal(
                         oplog_index,
                         entity_parent_start_index,
                         record,

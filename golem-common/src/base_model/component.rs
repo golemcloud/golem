@@ -48,6 +48,11 @@ newtype_uuid!(
     golem_api_grpc::proto::golem::component::ComponentId
 );
 
+newtype_uuid!(
+    PluginInstallationId,
+    golem_api_grpc::proto::golem::component::PluginInstallationId
+);
+
 declare_revision!(ComponentRevision);
 
 declare_transparent_newtypes! {
@@ -117,6 +122,23 @@ impl AsRef<str> for ComponentName {
 }
 
 declare_structs! {
+    /// Package origin supplied by the client. Only the Wasm layer digest is verified by Golem.
+    #[derive(Eq)]
+    pub struct ComponentPackageMetadata {
+        pub source: String,
+        pub package_digest: String,
+        pub layer_digest: String,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        #[cfg_attr(feature = "full", oai(default))]
+        pub tool_guest_names: BTreeMap<ToolName, ToolName>,
+    }
+}
+
+crate::declare_datetime_struct! {
+    crate::base_model::component::ComponentDto,
+    [],
+    [],
+    [],
     pub struct ComponentDto {
         pub id: ComponentId,
         pub revision: ComponentRevision,
@@ -127,12 +149,18 @@ declare_structs! {
         pub account_id: AccountId,
         pub component_size: u64,
         pub metadata: ComponentMetadataDto,
-        pub created_at: chrono::DateTime<chrono::Utc>,
+        pub created_at: jiff::Timestamp => crate::model::poem::datetime::OpenApiTimestamp,
         pub wasm_hash: diff::Hash,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub package_metadata: Option<ComponentPackageMetadata>,
     }
+}
+declare_structs! {
 
     pub struct ComponentCreation {
         pub component_name: ComponentName,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub package_metadata: Option<ComponentPackageMetadata>,
         #[serde(default)]
         #[cfg_attr(feature = "full", oai(default))]
         pub config_schema: ComponentConfigSchema,
@@ -161,6 +189,9 @@ declare_structs! {
 
     pub struct ComponentUpdate {
         pub current_revision: ComponentRevision,
+        /// Only valid with a Wasm upload. A new Wasm upload without this field clears the origin.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub package_metadata: Option<ComponentPackageMetadata>,
         pub config_schema: Option<ComponentConfigSchema>,
         pub component_provision_config: Option<ComponentProvisionConfigCreation>,
         pub agent_types: Option<Vec<AgentTypeSchema>>,
@@ -322,6 +353,7 @@ declare_structs! {
     }
 
     pub struct PluginInstallation {
+        pub installation_name: String,
         pub environment_plugin_grant_id: EnvironmentPluginGrantId,
         /// Plugins will be applied in order of increasing priority
         pub priority: PluginPriority,
@@ -329,21 +361,21 @@ declare_structs! {
     }
 
     pub struct PluginInstallationUpdate {
-        /// EnvironmentPluginGrantId to identify the plugin to update
-        pub environment_plugin_grant_id: EnvironmentPluginGrantId,
+        pub installation_name: String,
         pub new_priority: Option<PluginPriority>,
         pub new_parameters: Option<BTreeMap<String, String>>,
     }
 
     pub struct PluginUninstallation {
-        /// EnvironmentPluginGrantId to identify the plugin to update
-        pub environment_plugin_grant_id: EnvironmentPluginGrantId,
+        pub installation_name: String,
     }
 
     #[derive(Eq)]
     #[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
     #[cfg_attr(feature = "full", desert(evolution()))]
     pub struct InstalledPlugin {
+        pub installation_id: PluginInstallationId,
+        pub installation_name: String,
         pub environment_plugin_grant_id: EnvironmentPluginGrantId,
         pub priority: PluginPriority,
         pub parameters: BTreeMap<String, String>,
@@ -355,6 +387,10 @@ declare_structs! {
         // oplog processor only
         pub oplog_processor_component_id: Option<ComponentId>,
         pub oplog_processor_component_revision: Option<ComponentRevision>,
+
+        /// The account that installed the plugin. An oplog processor processes each batch with
+        /// this account as its original caller.
+        pub installed_by: AccountId,
     }
 
     #[derive(Eq)]
@@ -366,6 +402,7 @@ declare_structs! {
         pub permissions: AgentFilePermissions,
         pub size: u64,
     }
+
 }
 
 impl AgentTypeInitialPermissions {
@@ -404,7 +441,7 @@ impl AgentTypeInitialPermissions {
             lower_negative: self.lower_bound.negative.clone(),
             upper_positive: self.upper_bound.positive.clone(),
             upper_negative: self.upper_bound.negative.clone(),
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
             expires_at: None,
             system_card: false,
         }
@@ -488,6 +525,7 @@ mod tests {
     #[test]
     fn component_creation_with_initial_permission_parses_from_openapi_json() {
         let creation = ComponentCreation {
+            package_metadata: None,
             component_name: ComponentName("counter:ts-main".to_string()),
             config_schema: Default::default(),
             component_provision_config: Default::default(),

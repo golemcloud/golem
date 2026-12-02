@@ -7,20 +7,23 @@
 //     http://license.golem.cloud/LICENSE
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+
 use golem_api_grpc::proto::golem::worker::{
     DurableStreamMapping, InvocationAccepted, StreamInvocationIdentity, UpdateMode,
     invocation_request, invocation_response,
 };
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
-    CreateStreamSessionRequest, ResumeWorkerRequest, StreamSessionCreationIntent,
+    CreateStreamSessionRequest, CreateWorkerRequest, ForkWorkerRequest, ResumeWorkerRequest,
+    StreamSessionCreationIntent, create_worker_response, fork_worker_response,
     resume_worker_response, worker_executor_client::WorkerExecutorClient,
 };
+use golem_common::model::InterruptKind;
 use golem_common::model::account::AccountId;
+use golem_common::model::agent::{AgentConfigEntryDto, ResolvedRevert, RevertWorkerTarget};
 use golem_common::model::agent::{
-    AgentConfigEntryDto, AgentTarget, ResolvedRevert, RevertWorkerTarget,
+    AgentInvocationMode, AgentOrigin, AgentTypeName, InvocationFreshnessDisposition,
 };
-use golem_common::model::agent::{AgentInvocationMode, InvocationFreshnessDisposition, Principal};
+use golem_common::model::caller::Caller;
 use golem_common::model::card::{CardId, ScopeCard, StoredCard};
 use golem_common::model::component::ComponentRevision;
 use golem_common::model::durable_stream::{
@@ -30,8 +33,8 @@ use golem_common::model::environment::EnvironmentId;
 use golem_common::model::invocation_context::InvocationContextStack;
 use golem_common::model::oplog::{OplogIndex, PublicOplogEntry};
 use golem_common::model::{
-    AgentFingerprint, AgentId, AgentInvocationOutput, IdempotencyKey, InvocationStatus,
-    OwnedAgentId, PromiseId,
+    AgentFingerprint, AgentId, AgentInvocationOutput, AgentStatus, IdempotencyKey,
+    InvocationStatus, OwnedAgentId, PromiseId, Timestamp,
 };
 use golem_common::schema::{FromSchema, SchemaValue};
 use golem_schema::proto::golem::schema::SchemaValue as ProtoSchemaValue;
@@ -44,6 +47,8 @@ use golem_worker_executor::services::rpc::{
 };
 use golem_worker_executor::services::shard::ShardService;
 use golem_worker_executor::services::worker_proxy::{WorkerProxy, WorkerProxyError};
+use golem_worker_executor::worker::target::ResolvedTarget;
+use golem_worker_executor_test_utils::callers;
 use golem_worker_executor_test_utils::{
     TestContext, TestExecutorOverrides, TestWorkerExecutor, WorkerExecutorTestDependencies,
     start_with_overrides,
@@ -51,6 +56,7 @@ use golem_worker_executor_test_utils::{
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 use tokio_stream::StreamExt;
 use tonic::transport::Channel;
 use tonic_tracing_opentelemetry::middleware::client::OtelGrpcService;
@@ -104,6 +110,56 @@ pub(crate) async fn start_with_local_resume_and_snapshot_policy(
     .await
 }
 
+/// Forks `source` at `cut` into the agent with ID `target`. A test that retries one fork
+/// passes the same `target` to every attempt.
+pub(crate) async fn fork_worker_to(
+    executor: &TestWorkerExecutor,
+    source: &OwnedAgentId,
+    target: &OwnedAgentId,
+    cut: OplogIndex,
+) -> anyhow::Result<()> {
+    use golem_api_grpc::proto::golem::workerexecutor::v1::{
+        ForkWorkerRequest, fork_worker_response,
+    };
+
+    let response = executor
+        .client
+        .clone()
+        .fork_worker(ForkWorkerRequest {
+            source_agent_id: Some(source.agent_id.into()),
+            target_agent_id: Some(target.agent_id.into()),
+            oplog_index_cutoff: cut.into(),
+            environment_id: Some(source.environment_id.into()),
+            component_owner_account_id: Some(executor.context.account_id.into()),
+            component_owner_account_email: "test@golem".to_string(),
+            auth_ctx: Some(executor.auth_ctx().into()),
+            caller: Some(callers::anonymous().into()),
+            expected_fingerprint: None,
+        })
+        .await?
+        .into_inner();
+    match response.result {
+        Some(fork_worker_response::Result::Success(_)) => Ok(()),
+        Some(fork_worker_response::Result::Failure(error)) => {
+            Err(anyhow::anyhow!("Error forking worker: {error:?}"))
+        }
+        None => Err(anyhow::anyhow!("Error forking worker: empty response")),
+    }
+}
+
+/// A fresh ID for a fork of `source`: an ID of the source's agent type.
+pub(crate) fn fresh_fork_target(source: &OwnedAgentId) -> OwnedAgentId {
+    OwnedAgentId::new(
+        source.environment_id,
+        &AgentId::random(
+            source
+                .agent_id
+                .type_id()
+                .expect("a component agent has an agent type"),
+        ),
+    )
+}
+
 #[derive(Default)]
 pub(crate) struct RemoteRpcEvidence {
     pub(crate) sessions: std::sync::atomic::AtomicUsize,
@@ -120,7 +176,6 @@ pub(crate) async fn start_with_remote_streaming_rpc(
     let proxy = Arc::new(OnceLock::<Arc<dyn WorkerProxy>>::new());
     let shard = Arc::new(OnceLock::<Arc<dyn ShardService>>::new());
     let evidence = Arc::new(RemoteRpcEvidence::default());
-    let environment_id = context.default_environment_id;
     let account_id = context.account_id;
     let executor = start_with_overrides(
         deps,
@@ -141,11 +196,12 @@ pub(crate) async fn start_with_remote_streaming_rpc(
                     let wrapped: Arc<dyn WorkerProxy> = Arc::new(LocalResumeProxy {
                         inner,
                         client: client.clone(),
-                        environment_id,
                         component_owner_account_id: Some(account_id),
+                        fork_owner: None,
                         evidence: Some(evidence.clone()),
                         lose_response: Arc::new(AtomicBool::new(false)),
                         checkpoint: Arc::new(Mutex::new(None)),
+                        prepare_on_executor: false,
                     });
                     let _ = proxy.set(wrapped.clone());
                     wrapped
@@ -175,11 +231,31 @@ async fn start_with_resume_checkpoint(
     checkpoint: Option<Arc<tokio::sync::Notify>>,
     overrides: TestExecutorOverrides,
 ) -> anyhow::Result<TestWorkerExecutor> {
+    start_with_resume_checkpoint_and_fork_owner(
+        deps,
+        context,
+        lose_resume_response,
+        checkpoint,
+        overrides,
+        None,
+    )
+    .await
+}
+
+/// As `start_with_resume_checkpoint`; with a `fork_owner`, `fork-agent` reaches the test
+/// executor's `fork_worker` the way worker-service forwards it.
+async fn start_with_resume_checkpoint_and_fork_owner(
+    deps: &WorkerExecutorTestDependencies,
+    context: &TestContext,
+    lose_resume_response: bool,
+    checkpoint: Option<Arc<tokio::sync::Notify>>,
+    overrides: TestExecutorOverrides,
+    fork_owner: Option<AccountId>,
+) -> anyhow::Result<TestWorkerExecutor> {
     let client = Arc::new(Mutex::new(None));
     let target = client.clone();
     let lose_response = Arc::new(AtomicBool::new(lose_resume_response));
     let checkpoint = Arc::new(Mutex::new(checkpoint));
-    let environment_id = context.default_environment_id;
     let executor = start_with_overrides(
         deps,
         context,
@@ -188,11 +264,12 @@ async fn start_with_resume_checkpoint(
                 Arc::new(LocalResumeProxy {
                     inner,
                     client: target.clone(),
-                    environment_id,
                     component_owner_account_id: None,
+                    fork_owner,
                     evidence: None,
                     lose_response: lose_response.clone(),
                     checkpoint: checkpoint.clone(),
+                    prepare_on_executor: false,
                 })
             })),
             ..overrides
@@ -210,16 +287,48 @@ struct StreamingRemoteRpc {
 
 #[async_trait]
 impl Rpc for StreamingRemoteRpc {
-    async fn cancel_scheduled_invocation(
+    async fn invocation_handle(
         &self,
-        target: &OwnedAgentId,
-        key: IdempotencyKey,
-        receipt: golem_common::model::ScheduleId,
-        owner: &AgentId,
+        invocation_id: &golem_common::model::OwnedInvocationId,
+        caller: &golem_common::model::caller::Caller,
+        operation: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation,
         auth: &AuthCtx,
-    ) -> Result<bool, RpcError> {
+    ) -> Result<
+        golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleSuccess,
+        golem_service_base::error::worker_executor::WorkerExecutorError,
+    > {
         self.inner
-            .cancel_scheduled_invocation(target, key, receipt, owner, auth)
+            .invocation_handle(invocation_id, caller, operation, auth)
+            .await
+    }
+
+    async fn create_and_initialize(
+        &self,
+        target: ResolvedTarget,
+        exclusive: bool,
+        self_created_by: AccountId,
+        self_agent_id: &AgentId,
+        self_env: &[(String, String)],
+        self_stack: InvocationContextStack,
+        caller: &Caller,
+        config: Vec<AgentConfigEntryDto>,
+        auth_ctx: &AuthCtx,
+        idempotency_key: IdempotencyKey,
+    ) -> Result<Box<dyn RpcDemand>, golem_service_base::error::worker_executor::WorkerExecutorError>
+    {
+        self.inner
+            .create_and_initialize(
+                target,
+                exclusive,
+                self_created_by,
+                self_agent_id,
+                self_env,
+                self_stack,
+                caller,
+                config,
+                auth_ctx,
+                idempotency_key,
+            )
             .await
     }
 
@@ -227,16 +336,20 @@ impl Rpc for StreamingRemoteRpc {
         &self,
         owned_agent_id: &OwnedAgentId,
         expected_fingerprint: AgentFingerprint,
+        request_key: golem_common::model::InvocationRequestKey,
         invocation: golem_common::model::AgentInvocation,
-        scheduled_at: chrono::DateTime<chrono::Utc>,
+        scheduled_at: jiff::Timestamp,
+        self_agent_id: &golem_common::model::AgentId,
         auth_ctx: &AuthCtx,
-    ) -> Result<golem_common::model::ScheduleId, RpcError> {
+    ) -> Result<(), RpcError> {
         self.inner
             .schedule_invocation(
                 owned_agent_id,
                 expected_fingerprint,
+                request_key,
                 invocation,
                 scheduled_at,
+                self_agent_id,
                 auth_ctx,
             )
             .await
@@ -244,13 +357,14 @@ impl Rpc for StreamingRemoteRpc {
 
     async fn create_demand(
         &self,
-        agent: AgentTarget,
-        environment_id: EnvironmentId,
+        agent: ResolvedTarget,
         method: &str,
+        invocation: Option<golem_api_grpc::proto::golem::worker::InvocationStart>,
         created_by: AccountId,
         caller: &AgentId,
         env: &[(String, String)],
         stack: InvocationContextStack,
+        callee_caller: &Caller,
         config: Vec<AgentConfigEntryDto>,
         auth: &AuthCtx,
         key: Option<IdempotencyKey>,
@@ -259,12 +373,13 @@ impl Rpc for StreamingRemoteRpc {
         self.inner
             .create_demand(
                 agent,
-                environment_id,
                 method,
+                invocation,
                 created_by,
                 caller,
                 env,
                 stack,
+                callee_caller,
                 config,
                 auth,
                 key,
@@ -275,16 +390,17 @@ impl Rpc for StreamingRemoteRpc {
 
     async fn invoke_and_await(
         &self,
-        agent: AgentTarget,
-        environment_id: EnvironmentId,
+        agent: ResolvedTarget,
         key: Option<IdempotencyKey>,
         freshness: InvocationFreshnessDisposition,
+        expected_callee_fingerprint: Option<golem_common::model::AgentFingerprint>,
         method: String,
         input: SchemaValue,
         created_by: AccountId,
         caller: &AgentId,
         env: &[(String, String)],
         stack: InvocationContextStack,
+        callee_caller: &Caller,
         config: Vec<AgentConfigEntryDto>,
         auth: &AuthCtx,
         card: Option<ScopeCard>,
@@ -292,15 +408,16 @@ impl Rpc for StreamingRemoteRpc {
         self.inner
             .invoke_and_await(
                 agent,
-                environment_id,
                 key,
                 freshness,
+                expected_callee_fingerprint,
                 method,
                 input,
                 created_by,
                 caller,
                 env,
                 stack,
+                callee_caller,
                 config,
                 auth,
                 card,
@@ -310,8 +427,7 @@ impl Rpc for StreamingRemoteRpc {
 
     async fn invoke_and_await_streaming(
         &self,
-        agent: AgentTarget,
-        environment_id: EnvironmentId,
+        agent: ResolvedTarget,
         key: IdempotencyKey,
         method: String,
         input: ProtoSchemaValue,
@@ -324,6 +440,7 @@ impl Rpc for StreamingRemoteRpc {
         caller: &AgentId,
         env: &[(String, String)],
         stack: InvocationContextStack,
+        callee_caller: &Caller,
         config: Vec<AgentConfigEntryDto>,
         auth: &AuthCtx,
         card: Option<ScopeCard>,
@@ -331,7 +448,6 @@ impl Rpc for StreamingRemoteRpc {
         self.remote
             .invoke_and_await_streaming(
                 agent,
-                environment_id,
                 key,
                 method,
                 input,
@@ -344,6 +460,7 @@ impl Rpc for StreamingRemoteRpc {
                 caller,
                 env,
                 stack,
+                callee_caller,
                 config,
                 auth,
                 card,
@@ -371,31 +488,33 @@ impl Rpc for StreamingRemoteRpc {
 
     async fn invoke(
         &self,
-        agent: AgentTarget,
-        environment_id: EnvironmentId,
+        agent: ResolvedTarget,
         key: Option<IdempotencyKey>,
         freshness: InvocationFreshnessDisposition,
+        expected_callee_fingerprint: Option<golem_common::model::AgentFingerprint>,
         method: String,
         input: SchemaValue,
         created_by: AccountId,
         caller: &AgentId,
         env: &[(String, String)],
         stack: InvocationContextStack,
+        callee_caller: &Caller,
         config: Vec<AgentConfigEntryDto>,
         auth: &AuthCtx,
     ) -> Result<(), RpcError> {
         self.inner
             .invoke(
                 agent,
-                environment_id,
                 key,
                 freshness,
+                expected_callee_fingerprint,
                 method,
                 input,
                 created_by,
                 caller,
                 env,
                 stack,
+                callee_caller,
                 config,
                 auth,
             )
@@ -406,38 +525,157 @@ impl Rpc for StreamingRemoteRpc {
 struct LocalResumeProxy {
     inner: Arc<dyn WorkerProxy>,
     client: Arc<Mutex<Option<Client>>>,
-    environment_id: EnvironmentId,
     component_owner_account_id: Option<AccountId>,
+    /// The account that owns the components whose agents are forked on the test executor.
+    fork_owner: Option<AccountId>,
     evidence: Option<Arc<RemoteRpcEvidence>>,
     lose_response: Arc<AtomicBool>,
     checkpoint: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
+    /// Sends preparations to the test executor the way worker-service forwards them.
+    prepare_on_executor: bool,
+}
+
+/// Remote RPC whose target preparation reaches the test executor's `prepare_worker`, as it does
+/// through worker-service when the target lives on another executor.
+pub(crate) fn remote_rpc_preparing_on(
+    executor: &TestWorkerExecutor,
+    component_owner_account_id: AccountId,
+    inner: Arc<dyn WorkerProxy>,
+    shard_service: Arc<dyn ShardService>,
+) -> RemoteInvocationRpc {
+    RemoteInvocationRpc::new(
+        Arc::new(LocalResumeProxy {
+            inner,
+            client: Arc::new(Mutex::new(Some(executor.client.clone()))),
+            component_owner_account_id: Some(component_owner_account_id),
+            fork_owner: None,
+            evidence: None,
+            lose_response: Arc::new(AtomicBool::new(false)),
+            checkpoint: Arc::new(Mutex::new(None)),
+            prepare_on_executor: true,
+        }),
+        shard_service,
+    )
 }
 
 #[async_trait]
 impl WorkerProxy for LocalResumeProxy {
+    async fn invocation_handle(
+        &self,
+        request: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleRequest,
+    ) -> Result<
+        golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleSuccess,
+        WorkerProxyError,
+    > {
+        self.inner.invocation_handle(request).await
+    }
+
     async fn prepare(
         &self,
-        agent: &OwnedAgentId,
+        agent: &ResolvedTarget,
         method: &str,
+        invocation: Option<golem_api_grpc::proto::golem::worker::InvocationStart>,
         caller: &AgentId,
         env: HashMap<String, String>,
         stack: InvocationContextStack,
         config: Vec<AgentConfigEntryDto>,
-        principal: Principal,
+        request_caller: golem_common::model::caller::Caller,
         auth: &AuthCtx,
         key: Option<IdempotencyKey>,
         freshness: InvocationFreshnessDisposition,
     ) -> Result<AgentFingerprint, WorkerProxyError> {
+        if self.prepare_on_executor {
+            let mut client = self
+                .client
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("test executor connected");
+            let target = agent.to_proto().map_err(WorkerProxyError::InternalError)?;
+            let (constructor, unkeyed_id) = match (target.target.target, target.constructor) {
+                (Some(golem_api_grpc::proto::golem::worker::agent_target::Target::Key(key)), _) => {
+                    (Some(key), None)
+                }
+                (
+                    Some(golem_api_grpc::proto::golem::worker::agent_target::Target::Id(id)),
+                    constructor,
+                ) => (constructor, Some(id)),
+                (None, constructor) => (constructor, None),
+            };
+            let response = client
+                .prepare_worker(CreateWorkerRequest {
+                    constructor,
+                    unkeyed_id,
+                    invocation,
+                    component_id: target.component_id,
+                    env,
+                    config: config.into_iter().map(Into::into).collect(),
+                    component_owner_account_id: self.component_owner_account_id.map(Into::into),
+                    environment_id: Some(agent.owned_agent_id.environment_id.into()),
+                    ignore_already_existing: true,
+                    auth_ctx: Some(auth.clone().into()),
+                    caller: Some(request_caller.into()),
+                    invocation_context: Some(
+                        golem_api_grpc::proto::golem::worker::InvocationContext {
+                            parent: Some((*caller).into()),
+                            env: HashMap::new(),
+                            tracing: Some(stack.into()),
+                        },
+                    ),
+                    idempotency_key: key.map(Into::into),
+                    freshness_disposition: match freshness {
+                        InvocationFreshnessDisposition::KnownFresh => golem_api_grpc::proto::golem::worker::InvocationFreshnessDisposition::KnownFresh as i32,
+                        InvocationFreshnessDisposition::MayExist => golem_api_grpc::proto::golem::worker::InvocationFreshnessDisposition::MayExist as i32,
+                    },
+                })
+                .await
+                .map_err(|status| {
+                    WorkerProxyError::InternalError(WorkerExecutorError::unknown(
+                        status.to_string(),
+                    ))
+                })?
+                .into_inner();
+            return match response.result {
+                Some(create_worker_response::Result::Success(success)) => Ok(AgentFingerprint(
+                    success
+                        .instance_id
+                        .ok_or_else(|| {
+                            WorkerProxyError::InternalError(WorkerExecutorError::unknown(
+                                "prepare_worker returned no fingerprint",
+                            ))
+                        })?
+                        .into(),
+                )),
+                Some(create_worker_response::Result::Failure(error)) => {
+                    Err(WorkerProxyError::InternalError(
+                        WorkerExecutorError::unknown(format!("{error:?}")),
+                    ))
+                }
+                None => Err(WorkerProxyError::InternalError(
+                    WorkerExecutorError::unknown("prepare_worker returned no result"),
+                )),
+            };
+        }
         self.inner
             .prepare(
-                agent, method, caller, env, stack, config, principal, auth, key, freshness,
+                agent,
+                method,
+                invocation,
+                caller,
+                env,
+                stack,
+                config,
+                request_caller,
+                auth,
+                key,
+                freshness,
             )
             .await
     }
 
     async fn resume(
         &self,
-        agent_id: &AgentId,
+        owned_agent_id: &OwnedAgentId,
         force: bool,
         auth_ctx: &AuthCtx,
     ) -> Result<(), WorkerProxyError> {
@@ -449,11 +687,12 @@ impl WorkerProxy for LocalResumeProxy {
             .expect("test executor connected");
         let response = client
             .resume_worker(ResumeWorkerRequest {
-                agent_id: Some(agent_id.clone().into()),
-                environment_id: Some(self.environment_id.into()),
+                agent_id: Some(owned_agent_id.agent_id.into()),
+                environment_id: Some(owned_agent_id.environment_id.into()),
                 force: Some(force),
                 auth_ctx: Some(auth_ctx.clone().into()),
-                principal: None,
+                caller: Some(callers::anonymous().into()),
+                expected_fingerprint: None,
             })
             .await?
             .into_inner();
@@ -483,39 +722,52 @@ impl WorkerProxy for LocalResumeProxy {
         }
     }
 
-    async fn start(
+    async fn create(
         &self,
-        agent: &OwnedAgentId,
-        method: &str,
+        agent: &ResolvedTarget,
+        exclusive: bool,
         caller: &AgentId,
         env: HashMap<String, String>,
         stack: InvocationContextStack,
         config: Vec<AgentConfigEntryDto>,
-        principal: Principal,
+        request_caller: golem_common::model::caller::Caller,
         auth: &AuthCtx,
+        idempotency_key: Option<IdempotencyKey>,
     ) -> Result<AgentFingerprint, WorkerProxyError> {
         self.inner
-            .start(agent, method, caller, env, stack, config, principal, auth)
+            .create(
+                agent,
+                exclusive,
+                caller,
+                env,
+                stack,
+                config,
+                request_caller,
+                auth,
+                idempotency_key,
+            )
             .await
     }
 
     async fn invoke_agent(
         &self,
-        agent: &AgentId,
+        agent: &ResolvedTarget,
         method: String,
         input: SchemaValue,
         mode: AgentInvocationMode,
-        schedule_at: Option<DateTime<Utc>>,
+        schedule_at: Option<jiff::Timestamp>,
         key: Option<IdempotencyKey>,
         freshness: InvocationFreshnessDisposition,
+        expected_callee_fingerprint: Option<AgentFingerprint>,
         caller: AgentId,
         env: HashMap<String, String>,
         stack: InvocationContextStack,
         config: Vec<AgentConfigEntryDto>,
-        principal: Principal,
+        request_caller: golem_common::model::caller::Caller,
         environment: EnvironmentId,
         auth: &AuthCtx,
         card: Option<ScopeCard>,
+        requires_own_record: bool,
     ) -> Result<AgentInvocationOutput, WorkerProxyError> {
         self.inner
             .invoke_agent(
@@ -526,14 +778,16 @@ impl WorkerProxy for LocalResumeProxy {
                 schedule_at,
                 key,
                 freshness,
+                expected_callee_fingerprint,
                 caller,
                 env,
                 stack,
                 config,
-                principal,
+                request_caller,
                 environment,
                 auth,
                 card,
+                requires_own_record,
             )
             .await
     }
@@ -650,26 +904,64 @@ impl WorkerProxy for LocalResumeProxy {
         revision: ComponentRevision,
         mode: UpdateMode,
         disable_wakeup: bool,
+        requester: golem_common::model::caller::Caller,
         auth: &AuthCtx,
     ) -> Result<(), WorkerProxyError> {
         self.inner
-            .update(agent, revision, mode, disable_wakeup, auth)
+            .update(agent, revision, mode, disable_wakeup, requester, auth)
             .await
     }
 
     async fn fork_worker(
         &self,
-        source: &AgentId,
+        source: &OwnedAgentId,
         target: &AgentId,
         cut: &OplogIndex,
+        caller: golem_common::model::caller::Caller,
         auth: &AuthCtx,
     ) -> Result<(), WorkerProxyError> {
-        self.inner.fork_worker(source, target, cut, auth).await
+        let Some(owner) = self.fork_owner else {
+            return self
+                .inner
+                .fork_worker(source, target, cut, caller, auth)
+                .await;
+        };
+        let mut client = self
+            .client
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("test executor connected");
+        let response = client
+            .fork_worker(ForkWorkerRequest {
+                component_owner_account_id: Some(owner.into()),
+                source_agent_id: Some(source.agent_id.into()),
+                target_agent_id: Some((*target).into()),
+                oplog_index_cutoff: (*cut).into(),
+                environment_id: Some(source.environment_id.into()),
+                auth_ctx: Some(auth.clone().into()),
+                caller: Some(caller.into()),
+                component_owner_account_email: String::new(),
+                expected_fingerprint: None,
+            })
+            .await?
+            .into_inner();
+        match response.result {
+            Some(fork_worker_response::Result::Success(_)) => Ok(()),
+            Some(fork_worker_response::Result::Failure(error)) => Err(
+                WorkerProxyError::InternalError(WorkerExecutorError::try_from(error).map_err(
+                    |error| WorkerProxyError::InternalError(WorkerExecutorError::runtime(error)),
+                )?),
+            ),
+            None => Err(WorkerProxyError::InternalError(
+                WorkerExecutorError::runtime("missing fork result"),
+            )),
+        }
     }
 
     async fn revert(
         &self,
-        agent: &AgentId,
+        agent: &OwnedAgentId,
         target: RevertWorkerTarget,
         resolved: Option<ResolvedRevert>,
         auth: &AuthCtx,
@@ -679,39 +971,29 @@ impl WorkerProxy for LocalResumeProxy {
 
     async fn complete_promise(
         &self,
+        environment_id: EnvironmentId,
         id: PromiseId,
         data: Vec<u8>,
         auth: &AuthCtx,
     ) -> Result<bool, WorkerProxyError> {
-        self.inner.complete_promise(id, data, auth).await
+        self.inner
+            .complete_promise(environment_id, id, data, auth)
+            .await
     }
 
     async fn cancel_invocation(
         &self,
-        agent: &AgentId,
-        key: IdempotencyKey,
+        agent: &OwnedAgentId,
+        key: golem_common::model::InvocationId,
         auth: &AuthCtx,
     ) -> Result<bool, WorkerProxyError> {
         self.inner.cancel_invocation(agent, key, auth).await
     }
 
-    async fn cancel_scheduled_invocation(
-        &self,
-        target: &OwnedAgentId,
-        key: IdempotencyKey,
-        receipt: golem_common::model::agent::ScheduleId,
-        owner: &AgentId,
-        auth: &AuthCtx,
-    ) -> Result<bool, WorkerProxyError> {
-        self.inner
-            .cancel_scheduled_invocation(target, key, receipt, owner, auth)
-            .await
-    }
-
     async fn lookup_invocation_status(
         &self,
         agent: &AgentId,
-        key: IdempotencyKey,
+        key: golem_common::model::InvocationId,
         env: Option<EnvironmentId>,
         auth: &AuthCtx,
     ) -> Result<InvocationStatus, WorkerProxyError> {
@@ -724,18 +1006,21 @@ impl WorkerProxy for LocalResumeProxy {
         &self,
         agent: &AgentId,
         env: EnvironmentId,
+        component: golem_common::model::component::ComponentId,
         revision: ComponentRevision,
-        key: IdempotencyKey,
+        key: golem_common::model::InvocationId,
         account: AccountId,
         config: Vec<(String, String)>,
         metadata: golem_api_grpc::proto::golem::worker::AgentMetadata,
         first: OplogIndex,
         entries: Vec<golem_api_grpc::proto::golem::worker::RawOplogEntry>,
         auth: &AuthCtx,
+        caller: &golem_common::model::caller::Caller,
     ) -> Result<(), WorkerProxyError> {
         self.inner
             .process_oplog_entries(
-                agent, env, revision, key, account, config, metadata, first, entries, auth,
+                agent, env, component, revision, key, account, config, metadata, first, entries,
+                auth, caller,
             )
             .await
     }
@@ -743,7 +1028,7 @@ impl WorkerProxy for LocalResumeProxy {
 
 use crate::Tracing;
 use golem_common::model::ScanCursor;
-use golem_common::{agent_id, data_value};
+use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::TestDsl;
 use golem_worker_executor_test_utils::{LastUniqueId, PrecompiledComponent};
 use test_r::{inherit_test_dep, test, timeout};
@@ -756,6 +1041,10 @@ inherit_test_dep!(
 );
 inherit_test_dep!(
     #[tagged_as("agent_sdk_rust")]
+    PrecompiledComponent
+);
+inherit_test_dep!(
+    #[tagged_as("agent_counters")]
     PrecompiledComponent
 );
 inherit_test_dep!(Tracing);
@@ -789,14 +1078,10 @@ async fn exported_fork_initial_content_and_receipt_survive_lost_resume_response(
     let source = executor
         .start_agent(
             &component.id,
-            agent_id!("DurableStreamAgent", "export-fork-retry"),
+            agent_key!("DurableStreamAgent", "export-fork-retry"),
         )
         .await?;
-    let target = AgentId::from_agent_id(
-        component.id,
-        &golem_common::phantom_agent_id!("DurableStreamAgent", Uuid::new_v4(), "export-fork-retry"),
-    )
-    .map_err(anyhow::Error::msg)?;
+    let target = fresh_fork_target(&source).agent_id;
     let session = Uuid::new_v4().to_string();
     let input = schema_value_to_proto_with_streams(
         SchemaValue::Record {
@@ -808,19 +1093,23 @@ async fn exported_fork_initial_content_and_receipt_survive_lost_resume_response(
     )
     .map_err(anyhow::Error::msg)?;
     let create_request = CreateStreamSessionRequest {
+        route_scope: "[\"environment\",\"1\",\"route\"]".into(),
         public_session_id: session.clone(),
         expiry_policy: Some(StreamSessionExpiryPolicy {
             kind: Some(stream_session_expiry_policy::Kind::TtlSeconds(3_600)),
         }),
         creation_intent: StreamSessionCreationIntent::ExplicitPut as i32,
         invocation: Some(InvocationStart {
-            agent_id: Some(source.clone().into()),
+            target: Some(crate::agent::id_target(&source)),
+            constructor: None,
+            component_id: None,
             environment_id: Some(component.environment_id.into()),
             auth_ctx: Some(AuthCtx::System.into()),
             component_owner_account_id: Some(component.account_id.into()),
             idempotency_key: Some(IdempotencyKey::new(session.clone()).into()),
             method_name: Some("echo".into()),
             input: Some(input),
+            caller: Some(callers::anonymous().into()),
             ..Default::default()
         }),
     };
@@ -836,11 +1125,12 @@ async fn exported_fork_initial_content_and_receipt_survive_lost_resume_response(
     };
     assert_eq!(created.session, session);
     assert_ne!(
-        created
-            .invocation_key
-            .as_ref()
-            .expect("creation returns the internal invocation key")
-            .value,
+        golem_common::model::InvocationId::from(
+            created
+                .invocation_key
+                .expect("creation returns the internal invocation key")
+        )
+        .to_string(),
         session,
         "durable public session IDs must not become invocation idempotency keys"
     );
@@ -864,7 +1154,8 @@ async fn exported_fork_initial_content_and_receipt_survive_lost_resume_response(
         .expiry_deadline_millis
         .expect("sliding session has a deadline");
     let read_metadata = |admission, invocation_key| ReadStreamSlotRequest {
-        agent_id: Some(source.clone().into()),
+        route_scope: "[\"environment\",\"1\",\"route\"]".into(),
+        agent_id: Some(source.agent_id.into()),
         environment_id: Some(component.environment_id.into()),
         auth_ctx: Some(AuthCtx::System.into()),
         session: session.clone(),
@@ -889,6 +1180,29 @@ async fn exported_fork_initial_content_and_receipt_survive_lost_resume_response(
         anyhow::bail!("{head:?}");
     };
     assert_eq!(head.expiry_deadline_millis, Some(initial_deadline));
+    for (admission, invocation_key) in [
+        (StreamSlotReadAdmission::Head, None),
+        (
+            StreamSlotReadAdmission::Continuation,
+            created.invocation_key,
+        ),
+    ] {
+        let mut other_route = read_metadata(admission as i32, invocation_key);
+        other_route.route_scope = "[\"environment\",\"1\",\"other-route\"]".into();
+        let read = executor
+            .client
+            .clone()
+            .read_stream_slot(other_route)
+            .await?
+            .into_inner()
+            .message()
+            .await?
+            .unwrap();
+        assert!(matches!(
+            read.result,
+            Some(read_stream_slot_response::Result::NotFound(_))
+        ));
+    }
     tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     let touched = executor
         .client
@@ -913,7 +1227,7 @@ async fn exported_fork_initial_content_and_receipt_survive_lost_resume_response(
         .clone()
         .read_stream_slot(read_metadata(
             StreamSlotReadAdmission::Continuation as i32,
-            touched.invocation_key.clone(),
+            touched.invocation_key,
         ))
         .await?
         .into_inner()
@@ -925,7 +1239,8 @@ async fn exported_fork_initial_content_and_receipt_survive_lost_resume_response(
     };
     assert_eq!(continuation.expiry_deadline_millis, Some(touched_deadline));
     let append = |agent: &AgentId, value: &str| AppendToStreamSlotRequest {
-        agent_id: Some(agent.clone().into()),
+        route_scope: "[\"environment\",\"1\",\"route\"]".into(),
+        agent_id: Some((*agent).into()),
         environment_id: Some(component.environment_id.into()),
         auth_ctx: Some(AuthCtx::System.into()),
         session: session.clone(),
@@ -949,7 +1264,7 @@ async fn exported_fork_initial_content_and_receipt_survive_lost_resume_response(
             sequence: 0,
         }),
     };
-    let initial_append = append(&source, "shared");
+    let initial_append = append(&source.agent_id, "shared");
     tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     let accepted = executor
         .client
@@ -975,7 +1290,7 @@ async fn exported_fork_initial_content_and_receipt_survive_lost_resume_response(
     ));
     let duplicate_deadline = duplicate.expiry_deadline_millis.unwrap();
     assert_eq!(duplicate_deadline, append_deadline);
-    let mut gap = append(&source, "gap");
+    let mut gap = append(&source.agent_id, "gap");
     gap.producer.as_mut().unwrap().sequence = 3;
     let gap = executor
         .client
@@ -989,8 +1304,9 @@ async fn exported_fork_initial_content_and_receipt_survive_lost_resume_response(
     ));
     assert_eq!(gap.expiry_deadline_millis, Some(duplicate_deadline));
     let request = ForkStreamSlotRequest {
-        source_agent_id: Some(source.clone().into()),
-        target_agent_id: Some(target.clone().into()),
+        route_scope: "[\"environment\",\"1\",\"route\"]".into(),
+        source_agent_id: Some(source.agent_id.into()),
+        target_agent_id: Some(target.into()),
         environment_id: Some(component.environment_id.into()),
         auth_ctx: Some(AuthCtx::System.into()),
         session: session.clone(),
@@ -1001,6 +1317,7 @@ async fn exported_fork_initial_content_and_receipt_survive_lost_resume_response(
         max_forks_per_session: 1,
         max_forks_per_second: 100,
         max_copied_bytes: 64 * 1024 * 1024,
+        caller: Some(callers::anonymous().into()),
         ..Default::default()
     };
     let mut too_large = request.clone();
@@ -1015,8 +1332,25 @@ async fn exported_fork_initial_content_and_receipt_survive_lost_resume_response(
         matches!(rejected.result, Some(fork_stream_slot_response::Result::Rejected(ref rejection)) if rejection.reason == Reason::TooLarge as i32),
         "{rejected:?}"
     );
-    executor.interrupt(&source).await?;
-    executor.append_after_next_oplog_commit(&source);
+    // Keep the session writable, but unload its guest so no guest commit can consume the
+    // hook or flush the injected entry before the fork commits its captured horizon.
+    let suspend_timeout = Duration::from_secs(30);
+    executor
+        .interrupt_loaded_worker(
+            &source.agent_id,
+            InterruptKind::Suspend(Timestamp::now_utc()),
+        )
+        .await?;
+    executor
+        .wait_for_status(&source, AgentStatus::Suspended, suspend_timeout)
+        .await?;
+    tokio::time::timeout(suspend_timeout, async {
+        while executor.worker_is_loaded(&source).await {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    executor.append_after_next_oplog_commit(&source.agent_id);
     let lost = executor
         .client
         .clone()
@@ -1047,7 +1381,7 @@ async fn exported_fork_initial_content_and_receipt_survive_lost_resume_response(
         ),
         "fork must not inherit writer state: {fork_append:?}"
     );
-    let mut source_append = append(&source, "source-only");
+    let mut source_append = append(&source.agent_id, "source-only");
     source_append.producer.as_mut().unwrap().sequence = 1;
     let accepted = executor
         .client
@@ -1055,19 +1389,24 @@ async fn exported_fork_initial_content_and_receipt_survive_lost_resume_response(
         .append_to_stream_slot(source_append)
         .await?
         .into_inner();
-    assert!(matches!(
-        accepted.result,
-        Some(append_to_stream_slot_response::Result::Accepted(_))
-    ));
+    assert!(
+        matches!(
+            accepted.result,
+            Some(append_to_stream_slot_response::Result::Accepted(_))
+        ),
+        "source must remain writable after the fork: {accepted:?}"
+    );
     // Live admission must be folded before any status-cache eviction or full oplog refold.
-    let live_admissions = executor.export_fork_admissions(&source).await?;
+    let live_admissions = executor.export_fork_admissions(&source.agent_id).await?;
     assert_eq!(live_admissions.reservations.len(), 1);
     assert!(live_admissions.reservations.contains_key(&target));
     assert_eq!(live_admissions.session_counts.get(&session), Some(&1));
     executor.shutdown_and_wait_for_invocation_loops().await?;
-    let admitted_before_restart = executor.export_fork_admission_records(&source).await?;
+    let admitted_before_restart = executor
+        .export_fork_admission_records(&source.agent_id)
+        .await?;
     assert_eq!(admitted_before_restart.len(), 1);
-    executor.remove_cached_status(&source).await?;
+    executor.remove_cached_status(&source.agent_id).await?;
     drop(executor);
     let executor = start_with_local_resume(deps, &context, false).await?;
     let mut retry = request.clone();
@@ -1089,9 +1428,11 @@ async fn exported_fork_initial_content_and_receipt_survive_lost_resume_response(
         receipt.fork_offset, prefix.offset,
         "default tail must retain the first cut"
     );
-    let admitted_after_restart = executor.export_fork_admission_records(&source).await?;
+    let admitted_after_restart = executor
+        .export_fork_admission_records(&source.agent_id)
+        .await?;
     assert_eq!(admitted_after_restart, admitted_before_restart);
-    let reconstructed = executor.export_fork_admissions(&source).await?;
+    let reconstructed = executor.export_fork_admissions(&source.agent_id).await?;
     assert_eq!(reconstructed.reservations.len(), 1);
     assert_eq!(
         reconstructed.reservations[&target].request_hash,
@@ -1107,7 +1448,7 @@ async fn exported_fork_initial_content_and_receipt_survive_lost_resume_response(
         Some(admitted_before_restart[0].credit_millis)
     );
     for (agent, expected) in [
-        (&source, vec!["shared", "source-only"]),
+        (&source.agent_id, vec!["shared", "source-only"]),
         (
             &target,
             vec!["shared", "fork-initial", "fork-second", "fork-writer"],
@@ -1117,7 +1458,8 @@ async fn exported_fork_initial_content_and_receipt_survive_lost_resume_response(
             .client
             .clone()
             .read_stream_slot(ReadStreamSlotRequest {
-                agent_id: Some(agent.clone().into()),
+                route_scope: "[\"environment\",\"1\",\"route\"]".into(),
+                agent_id: Some((*agent).into()),
                 environment_id: Some(component.environment_id.into()),
                 auth_ctx: Some(AuthCtx::System.into()),
                 session: session.clone(),
@@ -1167,17 +1509,46 @@ async fn exported_fork_initial_content_and_receipt_survive_lost_resume_response(
             assert!(read.expiry_deadline_millis.is_some());
         }
     }
-    let nested_target = AgentId::from_agent_id(
-        component.id,
-        &golem_common::phantom_agent_id!(
-            "DurableStreamAgent",
-            Uuid::new_v4(),
-            "export-fork-nested"
-        ),
-    )
-    .map_err(anyhow::Error::msg)?;
+    // A session is ready when its invocation has prepared its slots. The worker service reads
+    // with `WaitReady` before it appends, because an append does not wait for the preparation.
+    let wait_ready = |agent: AgentId, session: String| {
+        let mut client = executor.client.clone();
+        let request = ReadStreamSlotRequest {
+            route_scope: "[\"environment\",\"1\",\"route\"]".into(),
+            agent_id: Some(agent.into()),
+            environment_id: Some(component.environment_id.into()),
+            auth_ctx: Some(AuthCtx::System.into()),
+            session,
+            slot: "input".into(),
+            expected_method: "echo".into(),
+            admission: StreamSlotReadAdmission::WaitReady as i32,
+            ..Default::default()
+        };
+        async move {
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                let response = client
+                    .read_stream_slot(request)
+                    .await?
+                    .into_inner()
+                    .message()
+                    .await?
+                    .ok_or_else(|| anyhow::anyhow!("the read returned no message"))?;
+                let Some(read_stream_slot_response::Result::Success(ready)) = response.result
+                else {
+                    anyhow::bail!("{response:?}");
+                };
+                anyhow::Ok(ready)
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("the session of {agent} never became ready"))?
+        }
+    };
+    // The session of a fork target is ready when the copy of the source invocation is prepared.
+    let ready = wait_ready(target, session.clone()).await?;
+    assert!(!ready.queued);
+    let nested_target = fresh_fork_target(&source).agent_id;
     let mut nested = request.clone();
-    nested.source_agent_id = Some(target.clone().into());
+    nested.source_agent_id = Some(target.into());
     nested.target_agent_id = Some(nested_target.into());
     nested.source_path = "/source/nested-input".into();
     let nested_created = executor
@@ -1220,18 +1591,7 @@ async fn exported_fork_initial_content_and_receipt_survive_lost_resume_response(
         matches!(rejected.result, Some(fork_stream_slot_response::Result::Rejected(ref rejection)) if rejection.reason == Reason::Conflict as i32)
     );
     let mut over_count = request.clone();
-    over_count.target_agent_id = Some(
-        AgentId::from_agent_id(
-            component.id,
-            &golem_common::phantom_agent_id!(
-                "DurableStreamAgent",
-                Uuid::new_v4(),
-                "export-fork-retry"
-            ),
-        )
-        .map_err(anyhow::Error::msg)?
-        .into(),
-    );
+    over_count.target_agent_id = Some(fresh_fork_target(&source).agent_id.into());
     let rejected = executor
         .client
         .clone()
@@ -1256,17 +1616,9 @@ async fn exported_fork_initial_content_and_receipt_survive_lost_resume_response(
     );
 
     // Invalid expiry policies must not reserve the target or consume admission.
-    let overflow_target = AgentId::from_agent_id(
-        component.id,
-        &golem_common::phantom_agent_id!(
-            "DurableStreamAgent",
-            Uuid::new_v4(),
-            "export-fork-overflow-expiry"
-        ),
-    )
-    .map_err(anyhow::Error::msg)?;
+    let overflow_target = fresh_fork_target(&source).agent_id;
     let mut overflowing = request.clone();
-    overflowing.target_agent_id = Some(overflow_target.clone().into());
+    overflowing.target_agent_id = Some(overflow_target.into());
     overflowing.max_forks_per_session = 2;
     overflowing.expiry_policy = Some(StreamSessionExpiryPolicy {
         kind: Some(stream_session_expiry_policy::Kind::TtlSeconds(
@@ -1304,17 +1656,9 @@ async fn exported_fork_initial_content_and_receipt_survive_lost_resume_response(
     );
 
     // Out-of-range absolute deadlines must not reserve the target or consume admission.
-    let out_of_range_target = AgentId::from_agent_id(
-        component.id,
-        &golem_common::phantom_agent_id!(
-            "DurableStreamAgent",
-            Uuid::new_v4(),
-            "export-fork-out-of-range-expiry"
-        ),
-    )
-    .map_err(anyhow::Error::msg)?;
+    let out_of_range_target = fresh_fork_target(&source).agent_id;
     let mut out_of_range = request.clone();
-    out_of_range.target_agent_id = Some(out_of_range_target.clone().into());
+    out_of_range.target_agent_id = Some(out_of_range_target.into());
     out_of_range.max_forks_per_session = 4;
     out_of_range.expiry_policy = Some(StreamSessionExpiryPolicy {
         kind: Some(stream_session_expiry_policy::Kind::ExpiresAtMillis(
@@ -1343,21 +1687,12 @@ async fn exported_fork_initial_content_and_receipt_survive_lost_resume_response(
     );
 
     // An expiry that elapses during staging must not reserve the target or consume admission.
-    let expiring_during_publication_target = AgentId::from_agent_id(
-        component.id,
-        &golem_common::phantom_agent_id!(
-            "DurableStreamAgent",
-            Uuid::new_v4(),
-            "export-fork-expiring-during-publication"
-        ),
-    )
-    .map_err(anyhow::Error::msg)?;
+    let expiring_during_publication_target = fresh_fork_target(&source).agent_id;
     let now_millis = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_millis() as u64;
     let mut expires_during_publication = request.clone();
-    expires_during_publication.target_agent_id =
-        Some(expiring_during_publication_target.clone().into());
+    expires_during_publication.target_agent_id = Some(expiring_during_publication_target.into());
     expires_during_publication.max_forks_per_session = 6;
     expires_during_publication.expiry_policy = Some(StreamSessionExpiryPolicy {
         kind: Some(stream_session_expiry_policy::Kind::ExpiresAtMillis(
@@ -1389,17 +1724,9 @@ async fn exported_fork_initial_content_and_receipt_survive_lost_resume_response(
         "an absolute expiry that elapsed during publication reserved the target: {accepted:?}"
     );
 
-    let expiring_target = AgentId::from_agent_id(
-        component.id,
-        &golem_common::phantom_agent_id!(
-            "DurableStreamAgent",
-            Uuid::new_v4(),
-            "export-fork-expiring"
-        ),
-    )
-    .map_err(anyhow::Error::msg)?;
+    let expiring_target = fresh_fork_target(&source).agent_id;
     let mut expiring_request = request.clone();
-    expiring_request.target_agent_id = Some(expiring_target.clone().into());
+    expiring_request.target_agent_id = Some(expiring_target.into());
     expiring_request.max_forks_per_session = 5;
     expiring_request.expiry_policy = Some(StreamSessionExpiryPolicy {
         kind: Some(stream_session_expiry_policy::Kind::TtlSeconds(0)),
@@ -1420,7 +1747,8 @@ async fn exported_fork_initial_content_and_receipt_survive_lost_resume_response(
                 .client
                 .clone()
                 .read_stream_slot(ReadStreamSlotRequest {
-                    agent_id: Some(expiring_target.clone().into()),
+                    route_scope: "[\"environment\",\"1\",\"route\"]".into(),
+                    agent_id: Some(expiring_target.into()),
                     environment_id: Some(component.environment_id.into()),
                     auth_ctx: Some(AuthCtx::System.into()),
                     session: session.clone(),
@@ -1456,6 +1784,15 @@ async fn exported_fork_initial_content_and_receipt_survive_lost_resume_response(
         "an expired target receipt must not be replayed: {retry_after_target_expiry:?}"
     );
 
+    // The agent starts one invocation at a time, and the open input of `session` keeps its
+    // `echo` running, so a later session of `source` stays queued and has no prepared slots.
+    // A following session that must start therefore runs on an agent of its own.
+    let concurrent_source = executor
+        .start_agent(
+            &component.id,
+            agent_key!("DurableStreamAgent", "export-fork-concurrent"),
+        )
+        .await?;
     let concurrent_session = Uuid::new_v4().to_string();
     let input = schema_value_to_proto_with_streams(
         SchemaValue::Record {
@@ -1470,17 +1807,21 @@ async fn exported_fork_initial_content_and_receipt_survive_lost_resume_response(
         .client
         .clone()
         .create_stream_session(CreateStreamSessionRequest {
+            route_scope: "[\"environment\",\"1\",\"route\"]".into(),
             public_session_id: concurrent_session.clone(),
             expiry_policy: None,
             creation_intent: StreamSessionCreationIntent::ExplicitPut as i32,
             invocation: Some(InvocationStart {
-                agent_id: Some(source.clone().into()),
+                target: Some(crate::agent::id_target(&concurrent_source)),
+                constructor: None,
+                component_id: None,
                 environment_id: Some(component.environment_id.into()),
                 auth_ctx: Some(AuthCtx::System.into()),
                 component_owner_account_id: Some(component.account_id.into()),
                 idempotency_key: Some(IdempotencyKey::new(concurrent_session.clone()).into()),
                 method_name: Some("echo".into()),
                 input: Some(input),
+                caller: Some(callers::anonymous().into()),
                 ..Default::default()
             }),
         })
@@ -1490,7 +1831,8 @@ async fn exported_fork_initial_content_and_receipt_survive_lost_resume_response(
         created.result,
         Some(create_stream_session_response::Result::Success(_))
     ));
-    let mut concurrent_append = append(&source, "concurrent");
+    wait_ready(concurrent_source.agent_id, concurrent_session.clone()).await?;
+    let mut concurrent_append = append(&concurrent_source.agent_id, "concurrent");
     concurrent_append.session = concurrent_session.clone();
     let accepted = executor
         .client
@@ -1503,7 +1845,8 @@ async fn exported_fork_initial_content_and_receipt_survive_lost_resume_response(
         Some(append_to_stream_slot_response::Result::Accepted(_))
     ));
     let concurrent_request = |target: AgentId| ForkStreamSlotRequest {
-        source_agent_id: Some(source.clone().into()),
+        route_scope: "[\"environment\",\"1\",\"route\"]".into(),
+        source_agent_id: Some(concurrent_source.agent_id.into()),
         target_agent_id: Some(target.into()),
         environment_id: Some(component.environment_id.into()),
         auth_ctx: Some(AuthCtx::System.into()),
@@ -1514,19 +1857,10 @@ async fn exported_fork_initial_content_and_receipt_survive_lost_resume_response(
         max_forks_per_session: 1,
         max_forks_per_second: 100,
         max_copied_bytes: 64 * 1024 * 1024,
+        caller: Some(callers::anonymous().into()),
         ..Default::default()
     };
-    let new_target = || {
-        AgentId::from_agent_id(
-            component.id,
-            &golem_common::phantom_agent_id!(
-                "DurableStreamAgent",
-                Uuid::new_v4(),
-                "export-fork-concurrent"
-            ),
-        )
-        .map_err(anyhow::Error::msg)
-    };
+    let new_target = || anyhow::Ok(fresh_fork_target(&concurrent_source).agent_id);
     let left = concurrent_request(new_target()?);
     let right = concurrent_request(new_target()?);
     let mut left_client = executor.client.clone();
@@ -1556,6 +1890,9 @@ async fn exported_fork_initial_content_and_receipt_survive_lost_resume_response(
         "{results:?}"
     );
 
+    // The open input of `session` keeps `source` busy, so this session stays queued until it
+    // expires. Its invocation never starts, so the expiry requests the cancellation of the
+    // invocation and has no streams to cancel.
     let expired_session = Uuid::new_v4().to_string();
     let input = schema_value_to_proto_with_streams(
         SchemaValue::Record {
@@ -1567,19 +1904,23 @@ async fn exported_fork_initial_content_and_receipt_survive_lost_resume_response(
     )
     .map_err(anyhow::Error::msg)?;
     let expired_request = CreateStreamSessionRequest {
+        route_scope: "[\"environment\",\"1\",\"route\"]".into(),
         public_session_id: expired_session.clone(),
         expiry_policy: Some(StreamSessionExpiryPolicy {
             kind: Some(stream_session_expiry_policy::Kind::TtlSeconds(0)),
         }),
         creation_intent: StreamSessionCreationIntent::ExplicitPut as i32,
         invocation: Some(InvocationStart {
-            agent_id: Some(source.clone().into()),
+            target: Some(crate::agent::id_target(&source)),
+            constructor: None,
+            component_id: None,
             environment_id: Some(component.environment_id.into()),
             auth_ctx: Some(AuthCtx::System.into()),
             component_owner_account_id: Some(component.account_id.into()),
             idempotency_key: Some(IdempotencyKey::new(expired_session.clone()).into()),
             method_name: Some("echo".into()),
             input: Some(input),
+            caller: Some(callers::anonymous().into()),
             ..Default::default()
         }),
     };
@@ -1592,7 +1933,7 @@ async fn exported_fork_initial_content_and_receipt_survive_lost_resume_response(
     let Some(create_stream_session_response::Result::Success(first)) = first.result else {
         anyhow::bail!("{first:?}");
     };
-    let first_key: IdempotencyKey = first.invocation_key.clone().unwrap().into();
+    let first_key: golem_common::model::InvocationId = first.invocation_key.unwrap().into();
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
             let expired = executor
@@ -1630,15 +1971,17 @@ async fn exported_fork_initial_content_and_receipt_survive_lost_resume_response(
         matches!(record, StreamSessionRecord::CancelRequested(record)
             if record.session_key.idempotency_key() == &first_key)
     }));
-    assert!(expiry_records.iter().any(|record| {
-        matches!(record, StreamSessionRecord::ConsumerCancelIntent(record)
-            if record.consumer_invocation == first_key)
+    assert!(!expiry_records.iter().any(|record| {
+        matches!(record, StreamSessionRecord::Prepared(record) if record.session_key == first_key)
+            || matches!(record, StreamSessionRecord::ConsumerCancelIntent(record)
+                if record.consumer_invocation == first_key)
     }));
     let expired = executor
         .client
         .clone()
         .read_stream_slot(ReadStreamSlotRequest {
-            agent_id: Some(source.clone().into()),
+            route_scope: "[\"environment\",\"1\",\"route\"]".into(),
+            agent_id: Some(source.agent_id.into()),
             environment_id: Some(component.environment_id.into()),
             auth_ctx: Some(AuthCtx::System.into()),
             session: expired_session.clone(),
@@ -1681,19 +2024,23 @@ async fn exported_fork_initial_content_and_receipt_survive_lost_resume_response(
         .client
         .clone()
         .create_stream_session(CreateStreamSessionRequest {
+            route_scope: "[\"environment\",\"1\",\"route\"]".into(),
             public_session_id: restart_session.clone(),
             expiry_policy: Some(StreamSessionExpiryPolicy {
                 kind: Some(stream_session_expiry_policy::Kind::TtlSeconds(1)),
             }),
             creation_intent: StreamSessionCreationIntent::ExplicitPut as i32,
             invocation: Some(InvocationStart {
-                agent_id: Some(source.clone().into()),
+                target: Some(crate::agent::id_target(&source)),
+                constructor: None,
+                component_id: None,
                 environment_id: Some(component.environment_id.into()),
                 auth_ctx: Some(AuthCtx::System.into()),
                 component_owner_account_id: Some(component.account_id.into()),
                 idempotency_key: Some(IdempotencyKey::new(restart_session).into()),
                 method_name: Some("echo".into()),
                 input: Some(input),
+                caller: Some(callers::anonymous().into()),
                 ..Default::default()
             }),
         })
@@ -1719,8 +2066,8 @@ async fn exported_fork_initial_content_and_receipt_survive_lost_resume_response(
                     if matches!(
                         StreamSessionRecord::from_value(session.record.value()).unwrap(),
                         StreamSessionRecord::Expired(ref record)
-                            if Some(record.session_key.clone())
-                                == created_before_restart.invocation_key.clone().map(Into::into)
+                            if Some(record.session_key)
+                                == created_before_restart.invocation_key.map(Into::into)
                     ))
                 });
             if expired {
@@ -1732,6 +2079,214 @@ async fn exported_fork_initial_content_and_receipt_survive_lost_resume_response(
     .await
     .map_err(|_| anyhow::anyhow!("scheduled stream expiry did not recover after restart"))??;
 
+    Ok(())
+}
+
+/// A pending durable-stream session stays readable after its agent is loaded again with the oplog
+/// split between the archive, which holds the prefix, and the primary oplog, which holds the rest.
+#[test]
+#[timeout("120s")]
+async fn stream_slot_reads_after_reload_with_archived_oplog_prefix(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] component: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    use golem_api_grpc::proto::golem::worker::InvocationStart;
+    use golem_api_grpc::proto::golem::workerexecutor::v1::{
+        AppendToStreamSlotRequest, ExternalStreamProducer, ReadStreamSlotRequest,
+        StreamSessionExpiryPolicy, StreamSlotReadAdmission, TypedStreamSlotItems,
+        append_to_stream_slot_request, append_to_stream_slot_response,
+        create_stream_session_response, read_stream_slot_response, stream_session_expiry_policy,
+    };
+    use golem_common::schema::{schema_value_to_proto_with_streams, stream::SchemaValueStream};
+    use golem_worker_executor::services::golem_config::OplogConfig;
+    use golem_worker_executor_test_utils::{
+        agent_oplog_length, archived_oplog_chunks, start_with_oplog_config,
+    };
+    use prost::Message;
+    use uuid::Uuid;
+
+    // Commits move the oplog to the compressed archive at level 1 once 32 entries are pending,
+    // after the session is created and read.
+    let oplog_config = || OplogConfig {
+        indexed_storage_layers: 2,
+        blob_storage_layers: 0,
+        entry_count_limit: 32,
+        ..Default::default()
+    };
+    let context = TestContext::new(last_unique_id);
+    let executor = start_with_oplog_config(deps, &context, Some(oplog_config())).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, component)
+        .store()
+        .await?;
+    let source = executor
+        .start_agent(
+            &component.id,
+            agent_key!("DurableStreamAgent", "archived-oplog-prefix"),
+        )
+        .await?;
+    let session = Uuid::new_v4().to_string();
+    let input = schema_value_to_proto_with_streams(
+        SchemaValue::Record {
+            fields: vec![SchemaValue::Stream(SchemaValueStream::from_host_endpoint(
+                0u64,
+            ))],
+        },
+        |stream| stream.take_host_endpoint::<u64>(),
+    )
+    .map_err(anyhow::Error::msg)?;
+    let created = executor
+        .client
+        .clone()
+        .create_stream_session(CreateStreamSessionRequest {
+            route_scope: "[\"environment\",\"1\",\"route\"]".into(),
+            public_session_id: session.clone(),
+            expiry_policy: Some(StreamSessionExpiryPolicy {
+                kind: Some(stream_session_expiry_policy::Kind::TtlSeconds(3_600)),
+            }),
+            creation_intent: StreamSessionCreationIntent::ExplicitPut as i32,
+            invocation: Some(InvocationStart {
+                target: Some(crate::agent::id_target(&source)),
+                environment_id: Some(component.environment_id.into()),
+                auth_ctx: Some(AuthCtx::System.into()),
+                component_owner_account_id: Some(component.account_id.into()),
+                idempotency_key: Some(IdempotencyKey::new(session.clone()).into()),
+                method_name: Some("echo".into()),
+                input: Some(input),
+                caller: Some(callers::anonymous().into()),
+                ..Default::default()
+            }),
+        })
+        .await?
+        .into_inner();
+    let Some(create_stream_session_response::Result::Success(_)) = created.result else {
+        anyhow::bail!("{created:?}");
+    };
+    let read = |executor: &TestWorkerExecutor, admission: StreamSlotReadAdmission| {
+        let mut client = executor.client.clone();
+        let request = ReadStreamSlotRequest {
+            route_scope: "[\"environment\",\"1\",\"route\"]".into(),
+            agent_id: Some(source.agent_id.into()),
+            environment_id: Some(component.environment_id.into()),
+            auth_ctx: Some(AuthCtx::System.into()),
+            session: session.clone(),
+            slot: "input".into(),
+            expected_method: "echo".into(),
+            max_items: 0,
+            max_bytes: 1_000_000,
+            admission: admission as i32,
+            ..Default::default()
+        };
+        async move {
+            let response = client
+                .read_stream_slot(request)
+                .await?
+                .into_inner()
+                .message()
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("the read returned no message"))?;
+            let Some(read_stream_slot_response::Result::Success(read)) = response.result else {
+                anyhow::bail!("{response:?}");
+            };
+            anyhow::Ok(read)
+        }
+    };
+    // The `echo` invocation prepares the session after it is created, and only a `WaitReady` read
+    // waits for that preparation.
+    let head = read(&executor, StreamSlotReadAdmission::WaitReady).await?;
+    assert!(head.writable, "the pending session accepts external writes");
+    assert!(
+        archived_oplog_chunks(deps, &context, &source, 1)
+            .await?
+            .is_empty(),
+        "the session is read first while its whole oplog is in the primary oplog"
+    );
+
+    let mut sequence = 0;
+    let mut append = async |executor: &TestWorkerExecutor| -> anyhow::Result<()> {
+        let value = golem_schema::proto::golem::schema::SchemaValue::try_from(SchemaValue::String(
+            format!("change-{sequence}"),
+        ))
+        .map_err(anyhow::Error::msg)?
+        .encode_to_vec();
+        let response = executor
+            .client
+            .clone()
+            .append_to_stream_slot(AppendToStreamSlotRequest {
+                route_scope: "[\"environment\",\"1\",\"route\"]".into(),
+                agent_id: Some(source.agent_id.into()),
+                environment_id: Some(component.environment_id.into()),
+                auth_ctx: Some(AuthCtx::System.into()),
+                session: session.clone(),
+                slot: "input".into(),
+                expected_method: "echo".into(),
+                payload: Some(append_to_stream_slot_request::Payload::Values(
+                    TypedStreamSlotItems {
+                        values: vec![value],
+                    },
+                )),
+                close: false,
+                producer: Some(ExternalStreamProducer {
+                    id: "writer".into(),
+                    epoch: 0,
+                    sequence,
+                }),
+            })
+            .await?
+            .into_inner();
+        let Some(append_to_stream_slot_response::Result::Accepted(_)) = response.result else {
+            anyhow::bail!("{response:?}");
+        };
+        sequence += 1;
+        Ok(())
+    };
+
+    // Append until a commit moves the oplog prefix to the archive and drops it from the primary
+    // oplog, then append once more, so the primary oplog holds the suffix after the archive.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "the oplog of {source} was not archived"
+        );
+        append(&executor).await?;
+        let archived = archived_oplog_chunks(deps, &context, &source, 1)
+            .await?
+            .iter()
+            .map(|(last_index, _)| *last_index)
+            .max();
+        let Some(archived) = archived else {
+            continue;
+        };
+        let last = executor.get_oplog_last_index(&source).await?;
+        let primary = agent_oplog_length(deps, &context, &source).await?;
+        if primary > 0 && archived > 1 && primary == last - archived {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let last = executor.get_oplog_last_index(&source).await?;
+    let public_oplog = executor.get_oplog(&source, OplogIndex::INITIAL).await?;
+    assert_eq!(
+        public_oplog
+            .iter()
+            .map(|entry| u64::from(entry.oplog_index))
+            .collect::<Vec<_>>(),
+        (1..=last).collect::<Vec<_>>(),
+        "the public oplog reads the archive and the primary oplog as one contiguous history"
+    );
+
+    // Load the agent again, as a restart or a shard reassignment does.
+    drop(executor);
+    let executor = start_with_oplog_config(deps, &context, Some(oplog_config())).await?;
+    let head = read(&executor, StreamSlotReadAdmission::Head).await?;
+    assert!(
+        head.writable,
+        "the reloaded session still accepts external writes"
+    );
+    append(&executor).await?;
     Ok(())
 }
 
@@ -1763,7 +2318,7 @@ async fn sliding_expiry_refreshes_are_coalesced(
     let source = executor
         .start_agent(
             &component.id,
-            agent_id!("DurableStreamAgent", "expiry-refresh-coalescing"),
+            agent_key!("DurableStreamAgent", "expiry-refresh-coalescing"),
         )
         .await?;
     let session = Uuid::new_v4().to_string();
@@ -1780,19 +2335,23 @@ async fn sliding_expiry_refreshes_are_coalesced(
         .client
         .clone()
         .create_stream_session(CreateStreamSessionRequest {
+            route_scope: "[\"environment\",\"1\",\"route\"]".into(),
             public_session_id: session.clone(),
             expiry_policy: Some(StreamSessionExpiryPolicy {
                 kind: Some(stream_session_expiry_policy::Kind::TtlSeconds(30)),
             }),
             creation_intent: StreamSessionCreationIntent::ExplicitPut as i32,
             invocation: Some(InvocationStart {
-                agent_id: Some(source.clone().into()),
+                target: Some(crate::agent::id_target(&source)),
+                constructor: None,
+                component_id: None,
                 environment_id: Some(component.environment_id.into()),
                 auth_ctx: Some(AuthCtx::System.into()),
                 component_owner_account_id: Some(component.account_id.into()),
                 idempotency_key: Some(IdempotencyKey::new(session.clone()).into()),
                 method_name: Some("echo".into()),
                 input: Some(input),
+                caller: Some(callers::anonymous().into()),
                 ..Default::default()
             }),
         })
@@ -1802,9 +2361,10 @@ async fn sliding_expiry_refreshes_are_coalesced(
         anyhow::bail!("{created:?}");
     };
     let initial_deadline = created.expiry_deadline_millis.unwrap();
-    let session_key: IdempotencyKey = created.invocation_key.clone().unwrap().into();
+    let session_key: golem_common::model::InvocationId = created.invocation_key.unwrap().into();
     let read = |admission, invocation_key| ReadStreamSlotRequest {
-        agent_id: Some(source.clone().into()),
+        route_scope: "[\"environment\",\"1\",\"route\"]".into(),
+        agent_id: Some(source.agent_id.into()),
         environment_id: Some(component.environment_id.into()),
         auth_ctx: Some(AuthCtx::System.into()),
         session: session.clone(),
@@ -1822,7 +2382,7 @@ async fn sliding_expiry_refreshes_are_coalesced(
         read(StreamSlotReadAdmission::Head as i32, None),
         read(
             StreamSlotReadAdmission::Continuation as i32,
-            created.invocation_key.clone(),
+            created.invocation_key,
         ),
     ] {
         let response = executor
@@ -1875,7 +2435,8 @@ async fn sliding_expiry_refreshes_are_coalesced(
     assert_eq!(suppressed.expiry_deadline_millis, Some(touched_deadline));
 
     let append = AppendToStreamSlotRequest {
-        agent_id: Some(source.clone().into()),
+        route_scope: "[\"environment\",\"1\",\"route\"]".into(),
+        agent_id: Some(source.agent_id.into()),
         environment_id: Some(component.environment_id.into()),
         auth_ctx: Some(AuthCtx::System.into()),
         session,
@@ -1965,20 +2526,24 @@ async fn guest_fork_retries_same_child_after_crash_before_caller_result(
         .component_dep(&context.default_environment_id, host_api_tests)
         .store()
         .await?;
-    let source = agent_id!("GolemHostApi", "fork-crash");
+    let source = agent_key!("GolemHostApi", "fork-crash");
     let source_id = executor.start_agent(&component.id, source.clone()).await?;
     let key = IdempotencyKey::fresh();
+    // The account that starts the forking invocation, also on its retry.
+    let account = callers::account(golem_common::model::account::AccountId::new());
     let mut invocation = tokio::spawn({
         let executor = executor.clone();
         let component = component.clone();
         let source = source.clone();
         let key = key.clone();
+        let account = account.clone();
         async move {
             executor
-                .invoke_and_await_agent_with_key(
+                .invoke_and_await_agent_impl(
                     &component,
                     &source,
-                    &key,
+                    Some(&key),
+                    Some(account),
                     "self_fork_result",
                     data_value!(),
                 )
@@ -1990,16 +2555,22 @@ async fn guest_fork_retries_same_child_after_crash_before_caller_result(
         result = &mut invocation => anyhow::bail!("fork returned before checkpoint: {result:?}"),
     }
     let (cursor, before) = executor
-        .get_workers_metadata(&component.id, None, ScanCursor::default(), 100, true)
+        .get_workers_metadata(
+            &component.environment_id,
+            &AgentTypeName("GolemHostApi".to_string()),
+            None,
+            ScanCursor::default(),
+            100,
+            true,
+        )
         .await?;
     assert!(cursor.is_none());
     assert_eq!(before.len(), 2);
     let child = before
         .iter()
-        .find(|agent| agent.agent_id != source_id)
+        .find(|agent| agent.agent_id != source_id.agent_id)
         .unwrap()
-        .agent_id
-        .clone();
+        .agent_id;
     executor.shutdown_and_wait_for_invocation_loops().await?;
     invocation.abort();
     let _ = invocation.await;
@@ -2007,10 +2578,11 @@ async fn guest_fork_retries_same_child_after_crash_before_caller_result(
 
     let executor = start_with_local_resume(deps, &context, false).await?;
     let result = executor
-        .invoke_and_await_agent_with_key(
+        .invoke_and_await_agent_impl(
             &component,
             &source,
-            &key,
+            Some(&key),
+            Some(account.clone()),
             "self_fork_result",
             data_value!(),
         )
@@ -2018,18 +2590,64 @@ async fn guest_fork_retries_same_child_after_crash_before_caller_result(
         .into_typed::<Result<String, String>>()?;
     assert_eq!(result, Ok("original".to_string()));
     let (cursor, after) = executor
-        .get_workers_metadata(&component.id, None, ScanCursor::default(), 100, true)
+        .get_workers_metadata(
+            &component.environment_id,
+            &AgentTypeName("GolemHostApi".to_string()),
+            None,
+            ScanCursor::default(),
+            100,
+            true,
+        )
         .await?;
     assert!(cursor.is_none());
     assert_eq!(after.len(), 2, "recovery must not create a second child");
     assert!(after.iter().any(|agent| agent.agent_id == child));
+    let child_requests = executor
+        .stored_oplog(&child)
+        .await
+        .into_iter()
+        .filter_map(|entry| match entry {
+            golem_common::model::oplog::OplogEntry::Create { parameters, .. } => {
+                Some(parameters.create_request)
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(child_requests.len(), 1);
+    assert_eq!(
+        child_requests[0].kind,
+        golem_common::model::oplog::CreateRequestKind::Fork
+    );
+    assert_eq!(child_requests[0].idempotency_key, None);
+    let source_fingerprint = executor.get_worker_metadata(&source_id).await?.fingerprint;
+    assert_eq!(
+        child_requests[0].caller,
+        golem_common::model::caller::Caller {
+            immediate: callers::agent_in(
+                source_id.agent_id,
+                source.agent_type.clone(),
+                source_fingerprint,
+                source_id.environment_id
+            )
+            .immediate,
+            ..account
+        },
+        "the child records the account that started the fork and the forking agent"
+    );
     let result = executor
         .invoke_and_await_agent(&component, &source, "self_fork_result", data_value!())
         .await?
         .into_typed::<Result<String, String>>()?;
     assert_eq!(result, Ok("original".to_string()));
     let (_, fresh) = executor
-        .get_workers_metadata(&component.id, None, ScanCursor::default(), 100, true)
+        .get_workers_metadata(
+            &component.environment_id,
+            &AgentTypeName("GolemHostApi".to_string()),
+            None,
+            ScanCursor::default(),
+            100,
+            true,
+        )
         .await?;
     assert_eq!(
         fresh.len(),
@@ -2041,7 +2659,99 @@ async fn guest_fork_retries_same_child_after_crash_before_caller_result(
 
 #[test]
 #[timeout("120s")]
-async fn guest_fork_same_key_on_phantom_siblings_creates_distinct_children(
+async fn fork_agent_records_the_account_and_the_forking_agent(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start_with_resume_checkpoint_and_fork_owner(
+        deps,
+        &context,
+        false,
+        None,
+        TestExecutorOverrides::default(),
+        Some(context.account_id),
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, host_api_tests)
+        .store()
+        .await?;
+    let source = agent_key!("GolemHostApi", "fork-agent-source");
+    let source_id = executor.start_agent(&component.id, source.clone()).await?;
+    let cut = executor.stored_oplog(&source_id.agent_id).await.len() as u64;
+    // The account calls the guest function that calls `fork-agent` on the source agent.
+    let account = callers::account(golem_common::model::account::AccountId::new());
+    let result = executor
+        .invoke_and_await_agent_impl(
+            &component,
+            &source,
+            None,
+            Some(account.clone()),
+            "fork_agent_result",
+            data_value!(source_id.agent_id, cut),
+        )
+        .await?
+        .into_typed::<Result<(), String>>()?;
+    assert_eq!(result, Ok(()));
+
+    // The fork gets a new agent ID, so the child is the other agent of the type.
+    let (cursor, agents) = executor
+        .get_workers_metadata(
+            &component.environment_id,
+            &AgentTypeName("GolemHostApi".to_string()),
+            None,
+            ScanCursor::default(),
+            100,
+            true,
+        )
+        .await?;
+    assert!(cursor.is_none());
+    assert_eq!(agents.len(), 2);
+    let child = agents
+        .iter()
+        .find(|agent| agent.agent_id != source_id.agent_id)
+        .unwrap()
+        .agent_id;
+    let child_requests = executor
+        .stored_oplog(&child)
+        .await
+        .into_iter()
+        .filter_map(|entry| match entry {
+            golem_common::model::oplog::OplogEntry::Create { parameters, .. } => {
+                Some(parameters.create_request)
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(child_requests.len(), 1);
+    assert_eq!(
+        child_requests[0].kind,
+        golem_common::model::oplog::CreateRequestKind::Fork
+    );
+    let source_fingerprint = executor.get_worker_metadata(&source_id).await?.fingerprint;
+    assert_eq!(
+        child_requests[0].caller,
+        golem_common::model::caller::Caller {
+            immediate: callers::agent_in(
+                source_id.agent_id,
+                source.agent_type.clone(),
+                source_fingerprint,
+                source_id.environment_id
+            )
+            .immediate,
+            ..account
+        },
+        "the forked agent records the account as original caller and the forking agent as immediate"
+    );
+    Ok(())
+}
+
+#[test]
+#[timeout("120s")]
+async fn guest_fork_same_key_on_unkeyed_siblings_creates_distinct_children(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
@@ -2054,23 +2764,34 @@ async fn guest_fork_same_key_on_phantom_siblings_creates_distinct_children(
         .store()
         .await?;
     let key = IdempotencyKey::new("same-key-for-two-independent-agents".into());
-    for phantom in [uuid::Uuid::from_u128(41), uuid::Uuid::from_u128(42)] {
-        let source = golem_common::phantom_agent_id!("GolemHostApi", phantom, "siblings");
-        executor.start_agent(&component.id, source.clone()).await?;
-        let result = executor
-            .invoke_and_await_agent_with_key(
-                &component,
-                &source,
-                &key,
-                "self_fork_result",
-                data_value!(),
-            )
-            .await?
-            .into_typed::<Result<String, String>>()?;
+    for _ in 0..2 {
+        let source = crate::agent::create_unkeyed_agent(
+            &executor,
+            &component,
+            &agent_key!("GolemHostApi", "siblings"),
+        )
+        .await?;
+        let result = crate::agent::invoke_and_await_agent_by_id(
+            &executor,
+            &component,
+            &source,
+            Some(&key),
+            "self_fork_result",
+            data_value!(),
+        )
+        .await?
+        .into_typed::<Result<String, String>>()?;
         assert_eq!(result, Ok("original".to_string()));
     }
     let (cursor, agents) = executor
-        .get_workers_metadata(&component.id, None, ScanCursor::default(), 100, true)
+        .get_workers_metadata(
+            &component.environment_id,
+            &AgentTypeName("GolemHostApi".to_string()),
+            None,
+            ScanCursor::default(),
+            100,
+            true,
+        )
         .await?;
     assert!(cursor.is_none());
     assert_eq!(agents.len(), 4);
@@ -2124,18 +2845,10 @@ async fn a_rejected_export_fork_copies_no_snapshot_and_two_attempts_of_one_expor
     let source = executor
         .start_agent(
             &component.id,
-            agent_id!("DurableStreamAgent", "export-fork-snapshots"),
+            agent_key!("DurableStreamAgent", "export-fork-snapshots"),
         )
         .await?;
-    let target = AgentId::from_agent_id(
-        component.id,
-        &golem_common::phantom_agent_id!(
-            "DurableStreamAgent",
-            Uuid::new_v4(),
-            "export-fork-snapshots"
-        ),
-    )
-    .map_err(anyhow::Error::msg)?;
+    let target = fresh_fork_target(&source).agent_id;
     let session = Uuid::new_v4().to_string();
     let input = schema_value_to_proto_with_streams(
         SchemaValue::Record {
@@ -2150,19 +2863,23 @@ async fn a_rejected_export_fork_copies_no_snapshot_and_two_attempts_of_one_expor
         .client
         .clone()
         .create_stream_session(CreateStreamSessionRequest {
+            route_scope: "[\"environment\",\"1\",\"route\"]".into(),
             public_session_id: session.clone(),
             expiry_policy: Some(StreamSessionExpiryPolicy {
                 kind: Some(stream_session_expiry_policy::Kind::TtlSeconds(3_600)),
             }),
             creation_intent: StreamSessionCreationIntent::ExplicitPut as i32,
             invocation: Some(InvocationStart {
-                agent_id: Some(source.clone().into()),
+                target: Some(crate::agent::id_target(&source)),
+                constructor: None,
+                component_id: None,
                 environment_id: Some(component.environment_id.into()),
                 auth_ctx: Some(AuthCtx::System.into()),
                 component_owner_account_id: Some(component.account_id.into()),
                 idempotency_key: Some(IdempotencyKey::new(session.clone()).into()),
                 method_name: Some("echo".into()),
                 input: Some(input),
+                caller: Some(callers::anonymous().into()),
                 ..Default::default()
             }),
         })
@@ -2172,8 +2889,9 @@ async fn a_rejected_export_fork_copies_no_snapshot_and_two_attempts_of_one_expor
         anyhow::bail!("{created:?}");
     };
     let request = ForkStreamSlotRequest {
-        source_agent_id: Some(source.clone().into()),
-        target_agent_id: Some(target.clone().into()),
+        route_scope: "[\"environment\",\"1\",\"route\"]".into(),
+        source_agent_id: Some(source.agent_id.into()),
+        target_agent_id: Some(target.into()),
         environment_id: Some(component.environment_id.into()),
         auth_ctx: Some(AuthCtx::System.into()),
         session: session.clone(),
@@ -2184,6 +2902,7 @@ async fn a_rejected_export_fork_copies_no_snapshot_and_two_attempts_of_one_expor
         max_forks_per_session: 1,
         max_forks_per_second: 100,
         max_copied_bytes: 64 * 1024 * 1024,
+        caller: Some(callers::anonymous().into()),
         ..Default::default()
     };
     let mut too_large = request.clone();
@@ -2239,4 +2958,364 @@ async fn a_rejected_export_fork_copies_no_snapshot_and_two_attempts_of_one_expor
     Ok(())
     })
     .await
+}
+
+/// A fork of a keyed agent gets its own ID and no key: its metadata names no key, an upsert of the
+/// source's key reaches the source and never the fork, and the two count apart from the fork.
+#[test]
+#[timeout("120s")]
+async fn a_fork_of_a_keyed_agent_has_no_key_and_an_upsert_of_the_key_never_selects_it(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start_with_local_resume(deps, &context, false).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_counters)
+        .store()
+        .await?;
+    let key = agent_key!("Counter", "fork-source");
+    let source = executor.start_agent(&component.id, key.clone()).await?;
+    assert_eq!(
+        executor
+            .invoke_and_await_agent(&component, &key, "increment", data_value!())
+            .await?
+            .into_typed::<u32>()?,
+        1
+    );
+
+    let cutoff = executor.oplog_max_index(&source).await?;
+    let fork = executor.fork_worker(&source, cutoff).await?;
+    assert_ne!(fork, source);
+    assert_eq!(fork.agent_id.type_tag(), source.agent_id.type_tag());
+    let source_metadata = executor.get_worker_metadata(&source).await?;
+    let fork_metadata = executor.get_worker_metadata(&fork).await?;
+    assert!(source_metadata.canonical_key.is_some());
+    assert_eq!(fork_metadata.canonical_key, None);
+    assert_eq!(source_metadata.origin, AgentOrigin::Keyed);
+    assert_eq!(fork_metadata.origin, AgentOrigin::Forked);
+    let unkeyed = executor
+        .create_unkeyed_agent(&component.id, None, key.clone(), HashMap::new())
+        .await?;
+    assert_eq!(
+        executor.get_worker_metadata(&unkeyed).await?.origin,
+        AgentOrigin::Created
+    );
+    assert_ne!(
+        executor.agent_fingerprint(&fork.agent_id).await?,
+        executor.agent_fingerprint(&source.agent_id).await?
+    );
+
+    // The source counts 2 and 3 by key; the fork, which copied the count 1, counts 2 by ID.
+    assert_eq!(
+        executor.start_agent(&component.id, key.clone()).await?,
+        source
+    );
+    for expected in [2, 3] {
+        assert_eq!(
+            executor
+                .invoke_and_await_agent(&component, &key, "increment", data_value!())
+                .await?
+                .into_typed::<u32>()?,
+            expected
+        );
+    }
+    assert_eq!(
+        crate::agent::invoke_and_await_agent_by_id(
+            &executor,
+            &component,
+            &fork,
+            None,
+            "increment",
+            data_value!(),
+        )
+        .await?
+        .into_typed::<u32>()?,
+        2
+    );
+    assert_eq!(executor.start_agent(&component.id, key).await?, source);
+    Ok(())
+}
+
+fn expiring_session_request(
+    component: &golem_common::model::component::ComponentDto,
+    agent: &OwnedAgentId,
+    session: &str,
+    ttl_seconds: u64,
+) -> anyhow::Result<CreateStreamSessionRequest> {
+    use golem_api_grpc::proto::golem::worker::InvocationStart;
+    use golem_api_grpc::proto::golem::workerexecutor::v1::{
+        StreamSessionExpiryPolicy, stream_session_expiry_policy,
+    };
+    use golem_common::schema::{schema_value_to_proto_with_streams, stream::SchemaValueStream};
+    let input = schema_value_to_proto_with_streams(
+        SchemaValue::Record {
+            fields: vec![SchemaValue::Stream(SchemaValueStream::from_host_endpoint(
+                0u64,
+            ))],
+        },
+        |stream| stream.take_host_endpoint::<u64>(),
+    )
+    .map_err(anyhow::Error::msg)?;
+    Ok(CreateStreamSessionRequest {
+        route_scope: "[\"environment\",\"1\",\"route\"]".into(),
+        public_session_id: session.to_owned(),
+        expiry_policy: Some(StreamSessionExpiryPolicy {
+            kind: Some(stream_session_expiry_policy::Kind::TtlSeconds(ttl_seconds)),
+        }),
+        creation_intent: StreamSessionCreationIntent::ExplicitPut as i32,
+        invocation: Some(InvocationStart {
+            target: Some(crate::agent::id_target(agent)),
+            constructor: None,
+            component_id: None,
+            environment_id: Some(component.environment_id.into()),
+            auth_ctx: Some(AuthCtx::System.into()),
+            component_owner_account_id: Some(component.account_id.into()),
+            idempotency_key: Some(IdempotencyKey::new(session.to_owned()).into()),
+            method_name: Some("echo".into()),
+            input: Some(input),
+            caller: Some(callers::anonymous().into()),
+            ..Default::default()
+        }),
+    })
+}
+
+async fn wait_session_ready(
+    executor: &TestWorkerExecutor,
+    component: &golem_common::model::component::ComponentDto,
+    agent: AgentId,
+    session: &str,
+) -> anyhow::Result<()> {
+    use golem_api_grpc::proto::golem::workerexecutor::v1::{
+        ReadStreamSlotRequest, StreamSlotReadAdmission, read_stream_slot_response,
+    };
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        executor
+            .client
+            .clone()
+            .read_stream_slot(ReadStreamSlotRequest {
+                route_scope: "[\"environment\",\"1\",\"route\"]".into(),
+                agent_id: Some(agent.into()),
+                environment_id: Some(component.environment_id.into()),
+                auth_ctx: Some(AuthCtx::System.into()),
+                session: session.to_owned(),
+                slot: "input".into(),
+                expected_method: "echo".into(),
+                admission: StreamSlotReadAdmission::WaitReady as i32,
+                ..Default::default()
+            }),
+    )
+    .await??
+    .into_inner()
+    .message()
+    .await?
+    .unwrap();
+    let Some(read_stream_slot_response::Result::Success(ready)) = response.result else {
+        anyhow::bail!("{response:?}");
+    };
+    assert!(!ready.queued);
+    Ok(())
+}
+
+async fn stream_session_records(
+    executor: &TestWorkerExecutor,
+    agent: &OwnedAgentId,
+) -> anyhow::Result<Vec<StreamSessionRecord>> {
+    Ok(executor
+        .get_oplog(agent, OplogIndex::INITIAL)
+        .await?
+        .iter()
+        .filter_map(|entry| {
+            let PublicOplogEntry::StreamSession(session) = &entry.entry else {
+                return None;
+            };
+            StreamSessionRecord::from_value(session.record.value()).ok()
+        })
+        .collect())
+}
+
+async fn wait_session_expired(
+    executor: &TestWorkerExecutor,
+    agent: &OwnedAgentId,
+    key: golem_common::model::InvocationId,
+) -> anyhow::Result<()> {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            if stream_session_records(executor, agent).await?.iter().any(|record| {
+                matches!(record, StreamSessionRecord::Expired(record) if record.session_key == key)
+            }) {
+                return anyhow::Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("the expiry was not committed"))?
+}
+
+/// The expiry of a public session whose invocation already started cancels the session's
+/// streams.
+#[test]
+#[timeout("120s")]
+async fn expiry_after_start_cancels_session_streams(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] component: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    use golem_api_grpc::proto::golem::workerexecutor::v1::create_stream_session_response;
+    let context = TestContext::new(last_unique_id);
+    let executor = start_with_local_resume(deps, &context, true).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, component)
+        .store()
+        .await?;
+    let agent = executor
+        .start_agent(
+            &component.id,
+            agent_key!("DurableStreamAgent", "expiry-after-start"),
+        )
+        .await?;
+    let session = uuid::Uuid::new_v4().to_string();
+    let created = executor
+        .client
+        .clone()
+        .create_stream_session(expiring_session_request(&component, &agent, &session, 3)?)
+        .await?
+        .into_inner();
+    let Some(create_stream_session_response::Result::Success(created)) = created.result else {
+        anyhow::bail!("{created:?}");
+    };
+    let key: golem_common::model::InvocationId = created.invocation_key.unwrap().into();
+    wait_session_ready(&executor, &component, agent.agent_id, &session).await?;
+    wait_session_expired(&executor, &agent, key).await?;
+    let records = stream_session_records(&executor, &agent).await?;
+    assert!(records.iter().any(|record| {
+        matches!(record, StreamSessionRecord::Prepared(record) if record.session_key == key)
+    }));
+    assert!(
+        records.iter().any(|record| {
+            matches!(record, StreamSessionRecord::ConsumerCancelIntent(record)
+                if record.consumer_invocation == key)
+        }),
+        "the expiry of a started session did not cancel its input stream"
+    );
+    Ok(())
+}
+
+/// A session that expires while its invocation is queued never starts: once the agent is free,
+/// it cancels the pending invocation.
+#[test]
+#[timeout("120s")]
+async fn expired_queued_session_is_cancelled_without_starting(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] component: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    use golem_api_grpc::proto::golem::workerexecutor::v1::{
+        AppendToStreamSlotRequest, append_to_stream_slot_response, create_stream_session_response,
+    };
+    use golem_common::model::oplog::PublicAgentInvocation;
+    let context = TestContext::new(last_unique_id);
+    let executor = start_with_local_resume(deps, &context, true).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, component)
+        .store()
+        .await?;
+    let agent = executor
+        .start_agent(
+            &component.id,
+            agent_key!("DurableStreamAgent", "expiry-while-queued"),
+        )
+        .await?;
+    let busy = uuid::Uuid::new_v4().to_string();
+    let created = executor
+        .client
+        .clone()
+        .create_stream_session(expiring_session_request(&component, &agent, &busy, 3_600)?)
+        .await?
+        .into_inner();
+    let Some(create_stream_session_response::Result::Success(busy_created)) = created.result else {
+        anyhow::bail!("{created:?}");
+    };
+    let busy_key: golem_common::model::InvocationId = busy_created.invocation_key.unwrap().into();
+    wait_session_ready(&executor, &component, agent.agent_id, &busy).await?;
+    let queued = uuid::Uuid::new_v4().to_string();
+    let created = executor
+        .client
+        .clone()
+        .create_stream_session(expiring_session_request(&component, &agent, &queued, 0)?)
+        .await?
+        .into_inner();
+    let Some(create_stream_session_response::Result::Success(queued_created)) = created.result
+    else {
+        anyhow::bail!("{created:?}");
+    };
+    let queued_key: golem_common::model::InvocationId =
+        queued_created.invocation_key.unwrap().into();
+    wait_session_expired(&executor, &agent, queued_key).await?;
+    // Close the input of the busy session, so its `echo` ends and the agent is free.
+    let closed = executor
+        .client
+        .clone()
+        .append_to_stream_slot(AppendToStreamSlotRequest {
+            route_scope: "[\"environment\",\"1\",\"route\"]".into(),
+            agent_id: Some(agent.agent_id.into()),
+            environment_id: Some(component.environment_id.into()),
+            auth_ctx: Some(AuthCtx::System.into()),
+            session: busy.clone(),
+            slot: "input".into(),
+            expected_method: "echo".into(),
+            payload: None,
+            close: true,
+            producer: None,
+        })
+        .await?
+        .into_inner();
+    assert!(
+        matches!(
+            closed.result,
+            Some(append_to_stream_slot_response::Result::Accepted(_))
+        ),
+        "{closed:?}"
+    );
+    let started = |entry: &PublicOplogEntry, key: golem_common::model::InvocationId| {
+        matches!(entry, PublicOplogEntry::AgentInvocationStarted(started)
+            if matches!(&started.invocation,
+                PublicAgentInvocation::AgentMethodInvocation(method) if method.invocation_id == key))
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let oplog = executor.get_oplog(&agent, OplogIndex::INITIAL).await?;
+            let busy_finished = oplog
+                .iter()
+                .any(|entry| matches!(&entry.entry, PublicOplogEntry::AgentInvocationFinished(_)));
+            let queued_resolved = oplog.iter().any(|entry| {
+                started(&entry.entry, queued_key)
+                    || matches!(&entry.entry, PublicOplogEntry::CancelPendingInvocation(cancel)
+                        if cancel.invocation_id == queued_key)
+            });
+            if busy_finished && queued_resolved {
+                return anyhow::Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("the agent did not resolve the queued session"))??;
+    let oplog = executor.get_oplog(&agent, OplogIndex::INITIAL).await?;
+    assert!(oplog.iter().any(|entry| started(&entry.entry, busy_key)));
+    assert!(
+        !oplog.iter().any(|entry| started(&entry.entry, queued_key)),
+        "the invocation of an expired queued session started"
+    );
+    assert!(oplog.iter().any(|entry| {
+        matches!(&entry.entry, PublicOplogEntry::CancelPendingInvocation(cancel)
+            if cancel.invocation_id == queued_key)
+    }));
+    Ok(())
 }

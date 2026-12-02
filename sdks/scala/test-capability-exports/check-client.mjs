@@ -12,9 +12,7 @@ globalThis.__capabilityToolInvoke = (name, path, input, stdin, stdout, stderr) =
   assert.equal(stdin, undefined);
   assert.equal(stdout, undefined);
   assert.equal(stderr, undefined);
-  return provider.golemTool010Guest.invoke(name, path, input, stdin, stdout, stderr, {
-    tag: "anonymous",
-  });
+  return provider.golemTool010Guest.invoke(name, path, input, stdin, stdout, stderr);
 };
 register("./host-module-hooks.mjs", import.meta.url, {
   data: {
@@ -35,7 +33,7 @@ register("./host-module-hooks.mjs", import.meta.url, {
 });
 const ambient = await import("golem:agent/host@2.0.0");
 assert.throws(
-  () => ambient.parseAgentId(),
+  () => ambient.getSelfMetadata(),
   /Unexpected host call: golem:agent\/host@2\.0\.0/,
 );
 const { linked: client, source } = await loadFixture(clientPath);

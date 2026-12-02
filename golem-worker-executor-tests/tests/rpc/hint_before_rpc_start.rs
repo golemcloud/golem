@@ -1,11 +1,9 @@
 use super::*;
-use golem_common::model::agent::{
-    AgentConfigEntryDto, AgentTarget, InvocationFreshnessDisposition,
-};
+use golem_common::model::agent::{AgentConfigEntryDto, InvocationFreshnessDisposition};
 use golem_common::model::card::ScopeCard;
-use golem_common::model::environment::EnvironmentId;
 use golem_common::model::invocation_context::InvocationContextStack;
 use golem_worker_executor::services::rpc::{Rpc, RpcDemand};
+use golem_worker_executor::worker::target::ResolvedTarget;
 use pretty_assertions::assert_eq;
 use std::sync::atomic::AtomicBool;
 use test_r::test;
@@ -45,16 +43,48 @@ impl DispatchThenHangRpc {
 
 #[async_trait]
 impl Rpc for DispatchThenHangRpc {
-    async fn cancel_scheduled_invocation(
+    async fn invocation_handle(
         &self,
-        target: &OwnedAgentId,
-        key: IdempotencyKey,
-        receipt: golem_common::model::ScheduleId,
-        owner: &AgentId,
+        invocation_id: &golem_common::model::OwnedInvocationId,
+        caller: &golem_common::model::caller::Caller,
+        operation: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation,
         auth: &AuthCtx,
-    ) -> Result<bool, RpcError> {
+    ) -> Result<
+        golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleSuccess,
+        golem_service_base::error::worker_executor::WorkerExecutorError,
+    > {
         self.inner
-            .cancel_scheduled_invocation(target, key, receipt, owner, auth)
+            .invocation_handle(invocation_id, caller, operation, auth)
+            .await
+    }
+
+    async fn create_and_initialize(
+        &self,
+        target: ResolvedTarget,
+        exclusive: bool,
+        self_created_by: AccountId,
+        self_agent_id: &AgentId,
+        self_env: &[(String, String)],
+        self_stack: InvocationContextStack,
+        caller: &Caller,
+        config: Vec<AgentConfigEntryDto>,
+        auth_ctx: &AuthCtx,
+        idempotency_key: IdempotencyKey,
+    ) -> Result<Box<dyn RpcDemand>, golem_service_base::error::worker_executor::WorkerExecutorError>
+    {
+        self.inner
+            .create_and_initialize(
+                target,
+                exclusive,
+                self_created_by,
+                self_agent_id,
+                self_env,
+                self_stack,
+                caller,
+                config,
+                auth_ctx,
+                idempotency_key,
+            )
             .await
     }
 
@@ -62,16 +92,20 @@ impl Rpc for DispatchThenHangRpc {
         &self,
         owned_agent_id: &OwnedAgentId,
         expected_fingerprint: golem_common::model::AgentFingerprint,
+        request_key: golem_common::model::InvocationRequestKey,
         invocation: golem_common::model::AgentInvocation,
-        scheduled_at: chrono::DateTime<chrono::Utc>,
+        scheduled_at: jiff::Timestamp,
+        self_agent_id: &golem_common::model::AgentId,
         auth_ctx: &AuthCtx,
-    ) -> Result<golem_common::model::ScheduleId, RpcError> {
+    ) -> Result<(), RpcError> {
         self.inner
             .schedule_invocation(
                 owned_agent_id,
                 expected_fingerprint,
+                request_key,
                 invocation,
                 scheduled_at,
+                self_agent_id,
                 auth_ctx,
             )
             .await
@@ -79,13 +113,14 @@ impl Rpc for DispatchThenHangRpc {
 
     async fn create_demand(
         &self,
-        agent: AgentTarget,
-        environment_id: EnvironmentId,
+        agent: ResolvedTarget,
         method: &str,
+        invocation: Option<golem_api_grpc::proto::golem::worker::InvocationStart>,
         created_by: AccountId,
         caller: &AgentId,
         env: &[(String, String)],
         stack: InvocationContextStack,
+        callee_caller: &Caller,
         config: Vec<AgentConfigEntryDto>,
         auth: &AuthCtx,
         key: Option<IdempotencyKey>,
@@ -94,12 +129,13 @@ impl Rpc for DispatchThenHangRpc {
         self.inner
             .create_demand(
                 agent,
-                environment_id,
                 method,
+                invocation,
                 created_by,
                 caller,
                 env,
                 stack,
+                callee_caller,
                 config,
                 auth,
                 key,
@@ -110,16 +146,17 @@ impl Rpc for DispatchThenHangRpc {
 
     async fn invoke_and_await(
         &self,
-        agent: AgentTarget,
-        environment_id: EnvironmentId,
+        agent: ResolvedTarget,
         key: Option<IdempotencyKey>,
         freshness: InvocationFreshnessDisposition,
+        expected_callee_fingerprint: Option<golem_common::model::AgentFingerprint>,
         method: String,
         input: SchemaValue,
         created_by: AccountId,
         caller: &AgentId,
         env: &[(String, String)],
         stack: InvocationContextStack,
+        callee_caller: &Caller,
         config: Vec<AgentConfigEntryDto>,
         auth: &AuthCtx,
         card: Option<ScopeCard>,
@@ -129,15 +166,16 @@ impl Rpc for DispatchThenHangRpc {
             .inner
             .invoke_and_await(
                 agent,
-                environment_id,
                 key,
                 freshness,
+                expected_callee_fingerprint,
                 method,
                 input,
                 created_by,
                 caller,
                 env,
                 stack,
+                callee_caller,
                 config,
                 auth,
                 card,
@@ -151,16 +189,17 @@ impl Rpc for DispatchThenHangRpc {
 
     async fn invoke(
         &self,
-        agent: AgentTarget,
-        environment_id: EnvironmentId,
+        agent: ResolvedTarget,
         key: Option<IdempotencyKey>,
         freshness: InvocationFreshnessDisposition,
+        expected_callee_fingerprint: Option<golem_common::model::AgentFingerprint>,
         method: String,
         input: SchemaValue,
         created_by: AccountId,
         caller: &AgentId,
         env: &[(String, String)],
         stack: InvocationContextStack,
+        callee_caller: &Caller,
         config: Vec<AgentConfigEntryDto>,
         auth: &AuthCtx,
     ) -> Result<(), RpcError> {
@@ -169,15 +208,16 @@ impl Rpc for DispatchThenHangRpc {
             .inner
             .invoke(
                 agent,
-                environment_id,
                 key,
                 freshness,
+                expected_callee_fingerprint,
                 method,
                 input,
                 created_by,
                 caller,
                 env,
                 stack,
+                callee_caller,
                 config,
                 auth,
             )
@@ -191,7 +231,7 @@ impl Rpc for DispatchThenHangRpc {
 
 #[test]
 #[timeout("3m")]
-async fn sync_rpc_repair_after_stdout_hint_executes_target_once(
+async fn awaited_rpc_repair_after_stdout_hint_executes_target_once(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_rpc_rust")] fixture: &PrecompiledComponent,
@@ -209,7 +249,7 @@ async fn sync_rpc_repair_after_stdout_hint_executes_target_once(
 
 #[test]
 #[timeout("3m")]
-async fn fire_and_forget_rpc_repair_after_stdout_hint_executes_target_once(
+async fn triggered_rpc_repair_after_stdout_hint_executes_target_once(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_rpc_rust")] fixture: &PrecompiledComponent,
@@ -219,8 +259,8 @@ async fn fire_and_forget_rpc_repair_after_stdout_hint_executes_target_once(
         last_unique_id,
         deps,
         fixture,
-        "invoke",
-        "golem::rpc::wasm-rpc::invoke",
+        "trigger",
+        "golem::rpc::wasm-rpc::trigger",
     )
     .await
 }
@@ -260,8 +300,8 @@ async fn repair_after_stdout_hint_executes_target_once(
         .store()
         .await?;
     let target_name = format!("hint-before-{mode}-target");
-    let caller_id = agent_id!("CancelTester", format!("hint-before-{mode}-caller"));
-    let target_id = agent_id!("RpcCounter", target_name.clone());
+    let caller_id = agent_key!("CancelTester", format!("hint-before-{mode}-caller"));
+    let target_id = agent_key!("RpcCounter", target_name.clone());
     let caller = executor
         .start_agent(&component.id, caller_id.clone())
         .await?;
@@ -272,7 +312,7 @@ async fn repair_after_stdout_hint_executes_target_once(
     // A durable target is dispatched without committing the caller's `Start` first; the gate
     // commits the hint and the `Start` so that recovery finds the call incomplete.
     let mut gate = executor
-        .gate_next_rpc_commit(&caller, RpcCheckpoint::Start)
+        .gate_next_rpc_commit(&caller.agent_id, RpcCheckpoint::Start)
         .await;
     let invocation = {
         let executor = executor.clone();
@@ -297,7 +337,7 @@ async fn repair_after_stdout_hint_executes_target_once(
     // while the gate is re-armed, so the next gated `Start` is the increment.
     tokio::time::timeout(Duration::from_secs(30), gate.committed()).await?;
     let mut increment_gate = executor
-        .gate_next_rpc_commit(&caller, RpcCheckpoint::Start)
+        .gate_next_rpc_commit(&caller.agent_id, RpcCheckpoint::Start)
         .await;
     drop(gate);
     tokio::time::timeout(Duration::from_secs(30), increment_gate.committed()).await?;
@@ -363,7 +403,7 @@ async fn repair_after_stdout_hint_executes_target_once(
                 PublicAgentInvocation::AgentMethodInvocation(method)
                     if method.method_name == "inc_by" =>
                 {
-                    Some((entry.oplog_index, method.idempotency_key.clone()))
+                    Some((entry.oplog_index, method.invocation_id))
                 }
                 _ => None,
             },
@@ -371,19 +411,37 @@ async fn repair_after_stdout_hint_executes_target_once(
         })
         .collect();
     let attempts = attempts.lock().unwrap().clone();
+    let caller_key = executor
+        .external_invocation_key(&caller.agent_id, &key, "inc_after_stdout")
+        .await?;
+    let target_live_key = match &live_key {
+        Some(live_key) => Some(
+            executor
+                .finalized_invocation_key(
+                    &target.agent_id,
+                    &InvocationRequestKey::Internal(live_key.clone()),
+                    "inc_by",
+                )
+                .await?,
+        ),
+        None => None,
+    };
     eprintln!(
         "mode {mode}: hint at {hint}, Start at {start}, End at {ends:?}; attempt keys {attempts:?}; \
          keys derived from the hint index {:?} and from the index before it {:?}; \
          target inc_by AgentInvocationStarted (index, key) {increments:?}; counter {count}; \
          recovered caller result {recovered:?}",
-        IdempotencyKey::derived(&key, hint),
-        IdempotencyKey::derived(&key, hint.previous()),
+        IdempotencyKey::derived(&IdempotencyKey::new(caller_key.to_string()), hint),
+        IdempotencyKey::derived(
+            &IdempotencyKey::new(caller_key.to_string()),
+            hint.previous()
+        ),
     );
 
     recovered?;
     let increments_for_attempt_key = increments
         .iter()
-        .filter(|(_, key)| Some(key) == live_key.as_ref())
+        .filter(|(_, key)| Some(key) == target_live_key.as_ref())
         .count();
     assert_eq!(
         (increments_for_attempt_key, increments.len(), count),

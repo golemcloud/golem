@@ -1,10 +1,15 @@
 use super::*;
 use crate::durable_host::tool::operation::OwnerToolOperation;
+use crate::services::oplog::{OplogReadError, OplogReadSource, UnreadableOplog};
+use golem_common::model::AgentId;
 use golem_common::model::oplog::payload::types::SerializableToolAdmissionRefusal;
 
 pub(super) type AdmissionRefusal = (OwnerToolOperation, String);
 
+/// Whether `claim` is the claim of the recorded admission refusal of `admission`. A recorded claim
+/// that does not decode is a read error of `owner` at the terminal that holds the refusal.
 pub(super) fn matching_admission_refusal(
+    owner: &AgentId,
     admission: Option<&AdmissionRefusal>,
     claim: &StartClaim,
 ) -> Result<Option<(SerializableToolAdmissionRefusal, OplogIndex)>, WorkerExecutorError> {
@@ -20,11 +25,17 @@ pub(super) fn matching_admission_refusal(
             claim: encoded,
         } => {
             function == initiating_function
-                && desert_rust::deserialize::<StartClaim>(encoded).map_err(|error| {
-                    WorkerExecutorError::runtime(format!(
-                        "invalid recorded admission claim: {error}"
+                && desert_rust::deserialize::<StartClaim>(encoded).map_err(|_| {
+                    WorkerExecutorError::from(UnreadableOplog::new(
+                        owner,
+                        OplogReadError::corruption(
+                            OplogReadSource::Other("tool admission refusal"),
+                            format!(
+                                "failed to decode the recorded admission claim at oplog index {terminal_index}"
+                            ),
+                        ),
                     ))
-                })? == *claim
+                })? == claim.clone().with_abandoned_host_internal_calls(false)
         }
         SerializableToolAdmissionRefusal::AtRecordedOplogEntry { .. }
         | SerializableToolAdmissionRefusal::BeforePositional { .. }
@@ -74,6 +85,10 @@ pub(crate) struct StartClaim {
     /// `Cancelled` without a partial result, the guest never observed the call, and the records
     /// of those host-internal calls are drained instead of claimed.
     host_internal_calls: bool,
+    /// Replay policy, not recorded admission identity: a completed tool abandoned this
+    /// guest call at return, so its host-internal records need no reconstruction.
+    #[transient(false)]
+    abandon_incomplete_host_internal_calls: bool,
 }
 
 impl StartClaim {
@@ -92,6 +107,7 @@ impl StartClaim {
             invocation_id: None,
             custom_invocation: false,
             host_internal_calls: false,
+            abandon_incomplete_host_internal_calls: false,
         }
     }
 
@@ -176,6 +192,15 @@ impl StartClaim {
         self.host_internal_calls
     }
 
+    pub(crate) fn with_abandoned_host_internal_calls(mut self, abandoned: bool) -> Self {
+        self.abandon_incomplete_host_internal_calls = abandoned;
+        self
+    }
+
+    pub(super) fn abandons_incomplete_host_internal_calls(&self) -> bool {
+        self.abandon_incomplete_host_internal_calls
+    }
+
     pub(super) fn matches_function_name(&self, actual: &HostFunctionName) -> bool {
         *actual == self.function_name || self.tool_rejection_function_name.as_ref() == Some(actual)
     }
@@ -218,6 +243,72 @@ impl StartClaim {
             && recorded.parent_start_index == self.parent_start_index
     }
 
+    /// The host call that the claim stands for, without its request.
+    pub(crate) fn replay_host_call(&self) -> ReplayHostCall {
+        ReplayHostCall {
+            function_name: self.function_name.to_string(),
+            durable_function_type: self.function_type.clone().into(),
+            parent_start_index: self.parent_start_index,
+            invocation_id: self.invocation_id,
+            observational_owner: self.observational_owner,
+            carries_request: self.carries_request(),
+            request: None,
+        }
+    }
+
+    /// The divergence of the call that the claim stands for from the recorded `Start` at
+    /// `index`.
+    pub(super) fn divergence_from_start(
+        &self,
+        index: OplogIndex,
+        recorded: &RecordedStart,
+    ) -> ReplayDivergence {
+        let expected = recorded.replay_host_call();
+        let actual = self.replay_host_call();
+        let mut mismatched = expected.mismatched_fields(&actual);
+        if self.matches_function_name(&recorded.function_name) {
+            mismatched.retain(|field| *field != StartIdentityField::FunctionName);
+        }
+        ReplayDivergence {
+            oplog_index: index,
+            expected: ReplayStep::HostCall(expected),
+            actual: ReplayStep::HostCall(actual),
+            mismatched,
+            replay_start: None,
+        }
+    }
+
+    /// The divergence of the call that the claim stands for from its matching `Start` at
+    /// `index`, which lies in a deleted replay region.
+    pub(crate) fn divergence_in_deleted_region(&self, index: OplogIndex) -> ReplayDivergence {
+        ReplayDivergence {
+            oplog_index: index,
+            expected: ReplayStep::described("a matching Start in a deleted replay region"),
+            actual: ReplayStep::HostCall(self.replay_host_call()),
+            mismatched: Vec::new(),
+            replay_start: None,
+        }
+    }
+
+    /// The divergence of the call that the claim stands for from the recorded `entry` at
+    /// `index`, or from the end of the recorded history at `index` when there is no entry.
+    pub(crate) fn divergence_at(
+        &self,
+        index: OplogIndex,
+        entry: Option<&OplogEntry>,
+    ) -> ReplayDivergence {
+        match entry.and_then(RecordedStart::of) {
+            Some(recorded) => self.divergence_from_start(index, &recorded),
+            None => ReplayDivergence {
+                oplog_index: index,
+                expected: entry.map_or_else(ReplayStep::end_of_history, recorded_step),
+                actual: ReplayStep::HostCall(self.replay_host_call()),
+                mismatched: Vec::new(),
+                replay_start: None,
+            },
+        }
+    }
+
     /// Human-readable description of the expected `Start`, used as the "expected" side of an
     /// `unexpected_oplog_entry` claim error.
     pub(crate) fn expected_description(&self) -> String {
@@ -243,7 +334,7 @@ impl StartClaim {
 /// The identity of a recorded `Start` entry: the fields a [`StartClaim`] matches.
 #[derive(Debug, Clone)]
 pub(super) struct RecordedStart {
-    function_name: HostFunctionName,
+    pub(super) function_name: HostFunctionName,
     function_type: DurableFunctionType,
     parent_start_index: Option<OplogIndex>,
     observational_owner: Option<OplogIndex>,
@@ -252,6 +343,18 @@ pub(super) struct RecordedStart {
 }
 
 impl RecordedStart {
+    pub(super) fn replay_host_call(&self) -> ReplayHostCall {
+        ReplayHostCall {
+            function_name: self.function_name.to_string(),
+            durable_function_type: self.function_type.clone().into(),
+            parent_start_index: self.parent_start_index,
+            invocation_id: self.invocation_id,
+            observational_owner: self.observational_owner,
+            carries_request: self.carries_request,
+            request: None,
+        }
+    }
+
     pub(super) fn of(entry: &OplogEntry) -> Option<Self> {
         match entry {
             OplogEntry::Start {
@@ -281,7 +384,10 @@ pub(crate) enum ReplayStartClaimOutcome {
         entry: Box<OplogEntry>,
     },
     ReplayEnded,
-    DeletedRegion,
+    /// The matching `Start` at `start_index` belongs to a deleted replay region.
+    DeletedRegion {
+        start_index: OplogIndex,
+    },
     /// No matching `Start` remains, but the issuing Store already continued live locally (an
     /// incomplete entity past a deleted region or a replay target that grew after it went live)
     /// while the shared cursor still replays other owners' records. The call is a new live call of
@@ -304,6 +410,7 @@ impl ReplayState {
                 || !st.starts.has_claim(start_index)
             {
                 return Err(WorkerExecutorError::unexpected_oplog_entry(
+                    start_index,
                     "claimed incomplete admission Start",
                     format!("Start {start_index} is deleted or has no pending resolver"),
                 ));
@@ -363,7 +470,7 @@ impl ReplayState {
                 Err(super::cursor::historical_reconstruction_owner_failure(failure))
             }
             () = owner_tasks_stopped => Err(WorkerExecutorError::Interrupted {
-                kind: golem_service_base::error::worker_executor::InterruptKind::Jump,
+                kind: golem_common::model::InterruptKind::Jump,
             }),
             _ = blocked.wait(progress) => Ok(()),
         }
@@ -378,22 +485,14 @@ impl ReplayState {
         &self,
         claim: StartClaim,
     ) -> Result<(ReplayCallHandle, Box<OplogEntry>), WorkerExecutorError> {
-        let expected = claim.expected_description();
-        match self.claim_start_or_replay_end(claim).await? {
+        match self.claim_start_or_replay_end(claim.clone()).await? {
             ReplayStartClaimOutcome::Claimed { handle, entry } => Ok((handle, entry)),
-            ReplayStartClaimOutcome::ReplayEnded => {
-                Err(WorkerExecutorError::unexpected_oplog_entry(
-                    expected,
-                    format!(
-                        "end of replay at {}; no recorded Start remains",
-                        self.last_replayed_index()
-                    ),
-                ))
-            }
-            ReplayStartClaimOutcome::DeletedRegion => {
-                Err(WorkerExecutorError::unexpected_oplog_entry(
-                    expected,
-                    "matching Start belongs to a deleted replay region".to_string(),
+            ReplayStartClaimOutcome::ReplayEnded => Err(WorkerExecutorError::replay_divergence(
+                claim.divergence_at(self.last_replayed_index().next(), None),
+            )),
+            ReplayStartClaimOutcome::DeletedRegion { start_index } => {
+                Err(WorkerExecutorError::replay_divergence(
+                    claim.divergence_in_deleted_region(start_index),
                 ))
             }
             ReplayStartClaimOutcome::StoreAlreadyLive => {
@@ -450,9 +549,23 @@ impl ReplayState {
         on_claim: impl Fn(OplogIndex, &OplogEntry) + Clone + Send + Sync + 'static,
         admission: Option<AdmissionRefusal>,
     ) -> Result<ReplayStartClaimOutcome, WorkerExecutorError> {
+        self.claim_start_for_store_with_observation(claim, store_live, on_claim, admission, false)
+            .await
+    }
+
+    /// An observation records nothing until its input is ready, so its Start may follow
+    /// other guest calls or remain absent at the replay tail.
+    pub(crate) async fn claim_start_for_store_with_observation(
+        &self,
+        claim: StartClaim,
+        store_live: bool,
+        on_claim: impl Fn(OplogIndex, &OplogEntry) + Clone + Send + Sync + 'static,
+        admission: Option<AdmissionRefusal>,
+        deferred_observation: bool,
+    ) -> Result<ReplayStartClaimOutcome, WorkerExecutorError> {
         enum Missing {
             ReplayEnded,
-            DeletedRegion,
+            DeletedRegion(OplogIndex),
             StoreAlreadyLive,
         }
         loop {
@@ -476,18 +589,43 @@ impl ReplayState {
                                 // Draining the cursor can retain calls the guest has not
                                 // reproduced. Exhaustion does not permit changing their identity.
                                 if let Some(invocation_id) = owned_claim.expected_invocation_id()
-                                    && tx.unclaimed_start_with_invocation_id(invocation_id)
+                                    && let Some((index, recorded)) =
+                                        tx.unclaimed_start_with_invocation_id(invocation_id)
                                 {
-                                    return Err(WorkerExecutorError::unexpected_oplog_entry(
-                                        owned_claim.expected_description(),
-                                        "no matching Start; a Start with the same invocation id exists but does not match",
+                                    return Err(WorkerExecutorError::replay_divergence(
+                                        owned_claim.divergence_from_start(index, &recorded),
                                     ));
                                 }
-                                if tx.cursor.is_live() {
+                                // Every record of an entity body precedes its recorded
+                                // `Cancelled`. A replaying body that claims beyond them would
+                                // issue the call after its recorded cancellation point, so the
+                                // claim waits until the body is aborted, which drops it.
+                                if let Some(body) = tx
+                                    .st
+                                    .claim_nearest_body(
+                                        owned_claim.expected_parent_start_index(),
+                                        owned_claim.expected_invocation_id(),
+                                    )
+                                    .filter(|body| tx.st.owners.is_cancelled_entity(*body))
+                                {
+                                    let mut bodies =
+                                        tx.cursor.reconstruction_claims.subscribe_bodies();
+                                    if bodies.borrow_and_update().contains(&body) {
+                                        return Ok((
+                                            None,
+                                            Some(BlockedOn::ActiveBody(bodies)),
+                                            None,
+                                        ));
+                                    }
+                                }
+                                if tx.cursor.at_replay_tail() {
                                     return Ok((None, None, Some(Missing::ReplayEnded)));
                                 }
                                 if store_live {
                                     return Ok((None, None, Some(Missing::StoreAlreadyLive)));
+                                }
+                                if deferred_observation {
+                                    return Ok((None, Some(BlockedOn::CursorProgress), None));
                                 }
                                 if let Some(bodies) = tx.active_body_owning_head(
                                     tx.buffered_head_owner(),
@@ -501,7 +639,9 @@ impl ReplayState {
                                         // the guest consumes the surviving positional prefix.
                                         Ok((None, Some(BlockedOn::CursorProgress), None))
                                     }
-                                    Some(_) => Ok((None, None, Some(Missing::DeletedRegion))),
+                                    Some(index) => {
+                                        Ok((None, None, Some(Missing::DeletedRegion(index))))
+                                    }
                                     None => match tx.decide_missing_start(&owned_claim).await? {
                                         MissingStart::ReplayEnded => {
                                             Ok((None, None, Some(Missing::ReplayEnded)))
@@ -534,7 +674,9 @@ impl ReplayState {
             }
             match missing {
                 Some(Missing::ReplayEnded) => return Ok(ReplayStartClaimOutcome::ReplayEnded),
-                Some(Missing::DeletedRegion) => return Ok(ReplayStartClaimOutcome::DeletedRegion),
+                Some(Missing::DeletedRegion(start_index)) => {
+                    return Ok(ReplayStartClaimOutcome::DeletedRegion { start_index });
+                }
                 Some(Missing::StoreAlreadyLive) => {
                     return Ok(ReplayStartClaimOutcome::StoreAlreadyLive);
                 }
@@ -613,7 +755,7 @@ impl ReplayState {
     ///
     /// Every durable scope `Start` consumed during replay leaves a registered awaiter, so its
     /// `End` is always a resolver-routed *awaited terminal* and never an orphan that a parked
-    /// awaiter behind it could sleep on until `switch_to_live`. The only un-drained terminals the
+    /// awaiter behind it could sleep on until `exhaust_replay_prefix`. The only un-drained terminals the
     /// cursor may leave at its head are then the dedicated-positional-consumer pairs
     /// (`GolemApiFork`).
     #[cfg(test)]
@@ -673,7 +815,8 @@ impl ReplayState {
                 }))
             }
             ReplayStartClaimOutcome::ReplayEnded => Ok(CustomStartClaimOutcome::ReplayEnded),
-            ReplayStartClaimOutcome::DeletedRegion | ReplayStartClaimOutcome::StoreAlreadyLive => {
+            ReplayStartClaimOutcome::DeletedRegion { .. }
+            | ReplayStartClaimOutcome::StoreAlreadyLive => {
                 Ok(CustomStartClaimOutcome::StoreAlreadyLive)
             }
         }
@@ -690,4 +833,25 @@ pub(crate) enum CustomStartClaimOutcome {
     /// Store already continued live locally, or the `Start` belongs to a deleted replay region, so
     /// the invocation is new for that Store.
     StoreAlreadyLive,
+}
+
+/// The step of the replay that the recorded `entry` stands for.
+pub(crate) fn recorded_step(entry: &OplogEntry) -> ReplayStep {
+    match entry {
+        OplogEntry::AgentInvocationFinished { .. } => ReplayStep::invocation_end(),
+        entry => match RecordedStart::of(entry) {
+            Some(recorded) => ReplayStep::HostCall(recorded.replay_host_call()),
+            None => ReplayStep::described(entry_kind(entry)),
+        },
+    }
+}
+
+/// The name of the kind of `entry`, such as `End`.
+pub(crate) fn entry_kind(entry: &OplogEntry) -> String {
+    let debug = format!("{entry:?}");
+    debug
+        .split([' ', '{', '('])
+        .next()
+        .unwrap_or_default()
+        .to_string()
 }

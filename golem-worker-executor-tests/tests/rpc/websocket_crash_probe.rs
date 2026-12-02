@@ -94,7 +94,7 @@ async fn effect_duplex_websocket_crash_continuation(
         let worker = executor
             .start_agent(
                 &component.id,
-                agent_id!(
+                agent_key!(
                     "ConcurrentStreamProbe",
                     format!("duplex-recovery-{crash}"),
                     2_f64,
@@ -116,8 +116,12 @@ async fn effect_duplex_websocket_crash_continuation(
         .await??;
         let boundary = executor.oplog_max_index(&worker).await?;
         let metadata = executor.get_worker_metadata(&worker).await?;
+        let key = IdempotencyKey::fresh();
         let start = InvocationStart {
-            agent_id: Some(worker.clone().into()),
+            allow_streams: true,
+            target: Some(crate::agent::id_target(&worker)),
+            constructor: None,
+            component_id: None,
             method_name: Some("echo".to_string()),
             input: Some(golem_schema::proto::golem::schema::SchemaValue {
                 value: Some(schema_value::Value::RecordValue(RecordValue {
@@ -128,13 +132,17 @@ async fn effect_duplex_websocket_crash_continuation(
                     }],
                 })),
             }),
-            idempotency_key: Some(IdempotencyKey::fresh().into()),
+            request_key: Some(
+                InvocationRequestKey::external(executor.idempotency_scope(), Some(&key)).into(),
+            ),
+            idempotency_key: Some(key.into()),
             auth_ctx: Some(executor.auth_ctx().into()),
             environment_id: Some(component.environment_id.into()),
             component_owner_account_id: Some(component.account_id.into()),
             mode: golem_api_grpc::proto::golem::worker::AgentInvocationMode::Await as i32,
             attempt_id: Some(uuid::Uuid::new_v4().into()),
             expected_callee_fingerprint: Some(metadata.fingerprint.0.into()),
+            caller: Some(golem_worker_executor_test_utils::callers::anonymous().into()),
             ..Default::default()
         };
         let (requests, receiver) = mpsc::channel(8);
@@ -155,6 +163,12 @@ async fn effect_duplex_websocket_crash_continuation(
         let Some(invocation_response::Response::Accepted(accepted)) = accepted.response else {
             anyhow::bail!("missing acceptance");
         };
+        // A queued acceptance has no stream mappings yet; readiness carries them.
+        let accepted = tokio::time::timeout(
+            Duration::from_secs(10),
+            await_session_readiness(&mut responses, None, accepted),
+        )
+        .await??;
         let stream_id = accepted.stream_mappings[0]
             .handle
             .as_ref()
@@ -186,7 +200,7 @@ async fn effect_duplex_websocket_crash_continuation(
             // Crash only after the internal clock End and a completed receive are durable.
             // The other websocket reader remains blocked on an open peer with no input.
             loop {
-                executor.commit_oplog(&worker).await?;
+                executor.commit_oplog(&worker.agent_id).await?;
                 let entries = executor.get_oplog(&worker, boundary.next()).await?;
                 let completed_internal_clock = entries.iter().any(|entry| {
                     matches!(&entry.entry, PublicOplogEntry::Start(start)
@@ -214,18 +228,26 @@ async fn effect_duplex_websocket_crash_continuation(
         })
         .await??;
         let mut direct_replay_wait =
-            crash.then(|| executor.signal_next_direct_replay_wait(&worker, ""));
+            crash.then(|| executor.signal_next_direct_replay_wait(&worker.agent_id, ""));
         if crash {
             executor.simulated_crash(&worker).await?;
         }
         requests.send(input(1, "after")).await?;
         requests
             .send(InvocationRequest {
-                request: Some(invocation_request::Request::InputEnd(InputStreamEnd {
+                request: Some(invocation_request::Request::StreamEnd(StreamEnd {
                     transport_stream_id: 1,
-                    sequence: 2,
+                    producer_sequence: 2,
+                    direction: StreamDirection::Input as i32,
+                    authored_by: StreamTerminalAuthor::Guest as i32,
+                    outcome: Some(
+                        StreamTerminal::Finished
+                            .try_into()
+                            .expect("finished terminal"),
+                    ),
                     durable_stream_id: stream_id,
                     epoch: accepted.epoch,
+                    ..Default::default()
                 })),
             })
             .await?;
@@ -256,7 +278,13 @@ async fn effect_duplex_websocket_crash_continuation(
                     Some(invocation_response::Response::OutputItem(item)) => {
                         values.push(item.value.unwrap().value)
                     }
-                    Some(invocation_response::Response::OutputEnd(_)) => closed = true,
+                    Some(invocation_response::Response::StreamEnd(end)) => {
+                        assert!(matches!(
+                            end.outcome.and_then(|outcome| outcome.terminal),
+                            Some(stream_terminal::Terminal::Finished(_))
+                        ));
+                        closed = true;
+                    }
                     Some(invocation_response::Response::Finished(completion)) => {
                         assert!(
                             matches!(

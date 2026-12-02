@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -41,10 +42,32 @@ import (
 // is never started twice.
 
 // SessionError is a call the server rejected or an invocation that failed,
-// with the protocol's stable error code.
+// with the protocol's stable error code. Stderr is what the agent wrote to
+// stderr when its failure caused the error, and empty otherwise.
 type SessionError struct {
 	Code    string
 	Message string
+	Stderr  string
+}
+
+// sessionFailure reads the code, message and optional stderr of a rejection
+// or a failed invocation outcome.
+func sessionFailure(m message) (*SessionError, error) {
+	code, err := m.str("code")
+	if err != nil {
+		return nil, err
+	}
+	text, err := m.str("message")
+	if err != nil {
+		return nil, err
+	}
+	failure := &SessionError{Code: code, Message: text}
+	if m.has("stderr") {
+		if failure.Stderr, err = m.str("stderr"); err != nil {
+			return nil, err
+		}
+	}
+	return failure, nil
 }
 
 func (e *SessionError) Error() string {
@@ -75,6 +98,9 @@ type session struct {
 	agent  *Agent
 	method string
 	idem   string
+	// endpoint is the session path under the server URL; empty until a
+	// connection attempt resolved the environment ID.
+	endpoint string
 
 	// pingEvery and pingWait are the keepalive interval and timeout.
 	pingEvery, pingWait time.Duration
@@ -96,11 +122,14 @@ type session struct {
 	tokenChannels map[string]uint32
 	cursors       map[string]string
 
-	attempt      string
-	descriptor   []byte
-	accepted     bool
-	everAccepted bool
-	sessionToken string
+	attempt        string
+	descriptor     []byte
+	accepted       bool
+	executionReady bool
+	everAccepted   bool
+	sessionToken   string
+	acceptedOwner  AgentID
+	acceptedKey    string
 	// nextDelay is the delay the next connection attempt waits after a
 	// connection that did not stay up.
 	nextDelay time.Duration
@@ -214,28 +243,34 @@ func (s *session) prepareStart() error {
 		return err
 	}
 	a := s.agent
-	constructor, err := schema.MarshalWireValue(a.parameters)
-	if err != nil {
-		return fmt.Errorf("golem: %s constructor arguments: %w", a.typeName, err)
+	var target map[string]any
+	if a.byID {
+		target = map[string]any{"kind": "id", "agentId": a.id.Load()}
+		if a.fingerprint != "" {
+			target["expectedFingerprint"] = a.fingerprint
+		}
+	} else {
+		constructor, err := schema.MarshalWireValue(a.parameters)
+		if err != nil {
+			return fmt.Errorf("golem: %s constructor arguments: %w", a.typeName, err)
+		}
+		target = map[string]any{"kind": "key", "constructorParameters": json.RawMessage(constructor)}
 	}
 	methodParams, err := schema.MarshalWireValue(params)
 	if err != nil {
 		return fmt.Errorf("golem: %s.%s arguments: %w", a.typeName, s.method, err)
 	}
 	selector := map[string]any{
-		"agentType":             a.typeName,
-		"application":           a.configuration.AppName,
-		"constructorParameters": json.RawMessage(constructor),
-		"environment":           a.configuration.EnvName,
-		"method":                s.method,
-	}
-	if a.phantomID != nil {
-		selector["phantomId"] = *a.phantomID
+		"agentType":   a.typeName,
+		"application": a.configuration.AppName,
+		"target":      target,
+		"environment": a.configuration.EnvName,
+		"method":      s.method,
 	}
 	s.attempt = newUUID()
 	s.descriptor, err = encodeMessage("invocationStart", map[string]any{
 		"attemptId":        s.attempt,
-		"config":           configEntriesToDTO(a.config),
+		"config":           []configEntryDTO{},
 		"idempotencyKey":   s.idem,
 		"methodParameters": json.RawMessage(methodParams),
 		"selector":         selector,
@@ -262,6 +297,7 @@ func (s *session) prepareResume() error {
 		"sessionToken":  s.sessionToken,
 	})
 	s.accepted = false
+	s.executionReady = false
 	return err
 }
 
@@ -384,9 +420,14 @@ func (s *session) send(kind string, members map[string]any) {
 }
 
 func (s *session) sendCancel(channel uint32, reason string) {
-	s.send("streamCancel", map[string]any{"channel": channel, "reason": reason})
+	s.send("stream-end", map[string]any{
+		"channel": channel, "direction": "output", "sequence": "0",
+		"outcome": map[string]any{"kind": "consumer-cancelled", "details": reason},
+	})
 }
 
+// url is the session's WebSocket URL, or the server's WebSocket URL while the
+// environment ID is not resolved.
 func (s *session) url() string {
 	base := s.agent.configuration.Server.URL()
 	switch {
@@ -395,7 +436,7 @@ func (s *session) url() string {
 	case strings.HasPrefix(base, "http://"):
 		base = "ws://" + strings.TrimPrefix(base, "http://")
 	}
-	return base + sessionEndpoint
+	return base + s.endpoint
 }
 
 // connect dials until a connection is up, then sends the frozen operation. It
@@ -429,28 +470,18 @@ func (s *session) connect(delay time.Duration) {
 			s.fail(&UnreachableError{Endpoint: s.url(), Window: window, Cause: cause})
 			return
 		}
-		options := &websocket.DialOptions{
-			Subprotocols:    []string{sessionSubprotocol},
-			HTTPHeader:      http.Header{"Authorization": {"Bearer " + s.agent.configuration.Server.Token()}},
-			CompressionMode: websocket.CompressionDisabled,
-		}
-		options.HTTPClient = dialClient(s.agent.configuration.client())
 		attempt, cancel := context.WithTimeout(s.life, min(left, connectTimeout))
-		ws, response, err := websocket.Dial(attempt, s.url(), options)
+		ws, retry, failure := s.dial(attempt)
 		// An attempt cut short by the end of the window keeps the earlier cause.
 		cutShort := left < connectTimeout && attempt.Err() != nil
 		cancel()
-		if err != nil {
+		if failure != nil {
 			if s.life.Err() != nil {
 				return
 			}
-			failure := &Error{Endpoint: "invoke-agent-session", Err: err}
-			if response != nil {
-				failure.Status = response.StatusCode
-				if !retryableStatus(response.StatusCode) {
-					s.fail(failure)
-					return
-				}
+			if !retry {
+				s.fail(failure)
+				return
 			}
 			s.mu.Lock()
 			if !cutShort || s.lastCause == nil {
@@ -484,6 +515,51 @@ func (s *session) connect(delay time.Duration) {
 		}
 		return
 	}
+}
+
+// dial makes one connection attempt within the attempt context: it resolves
+// the environment ID unless an earlier attempt did, then opens the WebSocket.
+// A failure is retried within the reconnect window when the server did not
+// answer within the attempt or answered HTTP 429 or 5xx; any other answer
+// fails the session.
+func (s *session) dial(attempt context.Context) (ws *websocket.Conn, retry bool, failure error) {
+	if s.endpoint == "" {
+		env, err := environmentID(attempt, s.agent)
+		if err != nil {
+			var answer *Error
+			status := 0
+			if errors.As(err, &answer) {
+				status = answer.Status
+			}
+			switch {
+			case status != 0 && (status < 200 || status >= 300):
+				retry = retryableStatus(status)
+			case attempt.Err() != nil:
+				// The answer did not arrive in full within the attempt.
+				retry = true
+			default:
+				// No answer arrived, or one that does not decode or names no
+				// environment in the account of the token.
+				retry = status == 0 && !errors.Is(err, ErrNotFound)
+			}
+			return nil, retry, err
+		}
+		s.endpoint = "/v1/runtime/envs/" + url.PathEscape(env) + sessionEndpoint
+	}
+	options := &websocket.DialOptions{
+		Subprotocols:    []string{sessionSubprotocol},
+		HTTPHeader:      http.Header{"Authorization": {"Bearer " + s.agent.configuration.Server.Token()}},
+		CompressionMode: websocket.CompressionDisabled,
+	}
+	options.HTTPClient = dialClient(s.agent.configuration.client())
+	ws, response, err := websocket.Dial(attempt, s.url(), options)
+	if err != nil {
+		if response != nil {
+			return nil, retryableStatus(response.StatusCode), &Error{Endpoint: "invoke-agent-session", Status: response.StatusCode, Err: err}
+		}
+		return nil, true, &Error{Endpoint: "invoke-agent-session", Err: err}
+	}
+	return ws, false, nil
 }
 
 // awaitAnswer fails the session once the reconnect window ends while the
@@ -695,24 +771,9 @@ func (s *session) fail(err error) {
 	}
 }
 
-// abort ends a call its caller gave up on: open streams are cancelled first.
+// abort detaches a call its caller gave up on. Detaching does not terminate
+// the invocation or author stream outcomes on the caller's behalf.
 func (s *session) abort(err error) {
-	s.mu.Lock()
-	if !s.over {
-		for token, ch := range s.tokenChannels {
-			switch s.directions[token] {
-			case "input":
-				if in := s.byToken[token]; in != nil && !in.ended {
-					s.sendCancel(ch, "cancelled")
-				}
-			case "output":
-				if out := s.outputs[token]; out != nil && !out.terminal {
-					s.sendCancel(ch, "cancelled")
-				}
-			}
-		}
-	}
-	s.mu.Unlock()
 	s.fail(err)
 }
 
@@ -794,13 +855,13 @@ func (s *session) handleText(c *sessionConn, data []byte) error {
 		return err
 	}
 	switch kind {
-	case "invocationAccepted":
-		if err := m.members(kind, []string{"attemptId", "idempotencyKey", "mappings", "sessionToken"}); err != nil {
+	case "invocationAccepted", "invocationReady":
+		if err := m.members(kind, []string{"attemptId", "agentId", "idempotencyKey", "mappings", "sessionToken"}, "invocationId"); err != nil {
 			return err
 		}
-		return s.accept(c, m)
+		return s.accept(c, m, kind == "invocationReady")
 	case "invocationRejected":
-		if err := m.members(kind, []string{"code", "message", "retryable"}, "attemptId"); err != nil {
+		if err := m.members(kind, []string{"code", "message", "retryable"}, "attemptId", "stderr"); err != nil {
 			return err
 		}
 		return s.rejected(c, m)
@@ -828,21 +889,13 @@ func (s *session) handleText(c *sessionConn, data []byte) error {
 			return err
 		}
 		return s.receiveItem(c, m)
-	case "outputStreamEnd":
-		if err := m.members(kind, []string{"channel", "outcome", "sequence"}, "cursorToken"); err != nil {
-			return err
-		}
+	case "stream-end":
 		return s.receiveEnd(c, m)
 	case "inputStreamAck":
 		if err := m.members(kind, []string{"channel", "highestContiguousSequence", "mappings", "terminal"}); err != nil {
 			return err
 		}
 		return s.receiveAck(c, m)
-	case "streamCancel":
-		if err := m.members(kind, []string{"channel", "reason"}); err != nil {
-			return err
-		}
-		return s.receiveCancel(c, m)
 	case "attachmentRevoked":
 		if err := m.members(kind, []string{"reason"}); err != nil {
 			return err
@@ -861,10 +914,18 @@ func (s *session) handleText(c *sessionConn, data []byte) error {
 	return protocolErrorf("unknown message type %q", kind)
 }
 
-func (s *session) accept(c *sessionConn, m message) error {
+func (s *session) accept(c *sessionConn, m message, ready bool) error {
 	attempt, err := m.str("attemptId")
 	if err != nil {
 		return err
+	}
+	owner, err := m.str("agentId")
+	if err != nil {
+		return err
+	}
+	var acceptedOwner AgentID
+	if err := acceptedOwner.UnmarshalText([]byte(owner)); err != nil {
+		return protocolErrorf("invalid accepted agent identity")
 	}
 	key, err := m.str("idempotencyKey")
 	if err != nil {
@@ -883,28 +944,40 @@ func (s *session) accept(c *sessionConn, m message) error {
 	if s.conn != c {
 		return nil
 	}
-	if s.accepted {
+	if s.accepted && !ready {
 		return protocolErrorf("duplicate invocation acceptance")
 	}
-	if attempt != s.attempt || key != s.idem {
+	if ready && (!s.accepted || s.executionReady) {
+		return protocolErrorf("unexpected invocation readiness")
+	}
+	if attempt != s.attempt {
 		return protocolErrorf("the acceptance does not match the pending operation")
 	}
-	if err := s.install(mappings, true); err != nil {
+	if s.everAccepted && (s.acceptedOwner != acceptedOwner || s.acceptedKey != key) {
+		return protocolErrorf("accepted invocation identity changed")
+	}
+	if ready && len(s.byToken) == 0 {
+		for ref := range s.byProvisional {
+			if !slices.ContainsFunc(mappings, func(mp mapping) bool { return mp.provisional == ref }) {
+				return protocolErrorf("readiness omitted a stream argument")
+			}
+		}
+	}
+	if err := s.install(mappings, ready || len(mappings) != 0); err != nil {
 		return err
 	}
 	s.sessionToken = token
+	s.acceptedOwner = acceptedOwner
+	s.acceptedKey = key
 	s.accepted = true
+	s.executionReady = ready || len(mappings) != 0
 	c.acceptedAt = time.Now()
 	s.everAccepted = true
 	return nil
 }
 
 func (s *session) rejected(c *sessionConn, m message) error {
-	code, err := m.str("code")
-	if err != nil {
-		return err
-	}
-	text, err := m.str("message")
+	rejection, err := sessionFailure(m)
 	if err != nil {
 		return err
 	}
@@ -930,13 +1003,13 @@ func (s *session) rejected(c *sessionConn, m message) error {
 	// A resume the server refuses because the old attachment is still live
 	// is retried once as a takeover, which fences the old attachment; a
 	// refused takeover ends the session.
-	if code == "invalid-attachment-state" {
+	if rejection.Code == "invalid-attachment-state" {
 		if !s.everAccepted || s.accepted || s.resumeOp != "resume" {
 			s.mu.Unlock()
-			return &SessionError{Code: code, Message: text}
+			return rejection
 		}
 		s.resumeOp = "takeover"
-		s.lastCause = &SessionError{Code: code, Message: text}
+		s.lastCause = rejection
 		if err := s.detach(c); err != nil {
 			s.mu.Unlock()
 			return err
@@ -953,11 +1026,11 @@ func (s *session) rejected(c *sessionConn, m message) error {
 	}
 	if !retryable {
 		s.mu.Unlock()
-		return &SessionError{Code: code, Message: text}
+		return rejection
 	}
 	// A retryable rejection means a new attempt may reach the agent: a resume
 	// once the call was accepted, otherwise a fresh start.
-	s.lastCause = &SessionError{Code: code, Message: text}
+	s.lastCause = rejection
 	if err := s.detach(c); err != nil {
 		s.mu.Unlock()
 		return err
@@ -1030,6 +1103,7 @@ func (s *session) install(mappings []mapping, complete bool) error {
 			}
 		}
 	}
+	var serverFailure error
 	for _, mp := range mappings {
 		s.directions[mp.token] = mp.direction
 		s.channels[mp.channel] = mp.token
@@ -1041,6 +1115,20 @@ func (s *session) install(mappings []mapping, complete bool) error {
 				in = s.byProvisional[mp.provisional]
 				in.token = mp.token
 				s.byToken[mp.token] = in
+			}
+			if mp.endedByServer {
+				// The server ended the input, so items it did not accept are dropped.
+				in.channel = mp.channel
+				in.cancelled = true
+				in.ended = true
+				in.release()
+				poke(in.wake)
+				go in.h.stop("ended by the server")
+				var failure *StreamError
+				if errors.As(mp.serverEnd, &failure) && serverFailure == nil {
+					serverFailure = &StreamItemError{Err: fmt.Errorf("golem: the server ended input stream item %d: %w", mp.highWater, failure)}
+				}
+				continue
 			}
 			if err := in.remap(mp.channel, mp.highWater, mp.terminal); err != nil {
 				return err
@@ -1058,7 +1146,7 @@ func (s *session) install(mappings []mapping, complete bool) error {
 			}
 		}
 	}
-	return nil
+	return serverFailure
 }
 
 func (s *session) installFrom(c *sessionConn, m message) (bool, error) {
@@ -1362,6 +1450,13 @@ func (s *session) handleBinary(c *sessionConn, data []byte) error {
 }
 
 func (s *session) receiveEnd(c *sessionConn, m message) error {
+	direction, end, err := m.streamEnd(true)
+	if err != nil {
+		return err
+	}
+	if direction == "input" {
+		return s.receiveCancel(c, m, end)
+	}
 	channel, err := m.channel()
 	if err != nil {
 		return err
@@ -1371,44 +1466,10 @@ func (s *session) receiveEnd(c *sessionConn, m message) error {
 		return err
 	}
 	var cursor string
-	if m.has("cursorToken") {
+	if m.has("cursorToken") && string(m["cursorToken"]) != "null" {
 		if cursor, err = m.token("cursorToken"); err != nil {
 			return err
 		}
-	}
-	outcome, err := m.object("outcome")
-	if err != nil {
-		return err
-	}
-	kind, err := outcome.str("kind")
-	if err != nil {
-		return err
-	}
-	var end error
-	switch kind {
-	case "ok":
-		err = outcome.membersOnly("stream outcome", []string{"kind"})
-	case "error":
-		if err = outcome.membersOnly("stream outcome", []string{"code", "kind", "message"}); err == nil {
-			failure := &StreamError{}
-			if failure.Code, err = outcome.str("code"); err == nil {
-				failure.Message, err = outcome.str("message")
-			}
-			end = failure
-		}
-	case "cancelled":
-		if err = outcome.membersOnly("stream outcome", []string{"kind", "reason"}); err == nil {
-			var reason string
-			if reason, err = outcome.str("reason"); err == nil && !slices.Contains(cancelReasons, reason) {
-				err = protocolErrorf("invalid cancellation reason %q", reason)
-			}
-			end = &StreamCancelled{Reason: reason}
-		}
-	default:
-		err = protocolErrorf("invalid stream outcome %q", kind)
-	}
-	if err != nil {
-		return err
 	}
 	s.mu.Lock()
 	if s.conn != c {
@@ -1417,7 +1478,7 @@ func (s *session) receiveEnd(c *sessionConn, m message) error {
 	}
 	out, err := s.outputOn(channel)
 	if err == nil && !out.takesFrames() {
-		err = out.hold(heldFrame{end: m, bytes: heldFrameOverhead})
+		err = out.hold(heldFrame{end: m, bytes: heldFrameOverhead + len(m["outcome"])})
 		s.mu.Unlock()
 		return err
 	}
@@ -1425,7 +1486,7 @@ func (s *session) receiveEnd(c *sessionConn, m message) error {
 	if err != nil {
 		return err
 	}
-	return out.offer(c, outEntry{first: sequence, cursor: cursor, terminal: true, end: end})
+	return out.offer(c, outEntry{first: sequence, cursor: cursor, terminal: true, end: end, bytes: len(m["outcome"])})
 }
 
 func (s *session) receiveAck(c *sessionConn, m message) error {
@@ -1454,17 +1515,18 @@ func (s *session) receiveAck(c *sessionConn, m message) error {
 	return s.byToken[token].acknowledge(high, terminal)
 }
 
-func (s *session) receiveCancel(c *sessionConn, m message) error {
+// receiveCancel stops an input that the server ended. A failed outcome ends
+// the input at an item the caller sent, so the call fails with a
+// StreamItemError; a consumer cancellation only stops the input.
+func (s *session) receiveCancel(c *sessionConn, m message, end error) error {
 	channel, err := m.channel()
 	if err != nil {
 		return err
 	}
-	reason, err := m.str("reason")
-	if err != nil {
-		return err
-	}
-	if !slices.Contains(cancelReasons, reason) {
-		return protocolErrorf("invalid cancellation reason %q", reason)
+	outcome, _ := m.object("outcome")
+	reason := "consumer cancelled"
+	if outcome.has("details") && string(outcome["details"]) != "null" {
+		reason, _ = outcome.str("details")
 	}
 	s.mu.Lock()
 	token, ok := s.channels[channel]
@@ -1483,6 +1545,11 @@ func (s *session) receiveCancel(c *sessionConn, m message) error {
 	poke(in.wake)
 	s.mu.Unlock()
 	in.h.stop(reason)
+	var failure *StreamError
+	if errors.As(end, &failure) {
+		sequence, _ := m.u64("sequence")
+		s.abort(&StreamItemError{Err: fmt.Errorf("golem: the server ended input stream item %d: %w", sequence, failure)})
+	}
 	return nil
 }
 
@@ -1522,18 +1589,14 @@ func (s *session) receiveFinished(m message) error {
 		s.finish()
 		return nil
 	case "failure":
-		if err := outcome.membersOnly("invocation outcome", []string{"code", "kind", "message"}); err != nil {
+		if err := outcome.membersOnly("invocation outcome", []string{"code", "kind", "message"}, "stderr"); err != nil {
 			return err
 		}
-		code, err := outcome.str("code")
+		failure, err := sessionFailure(outcome)
 		if err != nil {
 			return err
 		}
-		text, err := outcome.str("message")
-		if err != nil {
-			return err
-		}
-		s.fail(&SessionError{Code: code, Message: text})
+		s.fail(failure)
 		return nil
 	}
 	return protocolErrorf("invalid invocation outcome %q", kind)

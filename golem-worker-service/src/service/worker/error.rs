@@ -18,15 +18,29 @@ use crate::service::limit::LimitServiceError;
 use crate::service::worker::CallWorkerExecutorError;
 use golem_common::SafeDisplay;
 use golem_common::base_model::api;
-use golem_common::model::AgentId;
 use golem_common::model::account::AccountId;
 use golem_common::model::component::{CanonicalFilePath, ComponentId};
+use golem_common::model::environment::EnvironmentId;
 use golem_common::model::filesystem::FileReadError;
+use golem_common::model::{AgentId, OwnedInvocationId};
 use golem_service_base::clients::registry::RegistryServiceError;
-use golem_service_base::error::worker_executor::WorkerExecutorError;
+use golem_service_base::error::worker_executor::{OplogFailure, WorkerExecutorError};
+use golem_service_base::model::auth::AuthorizationError;
+use golem_service_base::model::auth::denial::UnknownId;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AcceptedInvocation {
+    pub id: OwnedInvocationId,
+    pub environment_id: EnvironmentId,
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum WorkerServiceError {
+    #[error("{source}")]
+    AcceptedInvocation {
+        accepted: AcceptedInvocation,
+        source: Box<WorkerServiceError>,
+    },
     #[error(transparent)]
     Component(#[from] ComponentServiceError),
     #[error(transparent)]
@@ -45,6 +59,17 @@ pub enum WorkerServiceError {
     AccountIdNotFound(AccountId),
     #[error("Worker not found: {0}")]
     AgentNotFound(AgentId),
+    #[error("Invocation not found: {0}")]
+    InvocationNotFound(String),
+    /// Each denied request to an agent, or to one of its invocations or promises, gets this
+    /// text, whether the target exists or not, so a denial does not tell a caller whether it
+    /// exists or which component owns it. `target` is the target that the request names, as an
+    /// unknown ID of its kind, and REST answers with it (5.3 Rule 21, D27).
+    #[error("Access to agent {agent_id} is denied")]
+    AgentAccessDenied {
+        agent_id: AgentId,
+        target: UnknownId,
+    },
     #[error("Internal error: {0}")]
     Internal(String),
     #[error("File not found: {0}")]
@@ -57,14 +82,37 @@ pub enum WorkerServiceError {
     RegistryServiceError(#[from] RegistryServiceError),
 }
 
+impl WorkerServiceError {
+    /// Whether the API gives the error as "not found".
+    pub fn is_not_found(&self) -> bool {
+        matches!(
+            self,
+            Self::ComponentNotFound(_)
+                | Self::AccountIdNotFound(_)
+                | Self::AgentNotFound(_)
+                | Self::InvocationNotFound(_)
+                | Self::FileNotFound(_)
+                | Self::RegistryServiceError(RegistryServiceError::NotFound(_))
+                | Self::Component(ComponentServiceError::ComponentNotFound)
+                | Self::GolemError(
+                    WorkerExecutorError::AgentNotFound { .. }
+                        | WorkerExecutorError::ComponentNotFound { .. }
+                )
+        )
+    }
+}
+
 impl SafeDisplay for WorkerServiceError {
     fn to_safe_string(&self) -> String {
         match self {
+            Self::AcceptedInvocation { source, .. } => source.to_safe_string(),
             Self::Component(inner) => inner.to_safe_string(),
             Self::TypeChecker(_) => self.to_string(),
             Self::ComponentNotFound(_) => self.to_string(),
             Self::AccountIdNotFound(_) => self.to_string(),
             Self::AgentNotFound(_) => self.to_string(),
+            Self::InvocationNotFound(_) => self.to_string(),
+            Self::AgentAccessDenied { .. } => self.to_string(),
             Self::Internal(_) => self.to_string(),
             Self::GolemError(inner) => inner.to_safe_string(),
             Self::InternalCallError(inner) => inner.to_safe_string(),
@@ -75,6 +123,12 @@ impl SafeDisplay for WorkerServiceError {
             Self::AuthError(inner) => inner.to_safe_string(),
             Self::RegistryServiceError(inner) => inner.to_safe_string(),
         }
+    }
+}
+
+impl From<AuthorizationError> for WorkerServiceError {
+    fn from(error: AuthorizationError) -> Self {
+        Self::AuthError(AuthServiceError::Unauthorized(error))
     }
 }
 
@@ -94,6 +148,7 @@ impl From<WorkerServiceError> for golem_api_grpc::proto::golem::worker::v1::agen
         use golem_api_grpc::proto::golem::worker::v1::worker_execution_error::Error as GrpcError;
 
         match error {
+            WorkerServiceError::AcceptedInvocation { source, .. } => (*source).into(),
             WorkerServiceError::ComponentNotFound(_) => Self::NotFound(ErrorBody {
                 error: error.to_safe_string(),
                 code: api::error_code::COMPONENT_NOT_FOUND.to_string(),
@@ -105,6 +160,10 @@ impl From<WorkerServiceError> for golem_api_grpc::proto::golem::worker::v1::agen
             WorkerServiceError::AgentNotFound(_) => Self::NotFound(ErrorBody {
                 error: error.to_safe_string(),
                 code: api::error_code::AGENT_NOT_FOUND.to_string(),
+            }),
+            WorkerServiceError::InvocationNotFound(_) => Self::NotFound(ErrorBody {
+                error: error.to_safe_string(),
+                code: api::error_code::INVOCATION_NOT_FOUND.to_string(),
             }),
             WorkerServiceError::FileNotFound(_) => Self::NotFound(ErrorBody {
                 error: error.to_safe_string(),
@@ -140,7 +199,28 @@ impl From<WorkerServiceError> for golem_api_grpc::proto::golem::worker::v1::agen
                     code: api::error_code::AUTH_UNAUTHORIZED.to_string(),
                 })
             }
+            WorkerServiceError::GolemError(WorkerExecutorError::InvalidRequest { ref details })
+                if details.starts_with("IdempotencyConflict:") =>
+            {
+                Self::BadRequest(ErrorsBody {
+                    errors: vec![error.to_safe_string()],
+                    code: api::error_code::IDEMPOTENCY_CONFLICT.to_string(),
+                })
+            }
 
+            WorkerServiceError::GolemError(WorkerExecutorError::StaleCursor { .. }) => {
+                Self::BadRequest(ErrorsBody {
+                    errors: vec![error.to_safe_string()],
+                    code: api::error_code::STALE_CURSOR.to_string(),
+                })
+            }
+            WorkerServiceError::GolemError(WorkerExecutorError::OplogFailed {
+                failure: OplogFailure::Expired { .. },
+                ..
+            }) => Self::BadRequest(ErrorsBody {
+                errors: vec![error.to_safe_string()],
+                code: api::error_code::OPLOG_EXPIRED.to_string(),
+            }),
             WorkerServiceError::BadFileType(_) => Self::BadRequest(ErrorsBody {
                 errors: vec![error.to_safe_string()],
                 code: api::error_code::BAD_FILE_TYPE.to_string(),
@@ -184,10 +264,22 @@ impl From<WorkerServiceError> for golem_api_grpc::proto::golem::worker::v1::agen
                 Self::InternalError(worker_execution_error.into())
             }
 
-            WorkerServiceError::AuthError(_) => Self::Unauthorized(ErrorBody {
-                error: error.to_safe_string(),
-                code: api::error_code::AUTH_UNAUTHORIZED.to_string(),
+            // An allowed operation whose audit record cannot be written did not run. The
+            // executor's worker proxy reads an internal error as transient and tries the call
+            // again, so a short audit outage never becomes a final answer in the caller's oplog.
+            WorkerServiceError::AuthError(AuthServiceError::Unauthorized(
+                AuthorizationError::AuditUnavailable(_),
+            )) => Self::InternalError(WorkerExecutionError {
+                error: Some(GrpcError::Unknown(UnknownError {
+                    details: error.to_safe_string(),
+                })),
             }),
+            WorkerServiceError::AuthError(_) | WorkerServiceError::AgentAccessDenied { .. } => {
+                Self::Unauthorized(ErrorBody {
+                    error: error.to_safe_string(),
+                    code: api::error_code::AUTH_UNAUTHORIZED.to_string(),
+                })
+            }
 
             WorkerServiceError::Internal(_)
             | WorkerServiceError::RegistryServiceError(_)
@@ -201,5 +293,46 @@ impl From<WorkerServiceError> for golem_api_grpc::proto::golem::worker::v1::agen
                 })
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use golem_api_grpc::proto::golem::worker::v1::UnknownError;
+    use golem_api_grpc::proto::golem::worker::v1::WorkerExecutionError;
+    use golem_api_grpc::proto::golem::worker::v1::agent_error::Error as GrpcAgentError;
+    use golem_api_grpc::proto::golem::worker::v1::worker_execution_error::Error as GrpcError;
+    use golem_service_base::model::auth::audit::AuditUnavailable;
+    use test_r::test;
+
+    fn over_grpc(error: AuthorizationError) -> GrpcAgentError {
+        WorkerServiceError::AuthError(AuthServiceError::Unauthorized(error)).into()
+    }
+
+    #[test]
+    fn an_unavailable_audit_is_an_internal_error_that_names_the_audit() {
+        let error = over_grpc(AuthorizationError::AuditUnavailable(AuditUnavailable {
+            retry_after: std::time::Duration::from_secs(5),
+        }));
+
+        match error {
+            GrpcAgentError::InternalError(WorkerExecutionError {
+                error: Some(GrpcError::Unknown(UnknownError { details })),
+            }) => assert!(details.contains("audit record"), "{details}"),
+            other => panic!("expected an internal error, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_denial_stays_unauthorized() {
+        let error = over_grpc(AuthorizationError::SystemOnlyActionNotAllowed(
+            "test".to_string(),
+        ));
+
+        assert!(
+            matches!(error, GrpcAgentError::Unauthorized(_)),
+            "{error:?}"
+        );
     }
 }

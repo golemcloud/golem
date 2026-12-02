@@ -13,33 +13,32 @@
 // limitations under the License.
 
 use super::*;
+use crate::base_model::caller::test_support::sample_caller;
+use crate::base_model::caller::{AgentPrincipal, Principal};
 use crate::model::AgentId;
 use crate::model::account::{AccountEmail, AccountId};
-use crate::model::agent::{AgentPrincipal, AgentTypeName, GolemUserPrincipal};
-use crate::model::component::ComponentName;
+use crate::model::agent::AgentTypeName;
+use crate::model::component::{ComponentName, InstalledPlugin, PluginPriority};
 use crate::model::environment::EnvironmentId;
 use crate::model::json::NormalizedJsonValue;
 use crate::model::tool::{SecretKeyScope, ToolSource};
 use crate::schema::tool::CommandTree;
+use std::collections::BTreeMap;
 use test_r::test;
+use uuid::Uuid;
 
 fn tool_definition() -> Tool {
     Tool {
         version: "1.0.0".to_string(),
         requires_filesystem: false,
+        http_mount: None,
         commands: CommandTree { nodes: Vec::new() },
         schema: crate::schema::SchemaGraph::empty(),
     }
 }
 
 fn owner() -> OwnedAgentId {
-    OwnedAgentId::new(
-        EnvironmentId::new(),
-        &AgentId {
-            component_id: ComponentId::new(),
-            agent_id: "Example(\"owner\")".to_string(),
-        },
-    )
+    OwnedAgentId::new(EnvironmentId::new(), &AgentId::from_parts(7, 1))
 }
 
 fn activation() -> EntityActivation {
@@ -69,6 +68,7 @@ fn activation() -> EntityActivation {
         secret_keys_revealable: SecretKeyScope::All,
         filesystem_access: crate::model::tool::ToolFilesystemAccess::Unset,
         source,
+        shell: false,
     };
 
     EntityActivation::new(
@@ -189,6 +189,16 @@ fn entity_invocation_id_protobuf_roundtrip_is_structured() {
     assert_eq!(decoded, invocation_id);
 }
 
+fn owner_principal(owner: &OwnedAgentId) -> Principal {
+    Principal::Agent(AgentPrincipal::of_agent(
+        "https://golem.example".to_string(),
+        owner.agent_id,
+        crate::model::AgentFingerprint(uuid::Uuid::from_u128(0xf1)),
+        AgentTypeName("Relay".to_string()),
+        owner.environment_id,
+    ))
+}
+
 #[test]
 fn entity_invocation_request_binary_roundtrip_preserves_activation() {
     let activation = activation();
@@ -220,9 +230,7 @@ fn entity_invocation_request_binary_roundtrip_preserves_activation() {
                 errors: Vec::new(),
             },
         }),
-        principal: Principal::GolemUser(GolemUserPrincipal {
-            account_id: AccountId::new(),
-        }),
+        caller: sample_caller(),
         plan: EntityInvocationPlanReference::Root {
             plan: EntityInvocationPlan::new(vec![EntityInvocationPlanLayer::Tool { activation }])
                 .unwrap(),
@@ -234,6 +242,7 @@ fn entity_invocation_request_binary_roundtrip_preserves_activation() {
     let decoded: EntityInvocationRequest = desert_rust::deserialize(&bytes).unwrap();
 
     assert_eq!(decoded, request);
+    assert_eq!(decoded.caller, sample_caller());
 }
 
 #[test]
@@ -447,31 +456,43 @@ fn invocation_scope_protobuf_roundtrip_preserves_activation_fingerprint() {
         .unwrap(),
         OplogIndex::from_u64(81),
         Arc::new(activation()),
-        Principal::Agent(AgentPrincipal {
-            agent_id: owner.agent_id,
-        }),
+        owner_principal(&owner),
         InvocationExecutionMode::ReplayingCompleted,
-        IdempotencyKey::new("scope-protobuf-seed".to_string()),
+        InvocationId(uuid::Uuid::from_u128(0x0123456789abcdef_fedcba9876543210)),
         true,
-        IdempotencyKey::new("scope-stream-seed".to_string()),
+        InvocationId(uuid::Uuid::from_u128(0x0123456789abcdef_fedcba9876543211)),
     )
     .unwrap();
 
     let protobuf: golem_api_grpc::proto::golem::worker::EntityInvocationScope =
         scope.clone().into();
+    let execution_id = protobuf.idempotency_key.as_ref().unwrap();
+    assert_eq!(execution_id.high_bits, 0x0123456789abcdef);
+    assert_eq!(execution_id.low_bits, 0xfedcba9876543210);
+    let session_id = protobuf.stream_session_idempotency_key.as_ref().unwrap();
+    assert_eq!(session_id.high_bits, 0x0123456789abcdef);
+    assert_eq!(session_id.low_bits, 0xfedcba9876543211);
     let decoded: EntityInvocationScope = protobuf.try_into().unwrap();
     let json = serde_json::to_string(&scope).unwrap();
     let json_decoded: EntityInvocationScope = serde_json::from_str(&json).unwrap();
 
     assert_eq!(decoded, scope);
     assert_eq!(json_decoded, scope);
-    assert_eq!(scope.idempotency_key().value, "scope-protobuf-seed");
     assert_eq!(
-        scope.stream_session_idempotency_key().value,
-        "scope-stream-seed"
+        scope.idempotency_key().0.as_u128(),
+        0x0123456789abcdef_fedcba9876543210
+    );
+    assert_eq!(
+        scope.stream_session_idempotency_key().0.as_u128(),
+        0x0123456789abcdef_fedcba9876543211
     );
     assert_eq!(scope.mode(), InvocationExecutionMode::ReplayingCompleted);
     assert!(scope.logical_key_positions());
+    for field in ["idempotencyKey", "streamSessionIdempotencyKey"] {
+        let mut invalid = serde_json::to_value(&scope).unwrap();
+        invalid[field] = serde_json::json!("arbitrary-session-seed");
+        assert!(serde_json::from_value::<EntityInvocationScope>(invalid).is_err());
+    }
 }
 
 #[test]
@@ -488,13 +509,11 @@ fn invocation_scope_protobuf_requires_idempotency_key() {
         .unwrap(),
         OplogIndex::from_u64(81),
         Arc::new(activation()),
-        Principal::Agent(AgentPrincipal {
-            agent_id: owner.agent_id,
-        }),
+        owner_principal(&owner),
         InvocationExecutionMode::Live,
-        IdempotencyKey::new("required-protobuf-seed".to_string()),
+        InvocationId(uuid::Uuid::from_u128(0x0123456789abcdef_fedcba9876543212)),
         false,
-        IdempotencyKey::new("required-stream-seed".to_string()),
+        InvocationId(uuid::Uuid::from_u128(0x0123456789abcdef_fedcba9876543213)),
     )
     .unwrap();
     let mut protobuf: golem_api_grpc::proto::golem::worker::EntityInvocationScope = scope.into();
@@ -521,13 +540,11 @@ fn middleware_invocation_scope_roundtrips_through_binary_and_protobuf() {
         .unwrap(),
         OplogIndex::from_u64(84),
         middleware_activation.clone(),
-        Principal::Agent(AgentPrincipal {
-            agent_id: owner.agent_id.clone(),
-        }),
+        owner_principal(&owner),
         InvocationExecutionMode::ReplayingIncomplete,
-        IdempotencyKey::new("middleware-roundtrip-seed".to_string()),
+        InvocationId(uuid::Uuid::from_u128(0x0123456789abcdef_fedcba9876543214)),
         true,
-        IdempotencyKey::new("middleware-stream-seed".to_string()),
+        InvocationId(uuid::Uuid::from_u128(0x0123456789abcdef_fedcba9876543215)),
     )
     .unwrap();
     let request = EntityInvocationRequest {
@@ -547,7 +564,7 @@ fn middleware_invocation_scope_roundtrips_through_binary_and_protobuf() {
                 errors: Vec::new(),
             },
         }),
-        principal: scope.calling_principal().clone(),
+        caller: crate::base_model::caller::Caller::entry(scope.calling_principal().clone()),
         plan: EntityInvocationPlanReference::Root {
             plan: EntityInvocationPlan::new(vec![
                 EntityInvocationPlanLayer::Middleware {
@@ -693,13 +710,11 @@ fn mcp_activation_is_pinned_and_bound_to_bridge_revision_and_owner_environment()
             .unwrap(),
             OplogIndex::from_u64(7),
             Arc::new(activation.clone()),
-            Principal::Agent(AgentPrincipal {
-                agent_id: owner.agent_id,
-            }),
+            owner_principal(&owner),
             InvocationExecutionMode::ReplayingCompleted,
-            IdempotencyKey::new("mcp-activation-scope-seed".to_string()),
+            InvocationId(uuid::Uuid::from_u128(0x0123456789abcdef_fedcba9876543216)),
             true,
-            IdempotencyKey::new("mcp-activation-stream-seed".to_string()),
+            InvocationId(uuid::Uuid::from_u128(0x0123456789abcdef_fedcba9876543217)),
         )
     };
     assert!(make_scope(owner.clone()).is_ok());
@@ -878,9 +893,7 @@ fn invocation_scope_rejects_parent_that_does_not_precede_invocation_start() {
         owner: owner.clone(),
         entity: AgentEntity::Tool(ToolName::try_from("search").unwrap()),
     };
-    let principal = Principal::Agent(AgentPrincipal {
-        agent_id: owner.agent_id,
-    });
+    let principal = owner_principal(&owner);
 
     for parent_start_index in [OplogIndex::from_u64(42), OplogIndex::from_u64(43)] {
         let scope = EntityInvocationScope::new(
@@ -889,9 +902,9 @@ fn invocation_scope_rejects_parent_that_does_not_precede_invocation_start() {
             activation.clone(),
             principal.clone(),
             InvocationExecutionMode::Live,
-            IdempotencyKey::new("invalid-parent-scope-seed".to_string()),
+            InvocationId(uuid::Uuid::from_u128(0x0123456789abcdef_fedcba9876543218)),
             true,
-            IdempotencyKey::new("invalid-parent-stream-seed".to_string()),
+            InvocationId(uuid::Uuid::from_u128(0x0123456789abcdef_fedcba9876543219)),
         );
 
         assert!(
@@ -902,19 +915,16 @@ fn invocation_scope_rejects_parent_that_does_not_precede_invocation_start() {
 }
 
 #[test]
-fn missing_owner_component_id_is_rejected_by_protobuf() {
+fn missing_owner_agent_uuid_is_rejected_by_protobuf() {
     let protobuf = golem_api_grpc::proto::golem::worker::OwnedAgentEntityId {
         environment_id: Some(EnvironmentId::new().into()),
-        owner_agent_id: Some(golem_api_grpc::proto::golem::worker::AgentId {
-            component_id: None,
-            name: "Example(\"owner\")".to_string(),
-        }),
+        owner_agent_id: Some(golem_api_grpc::proto::golem::worker::AgentId { value: None }),
         entity: Some(AgentEntity::Tool(ToolName::try_from("search").unwrap()).into()),
     };
 
     let result = OwnedAgentEntityId::try_from(protobuf);
 
-    assert_eq!(result.unwrap_err(), "Missing AgentId.component_id");
+    assert_eq!(result.unwrap_err(), "Missing value in AgentId");
 }
 
 #[test]
@@ -964,5 +974,220 @@ fn entity_tool_middleware_name_desert_decodes_and_re_encodes_stored_names() {
     assert_eq!(
         desert_rust::deserialize::<AgentEntity>(&bytes).unwrap(),
         entity
+    );
+}
+
+#[test]
+fn entity_scope_refuses_a_calling_principal_that_is_not_its_owner_agent() {
+    use crate::base_model::caller::ToolPrincipal;
+
+    let owner = owner();
+    let scope_with = |calling_principal: Principal| {
+        EntityInvocationScope::new(
+            EntityInvocationId::new(
+                OwnedAgentEntityId {
+                    owner: owner.clone(),
+                    entity: AgentEntity::Tool(ToolName::try_from("search").unwrap()),
+                },
+                OplogIndex::from_u64(84),
+            )
+            .unwrap(),
+            OplogIndex::from_u64(81),
+            Arc::new(activation()),
+            calling_principal,
+            InvocationExecutionMode::Live,
+            InvocationId(uuid::Uuid::from_u128(0x5c0e)),
+            false,
+            InvocationId(uuid::Uuid::from_u128(0x5c0f)),
+        )
+    };
+    let accepted = scope_with(owner_principal(&owner)).unwrap();
+
+    // Another agent of the owner's type.
+    let other_agent = owner_principal(&OwnedAgentId::new(
+        owner.environment_id,
+        &AgentId::from_parts(7, 2),
+    ));
+    let owners_tool = Principal::Tool(ToolPrincipal {
+        issuer: "https://golem.example".to_string(),
+        environment_id: owner.environment_id,
+        tool_name: ToolName::try_from("search").unwrap(),
+    });
+    for refused in [other_agent, owners_tool, Principal::Anonymous] {
+        let kind = refused.kind();
+        assert_eq!(
+            scope_with(refused.clone()).unwrap_err(),
+            "Entity invocation calling principal must be its owner agent",
+            "{kind} was accepted by the constructor"
+        );
+
+        let mut json = serde_json::to_value(&accepted).unwrap();
+        json["callingPrincipal"] = serde_json::to_value(&refused).unwrap();
+        let error = serde_json::from_value::<EntityInvocationScope>(json)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("calling principal must be its owner agent"),
+            "{kind} was accepted from JSON: {error}"
+        );
+
+        let mut protobuf: golem_api_grpc::proto::golem::worker::EntityInvocationScope =
+            accepted.clone().into();
+        protobuf.calling_principal = Some(refused.into());
+        assert_eq!(
+            EntityInvocationScope::try_from(protobuf).unwrap_err(),
+            "Entity invocation calling principal must be its owner agent",
+            "{kind} was accepted from protobuf"
+        );
+    }
+}
+
+/// An oplog processor installation with `value` as its one parameter.
+fn pinned_processor(grant: u128, value: &str) -> InstalledPlugin {
+    InstalledPlugin {
+        installation_id: Uuid::from_u128(grant).into(),
+        installation_name: format!("processor-{grant}"),
+        environment_plugin_grant_id: Uuid::from_u128(grant).into(),
+        priority: PluginPriority(0),
+        parameters: BTreeMap::from([("callback-url".to_string(), value.to_string())]),
+        plugin_registration_id: Uuid::from_u128(0x100).into(),
+        plugin_name: "processor".to_string(),
+        plugin_version: "1.0.0".to_string(),
+        oplog_processor_component_id: Some(Uuid::from_u128(0x101).into()),
+        oplog_processor_component_revision: Some(ComponentRevision::INITIAL),
+        installed_by: Uuid::from_u128(0x102).into(),
+    }
+}
+
+/// `activation` with `plugin` pinned in its policy's provision.
+fn pinning(activation: EntityActivation, plugin: InstalledPlugin) -> EntityActivation {
+    let mut policy = activation.policy.clone();
+    let (EntityActivationPolicy::Tool { provision, .. }
+    | EntityActivationPolicy::ToolMiddleware { provision, .. }) = &mut policy;
+    provision.plugins = vec![plugin];
+    EntityActivation::new_with_source(
+        activation.source.clone(),
+        activation.deployment_revision,
+        policy,
+        activation.filesystem,
+    )
+    .unwrap()
+}
+
+#[test]
+fn an_activation_without_installation_parameters_has_a_fingerprint_over_its_contents() {
+    let original = pinning(activation(), pinned_processor(0x41, "tool-value-9c2e"));
+
+    let cleaned = original.without_installation_parameters().unwrap().unwrap();
+
+    let plugins = &cleaned.policy().provision().plugins;
+    assert_eq!(plugins.len(), 1);
+    assert!(plugins[0].parameters.is_empty());
+    assert_eq!(
+        plugins[0].environment_plugin_grant_id,
+        original.policy().provision().plugins[0].environment_plugin_grant_id
+    );
+    assert_eq!(cleaned.source, original.source);
+    assert_eq!(cleaned.deployment_revision, original.deployment_revision);
+    assert_eq!(cleaned.filesystem, original.filesystem);
+    assert_ne!(cleaned.fingerprint(), original.fingerprint());
+    assert_eq!(
+        cleaned,
+        EntityActivation::new_with_source(
+            cleaned.source.clone(),
+            cleaned.deployment_revision,
+            cleaned.policy.clone(),
+            cleaned.filesystem,
+        )
+        .unwrap()
+    );
+    // Both decodings that check the fingerprint accept the cleaned activation.
+    let json = serde_json::to_string(&cleaned).unwrap();
+    assert_eq!(
+        serde_json::from_str::<EntityActivation>(&json).unwrap(),
+        cleaned
+    );
+    let protobuf: golem_api_grpc::proto::golem::worker::EntityActivation = cleaned.clone().into();
+    assert_eq!(EntityActivation::try_from(protobuf).unwrap(), cleaned);
+    // The activation that ran keeps its parameters.
+    assert_eq!(
+        original.policy().provision().plugins[0].parameters,
+        BTreeMap::from([("callback-url".to_string(), "tool-value-9c2e".to_string())])
+    );
+}
+
+#[test]
+fn an_activation_without_pinned_parameters_does_not_change() {
+    assert_eq!(
+        activation().without_installation_parameters().unwrap(),
+        None
+    );
+    assert_eq!(
+        middleware_activation()
+            .without_installation_parameters()
+            .unwrap(),
+        None
+    );
+    let mut plugin = pinned_processor(0x42, "unused");
+    plugin.parameters.clear();
+    assert_eq!(
+        pinning(activation(), plugin)
+            .without_installation_parameters()
+            .unwrap(),
+        None
+    );
+}
+
+#[test]
+fn a_plan_without_installation_parameters_cleans_every_layer() {
+    let layers = |middleware: EntityActivation, tool: EntityActivation| {
+        EntityInvocationPlan::new(vec![
+            EntityInvocationPlanLayer::Middleware {
+                activation: middleware,
+                parameters: TypedSchemaValue::new(
+                    crate::schema::SchemaGraph::anonymous(crate::schema::SchemaType::u64()),
+                    crate::schema::SchemaValue::U64(7),
+                ),
+                expected_definition: None,
+                presented_definition: None,
+                next_effective_definition: tool_definition(),
+                compatibility: None,
+            },
+            EntityInvocationPlanLayer::Tool { activation: tool },
+        ])
+        .unwrap()
+    };
+    let plan = layers(
+        pinning(
+            middleware_activation(),
+            pinned_processor(0x43, "middleware-value"),
+        ),
+        pinning(activation(), pinned_processor(0x44, "tool-value")),
+    );
+
+    let cleaned = plan.without_installation_parameters().unwrap().unwrap();
+
+    assert_eq!(cleaned.len(), plan.len());
+    cleaned.validate().unwrap();
+    for position in 0..plan.len() as u32 {
+        let activation = cleaned.layer(position).unwrap().activation();
+        assert!(
+            activation
+                .policy()
+                .provision()
+                .plugins
+                .iter()
+                .all(|plugin| plugin.parameters.is_empty())
+        );
+        assert_ne!(
+            activation.fingerprint(),
+            plan.layer(position).unwrap().activation().fingerprint()
+        );
+    }
+    assert_eq!(
+        layers(middleware_activation(), activation())
+            .without_installation_parameters()
+            .unwrap(),
+        None
     );
 }

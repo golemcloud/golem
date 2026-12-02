@@ -9,6 +9,107 @@ import {
   ToolInvokeError,
 } from "../src/Tool.js"
 import { invokeRegistered } from "../src/internal/tool/runtime.js"
+import * as Durability from "../src/Durability.js"
+import * as Host from "./mocks/golem-durability.js"
+import * as Http from "../src/Http.js"
+import { compileDefinition } from "../src/internal/tool/model.js"
+import { readFileSync } from "node:fs"
+
+it("encodes the shared report HTTP declarations", () => {
+  const definition = toolDefinition("report", { http: Http.mount("/reports") })
+    .command("generate", (c) =>
+      c.http(Http.post("/generate")).body((b) => b.returns(Schema.String)),
+    )
+    .command("status", (c) =>
+      c.http(Http.get("/status/{id}")).body((b) => b.positional("id", Schema.String)),
+    )
+    .command("admin", (c) =>
+      c
+        .http(Http.prefix("/admin"))
+        .command("purge", (p) =>
+          p.http(Http.delete("/purge/{id}")).body((b) => b.positional("id", Schema.String)),
+        ),
+    )
+  const { wire } = compileDefinition(definition)
+  const path = (segments: NonNullable<typeof wire.httpMount>["pathPrefix"]) =>
+    "/" +
+    segments
+      .map((s) =>
+        s.tag === "literal"
+          ? s.val
+          : `{${s.tag === "remaining-path-variable" ? "*" : ""}${s.val.variableName}}`,
+      )
+      .join("/")
+  const commands: unknown[] = []
+  const visit = (index: number, names: string[]) => {
+    const node = wire.commands.nodes[index]!
+    if (node.http?.tag === "prefix")
+      commands.push({ command: names.join("."), prefix: path(node.http.val.pathSuffix) })
+    if (node.http?.tag === "endpoint")
+      commands.push({
+        command: names.join("."),
+        method: node.http.val.httpMethod.tag.toUpperCase(),
+        suffix: path(node.http.val.pathSuffix),
+      })
+    for (const child of node.subcommands) visit(child, [...names, wire.commands.nodes[child]!.name])
+  }
+  visit(0, [])
+  expect({ mount: path(wire.httpMount!.pathPrefix), commands }).toEqual(
+    JSON.parse(
+      readFileSync(new URL("../../../test-data/tool-http-report.json", import.meta.url), "utf8"),
+    ),
+  )
+  expect(wire.commands.nodes[1]!.http).toMatchObject({ tag: "endpoint", val: { mode: undefined } })
+})
+
+it("preserves tool endpoint options and rejects agent admission", () => {
+  const declaration = Http.post("/events?filter={filter}", {
+    routeId: "report-events",
+    mode: "durableStreams",
+    headers: { "X-Trace": "trace" },
+    responseHeaders: { "X-Report": "ready" },
+    durableStreams: {
+      slots: [{ source: "output", slot: "stdout", name: "events", contentType: "text/plain" }],
+      load: { maxConcurrentReadersPerStream: 3, maxAppendRequestsPerSecondPerStream: 7 },
+    },
+  })
+  const definition = toolDefinition("options", { http: Http.mount("/options") }).command(
+    "events",
+    (c) =>
+      c
+        .http(declaration)
+        .body((b) => b.positional("filter", Schema.String).positional("trace", Schema.String)),
+  )
+  const endpoint = compileDefinition(definition).wire.commands.nodes[1]!.http
+  expect(endpoint).toMatchObject({
+    tag: "endpoint",
+    val: {
+      routeId: "report-events",
+      mode: "durable-streams",
+      headerVars: [{ headerName: "X-Trace", variableName: "trace" }],
+      queryVars: [{ queryParamName: "filter", variableName: "filter" }],
+      responseHeaders: [{ name: "X-Report", value: "ready" }],
+      durableStreams: {
+        slots: [
+          { source: { tag: "output", val: "stdout" }, name: "events", contentType: "text/plain" },
+        ],
+        load: { maxConcurrentReadersPerStream: 3, maxAppendRequestsPerSecondPerStream: 7 },
+      },
+    },
+  })
+  expect(() => Http.compileToolHttp(Http.post("/events", { auth: true }))).toThrow("export")
+  expect(() => Http.compileToolMount(Http.mount("/{agent-type}"))).toThrow("system variables")
+  for (const mount of [
+    Http.mount("/reports", { agentIdBinding: Http.agentId.query("instance") }),
+    Http.mount("/reports/{instance}", {
+      agentIdBinding: Http.agentId.path("instance"),
+      createRoute: "/reports",
+    }),
+    { ...Http.mount("/reports"), createRoute: [] },
+  ]) {
+    expect(() => Http.compileToolMount(mount)).toThrow("only a path")
+  }
+})
 
 const input = () => {
   const codec = Effect.runSync(compile(Schema.Struct({})))
@@ -64,10 +165,35 @@ describe("registered tool guest runtime", () => {
       undefined,
       undefined,
       undefined,
-      {},
     )
     const codec = Effect.runSync(compile(Schema.String))
     await expect(Effect.runPromise(codec.decode(result.result!.value))).resolves.toBe("value!")
+  })
+
+  it("runs custom durability in registered layer acquisition and release", async () => {
+    Host.__resetAll()
+    const durable = (name: string) =>
+      Durability.wrapInfallible(
+        {
+          iface: "",
+          function: name,
+          functionType: Durability.FunctionType.writeRemote,
+          requestSchema: Schema.Struct({}),
+          success: Schema.String,
+        },
+        {},
+        Effect.succeed(name),
+      )
+    toolDefinition("layer-durability")
+      .body((body) => body)
+      .implement(
+        { layerDurability: () => Effect.void },
+        Layer.effectDiscard(Effect.acquireRelease(durable("acquire"), () => durable("release"))),
+      )
+    await expect(
+      invokeRegistered("layer-durability", [], input(), undefined, undefined, undefined),
+    ).resolves.toEqual({ result: undefined })
+    expect(Host.__getBeginCalls().map((call) => call.functionName)).toEqual(["acquire", "release"])
   })
 
   it("closes the registered layer scope after output encoding", async () => {
@@ -92,7 +218,7 @@ describe("registered tool guest runtime", () => {
         layer,
       )
 
-    await invokeRegistered("scoped", [], input(), undefined, undefined, undefined, {})
+    await invokeRegistered("scoped", [], input(), undefined, undefined, undefined)
     expect(finalized).toBe(true)
   })
 
@@ -102,7 +228,7 @@ describe("registered tool guest runtime", () => {
       .implement({ failure: () => Effect.fail(err("rejected", { reason: "no" })) })
 
     await expect(
-      invokeRegistered("failure", [], input(), undefined, undefined, undefined, {}),
+      invokeRegistered("failure", [], input(), undefined, undefined, undefined),
     ).rejects.toMatchObject({
       tag: "custom-error",
       val: { name: "rejected" },
@@ -115,7 +241,7 @@ describe("registered tool guest runtime", () => {
       .body((body) => body.input({ required: true }).output({ required: true }))
       .implement({ requiredStreams: requiredHandler })
     await expect(
-      invokeRegistered("required-streams", [], input(), undefined, undefined, undefined, {}),
+      invokeRegistered("required-streams", [], input(), undefined, undefined, undefined),
     ).rejects.toMatchObject({ tag: "invalid-input" })
     expect(requiredHandler).not.toHaveBeenCalled()
 
@@ -126,15 +252,7 @@ describe("registered tool guest runtime", () => {
     const supplied = iterator()
     const stdout = writer()
     await expect(
-      invokeRegistered(
-        "absent-streams",
-        [],
-        input(),
-        supplied.value,
-        stdout as never,
-        undefined,
-        {},
-      ),
+      invokeRegistered("absent-streams", [], input(), supplied.value, stdout as never, undefined),
     ).rejects.toMatchObject({ tag: "invalid-input" })
     expect(absentHandler).not.toHaveBeenCalled()
     expect(supplied.return_).toHaveBeenCalledOnce()
@@ -146,21 +264,13 @@ describe("registered tool guest runtime", () => {
       .body((body) => body.input())
       .implement({ streams: () => Effect.void })
     const unused = iterator()
-    await invokeRegistered("streams", [], input(), unused.value, undefined, undefined, {})
+    await invokeRegistered("streams", [], input(), unused.value, undefined, undefined)
     expect(unused.return_).toHaveBeenCalledOnce()
 
     const rejected = iterator()
     const stdout = writer()
     await expect(
-      invokeRegistered(
-        "streams",
-        ["missing"],
-        input(),
-        rejected.value,
-        stdout as never,
-        undefined,
-        {},
-      ),
+      invokeRegistered("streams", ["missing"], input(), rejected.value, stdout as never, undefined),
     ).rejects.toMatchObject({ tag: "invalid-command-path" })
     expect(rejected.return_).toHaveBeenCalledOnce()
     expect(stdout.finish).toHaveBeenCalledOnce()
@@ -180,7 +290,7 @@ describe("registered tool guest runtime", () => {
     }
 
     await expect(
-      invokeRegistered("empty-stdin-chunk", [], input(), stdin, undefined, undefined, {}),
+      invokeRegistered("empty-stdin-chunk", [], input(), stdin, undefined, undefined),
     ).rejects.toMatchObject({ tag: "invalid-input" })
   })
 
@@ -226,7 +336,6 @@ describe("registered tool guest runtime", () => {
         undefined,
         stdout as never,
         stderr as never,
-        {},
       ).finally(() => (settled = true))
       await bothTerminalsStarted
       expect(stdout.finish).toHaveBeenCalledOnce()
@@ -264,7 +373,6 @@ describe("registered tool guest runtime", () => {
         undefined,
         outputs[0] as never,
         outputs[1] as never,
-        {},
       )
       if (declared) await expect(invocation).rejects.toMatchObject({ tag: "custom-error" })
       else await expect(invocation).resolves.toEqual({ result: undefined })
@@ -310,7 +418,6 @@ describe("registered tool guest runtime", () => {
         undefined,
         stdout as never,
         stderr as never,
-        {},
       )
       const malformed = ["result", "error-payload", "undeclared"].includes(kind)
       if (malformed) await expect(invocation).rejects.toMatchObject({ tag: "invalid-result" })
@@ -351,7 +458,6 @@ describe("registered tool guest runtime", () => {
           undefined,
           stdout as never,
           stderr as never,
-          {},
         )
         if (fault === "interrupt")
           await expect(invocation).rejects.not.toMatchObject({ tag: "invalid-result" })
@@ -408,7 +514,6 @@ describe("registered tool guest runtime", () => {
         stdin.value,
         stdout.writer as never,
         stderr.writer as never,
-        {},
       ).then(
         (result) => ({ tag: "success" as const, result }),
         (error) => ({ tag: "failure" as const, error }),

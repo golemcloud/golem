@@ -5,6 +5,7 @@ import {
   getSelfMetadata,
   ok,
   type PermissionCard,
+  type Caller,
   type Principal,
   s,
   toolDefinition,
@@ -14,6 +15,7 @@ import type { QuotaToken, SchemaGraph, Secret } from 'golem:core/types@2.0.0';
 import { Reservation, reserve } from 'golem:quota/types@1.5.0';
 import { reveal } from 'golem:secrets/reveal@0.1.0';
 import { z } from 'zod/v4';
+import { createPromise } from 'golem:api/host@1.5.0';
 
 const U32 = s.u32() as unknown as z.ZodType<number, number>;
 
@@ -42,8 +44,9 @@ const MatrixRejection = z.object({
   retryable: z.boolean(),
 });
 
-function principalName(principal: Principal): string {
-  return principal.tag === 'oidc' ? `oidc:${principal.sub}` : principal.tag;
+/** Both roles of the caller: "<original>|<immediate>", each "<kind> <ref text>" or "anonymous". */
+function principalName(caller: { original: Principal; immediate: Principal }): string {
+  return `${caller.original.toString()}|${caller.immediate.toString()}`;
 }
 
 const SecretExchange = z.object({
@@ -89,11 +92,11 @@ function revealString(secret: Secret): string {
   return value.val;
 }
 
-function resourceEvidence(context: { principal: Principal }) {
+function resourceEvidence(context: { caller: Caller }) {
   return {
     provider: 'typescript',
-    principal: principalName(context.principal),
-    ownerAgentId: getSelfMetadata().agentId.agentId,
+    principal: principalName(context.caller),
+    ownerAgentId: getSelfMetadata().agentId.toString(),
   };
 }
 
@@ -202,8 +205,8 @@ toolDefinition('matrix-core')
             BigInt(request.dimensions.width) * BigInt(request.dimensions.height) * multiplier +
             BigInt(request.labels.length),
           labelSummary: [...request.labels].reverse().join('|'),
-          principal: principalName(context.principal),
-          ownerAgentId: getSelfMetadata().agentId.agentId,
+          principal: principalName(context.caller),
+          ownerAgentId: getSelfMetadata().agentId.toString(),
         });
       },
     }),
@@ -243,6 +246,21 @@ toolDefinition('ts-streaming')
 
       if (mode === 'resource-exhausted') {
         await writer.abort(new ToolStreamError({ tag: 'resource-exhausted' }));
+        return ok(bytesRead);
+      }
+
+      if (mode === 'referenced-timer-unawaited' || mode === 'referenced-timer-awaited') {
+        await writer.write(new TextEncoder().encode('ts-before-return:'));
+        if (mode === 'referenced-timer-awaited') {
+          await new Promise<void>((resolve) =>
+            setTimeout(() => {
+              createPromise();
+              resolve();
+            }, 20),
+          );
+        } else {
+          setTimeout(() => createPromise(), 1000);
+        }
         return ok(bytesRead);
       }
 

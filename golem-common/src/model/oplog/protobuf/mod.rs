@@ -17,8 +17,8 @@ use std::collections::{BTreeMap, HashMap};
 use crate::base_model::OplogIndex;
 use crate::model::component::PluginPriority;
 use crate::model::oplog::{
-    HostStreamKind, LogLevel, OplogCursor, OplogErrorKind, PluginInstallationDescription,
-    PublicTypedAgentConfigEntry,
+    HostStreamKind, LogLevel, OplogCursor, OplogErrorKind, OplogScan, OplogScanAllowance,
+    PluginInstallationDescription, PublicTypedAgentConfigEntry,
 };
 
 fn decode_attachment_observation(
@@ -83,6 +83,7 @@ impl From<golem_api_grpc::proto::golem::worker::OplogCursor> for OplogCursor {
         Self {
             next_oplog_index: value.next_oplog_index,
             current_component_revision: value.current_component_revision,
+            query_hash: value.query_hash,
         }
     }
 }
@@ -92,6 +93,54 @@ impl From<OplogCursor> for golem_api_grpc::proto::golem::worker::OplogCursor {
         Self {
             next_oplog_index: value.next_oplog_index,
             current_component_revision: value.current_component_revision,
+            query_hash: value.query_hash,
+        }
+    }
+}
+
+impl From<golem_api_grpc::proto::golem::worker::OplogScanAllowance> for OplogScanAllowance {
+    fn from(value: golem_api_grpc::proto::golem::worker::OplogScanAllowance) -> Self {
+        Self {
+            entries: value.entries,
+            millis: value.millis,
+        }
+    }
+}
+
+impl From<OplogScanAllowance> for golem_api_grpc::proto::golem::worker::OplogScanAllowance {
+    fn from(value: OplogScanAllowance) -> Self {
+        Self {
+            entries: value.entries,
+            millis: value.millis,
+        }
+    }
+}
+
+impl TryFrom<golem_api_grpc::proto::golem::worker::OplogScan> for OplogScan {
+    type Error = String;
+
+    fn try_from(
+        value: golem_api_grpc::proto::golem::worker::OplogScan,
+    ) -> Result<Self, Self::Error> {
+        Ok(Self {
+            limit: value
+                .limit
+                .ok_or("Missing limit field in OplogScan")?
+                .into(),
+            charged_entries: value.charged_entries,
+            charged_millis: value.charged_millis,
+            exhausted: value.exhausted,
+        })
+    }
+}
+
+impl From<OplogScan> for golem_api_grpc::proto::golem::worker::OplogScan {
+    fn from(value: OplogScan) -> Self {
+        Self {
+            limit: Some(value.limit.into()),
+            charged_entries: value.charged_entries,
+            charged_millis: value.charged_millis,
+            exhausted: value.exhausted,
         }
     }
 }
@@ -101,11 +150,8 @@ impl From<PluginInstallationDescription>
 {
     fn from(plugin_installation_description: PluginInstallationDescription) -> Self {
         golem_api_grpc::proto::golem::worker::PluginInstallationDescription {
-            environment_plugin_grant_id: Some(
-                plugin_installation_description
-                    .environment_plugin_grant_id
-                    .into(),
-            ),
+            installation_name: plugin_installation_description.installation_name,
+            installation_id: Some(plugin_installation_description.installation_id.into()),
             plugin_priority: plugin_installation_description.plugin_priority.0,
             plugin_name: plugin_installation_description.plugin_name,
             plugin_version: plugin_installation_description.plugin_version,
@@ -124,9 +170,10 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::PluginInstallationDescription
         value: golem_api_grpc::proto::golem::worker::PluginInstallationDescription,
     ) -> Result<Self, Self::Error> {
         Ok(PluginInstallationDescription {
-            environment_plugin_grant_id: value
-                .environment_plugin_grant_id
-                .ok_or("Missing environment_plugin_grant_id field")?
+            installation_name: value.installation_name,
+            installation_id: value
+                .installation_id
+                .ok_or("Missing installation_id field")?
                 .try_into()?,
             plugin_priority: PluginPriority(value.plugin_priority),
             plugin_name: value.plugin_name,
@@ -236,7 +283,7 @@ fn oplog_error_kind_from_proto(kind: i32) -> Result<OplogErrorKind, String> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 mod cards;
 
@@ -247,3 +294,5 @@ mod spans;
 mod raw;
 
 mod public;
+
+mod replay_divergence;

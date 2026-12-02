@@ -130,14 +130,9 @@ fn foreign_value_types_round_trip() {
     round_trip(bit_vec::BitVec::from_elem(13, true));
     round_trip(bit_vec::BitVec::new());
 
-    round_trip(chrono::NaiveDate::from_ymd_opt(2026, 6, 10).unwrap());
-    round_trip(
-        chrono::NaiveDate::from_ymd_opt(1999, 12, 31)
-            .unwrap()
-            .and_hms_nano_opt(23, 59, 59, 123_456_789)
-            .unwrap(),
-    );
-    round_trip(chrono::NaiveTime::from_hms_nano_opt(13, 45, 30, 987_654_321).unwrap());
+    round_trip(jiff::civil::Date::new(2026, 6, 10).unwrap());
+    round_trip(jiff::civil::DateTime::new(1999, 12, 31, 23, 59, 59, 123_456_789).unwrap());
+    round_trip(jiff::civil::Time::new(13, 45, 30, 987_654_321).unwrap());
 }
 
 /// Round-trip the foreign / wrapper "leaf" types (A2 schema-native shapes) used
@@ -230,8 +225,8 @@ fn model_target_types_round_trip() {
     use crate::base_model::environment::EnvironmentId;
     use crate::base_model::worker::{RevertToOplogIndex, RevertWorkerTarget};
     use crate::base_model::{
-        AgentFingerprint, AgentId, AgentStatus, IdempotencyKey, OplogIndex, PromiseId,
-        TransactionId,
+        AgentFingerprint, AgentId, AgentStatus, IdempotencyKey, InvocationId, OplogIndex,
+        PromiseId, TransactionId,
     };
     use crate::model::quota::{Reservation, ReserveResult};
     use crate::model::retry_policy::{NamedRetryPolicy, Predicate, PredicateValue, RetryPolicy};
@@ -254,21 +249,37 @@ fn model_target_types_round_trip() {
         );
     }
 
-    let component_id = ComponentId::from(uuid::Uuid::from_u64_pair(1, 2));
-    let agent_id = AgentId {
-        component_id,
-        agent_id: "weather-agent".to_string(),
-    };
+    let agent_id = AgentId::from_parts(7, 1);
 
     // base_model leaves / records
-    round_trip(agent_id.clone());
+    round_trip(agent_id);
     round_trip(AgentFingerprint::from(uuid::Uuid::from_u64_pair(3, 4)));
+    round_trip(InvocationId::from(uuid::Uuid::from_u64_pair(
+        0x0123456789abcdef,
+        0xfedcba9876543210,
+    )));
     round_trip(IdempotencyKey::new("idem-1".to_string()));
     round_trip(OplogIndex::from_u64(42));
     round_trip(PromiseId {
-        agent_id: agent_id.clone(),
+        agent_id,
+        fingerprint: AgentFingerprint::from(uuid::Uuid::from_u64_pair(9, 10)),
         oplog_idx: OplogIndex::from_u64(7),
     });
+    // A promise ID that a guest returns has the shape of the WIT `promise-id` record, where the
+    // fingerprint is a plain `uuid`.
+    let guest_promise_id = golem_schema::PromiseId::new(
+        golem_schema::AgentId::new(agent_id.as_uuid()),
+        uuid::Uuid::from_u64_pair(9, 10),
+        7,
+    );
+    assert_eq!(
+        PromiseId::from_value(&guest_promise_id.to_value()).expect("decode guest promise id"),
+        PromiseId {
+            agent_id,
+            fingerprint: AgentFingerprint::from(uuid::Uuid::from_u64_pair(9, 10)),
+            oplog_idx: OplogIndex::from_u64(7),
+        }
+    );
     round_trip(TransactionId::new("tx-1"));
     round_trip(AgentStatus::Running);
     round_trip(AgentStatus::Failed);

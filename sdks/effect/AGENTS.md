@@ -7,17 +7,26 @@ QuickJS-backed WASI Preview 3 components.
 
 - Agent metadata uses `id`, methods use `input`, and `defineAgent` returns a spec with `.client` and
   `.implement(...)`. Do not reintroduce `constructorParams`, `params`, or standalone old clients.
-- Durable agents expose `client.get`, `getPhantom`, and `newPhantom`; ephemeral agents expose
-  `getPhantom` and `newPhantom`. RPC call/trigger/schedule input is one object. Awaited calls are
-  fiber-interruptible.
+- Agent IDs are opaque UUIDs that the host issues. `AgentId` (a branded string, the lower-case UUID text) is
+  the only ID type; `AgentId.parse` checks only the text form. Guest code never derives an ID
+  offline and never reads the agent type or constructor input out of an ID.
+- Durable agents expose `client.bindSelf`, `upsert`, `create`, and `getById`; ephemeral agents
+  expose only `upsert`. `upsert(input)` takes no overrides. `create(input, { keyed, config, env })`
+  makes a new agent with a new ID, or with `keyed: true` the keyed agent of the input, which fails
+  with a typed `conflict` when the key is current. `getById(id)` never creates: an unknown or
+  wrong-type ID is a typed `not-found`. Every durable remote client has an `agentId` Effect that
+  calls the WIT `agent-id` method, so a method named `agentId` is not part of a typed client. RPC
+  call/trigger/schedule input is one object. Awaited calls are fiber-interruptible: the interrupt
+  aborts the signal that `invokeAndAwait` passes to `withSignal` from `wasm-rquickjs:import-abort`,
+  so the runtime drops the import. `trigger`/`schedule` return scoped `Invocation` handles; closing
+  the scope or interrupting `awaitResult` only detaches.
 - `defineAgentClient({ name, id, methods, mode?, config? })` is the recommended full caller-owned
-  client with `agentId` and lifecycle factories. Its method-only `{ methods }` form has neither
-  factory nor identity constructor and binds without discovery using durable results. Unimplemented
-  `defineAgent` specs remain available as shared definitions. `identity.client(clientDefinition)` validates
-  declared names and constructor schemas before opening RPC.
-  `DynamicClient.bind(identity)` uses schema-native values with no client definition or discovery. Full
-  ephemeral specs and reflected ephemeral types reject generic existing-ID binding; use their
-  `getPhantom` or `newPhantom` factories. `identity.dynamicClient()` binds schema-native values.
+  client with lifecycle factories. Its method-only `{ methods }` form has no factory; bind it with
+  `Client.bind(id, definition)`, which reads the agent type from `getAgentTypeByAgentId` and
+  connects through `getById`. Unimplemented `defineAgent` specs remain available as shared
+  definitions. `DynamicClient.bind(id)` uses schema-native values with no client definition.
+  Ephemeral specs, ephemeral client definitions, and reflected ephemeral types reject binding to
+  an ID with `ClientBindingError`.
 - Config secrets are `Schema.Redacted` opaque handles. They are uncached, excluded from overrides,
   and never snapshotted.
 - Implement agents with `{ init, methods, snapshot? }`. `init` determines the state type;
@@ -51,17 +60,23 @@ QuickJS-backed WASI Preview 3 components.
   marks a handle so a restore drops it.
 - Durability uses `golem:durability/durability@1.6.0`. Successful/typed-failure wrappers finish the
   live resource exactly once; defects, interruption, and encode failures drop it unfinished.
-  Custom durability is sequential-only, including properly nested operations. A body may await
-  host calls only when no unrelated guest work runs during the wait. Do not overlap wrappers with
-  other fibers, concurrent effects, or promises, including ordinary host calls: sibling effects can
-  acquire the wrong scope and cause incorrect replay or invocation failure. Misuse is not reliably
-  detected. Await nested operations; do not detach work. Stop and join children before the body
-  exits, including on failure or interruption. Structured finalization alone does not isolate scopes.
+  Custom scopes are fiber-local (`internal/customScope.ts`): fibers carry the
+  `CurrentCustomScope` token, and the composed `Tracer.context` hook swaps the runtime's
+  `wasm-rquickjs:custom-invocation-context` token for each run segment. `withCustomScopes` wraps
+  every agent, tool and middleware entry; it also installs a scheduler that yields through Promise
+  jobs registered in the root token, because the default `setImmediate` yield is a recorded root
+  host call that replay of a completed scope cannot repeat. A parent waits for its registered
+  children before it finishes or drops. Escaped work runs in the nearest open ancestor or the
+  invocation root. The runtime records a timer's sleep in the scope that registered the timer.
 - Do not add Golem 1.5 compatibility shims or claims. Complete cross-language acceptance is still a
   final parity gate. Runtime discovery is in `Reflection`, immutable schema views in `SchemaRef`,
-  and value-only identity binding in `DynamicClient`. Parse strings through `AgentIdentity.parse`
-  once; pass parsed identities to typed, reflected, and dynamic binding. Narrow reflected `mode`
-  before selecting a lifecycle factory; ephemeral clients expose identity only in invocation metadata.
+  and value-only binding in `DynamicClient`. Parse ID text through `AgentId.parse` once; pass the
+  typed `AgentId` to typed, reflected, and dynamic binding. Narrow reflected `mode` before
+  selecting a lifecycle factory; ephemeral clients expose their ID only in invocation metadata.
+- Snapshot envelopes are `{ version: 2, state }`; a 1.6 envelope (`version: 1`) is still read, and its
+  principal is checked and dropped. Restoration reads the agent type from
+  `GOLEM_AGENT_TYPE` and decodes the constructor input from the `constructor` parameter of
+  `load-snapshot`, as `initialize` decodes its input.
 
 The CLI accepts middleware metadata and attachment. Runtime traversal and invocation gates remain
 separate concerns and must be tested independently.

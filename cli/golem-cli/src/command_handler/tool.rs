@@ -24,9 +24,7 @@ use crate::command_handler::log::render_command_output_document_masked;
 use crate::context::Context;
 use crate::error::PipedExitCode;
 use crate::error::service::MapServiceError;
-use crate::log::{
-    LogColorize, end_for_closed_output, eprint_line, is_closed_pipe, log_action, print_text,
-};
+use crate::log::{LogColorize, end_for_closed_output, eprint_line, is_closed_pipe, log_action};
 use crate::model::agent::RawAgentId;
 use crate::model::environment::{
     EnvironmentResolveMode, EnvironmentToolGrantCreateView, EnvironmentToolGrantDeleteView,
@@ -35,18 +33,17 @@ use crate::model::environment::{
 };
 use crate::model::format::Format;
 use crate::model::tool_deployment::{DeployedToolListView, DeployedToolView};
-use crate::model::tool_invoke::{ToolInvocationSessionView, ToolInvokeView};
+use crate::model::tool_invoke::{ToolInvocationSessionView, ToolInvokeHelpView, ToolInvokeView};
 use crate::model::tool_middleware::*;
 use crate::model::tool_release::{ToolReleaseListView, ToolReleaseView};
 use anyhow::{anyhow, bail};
-use chrono::{DateTime, Utc};
 use golem_client::api::{
     AgentClient, EnvironmentClient, EnvironmentToolGrantsClient,
     EnvironmentToolMiddlewareGrantsClient, ToolMiddlewareReleasesClient, ToolReleasesClient,
 };
 use golem_client::invocation_session::{
     InvocationSession, InvocationSessionStateSnapshot, ReconnectPolicy,
-    drive_native_tool_session_until,
+    drive_native_tool_session_with_stop,
 };
 use golem_client::model::{
     NativeToolDefinition, NativeToolDescribeRequest, NativeToolInvocationMode,
@@ -75,6 +72,7 @@ use golem_common::model::{AgentId, IdempotencyKey};
 use golem_common::schema::tool::Tool;
 use golem_common::schema::{ExternalTypedSchemaValue, SchemaGraph, SchemaType, SchemaValue};
 use golem_schema::tool::argv as arguments;
+use jiff::Timestamp;
 use std::io::Read;
 use std::path::Path;
 use std::pin::Pin;
@@ -348,14 +346,6 @@ impl ToolCommandHandler {
         {
             bail!("--trigger and --schedule-at cannot be used with live streams");
         }
-        if args.lookup
-            && args
-                .idempotency_key
-                .as_ref()
-                .is_none_or(|key| key.value == "-")
-        {
-            bail!("--lookup requires an explicit --idempotency-key other than '-'");
-        }
         let environment = self
             .ctx
             .environment_handler()
@@ -380,9 +370,7 @@ impl ToolCommandHandler {
         } else {
             unreachable!("clap requires exactly one native tool target")
         };
-        let (command_path, input) = if args.lookup {
-            (args.tool_args, None)
-        } else {
+        let (command_path, input) = {
             let definition = self
                 .describe_bound_tool(&owner, args.tool_name.as_str())
                 .await?;
@@ -390,8 +378,10 @@ impl ToolCommandHandler {
                 .map_err(anyhow::Error::msg)?
             {
                 arguments::ParsedToolArguments::Help(help) => {
-                    print_text(help);
-                    return Ok(());
+                    return self
+                        .ctx
+                        .log_handler()
+                        .log_output(ToolInvokeHelpView { help });
                 }
                 arguments::ParsedToolArguments::Invoke {
                     command_path,
@@ -417,6 +407,7 @@ impl ToolCommandHandler {
             let initial = InvocationSessionStateSnapshot {
                 delivered_output_cursors: Default::default(),
                 stable_stream_bindings: Default::default(),
+                accepted_invocation: None,
                 pending_operation: Some(PublicClientMessage::ToolStart {
                     attempt_id: uuid::Uuid::new_v4(),
                     application: owner.application_name.to_string(),
@@ -434,7 +425,7 @@ impl ToolCommandHandler {
                 session_token: None,
             };
             let mut reader = match args.stdin {
-                Some(path) if path == Path::new("-") => Some(process_stdin_reader()),
+                Some(path) if path == Path::new("-") => Some(process_stdin_reader()?),
                 Some(path) => Some(Box::pin(tokio::fs::File::open(&path).await.map_err(
                     |error| anyhow!("Failed to open tool stdin '{}': {error}", path.display()),
                 )?) as Pin<Box<dyn AsyncRead + Send>>),
@@ -460,7 +451,10 @@ impl ToolCommandHandler {
                 None
             };
             let session = InvocationSession::open(
-                Arc::new(CliSessionRequestProvider::new(self.ctx.clone())),
+                Arc::new(CliSessionRequestProvider::new(
+                    self.ctx.clone(),
+                    owner.environment.environment_id,
+                )),
                 connector,
                 ReconnectPolicy::Unlimited,
                 initial,
@@ -472,12 +466,15 @@ impl ToolCommandHandler {
             let cancelled = async {
                 let _ = tokio::signal::ctrl_c().await;
             };
-            let result = drive_native_tool_session_until(
+            let bindings = session.delivery_tracker();
+            let result = drive_native_tool_session_with_stop(
                 session,
                 reader.take(),
                 &mut writer,
                 &mut stderr_writer,
                 cancelled,
+                std::future::pending::<()>(),
+                |_| {},
             )
             .await
             .map_err(|error| match &error {
@@ -488,9 +485,18 @@ impl ToolCommandHandler {
                 }
                 _ => anyhow!(error),
             })?;
+            let accepted = bindings
+                .snapshot()
+                .accepted_invocation
+                .ok_or_else(|| anyhow!("the tool session ended without an acceptance"))?;
             let view = ToolInvocationSessionView {
-                target: public_target,
-                idempotency_key: key,
+                target: accepted.agent_id().map_or(public_target, |agent_id| {
+                    PublicNativeToolTarget::Agent {
+                        agent_id: *agent_id,
+                    }
+                }),
+                idempotency_key: accepted.id(),
+                invocation_id: accepted.to_string(),
                 result,
             };
             let failed = public_tool_failed(&view.result);
@@ -514,22 +520,16 @@ impl ToolCommandHandler {
             self.ctx.log_handler().log_output(view)?;
             return finish_tool_report(failed);
         }
-        let mode = if args.lookup {
-            NativeToolInvocationMode::Lookup
-        } else if args.trigger {
+        let mode = if args.trigger {
             NativeToolInvocationMode::Schedule
         } else {
             NativeToolInvocationMode::Await
         };
-        let input = if args.lookup {
-            input
-        } else {
-            Some(
-                tool_input_or_empty(input)
-                    .try_into()
-                    .map_err(anyhow::Error::msg)?,
-            )
-        };
+        let input = Some(
+            tool_input_or_empty(input)
+                .try_into()
+                .map_err(anyhow::Error::msg)?,
+        );
         let response = self
             .invoke_tool_scalar(
                 &owner,
@@ -551,21 +551,14 @@ impl ToolCommandHandler {
     /// Resolves an existing agent as a tool owner, the same way for every native tool client.
     /// It never creates the agent and never falls back to a component target.
     pub(crate) async fn resolve_tool_owner(&self, agent: RawAgentId) -> anyhow::Result<ToolOwner> {
-        let matched = self.ctx.agent_handler().match_agent_id(agent).await?;
-        let component = self
-            .ctx
-            .component_handler()
-            .resolve_component(&matched.environment, &matched.component_name, None)
-            .await?
-            .ok_or_else(|| anyhow!("Component '{}' is not deployed", matched.component_name))?;
+        let agent_handler = self.ctx.agent_handler();
+        let matched = agent_handler.match_agent_id(agent).await?;
+        let (_, agent_id) = agent_handler.component_by_agent_id_match(&matched).await?;
         let environment = matched.environment;
         Ok(ToolOwner {
             application_name: environment.application_name.clone(),
             environment_name: environment.environment_name.clone(),
-            agent_id: Some(AgentId {
-                component_id: component.id,
-                agent_id: matched.agent_id.0,
-            }),
+            agent_id: Some(agent_id),
             component_id: None,
             environment,
         })
@@ -582,13 +575,14 @@ impl ToolCommandHandler {
             .golem_clients()
             .await?
             .agent
-            .describe_tool(&NativeToolDescribeRequest {
-                app_name: owner.application_name.to_string(),
-                env_name: owner.environment_name.to_string(),
-                agent_id: owner.agent_id.clone(),
-                component_id: owner.component_id.map(|id| id.0),
-                tool_name: tool_name.to_string(),
-            })
+            .describe_tool(
+                &owner.environment.environment_id.0,
+                &NativeToolDescribeRequest {
+                    agent_id: owner.agent_id.map(|id| id.0),
+                    component_id: owner.component_id.map(|id| id.0),
+                    tool_name: tool_name.to_string(),
+                },
+            )
             .await
             .map_service_error()?)
     }
@@ -629,7 +623,7 @@ impl ToolCommandHandler {
         input: Option<ExternalTypedSchemaValue>,
         key: &IdempotencyKey,
         mode: NativeToolInvocationMode,
-        schedule_at: Option<DateTime<Utc>>,
+        schedule_at: Option<Timestamp>,
     ) -> anyhow::Result<NativeToolInvocationResponse> {
         Ok(self
             .ctx
@@ -637,18 +631,16 @@ impl ToolCommandHandler {
             .await?
             .agent
             .invoke_tool(
+                &owner.environment.environment_id.0,
                 Some(&key.value),
                 &NativeToolInvocationRequest {
-                    app_name: owner.application_name.to_string(),
-                    env_name: owner.environment_name.to_string(),
-                    agent_id: owner.agent_id.clone(),
+                    agent_id: owner.agent_id.map(|id| id.0),
                     component_id: owner.component_id.map(|id| id.0),
                     tool_name: tool_name.to_string(),
                     command_path,
                     input,
                     mode,
                     schedule_at,
-                    idempotency_key: Some(key.value.clone()),
                 },
             )
             .await
@@ -896,8 +888,7 @@ fn tool_input_or_empty(
 pub(crate) fn public_target(owner: &ToolOwner) -> PublicNativeToolTarget {
     match (&owner.agent_id, owner.component_id) {
         (Some(agent_id), None) => PublicNativeToolTarget::Agent {
-            component_id: agent_id.component_id.0,
-            agent_id: agent_id.agent_id.clone(),
+            agent_id: *agent_id,
         },
         (None, Some(component_id)) => PublicNativeToolTarget::Component {
             component_id: component_id.0,
@@ -927,10 +918,11 @@ pub(crate) fn public_typed_value(
     })
 }
 
-fn process_stdin_reader() -> Pin<Box<dyn AsyncRead + Send>> {
+fn process_stdin_reader() -> anyhow::Result<Pin<Box<dyn AsyncRead + Send>>> {
+    let stdin = crate::command_handler::interactive::stdin("the tool's stdin")?;
     let (sender, receiver) = tokio::sync::mpsc::channel(1);
     std::thread::spawn(move || {
-        let mut stdin = std::io::stdin().lock();
+        let mut stdin = stdin.lock();
         let mut buffer = [0; 64 * 1024];
         loop {
             let item = match stdin.read(&mut buffer) {
@@ -945,9 +937,9 @@ fn process_stdin_reader() -> Pin<Box<dyn AsyncRead + Send>> {
             }
         }
     });
-    Box::pin(tokio_util::io::StreamReader::new(
+    Ok(Box::pin(tokio_util::io::StreamReader::new(
         tokio_stream::wrappers::ReceiverStream::new(receiver),
-    ))
+    )))
 }
 
 /// A standard stream of the process that ends the process when the reader has gone.

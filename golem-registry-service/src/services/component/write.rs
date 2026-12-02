@@ -36,6 +36,7 @@ use golem_common::base_model::component_metadata::{
     AgentTypeProvisionConfig, ComponentProvisionConfig,
 };
 use golem_common::base_model::environment_plugin_grant::EnvironmentPluginGrantWithDetails;
+use golem_common::model::account::AccountId;
 use golem_common::model::agent::AgentConfigEntryDto;
 use golem_common::model::agent::AgentConfigSource;
 use golem_common::model::agent::TypedAgentConfigEntry;
@@ -48,15 +49,15 @@ use golem_common::model::card::{
 };
 use golem_common::model::component::{
     AgentFilePath, ArchiveFilePath, ComponentCreation, ComponentId, ComponentName,
-    ComponentRevision, ComponentUpdate, InitialAgentFile, InstalledPlugin, PluginInstallation,
-    PluginInstallationAction, ToolDeploymentConfigCreation, ToolDeploymentConfigUpdate,
-    ToolProvisionConfigCreation, ToolProvisionConfigUpdate,
+    ComponentPackageMetadata, ComponentRevision, ComponentUpdate, InitialAgentFile,
+    InstalledPlugin, PluginInstallation, PluginInstallationAction, PluginInstallationId,
+    ToolDeploymentConfigCreation, ToolDeploymentConfigUpdate, ToolProvisionConfigCreation,
+    ToolProvisionConfigUpdate,
 };
 use golem_common::model::component::{
     AgentTypeProvisionConfigCreation, AgentTypeProvisionConfigUpdate,
 };
 use golem_common::model::component_metadata::{ComponentMetadata, ComponentProcessingError};
-use golem_common::model::diff::Hash;
 use golem_common::model::environment::{Environment, EnvironmentId};
 use golem_common::model::environment_plugin_grant::EnvironmentPluginGrantId;
 use golem_common::model::tool::{ToolDeploymentMetadata, ToolName, ToolProvisionConfig};
@@ -260,6 +261,12 @@ impl ComponentWriteService {
             ComponentVerb::Create,
         )?;
 
+        validate_package_metadata(
+            &component_creation.component_name,
+            component_creation.package_metadata.as_ref(),
+            Some(&wasm),
+        )?;
+
         // Fast path check to avoid processing the component if we are going to reject it anyway
         self.component_repo
             .get_staged_by_name(environment_id.0, &component_creation.component_name.0)
@@ -310,15 +317,6 @@ impl ComponentWriteService {
         };
 
         let component_id = ComponentId::new();
-        let wasm_bytes = wasm.len() as u64;
-        let (wasm_hash, wasm_object_store_key) = self
-            .upload_and_hash_component_wasm(environment_id, wasm.clone())
-            .await?;
-        record_component_uploaded(
-            &auth.actor_account_id().to_string(),
-            &environment_id.to_string(),
-            wasm_bytes,
-        );
 
         // Batch-resolve all plugin grants referenced across all agent types in one pass,
         // so the same grant is only fetched once even if shared by multiple agent types.
@@ -386,6 +384,7 @@ impl ComponentWriteService {
                 .component_provision_config
                 .plugin_installations,
             &resolved_grants,
+            auth.access_account_id(),
         )?;
         let (component_initial_permissions, component_card_record) = self
             .prepare_component_initial_permission_card_record(
@@ -415,8 +414,11 @@ impl ComponentWriteService {
                 })?;
 
             let files = resolve_files_for_creation(agent_type_name, creation, &uploaded_files)?;
-            let plugins =
-                resolve_plugins_for_creation(&creation.plugin_installations, &resolved_grants)?;
+            let plugins = resolve_plugins_for_creation(
+                &creation.plugin_installations,
+                &resolved_grants,
+                auth.access_account_id(),
+            )?;
             let config =
                 validate_and_transform_config_entries(agent_type, creation.config.clone())?;
             let (initial_permission, card_record) = self.prepare_initial_permission_card_record(
@@ -445,6 +447,7 @@ impl ComponentWriteService {
             component_creation.tool_deployment_configs,
             &uploaded_files,
             &resolved_grants,
+            auth.access_account_id(),
         )?;
         let tool_middleware_deployment_metadata =
             resolve_tool_middleware_deployment_metadata_for_creation(
@@ -452,6 +455,7 @@ impl ComponentWriteService {
                 component_creation.tool_middleware_provision_configs,
                 &uploaded_files,
                 &resolved_grants,
+                auth.access_account_id(),
             )?;
 
         let component_metadata = analyze_and_validate_component_wasm(
@@ -467,25 +471,42 @@ impl ComponentWriteService {
         validate_component_metadata_invariants(&component_metadata)?;
 
         let component_size = wasm.len() as u64;
+        let (wasm_hash, upload) = self
+            .object_store
+            .stage(
+                self.component_repo.as_ref(),
+                environment.owner_account_id,
+                wasm,
+            )
+            .await?;
+        record_component_uploaded(component_size);
 
         let record = ComponentRevisionRecord::creation(
             component_id,
             component_size,
             component_metadata,
             wasm_hash,
-            wasm_object_store_key,
+            component_creation.package_metadata,
+            upload.object_key.clone(),
             auth.actor_account_id(),
         );
 
-        let stored_component: Component = self
+        let result = self
             .component_repo
-            .create(
+            .create_with_upload(
                 environment_id.0,
                 &component_creation.component_name.0,
                 record,
                 cards_to_create,
+                Some(upload.clone()),
             )
-            .await
+            .await;
+        if result.is_err() {
+            self.object_store
+                .abandon_upload(self.component_repo.as_ref(), &upload.object_key)
+                .await;
+        }
+        let stored_component: Component = result
             .map_err(|err| match err {
                 ComponentRepoError::ConcurrentModification
                 | ComponentRepoError::VersionAlreadyExists { .. } => {
@@ -507,7 +528,12 @@ impl ComponentWriteService {
             )?;
 
         self.component_compilation
-            .enqueue_compilation(environment_id, component_id, stored_component.revision)
+            .enqueue_compilation(
+                environment_id,
+                component_id,
+                stored_component.revision,
+                stored_component.wasm_hash,
+            )
             .await;
 
         Ok(stored_component)
@@ -539,6 +565,7 @@ impl ComponentWriteService {
 
         let ComponentUpdate {
             current_revision,
+            package_metadata,
             config_schema,
             component_provision_config,
             agent_types: agent_type_update,
@@ -559,6 +586,12 @@ impl ComponentWriteService {
         if current_revision != component.revision {
             Err(ComponentError::ConcurrentUpdate)?
         };
+
+        validate_package_metadata(
+            &component_name,
+            package_metadata.as_ref(),
+            new_wasm.as_deref(),
+        )?;
 
         component.revision = component.revision.next()?;
 
@@ -647,6 +680,26 @@ impl ComponentWriteService {
                     auth,
                 )?;
             cards_to_create.push(card_record);
+            let mut plugins = resolve_plugins_for_creation(
+                &config.plugin_installations,
+                &grants,
+                auth.access_account_id(),
+            )?;
+            for plugin in &mut plugins {
+                if let Some(previous) =
+                    final_component_provision_config
+                        .plugins
+                        .iter()
+                        .find(|previous| {
+                            previous.installation_name == plugin.installation_name
+                                && previous.environment_plugin_grant_id
+                                    == plugin.environment_plugin_grant_id
+                        })
+                {
+                    plugin.installation_id = previous.installation_id;
+                    plugin.installed_by = previous.installed_by;
+                }
+            }
             final_component_provision_config = ComponentProvisionConfig {
                 initial_permissions,
                 env: config.env,
@@ -654,7 +707,7 @@ impl ComponentWriteService {
                     &final_config_schema,
                     config.config,
                 )?,
-                plugins: resolve_plugins_for_creation(&config.plugin_installations, &grants)?,
+                plugins,
                 files: resolve_component_files_for_creation(&config.files, &uploaded_files)?,
             };
         } else {
@@ -800,7 +853,7 @@ impl ComponentWriteService {
             }
         }
 
-        if let Some(new_wasm) = new_wasm {
+        if let Some(new_wasm) = &new_wasm {
             self.account_usage_service
                 .ensure_updated_component_within_limits(
                     environment.owner_account_id,
@@ -809,18 +862,7 @@ impl ComponentWriteService {
                 )
                 .await?;
 
-            let new_wasm_bytes = new_wasm.len() as u64;
-            let (wasm_hash, wasm_object_store_key) = self
-                .upload_and_hash_component_wasm(environment_id, new_wasm.clone())
-                .await?;
-            record_component_uploaded(
-                &auth.actor_account_id().to_string(),
-                &environment_id.to_string(),
-                new_wasm_bytes,
-            );
-
-            component.wasm_hash = wasm_hash;
-            component.object_store_key = wasm_object_store_key;
+            component.package_metadata = package_metadata;
             let metadata = analyze_and_validate_component_wasm(
                 final_config_schema.clone(),
                 final_component_provision_config.clone(),
@@ -836,7 +878,7 @@ impl ComponentWriteService {
             // TODO: skip the download here
             let old_data = self
                 .object_store
-                .get(environment_id, &component.object_store_key)
+                .get(environment.owner_account_id, &component.object_store_key)
                 .await?;
 
             let metadata = analyze_and_validate_component_wasm(
@@ -872,13 +914,36 @@ impl ComponentWriteService {
         }
 
         validate_component_metadata_invariants(&component.metadata)?;
+        let upload = if let Some(new_wasm) = new_wasm {
+            let new_wasm_bytes = new_wasm.len() as u64;
+            let (wasm_hash, staged) = self
+                .object_store
+                .stage(
+                    self.component_repo.as_ref(),
+                    environment.owner_account_id,
+                    new_wasm,
+                )
+                .await?;
+            component.wasm_hash = wasm_hash;
+            component.object_store_key.clone_from(&staged.object_key);
+            record_component_uploaded(new_wasm_bytes);
+            Some(staged)
+        } else {
+            None
+        };
 
         let record = ComponentRevisionRecord::from_model(component, auth.actor_account_id());
 
-        let stored_component: Component = self
+        let result = self
             .component_repo
-            .update(record, cards_to_create)
-            .await
+            .update_with_upload(record, cards_to_create, upload.clone())
+            .await;
+        if let Some(upload) = upload.filter(|_| result.is_err()) {
+            self.object_store
+                .abandon_upload(self.component_repo.as_ref(), &upload.object_key)
+                .await;
+        }
+        let stored_component: Component = result
             .map_err(|err| match err {
                 ComponentRepoError::ConcurrentModification => ComponentError::ConcurrentUpdate,
                 ComponentRepoError::VersionAlreadyExists { version } => {
@@ -895,7 +960,12 @@ impl ComponentWriteService {
             )?;
 
         self.component_compilation
-            .enqueue_compilation(environment_id, component_id, stored_component.revision)
+            .enqueue_compilation(
+                environment_id,
+                component_id,
+                stored_component.revision,
+                stored_component.wasm_hash,
+            )
             .await;
 
         Ok(stored_component)
@@ -943,16 +1013,6 @@ impl ComponentWriteService {
             .signal_new_events_available(self.registry_change_notifier.as_ref());
 
         Ok(())
-    }
-
-    async fn upload_and_hash_component_wasm(
-        &self,
-        environment_id: EnvironmentId,
-        data: Arc<[u8]>,
-    ) -> Result<(Hash, String), ComponentError> {
-        // TODO: use something like PluginWasmFilesService instead of raw object store
-        let hash = self.object_store.put(environment_id, data).await?;
-        Ok((hash, hash.to_string()))
     }
 
     async fn upload_agent_files(
@@ -1061,34 +1121,23 @@ impl ComponentWriteService {
                 PluginInstallationAction::Uninstall(inner) => {
                     let plugin_index = updated
                         .iter()
-                        .position(|p| {
-                            p.environment_plugin_grant_id == inner.environment_plugin_grant_id
-                        })
+                        .position(|p| p.installation_name == inner.installation_name)
                         .ok_or(ComponentError::PluginInstallationNotFound(
-                            inner.environment_plugin_grant_id,
+                            inner.installation_name,
                         ))?;
 
-                    updated.swap_remove(plugin_index);
+                    updated.remove(plugin_index);
                 }
                 PluginInstallationAction::Update(inner) => {
                     let plugin_index = updated
                         .iter()
-                        .position(|p| {
-                            p.environment_plugin_grant_id == inner.environment_plugin_grant_id
-                        })
+                        .position(|p| p.installation_name == inner.installation_name)
                         .ok_or(ComponentError::PluginInstallationNotFound(
-                            inner.environment_plugin_grant_id,
+                            inner.installation_name,
                         ))?;
 
                     // Currently it's ok to update a plugin even if it was removed from the enviroment / deleted.
                     // Fetch the environment_grant_here if you want to restrict that.
-
-                    if let Some(new_priority) = inner.new_priority {
-                        // ensure the plugin priority is not already used
-                        if updated.iter().any(|p| p.priority == new_priority) {
-                            return Err(ComponentError::ConflictingPluginPriority(new_priority));
-                        };
-                    };
 
                     let plugin = updated.get_mut(plugin_index).unwrap();
 
@@ -1099,19 +1148,22 @@ impl ComponentWriteService {
                     if let Some(new_parameters) = inner.new_parameters {
                         plugin.parameters = new_parameters;
                     };
+
+                    // An update keeps `installed_by`: the account that installed the plugin stays
+                    // its installer, whatever account changes the priority or the parameters.
                 }
                 PluginInstallationAction::Install(inner) => {
-                    // ensure the plugin priority and environment_plugin_grant_id is not already used
-                    if updated.iter().any(|p| p.priority == inner.priority) {
-                        return Err(ComponentError::ConflictingPluginPriority(inner.priority));
-                    };
-
+                    if inner.installation_name.trim().is_empty() {
+                        return Err(ComponentError::InvalidComponentConfig(
+                            "Plugin installation name must not be blank".to_string(),
+                        ));
+                    }
                     if updated
                         .iter()
-                        .any(|p| p.environment_plugin_grant_id == inner.environment_plugin_grant_id)
+                        .any(|p| p.installation_name == inner.installation_name)
                     {
-                        return Err(ComponentError::ConflictingEnvironmentPluginGrantId(
-                            inner.environment_plugin_grant_id,
+                        return Err(ComponentError::ConflictingPluginInstallationName(
+                            inner.installation_name,
                         ));
                     };
 
@@ -1132,6 +1184,8 @@ impl ComponentWriteService {
                         })?;
 
                     updated.push(InstalledPlugin {
+                        installation_id: PluginInstallationId::new(),
+                        installation_name: inner.installation_name,
                         environment_plugin_grant_id: environment_plugin_grant.id,
                         parameters: inner.parameters,
                         priority: inner.priority,
@@ -1144,6 +1198,7 @@ impl ComponentWriteService {
                             .oplog_processor_component_revision(),
                         plugin_name: environment_plugin_grant.plugin.name,
                         plugin_version: environment_plugin_grant.plugin.version,
+                        installed_by: auth.access_account_id(),
                     });
                 }
             }
@@ -1159,6 +1214,7 @@ impl ComponentWriteService {
             return Err(ComponentError::ConflictingPluginPriority(*priority));
         }
 
+        updated.sort_by_key(|p| p.priority);
         Ok(updated)
     }
 
@@ -1526,6 +1582,7 @@ fn resolve_tool_middleware_deployment_metadata_for_creation(
     mut configs: BTreeMap<ToolMiddlewareName, ToolProvisionConfigCreation>,
     uploaded_files: &HashMap<ArchiveFilePath, (AgentFileContentHash, u64)>,
     resolved_grants: &HashMap<EnvironmentPluginGrantId, EnvironmentPluginGrantWithDetails>,
+    installed_by: AccountId,
 ) -> Result<BTreeMap<ToolMiddlewareName, ToolMiddlewareDeploymentMetadata>, ComponentError> {
     let definitions = tool_middleware_definitions_by_name(definitions)?;
     let mut result = BTreeMap::new();
@@ -1539,6 +1596,7 @@ fn resolve_tool_middleware_deployment_metadata_for_creation(
             config,
             uploaded_files,
             resolved_grants,
+            installed_by,
         )?;
         result.insert(
             name,
@@ -1561,6 +1619,7 @@ fn resolve_tool_deployment_metadata_for_creation(
     mut configs: BTreeMap<ToolName, ToolDeploymentConfigCreation>,
     uploaded_files: &HashMap<ArchiveFilePath, (AgentFileContentHash, u64)>,
     resolved_grants: &HashMap<EnvironmentPluginGrantId, EnvironmentPluginGrantWithDetails>,
+    installed_by: AccountId,
 ) -> Result<BTreeMap<ToolName, ToolDeploymentMetadata>, ComponentError> {
     let definitions = tool_definitions_by_name(tools)?;
     let mut result = BTreeMap::new();
@@ -1574,6 +1633,7 @@ fn resolve_tool_deployment_metadata_for_creation(
             config.provision,
             uploaded_files,
             resolved_grants,
+            installed_by,
         )?;
         result.insert(
             name,
@@ -1599,11 +1659,16 @@ fn resolve_tool_provision_config_for_creation(
     creation: ToolProvisionConfigCreation,
     uploaded_files: &HashMap<ArchiveFilePath, (AgentFileContentHash, u64)>,
     resolved_grants: &HashMap<EnvironmentPluginGrantId, EnvironmentPluginGrantWithDetails>,
+    installed_by: AccountId,
 ) -> Result<ToolProvisionConfig, ComponentError> {
     Ok(ToolProvisionConfig {
         config: creation.config,
         env: creation.env,
-        plugins: resolve_plugins_for_creation(&creation.plugin_installations, resolved_grants)?,
+        plugins: resolve_plugins_for_creation(
+            &creation.plugin_installations,
+            resolved_grants,
+            installed_by,
+        )?,
         files: resolve_tool_files_for_creation(tool_name, &creation.files, uploaded_files)?,
     })
 }
@@ -1928,10 +1993,16 @@ fn validate_and_transform_component_config_entries(
 fn resolve_plugins_for_creation(
     plugin_installations: &[PluginInstallation],
     resolved_grants: &HashMap<EnvironmentPluginGrantId, EnvironmentPluginGrantWithDetails>,
+    installed_by: AccountId,
 ) -> Result<Vec<InstalledPlugin>, ComponentError> {
     let mut result: Vec<InstalledPlugin> = Vec::new();
 
     for plugin_installation in plugin_installations {
+        if plugin_installation.installation_name.trim().is_empty() {
+            return Err(ComponentError::InvalidComponentConfig(
+                "Plugin installation name must not be blank".to_string(),
+            ));
+        }
         // ensure the plugin priority is not already used within this agent type
         if result
             .iter()
@@ -1942,11 +2013,12 @@ fn resolve_plugins_for_creation(
             ));
         };
 
-        if result.iter().any(|p| {
-            p.environment_plugin_grant_id == plugin_installation.environment_plugin_grant_id
-        }) {
-            return Err(ComponentError::ConflictingEnvironmentPluginGrantId(
-                plugin_installation.environment_plugin_grant_id,
+        if result
+            .iter()
+            .any(|p| p.installation_name == plugin_installation.installation_name)
+        {
+            return Err(ComponentError::ConflictingPluginInstallationName(
+                plugin_installation.installation_name.clone(),
             ));
         };
 
@@ -1958,6 +2030,8 @@ fn resolve_plugins_for_creation(
             ))?;
 
         result.push(InstalledPlugin {
+            installation_id: PluginInstallationId::new(),
+            installation_name: plugin_installation.installation_name.clone(),
             environment_plugin_grant_id: grant.id,
             parameters: plugin_installation.parameters.clone(),
             priority: plugin_installation.priority,
@@ -1966,9 +2040,11 @@ fn resolve_plugins_for_creation(
             oplog_processor_component_revision: grant.plugin.oplog_processor_component_revision(),
             plugin_name: grant.plugin.name.clone(),
             plugin_version: grant.plugin.version.clone(),
+            installed_by,
         });
     }
 
+    result.sort_by_key(|p| p.priority);
     Ok(result)
 }
 
@@ -2098,6 +2174,25 @@ fn check_config_entries_match(
     Ok(())
 }
 
+fn validate_package_metadata(
+    component: &ComponentName,
+    metadata: Option<&ComponentPackageMetadata>,
+    wasm: Option<&[u8]>,
+) -> Result<(), ComponentError> {
+    use sha2::{Digest, Sha256};
+
+    if let Some(metadata) = metadata {
+        let wasm =
+            wasm.ok_or_else(|| ComponentError::PackageMetadataWithoutWasm(component.clone()))?;
+        if format!("sha256:{:x}", Sha256::digest(wasm)) != metadata.layer_digest {
+            return Err(ComponentError::PackageLayerDigestMismatch(
+                component.clone(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 async fn analyze_and_validate_component_wasm(
     config_schema: ComponentConfigSchema,
     component_provision_config: ComponentProvisionConfig,
@@ -2158,6 +2253,16 @@ fn validate_component_metadata_invariants(
             return Err(ComponentError::DuplicateAgentTypeName(
                 agent_type.type_name.clone(),
             ));
+        }
+        if let Some(method) = agent_type
+            .methods
+            .iter()
+            .find(|method| method.name.len() > golem_common::model::MAX_INVOCATION_OPERATION_BYTES)
+        {
+            return Err(ComponentError::AgentMethodNameTooLong {
+                agent_type: agent_type.type_name.clone(),
+                method: method.name.clone(),
+            });
         }
     }
 
@@ -2322,6 +2427,7 @@ mod initial_agent_file_tests {
     use golem_common::model::application::{ApplicationId, ApplicationName};
     use golem_common::model::card::owner::EnvironmentOwnerPattern;
     use golem_common::model::card::{EffectiveSurface, EnvironmentResourcePattern, GrantSurface};
+    use golem_common::model::diff::Hash;
     use golem_common::model::environment::{EnvironmentName, EnvironmentRevision};
     use golem_service_base::storage::blob::memory::InMemoryBlobStorage;
     use test_r::test;
@@ -2439,6 +2545,7 @@ mod tests {
         validate_component_config_schema, validate_component_metadata_invariants,
     };
     use crate::services::component::ComponentError;
+    use golem_common::model::account::AccountId;
     use golem_common::model::agent::{AgentConfigSource, AgentFileContentHash, AgentTypeName};
     use golem_common::model::card::recipient::RecipientPattern;
     use golem_common::model::card::{
@@ -2589,11 +2696,13 @@ mod tests {
         Tool {
             version: version.to_string(),
             requires_filesystem: false,
+            http_mount: None,
             commands: CommandTree {
                 nodes: vec![CommandNode {
                     name: name.to_string(),
                     aliases: Vec::new(),
                     doc: Doc::default(),
+                    http: None,
                     globals: Globals::default(),
                     subcommands: Vec::new(),
                     body: None,
@@ -2767,6 +2876,7 @@ mod tests {
             BTreeMap::new(),
             &HashMap::new(),
             &HashMap::new(),
+            AccountId::new(),
         )
         .unwrap_err();
         assert!(matches!(
@@ -2792,6 +2902,7 @@ mod tests {
             )]),
             &HashMap::new(),
             &HashMap::new(),
+            AccountId::new(),
         )
         .unwrap_err();
         assert!(matches!(
@@ -2842,6 +2953,7 @@ mod tests {
             )]),
             &HashMap::new(),
             &HashMap::new(),
+            AccountId::new(),
         )
         .unwrap();
         assert_eq!(metadata[&name].definition, definition);

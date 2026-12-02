@@ -66,7 +66,6 @@ use crate::services::golem_config::{
 use crate::services::resource_limits::AtomicResourceEntry;
 use crate::worker::entity_invocation::{
     EntityBodyOutcome, EntityInvocationHandle, RetainedEntityStore, start_entity_invocation,
-    start_native_entity_invocation, start_pre_acquired_entity_invocation,
     start_registered_entity_invocation, start_registered_native_entity_invocation,
 };
 use crate::worker::entity_slot::ActiveEntityInvocationMetadata;
@@ -74,17 +73,19 @@ use crate::worker::entity_slot::EntitySlot;
 use crate::worker::instance::{
     EntityInvocationBody, InstanceHost, OwnerExecution, OwnerRuntimeResources,
 };
-use crate::worker::owner_lane::{EntityCallMode, OwnerInvocationId, OwnerInvocationTicket};
+use crate::worker::owner_lane::{EntityCallMode, OwnerInvocationId, OwnerInvocationRegistration};
 use crate::worker::status_flusher::AgentStatusFlushQueue;
+use crate::worker::{CreateIntent, NewOwner, RetirementReason, Worker, WorkerCreationMode};
 use crate::worker::{
     EvictionClass, EvictionStopOutcome, FilesystemPressureEligibility, UnloadRequest,
 };
-use crate::worker::{RetirementReason, Worker, WorkerCreationMode};
 use crate::workerctx::WorkerCtx;
 use golem_common::cache::{BackgroundEvictionMode, Cache, FullCacheEvictionMode, SimpleCache};
+use golem_common::model::InterruptKind;
 use golem_common::model::account::AccountId;
 use golem_common::model::agent::AgentConfigEntryDto;
-use golem_common::model::agent::{InvocationFreshnessDisposition, OwnerKind, Principal};
+use golem_common::model::agent::InvocationFreshnessDisposition;
+use golem_common::model::caller::Caller;
 use golem_common::model::card::CardId;
 use golem_common::model::component::{ComponentId, ComponentRevision};
 use golem_common::model::entity::{
@@ -93,7 +94,6 @@ use golem_common::model::entity::{
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::invocation_context::InvocationContextStack;
 use golem_common::model::{AgentFingerprint, AgentId, IdempotencyKey, OwnedAgentId, Timestamp};
-use golem_service_base::error::worker_executor::InterruptKind;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::service::initial_agent_files::InitialAgentFilesService;
 use wasmtime::Store;
@@ -333,7 +333,7 @@ impl<Ctx: WorkerCtx> ActiveAgents<Ctx> {
         component_revision: Option<ComponentRevision>,
         parent: Option<AgentId>,
         invocation_context_stack: &InvocationContextStack,
-        principal: Principal,
+        caller: Caller,
     ) -> Result<Arc<Worker<Ctx>>, WorkerExecutorError>
     where
         T: HasAll<Ctx> + Clone + Send + Sync + 'static,
@@ -346,8 +346,9 @@ impl<Ctx: WorkerCtx> ActiveAgents<Ctx> {
             component_revision,
             parent,
             invocation_context_stack,
-            principal,
+            caller,
             InvocationFreshnessDisposition::MayExist,
+            CreateIntent::Existing,
         )
         .await
     }
@@ -361,15 +362,13 @@ impl<Ctx: WorkerCtx> ActiveAgents<Ctx> {
         component_revision: Option<ComponentRevision>,
         parent: Option<AgentId>,
         invocation_context_stack: &InvocationContextStack,
-        principal: Principal,
+        caller: Caller,
         freshness_disposition: InvocationFreshnessDisposition,
+        create_intent: CreateIntent,
     ) -> Result<Arc<Worker<Ctx>>, WorkerExecutorError>
     where
         T: HasAll<Ctx> + Clone + Send + Sync + 'static,
     {
-        OwnerKind::ComponentAgent
-            .validate_instance_name(&owned_agent_id.agent_id.agent_id)
-            .map_err(WorkerExecutorError::invalid_request)?;
         let active_agent = self.get_or_add_unresolved(deps, owned_agent_id).await?;
         let worker = active_agent.primary.clone();
         worker
@@ -379,9 +378,10 @@ impl<Ctx: WorkerCtx> ActiveAgents<Ctx> {
                 component_revision,
                 parent,
                 invocation_context_stack.clone(),
-                principal,
+                caller,
                 freshness_disposition,
                 WorkerCreationMode::ComponentAgent,
+                create_intent,
             )
             .in_current_span()
             .await?;
@@ -392,14 +392,13 @@ impl<Ctx: WorkerCtx> ActiveAgents<Ctx> {
         &self,
         deps: &T,
         owned_agent_id: &OwnedAgentId,
+        component_id: ComponentId,
         component_revision: ComponentRevision,
+        caller: Caller,
     ) -> Result<Arc<Worker<Ctx>>, WorkerExecutorError>
     where
         T: HasAll<Ctx> + Clone + Send + Sync + 'static,
     {
-        OwnerKind::OplogProcessor
-            .validate_instance_name(&owned_agent_id.agent_id.agent_id)
-            .map_err(WorkerExecutorError::invalid_request)?;
         let active_agent = self.get_or_add_unresolved(deps, owned_agent_id).await?;
         active_agent
             .primary
@@ -409,9 +408,14 @@ impl<Ctx: WorkerCtx> ActiveAgents<Ctx> {
                 Some(component_revision),
                 None,
                 InvocationContextStack::fresh(),
-                Principal::anonymous(),
+                caller,
                 InvocationFreshnessDisposition::MayExist,
                 WorkerCreationMode::OplogProcessor,
+                CreateIntent::Create {
+                    owner: NewOwner::untyped(component_id),
+                    exclusive: false,
+                    idempotency_key: None,
+                },
             )
             .in_current_span()
             .await?;
@@ -425,7 +429,7 @@ impl<Ctx: WorkerCtx> ActiveAgents<Ctx> {
         environment_id: EnvironmentId,
         idempotency_key: &IdempotencyKey,
         invocation_context_stack: &InvocationContextStack,
-        principal: Principal,
+        caller: Caller,
     ) -> Result<Arc<Worker<Ctx>>, WorkerExecutorError>
     where
         T: HasAll<Ctx> + Clone + Send + Sync + 'static,
@@ -441,7 +445,7 @@ impl<Ctx: WorkerCtx> ActiveAgents<Ctx> {
             idempotency_key,
             component.revision,
             invocation_context_stack,
-            principal,
+            caller,
         )
         .await
     }
@@ -454,7 +458,7 @@ impl<Ctx: WorkerCtx> ActiveAgents<Ctx> {
         idempotency_key: &IdempotencyKey,
         component_revision: ComponentRevision,
         invocation_context_stack: &InvocationContextStack,
-        principal: Principal,
+        caller: Caller,
     ) -> Result<Arc<Worker<Ctx>>, WorkerExecutorError>
     where
         T: HasAll<Ctx> + Clone + Send + Sync + 'static,
@@ -470,10 +474,7 @@ impl<Ctx: WorkerCtx> ActiveAgents<Ctx> {
         }
         let owned_agent_id = OwnedAgentId::new(
             environment_id,
-            &AgentId {
-                component_id,
-                agent_id: OwnerKind::external_tool_instance_name(idempotency_key),
-            },
+            &AgentId::external_tool_owner(environment_id, component_id, idempotency_key),
         );
         let active_agent = self.get_or_add_unresolved(deps, &owned_agent_id).await?;
         let worker = active_agent.primary.clone();
@@ -484,11 +485,56 @@ impl<Ctx: WorkerCtx> ActiveAgents<Ctx> {
                 Some(component_revision),
                 None,
                 invocation_context_stack.clone(),
-                principal,
+                caller,
                 InvocationFreshnessDisposition::MayExist,
                 WorkerCreationMode::EphemeralExternalTool,
+                CreateIntent::Create {
+                    owner: NewOwner::untyped(component_id),
+                    exclusive: false,
+                    idempotency_key: Some(idempotency_key.clone()),
+                },
             )
             .in_current_span()
+            .await?;
+        Ok(active_agent.primary())
+    }
+
+    pub async fn get_or_add_standalone_tool<T>(
+        &self,
+        deps: &T,
+        owned_agent_id: &OwnedAgentId,
+        component_id: ComponentId,
+        component_revision: ComponentRevision,
+        invocation: golem_common::model::oplog::StandaloneToolInvocation,
+        invocation_context: &InvocationContextStack,
+    ) -> Result<Arc<Worker<Ctx>>, WorkerExecutorError>
+    where
+        T: HasAll<Ctx> + Clone + Send + Sync + 'static,
+    {
+        let active_agent = self.get_or_add_unresolved(deps, owned_agent_id).await?;
+        let caller = invocation.caller.clone();
+        let key = IdempotencyKey::new(invocation.invocation_id.to_string());
+        let owner = NewOwner {
+            standalone_tool: Some(Box::new(invocation)),
+            ..NewOwner::untyped(component_id)
+        };
+        active_agent
+            .primary
+            .ensure_created(
+                None,
+                Vec::new(),
+                Some(component_revision),
+                None,
+                invocation_context.clone(),
+                caller,
+                InvocationFreshnessDisposition::MayExist,
+                WorkerCreationMode::StandaloneTool,
+                CreateIntent::Create {
+                    owner,
+                    exclusive: false,
+                    idempotency_key: Some(key),
+                },
+            )
             .await?;
         Ok(active_agent.primary())
     }
@@ -500,12 +546,11 @@ impl<Ctx: WorkerCtx> ActiveAgents<Ctx> {
         &self,
         deps: &T,
         owned_agent_id: &OwnedAgentId,
-        principal: Principal,
     ) -> Result<Arc<Worker<Ctx>>, WorkerExecutorError>
     where
         T: HasAll<Ctx> + Clone + Send + Sync + 'static,
     {
-        self.get_existing_with_fingerprint(deps, owned_agent_id, principal, None)
+        self.get_existing_with_fingerprint(deps, owned_agent_id, None)
             .await
     }
 
@@ -513,7 +558,6 @@ impl<Ctx: WorkerCtx> ActiveAgents<Ctx> {
         &self,
         deps: &T,
         owned_agent_id: &OwnedAgentId,
-        principal: Principal,
         expected_fingerprint: Option<AgentFingerprint>,
     ) -> Result<Arc<Worker<Ctx>>, WorkerExecutorError>
     where
@@ -522,9 +566,23 @@ impl<Ctx: WorkerCtx> ActiveAgents<Ctx> {
         let active_agent = self.get_or_add_unresolved(deps, owned_agent_id).await?;
         let worker = active_agent.primary.clone();
         let result = worker
-            .ensure_existing_with_fingerprint(principal, expected_fingerprint)
+            .ensure_existing_with_fingerprint(expected_fingerprint)
             .in_current_span()
-            .await;
+            .await
+            .and_then(|()| {
+                // A worker that was already resolved, or that another caller loaded, has not
+                // been compared with this caller's expected incarnation.
+                match expected_fingerprint {
+                    Some(expected)
+                        if worker.get_initial_worker_metadata().fingerprint != expected =>
+                    {
+                        Err(WorkerExecutorError::worker_not_found(
+                            owned_agent_id.agent_id(),
+                        ))
+                    }
+                    _ => Ok(()),
+                }
+            });
         if matches!(result, Err(WorkerExecutorError::AgentNotFound { .. }))
             && Arc::strong_count(&active_agent) == 2
             && Arc::strong_count(&worker) == 2

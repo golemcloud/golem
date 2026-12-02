@@ -38,7 +38,14 @@ async fn serve_routes(
     app: Router,
     join_set: &mut JoinSet<Result<(), anyhow::Error>>,
 ) -> Result<u16, anyhow::Error> {
-    let listener = crate::net::bind_tcp_listener(addr)?;
+    serve_routes_on(crate::net::bind_tcp_listener(addr)?, app, join_set)
+}
+
+fn serve_routes_on(
+    listener: tokio::net::TcpListener,
+    app: Router,
+    join_set: &mut JoinSet<Result<(), anyhow::Error>>,
+) -> Result<u16, anyhow::Error> {
     let local_addr = listener.local_addr()?;
 
     join_set.spawn(
@@ -52,6 +59,20 @@ async fn serve_routes(
     info!("Health and metrics server started on ports: http: {local_addr}");
 
     Ok(local_addr.port())
+}
+
+/// [`start_health_and_metrics_server`] on a listener that the caller has bound.
+pub fn start_health_and_metrics_server_on(
+    listener: tokio::net::TcpListener,
+    registry: Registry,
+    body_message: &'static str,
+    join_set: &mut JoinSet<Result<(), anyhow::Error>>,
+) -> Result<u16, anyhow::Error> {
+    serve_routes_on(
+        listener,
+        health_and_metrics_routes(registry, body_message),
+        join_set,
+    )
 }
 
 pub async fn start_health_and_metrics_server(
@@ -106,7 +127,8 @@ pub fn prometheus_metrics(registry: Registry) -> impl IntoResponse {
         .unwrap()
 }
 
-/// Installs the process-global metrics recorder and starts reporting metrics for `runtime`.
+/// Installs the process-global metrics recorder and starts reporting metrics for `runtime`, under
+/// the `golem_tokio_` prefix of the catalog.
 ///
 /// This must be called at most once by the owner of a process, regardless of how many services
 /// share the runtime.
@@ -116,6 +138,8 @@ pub fn install_runtime_metrics(
     sampling_interval: Duration,
     join_set: &mut JoinSet<Result<(), anyhow::Error>>,
 ) {
+    golem_common::metrics::catalog::register_process_metrics(&registry);
+
     let recorder = match metrics_prometheus::Recorder::builder()
         .with_registry(registry)
         .try_build_and_install()
@@ -129,8 +153,15 @@ pub fn install_runtime_metrics(
         }
     };
 
-    let reporter =
-        tokio_metrics::RuntimeMetricsReporterBuilder::default().with_interval(sampling_interval);
+    let reporter = tokio_metrics::RuntimeMetricsReporterBuilder::default()
+        .with_interval(sampling_interval)
+        .with_metrics_transformer(|name| {
+            metrics::Key::from_name(name.replacen(
+                "tokio_",
+                golem_common::metrics::catalog::TOKIO_RUNTIME.prefix,
+                1,
+            ))
+        });
 
     join_set.spawn_on(
         async move {

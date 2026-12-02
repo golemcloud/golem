@@ -73,8 +73,6 @@ function rawTool(): Tool {
   } as Tool;
 }
 
-const anonymous = { tag: 'anonymous' } as const;
-
 describe('tool middleware registry and guest boundary', () => {
   it('closes untouched stdin once when middleware short-circuits', async () => {
     const close = vi.fn(async () => ({ done: true, value: undefined }) as IteratorResult<never>);
@@ -96,7 +94,6 @@ describe('tool middleware registry and guest boundary', () => {
       stdin,
       undefined,
       undefined,
-      anonymous,
       adaptLegacyRawUnderlying({ invoke: vi.fn(async () => ({})) } as RawUnderlyingTool),
     );
 
@@ -181,7 +178,7 @@ describe('tool middleware registry and guest boundary', () => {
     universalToolMiddleware({
       name: 'universal-boundary',
       invoke: async (request, { underlying }) => {
-        observed(request.toolName, request.toolMetadata, request.principal);
+        observed(request.toolName, request.toolMetadata, request.caller.immediate.kind);
         return underlying.invokeAndAwait(request.commandPath, request.input, undefined);
       },
     });
@@ -197,12 +194,11 @@ describe('tool middleware registry and guest boundary', () => {
       undefined,
       undefined,
       undefined,
-      anonymous,
       adaptLegacyRawUnderlying(raw),
     );
 
     expect(universalResult.result).toBe(input);
-    expect(observed).toHaveBeenCalledWith('runtime-tool', expect.anything(), { tag: 'anonymous' });
+    expect(observed).toHaveBeenCalledWith('runtime-tool', expect.anything(), 'anonymous');
 
     const monomorphic = toolDefinition('presented').body((body) => body.returns(z.string()));
     monomorphic.middleware({
@@ -219,7 +215,6 @@ describe('tool middleware registry and guest boundary', () => {
       undefined,
       undefined,
       undefined,
-      anonymous,
       adaptLegacyRawUnderlying({ invoke: vi.fn(async () => ({})) } as RawUnderlyingTool),
     );
     expect(decodeValue(z.string(), monomorphicResult.result!)).toBe('short-circuit');
@@ -245,7 +240,6 @@ describe('tool middleware registry and guest boundary', () => {
         undefined,
         undefined,
         undefined,
-        anonymous,
         adaptLegacyRawUnderlying(raw),
       ),
     ).rejects.toEqual({ tag: 'custom-error', val: { name: 'forwarded', payload: input } });
@@ -267,13 +261,12 @@ describe('tool middleware registry and guest boundary', () => {
         undefined,
         undefined,
         undefined,
-        anonymous,
         adaptLegacyRawUnderlying(raw),
       ),
     ).rejects.toEqual({ tag: 'constraint-violation', val: 'denied' });
   });
 
-  it('rejects an unknown name before converting principal or touching wrapped', async () => {
+  it('rejects an unknown name before converting the caller or touching wrapped', async () => {
     const wrapped = {} as RawUnderlyingTool;
     Object.defineProperty(wrapped, 'invoke', {
       get() {
@@ -361,7 +354,6 @@ describe('tool middleware registry and guest boundary', () => {
         undefined,
         undefined,
         undefined,
-        anonymous,
         raw,
       ),
     ).rejects.toMatchObject({ tag: 'invalid-result' });
@@ -394,7 +386,6 @@ describe('tool middleware registry and guest boundary', () => {
       undefined,
       undefined,
       undefined,
-      anonymous,
       adaptLegacyRawUnderlying({ invoke: vi.fn(async () => ({})) } as RawUnderlyingTool),
     );
     await vi.waitFor(() => expect(started).toHaveBeenCalledOnce());

@@ -22,7 +22,6 @@ pub struct AuditRecord {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OwnerSummary {
-    pub component_id: String,
     pub agent_id: String,
 }
 
@@ -34,17 +33,10 @@ pub struct OwnerSummary {
 )]
 pub enum PrincipalSummary {
     Anonymous,
-    Oidc {
-        issuer: String,
-        subject: String,
-    },
-    Agent {
-        component_id: String,
-        agent_id: String,
-    },
-    GolemUser {
-        account_id: String,
-    },
+    User { issuer: String, subject: String },
+    Account { issuer: String, subject: String },
+    Agent { issuer: String, subject: String },
+    Tool { issuer: String, subject: String },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -225,6 +217,7 @@ fn kind(value: &SchemaValue) -> &'static str {
         SchemaValue::QuotaToken(_) => "quota-token",
         SchemaValue::PermissionCard(_) => "permission-card",
         SchemaValue::Stream(_) => "stream",
+        SchemaValue::Json(_) => "json",
     }
 }
 
@@ -299,10 +292,9 @@ mod tests {
             tool_name: "files".to_string(),
             command_path: vec!["read".to_string()],
             owner: OwnerSummary {
-                component_id: "component".to_string(),
                 agent_id: "owner".to_string(),
             },
-            principal: PrincipalSummary::Oidc {
+            principal: PrincipalSummary::User {
                 issuer: "issuer".to_string(),
                 subject: "subject".to_string(),
             },
@@ -315,6 +307,6 @@ mod tests {
         second.occurrence_label = "operations".to_string();
         assert_ne!(first.occurrence_label, second.occurrence_label);
         assert_eq!(first.owner.agent_id, "owner");
-        assert!(matches!(first.principal, PrincipalSummary::Oidc { .. }));
+        assert!(matches!(first.principal, PrincipalSummary::User { .. }));
     }
 }

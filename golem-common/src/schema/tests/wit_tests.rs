@@ -26,9 +26,9 @@ use crate::schema::wit::{
     decode_value_rejecting_quota_with, decode_value_with, encode_graph, encode_typed, encode_value,
     encode_value_with, encode_value_with_streams, wire,
 };
-use chrono::{TimeZone, Utc};
 use golem_schema::model::EnvironmentId;
 use golem_schema::schema::{SchemaValueStream, SchemaValueStreamHandleRep};
+use jiff::Timestamp as JiffTimestamp;
 use proptest::prelude::*;
 use strategies::{
     schema_graph_strategy, transportable_schema_value_strategy,
@@ -257,16 +257,17 @@ fn sample_snapshot() -> QuotaTokenValuePayload {
         resource_name: "gpu-tokens".to_string(),
         expected_use: 1000,
         last_credit: -5,
-        last_credit_at: Utc.timestamp_opt(1_700_000_000, 0).single().unwrap(),
+        last_credit_at: JiffTimestamp::new(1_700_000_000, 0).unwrap(),
     }
 }
 
 fn sample_secret_snapshot() -> SecretValuePayload {
     SecretValuePayload {
         secret_id: uuid::Uuid::from_u64_pair(3, 4),
+        environment_id: uuid::Uuid::from_u128(5).into(),
+        owner: golem_schema::schema::schema_value::SecretOwner::Environment,
         config_key: Some(vec!["db".to_string(), "password".to_string()]),
-        version: 7,
-        resolved_at: Utc.timestamp_opt(1_700_000_010, 0).single().unwrap(),
+        resolved_at: JiffTimestamp::new(1_700_000_010, 0).unwrap(),
         category: Some("api-key".to_string()),
     }
 }
@@ -564,7 +565,7 @@ fn nested_permission_card_round_trips_through_resolver() {
                     SchemaValue::PermissionCard(PermissionCardValuePayload {
                         card_id: uuid::Uuid::from_u64_pair(9, 10),
                         parent_ids: vec![],
-                        expires_at: Some(Utc.timestamp_opt(1_700_000_020, 0).single().unwrap()),
+                        expires_at: Some(JiffTimestamp::new(1_700_000_020, 0).unwrap()),
                         polymorphic: true,
                     }),
                 ],
@@ -1044,4 +1045,118 @@ fn agent_error_reject_decoder_drains_secret_handle() {
         resolver.live, 0,
         "secret handle was rejected but not drained"
     );
+}
+
+fn every_part_kind() -> Vec<golem_schema::schema::multimodal::StandardPart> {
+    use golem_schema::schema::multimodal::{BinaryPartContent, PartAnnotations, StandardPart};
+
+    let annotations = |n: u8| PartAnnotations {
+        media_type: Some(format!("type/{n}")),
+        filename: Some(format!("file-{n}")),
+        metadata: Some(vec![
+            (
+                format!("z{n}"),
+                format!(r#"{{"n":{n},"list":[true,null]}}"#),
+            ),
+            ("a".to_string(), "\"first-inserted-last\"".to_string()),
+        ]),
+    };
+    vec![
+        StandardPart::Text {
+            text: "hello".into(),
+            annotations: annotations(1),
+        },
+        StandardPart::Binary {
+            content: BinaryPartContent::Inline(vec![0, 1, 2, 255]),
+            annotations: annotations(2),
+        },
+        StandardPart::Binary {
+            content: BinaryPartContent::Url("https://example.com/a.pdf".into()),
+            annotations: annotations(3),
+        },
+        StandardPart::Data {
+            data: r#"{"b":[1,null,{"x":"y"}],"a":1.5}"#.into(),
+            annotations: annotations(4),
+        },
+        // Absent annotations stay absent, and an empty metadata map stays present.
+        StandardPart::Text {
+            text: "".into(),
+            annotations: PartAnnotations::default(),
+        },
+        StandardPart::Data {
+            data: "null".into(),
+            annotations: PartAnnotations {
+                metadata: Some(vec![]),
+                ..Default::default()
+            },
+        },
+    ]
+}
+
+/// A value round-trips unchanged through WIT, the binary codec and canonical
+/// JSON, and validates against its schema.
+fn assert_round_trips(typed: TypedSchemaValue) {
+    use crate::schema::render::{from_json_value, to_json_value};
+    use crate::schema::validation::validate_value;
+
+    let graph = typed.graph().clone();
+    validate_value(&graph, &graph.root, typed.value()).expect("valid");
+
+    let back = decode_typed(&encode_typed(&typed).expect("encode")).expect("decode");
+    assert_eq!(back, typed);
+
+    let bytes = desert_rust::serialize_to_byte_vec(&typed).expect("serialize");
+    assert_eq!(
+        desert_rust::deserialize::<TypedSchemaValue>(&bytes).unwrap(),
+        typed
+    );
+
+    // Canonical JSON keeps every `json` value but not its text (object keys
+    // come back sorted), so this leg compares the rendered JSON.
+    let json = to_json_value(&graph, &graph.root, typed.value()).expect("to json");
+    let from_json = from_json_value(&graph, &graph.root, &json).expect("from json");
+    validate_value(&graph, &graph.root, &from_json).expect("valid after JSON");
+    assert_eq!(
+        to_json_value(&graph, &graph.root, &from_json).expect("to json again"),
+        json
+    );
+}
+
+#[test]
+fn standard_multimodal_with_every_part_kind_round_trips() {
+    use golem_schema::schema::multimodal::{
+        standard_multimodal_from_value, standard_multimodal_schema_type, standard_multimodal_value,
+    };
+
+    let parts = every_part_kind();
+    let value = standard_multimodal_value(&parts);
+    assert_eq!(standard_multimodal_from_value(&value).unwrap(), parts);
+    assert_round_trips(TypedSchemaValue::new(
+        SchemaGraph::anonymous(standard_multimodal_schema_type()),
+        value,
+    ));
+}
+
+#[test]
+fn task_updates_round_trip_with_independent_flags() {
+    use golem_schema::schema::multimodal::{TaskUpdate, task_update_schema_type};
+
+    let parts = every_part_kind();
+    let mut updates = vec![TaskUpdate::Progress(parts.clone())];
+    for (append, last) in [(false, false), (true, false), (false, true), (true, true)] {
+        updates.push(TaskUpdate::Artifact {
+            id: format!("artifact-{append}-{last}"),
+            parts: parts.clone(),
+            append,
+            last,
+        });
+    }
+    for update in updates {
+        let value = update.to_schema_value();
+        assert_eq!(TaskUpdate::from_schema_value(&value).unwrap(), update);
+        assert_round_trips(TypedSchemaValue::new(
+            SchemaGraph::anonymous(task_update_schema_type()),
+            value,
+        ));
+    }
 }

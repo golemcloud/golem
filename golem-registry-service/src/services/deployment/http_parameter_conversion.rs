@@ -19,20 +19,18 @@
 //! the persisted [`ConstructorParameter`] / [`MethodParameter`] bindings plus
 //! the [`RequestBodySchema`] for a route.
 //!
-//! Auto-injected fields ([`FieldSource::AutoInjected`]) are never bound to
-//! HTTP and never appear in the request body — the host injects them at
-//! invocation time. They are still part of the method/constructor input record
-//! (carried in the compiled [`CompiledInputSchema`]); the worker-service
-//! runtime reconstructs the full positional record by iterating the
-//! [`InputSchema`] and inserting auto-injected fields in declaration order.
+//! Every field of the input schema is supplied by the caller, so each one is bound to a path,
+//! query or header variable, or read from the request body.
 
 use golem_common::model::agent::{
-    HeaderVariable, HttpEndpointDetails, HttpMountDetails, PathSegment, QueryVariable,
+    AgentIdBinding, HttpEndpointDetails, HttpMethod, HttpMountDetails, PathSegment,
 };
 use golem_common::schema::unstructured::{UnstructuredPayloadKind, unstructured_or_raw_kind};
 use golem_common::schema::{
     FieldSource, InputSchema, NamedField, NamedFieldType, SchemaGraph, SchemaType,
 };
+use golem_schema::http as schema_http;
+use golem_schema::http::{HeaderVariable, QueryVariable};
 use golem_service_base::custom_api::{
     CompiledSchema, ConstructorParameter, MethodParameter, PathSegmentType, QueryOrHeaderType,
     RequestBodySchema,
@@ -46,6 +44,42 @@ pub fn build_http_agent_constructor_parameters<E>(
     schema: &InputSchema,
     make_error: &impl Fn(String) -> E,
 ) -> Result<Vec<ConstructorParameter>, E> {
+    if let Some(selector) = &mount.agent_id_binding {
+        let expected = match selector {
+            AgentIdBinding::Path(details) => Some(details.name.as_str()),
+            AgentIdBinding::Query(_) => None,
+        };
+        let mut captures = 0;
+        for segment in &mount.path_prefix {
+            match segment {
+                PathSegment::Segment(schema_http::PathSegment::PathVariable(variable))
+                    if Some(variable.variable_name.as_str()) == expected =>
+                {
+                    captures += 1;
+                }
+                PathSegment::Segment(
+                    schema_http::PathSegment::PathVariable(_)
+                    | schema_http::PathSegment::RemainingPathVariable(_),
+                ) => {
+                    return Err(make_error(
+                        "Agent ID selection cannot bind constructor path parameters".into(),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        if captures != usize::from(expected.is_some()) {
+            return Err(make_error(
+                "Agent ID path selector must name exactly one ordinary capture".into(),
+            ));
+        }
+        if mount.phantom_agent {
+            return Err(make_error(
+                "Agent ID selection cannot use phantomAgent".into(),
+            ));
+        }
+        return Ok(Vec::new());
+    }
     let fields = schema.fields();
 
     let path_bindings = collect_path_bindings_from_segments(
@@ -57,18 +91,6 @@ pub fn build_http_agent_constructor_parameters<E>(
     let mut result = Vec::with_capacity(fields.len());
 
     for field in fields {
-        // Auto-injected fields are supplied by the host; they must not bind to
-        // HTTP path segments and they are not part of the caller-facing route.
-        if matches!(field.source, FieldSource::AutoInjected(_)) {
-            if path_bindings.contains_key(&field.name) {
-                return Err(make_error(format!(
-                    "Auto-injected field '{}' cannot be bound to a path variable",
-                    field.name
-                )));
-            }
-            continue;
-        }
-
         let name = &field.name;
 
         let (path_index, segment) = path_bindings.get(name).ok_or_else(|| {
@@ -113,31 +135,39 @@ pub fn build_http_agent_method_parameters<E>(
     )?;
     let query_bindings = collect_query_bindings(endpoint);
     let header_bindings = collect_header_bindings(endpoint);
+    let implicit_query = matches!(
+        endpoint.http_method,
+        HttpMethod::Method(
+            schema_http::HttpMethod::Get(_)
+                | schema_http::HttpMethod::Head(_)
+                | schema_http::HttpMethod::Delete(_)
+        )
+    );
 
     // Per-field binding slot. `None` for auto-injected fields (excluded from the
     // invocation record) and for fields that still need body classification.
     let mut per_field: Vec<Option<MethodParameter>> = vec![None; fields.len()];
     let mut consumed = vec![false; fields.len()];
 
-    // First pass: classify path / query / header bindings (user-supplied fields
-    // only). Auto-injected fields are supplied by the host out-of-band, so they
-    // must not bind to HTTP and are excluded from the invocation record.
+    // First pass: classify path / query / header bindings.
     for (idx, field) in fields.iter().enumerate() {
         let name = &field.name;
 
-        if matches!(field.source, FieldSource::AutoInjected(_)) {
-            if path_bindings.contains_key(name)
-                || query_bindings.contains_key(name)
-                || header_bindings.contains_key(name)
-            {
-                return Err(make_error(format!(
-                    "Auto-injected field '{}' cannot be bound to a path, query or header variable",
-                    name
-                )));
-            }
-            // mark consumed so it is excluded from the body record too
-            consumed[idx] = true;
-            continue;
+        let bindings = usize::from(path_bindings.contains_key(name))
+            + endpoint
+                .query_vars
+                .iter()
+                .filter(|binding| binding.variable_name == *name)
+                .count()
+            + endpoint
+                .header_vars
+                .iter()
+                .filter(|binding| binding.variable_name == *name)
+                .count();
+        if bindings > 1 {
+            return Err(make_error(format!(
+                "Input '{name}' has multiple HTTP bindings"
+            )));
         }
 
         // 1. Path
@@ -155,7 +185,9 @@ pub fn build_http_agent_method_parameters<E>(
 
         // 2. Query
         if let Some(query_var) = query_bindings.get(name) {
-            let ty = schema_type_to_query_or_header_type(graph, &field.schema, make_error)?;
+            let ty = schema_type_to_query_or_header_type(graph, &field.schema, &|error| {
+                make_error(format!("Invalid query input '{name}': {error}"))
+            })?;
 
             per_field[idx] = Some(MethodParameter::Query {
                 query_parameter_name: query_var.query_param_name.clone(),
@@ -168,6 +200,11 @@ pub fn build_http_agent_method_parameters<E>(
         // 3. Header
         if let Some(header_var) = header_bindings.get(name) {
             let ty = schema_type_to_query_or_header_type(graph, &field.schema, make_error)?;
+            if ty.is_map() {
+                return Err(make_error(format!(
+                    "Map input '{name}' cannot bind to a header"
+                )));
+            }
 
             per_field[idx] = Some(MethodParameter::Header {
                 header_name: header_var.header_name.clone(),
@@ -175,6 +212,17 @@ pub fn build_http_agent_method_parameters<E>(
             });
             consumed[idx] = true;
             continue;
+        }
+
+        if implicit_query {
+            let ty = schema_type_to_query_or_header_type(graph, &field.schema, &|error| {
+                make_error(format!("Invalid implicit query input '{name}': {error}"))
+            })?;
+            per_field[idx] = Some(MethodParameter::Query {
+                query_parameter_name: name.clone(),
+                parameter_type: ty,
+            });
+            consumed[idx] = true;
         }
     }
 
@@ -187,6 +235,36 @@ pub fn build_http_agent_method_parameters<E>(
     // the record positionally against the user-supplied fields in declaration
     // order).
     let method_parameters: Vec<MethodParameter> = per_field.into_iter().flatten().collect();
+
+    let mut query_names: Vec<(&str, bool)> = Vec::new();
+    if let Some(AgentIdBinding::Query(selector)) = &mount.agent_id_binding {
+        query_names.push((&selector.name, false));
+    }
+    for parameter in &method_parameters {
+        if let MethodParameter::Query {
+            query_parameter_name: name,
+            parameter_type,
+        } = parameter
+        {
+            let map = parameter_type.is_map();
+            if query_names.iter().any(|(other, other_map)| {
+                *other == name
+                    || (map
+                        && other
+                            .strip_prefix(name.as_str())
+                            .is_some_and(|tail| tail.starts_with('[')))
+                    || (*other_map
+                        && name
+                            .strip_prefix(other)
+                            .is_some_and(|tail| tail.starts_with('[')))
+            }) {
+                return Err(make_error(format!(
+                    "Query parameter '{name}' has conflicting bindings"
+                )));
+            }
+            query_names.push((name, map));
+        }
+    }
 
     Ok((body_schema, method_parameters))
 }
@@ -294,7 +372,10 @@ fn collect_path_bindings_from_segments<E>(
 
         let is_variable = matches!(
             segment,
-            PathSegment::PathVariable(_) | PathSegment::RemainingPathVariable(_)
+            PathSegment::Segment(
+                schema_http::PathSegment::PathVariable(_)
+                    | schema_http::PathSegment::RemainingPathVariable(_)
+            )
         );
 
         if is_variable {
@@ -303,7 +384,10 @@ fn collect_path_bindings_from_segments<E>(
             // Only variables inside bindable_range are exposed
             if bindable_range.contains(&i) {
                 let var = match segment {
-                    PathSegment::PathVariable(v) | PathSegment::RemainingPathVariable(v) => v,
+                    PathSegment::Segment(
+                        schema_http::PathSegment::PathVariable(v)
+                        | schema_http::PathSegment::RemainingPathVariable(v),
+                    ) => v,
                     _ => unreachable!(),
                 };
 
@@ -322,7 +406,10 @@ fn collect_path_bindings_from_segments<E>(
                 .checked_add(1)
                 .ok_or_else(|| make_error("Path variable index overflow".into()))?;
 
-            if matches!(segment, PathSegment::RemainingPathVariable(_)) {
+            if matches!(
+                segment,
+                PathSegment::Segment(schema_http::PathSegment::RemainingPathVariable(_))
+            ) {
                 found_remaining_path_variable = true;
             }
         }
@@ -379,7 +466,7 @@ fn schema_type_to_path_segment_type<E>(
 }
 
 /// Classify a (possibly `Ref`) [`SchemaType`] as a query/header parameter
-/// type: a scalar, or an `option`/`list` of a scalar. Refs are resolved
+/// type: a scalar, scalar collection, or optional wrapper. Refs are resolved
 /// against `graph` first.
 fn schema_type_to_query_or_header_type<E>(
     graph: &SchemaGraph,
@@ -393,7 +480,9 @@ fn schema_type_to_query_or_header_type<E>(
         SchemaType::Option { inner, .. } => Ok(QueryOrHeaderType::Option {
             name: None,
             owner: None,
-            inner: Box::new(schema_type_to_path_segment_type(graph, inner, make_error)?),
+            inner: Box::new(schema_type_to_query_or_header_type(
+                graph, inner, make_error,
+            )?),
         }),
         SchemaType::List { element, .. } => Ok(QueryOrHeaderType::List {
             name: None,
@@ -401,6 +490,10 @@ fn schema_type_to_query_or_header_type<E>(
             inner: Box::new(schema_type_to_path_segment_type(
                 graph, element, make_error,
             )?),
+        }),
+        SchemaType::Map { key, value, .. } => Ok(QueryOrHeaderType::Map {
+            key: schema_type_to_path_segment_type(graph, key, make_error)?,
+            value: schema_type_to_path_segment_type(graph, value, make_error)?,
         }),
         other => Ok(QueryOrHeaderType::Primitive(
             schema_type_to_path_segment_type(graph, other, make_error)?,
@@ -413,7 +506,7 @@ fn validate_path_segment_type<E>(
     ty: &PathSegmentType,
     make_error: &impl Fn(String) -> E,
 ) -> Result<(), E> {
-    if let PathSegment::RemainingPathVariable(_) = segment
+    if let PathSegment::Segment(schema_http::PathSegment::RemainingPathVariable(_)) = segment
         && !matches!(ty, PathSegmentType::Str)
     {
         return Err(make_error(
@@ -426,11 +519,13 @@ fn validate_path_segment_type<E>(
 #[cfg(test)]
 mod test {
     use golem_common::model::agent::{
-        CorsOptions, HeaderVariable, HttpEndpointDetails, HttpMethod, HttpMountDetails,
-        LiteralSegment, PathSegment, PathVariable, QueryVariable,
+        CorsOptions, HttpEndpointDetails, HttpMethod, HttpMountDetails, PathSegment,
     };
     use golem_common::schema::{
         BinaryRestrictions, InputSchema, NamedField, SchemaGraph, SchemaType, TextRestrictions,
+    };
+    use golem_schema::http::{
+        self as schema_http, HeaderVariable, LiteralSegment, PathVariable, QueryVariable,
     };
     use test_r::test;
 
@@ -438,7 +533,7 @@ mod test {
         build_http_agent_constructor_parameters, build_http_agent_method_parameters,
     };
     use assert2::{assert, let_assert};
-    use golem_common::model::Empty;
+    use golem_schema::Empty;
     use golem_service_base::custom_api::{
         ConstructorParameter, MethodParameter, PathSegmentType, RequestBodySchema,
     };
@@ -457,6 +552,289 @@ mod test {
     }
 
     #[test]
+    fn implicit_query_binding_follows_declared_method_and_keeps_input_order() {
+        use golem_service_base::custom_api::QueryOrHeaderType;
+
+        let mount = empty_mount();
+        let schema = input(vec![
+            NamedField::user_supplied(
+                "tags",
+                SchemaType::option(SchemaType::list(SchemaType::u32())),
+            ),
+            str_field("search"),
+            NamedField::user_supplied(
+                "labels",
+                SchemaType::map(SchemaType::string(), SchemaType::bool()),
+            ),
+        ]);
+        for method in [
+            schema_http::HttpMethod::Get(Empty {}),
+            schema_http::HttpMethod::Head(Empty {}),
+            schema_http::HttpMethod::Delete(Empty {}),
+            schema_http::HttpMethod::Post(Empty {}),
+        ] {
+            let bodiless = !matches!(method, schema_http::HttpMethod::Post(_));
+            let mut endpoint = empty_post_endpoint();
+            endpoint.http_method = HttpMethod::Method(method);
+            endpoint.query_vars = vec![QueryVariable {
+                query_param_name: "q".into(),
+                variable_name: "search".into(),
+            }];
+            let (body, parameters) = build_http_agent_method_parameters(
+                &mount,
+                &endpoint,
+                &empty_graph(),
+                &schema,
+                &|error| error,
+            )
+            .unwrap();
+            if bodiless {
+                assert!(matches!(body, RequestBodySchema::Unused));
+                assert!(
+                    matches!(&parameters[0], MethodParameter::Query { query_parameter_name, parameter_type: QueryOrHeaderType::Option { .. } } if query_parameter_name == "tags")
+                );
+                assert!(
+                    matches!(&parameters[2], MethodParameter::Query { query_parameter_name, parameter_type: QueryOrHeaderType::Map { .. } } if query_parameter_name == "labels")
+                );
+            } else {
+                assert!(matches!(body, RequestBodySchema::JsonBody { .. }));
+                assert!(matches!(
+                    parameters[0],
+                    MethodParameter::JsonObjectBodyField { .. }
+                ));
+                assert!(matches!(
+                    parameters[2],
+                    MethodParameter::JsonObjectBodyField { .. }
+                ));
+            }
+            assert!(
+                matches!(&parameters[1], MethodParameter::Query { query_parameter_name, .. } if query_parameter_name == "q")
+            );
+        }
+    }
+
+    #[test]
+    fn query_binding_rejects_unsupported_shapes_and_header_maps() {
+        let mut endpoint = empty_post_endpoint();
+        endpoint.http_method = HttpMethod::Method(schema_http::HttpMethod::Get(Empty {}));
+        for ty in [
+            SchemaType::record(vec![]),
+            SchemaType::list(SchemaType::record(vec![])),
+            SchemaType::map(SchemaType::string(), SchemaType::list(SchemaType::string())),
+            SchemaType::json(),
+            SchemaType::option(SchemaType::json()),
+            SchemaType::list(SchemaType::json()),
+            SchemaType::map(SchemaType::string(), SchemaType::json()),
+        ] {
+            let error = build_http_agent_method_parameters(
+                &empty_mount(),
+                &endpoint,
+                &empty_graph(),
+                &input(vec![NamedField::user_supplied("payload", ty)]),
+                &|error| error,
+            )
+            .unwrap_err();
+            assert!(error.contains("payload"));
+        }
+        endpoint.header_vars = vec![HeaderVariable {
+            header_name: "x-labels".into(),
+            variable_name: "labels".into(),
+        }];
+        let error = build_http_agent_method_parameters(
+            &empty_mount(),
+            &endpoint,
+            &empty_graph(),
+            &input(vec![NamedField::user_supplied(
+                "labels",
+                SchemaType::map(SchemaType::string(), SchemaType::string()),
+            )]),
+            &|error| error,
+        )
+        .unwrap_err();
+        assert!(error.contains("labels") && error.contains("header"));
+    }
+
+    #[test]
+    fn query_bindings_have_one_owner_per_wire_key_and_map_namespace() {
+        use golem_common::model::agent::{AgentIdBinding, AgentIdBindingDetails};
+
+        for (wire_name, extra_field) in [
+            ("q", str_field("q")),
+            (
+                "label[env]",
+                NamedField::user_supplied(
+                    "label",
+                    SchemaType::map(SchemaType::string(), SchemaType::string()),
+                ),
+            ),
+        ] {
+            let mut endpoint = empty_post_endpoint();
+            endpoint.http_method = HttpMethod::Method(schema_http::HttpMethod::Get(Empty {}));
+            endpoint.query_vars = vec![QueryVariable {
+                query_param_name: wire_name.into(),
+                variable_name: "search".into(),
+            }];
+            let error = build_http_agent_method_parameters(
+                &empty_mount(),
+                &endpoint,
+                &empty_graph(),
+                &input(vec![str_field("search"), extra_field]),
+                &|error| error,
+            )
+            .unwrap_err();
+            assert!(error.contains("conflicting bindings"));
+        }
+        let mut mount = empty_mount();
+        mount.agent_id_binding = Some(AgentIdBinding::Query(AgentIdBindingDetails {
+            name: "instance".into(),
+        }));
+        let mut endpoint = empty_post_endpoint();
+        endpoint.http_method = HttpMethod::Method(schema_http::HttpMethod::Delete(Empty {}));
+        let error = build_http_agent_method_parameters(
+            &mount,
+            &endpoint,
+            &empty_graph(),
+            &input(vec![str_field("instance")]),
+            &|error| error,
+        )
+        .unwrap_err();
+        assert!(error.contains("instance") && error.contains("conflicting bindings"));
+    }
+
+    #[test]
+    fn query_selector_conflicts_use_wire_names_not_input_names() {
+        use golem_common::model::agent::{AgentIdBinding, AgentIdBindingDetails};
+
+        let mut mount = empty_mount();
+        mount.agent_id_binding = Some(AgentIdBinding::Query(AgentIdBindingDetails {
+            name: "instance".into(),
+        }));
+        for method in [
+            schema_http::HttpMethod::Post(Empty {}),
+            schema_http::HttpMethod::Put(Empty {}),
+        ] {
+            let mut endpoint = empty_post_endpoint();
+            endpoint.http_method = HttpMethod::Method(method);
+            let (body, parameters) = build_http_agent_method_parameters(
+                &mount,
+                &endpoint,
+                &empty_graph(),
+                &input(vec![str_field("instance")]),
+                &|error| error,
+            )
+            .unwrap();
+            assert!(matches!(body, RequestBodySchema::JsonBody { .. }));
+            assert!(matches!(
+                parameters[0],
+                MethodParameter::JsonObjectBodyField { .. }
+            ));
+        }
+
+        let mut endpoint = empty_post_endpoint();
+        endpoint.http_method = HttpMethod::Method(schema_http::HttpMethod::Get(Empty {}));
+        endpoint.query_vars = vec![QueryVariable {
+            query_param_name: "q".into(),
+            variable_name: "instance".into(),
+        }];
+        let (_, parameters) = build_http_agent_method_parameters(
+            &mount,
+            &endpoint,
+            &empty_graph(),
+            &input(vec![str_field("instance")]),
+            &|error| error,
+        )
+        .unwrap();
+        assert!(
+            matches!(&parameters[0], MethodParameter::Query { query_parameter_name, .. } if query_parameter_name == "q")
+        );
+
+        for header in [false, true] {
+            let mut bound = empty_post_endpoint();
+            bound.http_method = HttpMethod::Method(schema_http::HttpMethod::Get(Empty {}));
+            if header {
+                bound.header_vars = vec![HeaderVariable {
+                    header_name: "X-Instance".into(),
+                    variable_name: "instance".into(),
+                }];
+            } else {
+                bound.path_suffix = vec![PathSegment::Segment(
+                    schema_http::PathSegment::PathVariable(PathVariable {
+                        variable_name: "instance".into(),
+                    }),
+                )];
+            }
+            let (body, parameters) = build_http_agent_method_parameters(
+                &mount,
+                &bound,
+                &empty_graph(),
+                &input(vec![str_field("instance")]),
+                &|error| error,
+            )
+            .unwrap();
+            assert!(matches!(body, RequestBodySchema::Unused));
+            assert_eq!(parameters.len(), 1);
+            assert!(!matches!(parameters[0], MethodParameter::Query { .. }));
+        }
+
+        endpoint.query_vars[0].query_param_name = "instance".into();
+        endpoint.query_vars[0].variable_name = "search".into();
+        assert!(
+            build_http_agent_method_parameters(
+                &mount,
+                &endpoint,
+                &empty_graph(),
+                &input(vec![str_field("search")]),
+                &|error| error,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn id_selection_does_not_bind_constructor_fields_even_with_the_same_name() {
+        use golem_common::model::agent::{AgentIdBinding, AgentIdBindingDetails};
+        for query in [false, true] {
+            let mut mount = empty_mount();
+            mount.agent_id_binding = Some(if query {
+                AgentIdBinding::Query(AgentIdBindingDetails {
+                    name: "instance".into(),
+                })
+            } else {
+                mount.path_prefix = vec![PathSegment::Segment(
+                    schema_http::PathSegment::PathVariable(PathVariable {
+                        variable_name: "instance".into(),
+                    }),
+                )];
+                AgentIdBinding::Path(AgentIdBindingDetails {
+                    name: "instance".into(),
+                })
+            });
+            let parameters = build_http_agent_constructor_parameters(
+                &mount,
+                &empty_graph(),
+                &input(vec![str_field("instance"), str_field("required")]),
+                &|error| error,
+            )
+            .unwrap();
+            assert!(parameters.is_empty());
+            mount.path_prefix.push(PathSegment::Segment(
+                schema_http::PathSegment::PathVariable(PathVariable {
+                    variable_name: "required".into(),
+                }),
+            ));
+            assert!(
+                build_http_agent_constructor_parameters(
+                    &mount,
+                    &empty_graph(),
+                    &input(vec![str_field("instance"), str_field("required")]),
+                    &|error| error
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
     fn constructor_binds_all_parameters_from_mount_path() {
         let mount = HttpMountDetails {
             static_bindings: vec![],
@@ -464,16 +842,17 @@ mod test {
             file_response_headers: vec![],
             openapi_provider_method: None,
             path_prefix: vec![
-                PathSegment::Literal(LiteralSegment {
+                PathSegment::Segment(schema_http::PathSegment::Literal(LiteralSegment {
                     value: "agents".into(),
-                }),
-                PathSegment::PathVariable(PathVariable {
+                })),
+                PathSegment::Segment(schema_http::PathSegment::PathVariable(PathVariable {
                     variable_name: "agent_id".into(),
-                }),
+                })),
             ],
             auth_details: None,
             phantom_agent: false,
-            phantom_id_binding: None,
+            agent_id_binding: None,
+            create_route: None,
             cors_options: CorsOptions {
                 allowed_patterns: Vec::new(),
             },
@@ -503,12 +882,15 @@ mod test {
             filesystem_bindings: vec![],
             file_response_headers: vec![],
             openapi_provider_method: None,
-            path_prefix: vec![PathSegment::Literal(LiteralSegment {
-                value: "agents".into(),
-            })],
+            path_prefix: vec![PathSegment::Segment(schema_http::PathSegment::Literal(
+                LiteralSegment {
+                    value: "agents".into(),
+                },
+            ))],
             auth_details: None,
             phantom_agent: false,
-            phantom_id_binding: None,
+            agent_id_binding: None,
+            create_route: None,
             cors_options: CorsOptions {
                 allowed_patterns: Vec::new(),
             },
@@ -531,12 +913,15 @@ mod test {
             filesystem_bindings: vec![],
             file_response_headers: vec![],
             openapi_provider_method: None,
-            path_prefix: vec![PathSegment::RemainingPathVariable(PathVariable {
-                variable_name: "rest".into(),
-            })],
+            path_prefix: vec![PathSegment::Segment(
+                schema_http::PathSegment::RemainingPathVariable(PathVariable {
+                    variable_name: "rest".into(),
+                }),
+            )],
             auth_details: None,
             phantom_agent: false,
-            phantom_id_binding: None,
+            agent_id_binding: None,
+            create_route: None,
             cors_options: CorsOptions {
                 allowed_patterns: Vec::new(),
             },
@@ -559,12 +944,15 @@ mod test {
             filesystem_bindings: vec![],
             file_response_headers: vec![],
             openapi_provider_method: None,
-            path_prefix: vec![PathSegment::PathVariable(PathVariable {
-                variable_name: "agent_id".into(),
-            })],
+            path_prefix: vec![PathSegment::Segment(
+                schema_http::PathSegment::PathVariable(PathVariable {
+                    variable_name: "agent_id".into(),
+                }),
+            )],
             auth_details: None,
             phantom_agent: false,
-            phantom_id_binding: None,
+            agent_id_binding: None,
+            create_route: None,
             cors_options: CorsOptions {
                 allowed_patterns: Vec::new(),
             },
@@ -572,16 +960,19 @@ mod test {
         };
 
         let endpoint = HttpEndpointDetails {
-            http_method: HttpMethod::Get(Empty {}),
+            http_method: HttpMethod::Method(golem_schema::http::HttpMethod::Get(Empty {})),
             auth_details: None,
             cors_options: CorsOptions {
                 allowed_patterns: Vec::new(),
             },
-            path_suffix: vec![PathSegment::PathVariable(PathVariable {
-                variable_name: "task_id".into(),
-            })],
+            path_suffix: vec![PathSegment::Segment(
+                schema_http::PathSegment::PathVariable(PathVariable {
+                    variable_name: "task_id".into(),
+                }),
+            )],
             query_vars: vec![],
             header_vars: vec![],
+            mode: None,
             durable_streams: None,
         };
 
@@ -609,7 +1000,7 @@ mod test {
     #[test]
     fn method_infers_json_body_from_component_model_parameters() {
         let mount = empty_mount();
-        let endpoint = empty_get_endpoint();
+        let endpoint = empty_post_endpoint();
 
         let schema = input(vec![
             str_field("a"),
@@ -626,19 +1017,94 @@ mod test {
         .unwrap();
 
         assert!(let RequestBodySchema::JsonBody { .. } = body);
-        assert_eq!(params.len(), 2);
-
-        assert!(
-            params
-                .iter()
-                .all(|p| matches!(p, MethodParameter::JsonObjectBodyField { .. }))
+        assert_eq!(
+            params,
+            vec![
+                MethodParameter::JsonObjectBodyField {
+                    field_index: 0.into()
+                },
+                MethodParameter::JsonObjectBodyField {
+                    field_index: 1.into()
+                },
+            ]
         );
+        for parameter in params {
+            let encoded: golem_api_grpc::proto::golem::customapi::MethodParameter =
+                parameter.clone().into();
+            assert_eq!(MethodParameter::try_from(encoded).unwrap(), parameter);
+        }
+    }
+
+    #[test]
+    fn json_is_body_only_including_references_and_wrappers() {
+        let graph = SchemaGraph {
+            defs: vec![golem_common::schema::SchemaTypeDef {
+                id: golem_common::schema::TypeId::new("json"),
+                name: None,
+                body: SchemaType::json(),
+            }],
+            root: SchemaType::tuple(vec![]),
+        };
+        for ty in [
+            SchemaType::json(),
+            SchemaType::option(SchemaType::json()),
+            SchemaType::list(SchemaType::json()),
+            SchemaType::map(SchemaType::string(), SchemaType::json()),
+            SchemaType::ref_to(golem_common::schema::TypeId::new("json")),
+        ] {
+            let schema = input(vec![NamedField::user_supplied("payload", ty)]);
+            let endpoint = empty_post_endpoint();
+            let (body, params) = build_http_agent_method_parameters(
+                &empty_mount(),
+                &endpoint,
+                &graph,
+                &schema,
+                &|e| e,
+            )
+            .unwrap();
+            assert!(matches!(body, RequestBodySchema::JsonBody { .. }));
+            assert!(matches!(
+                params.as_slice(),
+                [MethodParameter::JsonObjectBodyField { .. }]
+            ));
+            let mut endpoint = endpoint;
+            endpoint.header_vars = vec![HeaderVariable {
+                header_name: "x-payload".into(),
+                variable_name: "payload".into(),
+            }];
+            assert!(
+                build_http_agent_method_parameters(
+                    &empty_mount(),
+                    &endpoint,
+                    &graph,
+                    &schema,
+                    &|e| e
+                )
+                .is_err()
+            );
+            endpoint.header_vars.clear();
+            endpoint.path_suffix = vec![PathSegment::Segment(
+                schema_http::PathSegment::PathVariable(PathVariable {
+                    variable_name: "payload".into(),
+                }),
+            )];
+            assert!(
+                build_http_agent_method_parameters(
+                    &empty_mount(),
+                    &endpoint,
+                    &graph,
+                    &schema,
+                    &|e| e
+                )
+                .is_err()
+            );
+        }
     }
 
     #[test]
     fn method_accepts_unstructured_binary_body_unrestricted() {
         let mount = empty_mount();
-        let endpoint = empty_get_endpoint();
+        let endpoint = empty_post_endpoint();
 
         let schema = input(vec![NamedField::user_supplied(
             "return-type",
@@ -661,7 +1127,7 @@ mod test {
     #[test]
     fn method_accepts_unstructured_binary_body_restricted() {
         let mount = empty_mount();
-        let endpoint = empty_get_endpoint();
+        let endpoint = empty_post_endpoint();
 
         let schema = input(vec![NamedField::user_supplied(
             "return-type",
@@ -691,7 +1157,7 @@ mod test {
     #[test]
     fn method_rejects_mixed_body_parameters() {
         let mount = empty_mount();
-        let endpoint = empty_get_endpoint();
+        let endpoint = empty_post_endpoint();
 
         let schema = input(vec![
             str_field("a"),
@@ -718,16 +1184,17 @@ mod test {
             file_response_headers: vec![],
             openapi_provider_method: None,
             path_prefix: vec![
-                PathSegment::Literal(LiteralSegment {
+                PathSegment::Segment(schema_http::PathSegment::Literal(LiteralSegment {
                     value: "agents".into(),
-                }),
-                PathSegment::PathVariable(PathVariable {
+                })),
+                PathSegment::Segment(schema_http::PathSegment::PathVariable(PathVariable {
                     variable_name: "user_name".into(),
-                }),
+                })),
             ],
             auth_details: None,
             phantom_agent: false,
-            phantom_id_binding: None,
+            agent_id_binding: None,
+            create_route: None,
             cors_options: CorsOptions {
                 allowed_patterns: Vec::new(),
             },
@@ -758,16 +1225,17 @@ mod test {
             file_response_headers: vec![],
             openapi_provider_method: None,
             path_prefix: vec![
-                PathSegment::Literal(LiteralSegment {
+                PathSegment::Segment(schema_http::PathSegment::Literal(LiteralSegment {
                     value: "agents".into(),
-                }),
-                PathSegment::PathVariable(PathVariable {
+                })),
+                PathSegment::Segment(schema_http::PathSegment::PathVariable(PathVariable {
                     variable_name: "userName".into(),
-                }),
+                })),
             ],
             auth_details: None,
             phantom_agent: false,
-            phantom_id_binding: None,
+            agent_id_binding: None,
+            create_route: None,
             cors_options: CorsOptions {
                 allowed_patterns: Vec::new(),
             },
@@ -795,7 +1263,7 @@ mod test {
         let mount = empty_mount();
 
         let endpoint = HttpEndpointDetails {
-            http_method: HttpMethod::Get(Empty {}),
+            http_method: HttpMethod::Method(golem_schema::http::HttpMethod::Get(Empty {})),
             auth_details: None,
             cors_options: CorsOptions {
                 allowed_patterns: Vec::new(),
@@ -806,6 +1274,7 @@ mod test {
                 variable_name: "page_size".into(),
             }],
             header_vars: vec![],
+            mode: None,
             durable_streams: None,
         };
 
@@ -829,7 +1298,7 @@ mod test {
         let mount = empty_mount();
 
         let endpoint = HttpEndpointDetails {
-            http_method: HttpMethod::Get(Empty {}),
+            http_method: HttpMethod::Method(golem_schema::http::HttpMethod::Get(Empty {})),
             auth_details: None,
             cors_options: CorsOptions {
                 allowed_patterns: Vec::new(),
@@ -840,6 +1309,7 @@ mod test {
                 variable_name: "pageSize".into(),
             }],
             header_vars: vec![],
+            mode: None,
             durable_streams: None,
         };
 
@@ -863,7 +1333,7 @@ mod test {
         let mount = empty_mount();
 
         let endpoint = HttpEndpointDetails {
-            http_method: HttpMethod::Get(Empty {}),
+            http_method: HttpMethod::Method(golem_schema::http::HttpMethod::Get(Empty {})),
             auth_details: None,
             cors_options: CorsOptions {
                 allowed_patterns: Vec::new(),
@@ -874,6 +1344,7 @@ mod test {
                 header_name: "x-api-key".into(),
                 variable_name: "x_api_key".into(),
             }],
+            mode: None,
             durable_streams: None,
         };
 
@@ -895,7 +1366,7 @@ mod test {
     #[test]
     fn method_json_body_preserves_snake_case_field_names() {
         let mount = empty_mount();
-        let endpoint = empty_get_endpoint();
+        let endpoint = empty_post_endpoint();
 
         let schema = input(vec![str_field("first_name"), str_field("last_name")]);
 
@@ -919,7 +1390,7 @@ mod test {
     #[test]
     fn method_json_body_preserves_camel_case_field_names() {
         let mount = empty_mount();
-        let endpoint = empty_get_endpoint();
+        let endpoint = empty_post_endpoint();
 
         let schema = input(vec![str_field("firstName"), str_field("lastName")]);
 
@@ -949,7 +1420,8 @@ mod test {
             path_prefix: vec![],
             auth_details: None,
             phantom_agent: false,
-            phantom_id_binding: None,
+            agent_id_binding: None,
+            create_route: None,
             cors_options: CorsOptions {
                 allowed_patterns: Vec::new(),
             },
@@ -957,9 +1429,9 @@ mod test {
         }
     }
 
-    fn empty_get_endpoint() -> HttpEndpointDetails {
+    fn empty_post_endpoint() -> HttpEndpointDetails {
         HttpEndpointDetails {
-            http_method: HttpMethod::Get(Empty {}),
+            http_method: HttpMethod::Method(golem_schema::http::HttpMethod::Post(Empty {})),
             auth_details: None,
             cors_options: CorsOptions {
                 allowed_patterns: Vec::new(),
@@ -967,6 +1439,7 @@ mod test {
             path_suffix: vec![],
             query_vars: vec![],
             header_vars: vec![],
+            mode: None,
             durable_streams: None,
         }
     }
@@ -974,7 +1447,7 @@ mod test {
     #[test]
     fn method_accepts_unstructured_text_body_unrestricted() {
         let mount = empty_mount();
-        let endpoint = empty_get_endpoint();
+        let endpoint = empty_post_endpoint();
 
         let schema = input(vec![NamedField::user_supplied(
             "body",
@@ -997,7 +1470,7 @@ mod test {
     #[test]
     fn method_accepts_unstructured_text_body_restricted() {
         let mount = empty_mount();
-        let endpoint = empty_get_endpoint();
+        let endpoint = empty_post_endpoint();
 
         let schema = input(vec![NamedField::user_supplied(
             "body",

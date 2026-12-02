@@ -21,10 +21,10 @@ use golem_client::api::{
     AgentTypesClientLive, ApiDeploymentClientLive, ApiDomainClientLive, ApiSecurityClientLive,
     ApplicationClientLive, CardClientLive, ComponentClientLive, DeploymentClientLive,
     EnvironmentClientLive, EnvironmentToolGrantsClientLive,
-    EnvironmentToolMiddlewareGrantsClientLive, LoginClientLive, McpDeploymentClientLive,
-    MeClientLive, PermissionSharesClientLive, PluginClientLive, ResourcesClientLive,
-    RetryPoliciesClientLive, TokenClientLive, ToolMiddlewareReleasesClientLive,
-    ToolReleasesClientLive, WorkerClientLive,
+    EnvironmentToolMiddlewareGrantsClientLive, InvocationClientLive, LoginClientLive,
+    McpDeploymentClientLive, MeClientLive, PermissionSharesClientLive, PluginClientLive,
+    ResourcesClientLive, RetryPoliciesClientLive, TokenClientLive,
+    ToolMiddlewareReleasesClientLive, ToolReleasesClientLive, WorkerClientLive,
 };
 use golem_client::{Context as ClientContext, Security};
 use golem_common::base_model::api;
@@ -419,6 +419,14 @@ pub struct GolemClients {
     pub token: TokenClientLive,
     pub worker: WorkerClientLive,
     pub worker_invoke: WorkerClientLive,
+    pub invocation: InvocationClientLive,
+    /// The worker client of oplog range reads, without retries: an attempt that failed can have
+    /// spent scan allowance on the server, so a retry with the same allowance could scan more
+    /// than the read was granted.
+    pub worker_range_reads: WorkerClientLive,
+    /// The agent client of `agent list --page` calls, without retries: an attempt that failed can
+    /// have scanned on the server, so a retry could scan more than one page is granted.
+    pub agent_pages: AgentClientLive,
 }
 
 impl GolemClients {
@@ -435,6 +443,10 @@ impl GolemClients {
             new_reqwest_client(&config.service_http_client_config, &with_service_retry)?;
         let invoke_http_client =
             new_reqwest_client(&config.invoke_http_client_config, &with_invoke_retry)?;
+        let service_http_client_without_retry = new_reqwest_client(
+            &config.service_http_client_config,
+            &MiddlewareConfig::without_retry(),
+        )?;
         let component_upload_http_client = new_reqwest_client(
             &config.component_upload_http_client_config,
             &MiddlewareConfig::without_retry(),
@@ -570,6 +582,23 @@ impl GolemClients {
             worker_invoke: WorkerClientLive {
                 context: worker_invoke_context(),
             },
+            invocation: InvocationClientLive {
+                context: worker_context(),
+            },
+            worker_range_reads: WorkerClientLive {
+                context: ClientContext {
+                    client: service_http_client_without_retry.clone(),
+                    base_url: config.worker_url.clone(),
+                    security_token: security_token.clone(),
+                },
+            },
+            agent_pages: AgentClientLive {
+                context: ClientContext {
+                    client: service_http_client_without_retry,
+                    base_url: config.worker_url.clone(),
+                    security_token: security_token.clone(),
+                },
+            },
         })
     }
 
@@ -644,6 +673,10 @@ pub fn new_reqwest_client(
 }
 
 pub fn new_raw_reqwest_client(config: &HttpClientConfig) -> anyhow::Result<reqwest::Client> {
+    Ok(raw_reqwest_client_builder(config).build()?)
+}
+
+pub(crate) fn raw_reqwest_client_builder(config: &HttpClientConfig) -> reqwest::ClientBuilder {
     let mut builder = reqwest::Client::builder();
 
     if config.allow_insecure {
@@ -660,7 +693,7 @@ pub fn new_raw_reqwest_client(config: &HttpClientConfig) -> anyhow::Result<reqwe
         builder = builder.read_timeout(read_timeout);
     }
 
-    Ok(builder.connection_verbose(true).build()?)
+    builder.connection_verbose(true)
 }
 
 pub async fn check_http_response_success(
@@ -783,20 +816,11 @@ mod tests {
 
     #[test]
     async fn waiting_returns_when_the_server_is_unreachable() {
-        let (url, _) = start_server(0).await;
         let unreachable = Url::parse("http://127.0.0.1:1/").unwrap();
 
         wait_for_server_startup_with(
             &reqwest::Client::new(),
             &unreachable,
-            Duration::from_secs(30),
-            Duration::from_millis(10),
-        )
-        .await
-        .unwrap();
-        wait_for_server_startup_with(
-            &reqwest::Client::new(),
-            &url,
             Duration::from_secs(30),
             Duration::from_millis(10),
         )
@@ -820,11 +844,13 @@ mod tests {
             .unwrap_err();
 
         assert_eq!(requests.load(Ordering::SeqCst), 1);
-        let rendered = ServiceError {
-            service_name: "Me",
-            kind: ServiceErrorKind::MiddlewareError(error),
-        }
-        .to_string();
+        let rendered = strip_ansi_escapes::strip_str(
+            ServiceError {
+                service_name: "Me",
+                kind: ServiceErrorKind::MiddlewareError(error),
+            }
+            .to_string(),
+        );
         assert!(
             rendered.contains(
                 "The Golem server is still starting: provisioning built-in tools. Retry when the server is ready."

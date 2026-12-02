@@ -16,9 +16,9 @@ use crate::api::make_open_api_service;
 use crate::bootstrap::Services;
 use crate::config::{ComponentCompilationConfig, LoginConfig, RegistryServiceConfig};
 use golem_common::config::{DbConfig, DbSqliteConfig};
-use golem_common::model::Empty;
 use golem_common::model::application::{ApplicationCreation, ApplicationName};
 use golem_common::model::environment::{EnvironmentCreation, EnvironmentId, EnvironmentName};
+use golem_schema::Empty;
 use golem_service_base::config::BlobStorageConfig;
 use golem_service_base::model::auth::AuthCtx;
 use poem::http::StatusCode;
@@ -301,7 +301,6 @@ mod stored_invalid_binding_name {
     use crate::bootstrap::Services;
     use crate::config::{ComponentCompilationConfig, LoginConfig, RegistryServiceConfig};
     use golem_common::config::{DbConfig, DbSqliteConfig};
-    use golem_common::model::Empty;
     use golem_common::model::application::{ApplicationCreation, ApplicationName};
     use golem_common::model::component::{
         ComponentCreation, ComponentName, ComponentUpdate, ToolDeploymentConfigUpdate,
@@ -317,6 +316,7 @@ mod stored_invalid_binding_name {
     use golem_common::schema::tool::{
         CommandBody, CommandIndex, CommandNode, CommandTree, Doc, Globals, Positionals, Tool,
     };
+    use golem_schema::Empty;
     use golem_service_base::config::{BlobStorageConfig, LocalFileSystemBlobStorageConfig};
     use golem_service_base::model::auth::AuthCtx;
     use golem_service_base::repo::Blob;
@@ -348,6 +348,7 @@ mod stored_invalid_binding_name {
             name: name.to_string(),
             aliases: Vec::new(),
             doc: Doc::default(),
+            http: None,
             globals: Globals::default(),
             subcommands,
             body,
@@ -367,6 +368,7 @@ mod stored_invalid_binding_name {
         Tool {
             version: "1.0.0".to_string(),
             requires_filesystem: false,
+            http_mount: None,
             commands: CommandTree {
                 nodes: vec![
                     node("probe", vec![CommandIndex(1)], None),
@@ -381,6 +383,7 @@ mod stored_invalid_binding_name {
     /// tool and its binding are written into the stored metadata afterwards.
     fn creation() -> ComponentCreation {
         ComponentCreation {
+            package_metadata: None,
             component_name: ComponentName("probe-tools".into()),
             config_schema: Default::default(),
             component_provision_config: Default::default(),
@@ -583,6 +586,7 @@ mod stored_invalid_binding_name {
             .update(
                 component.id,
                 ComponentUpdate {
+                    package_metadata: None,
                     current_revision: component.revision,
                     config_schema: None,
                     component_provision_config: None,

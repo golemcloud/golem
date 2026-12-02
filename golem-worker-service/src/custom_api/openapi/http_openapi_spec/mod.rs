@@ -23,7 +23,8 @@ use super::response_schema::{
 };
 use super::route_schema::{RequestBodyModel, RouteSchema, build_document_schema};
 use super::schema_mapping::{
-    arbitrary_binary_schema, render_input_schema, string_enum_schema, string_schema,
+    arbitrary_binary_schema, render_input_schema, render_query_schema, string_enum_schema,
+    string_schema,
 };
 use crate::custom_api::{RichCompiledRoute, RichRouteBehaviour, RichRouteSecurity};
 use base64::Engine;
@@ -98,10 +99,12 @@ impl HttpApiOpenApiSpec {
             .iter()
             .filter(|route| match &route.behavior {
                 RichRouteBehaviour::CallAgent(inner) => {
-                    inner.route_mode == AgentRouteMode::Rest
+                    inner.route_mode == AgentRouteMode::Plain
                         || (matches!(
                             route.route_match.method(),
-                            Some(golem_common::model::agent::HttpMethod::Put(_))
+                            Some(golem_common::model::agent::HttpMethod::Method(
+                                golem_schema::http::HttpMethod::Put(_)
+                            ))
                         ) && route
                             .path
                             .iter()
@@ -171,6 +174,9 @@ impl HttpApiOpenApiSpec {
 
             let mut operation =
                 build_operation(route, route_schema, graph, &mut component_schemas)?;
+            if let RichRouteBehaviour::CallAgent(inner) = &route.behavior {
+                operation["x-golem-route-mode"] = json!(inner.route_mode.as_str());
+            }
             if let RichRouteBehaviour::CallAgent(inner) = &route.behavior
                 && binding_counts[&(&inner.agent_type.0, &inner.method_name)] > 1
             {
@@ -217,9 +223,6 @@ impl HttpApiOpenApiSpec {
                 }
             }
             let path_item = paths.entry(canonical).or_default();
-            if path_item.contains_key("x-golem-route-mode") {
-                operation["x-golem-route-mode"] = json!("rest");
-            }
             insert_operation(path_item, method.as_str(), operation)?;
         }
 
@@ -271,6 +274,9 @@ fn build_operation(
             operation.insert("description".to_string(), json!(description));
         }
     }
+    if matches!(&route.behavior, RichRouteBehaviour::CreateAgent(_)) {
+        operation.insert("description".into(), json!("Creates an agent without a key and waits for its constructor to complete. The body is a JSON object of the constructor parameters. Idempotency-Key is ignored for callers without a caller scope."));
+    }
 
     let mut parameters: Vec<Value> = Vec::new();
     add_route_parameters(route, route_schema, graph, components, &mut parameters)?;
@@ -284,14 +290,65 @@ fn build_operation(
         operation.insert("requestBody".to_string(), request_body);
     }
 
+    if matches!(&route.behavior, RichRouteBehaviour::CallAgent(_)) {
+        let has_key_binding = parameters.iter().any(|parameter| {
+            parameter["in"] == "header"
+                && parameter["name"]
+                    .as_str()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("Idempotency-Key"))
+        });
+        if !has_key_binding {
+            let mut key = header_parameter("Idempotency-Key", false, string_schema());
+            key["description"] = json!(
+                "External invocation key. Without caller scope, repeated ordinary HTTP requests remain separate invocations."
+            );
+            parameters.push(key);
+        }
+    }
+
     if !parameters.is_empty() {
         operation.insert("parameters".to_string(), Value::Array(parameters));
     }
 
     let response_model = get_route_response_schema(route, route_schema, graph, components)?;
-    operation.insert("responses".to_string(), build_responses(response_model));
+    let mut responses = build_responses(response_model);
+    if matches!(&route.behavior, RichRouteBehaviour::CallAgent(_)) {
+        add_invocation_response_headers(&mut responses);
+    }
+    operation.insert("responses".to_string(), responses);
 
     Ok(Value::Object(operation))
+}
+
+fn add_invocation_response_headers(responses: &mut Value) {
+    let responses = responses.as_object_mut().unwrap();
+    responses
+        .entry("default")
+        .or_insert_with(|| json!({"description": "Request or invocation failure"}));
+    for response in responses.values_mut() {
+        if response.get("headers").is_none() {
+            response["headers"] = json!({});
+        }
+        response["headers"]
+            .as_object_mut()
+            .unwrap()
+            .retain(|name, _| {
+                !name.eq_ignore_ascii_case("Golem-Invocation-Id")
+                    && !name.eq_ignore_ascii_case("Golem-Environment-Id")
+            });
+        for (name, description) in [
+            (
+                "Golem-Invocation-Id",
+                "Accepted invocation identity. Present only after confirmed acceptance, including on invocation failures; absent on pre-acceptance errors and cache short-circuits.",
+            ),
+            (
+                "Golem-Environment-Id",
+                "Environment of the accepted invocation. Present together with Golem-Invocation-Id.",
+            ),
+        ] {
+            response["headers"][name] = json!({"description": description, "required": false, "schema": {"type": "string"}});
+        }
+    }
 }
 
 fn add_route_parameters(
@@ -302,6 +359,9 @@ fn add_route_parameters(
     parameters: &mut Vec<Value>,
 ) -> Result<(), String> {
     match &route.behavior {
+        RichRouteBehaviour::CreateAgent(_) => {
+            parameters.push(header_parameter("Idempotency-Key", false, string_schema()));
+        }
         RichRouteBehaviour::CallAgent(_) => {
             if let Some(call_agent) = &route_schema.call_agent {
                 for param in &call_agent.path_params {
@@ -315,7 +375,7 @@ fn add_route_parameters(
                     parameters.push(path_parameter(&param.name, schema));
                 }
                 for param in &call_agent.query_params {
-                    let schema = render_input_schema(graph, &param.schema, components)?;
+                    let schema = render_query_schema(graph, &param.schema, components)?;
                     parameters.push(query_parameter(&param.name, param.required, schema));
                 }
                 for param in &call_agent.header_params {
@@ -355,6 +415,13 @@ fn build_request_body(
             let schema = render_input_schema(graph, ty, components)?;
             Some(request_body_value(
                 "JSON body",
+                vec![("application/json".to_string(), schema)],
+            ))
+        }
+        RequestBodyModel::CreateAgent(constructor) => {
+            let schema = render_input_schema(graph, constructor, components)?;
+            Some(request_body_value(
+                "Constructor parameters of the new agent. The agent has no key.",
                 vec![("application/json".to_string(), schema)],
             ))
         }
@@ -532,14 +599,19 @@ fn path_parameter(name: &str, schema: Value) -> Value {
 }
 
 fn query_parameter(name: &str, required: bool, schema: Value) -> Value {
+    let style = if schema["type"] == "object" {
+        "deepObject"
+    } else {
+        "form"
+    };
     json!({
         "in": "query",
         "name": name,
         "description": format!("Query parameter: {name}"),
         "required": required,
         "schema": schema,
-        "explode": false,
-        "style": "form",
+        "explode": true,
+        "style": style,
         "allowEmptyValue": false,
     })
 }
@@ -619,9 +691,9 @@ pub(super) fn insert_operation(
     if path_item.contains_key(key)
         && !(path_item
             .get("x-golem-route-mode")
-            .is_some_and(|mode| mode == "durable-streams")
-            && path_item[key]["x-golem-route-mode"] != "rest"
-            && operation["x-golem-route-mode"] == "rest")
+            .is_some_and(|mode| mode == "durableStreams")
+            && path_item[key]["x-golem-route-mode"] != "plain"
+            && operation["x-golem-route-mode"] == "plain")
     {
         return Err("Duplicate generated operation".into());
     }

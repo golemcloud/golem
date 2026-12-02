@@ -14,77 +14,108 @@
 
 use crate::Tracing;
 use crate::execution_observations::WorkerObservations;
+use crate::gc_heap::{assert_settled_history, constructor_key};
+use crate::persistent_storage::PersistentStorage;
 use anyhow::{anyhow, bail};
 use async_trait::async_trait;
 use axum::Router;
 use axum::routing::get;
-use chrono::{DateTime, Utc};
+
+use fred::types::Expiration;
 use futures::future::BoxFuture;
 use golem_api_grpc::proto::golem::worker::{UpdateMode, log_event};
-use golem_common::model::account::AccountId;
+use golem_common::config::RedisConfig;
+use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::account_usage::{AccountUsagePeriod, MonthlyUsageMode};
 use golem_common::model::agent::{
-    AgentConfigEntryDto, AgentMetadataDto, ResolvedRevert, RevertToOplogIndex, RevertWorkerTarget,
+    AgentConfigEntryDto, AgentMetadataDto, ParsedAgentKey, ResolvedRevert, RevertToOplogIndex,
+    RevertWorkerTarget,
 };
-use golem_common::model::agent::{AgentInvocationMode, InvocationFreshnessDisposition, Principal};
+use golem_common::model::agent::{AgentInvocationMode, InvocationFreshnessDisposition};
 use golem_common::model::card::{CardId, ScopeCard, StoredCard};
 use golem_common::model::component::{ComponentDto, ComponentId, ComponentRevision};
+use golem_common::model::deployment::DeploymentRevision;
+use golem_common::model::domain_registration::Domain;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::invocation_context::InvocationContextStack;
 use golem_common::model::oplog::{OplogErrorKind, OplogIndex, PublicOplogEntry};
+use golem_common::model::security_scheme::{
+    Provider, SecuritySchemeId, SecuritySchemeLogin, SecuritySchemeName, SecuritySchemeRevision,
+};
 use golem_common::model::{
     AgentFilter, AgentFingerprint, AgentId, AgentInvocationOutput, AgentStatus, FilterComparator,
-    IdempotencyKey, OwnedAgentId, PromiseId, RetryConfig, ScanCursor, StringFilterComparator,
+    IdempotencyKey, InvocationId, OwnedAgentId, PromiseId, RetryConfig, ScanCursor,
+    StringFilterComparator,
 };
-use golem_common::schema::SchemaValue;
+use golem_common::redis::RedisPool;
 use golem_common::schema::schema_value::{ResultValuePayload, VariantValuePayload};
-use golem_common::{agent_id, data_value};
+use golem_common::schema::{FromSchema, SchemaValue};
+use golem_common::{agent_key, data_value};
 use golem_service_base::clients::registry::{
     RegistryService, RegistryServiceError, ResourceUsageUpdate,
+};
+use golem_service_base::config::{BlobStorageConfig, LocalFileSystemBlobStorageConfig};
+use golem_service_base::custom_api::{
+    CorsOptions, PathSegment, SecuritySchemeDetails, WebhookCallbackBehaviour,
 };
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::auth::AuthCtx;
 use golem_service_base::model::{AccountResourceLimits, MonthlyResourcePolicy};
+use golem_service_base::service::compiled_component::DefaultCompiledComponentService;
 use golem_service_base::storage::blob::fs::FileSystemBlobStorage;
-use golem_service_base::storage::blob::{BlobStorage, BlobStorageNamespace, join_blob_key};
+use golem_service_base::storage::blob::{BlobStorage, BlobStorageNamespace};
 use golem_test_framework::dsl::TestDsl;
 use golem_test_framework::dsl::{
     AgentResult, count_agent_invocation_pair_since, drain_connection, stdout_event_matching,
     stdout_events,
 };
+use golem_test_framework::oidc::OidcFixture;
 use golem_worker_executor::services::events::Event;
 use golem_worker_executor::services::golem_config::FilesystemStorageMode;
 use golem_worker_executor::services::golem_config::ResourceUsageMeteringConfig;
 use golem_worker_executor::services::resource_limits::ResourceLimits;
 use golem_worker_executor::services::worker_enumeration::WorkerEnumerationService;
 use golem_worker_executor::services::worker_proxy::{WorkerProxy, WorkerProxyError};
+use golem_worker_executor::worker::target::ResolvedTarget;
 use golem_worker_executor::worker::{
     INVOCATION_OWNERSHIP_RECHECK_INTERVAL, Worker, WorkerDeletionHook, WorkerDeletionStage,
 };
+use golem_worker_executor_test_utils::callers;
 use golem_worker_executor_test_utils::{
     LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides, TestWorkerExecutor,
     WorkerExecutorTestDependencies, agent_oplog_length, fake_ownership, registry_test_card, start,
-    start_customized, start_with_overrides, start_with_redis_storage,
-    start_with_resource_limits_and_configure, take_agent_oplog_over_at_epoch,
+    start_customized, start_with_overrides, start_with_resource_limits_and_configure,
+    take_agent_oplog_over_at_epoch,
 };
+use golem_worker_service::custom_api::oidc::DefaultIdentityProvider;
+use golem_worker_service::custom_api::oidc::handler::OidcHandler;
+use golem_worker_service::custom_api::oidc::session_store::RedisSessionStore;
+use golem_worker_service::custom_api::route_resolver::ResolvedRouteEntry;
+use golem_worker_service::custom_api::{
+    RichCompiledRoute, RichRequest, RichRouteBehaviour, RichRouteSecurity,
+    RichSecuritySchemeRouteSecurity,
+};
+use openidconnect::{ClientId, ClientSecret, RedirectUrl, Scope};
 use pretty_assertions::assert_eq;
-use redis::Commands;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 
 use std::io::Write;
 use std::pin::Pin;
 
+use golem_common::model::InvocationRequestOperation;
+use golem_common::model::StoredAgentInvocationPayload;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use system_interface::fs::FileIoExt;
-use test_r::{inherit_test_dep, test, timeout};
+use test_r::{define_matrix_dimension, inherit_test_dep, test, timeout};
 use tokio::sync::Semaphore;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::task::JoinHandle;
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::AbortOnDropHandle;
 use tracing::{Instrument, Span, debug, info};
 
 /// The shard manager process every shard push in these tests names.
@@ -93,6 +124,9 @@ const TEST_SHARD_MANAGER: &str = "5eed0000-0000-4000-8000-000000000001";
 inherit_test_dep!(WorkerExecutorTestDependencies);
 inherit_test_dep!(LastUniqueId);
 inherit_test_dep!(Tracing);
+inherit_test_dep!(#[tagged_as("durable_sqlite")] Arc<PersistentStorage>);
+inherit_test_dep!(#[tagged_as("durable_postgres")] Arc<PersistentStorage>);
+define_matrix_dimension!(durable_storage: Arc<PersistentStorage> -> "durable_sqlite", "durable_postgres");
 inherit_test_dep!(
     #[tagged_as("host_api_tests")]
     PrecompiledComponent
@@ -487,13 +521,13 @@ fn exhaustion_error(exhaustion: IntegrationExhaustion) -> &'static str {
     }
 }
 
-fn probe_agent(exhaustion: IntegrationExhaustion) -> golem_common::model::agent::ParsedAgentId {
+fn probe_agent(exhaustion: IntegrationExhaustion) -> golem_common::model::agent::ParsedAgentKey {
     let name = format!("policy-probe-{exhaustion:?}-{}", uuid::Uuid::new_v4());
     match exhaustion {
-        IntegrationExhaustion::DurableStorage => agent_id!("Counter", name),
+        IntegrationExhaustion::DurableStorage => agent_key!("Counter", name),
         IntegrationExhaustion::Compute
         | IntegrationExhaustion::Memory
-        | IntegrationExhaustion::EphemeralStorage => agent_id!("EphemeralCounter", name),
+        | IntegrationExhaustion::EphemeralStorage => agent_key!("EphemeralCounter", name),
     }
 }
 
@@ -504,6 +538,22 @@ fn policy_probe_uses_start(exhaustion: IntegrationExhaustion) -> bool {
     )
 }
 
+/// Creates the probe agent: keyed for a durable probe, without a key for an ephemeral one.
+async fn start_probe(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    exhaustion: IntegrationExhaustion,
+    probe: golem_common::model::agent::ParsedAgentKey,
+) -> anyhow::Result<OwnedAgentId> {
+    if matches!(exhaustion, IntegrationExhaustion::DurableStorage) {
+        executor.start_agent(&component.id, probe).await
+    } else {
+        executor
+            .create_unkeyed_agent(&component.id, None, probe, HashMap::new())
+            .await
+    }
+}
+
 async fn wait_for_policy_rejection(
     executor: &TestWorkerExecutor,
     component: &ComponentDto,
@@ -512,8 +562,16 @@ async fn wait_for_policy_rejection(
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let probe = probe_agent(exhaustion);
-            let result = if policy_probe_uses_start(exhaustion) {
-                executor.start_agent(&component.id, probe).await.map(Some)
+            let result = if matches!(exhaustion, IntegrationExhaustion::DurableStorage) {
+                let worker_id = crate::agent::keyed_agent_id(component.environment_id, &probe);
+                executor
+                    .invoke_agent(component, &probe, "increment", data_value!())
+                    .await
+                    .map(|_| Some(worker_id))
+            } else if policy_probe_uses_start(exhaustion) {
+                start_probe(executor, component, exhaustion, probe)
+                    .await
+                    .map(Some)
             } else {
                 executor
                     .invoke_and_await_agent(component, &probe, "increment", data_value!())
@@ -555,7 +613,9 @@ async fn wait_for_policy_admission(
         loop {
             let probe = probe_agent(exhaustion);
             let result = if policy_probe_uses_start(exhaustion) {
-                executor.start_agent(&component.id, probe).await.map(Some)
+                start_probe(executor, component, exhaustion, probe)
+                    .await
+                    .map(Some)
             } else {
                 executor
                     .invoke_and_await_agent(component, &probe, "increment", data_value!())
@@ -587,6 +647,7 @@ async fn wait_for_invocation_pair(
     worker_id: &AgentId,
     since: OplogIndex,
 ) -> anyhow::Result<()> {
+    let worker_id = &OwnedAgentId::new(executor.context.default_environment_id, worker_id);
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let oplog = executor.get_oplog(worker_id, OplogIndex::INITIAL).await?;
@@ -603,6 +664,48 @@ async fn wait_for_invocation_pair(
     })
     .await
     .map_err(|_| anyhow!("timed out waiting for the pending invocation to finish"))?
+}
+
+/// Waits until the agent waits for the promise it created last, as
+/// `Counter.increment_after_promise` and a blocking `ConstructorProbe` constructor do, and
+/// returns the ID of that promise.
+async fn wait_for_promise_wait(
+    executor: &TestWorkerExecutor,
+    worker_id: &AgentId,
+) -> anyhow::Result<golem_common::model::PromiseId> {
+    let owned = OwnedAgentId::new(executor.context.default_environment_id, worker_id);
+    let created_at = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            // A waiting guest can hold a buffered Start; oplog reads only see commits.
+            executor.commit_oplog(worker_id).await?;
+            let oplog = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
+            let created = oplog.iter().rev().find_map(|entry| match &entry.entry {
+                PublicOplogEntry::Start(parameters)
+                    if parameters.function_name == "golem::api::create_promise" =>
+                {
+                    Some((entry.oplog_index, parameters.parent_start_index))
+                }
+                _ => None,
+            });
+            if let Some((created_at, parent)) = created
+                && oplog.iter().any(|entry| {
+                    entry.oplog_index > created_at
+                        && matches!(
+                            &entry.entry,
+                            PublicOplogEntry::Start(parameters)
+                                if parameters.function_name == "golem::api::get_promise_result"
+                                    && parameters.parent_start_index == parent
+                        )
+                })
+            {
+                return Ok::<_, anyhow::Error>(created_at);
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .map_err(|_| anyhow!("timed out waiting for the invocation to wait for its promise"))??;
+    executor.promise_id(&owned, created_at).await
 }
 
 inherit_test_dep!(
@@ -623,6 +726,10 @@ inherit_test_dep!(
 );
 inherit_test_dep!(
     #[tagged_as("http_tests")]
+    PrecompiledComponent
+);
+inherit_test_dep!(
+    #[tagged_as("initial_file_system")]
     PrecompiledComponent
 );
 
@@ -810,6 +917,7 @@ impl WorkerDeletionHook for DeletionStageHook {
 test_r::tag_suite!(fenced_outcome, group5);
 test_r::tag_suite!(p2_ready, group5);
 
+mod create_deletion_admission;
 mod fenced_outcome;
 mod interruption;
 mod p2_ready;
@@ -829,7 +937,7 @@ async fn dropping_executor_releases_services(
         .component_dep(&context.default_environment_id, agent_counters)
         .store()
         .await?;
-    let counter_id = agent_id!("Counter", "release-services");
+    let counter_id = agent_key!("Counter", "release-services");
     executor
         .start_agent(&component.id, counter_id.clone())
         .await?;
@@ -890,11 +998,11 @@ async fn get_agent_wallet_cards(
         .client
         .clone()
         .get_agent_wallet(GetAgentWalletRequest {
-            agent_id: Some(agent_id.clone().into()),
+            agent_id: Some((*agent_id).into()),
             component_owner_account_id: Some(executor.context.account_id.into()),
             environment_id: Some(executor.context.default_environment_id.into()),
             auth_ctx: Some(executor.auth_ctx().into()),
-            principal: None,
+            caller: Some(callers::anonymous().into()),
         })
         .await?
         .into_inner();
@@ -905,6 +1013,502 @@ async fn get_agent_wallet_cards(
         }
         None => Err(anyhow!("get agent wallet returned no result")),
     }
+}
+
+/// Wallet, cancel and connect of an agent that does not exist, or that a delete has claimed,
+/// answer as for a missing agent.
+async fn assert_management_finds_no_agent(
+    executor: &TestWorkerExecutor,
+    agent: &OwnedAgentId,
+    name: &str,
+) -> anyhow::Result<()> {
+    use golem_api_grpc::proto::golem::workerexecutor::v1::{
+        ConnectWorkerRequest, GetAgentWalletRequest, get_agent_wallet_response,
+    };
+
+    let wallet = executor
+        .client
+        .clone()
+        .get_agent_wallet(GetAgentWalletRequest {
+            agent_id: Some(agent.agent_id.into()),
+            component_owner_account_id: Some(executor.context.account_id.into()),
+            environment_id: Some(agent.environment_id.into()),
+            auth_ctx: Some(executor.auth_ctx().into()),
+            caller: Some(callers::anonymous().into()),
+        })
+        .await?
+        .into_inner();
+    let Some(get_agent_wallet_response::Result::Failure(error)) = wallet.result else {
+        panic!("{name}: expected a wallet failure, got {:?}", wallet.result);
+    };
+    assert!(
+        matches!(
+            WorkerExecutorError::try_from(error).map_err(|error| anyhow!(error))?,
+            WorkerExecutorError::AgentNotFound { .. }
+        ),
+        "{name}"
+    );
+
+    let cancel = executor
+        .cancel_invocation(agent, &InvocationId(uuid::Uuid::new_v4()))
+        .await
+        .unwrap_err();
+    assert!(
+        cancel.to_string().contains("AgentNotFound"),
+        "{name}: {cancel}"
+    );
+
+    let connect = executor
+        .client
+        .clone()
+        .connect_worker(ConnectWorkerRequest {
+            agent_id: Some(agent.agent_id.into()),
+            environment_id: Some(agent.environment_id.into()),
+            component_owner_account_id: Some(executor.context.account_id.into()),
+            auth_ctx: Some(executor.auth_ctx().into()),
+            caller: Some(callers::anonymous().into()),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(connect.code(), tonic::Code::NotFound, "{name}: {connect:?}");
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("2m")]
+async fn wallet_cancel_and_connect_of_a_missing_or_deleted_agent_create_nothing(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_counters)
+        .store()
+        .await?;
+    let missing = crate::agent::keyed_agent_id(
+        component.environment_id,
+        &agent_key!("Counter", "management-missing"),
+    );
+    let deleted_id = agent_key!("Counter", "management-deleted");
+    let deleted = executor
+        .start_agent(&component.id, deleted_id.clone())
+        .await?;
+    executor
+        .invoke_and_await_agent(&component, &deleted_id, "increment", data_value!())
+        .await?;
+    let _ = get_agent_wallet_cards(&executor, &deleted.agent_id).await?;
+    executor.delete_worker(&deleted).await?;
+
+    for (name, agent) in [("missing", &missing), ("deleted", &deleted)] {
+        assert!(
+            executor.get_worker_metadata_opt(agent).await?.is_none(),
+            "{name}"
+        );
+
+        assert_management_finds_no_agent(&executor, agent, name).await?;
+
+        assert!(
+            executor.get_worker_metadata_opt(agent).await?.is_none(),
+            "{name}: a management path created the agent"
+        );
+    }
+    Ok(())
+}
+
+/// A file read, listing, wallet, cancel or connect that meets a delete at any of its stages
+/// answers as for a missing agent and never recreates the agent, also while the deleted
+/// generation is still cached.
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn reads_and_management_racing_each_deletion_stage_find_no_agent(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("initial_file_system")] fixture: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    use crate::filesystem_inspection::{
+        assert_read_agent_not_found, file_system_node_is_not_found,
+    };
+
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, fixture)
+        .store()
+        .await?;
+    for (name, gated_stage, fail_once) in [
+        (
+            "before-runtime-stopped",
+            Some(WorkerDeletionStage::RuntimeStopped),
+            None,
+        ),
+        (
+            "before-durable-state-removed",
+            Some(WorkerDeletionStage::DurableStateRemoved),
+            None,
+        ),
+        (
+            "before-cache-removed",
+            Some(WorkerDeletionStage::CacheRemoved),
+            None,
+        ),
+        (
+            "cache-removal-failed",
+            None,
+            Some(WorkerDeletionStage::CacheRemoved),
+        ),
+    ] {
+        let agent = executor
+            .start_agent(
+                &component.id,
+                agent_key!("Inspection", name, "/a.txt", b"abc".to_vec(), false),
+            )
+            .await?;
+        assert_eq!(
+            executor.get_file_contents(&agent, "/a.txt").await?.as_ref(),
+            b"abc",
+            "{name}"
+        );
+        let owned = agent.clone();
+        let hook = Arc::new(DeletionStageHook::new(
+            owned.clone(),
+            gated_stage,
+            fail_once,
+        ));
+        executor.set_worker_deletion_hook(hook.clone());
+        let deleting = tokio::spawn({
+            let executor = executor.clone();
+            let agent = agent.clone();
+            async move { executor.delete_worker(&agent).await }
+        });
+        let mut deleting = Some(deleting);
+        if gated_stage.is_some() {
+            hook.wait_until_gated().await;
+        } else {
+            let result = deleting.take().unwrap().await?;
+            assert!(result.is_err(), "{name}: injected failure ignored");
+        }
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            assert_read_agent_not_found(&executor, &agent, "/a.txt"),
+        )
+        .await??;
+        assert!(
+            file_system_node_is_not_found(&executor, &agent, "/").await?,
+            "{name}"
+        );
+        assert_management_finds_no_agent(&executor, &agent, name).await?;
+
+        if let Some(deleting) = deleting {
+            hook.release();
+            tokio::time::timeout(Duration::from_secs(30), deleting).await???;
+        }
+        assert!(
+            executor.get_worker_metadata_opt(&agent).await?.is_none(),
+            "{name}: a read racing the delete recreated the agent"
+        );
+        assert_read_agent_not_found(&executor, &agent, "/a.txt").await?;
+        assert!(
+            executor.get_worker_metadata_opt(&agent).await?.is_none(),
+            "{name}"
+        );
+    }
+    Ok(())
+}
+
+/// A delete that fails before it removes durable state leaves the agent in place, so a read
+/// keeps the deletion error instead of answering as for a missing agent, until a retried delete
+/// removes the agent.
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn reads_after_a_delete_failed_before_removing_state_keep_the_deletion_error(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("initial_file_system")] fixture: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    use crate::filesystem_inspection::{assert_read_agent_not_found, first_read_frame};
+    use golem_api_grpc::proto::golem::workerexecutor::v1::get_file_contents_response;
+
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, fixture)
+        .store()
+        .await?;
+    let agent = executor
+        .start_agent(
+            &component.id,
+            agent_key!(
+                "Inspection",
+                "failed-delete",
+                "/a.txt",
+                b"abc".to_vec(),
+                false
+            ),
+        )
+        .await?;
+    let owned = agent.clone();
+    executor.set_worker_deletion_hook(Arc::new(DeletionStageHook::new(
+        owned,
+        None,
+        Some(WorkerDeletionStage::DurableStateRemoved),
+    )));
+    assert!(executor.delete_worker(&agent).await.is_err());
+    assert!(executor.get_worker_metadata_opt(&agent).await?.is_some());
+
+    let (frame, _) = first_read_frame(&executor, &agent, "/a.txt").await?;
+    let Some(get_file_contents_response::Result::Failure(error)) = frame else {
+        panic!("a read of an agent that still exists answered {frame:?}");
+    };
+    let error = WorkerExecutorError::try_from(error).map_err(|error| anyhow!(error))?;
+    assert!(
+        matches!(&error, WorkerExecutorError::InvalidRequest { details }
+            if details.contains("being deleted")),
+        "{error:?}"
+    );
+
+    executor.delete_worker(&agent).await?;
+    assert!(executor.get_worker_metadata_opt(&agent).await?.is_none());
+    assert_read_agent_not_found(&executor, &agent, "/a.txt").await?;
+    Ok(())
+}
+
+/// The same holds for an ephemeral agent whose delete failed while removing its durable state,
+/// after the agent's runtime and status actor had stopped. The inspection gate that refuses to
+/// make a read the agent's first start gives the deletion error instead of reading the stopped
+/// status actor.
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn ephemeral_reads_after_a_delete_failed_before_removing_state_keep_the_deletion_error(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    use crate::filesystem_inspection::{assert_read_agent_not_found, first_read_frame};
+    use golem_api_grpc::proto::golem::workerexecutor::v1::get_file_contents_response;
+    use golem_worker_executor::storage::keyvalue::KeyValueStorageError;
+    use golem_worker_executor::storage::keyvalue::fault_injecting::{
+        FaultInjectingKeyValueStorage, KeyValueStorageFaults,
+    };
+
+    let context = TestContext::new(last_unique_id);
+    let faults = KeyValueStorageFaults::default();
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            wrap_key_value_storage: Some(Arc::new({
+                let faults = faults.clone();
+                move |storage| Arc::new(FaultInjectingKeyValueStorage::new(storage, faults.clone()))
+            })),
+            ..TestExecutorOverrides::default()
+        },
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_counters)
+        .store()
+        .await?;
+    let agent = executor
+        .create_unkeyed_agent(
+            &component.id,
+            None,
+            agent_key!("EphemeralCounter", "failed-delete"),
+            HashMap::new(),
+        )
+        .await?;
+    let owned = agent.clone();
+
+    // Armed once the delete reaches the durable state, so the failure lands in the removal of the
+    // derived state, after the runtime stopped and before the oplog is deleted.
+    let hook = Arc::new(DeletionStageHook::new(
+        owned,
+        Some(WorkerDeletionStage::DurableStateRemoved),
+        None,
+    ));
+    executor.set_worker_deletion_hook(hook.clone());
+    let deleting = tokio::spawn({
+        let executor = executor.clone();
+        let agent = agent.clone();
+        async move { executor.delete_worker(&agent).await }
+    });
+    tokio::time::timeout(Duration::from_secs(10), hook.wait_until_gated()).await?;
+    faults.fail(
+        "remove",
+        1,
+        KeyValueStorageError::Other("injected: key-value storage unavailable".to_string()),
+    );
+    hook.release();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(30), deleting)
+            .await??
+            .is_err(),
+        "the injected failure has to fail the first delete"
+    );
+    assert!(executor.get_worker_metadata_opt(&agent).await?.is_some());
+
+    let (frame, _) = first_read_frame(&executor, &agent, "/a.txt").await?;
+    let Some(get_file_contents_response::Result::Failure(error)) = frame else {
+        panic!("a read of an agent that still exists answered {frame:?}");
+    };
+    let error = WorkerExecutorError::try_from(error).map_err(|error| anyhow!(error))?;
+    assert!(
+        matches!(&error, WorkerExecutorError::InvalidRequest { details }
+            if details.contains("being deleted")),
+        "{error:?}"
+    );
+
+    executor.delete_worker(&agent).await?;
+    assert!(executor.get_worker_metadata_opt(&agent).await?.is_none());
+    assert_read_agent_not_found(&executor, &agent, "/a.txt").await?;
+    Ok(())
+}
+
+/// A wallet read that waits behind guest work when a delete claims the agent answers as for a
+/// missing agent, not with the deletion's failure. A file read and a listing do not wait behind the
+/// guest work, and answer the same way once the delete claimed the agent.
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn a_wallet_read_waiting_behind_guest_work_when_a_delete_starts_finds_no_agent(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("initial_file_system")] fixture: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    use crate::filesystem_inspection::{
+        assert_read_agent_not_found, file_system_node_is_not_found,
+    };
+    use golem_api_grpc::proto::golem::workerexecutor::v1::{
+        GetAgentWalletRequest, get_agent_wallet_response,
+    };
+    use golem_common::model::agent::AgentFileSystemNodeKind;
+    use golem_common::model::oplog::PublicAgentInvocation;
+
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, fixture)
+        .store()
+        .await?;
+    let parsed = agent_key!("Inspection", "queued", "/a.txt", b"abc".to_vec(), false);
+    let agent = executor.start_agent(&component.id, parsed.clone()).await?;
+    executor
+        .invoke_and_await_agent(
+            &component,
+            &parsed,
+            "replace",
+            data_value!("/a.txt", b"abc".to_vec(), 0u64),
+        )
+        .await?;
+    let before = executor.oplog_max_index(&agent).await?;
+    let blocking = {
+        let executor = executor.clone();
+        let component = component.clone();
+        tokio::spawn(async move {
+            executor
+                .invoke_and_await_agent(
+                    &component,
+                    &parsed,
+                    "replace",
+                    data_value!("/a.txt", b"def".to_vec(), 60_000u64),
+                )
+                .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let oplog = executor.get_oplog(&agent, before.next()).await.unwrap();
+            if oplog.iter().any(|entry| {
+                matches!(&entry.entry,
+                PublicOplogEntry::AgentInvocationStarted(parameters)
+                if matches!(parameters.invocation, PublicAgentInvocation::AgentMethodInvocation(_)))
+            }) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+
+    assert_eq!(
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            executor.get_file_contents(&agent, "/a.txt")
+        )
+        .await??
+        .as_ref(),
+        b"abc"
+    );
+    let listing = tokio::time::timeout(
+        Duration::from_secs(10),
+        executor.get_file_system_node(&agent, "/"),
+    )
+    .await??;
+    assert!(
+        listing
+            .iter()
+            .any(|node| node.name == "a.txt" && node.kind == AgentFileSystemNodeKind::File),
+        "{listing:?}"
+    );
+    let wallet = tokio::spawn({
+        let executor = executor.clone();
+        let agent = agent.clone();
+        async move {
+            executor
+                .client
+                .clone()
+                .get_agent_wallet(GetAgentWalletRequest {
+                    agent_id: Some(agent.agent_id.into()),
+                    component_owner_account_id: Some(executor.context.account_id.into()),
+                    environment_id: Some(executor.context.default_environment_id.into()),
+                    auth_ctx: Some(executor.auth_ctx().into()),
+                    caller: Some(callers::anonymous().into()),
+                })
+                .await
+        }
+    });
+    let worker = executor
+        .active_agents()
+        .try_get(&agent.clone())
+        .await
+        .expect("the agent is resident");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while worker.queued_command_count_for_test().await < 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    assert!(
+        !wallet.is_finished(),
+        "the wallet read must wait behind the blocking invocation"
+    );
+
+    executor.delete_worker(&agent).await?;
+
+    assert_read_agent_not_found(&executor, &agent, "/a.txt").await?;
+    assert!(file_system_node_is_not_found(&executor, &agent, "/").await?);
+    let wallet = wallet.await??.into_inner();
+    let Some(get_agent_wallet_response::Result::Failure(error)) = wallet.result else {
+        panic!("expected a wallet failure, got {:?}", wallet.result);
+    };
+    let error = WorkerExecutorError::try_from(error).map_err(|error| anyhow!(error))?;
+    assert!(
+        matches!(error, WorkerExecutorError::AgentNotFound { .. }),
+        "{error:?}"
+    );
+    let _ = blocking.await?;
+    assert!(executor.get_worker_metadata_opt(&agent).await?.is_none());
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -926,7 +1530,7 @@ type LocalCardTransferDelivery = dyn Fn(
     + Send
     + Sync;
 
-type LocalWorkerResume = dyn Fn(AgentId, bool, AuthCtx) -> BoxFuture<'static, Result<(), WorkerProxyError>>
+type LocalWorkerResume = dyn Fn(OwnedAgentId, bool, AuthCtx) -> BoxFuture<'static, Result<(), WorkerProxyError>>
     + Send
     + Sync;
 
@@ -959,28 +1563,40 @@ pub(crate) fn recording_accepting_card_transfer_proxy(
 
 #[async_trait]
 impl WorkerProxy for RecordingWorkerProxy {
+    async fn invocation_handle(
+        &self,
+        request: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleRequest,
+    ) -> Result<
+        golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleSuccess,
+        WorkerProxyError,
+    > {
+        self.inner.invocation_handle(request).await
+    }
+
     async fn prepare(
         &self,
-        owned_agent_id: &OwnedAgentId,
+        target: &ResolvedTarget,
         method_name: &str,
+        invocation: Option<golem_api_grpc::proto::golem::worker::InvocationStart>,
         caller_agent_id: &AgentId,
         caller_env: HashMap<String, String>,
         caller_stack: InvocationContextStack,
         config: Vec<AgentConfigEntryDto>,
-        principal: Principal,
+        caller: golem_common::model::caller::Caller,
         auth_ctx: &AuthCtx,
         idempotency_key: Option<IdempotencyKey>,
         freshness_disposition: golem_common::model::agent::InvocationFreshnessDisposition,
     ) -> Result<AgentFingerprint, WorkerProxyError> {
         self.inner
             .prepare(
-                owned_agent_id,
+                target,
                 method_name,
+                invocation,
                 caller_agent_id,
                 caller_env,
                 caller_stack,
                 config,
-                principal,
+                caller,
                 auth_ctx,
                 idempotency_key,
                 freshness_disposition,
@@ -988,66 +1604,72 @@ impl WorkerProxy for RecordingWorkerProxy {
             .await
     }
 
-    async fn start(
+    async fn create(
         &self,
-        owned_agent_id: &OwnedAgentId,
-        method_name: &str,
+        target: &ResolvedTarget,
+        exclusive: bool,
         caller_agent_id: &AgentId,
         caller_env: HashMap<String, String>,
         caller_stack: InvocationContextStack,
         config: Vec<AgentConfigEntryDto>,
-        principal: Principal,
+        caller: golem_common::model::caller::Caller,
         auth_ctx: &AuthCtx,
+        idempotency_key: Option<IdempotencyKey>,
     ) -> Result<AgentFingerprint, WorkerProxyError> {
         self.inner
-            .start(
-                owned_agent_id,
-                method_name,
+            .create(
+                target,
+                exclusive,
                 caller_agent_id,
                 caller_env,
                 caller_stack,
                 config,
-                principal,
+                caller,
                 auth_ctx,
+                idempotency_key,
             )
             .await
     }
 
     async fn invoke_agent(
         &self,
-        agent_id: &AgentId,
+        target: &ResolvedTarget,
         method_name: String,
         method_parameters: SchemaValue,
         mode: AgentInvocationMode,
-        schedule_at: Option<DateTime<Utc>>,
+        schedule_at: Option<jiff::Timestamp>,
         idempotency_key: Option<IdempotencyKey>,
         freshness_disposition: InvocationFreshnessDisposition,
+        expected_callee_fingerprint: Option<AgentFingerprint>,
         caller_agent_id: AgentId,
         caller_env: HashMap<String, String>,
         caller_stack: InvocationContextStack,
         config: Vec<AgentConfigEntryDto>,
-        principal: Principal,
+        caller: golem_common::model::caller::Caller,
         environment_id: EnvironmentId,
         auth_ctx: &AuthCtx,
         scope_card: Option<ScopeCard>,
+        requires_own_record: bool,
     ) -> Result<AgentInvocationOutput, WorkerProxyError> {
         self.inner
             .invoke_agent(
-                agent_id,
+                target,
                 method_name,
                 method_parameters,
                 mode,
                 schedule_at,
                 idempotency_key,
                 freshness_disposition,
+                expected_callee_fingerprint,
                 caller_agent_id,
                 caller_env,
                 caller_stack,
                 config,
-                principal,
+                caller,
                 environment_id,
                 auth_ctx,
                 scope_card,
+                requires_own_record,
             )
             .await
     }
@@ -1061,7 +1683,7 @@ impl WorkerProxy for RecordingWorkerProxy {
         card: &StoredCard,
     ) -> Result<(), WorkerProxyError> {
         self.transfers.lock().unwrap().push(RecordedCardTransfer {
-            target_agent_id: target_agent_id.clone(),
+            target_agent_id: *target_agent_id,
             environment_id,
             transfer_id,
             source_card_id,
@@ -1078,7 +1700,7 @@ impl WorkerProxy for RecordingWorkerProxy {
                 ))
             })?;
             local_delivery(
-                target_agent_id.clone(),
+                *target_agent_id,
                 environment_id,
                 transfer_id,
                 source_card_id,
@@ -1117,6 +1739,7 @@ impl WorkerProxy for RecordingWorkerProxy {
         target_revision: ComponentRevision,
         mode: UpdateMode,
         disable_wakeup: bool,
+        requester: golem_common::model::caller::Caller,
         auth_ctx: &AuthCtx,
     ) -> Result<(), WorkerProxyError> {
         self.inner
@@ -1125,6 +1748,7 @@ impl WorkerProxy for RecordingWorkerProxy {
                 target_revision,
                 mode,
                 disable_wakeup,
+                requester,
                 auth_ctx,
             )
             .await
@@ -1132,7 +1756,7 @@ impl WorkerProxy for RecordingWorkerProxy {
 
     async fn resume(
         &self,
-        owned_agent_id: &AgentId,
+        owned_agent_id: &OwnedAgentId,
         force: bool,
         auth_ctx: &AuthCtx,
     ) -> Result<(), WorkerProxyError> {
@@ -1149,9 +1773,10 @@ impl WorkerProxy for RecordingWorkerProxy {
 
     async fn fork_worker(
         &self,
-        source_agent_id: &AgentId,
+        source_agent_id: &OwnedAgentId,
         target_agent_id: &AgentId,
         oplog_index_cutoff: &OplogIndex,
+        caller: golem_common::model::caller::Caller,
         auth_ctx: &AuthCtx,
     ) -> Result<(), WorkerProxyError> {
         self.inner
@@ -1159,6 +1784,7 @@ impl WorkerProxy for RecordingWorkerProxy {
                 source_agent_id,
                 target_agent_id,
                 oplog_index_cutoff,
+                caller,
                 auth_ctx,
             )
             .await
@@ -1166,55 +1792,43 @@ impl WorkerProxy for RecordingWorkerProxy {
 
     async fn revert(
         &self,
-        agent_id: &AgentId,
+        owned_agent_id: &OwnedAgentId,
         target: RevertWorkerTarget,
         resolved_revert: Option<ResolvedRevert>,
         auth_ctx: &AuthCtx,
     ) -> Result<(), WorkerProxyError> {
         self.inner
-            .revert(agent_id, target, resolved_revert, auth_ctx)
+            .revert(owned_agent_id, target, resolved_revert, auth_ctx)
             .await
     }
 
     async fn complete_promise(
         &self,
+        environment_id: EnvironmentId,
         promise_id: PromiseId,
         data: Vec<u8>,
         auth_ctx: &AuthCtx,
     ) -> Result<bool, WorkerProxyError> {
         self.inner
-            .complete_promise(promise_id, data, auth_ctx)
+            .complete_promise(environment_id, promise_id, data, auth_ctx)
             .await
     }
 
     async fn cancel_invocation(
         &self,
-        agent_id: &AgentId,
-        idempotency_key: IdempotencyKey,
+        owned_agent_id: &OwnedAgentId,
+        idempotency_key: golem_common::model::InvocationId,
         auth_ctx: &AuthCtx,
     ) -> Result<bool, WorkerProxyError> {
         self.inner
-            .cancel_invocation(agent_id, idempotency_key, auth_ctx)
-            .await
-    }
-
-    async fn cancel_scheduled_invocation(
-        &self,
-        target: &OwnedAgentId,
-        key: IdempotencyKey,
-        receipt: golem_common::model::ScheduleId,
-        owner: &AgentId,
-        auth: &AuthCtx,
-    ) -> Result<bool, WorkerProxyError> {
-        self.inner
-            .cancel_scheduled_invocation(target, key, receipt, owner, auth)
+            .cancel_invocation(owned_agent_id, idempotency_key, auth_ctx)
             .await
     }
 
     async fn lookup_invocation_status(
         &self,
         agent_id: &AgentId,
-        idempotency_key: IdempotencyKey,
+        idempotency_key: golem_common::model::InvocationId,
         environment_id: Option<EnvironmentId>,
         auth_ctx: &AuthCtx,
     ) -> Result<golem_common::model::InvocationStatus, WorkerProxyError> {
@@ -1227,19 +1841,22 @@ impl WorkerProxy for RecordingWorkerProxy {
         &self,
         target_agent_id: &AgentId,
         environment_id: EnvironmentId,
+        component_id: ComponentId,
         component_revision: ComponentRevision,
-        idempotency_key: IdempotencyKey,
+        idempotency_key: golem_common::model::InvocationId,
         account_id: AccountId,
         config: Vec<(String, String)>,
         metadata: golem_api_grpc::proto::golem::worker::AgentMetadata,
         first_entry_index: OplogIndex,
         entries: Vec<golem_api_grpc::proto::golem::worker::RawOplogEntry>,
         auth_ctx: &AuthCtx,
+        caller: &golem_common::model::caller::Caller,
     ) -> Result<(), WorkerProxyError> {
         self.inner
             .process_oplog_entries(
                 target_agent_id,
                 environment_id,
+                component_id,
                 component_revision,
                 idempotency_key,
                 account_id,
@@ -1248,6 +1865,7 @@ impl WorkerProxy for RecordingWorkerProxy {
                 first_entry_index,
                 entries,
                 auth_ctx,
+                caller,
             )
             .await
     }
@@ -1304,7 +1922,7 @@ fn connect_local_card_transfer_delivery(
 #[test]
 #[tracing::instrument]
 #[timeout("8m")]
-async fn card_transfer_recipient_mismatch_does_not_create_target(
+async fn card_transfer_to_an_unknown_agent_does_not_create_it(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
@@ -1313,7 +1931,6 @@ async fn card_transfer_recipient_mismatch_does_not_create_target(
     use golem_api_grpc::proto::golem::workerexecutor::v1::DeliverCardTransferRequest;
     use golem_common::model::card::{Card, CardId, StoredCard, parse_permission_fields};
     use golem_service_base::model::auth::AuthCtx;
-    use golem_worker_executor::grpc::PERMISSION_CARD_INSTALL_RECIPIENT_MISMATCH;
 
     let context = TestContext::new(last_unique_id);
     let executor = start(deps, &context).await?;
@@ -1321,10 +1938,10 @@ async fn card_transfer_recipient_mismatch_does_not_create_target(
         .component_dep(&context.default_environment_id, agent_counters)
         .store()
         .await?;
-    let target_agent_id = AgentId {
-        component_id: component.id,
-        agent_id: agent_id!("Counter", "recipient-mismatch-new-target").to_string(),
-    };
+    let target_agent_id = crate::agent::keyed_agent_id(
+        component.environment_id,
+        &agent_key!("Counter", "recipient-mismatch-new-target"),
+    );
     assert_eq!(
         executor.get_worker_metadata_opt(&target_agent_id).await?,
         None
@@ -1343,7 +1960,7 @@ async fn card_transfer_recipient_mismatch_does_not_create_target(
         lower_negative: vec![],
         upper_positive: vec![],
         upper_negative: vec![],
-        created_at: chrono::Utc::now(),
+        created_at: jiff::Timestamp::now(),
         expires_at: None,
         system_card: false,
         managed_by: None,
@@ -1353,7 +1970,7 @@ async fn card_transfer_recipient_mismatch_does_not_create_target(
         deliver_card_transfer(
             &executor,
             DeliverCardTransferRequest {
-                target_agent_id: Some(target_agent_id.clone().into()),
+                target_agent_id: Some(target_agent_id.agent_id.into()),
                 environment_id: Some(context.default_environment_id.into()),
                 transfer_id: Some(uuid::Uuid::new_v4().into()),
                 card: desert_rust::serialize_to_byte_vec(&card)?,
@@ -1361,15 +1978,15 @@ async fn card_transfer_recipient_mismatch_does_not_create_target(
                 source_card_id: Some(CardId::new().0.into()),
             },
         )
-        .await?,
-        Err(WorkerExecutorError::invalid_request(
-            PERMISSION_CARD_INSTALL_RECIPIENT_MISMATCH
-        ))
+        .await?
+        .map_err(|error| matches!(error, WorkerExecutorError::AgentNotFound { .. })),
+        Err(true),
+        "a transfer reaches only an existing agent"
     );
     assert_eq!(
         executor.get_worker_metadata_opt(&target_agent_id).await?,
         None,
-        "recipient validation must happen before creating or mutating the target"
+        "a transfer must not create its target"
     );
 
     Ok(())
@@ -1405,10 +2022,10 @@ async fn card_transfer_delivery_is_durable_idempotent_and_rejects_payload_confli
     let target_agent_id = executor
         .start_agent(
             &component.id,
-            agent_id!("Counter", "permission-transfer-target"),
+            agent_key!("Counter", "permission-transfer-target"),
         )
         .await?;
-    let mut wallet_before = get_agent_wallet_cards(&executor, &target_agent_id).await?;
+    let mut wallet_before = get_agent_wallet_cards(&executor, &target_agent_id.agent_id).await?;
     wallet_before.sort();
     let oplog_before = executor.oplog_max_index(&target_agent_id).await?;
 
@@ -1416,7 +2033,7 @@ async fn card_transfer_delivery_is_durable_idempotent_and_rejects_payload_confli
     let source_card_id = CardId::new();
     let card = registry_test_card();
     let request = DeliverCardTransferRequest {
-        target_agent_id: Some(target_agent_id.clone().into()),
+        target_agent_id: Some(target_agent_id.agent_id.into()),
         environment_id: Some(context.default_environment_id.into()),
         transfer_id: Some(transfer_id.into()),
         card: desert_rust::serialize_to_byte_vec(&card)?,
@@ -1458,7 +2075,7 @@ async fn card_transfer_delivery_is_durable_idempotent_and_rejects_payload_confli
     let detached_status_transfer_id = uuid::Uuid::new_v4();
     executor
         .commit_oplog_entry_bypassing_worker_status(
-            &target_agent_id,
+            &target_agent_id.agent_id,
             golem_common::model::oplog::OplogEntry::card_event_queued(
                 None,
                 Box::new(QueuedCardEvent::transfer_received(
@@ -1541,6 +2158,7 @@ async fn card_transfer_delivery_is_durable_idempotent_and_rejects_payload_confli
         account_roles: context.account_roles.clone(),
         effective_surface: EffectiveSurface::default(),
         delegation_surface: None,
+        authenticated_by: None,
     });
     let non_system_transfer_id = uuid::Uuid::new_v4();
     assert!(matches!(
@@ -1673,7 +2291,7 @@ async fn card_transfer_delivery_is_durable_idempotent_and_rejects_payload_confli
             ))
     );
 
-    let mut wallet_after = get_agent_wallet_cards(&executor, &target_agent_id).await?;
+    let mut wallet_after = get_agent_wallet_cards(&executor, &target_agent_id.agent_id).await?;
     wallet_after.sort();
     wallet_before
         .push(golem_common::serialization::serialize(&card).map_err(|error| anyhow!(error))?);
@@ -1720,20 +2338,21 @@ async fn card_transfer_delivery_is_durable_idempotent_and_rejects_payload_confli
         "reinstalling the same card through another transfer must not bump the target generation"
     );
 
-    let read_exact_before = executor.oplog_service_call_count(&target_agent_id, "read_exact");
-    let commit_before = executor.oplog_service_call_count(&target_agent_id, "commit");
+    let read_exact_before =
+        executor.oplog_service_call_count(&target_agent_id.agent_id, "read_exact");
+    let commit_before = executor.oplog_service_call_count(&target_agent_id.agent_id, "commit");
     assert_eq!(
         deliver_card_transfer(&executor, request.clone()).await?,
         Ok(()),
         "an exact retry after target admission must reuse the terminal receipt"
     );
     assert_eq!(
-        executor.oplog_service_call_count(&target_agent_id, "read_exact"),
+        executor.oplog_service_call_count(&target_agent_id.agent_id, "read_exact"),
         read_exact_before,
         "an indexed terminal duplicate lookup must not scan the worker oplog"
     );
     assert_eq!(
-        executor.oplog_service_call_count(&target_agent_id, "commit"),
+        executor.oplog_service_call_count(&target_agent_id.agent_id, "commit"),
         commit_before,
         "an indexed terminal duplicate lookup must not force an empty oplog commit"
     );
@@ -1776,7 +2395,7 @@ async fn card_transfer_delivery_is_durable_idempotent_and_rejects_payload_confli
         deliver_card_transfer(&executor, failed_request.clone()).await?,
         Ok(())
     );
-    let _ = get_agent_wallet_cards(&executor, &target_agent_id).await?;
+    let _ = get_agent_wallet_cards(&executor, &target_agent_id.agent_id).await?;
     assert_eq!(
         deliver_card_transfer(&executor, failed_request.clone()).await?,
         Ok(()),
@@ -1880,29 +2499,32 @@ async fn pending_source_card_transfers_resume_only_after_replay_reaches_live_mod
     let source_agent_id = executor
         .start_agent(
             &component.id,
-            agent_id!("Counter", format!("pending-transfer-source-{run_id}")),
+            agent_key!("Counter", format!("pending-transfer-source-{run_id}")),
         )
         .await?;
-    let _ = get_agent_wallet_cards(&executor, &source_agent_id).await?;
-    let target_agent_id = AgentId {
-        component_id: component.id,
-        agent_id: agent_id!("Counter", format!("pending-transfer-target-{run_id}")).to_string(),
-    };
+    let _ = get_agent_wallet_cards(&executor, &source_agent_id.agent_id).await?;
+    let target_agent_id = crate::agent::keyed_agent_id(
+        component.environment_id,
+        &agent_key!("Counter", format!("pending-transfer-target-{run_id}")),
+    );
     let source_holder = CardHolder::Agent(AgentCardHolder {
-        agent_id: source_agent_id.clone(),
+        environment_id: source_agent_id.environment_id,
+        agent_id: source_agent_id.agent_id,
     });
     let target_holder = CardHolder::Agent(AgentCardHolder {
-        agent_id: target_agent_id.clone(),
+        environment_id: target_agent_id.environment_id,
+        agent_id: target_agent_id.agent_id,
     });
     let card = registry_test_card();
     let pending_transfer_id = uuid::Uuid::new_v4();
     let started_transfer_id = uuid::Uuid::new_v4();
     let completed_transfer_id = uuid::Uuid::new_v4();
 
-    let commit_count_before = executor.oplog_service_call_count(&source_agent_id, "commit");
+    let commit_count_before =
+        executor.oplog_service_call_count(&source_agent_id.agent_id, "commit");
     executor
         .commit_oplog_entry_bypassing_worker_status(
-            &source_agent_id,
+            &source_agent_id.agent_id,
             OplogEntry::card_event_queued(
                 None,
                 Box::new(QueuedCardEvent::transfer_started_with_source(
@@ -1915,13 +2537,13 @@ async fn pending_source_card_transfers_resume_only_after_replay_reaches_live_mod
         )
         .await?;
     assert_eq!(
-        executor.oplog_service_call_count(&source_agent_id, "commit"),
+        executor.oplog_service_call_count(&source_agent_id.agent_id, "commit"),
         commit_count_before + 1,
         "an oplog call counter used to enforce no-commit invariants must observe commits through the Worker's oplog"
     );
     executor
         .commit_oplog_entry_bypassing_worker_status(
-            &source_agent_id,
+            &source_agent_id.agent_id,
             OplogEntry::card_event_queued(
                 None,
                 Box::new(QueuedCardEvent::transfer_started_with_source(
@@ -1935,7 +2557,7 @@ async fn pending_source_card_transfers_resume_only_after_replay_reaches_live_mod
         .await?;
     executor
         .commit_oplog_entry_bypassing_worker_status(
-            &source_agent_id,
+            &source_agent_id.agent_id,
             OplogEntry::card_event_queued(
                 None,
                 Box::new(QueuedCardEvent::transfer_started_with_source(
@@ -1949,7 +2571,7 @@ async fn pending_source_card_transfers_resume_only_after_replay_reaches_live_mod
         .await?;
     executor
         .commit_oplog_entry_bypassing_worker_status(
-            &source_agent_id,
+            &source_agent_id.agent_id,
             OplogEntry::card_transfer_started(
                 None,
                 started_transfer_id,
@@ -1962,7 +2584,7 @@ async fn pending_source_card_transfers_resume_only_after_replay_reaches_live_mod
         .await?;
     executor
         .commit_oplog_entry_bypassing_worker_status(
-            &source_agent_id,
+            &source_agent_id.agent_id,
             OplogEntry::card_transfer_started(
                 None,
                 completed_transfer_id,
@@ -1975,7 +2597,7 @@ async fn pending_source_card_transfers_resume_only_after_replay_reaches_live_mod
         .await?;
     let pre_recovery_index = executor
         .commit_oplog_entry_bypassing_worker_status(
-            &source_agent_id,
+            &source_agent_id.agent_id,
             OplogEntry::card_transfer_confirmed(
                 None,
                 completed_transfer_id,
@@ -1989,12 +2611,12 @@ async fn pending_source_card_transfers_resume_only_after_replay_reaches_live_mod
 
     drop(executor);
     let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
-    let _ = get_agent_wallet_cards(&executor, &source_agent_id).await?;
+    let _ = get_agent_wallet_cards(&executor, &source_agent_id.agent_id).await?;
 
     assert_eq!(
         *recorded_transfers.lock().unwrap(),
         [pending_transfer_id, started_transfer_id].map(|transfer_id| RecordedCardTransfer {
-            target_agent_id: target_agent_id.clone(),
+            target_agent_id: target_agent_id.agent_id,
             environment_id: context.default_environment_id,
             transfer_id,
             source_card_id: card.card_id(),
@@ -2055,7 +2677,7 @@ async fn pending_source_card_transfers_resume_only_after_replay_reaches_live_mod
 
     drop(executor);
     let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
-    let _ = get_agent_wallet_cards(&executor, &source_agent_id).await?;
+    let _ = get_agent_wallet_cards(&executor, &source_agent_id.agent_id).await?;
     assert_eq!(
         recorded_transfers.lock().unwrap().len(),
         2,
@@ -2070,7 +2692,7 @@ async fn pending_source_card_transfers_resume_only_after_replay_reaches_live_mod
             }),
         )
         .await?;
-    let _ = get_agent_wallet_cards(&executor, &source_agent_id).await?;
+    let _ = get_agent_wallet_cards(&executor, &source_agent_id.agent_id).await?;
     assert_eq!(
         recorded_transfers.lock().unwrap().len(),
         2,
@@ -2079,7 +2701,7 @@ async fn pending_source_card_transfers_resume_only_after_replay_reaches_live_mod
 
     drop(executor);
     let executor = start_with_overrides(deps, &context, overrides).await?;
-    let _ = get_agent_wallet_cards(&executor, &source_agent_id).await?;
+    let _ = get_agent_wallet_cards(&executor, &source_agent_id.agent_id).await?;
     assert_eq!(
         recorded_transfers.lock().unwrap().len(),
         2,
@@ -2125,23 +2747,24 @@ async fn pending_source_card_transfer_boundary_reads_no_oplog_entry(
     let source_agent_id = executor
         .start_agent(
             &component.id,
-            agent_id!("Counter", format!("boundary-transfer-source-{run_id}")),
+            agent_key!("Counter", format!("boundary-transfer-source-{run_id}")),
         )
         .await?;
-    let _ = get_agent_wallet_cards(&executor, &source_agent_id).await?;
+    let _ = get_agent_wallet_cards(&executor, &source_agent_id.agent_id).await?;
+    let target_agent_id = crate::agent::keyed_agent_id(
+        component.environment_id,
+        &agent_key!("Counter", format!("boundary-transfer-target-{run_id}")),
+    );
     let target_holder = CardHolder::Agent(AgentCardHolder {
-        agent_id: AgentId {
-            component_id: component.id,
-            agent_id: agent_id!("Counter", format!("boundary-transfer-target-{run_id}"))
-                .to_string(),
-        },
+        environment_id: target_agent_id.environment_id,
+        agent_id: target_agent_id.agent_id,
     });
     let card = registry_test_card();
     let transfer_id = uuid::Uuid::new_v4();
 
     executor
         .add_and_commit_oplog_entry(
-            &source_agent_id,
+            &source_agent_id.agent_id,
             OplogEntry::card_event_queued(
                 None,
                 Box::new(QueuedCardEvent::transfer_started_with_source(
@@ -2156,7 +2779,7 @@ async fn pending_source_card_transfer_boundary_reads_no_oplog_entry(
     for index in 0..ENTRIES_AFTER_QUEUED_TRANSFER {
         executor
             .add_and_commit_oplog_entry(
-                &source_agent_id,
+                &source_agent_id.agent_id,
                 OplogEntry::Log {
                     timestamp: Timestamp::now_utc(),
                     parent_start_index: None,
@@ -2172,9 +2795,9 @@ async fn pending_source_card_transfer_boundary_reads_no_oplog_entry(
 
     // The next boundary starts, delivers and confirms the pending transfer. It must take the
     // progress of the transfer from the status, not from the entries after the queued event.
-    let entries_read_before = executor.oplog_entries_read(&source_agent_id);
-    let _ = get_agent_wallet_cards(&executor, &source_agent_id).await?;
-    let entries_read = executor.oplog_entries_read(&source_agent_id) - entries_read_before;
+    let entries_read_before = executor.oplog_entries_read(&source_agent_id.agent_id);
+    let _ = get_agent_wallet_cards(&executor, &source_agent_id.agent_id).await?;
+    let entries_read = executor.oplog_entries_read(&source_agent_id.agent_id) - entries_read_before;
 
     assert_eq!(recorded_transfers.lock().unwrap().len(), 1);
     let entries = executor
@@ -2241,22 +2864,23 @@ async fn pending_self_card_transfer_recovery_does_not_deadlock(
     let source_agent_id = executor
         .start_agent(
             &component.id,
-            agent_id!(
+            agent_key!(
                 "Counter",
                 format!("pending-self-transfer-{}", uuid::Uuid::new_v4())
             ),
         )
         .await?;
-    let _ = get_agent_wallet_cards(&executor, &source_agent_id).await?;
+    let _ = get_agent_wallet_cards(&executor, &source_agent_id.agent_id).await?;
 
     let transfer_id = uuid::Uuid::new_v4();
     let card = registry_test_card();
     let self_holder = CardHolder::Agent(AgentCardHolder {
-        agent_id: source_agent_id.clone(),
+        environment_id: source_agent_id.environment_id,
+        agent_id: source_agent_id.agent_id,
     });
     executor
         .commit_oplog_entry_bypassing_worker_status(
-            &source_agent_id,
+            &source_agent_id.agent_id,
             OplogEntry::card_event_queued(
                 None,
                 Box::new(QueuedCardEvent::transfer_started_with_source(
@@ -2274,7 +2898,7 @@ async fn pending_self_card_transfer_recovery_does_not_deadlock(
     connect_local_card_transfer_delivery(&local_delivery, &executor);
     tokio::time::timeout(
         Duration::from_secs(30),
-        get_agent_wallet_cards(&executor, &source_agent_id),
+        get_agent_wallet_cards(&executor, &source_agent_id.agent_id),
     )
     .await
     .map_err(|_| anyhow!("pending self-transfer recovery deadlocked"))??;
@@ -2370,28 +2994,30 @@ async fn lost_card_transfer_response_converges_after_source_and_target_restart(
     let source_agent_id = executor
         .start_agent(
             &component.id,
-            agent_id!("Counter", format!("lost-response-source-{run_id}")),
+            agent_key!("Counter", format!("lost-response-source-{run_id}")),
         )
         .await?;
     let target_agent_id = executor
         .start_agent(
             &component.id,
-            agent_id!("Counter", format!("lost-response-target-{run_id}")),
+            agent_key!("Counter", format!("lost-response-target-{run_id}")),
         )
         .await?;
-    let _ = get_agent_wallet_cards(&executor, &source_agent_id).await?;
-    let _ = get_agent_wallet_cards(&executor, &target_agent_id).await?;
+    let _ = get_agent_wallet_cards(&executor, &source_agent_id.agent_id).await?;
+    let _ = get_agent_wallet_cards(&executor, &target_agent_id.agent_id).await?;
 
     let card = registry_test_card();
     let target_holder = CardHolder::Agent(AgentCardHolder {
-        agent_id: target_agent_id.clone(),
+        environment_id: target_agent_id.environment_id,
+        agent_id: target_agent_id.agent_id,
     });
     let source_holder = CardHolder::Agent(AgentCardHolder {
-        agent_id: source_agent_id.clone(),
+        environment_id: source_agent_id.environment_id,
+        agent_id: source_agent_id.agent_id,
     });
     executor
         .commit_oplog_entry_bypassing_worker_status(
-            &source_agent_id,
+            &source_agent_id.agent_id,
             OplogEntry::card_event_queued(
                 None,
                 Box::new(QueuedCardEvent::transfer_started_with_source(
@@ -2405,7 +3031,7 @@ async fn lost_card_transfer_response_converges_after_source_and_target_restart(
         .await?;
     executor
         .commit_oplog_entry_bypassing_worker_status(
-            &source_agent_id,
+            &source_agent_id.agent_id,
             OplogEntry::card_transfer_started(
                 None,
                 transfer_id,
@@ -2420,17 +3046,17 @@ async fn lost_card_transfer_response_converges_after_source_and_target_restart(
     drop(executor);
     let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
     connect_local_card_transfer_delivery(&local_delivery, &executor);
-    let first_recovery_error = get_agent_wallet_cards(&executor, &source_agent_id)
+    let first_recovery_error = get_agent_wallet_cards(&executor, &source_agent_id.agent_id)
         .await
         .expect_err("losing the target response must leave source recovery pending");
     assert!(
         format!("{first_recovery_error:#}").contains("simulated lost card-transfer response"),
         "unexpected source recovery failure: {first_recovery_error:#}"
     );
-    let _ = get_agent_wallet_cards(&executor, &target_agent_id).await?;
+    let _ = get_agent_wallet_cards(&executor, &target_agent_id.agent_id).await?;
 
     let expected_transfer = RecordedCardTransfer {
-        target_agent_id: target_agent_id.clone(),
+        target_agent_id: target_agent_id.agent_id,
         environment_id: context.default_environment_id,
         transfer_id,
         source_card_id: card.card_id(),
@@ -2491,8 +3117,8 @@ async fn lost_card_transfer_response_converges_after_source_and_target_restart(
     drop(executor);
     let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
     connect_local_card_transfer_delivery(&local_delivery, &executor);
-    let _ = get_agent_wallet_cards(&executor, &source_agent_id).await?;
-    let _ = get_agent_wallet_cards(&executor, &target_agent_id).await?;
+    let _ = get_agent_wallet_cards(&executor, &source_agent_id.agent_id).await?;
+    let _ = get_agent_wallet_cards(&executor, &target_agent_id.agent_id).await?;
     assert_eq!(
         *recorded_transfers.lock().unwrap(),
         vec![expected_transfer.clone(), expected_transfer],
@@ -2572,8 +3198,8 @@ async fn lost_card_transfer_response_converges_after_source_and_target_restart(
     drop(executor);
     let executor = start_with_overrides(deps, &context, overrides).await?;
     connect_local_card_transfer_delivery(&local_delivery, &executor);
-    let _ = get_agent_wallet_cards(&executor, &source_agent_id).await?;
-    let _ = get_agent_wallet_cards(&executor, &target_agent_id).await?;
+    let _ = get_agent_wallet_cards(&executor, &source_agent_id.agent_id).await?;
+    let _ = get_agent_wallet_cards(&executor, &target_agent_id.agent_id).await?;
     assert_eq!(
         recorded_transfers.lock().unwrap().len(),
         2,
@@ -2599,7 +3225,7 @@ async fn interruption(
         .component_dep(&context.default_environment_id, host_api_tests)
         .store()
         .await?;
-    let agent_id = agent_id!("Clocks", "interruption-1");
+    let agent_id = agent_key!("Clocks", "interruption-1");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
@@ -2687,11 +3313,11 @@ async fn shard_assignment_fails_when_a_recovered_worker_cannot_be_activated(
         .component_dep(&context.default_environment_id, host_api_tests)
         .store()
         .await?;
-    let agent_id = agent_id!("Clocks", "recovery-activation-fails");
+    let agent_id = agent_key!("Clocks", "recovery-activation-fails");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
-    let owned_agent_id = OwnedAgentId::new(context.default_environment_id, &worker_id);
+    let owned_agent_id = worker_id.clone();
 
     // A long invocation keeps the worker Running, which is what puts it in the recovery index.
     executor
@@ -2708,6 +3334,7 @@ async fn shard_assignment_fails_when_a_recovered_worker_cannot_be_activated(
             shard_ids: vec![shard],
             revision: 1,
             incarnation_id: TEST_SHARD_MANAGER.to_string(),
+            executor_count: 1,
         })
         .await?
         .into_inner();
@@ -2737,6 +3364,7 @@ async fn shard_assignment_fails_when_a_recovered_worker_cannot_be_activated(
     );
     let assigned = client
         .assign_shards(AssignShardsRequest {
+            executor_count: 1,
             shard_epochs: vec![ShardEpochEntry {
                 shard_id: Some(shard),
                 epoch: 0,
@@ -2761,6 +3389,7 @@ async fn shard_assignment_fails_when_a_recovered_worker_cannot_be_activated(
     faults.clear();
     let assigned = client
         .assign_shards(AssignShardsRequest {
+            executor_count: 1,
             shard_epochs: vec![ShardEpochEntry {
                 shard_id: Some(shard),
                 epoch: 0,
@@ -2825,7 +3454,7 @@ async fn max_invocation_duration_aborts_long_running_invocation(
         .component_dep(&context.default_environment_id, host_api_tests)
         .store()
         .await?;
-    let agent_id = agent_id!("Clocks", "max-invocation-duration-1");
+    let agent_id = agent_key!("Clocks", "max-invocation-duration-1");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
@@ -2874,7 +3503,7 @@ async fn delete_interrupts_long_rpc_call(
         .store()
         .await?;
     let unique_id = context.redis_prefix();
-    let agent_id = agent_id!("TestAgent", unique_id);
+    let agent_id = agent_key!("TestAgent", unique_id);
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
@@ -2913,7 +3542,7 @@ async fn simulated_crash(
         .component_dep(&context.default_environment_id, host_api_tests)
         .store()
         .await?;
-    let agent_id = agent_id!("Clocks", "simulated-crash-1");
+    let agent_id = agent_key!("Clocks", "simulated-crash-1");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
@@ -2975,7 +3604,7 @@ async fn shopping_cart_example(
         .store()
         .await?;
 
-    let repo_id = agent_id!("Repository", "test-repo");
+    let repo_id = agent_key!("Repository", "test-repo");
     let worker_id = executor.start_agent(&component.id, repo_id.clone()).await?;
 
     executor
@@ -3071,7 +3700,7 @@ async fn dynamic_worker_creation(
         .component_dep(&context.default_environment_id, host_api_tests)
         .store()
         .await?;
-    let agent_id = agent_id!("Environment", "dynamic-worker-creation-1");
+    let agent_id = agent_key!("Environment", "dynamic-worker-creation-1");
 
     let args = executor
         .invoke_and_await_agent(&component, &agent_id, "get_arguments", data_value!())
@@ -3085,7 +3714,10 @@ async fn dynamic_worker_creation(
         .into_return_value()
         .ok_or_else(|| anyhow!("expected return value"))?;
 
-    let worker_name = agent_id.to_string();
+    let agent_key = agent_id.to_string();
+    let worker_agent_id = crate::agent::keyed_agent_id(component.environment_id, &agent_id)
+        .agent_id
+        .to_string();
     assert_eq!(
         args,
         SchemaValue::Result(ResultValuePayload::Ok {
@@ -3100,19 +3732,13 @@ async fn dynamic_worker_creation(
                     SchemaValue::Tuple {
                         elements: vec![
                             SchemaValue::String("GOLEM_AGENT_ID".to_string()),
-                            SchemaValue::String(worker_name.clone()),
+                            SchemaValue::String(worker_agent_id),
                         ],
                     },
                     SchemaValue::Tuple {
                         elements: vec![
-                            SchemaValue::String("GOLEM_WORKER_NAME".to_string()),
-                            SchemaValue::String(worker_name),
-                        ],
-                    },
-                    SchemaValue::Tuple {
-                        elements: vec![
-                            SchemaValue::String("GOLEM_COMPONENT_ID".to_string()),
-                            SchemaValue::String(format!("{}", component.id)),
+                            SchemaValue::String("GOLEM_AGENT_KEY".to_string()),
+                            SchemaValue::String(agent_key),
                         ],
                     },
                     SchemaValue::Tuple {
@@ -3177,7 +3803,7 @@ async fn ephemeral_worker_creation_with_name_is_not_persistent(
         .component_dep(&context.default_environment_id, agent_counters)
         .store()
         .await?;
-    let agent_id = agent_id!("EphemeralCounter", "test");
+    let agent_id = agent_key!("EphemeralCounter", "test");
 
     let _ = executor
         .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
@@ -3224,7 +3850,7 @@ async fn promise(
         .store()
         .await?;
 
-    let agent_id = agent_id!("GolemHostApi", "promise-1");
+    let agent_id = agent_key!("GolemHostApi", "promise-1");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
@@ -3270,13 +3896,10 @@ async fn promise(
 
     info!("Completing promise to resume worker");
 
-    let oplog_idx = extract_oplog_idx_from_promise_id(&promise_id_value);
     executor
         .complete_promise(
-            &PromiseId {
-                agent_id: worker_id.clone(),
-                oplog_idx,
-            },
+            &executor.context.default_environment_id,
+            &promise_id_from_value(&promise_id_value),
             vec![42],
         )
         .await?;
@@ -3300,6 +3923,366 @@ async fn promise(
 
 #[test]
 #[tracing::instrument]
+#[timeout("4m")]
+async fn promise_of_a_deleted_incarnation_does_not_reach_the_recreated_agent(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    use golem_worker_executor::services::promise::promise_namespace_of;
+    use golem_worker_executor::storage::keyvalue::{KeyValueStorage, KeyValueStorageLabelledApi};
+
+    let context = TestContext::new(last_unique_id);
+    let storage: Arc<std::sync::Mutex<Option<Arc<dyn KeyValueStorage + Send + Sync>>>> =
+        Arc::default();
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            configure: Some(Arc::new(|config| {
+                config.suspend.wait_suspend_check_interval = Duration::from_millis(100);
+            })),
+            wrap_key_value_storage: Some(Arc::new({
+                let storage = storage.clone();
+                move |inner| {
+                    *storage.lock().unwrap() = Some(inner.clone());
+                    inner
+                }
+            })),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let storage = storage
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the executor uses key-value storage");
+
+    let component = executor
+        .component_dep(&context.default_environment_id, host_api_tests)
+        .store()
+        .await?;
+
+    let agent_id = agent_key!("GolemHostApi", "promise-incarnations");
+    let worker_id = executor
+        .start_agent(&component.id, agent_id.clone())
+        .await?;
+    let old_promise_value = executor
+        .invoke_and_await_agent(&component, &agent_id, "create_promise", data_value!())
+        .await?
+        .into_return_value()
+        .ok_or_else(|| anyhow!("expected return value"))?;
+    let old_promise_id = promise_id_from_value(&old_promise_value);
+    // A completed promise has both its pending and its completed row.
+    executor
+        .complete_promise(
+            &executor.context.default_environment_id,
+            &old_promise_id,
+            vec![0],
+        )
+        .await?;
+    let old_namespace = promise_namespace_of(&worker_id, old_promise_id.fingerprint);
+    assert!(
+        !storage
+            .with("test", "keys")
+            .keys(old_namespace.clone())
+            .await
+            .map_err(|e| anyhow!(e))?
+            .is_empty()
+    );
+
+    executor.delete_worker(&worker_id).await?;
+    assert_eq!(
+        storage
+            .with("test", "keys")
+            .keys(old_namespace)
+            .await
+            .map_err(|e| anyhow!(e))?,
+        Vec::<String>::new(),
+        "delete must remove the deleted incarnation's promises"
+    );
+
+    // Before any re-creation, the deleted incarnation's promise is gone from storage.
+    let error = executor
+        .complete_promise(
+            &executor.context.default_environment_id,
+            &old_promise_id,
+            vec![1],
+        )
+        .await
+        .expect_err("completing a promise of a deleted agent must fail");
+    assert!(
+        format!("{error:?}").contains("PromiseNotFound"),
+        "unexpected error: {error:?}"
+    );
+
+    let worker_id = executor
+        .start_agent(&component.id, agent_id.clone())
+        .await?;
+    let new_promise_value = executor
+        .invoke_and_await_agent(&component, &agent_id, "create_promise", data_value!())
+        .await?
+        .into_return_value()
+        .ok_or_else(|| anyhow!("expected return value"))?;
+    let new_promise_id = promise_id_from_value(&new_promise_value);
+    assert_eq!(new_promise_id.agent_id, old_promise_id.agent_id);
+    assert_ne!(new_promise_id.fingerprint, old_promise_id.fingerprint);
+
+    // The new incarnation restarts its oplog, so its promises can reuse the deleted
+    // incarnation's oplog indexes. An ID that differs from the new promise only in the
+    // fingerprint must not reach it.
+    let colliding_promise_id = PromiseId {
+        fingerprint: old_promise_id.fingerprint,
+        ..new_promise_id.clone()
+    };
+    for promise_id in [&old_promise_id, &colliding_promise_id] {
+        let error = executor
+            .complete_promise(
+                &executor.context.default_environment_id,
+                promise_id,
+                vec![1],
+            )
+            .await
+            .expect_err("an old incarnation's promise ID must not complete the new promise");
+        assert!(
+            format!("{error:?}").contains("PromiseNotFound"),
+            "unexpected error for {promise_id}: {error:?}"
+        );
+    }
+
+    let executor_clone = executor.clone();
+    let component_clone = component.clone();
+    let agent_id_clone = agent_id.clone();
+    let mut fiber = tokio::spawn(
+        async move {
+            executor_clone
+                .invoke_and_await_agent(
+                    &component_clone,
+                    &agent_id_clone,
+                    "await_promise",
+                    crate::raw_params(vec![new_promise_value]),
+                )
+                .await
+        }
+        .in_current_span(),
+    );
+    tokio::select! {
+        result = &mut fiber => {
+            return Err(anyhow!("the new promise was not pending: {:?}", result??));
+        }
+        status = executor.wait_for_status(&worker_id, AgentStatus::Suspended, Duration::from_secs(10)) => {
+            status?;
+        }
+    }
+    executor
+        .complete_promise(
+            &executor.context.default_environment_id,
+            &new_promise_id,
+            vec![2],
+        )
+        .await?;
+    assert_eq!(
+        fiber.await??.into_return_value(),
+        Some(SchemaValue::List {
+            elements: vec![SchemaValue::U8(2)]
+        })
+    );
+
+    // The new incarnation cannot await the old incarnation's promise either.
+    let error = executor
+        .invoke_and_await_agent(
+            &component,
+            &agent_id,
+            "await_promise",
+            crate::raw_params(vec![old_promise_value]),
+        )
+        .await
+        .expect_err("awaiting the old promise ID must fail");
+    assert!(
+        format!("{error:?}").contains("not created by the current agent"),
+        "unexpected error: {error:?}"
+    );
+
+    Ok(())
+}
+
+/// Agent deletion and an ordinary completion of one of the deleted incarnation's promises race.
+/// The completion is paused between its check that the promise exists and its write of the
+/// result. Deletion must not remove the incarnation's promises while that write is outstanding:
+/// the write would then land after the removal and leave a row that nothing removes.
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn promise_completion_racing_agent_deletion_leaves_no_row_of_the_deleted_incarnation(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    use golem_worker_executor::services::promise::promise_namespace_of;
+    use golem_worker_executor::storage::keyvalue::fault_injecting::{
+        FaultInjectingKeyValueStorage, KeyValueStorageFaults,
+    };
+    use golem_worker_executor::storage::keyvalue::{KeyValueStorage, KeyValueStorageLabelledApi};
+
+    struct DurableStateRemovalReached(Arc<tokio::sync::Notify>);
+
+    #[async_trait]
+    impl WorkerDeletionHook for DurableStateRemovalReached {
+        async fn before_stage(
+            &self,
+            _owned_agent_id: &OwnedAgentId,
+            stage: WorkerDeletionStage,
+        ) -> Result<(), WorkerExecutorError> {
+            if stage == WorkerDeletionStage::DurableStateRemoved {
+                self.0.notify_one();
+            }
+            Ok(())
+        }
+    }
+
+    let context = TestContext::new(last_unique_id);
+    let faults = KeyValueStorageFaults::default();
+    let storage: Arc<Mutex<Option<Arc<dyn KeyValueStorage + Send + Sync>>>> = Arc::default();
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            wrap_key_value_storage: Some(Arc::new({
+                let faults = faults.clone();
+                let storage = storage.clone();
+                move |inner| {
+                    *storage.lock().unwrap() = Some(inner.clone());
+                    Arc::new(FaultInjectingKeyValueStorage::new(inner, faults.clone()))
+                }
+            })),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let storage = storage
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the executor uses key-value storage");
+    let removal_reached = Arc::new(tokio::sync::Notify::new());
+    executor.set_worker_deletion_hook(Arc::new(DurableStateRemovalReached(
+        removal_reached.clone(),
+    )));
+
+    let component = executor
+        .component_dep(&context.default_environment_id, host_api_tests)
+        .store()
+        .await?;
+    let agent_id = agent_key!("GolemHostApi", "promise-completion-racing-delete");
+    let worker_id = executor
+        .start_agent(&component.id, agent_id.clone())
+        .await?;
+    let old_promise_id = promise_id_from_value(
+        &executor
+            .invoke_and_await_agent(&component, &agent_id, "create_promise", data_value!())
+            .await?
+            .into_return_value()
+            .ok_or_else(|| anyhow!("expected return value"))?,
+    );
+    let old_namespace = promise_namespace_of(&worker_id, old_promise_id.fingerprint);
+
+    // A completion first checks that the promise exists, then writes its result; both storage
+    // calls are labelled `complete`. The first gate lets the check through and arms the second,
+    // which holds the write.
+    let check = faults.pause_next("complete");
+    let mut completion = tokio::spawn({
+        let executor = executor.clone();
+        let promise_id = old_promise_id.clone();
+        async move {
+            executor
+                .complete_promise(
+                    &executor.context.default_environment_id,
+                    &promise_id,
+                    vec![1],
+                )
+                .await
+        }
+        .in_current_span()
+    });
+    check.entered().await;
+    let write = faults.pause_next("complete");
+    check.release();
+    tokio::select! {
+        _ = write.entered() => {}
+        result = &mut completion => bail!("the completion did not reach its write: {result:?}"),
+    }
+
+    let mut deletion = tokio::spawn({
+        let executor = executor.clone();
+        let worker_id = worker_id.clone();
+        async move { executor.delete_worker(&worker_id).await }.in_current_span()
+    });
+    removal_reached.notified().await;
+    // Deletion now removes the incarnation's durable state, promises included. It must wait for
+    // the paused write; the bound only ends the wait for a deletion that must not finish.
+    let early_deletion = tokio::time::timeout(Duration::from_secs(3), &mut deletion).await;
+    let deletion_finished_during_write = early_deletion.is_ok();
+    write.release();
+    let completion = completion.await?;
+    match early_deletion {
+        Ok(deletion) => deletion??,
+        Err(_) => deletion.await??,
+    }
+
+    assert_eq!(
+        storage
+            .with("test", "keys")
+            .keys(old_namespace.clone())
+            .await
+            .map_err(|e| anyhow!(e))?,
+        Vec::<String>::new(),
+        "no promise row of the deleted incarnation may remain"
+    );
+    assert!(
+        !deletion_finished_during_write,
+        "deletion finished while a completion was between its check and its write"
+    );
+    completion?;
+
+    // The re-created agent's promise is untouched by the deleted incarnation's completion.
+    executor
+        .start_agent(&component.id, agent_id.clone())
+        .await?;
+    let new_promise_id = promise_id_from_value(
+        &executor
+            .invoke_and_await_agent(&component, &agent_id, "create_promise", data_value!())
+            .await?
+            .into_return_value()
+            .ok_or_else(|| anyhow!("expected return value"))?,
+    );
+    assert_ne!(new_promise_id.fingerprint, old_promise_id.fingerprint);
+    assert_eq!(
+        storage
+            .with("test", "keys")
+            .keys(promise_namespace_of(&worker_id, new_promise_id.fingerprint))
+            .await
+            .map_err(|e| anyhow!(e))?
+            .len(),
+        1,
+        "the re-created agent's promise must be pending and uncompleted"
+    );
+    assert_eq!(
+        storage
+            .with("test", "keys")
+            .keys(old_namespace)
+            .await
+            .map_err(|e| anyhow!(e))?,
+        Vec::<String>::new()
+    );
+
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
 async fn p3_promise_suspend_survives_executor_restart(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
@@ -3314,7 +4297,7 @@ async fn p3_promise_suspend_survives_executor_restart(
         .store()
         .await?;
 
-    let agent_id = agent_id!("GolemHostApi", "p3-promise-restart");
+    let agent_id = agent_key!("GolemHostApi", "p3-promise-restart");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
@@ -3349,13 +4332,10 @@ async fn p3_promise_suspend_survives_executor_restart(
         .wait_for_status(&worker_id, AgentStatus::Suspended, Duration::from_secs(10))
         .await?;
 
-    let oplog_idx = extract_oplog_idx_from_promise_id(&promise_id_value);
     executor
         .complete_promise(
-            &PromiseId {
-                agent_id: worker_id.clone(),
-                oplog_idx,
-            },
+            &executor.context.default_environment_id,
+            &promise_id_from_value(&promise_id_value),
             vec![42],
         )
         .await?;
@@ -3387,14 +4367,8 @@ async fn p3_promise_suspend_survives_executor_restart(
     Ok(())
 }
 
-fn extract_oplog_idx_from_promise_id(promise_id_value: &SchemaValue) -> OplogIndex {
-    let SchemaValue::Record { fields } = promise_id_value else {
-        panic!("Expected a record for PromiseId");
-    };
-    let SchemaValue::U64(oplog_idx) = fields[1] else {
-        panic!("Expected u64 oplog-idx field");
-    };
-    OplogIndex::from_u64(oplog_idx)
+fn promise_id_from_value(value: &SchemaValue) -> PromiseId {
+    PromiseId::from_value(value).expect("expected a promise ID returned by the guest")
 }
 
 #[test]
@@ -3413,28 +4387,24 @@ async fn get_workers_from_worker(
         .store()
         .await?;
 
-    let agent_id1 = agent_id!("GolemHostApi", "worker-3");
+    let agent_id1 = agent_key!("GolemHostApi", "worker-3");
     let worker_id1 = executor
         .start_agent(&component.id, agent_id1.clone())
         .await?;
 
-    let agent_id2 = agent_id!("GolemHostApi", "worker-4");
+    let agent_id2 = agent_key!("GolemHostApi", "worker-4");
     let worker_id2 = executor
         .start_agent(&component.id, agent_id2.clone())
         .await?;
 
     async fn get_check(
         component: &ComponentDto,
-        caller_agent_id: &golem_common::model::agent::ParsedAgentId,
+        caller_agent_id: &golem_common::model::agent::ParsedAgentKey,
         name_filter: Option<String>,
         expected_count: usize,
         executor: &TestWorkerExecutor,
     ) -> anyhow::Result<()> {
-        let component_id_value = {
-            SchemaValue::Record {
-                fields: vec![SchemaValue::Uuid(component.id.0)],
-            }
-        };
+        let agent_type_value = SchemaValue::String("GolemHostApi".to_string());
 
         let filter_value = SchemaValue::Option {
             inner: name_filter.map(|name| {
@@ -3461,7 +4431,7 @@ async fn get_workers_from_worker(
         };
 
         let params = crate::raw_params(vec![
-            component_id_value,
+            agent_type_value,
             filter_value,
             SchemaValue::Bool(true),
         ]);
@@ -3517,7 +4487,7 @@ async fn malformed_worker_enumeration_cursor_returns_domain_failure(
         .client
         .clone()
         .get_workers_metadata(GetWorkersMetadataRequest {
-            component_id: Some(ComponentId::new().into()),
+            type_id: 1,
             environment_id: Some(context.default_environment_id.into()),
             filter: None,
             cursor: Some(Cursor {
@@ -3525,6 +4495,7 @@ async fn malformed_worker_enumeration_cursor_returns_domain_failure(
             }),
             count: 1,
             precise: false,
+            page_scan: None,
             auth_ctx: Some(executor.auth_ctx().into()),
         })
         .await?
@@ -3552,23 +4523,34 @@ impl WorkerEnumerationService for CountingWorkerEnumerationService {
     async fn get(
         &self,
         environment_id: &EnvironmentId,
-        component_id: &ComponentId,
+        type_id: golem_common::model::type_id::TypeId,
         filter: Option<AgentFilter>,
         cursor: ScanCursor,
         count: u64,
         precise: bool,
-    ) -> Result<(Option<ScanCursor>, Vec<golem_common::model::AgentMetadata>), WorkerExecutorError>
-    {
+        page_scan: Option<golem_common::model::PageScanRequest>,
+    ) -> Result<
+        golem_worker_executor::services::worker_enumeration::AgentListing,
+        WorkerExecutorError,
+    > {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.inner
-            .get(environment_id, component_id, filter, cursor, count, precise)
+            .get(
+                environment_id,
+                type_id,
+                filter,
+                cursor,
+                count,
+                precise,
+                page_scan,
+            )
             .await
     }
 }
 
 async fn wait_for_enumeration_before_promise(
     executor: &TestWorkerExecutor,
-    worker_id: &AgentId,
+    worker_id: &OwnedAgentId,
     after: OplogIndex,
 ) -> anyhow::Result<()> {
     loop {
@@ -3656,14 +4638,14 @@ async fn get_workers_opaque_cursor_replays_after_restart(
         .component_dep(&context.default_environment_id, host_api_tests)
         .store()
         .await?;
-    let caller = agent_id!("GolemHostApi", "opaque-cursor-replay");
+    let caller = agent_key!("GolemHostApi", "opaque-cursor-replay");
     let caller_id = executor.start_agent(&component.id, caller.clone()).await?;
 
-    let mut expected_ids = HashSet::from([caller.to_string()]);
+    let mut expected_ids = HashSet::from([caller_id.agent_id.to_string()]);
     for index in 0..50 {
-        let target = agent_id!("GolemHostApi", format!("opaque-cursor-target-{index}"));
-        executor.start_agent(&component.id, target.clone()).await?;
-        expected_ids.insert(target.to_string());
+        let target = agent_key!("GolemHostApi", format!("opaque-cursor-target-{index}"));
+        let target_id = executor.start_agent(&component.id, target).await?;
+        expected_ids.insert(target_id.agent_id.to_string());
     }
 
     let promise_id_value = executor
@@ -3671,10 +4653,8 @@ async fn get_workers_opaque_cursor_replays_after_restart(
         .await?
         .into_return_value()
         .ok_or_else(|| anyhow!("expected promise id"))?;
-    let component_id_value = SchemaValue::Record {
-        fields: vec![SchemaValue::Uuid(component.id.0)],
-    };
-    let params = crate::raw_params(vec![component_id_value, promise_id_value.clone()]);
+    let agent_type_value = SchemaValue::String("GolemHostApi".to_string());
+    let params = crate::raw_params(vec![agent_type_value, promise_id_value.clone()]);
     let resumed_params = params.clone();
     let invocation_key = IdempotencyKey::fresh();
     let before_invocation = executor
@@ -3718,13 +4698,10 @@ async fn get_workers_opaque_cursor_replays_after_restart(
 
     drop(executor);
     let executor = start_with_overrides(deps, &context, overrides).await?;
-    let oplog_idx = extract_oplog_idx_from_promise_id(&promise_id_value);
     executor
         .complete_promise(
-            &PromiseId {
-                agent_id: caller_id.clone(),
-                oplog_idx,
-            },
+            &executor.context.default_environment_id,
+            &promise_id_from_value(&promise_id_value),
             Vec::new(),
         )
         .await?;
@@ -3775,37 +4752,30 @@ async fn get_metadata_from_worker(
         .store()
         .await?;
 
-    let agent_id1 = agent_id!("GolemHostApi", "worker-1");
+    let agent_id1 = agent_key!("GolemHostApi", "worker-1");
     let worker_id1 = executor
         .start_agent(&component.id, agent_id1.clone())
         .await?;
 
-    let agent_id2 = agent_id!("GolemHostApi", "worker-2");
+    let agent_id2 = agent_key!("GolemHostApi", "worker-2");
     let worker_id2 = executor
         .start_agent(&component.id, agent_id2.clone())
         .await?;
 
-    fn get_agent_id_schema_value(
-        component_id: &ComponentId,
-        agent_id: &golem_common::model::agent::ParsedAgentId,
-    ) -> SchemaValue {
+    fn get_agent_id_schema_value(agent_id: &OwnedAgentId) -> SchemaValue {
         SchemaValue::Record {
-            fields: vec![
-                SchemaValue::Record {
-                    fields: vec![SchemaValue::Uuid(component_id.0)],
-                },
-                SchemaValue::String(agent_id.to_string()),
-            ],
+            fields: vec![SchemaValue::Uuid(agent_id.agent_id.as_uuid())],
         }
     }
 
     async fn get_check(
         component: &ComponentDto,
-        caller_agent_id: &golem_common::model::agent::ParsedAgentId,
-        other_agent_id: &golem_common::model::agent::ParsedAgentId,
+        caller_agent_id: &golem_common::model::agent::ParsedAgentKey,
+        caller_worker_id: &OwnedAgentId,
+        other_worker_id: &OwnedAgentId,
         executor: &TestWorkerExecutor,
     ) -> anyhow::Result<()> {
-        let agent_id_val1 = get_agent_id_schema_value(&component.id, caller_agent_id);
+        let agent_id_val1 = get_agent_id_schema_value(caller_worker_id);
 
         let result = executor
             .invoke_and_await_agent(component, caller_agent_id, "get_self_uri", data_value!())
@@ -3825,7 +4795,7 @@ async fn get_metadata_from_worker(
             }
         }
 
-        let agent_id_schema_val2 = get_agent_id_schema_value(&component.id, other_agent_id);
+        let agent_id_schema_val2 = get_agent_id_schema_value(other_worker_id);
 
         let params = crate::raw_params(vec![agent_id_schema_val2.clone()]);
 
@@ -3857,8 +4827,8 @@ async fn get_metadata_from_worker(
         Ok(())
     }
 
-    get_check(&component, &agent_id1, &agent_id2, &executor).await?;
-    get_check(&component, &agent_id2, &agent_id1, &executor).await?;
+    get_check(&component, &agent_id1, &worker_id1, &worker_id2, &executor).await?;
+    get_check(&component, &agent_id2, &worker_id2, &worker_id1, &executor).await?;
 
     executor.check_oplog_is_queryable(&worker_id1).await?;
     executor.check_oplog_is_queryable(&worker_id2).await?;
@@ -3874,6 +4844,9 @@ async fn invoking_with_same_idempotency_key_is_idempotent(
     _tracing: &Tracing,
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
+    use golem_common::model::oplog::PublicAgentInvocation;
+    use golem_common::model::{IdempotencyScope, OwnedInvocationId};
+
     let context = TestContext::new(last_unique_id);
     let executor = start(deps, &context).await?;
 
@@ -3882,10 +4855,20 @@ async fn invoking_with_same_idempotency_key_is_idempotent(
         .store()
         .await?;
 
-    let repo_id = agent_id!("Repository", "test-repo-2");
+    let repo_id = agent_key!("Repository", "test-repo-2");
     let worker_id = executor.start_agent(&component.id, repo_id.clone()).await?;
 
     let idempotency_key = IdempotencyKey::fresh();
+    let scope = executor.idempotency_scope().unwrap();
+    assert!(matches!(scope, IdempotencyScope::Pair { .. }));
+    let final_key = OwnedInvocationId::external(
+        worker_id.agent_id,
+        executor.get_worker_metadata(&worker_id).await?.fingerprint,
+        "add",
+        Some(scope),
+        Some(&idempotency_key),
+    )
+    .id();
     executor
         .invoke_and_await_agent_with_key(
             &component,
@@ -3905,6 +4888,28 @@ async fn invoking_with_same_idempotency_key_is_idempotent(
             data_value!("G1000", "Golem T-Shirt M"),
         )
         .await?;
+
+    let conflict = executor
+        .invoke_and_await_agent_with_key(
+            &component,
+            &repo_id,
+            &idempotency_key,
+            "add",
+            data_value!("G1000", "Changed description"),
+        )
+        .await
+        .expect_err("changed input must not reuse the accepted invocation");
+    assert!(
+        conflict.to_string().contains("IdempotencyConflict:"),
+        "{conflict}"
+    );
+    let starts = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?
+        .into_iter().filter(|entry| matches!(&entry.entry,
+            PublicOplogEntry::AgentInvocationStarted(parameters)
+                if matches!(&parameters.invocation, PublicAgentInvocation::AgentMethodInvocation(method)
+                    if method.invocation_id == final_key)
+        )).count();
+    assert_eq!(starts, 1);
 
     let contents = executor
         .invoke_and_await_agent(&component, &repo_id, "list", data_value!())
@@ -3931,6 +4936,64 @@ async fn invoking_with_same_idempotency_key_is_idempotent(
     Ok(())
 }
 
+/// One idempotency key names a different invocation for each operation and each caller scope.
+/// The scope is the caller's pair, not the kind of authority, so an agent authority of the same
+/// account shares the user's scope. A caller with no scope, such as the system, never
+/// deduplicates by its key.
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn idempotency_keys_are_scoped_by_operation_and_caller(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_counters)
+        .store()
+        .await?;
+    let counter_id = agent_key!("Counter", "idempotency-key-scopes");
+    executor
+        .start_agent(&component.id, counter_id.clone())
+        .await?;
+
+    let AuthCtx::User(user) = executor.auth_ctx() else {
+        bail!("the test executor authenticates as a user");
+    };
+    let mut other_user = user.clone();
+    other_user.account_id = AccountId::new();
+    let other_user = executor.as_caller(AuthCtx::User(other_user));
+    let same_account_agent = executor.as_caller(AuthCtx::agent_with_effective_surface(
+        user.account_id,
+        user.account_email.clone(),
+        user.effective_surface.clone(),
+    ));
+    let system = executor.as_caller(AuthCtx::System);
+
+    let key = IdempotencyKey::fresh();
+    let steps = [
+        (&executor, "increment", data_value!(), 1),
+        (&executor, "increment", data_value!(), 1),
+        (&executor, "sleep_and_increment", data_value!(0u32), 2),
+        (&other_user, "increment", data_value!(), 3),
+        (&same_account_agent, "increment", data_value!(), 1),
+        (&system, "increment", data_value!(), 4),
+        (&system, "increment", data_value!(), 5),
+        (&executor, "increment", data_value!(), 1),
+    ];
+    for (step, (caller, method, input, expected)) in steps.into_iter().enumerate() {
+        let result = caller
+            .invoke_and_await_agent_with_key(&component, &counter_id, &key, method, input)
+            .await?
+            .into_typed::<u32>()?;
+        assert_eq!(result, expected, "step {step}: {method}");
+    }
+    Ok(())
+}
+
 #[test]
 #[tracing::instrument]
 #[timeout("4m")]
@@ -3940,6 +5003,9 @@ async fn invoking_with_same_idempotency_key_is_idempotent_after_restart(
     _tracing: &Tracing,
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
+    use golem_common::model::oplog::PublicAgentInvocation;
+    use golem_common::model::{IdempotencyScope, OwnedInvocationId};
+
     let context = TestContext::new(last_unique_id);
     let overrides = TestExecutorOverrides {
         configure: Some(Arc::new(|config| {
@@ -3957,7 +5023,7 @@ async fn invoking_with_same_idempotency_key_is_idempotent_after_restart(
         .store()
         .await?;
 
-    let counter_id = agent_id!("Counter", "idempotency-index-after-restart");
+    let counter_id = agent_key!("Counter", "idempotency-index-after-restart");
     let worker_id = executor
         .start_agent(&component.id, counter_id.clone())
         .await?;
@@ -3981,15 +5047,20 @@ async fn invoking_with_same_idempotency_key_is_idempotent_after_restart(
 
     drop(executor);
     let executor = start_with_overrides(deps, &context, overrides).await?;
-    assert_eq!(
-        executor
-            .start_agent(&component.id, counter_id.clone())
-            .await?,
-        worker_id
-    );
+    executor.resume(&worker_id, false).await?;
 
     let oldest_key = oldest_key.unwrap();
-    let read_exact_before = executor.oplog_service_call_count(&worker_id, "read_exact");
+    let scope = executor.idempotency_scope().unwrap();
+    assert!(matches!(scope, IdempotencyScope::Pair { .. }));
+    let final_key = OwnedInvocationId::external(
+        worker_id.agent_id,
+        executor.get_worker_metadata(&worker_id).await?.fingerprint,
+        "increment",
+        Some(scope),
+        Some(&oldest_key),
+    )
+    .id();
+    let read_exact_before = executor.oplog_service_call_count(&worker_id.agent_id, "read_exact");
     let duplicate_result = executor
         .invoke_and_await_agent_with_key(
             &component,
@@ -4001,10 +5072,9 @@ async fn invoking_with_same_idempotency_key_is_idempotent_after_restart(
         .await?
         .into_typed::<u32>()?;
     assert_eq!(duplicate_result, 1);
-    assert_eq!(
-        executor.oplog_service_call_count(&worker_id, "read_exact"),
-        read_exact_before,
-        "an evicted idempotency result must resolve from the hot physical index without scanning the oplog"
+    assert!(
+        executor.oplog_service_call_count(&worker_id.agent_id, "read_exact") > read_exact_before,
+        "the terminal index must lead back to the accepted request for conflict detection"
     );
 
     let next_key = IdempotencyKey::fresh();
@@ -4019,6 +5089,59 @@ async fn invoking_with_same_idempotency_key_is_idempotent_after_restart(
         .await?
         .into_typed::<u32>()?;
     assert_eq!(next_result, 33);
+    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    let starts = oplog
+        .iter().filter(|entry| matches!(&entry.entry,
+            PublicOplogEntry::AgentInvocationStarted(parameters)
+                if matches!(&parameters.invocation, PublicAgentInvocation::AgentMethodInvocation(method)
+                    if method.invocation_id == final_key)
+        )).count();
+    assert_eq!(starts, 1);
+
+    // Every terminal names the invocation that started before it, across the restart.
+    let mut started_invocation_id = None;
+    let mut started = 0;
+    let mut finished = 0;
+    for entry in &oplog {
+        match &entry.entry {
+            PublicOplogEntry::AgentInvocationStarted(parameters) => {
+                started_invocation_id = match &parameters.invocation {
+                    PublicAgentInvocation::AgentInitialization(init) => Some(init.invocation_id),
+                    PublicAgentInvocation::AgentMethodInvocation(method) => {
+                        Some(method.invocation_id)
+                    }
+                    PublicAgentInvocation::ExternalTool(tool) => Some(tool.invocation_id),
+                    PublicAgentInvocation::ProcessOplogEntries(process) => {
+                        Some(process.invocation_id)
+                    }
+                    PublicAgentInvocation::SaveSnapshot(_)
+                    | PublicAgentInvocation::LoadSnapshot(_)
+                    | PublicAgentInvocation::ManualUpdate(_) => None,
+                };
+                if started_invocation_id.is_some() {
+                    started += 1;
+                }
+            }
+            PublicOplogEntry::AgentInvocationFinished(parameters) => {
+                if let Some(started_invocation_id) = &started_invocation_id {
+                    assert_eq!(
+                        &parameters.invocation_id, started_invocation_id,
+                        "AgentInvocationFinished at {} names another invocation",
+                        entry.oplog_index
+                    );
+                    finished += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        finished, started,
+        "every started invocation must finish exactly once"
+    );
+    assert!(oplog.iter().any(|entry| matches!(&entry.entry,
+        PublicOplogEntry::AgentInvocationFinished(parameters)
+            if parameters.invocation_id == final_key)));
 
     executor.check_oplog_is_queryable(&worker_id).await?;
     Ok(())
@@ -4041,8 +5164,11 @@ async fn component_env_variables(
         .store()
         .await?;
 
-    let agent_id = agent_id!("Environment", "component-env-variables-1");
-    let worker_name = agent_id.to_string();
+    let agent_id = agent_key!("Environment", "component-env-variables-1");
+    let agent_key = agent_id.to_string();
+    let worker_agent_id = crate::agent::keyed_agent_id(component.environment_id, &agent_id)
+        .agent_id
+        .to_string();
 
     let env = executor
         .invoke_and_await_agent(&component, &agent_id, "get_environment", data_value!())
@@ -4064,19 +5190,13 @@ async fn component_env_variables(
                     SchemaValue::Tuple {
                         elements: vec![
                             SchemaValue::String("GOLEM_AGENT_ID".to_string()),
-                            SchemaValue::String(worker_name.clone()),
+                            SchemaValue::String(worker_agent_id),
                         ],
                     },
                     SchemaValue::Tuple {
                         elements: vec![
-                            SchemaValue::String("GOLEM_WORKER_NAME".to_string()),
-                            SchemaValue::String(worker_name),
-                        ],
-                    },
-                    SchemaValue::Tuple {
-                        elements: vec![
-                            SchemaValue::String("GOLEM_COMPONENT_ID".to_string()),
-                            SchemaValue::String(format!("{}", component.id)),
+                            SchemaValue::String("GOLEM_AGENT_KEY".to_string()),
+                            SchemaValue::String(agent_key),
                         ],
                     },
                     SchemaValue::Tuple {
@@ -4099,6 +5219,78 @@ async fn component_env_variables(
     Ok(())
 }
 
+/// The agent-type env and the create env cannot set the variables that Golem sets, but
+/// `GOLEM_WORKER_NAME` and `GOLEM_COMPONENT_ID` are ordinary variables.
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn an_env_cannot_override_the_variables_that_golem_sets(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+
+    let component = executor
+        .component_dep(&context.default_environment_id, host_api_tests)
+        .with_env(
+            "Environment",
+            vec![
+                ("GOLEM_WORKER_NAME".to_string(), "from-type-env".to_string()),
+                ("GOLEM_AGENT_ID".to_string(), "forged".to_string()),
+                ("GOLEM_AGENT_TYPE".to_string(), "forged".to_string()),
+            ],
+        )
+        .store()
+        .await?;
+
+    let key = agent_key!("Environment", "env-cannot-override-golem-variables");
+    let agent_id = executor
+        .start_agent_with(
+            &component.id,
+            key.clone(),
+            HashMap::from([
+                (
+                    "GOLEM_COMPONENT_ID".to_string(),
+                    "from-create-env".to_string(),
+                ),
+                ("GOLEM_AGENT_KEY".to_string(), "forged".to_string()),
+                ("GOLEM_COMPONENT_REVISION".to_string(), "forged".to_string()),
+            ]),
+            Vec::<AgentConfigEntryDto>::new(),
+        )
+        .await?;
+    assert_eq!(
+        agent_id,
+        crate::agent::keyed_agent_id(component.environment_id, &key)
+    );
+
+    let mut env = executor
+        .invoke_and_await_agent(&component, &key, "get_environment", data_value!())
+        .await?
+        .into_typed::<Result<Vec<(String, String)>, String>>()?
+        .map_err(anyhow::Error::msg)?;
+    env.sort();
+
+    assert_eq!(
+        env,
+        vec![
+            ("GOLEM_AGENT_ID".to_string(), agent_id.agent_id.to_string()),
+            ("GOLEM_AGENT_KEY".to_string(), key.to_string()),
+            ("GOLEM_AGENT_TYPE".to_string(), "Environment".to_string()),
+            (
+                "GOLEM_COMPONENT_ID".to_string(),
+                "from-create-env".to_string()
+            ),
+            ("GOLEM_COMPONENT_REVISION".to_string(), "0".to_string()),
+            ("GOLEM_WORKER_NAME".to_string(), "from-type-env".to_string()),
+        ]
+    );
+
+    Ok(())
+}
+
 #[test]
 #[tracing::instrument]
 #[timeout("4m")]
@@ -4116,7 +5308,7 @@ async fn component_env_variables_update(
         .store()
         .await?;
 
-    let agent_id = agent_id!("Environment", "component-env-variables-1");
+    let agent_id = agent_key!("Environment", "component-env-variables-1");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
@@ -4161,11 +5353,13 @@ async fn component_env_variables_update(
     // that initialization restores its recorded values, even after a component update.
     assert_eq!(env.get("FOO"), Some(&"bar".to_string()));
     assert_eq!(env.get("BAR"), None);
-    let worker_name = agent_id.to_string();
-    assert_eq!(env.get("GOLEM_AGENT_ID"), Some(&worker_name));
+    assert_eq!(
+        env.get("GOLEM_AGENT_ID"),
+        Some(&worker_id.agent_id.to_string())
+    );
 
-    let fresh_agent = agent_id!("Environment", "component-env-variables-2");
-    executor
+    let fresh_agent = agent_key!("Environment", "component-env-variables-2");
+    let fresh_agent_id = executor
         .start_agent(&updated_component.id, fresh_agent.clone())
         .await?;
     let fresh_env = executor
@@ -4183,6 +5377,10 @@ async fn component_env_variables_update(
     assert_eq!(fresh_env.get("BAR"), Some(&"baz".to_string()));
     assert_eq!(
         fresh_env.get("GOLEM_AGENT_ID"),
+        Some(&fresh_agent_id.agent_id.to_string())
+    );
+    assert_eq!(
+        fresh_env.get("GOLEM_AGENT_KEY"),
         Some(&fresh_agent.to_string())
     );
 
@@ -4206,7 +5404,7 @@ async fn component_env_and_worker_env_priority(
         .store()
         .await?;
 
-    let agent_id = agent_id!("Environment", "component-env-variables-1");
+    let agent_id = agent_key!("Environment", "component-env-variables-1");
     let worker_env = HashMap::from_iter(vec![("FOO".to_string(), "baz".to_string())]);
 
     let worker_id = executor
@@ -4240,7 +5438,7 @@ async fn delete_worker(
         .store()
         .await?;
 
-    let counter_id = agent_id!("Counter", "delete-worker-1");
+    let counter_id = agent_key!("Counter", "delete-worker-1");
     let worker_id = executor
         .start_agent(&component.id, counter_id.clone())
         .await?;
@@ -4253,10 +5451,11 @@ async fn delete_worker(
 
     let (cursor1, values1) = executor
         .get_workers_metadata(
-            &worker_id.component_id,
-            Some(AgentFilter::new_name(
+            &worker_id.environment_id,
+            &counter_id.agent_type,
+            Some(AgentFilter::new_key(
                 StringFilterComparator::Equal,
-                worker_id.agent_id.clone(),
+                counter_id.to_string(),
             )),
             ScanCursor::default(),
             10,
@@ -4272,6 +5471,59 @@ async fn delete_worker(
     assert!(cursor1.is_none());
     assert!(metadata1.is_ok());
     assert!(metadata2.is_err());
+    Ok(())
+}
+
+/// A delete that arrives while the agent is still initializing waits for the initialization to
+/// publish a runtime, then claims and deletes that runtime once.
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn delete_during_initialization_deletes_the_initialized_agent(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_counters)
+        .store()
+        .await?;
+    let counter_id = agent_key!("Counter", "delete-during-initialization");
+    let worker_id = crate::agent::keyed_agent_id(component.environment_id, &counter_id);
+    let hook = Arc::new(DeletionStageHook::new(
+        OwnedAgentId::new(context.default_environment_id, &worker_id.agent_id),
+        None,
+        None,
+    ));
+    executor.set_worker_deletion_hook(hook.clone());
+    let mut gate = executor
+        .gate_next_agent_initialization_enqueue(&worker_id.agent_id)
+        .await;
+
+    let starting_executor = executor.clone();
+    let component_id = component.id;
+    let starting = tokio::spawn(async move {
+        starting_executor
+            .start_agent(&component_id, counter_id)
+            .await
+    });
+    gate.entered().await;
+    let deleting_executor = executor.clone();
+    let deleting_worker_id = worker_id.clone();
+    let deleting =
+        tokio::spawn(async move { deleting_executor.delete_worker(&deleting_worker_id).await });
+    drop(gate);
+
+    // The start may also observe the deletion that follows its initialization.
+    if let Err(error) = starting.await? {
+        assert!(error.to_string().contains("being deleted"), "{error}");
+    }
+    deleting.await??;
+    assert_eq!(hook.claims(), (1, 1));
+    assert!(executor.get_worker_metadata(&worker_id).await.is_err());
     Ok(())
 }
 
@@ -4292,13 +5544,15 @@ async fn delete_nonexistent_worker(
         .store()
         .await?;
 
-    let counter_id = agent_id!("Counter", "delete-nonexistent-1");
-    let worker_id = AgentId {
-        component_id: component.id,
-        agent_id: counter_id.to_string(),
-    };
+    let counter_id = agent_key!("Counter", "delete-nonexistent-1");
+    let worker_id = crate::agent::keyed_agent_id(component.environment_id, &counter_id);
 
-    let result = executor.delete_worker(&worker_id).await;
+    let result = executor
+        .delete_worker_with_fingerprint(
+            &worker_id,
+            golem_common::model::AgentFingerprint(uuid::Uuid::new_v4()),
+        )
+        .await;
 
     let err = result.expect_err("Deleting a non-existent worker should fail");
     let err_msg = format!("{err:?}");
@@ -4306,22 +5560,31 @@ async fn delete_nonexistent_worker(
         err_msg.contains("AgentNotFound"),
         "Expected AgentNotFound error, got: {err_msg}"
     );
-    let owned_agent_id = OwnedAgentId::new(context.default_environment_id, &worker_id);
+    let owned_agent_id = OwnedAgentId::new(context.default_environment_id, &worker_id.agent_id);
     assert!(!executor.worker_is_cached(&owned_agent_id).await);
-    assert!(executor.get_worker_metadata(&worker_id).await.is_err());
-    assert_eq!(executor.oplog_service_call_count(&worker_id, "create"), 0);
+    assert!(executor.get_worker_metadata(&owned_agent_id).await.is_err());
     assert_eq!(
-        executor.oplog_service_call_count(&worker_id, "create_fresh"),
+        executor.oplog_service_call_count(&worker_id.agent_id, "create"),
         0
     );
-    assert_eq!(executor.oplog_service_call_count(&worker_id, "open"), 0);
     assert_eq!(
-        executor.oplog_service_call_count(&worker_id, "get_last_index"),
+        executor.oplog_service_call_count(&worker_id.agent_id, "create_fresh"),
         0
     );
-    assert_eq!(executor.oplog_service_call_count(&worker_id, "commit"), 0);
     assert_eq!(
-        executor.oplog_service_call_count(&worker_id, "read_exact"),
+        executor.oplog_service_call_count(&worker_id.agent_id, "open"),
+        0
+    );
+    assert_eq!(
+        executor.oplog_service_call_count(&worker_id.agent_id, "get_last_index"),
+        0
+    );
+    assert_eq!(
+        executor.oplog_service_call_count(&worker_id.agent_id, "commit"),
+        0
+    );
+    assert_eq!(
+        executor.oplog_service_call_count(&worker_id.agent_id, "read_exact"),
         0
     );
     Ok(())
@@ -4342,28 +5605,20 @@ async fn fork_missing_source_does_not_construct_either_worker(
         .component_dep(&context.default_environment_id, agent_counters)
         .store()
         .await?;
-    let source = AgentId {
-        component_id: component.id,
-        agent_id: agent_id!("Counter", "missing-fork-source").to_string(),
-    };
-    let target = AgentId {
-        component_id: component.id,
-        agent_id: agent_id!("Counter", "missing-fork-target").to_string(),
-    };
-    let error = executor
-        .fork_worker(&source, &target.agent_id, OplogIndex::from_u64(2))
+    let source = crate::agent::keyed_agent_id(
+        component.environment_id,
+        &agent_key!("Counter", "missing-fork-source"),
+    );
+    let target = crate::fork::fresh_fork_target(&source);
+    let error = crate::fork::fork_worker_to(&executor, &source, &target, OplogIndex::from_u64(2))
         .await
         .expect_err("fork must not create a missing source");
     assert!(format!("{error:?}").contains("AgentNotFound"));
     for agent in [&source, &target] {
-        assert!(
-            !executor
-                .worker_is_cached(&OwnedAgentId::new(context.default_environment_id, agent))
-                .await
-        );
+        assert!(!executor.worker_is_cached(agent).await);
         assert!(executor.get_worker_metadata(agent).await.is_err());
         for api in ["create", "create_fresh", "open", "commit"] {
-            assert_eq!(executor.oplog_service_call_count(agent, api), 0);
+            assert_eq!(executor.oplog_service_call_count(&agent.agent_id, api), 0);
         }
     }
     Ok(())
@@ -4404,43 +5659,44 @@ async fn fork_source_lifecycle_blocks_deletion_until_history_copy_finishes(
     )
     .await?;
     let client = executor.client.clone();
-    let environment_id = context.default_environment_id;
-    *local_resume.lock().unwrap() = Some(Arc::new(move |agent_id, force, auth_ctx| {
-        let mut client = client.clone();
-        Box::pin(async move {
-            use golem_api_grpc::proto::golem::workerexecutor::v1::{
-                ResumeWorkerRequest, resume_worker_response,
-            };
-            let response = client
-                .resume_worker(ResumeWorkerRequest {
-                    agent_id: Some(agent_id.into()),
-                    force: Some(force),
-                    environment_id: Some(environment_id.into()),
-                    auth_ctx: Some(auth_ctx.into()),
-                    principal: None,
-                })
-                .await?
-                .into_inner();
-            match response.result {
-                Some(resume_worker_response::Result::Success(_)) => Ok(()),
-                Some(resume_worker_response::Result::Failure(error)) => {
-                    Err(WorkerProxyError::InternalError(
-                        WorkerExecutorError::try_from(error).map_err(|error| {
-                            WorkerProxyError::InternalError(WorkerExecutorError::unknown(error))
-                        })?,
-                    ))
+    *local_resume.lock().unwrap() =
+        Some(Arc::new(move |agent_id: OwnedAgentId, force, auth_ctx| {
+            let mut client = client.clone();
+            Box::pin(async move {
+                use golem_api_grpc::proto::golem::workerexecutor::v1::{
+                    ResumeWorkerRequest, resume_worker_response,
+                };
+                let response = client
+                    .resume_worker(ResumeWorkerRequest {
+                        agent_id: Some(agent_id.agent_id.into()),
+                        force: Some(force),
+                        environment_id: Some(agent_id.environment_id.into()),
+                        auth_ctx: Some(auth_ctx.into()),
+                        caller: Some(callers::anonymous().into()),
+                        expected_fingerprint: None,
+                    })
+                    .await?
+                    .into_inner();
+                match response.result {
+                    Some(resume_worker_response::Result::Success(_)) => Ok(()),
+                    Some(resume_worker_response::Result::Failure(error)) => {
+                        Err(WorkerProxyError::InternalError(
+                            WorkerExecutorError::try_from(error).map_err(|error| {
+                                WorkerProxyError::InternalError(WorkerExecutorError::unknown(error))
+                            })?,
+                        ))
+                    }
+                    None => Err(WorkerProxyError::InternalError(
+                        WorkerExecutorError::unknown("local resume returned no result"),
+                    )),
                 }
-                None => Err(WorkerProxyError::InternalError(
-                    WorkerExecutorError::unknown("local resume returned no result"),
-                )),
-            }
-        })
-    }));
+            })
+        }));
     let component = executor
         .component_dep(&context.default_environment_id, agent_counters)
         .store()
         .await?;
-    let source_name = agent_id!("Counter", "fork-source-locked");
+    let source_name = agent_key!("Counter", "fork-source-locked");
     let source = executor
         .start_agent(&component.id, source_name.clone())
         .await?;
@@ -4453,22 +5709,19 @@ async fn fork_source_lifecycle_blocks_deletion_until_history_copy_finishes(
             expected
         );
     }
-    let owned = OwnedAgentId::new(context.default_environment_id, &source);
+    let owned = source.clone();
     let worker = executor.active_agent(&owned).await.unwrap().primary();
     let cut = worker.oplog().current_oplog_index().await;
-    let target_name = agent_id!("Counter", "fork-target-locked");
-    let target = AgentId {
-        component_id: component.id,
-        agent_id: target_name.to_string(),
-    };
+    let target = crate::fork::fresh_fork_target(&source);
     let service = worker.oplog_service();
-    let target_guard = service.lock_lifecycle(&target).await;
-    let (copy_entered, release_copy) = executor.gate_next_oplog_read(&source, OplogIndex::INITIAL);
+    let target_guard = service.lock_lifecycle(&target.agent_id).await;
+    let (copy_entered, release_copy) =
+        executor.gate_next_oplog_read(&source.agent_id, OplogIndex::INITIAL);
     let fork = tokio::spawn({
         let executor = executor.clone();
         let source = source.clone();
         let target = target.clone();
-        async move { executor.fork_worker(&source, &target.agent_id, cut).await }
+        async move { crate::fork::fork_worker_to(&executor, &source, &target, cut).await }
     });
     tokio::time::timeout(Duration::from_secs(10), copy_entered).await??;
     let hook = Arc::new(DeletionStageHook::new(
@@ -4498,10 +5751,16 @@ async fn fork_source_lifecycle_blocks_deletion_until_history_copy_finishes(
     fork.await??;
     assert!(executor.get_worker_metadata(&source).await.is_err());
     assert_eq!(
-        executor
-            .invoke_and_await_agent(&component, &target_name, "increment", data_value!())
-            .await?
-            .into_typed::<u32>()?,
+        crate::agent::invoke_and_await_agent_by_id(
+            &executor,
+            &component,
+            &target,
+            None,
+            "increment",
+            data_value!()
+        )
+        .await?
+        .into_typed::<u32>()?,
         3
     );
     Ok(())
@@ -4516,7 +5775,6 @@ async fn deletion_joins_removed_shell_status_actor_before_storage_removal(
     _tracing: &Tracing,
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use golem_common::model::AgentInvocationPayload;
     use golem_common::model::invocation_context::TraceId;
     use golem_common::model::oplog::{OplogEntry, OplogPayload};
     use golem_worker_executor::services::{HasOplog, UsesAllDeps};
@@ -4547,12 +5805,12 @@ async fn deletion_joins_removed_shell_status_actor_before_storage_removal(
             .component_dep(&context.default_environment_id, agent_counters)
             .store()
             .await?;
-        let agent = agent_id!("Counter", "removed-shell-status");
+        let agent = agent_key!("Counter", "removed-shell-status");
         let worker_id = executor.start_agent(&component.id, agent.clone()).await?;
         executor
             .invoke_and_await_agent(&component, &agent, "increment", data_value!())
             .await?;
-        let owned = OwnedAgentId::new(context.default_environment_id, &worker_id);
+        let owned = worker_id.clone();
         let old = executor.active_agent(&owned).await.unwrap().primary();
         let all = old.all().clone();
         let old_oplog = old.oplog();
@@ -4577,8 +5835,11 @@ async fn deletion_joins_removed_shell_status_actor_before_storage_removal(
             async move {
                 old.add_and_commit_oplog(OplogEntry::pending_agent_invocation(
                     None,
-                    IdempotencyKey::fresh(),
-                    OplogPayload::Inline(Box::new(AgentInvocationPayload::SaveSnapshot)),
+                    golem_common::model::InvocationId(uuid::Uuid::new_v4()),
+                    Box::new(InvocationRequestOperation::SaveSnapshot),
+                    OplogPayload::Inline(Box::new(StoredAgentInvocationPayload::SaveSnapshot {
+                        caller: callers::anonymous(),
+                    })),
                     TraceId::generate(),
                     Vec::new(),
                     Vec::new(),
@@ -4596,7 +5857,7 @@ async fn deletion_joins_removed_shell_status_actor_before_storage_removal(
             None,
             None,
             &InvocationContextStack::fresh(),
-            Principal::anonymous(),
+            callers::anonymous(),
         )
         .await?;
         assert!(!Arc::ptr_eq(&old, &new));
@@ -4680,11 +5941,12 @@ async fn concurrent_deletes_share_worker_owned_completion(
         .component_dep(&context.default_environment_id, agent_counters)
         .store()
         .await?;
-    let agent_id = agent_id!("Counter", "concurrent-delete-completion");
+    let agent_id = agent_key!("Counter", "concurrent-delete-completion");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
-    let owned_agent_id = OwnedAgentId::new(context.default_environment_id, &worker_id);
+    let fingerprint = executor.get_worker_metadata(&worker_id).await?.fingerprint;
+    let owned_agent_id = worker_id.clone();
     let hook = Arc::new(DeletionStageHook::new(
         owned_agent_id.clone(),
         Some(WorkerDeletionStage::CacheRemoved),
@@ -4696,7 +5958,7 @@ async fn concurrent_deletes_share_worker_owned_completion(
     let initiating_worker_id = worker_id.clone();
     let initiator = tokio::spawn(async move {
         initiating_executor
-            .delete_worker(&initiating_worker_id)
+            .delete_worker_with_fingerprint(&initiating_worker_id, fingerprint)
             .await
     });
     hook.wait_until_gated().await;
@@ -4708,11 +5970,18 @@ async fn concurrent_deletes_share_worker_owned_completion(
 
     let first_executor = executor.clone();
     let first_worker_id = worker_id.clone();
-    let first = tokio::spawn(async move { first_executor.delete_worker(&first_worker_id).await });
+    let first = tokio::spawn(async move {
+        first_executor
+            .delete_worker_with_fingerprint(&first_worker_id, fingerprint)
+            .await
+    });
     let second_executor = executor.clone();
     let second_worker_id = worker_id.clone();
-    let second =
-        tokio::spawn(async move { second_executor.delete_worker(&second_worker_id).await });
+    let second = tokio::spawn(async move {
+        second_executor
+            .delete_worker_with_fingerprint(&second_worker_id, fingerprint)
+            .await
+    });
     hook.wait_for_claims(3).await;
     assert_eq!(hook.claims(), (3, 1));
     assert!(!first.is_finished());
@@ -4752,14 +6021,14 @@ async fn delete_reacquires_the_same_generation_retired_before_claim(
         .component_dep(&context.default_environment_id, agent_counters)
         .store()
         .await?;
-    let agent_id = agent_id!(
+    let agent_id = agent_key!(
         "InstantiationGrowthCounter",
         "delete-reacquires-retired-generation"
     );
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
-    let owned_agent_id = OwnedAgentId::new(context.default_environment_id, &worker_id);
+    let owned_agent_id = worker_id.clone();
     executor
         .invoke_agent(
             &component,
@@ -4812,12 +6081,12 @@ async fn stale_delete_does_not_follow_its_agent_id_to_a_replacement_generation(
         .component_dep(&context.default_environment_id, agent_counters)
         .store()
         .await?;
-    let counter_id = agent_id!("Counter", "stale-delete-replacement");
+    let counter_id = agent_key!("Counter", "stale-delete-replacement");
     let worker_id = executor
         .start_agent(&component.id, counter_id.clone())
         .await?;
     let original = executor.get_worker_metadata(&worker_id).await?;
-    let owned_agent_id = OwnedAgentId::new(context.default_environment_id, &worker_id);
+    let owned_agent_id = worker_id.clone();
     let hook = Arc::new(BeforeDeletionClaimHook::new(owned_agent_id));
     executor.set_worker_deletion_hook(hook.clone());
 
@@ -4828,14 +6097,7 @@ async fn stale_delete_does_not_follow_its_agent_id_to_a_replacement_generation(
     hook.wait_until_gated().await;
 
     executor.delete_worker(&worker_id).await?;
-    assert!(
-        !executor
-            .worker_is_cached(&OwnedAgentId::new(
-                context.default_environment_id,
-                &worker_id,
-            ))
-            .await
-    );
+    assert!(!executor.worker_is_cached(&worker_id.clone()).await);
     assert!(executor.get_worker_metadata(&worker_id).await.is_err());
     executor
         .start_agent(&component.id, counter_id.clone())
@@ -4845,6 +6107,31 @@ async fn stale_delete_does_not_follow_its_agent_id_to_a_replacement_generation(
 
     hook.release();
     stale_delete.await??;
+
+    // A dispatch admitted by the service before replacement, or retried after a lost delete
+    // reply, must keep the original fingerprint rather than capture the replacement's.
+    let stale_request = golem_api_grpc::proto::golem::workerexecutor::v1::DeleteWorkerRequest {
+        agent_id: Some(worker_id.agent_id.into()),
+        environment_id: Some(worker_id.environment_id.into()),
+        auth_ctx: Some(AuthCtx::System.into()),
+        caller: Some(callers::anonymous().into()),
+        expected_fingerprint: Some(original.fingerprint.0.into()),
+    };
+    for _ in 0..2 {
+        let response = executor
+            .client
+            .clone()
+            .delete_worker(stale_request.clone())
+            .await?
+            .into_inner();
+        let Some(golem_api_grpc::proto::golem::workerexecutor::v1::delete_worker_response::Result::Failure(error)) = response.result else {
+            bail!("a stale deletion did not refuse the replacement");
+        };
+        assert!(matches!(
+            WorkerExecutorError::try_from(error).map_err(anyhow::Error::msg)?,
+            WorkerExecutorError::AgentNotFound { .. }
+        ));
+    }
 
     let after_stale_delete = executor.get_worker_metadata(&worker_id).await?;
     assert_eq!(after_stale_delete.fingerprint, replacement.fingerprint);
@@ -4870,11 +6157,11 @@ async fn failed_delete_is_shared_and_one_retry_resumes_completed_stages(
         .component_dep(&context.default_environment_id, agent_counters)
         .store()
         .await?;
-    let agent_id = agent_id!("Counter", "retry-delete-completion");
+    let agent_id = agent_key!("Counter", "retry-delete-completion");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
-    let owned_agent_id = OwnedAgentId::new(context.default_environment_id, &worker_id);
+    let owned_agent_id = worker_id.clone();
     let hook = Arc::new(DeletionStageHook::new(
         owned_agent_id.clone(),
         Some(WorkerDeletionStage::ExecutionFenced),
@@ -4966,12 +6253,12 @@ async fn deletion_retry_joins_timed_out_cleanup_before_removing_storage(
         .component_dep(&context.default_environment_id, agent_counters)
         .store()
         .await?;
-    let agent = agent_id!("Counter", "delete-cleanup-timeout");
+    let agent = agent_key!("Counter", "delete-cleanup-timeout");
     let worker_id = executor.start_agent(&component.id, agent.clone()).await?;
     executor
         .invoke_and_await_agent(&component, &agent, "increment", data_value!())
         .await?;
-    let owned = OwnedAgentId::new(context.default_environment_id, &worker_id);
+    let owned = worker_id.clone();
     assert!(executor.worker_is_loaded(&owned).await);
     let mut hook = DeletionStageHook::new(owned.clone(), None, None);
     hook.cleanup_gate = true;
@@ -5033,84 +6320,6 @@ async fn deletion_retry_joins_timed_out_cleanup_before_removing_storage(
     Ok(())
 }
 
-#[cfg(unix)]
-#[test]
-#[tracing::instrument]
-#[timeout("4m")]
-async fn deletion_retry_preserves_actual_filesystem_failure_until_verified_cleanup(
-    last_unique_id: &LastUniqueId,
-    deps: &WorkerExecutorTestDependencies,
-    _tracing: &Tracing,
-    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
-) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let root = tempfile::tempdir()?;
-    let root_path = root.path().to_path_buf();
-    let executor = start_with_overrides(
-        deps,
-        &context,
-        TestExecutorOverrides {
-            configure: Some(Arc::new(move |config| {
-                config.suspend.suspend_after = Duration::from_secs(3600);
-                config.filesystem_storage.mode = FilesystemStorageMode::Directory {
-                    root: root_path.clone().into(),
-                };
-                config.filesystem_storage.cleanup_retry.max_attempts = 1;
-            })),
-            ..TestExecutorOverrides::default()
-        },
-    )
-    .await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_counters)
-        .store()
-        .await?;
-    let agent = agent_id!("Counter", "delete-native-cleanup-failure");
-    let worker_id = executor.start_agent(&component.id, agent.clone()).await?;
-    executor
-        .invoke_and_await_agent(&component, &agent, "increment", data_value!())
-        .await?;
-    let owned = OwnedAgentId::new(context.default_environment_id, &worker_id);
-    let mut hook = DeletionStageHook::new(owned.clone(), None, None);
-    hook.cleanup_gate = true;
-    let hook = Arc::new(hook);
-    executor.set_worker_deletion_hook(hook.clone());
-    let first_executor = executor.clone();
-    let first_id = worker_id.clone();
-    let first = tokio::spawn(async move { first_executor.delete_worker(&first_id).await });
-    hook.cleanup_entered.acquire().await?.forget();
-    let component_path = root
-        .path()
-        .join(context.default_environment_id.to_string())
-        .join(component.id.to_string());
-    let moved = component_path.with_extension("moved");
-    std::fs::rename(&component_path, &moved)?;
-    std::fs::write(&component_path, b"block directory traversal")?;
-    hook.cleanup_release.add_permits(1);
-    let first_error = first.await?.unwrap_err().to_string();
-    assert!(first_error.contains("Not a directory"), "{first_error}");
-    let retry_error = executor
-        .delete_worker(&worker_id)
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(retry_error.contains("Not a directory"), "{retry_error}");
-    assert!(executor.worker_is_cached(&owned).await);
-    executor.get_worker_metadata(&worker_id).await?;
-    assert_eq!(hook.calls(WorkerDeletionStage::DurableStateRemoved), 0);
-
-    std::fs::remove_file(&component_path)?;
-    std::fs::rename(&moved, &component_path)?;
-    executor.delete_worker(&worker_id).await?;
-    assert_eq!(hook.calls(WorkerDeletionStage::ExecutionFenced), 1);
-    assert_eq!(hook.calls(WorkerDeletionStage::BarriersClosed), 1);
-    assert_eq!(hook.calls(WorkerDeletionStage::RuntimeStopped), 3);
-    assert_eq!(hook.calls(WorkerDeletionStage::DurableStateRemoved), 1);
-    assert!(!executor.worker_is_cached(&owned).await);
-    assert!(executor.get_worker_metadata(&worker_id).await.is_err());
-    Ok(())
-}
-
 #[test]
 #[tracing::instrument]
 #[timeout("4m")]
@@ -5126,7 +6335,7 @@ async fn cold_existing_only_acquisition_preserves_persisted_identity_without_sta
         .component_dep(&context.default_environment_id, agent_counters)
         .store()
         .await?;
-    let agent_id = agent_id!("InstantiationGrowthCounter", "cold-existing-only");
+    let agent_id = agent_key!("InstantiationGrowthCounter", "cold-existing-only");
     let worker_id = executor
         .start_agent_with(
             &component.id,
@@ -5135,7 +6344,7 @@ async fn cold_existing_only_acquisition_preserves_persisted_identity_without_sta
             Vec::new(),
         )
         .await?;
-    let owned_agent_id = OwnedAgentId::new(context.default_environment_id, &worker_id);
+    let owned_agent_id = worker_id.clone();
     let (mut rx, abort_capture) = executor.capture_output_with_termination(&worker_id).await?;
 
     executor
@@ -5207,13 +6416,10 @@ async fn existing_only_hydration_repairs_initialization_after_create_only_crash(
         .component_dep(&context.default_environment_id, agent_counters)
         .store()
         .await?;
-    let counter_id = agent_id!("Counter", "existing-only-initialization-repair");
-    let worker_id = AgentId {
-        component_id: component.id,
-        agent_id: counter_id.to_string(),
-    };
+    let counter_id = agent_key!("Counter", "existing-only-initialization-repair");
+    let worker_id = crate::agent::keyed_agent_id(component.environment_id, &counter_id);
     let mut gate = executor
-        .gate_next_agent_initialization_enqueue(&worker_id)
+        .gate_next_agent_initialization_enqueue(&worker_id.agent_id)
         .await;
 
     let starting_executor = executor.clone();
@@ -5282,7 +6488,7 @@ async fn scheduled_timer_completion_resumes_its_existing_incarnation(
         .component_dep(&context.default_environment_id, agent_counters)
         .store()
         .await?;
-    let counter_id = agent_id!("Counter", "scheduled-timer");
+    let counter_id = agent_key!("Counter", "scheduled-timer");
     let worker_id = executor
         .start_agent(&component.id, counter_id.clone())
         .await?;
@@ -5310,7 +6516,7 @@ async fn scheduled_timer_completion_resumes_its_existing_incarnation(
     executor
         .wait_for_status(&worker_id, AgentStatus::Suspended, Duration::from_secs(10))
         .await?;
-    let owned = OwnedAgentId::new(context.default_environment_id, &worker_id);
+    let owned = worker_id.clone();
     tokio::time::timeout(Duration::from_secs(10), async {
         while executor.worker_is_loaded(&owned).await {
             tokio::task::yield_now().await;
@@ -5370,12 +6576,12 @@ async fn stale_scheduled_actions_do_not_recreate_or_mutate_agents(
     let assignment = ShardAssignment::unexpiring(1, [ShardId::new(0)]);
     for kind in ["wake-invocation", "resume", "complete-promise"] {
         for recreate in [false, true] {
-            let counter_id = agent_id!("Counter", format!("stale-{kind}-{recreate}"));
+            let counter_id = agent_key!("Counter", format!("stale-{kind}-{recreate}"));
             let worker_id = executor
                 .start_agent(&component.id, counter_id.clone())
                 .await?;
             let original = executor.get_worker_metadata(&worker_id).await?;
-            let owned = OwnedAgentId::new(context.default_environment_id, &worker_id);
+            let owned = worker_id.clone();
             let promises = executor
                 .active_agent(&owned)
                 .await
@@ -5384,14 +6590,12 @@ async fn stale_scheduled_actions_do_not_recreate_or_mutate_agents(
                 .all()
                 .promise_service();
             executor.delete_worker(&worker_id).await?;
-            let before = if recreate {
+            let (before, promise_fingerprint) = if recreate {
                 executor
                     .start_agent(&component.id, counter_id.clone())
                     .await?;
-                assert_ne!(
-                    executor.get_worker_metadata(&worker_id).await?.fingerprint,
-                    original.fingerprint
-                );
+                let replacement = executor.get_worker_metadata(&worker_id).await?.fingerprint;
+                assert_ne!(replacement, original.fingerprint);
                 executor
                     .invoke_and_await_agent(&component, &counter_id, "increment", data_value!())
                     .await?;
@@ -5407,21 +6611,26 @@ async fn stale_scheduled_actions_do_not_recreate_or_mutate_agents(
                 .await?;
                 executor.retire_unloaded_worker(&owned).await?;
                 assert!(!executor.worker_is_cached(&owned).await);
-                Some(executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?)
+                (
+                    Some(executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?),
+                    replacement,
+                )
             } else {
-                None
+                (None, original.fingerprint)
             };
             // Reuse the public promise identity deliberately: stale delivery must not
             // complete a replacement's promise at the same oplog index.
             let promise_id = promises
-                .create(&worker_id, OplogIndex::from_u64(42))
+                .create(&worker_id, promise_fingerprint, OplogIndex::from_u64(42))
                 .await?;
-            let promise = promises.poll(promise_id.clone()).await?;
+            let promise = promises
+                .poll(context.default_environment_id, promise_id.clone())
+                .await?;
             let action = match kind {
                 "wake-invocation" => ScheduledAction::WakeInvocation {
                     owned_agent_id: owned.clone(),
                     target_worker_fingerprint: original.fingerprint,
-                    idempotency_key: IdempotencyKey::fresh(),
+                    idempotency_key: golem_common::model::InvocationId(uuid::Uuid::new_v4()),
                 },
                 "resume" => ScheduledAction::Resume {
                     agent_created_by: component.account_id,
@@ -5438,13 +6647,18 @@ async fn stale_scheduled_actions_do_not_recreate_or_mutate_agents(
             storage
                 .insert(
                     ScheduleId::fresh(),
-                    Utc::now(),
+                    jiff::Timestamp::now(),
                     ShardId::new(0),
                     &serialize(&action).map_err(anyhow::Error::msg)?,
                 )
                 .await?;
             tokio::time::timeout(Duration::from_secs(30), async {
-                while storage.count_due(Utc::now(), &assignment).await.unwrap() != 0 {
+                while storage
+                    .count_due(jiff::Timestamp::now(), &assignment)
+                    .await
+                    .unwrap()
+                    != 0
+                {
                     tokio::task::yield_now().await;
                 }
             })
@@ -5453,7 +6667,13 @@ async fn stale_scheduled_actions_do_not_recreate_or_mutate_agents(
                 !promise.is_ready().await,
                 "{kind} completed a stale promise"
             );
-            assert!(!promises.poll(promise_id).await?.is_ready().await);
+            assert!(
+                !promises
+                    .poll(context.default_environment_id, promise_id)
+                    .await?
+                    .is_ready()
+                    .await
+            );
             assert!(
                 !executor.worker_is_cached(&owned).await,
                 "{kind} acquired a replacement"
@@ -5493,13 +6713,20 @@ async fn get_workers(
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
     async fn get_check(
-        component_id: &ComponentId,
+        component: &ComponentDto,
         filter: Option<AgentFilter>,
         expected_count: usize,
         executor: &TestWorkerExecutor,
     ) -> anyhow::Result<Vec<AgentMetadataDto>> {
         let (cursor, values) = executor
-            .get_workers_metadata(component_id, filter, ScanCursor::default(), 20, true)
+            .get_workers_metadata(
+                &component.environment_id,
+                &golem_common::model::agent::AgentTypeName("Counter".to_string()),
+                filter,
+                ScanCursor::default(),
+                20,
+                true,
+            )
             .await?;
 
         assert_eq!(values.len(), expected_count);
@@ -5520,7 +6747,7 @@ async fn get_workers(
     let mut worker_ids = vec![];
 
     for i in 0..workers_count {
-        let agent_id = agent_id!("Counter", format!("test-worker-{i}"));
+        let agent_id = agent_key!("Counter", format!("test-worker-{i}"));
         let worker_id = executor
             .start_agent(&component.id, agent_id.clone())
             .await?;
@@ -5528,16 +6755,16 @@ async fn get_workers(
         worker_ids.push((worker_id, agent_id));
     }
 
-    for (worker_id, agent_id) in worker_ids.clone() {
+    for (_, agent_id) in worker_ids.clone() {
         executor
             .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
             .await?;
 
         get_check(
-            &component.id,
-            Some(AgentFilter::new_name(
+            &component,
+            Some(AgentFilter::new_key(
                 StringFilterComparator::Equal,
-                worker_id.agent_id.clone(),
+                agent_id.to_string(),
             )),
             1,
             &executor,
@@ -5546,8 +6773,8 @@ async fn get_workers(
     }
 
     get_check(
-        &component.id,
-        Some(AgentFilter::new_name(
+        &component,
+        Some(AgentFilter::new_key(
             StringFilterComparator::Like,
             "test-worker".to_string(),
         )),
@@ -5557,9 +6784,9 @@ async fn get_workers(
     .await?;
 
     get_check(
-        &component.id,
+        &component,
         Some(
-            AgentFilter::new_name(StringFilterComparator::Like, "test-worker".to_string())
+            AgentFilter::new_key(StringFilterComparator::Like, "test-worker".to_string())
                 .and(
                     AgentFilter::new_status(FilterComparator::Equal, AgentStatus::Idle).or(
                         AgentFilter::new_status(FilterComparator::Equal, AgentStatus::Running),
@@ -5576,18 +6803,19 @@ async fn get_workers(
     .await?;
 
     get_check(
-        &component.id,
-        Some(AgentFilter::new_name(StringFilterComparator::Like, "test-worker".to_string()).not()),
+        &component,
+        Some(AgentFilter::new_key(StringFilterComparator::Like, "test-worker".to_string()).not()),
         0,
         &executor,
     )
     .await?;
 
-    get_check(&component.id, None, workers_count, &executor).await?;
+    get_check(&component, None, workers_count, &executor).await?;
 
     let (cursor1, values1) = executor
         .get_workers_metadata(
-            &component.id,
+            &component.environment_id,
+            &golem_common::model::agent::AgentTypeName("Counter".to_string()),
             None,
             ScanCursor::default(),
             (workers_count / 2) as u64,
@@ -5600,7 +6828,8 @@ async fn get_workers(
 
     let (cursor2, values2) = executor
         .get_workers_metadata(
-            &component.id,
+            &component.environment_id,
+            &golem_common::model::agent::AgentTypeName("Counter".to_string()),
             None,
             cursor1.unwrap(),
             (workers_count - values1.len()) as u64,
@@ -5612,7 +6841,14 @@ async fn get_workers(
 
     if let Some(cursor2) = cursor2 {
         let (_, values3) = executor
-            .get_workers_metadata(&component.id, None, cursor2, workers_count as u64, true)
+            .get_workers_metadata(
+                &component.environment_id,
+                &golem_common::model::agent::AgentTypeName("Counter".to_string()),
+                None,
+                cursor2,
+                workers_count as u64,
+                true,
+            )
             .await?;
         assert_eq!(values3.len(), 0);
     }
@@ -5621,7 +6857,7 @@ async fn get_workers(
         executor.delete_worker(&worker_id).await?;
     }
 
-    get_check(&component.id, None, 0, &executor).await?;
+    get_check(&component, None, 0, &executor).await?;
     Ok(())
 }
 
@@ -5641,7 +6877,7 @@ async fn error_handling_when_worker_is_invoked_with_fewer_than_expected_paramete
         .store()
         .await?;
 
-    let agent_id = agent_id!("FailingCounter", "fewer-than-expected-parameters-1");
+    let agent_id = agent_key!("FailingCounter", "fewer-than-expected-parameters-1");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
@@ -5672,7 +6908,7 @@ async fn error_handling_when_worker_is_invoked_with_more_than_expected_parameter
         .store()
         .await?;
 
-    let agent_id = agent_id!("Counter", "more-than-expected-parameters-1");
+    let agent_id = agent_key!("Counter", "more-than-expected-parameters-1");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
@@ -5710,7 +6946,7 @@ async fn get_worker_metadata(
         .store()
         .await?;
 
-    let agent_id = agent_id!("Clock", "get-worker-metadata-1");
+    let agent_id = agent_key!("Clock", "get-worker-metadata-1");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
@@ -5754,7 +6990,7 @@ async fn get_worker_metadata(
     );
     assert_eq!(metadata2.status, AgentStatus::Idle);
     assert_eq!(metadata1.component_revision, ComponentRevision::INITIAL);
-    assert_eq!(metadata1.agent_id, worker_id);
+    assert_eq!(metadata1.agent_id, worker_id.agent_id);
     assert_eq!(metadata1.created_by, context.account_id);
 
     let component_file_size = std::fs::metadata(
@@ -5805,7 +7041,7 @@ async fn create_invoke_delete_create_invoke(
         .store()
         .await?;
 
-    let counter_id = agent_id!("Counter", "delete-recreate-test");
+    let counter_id = agent_key!("Counter", "delete-recreate-test");
     let worker_id = executor
         .start_agent(&component.id, counter_id.clone())
         .await?;
@@ -5815,10 +7051,14 @@ async fn create_invoke_delete_create_invoke(
         .await?;
     assert_eq!(r1.into_typed::<u32>()?, 1);
 
+    let key = IdempotencyKey::fresh();
     let r2 = executor
-        .invoke_and_await_agent(&component, &counter_id, "increment", data_value!())
+        .invoke_and_await_agent_with_key(&component, &counter_id, &key, "increment", data_value!())
         .await?;
     assert_eq!(r2.into_typed::<u32>()?, 2);
+    let deleted_invocation = executor
+        .external_invocation_key(&worker_id.agent_id, &key, "increment")
+        .await?;
 
     executor.delete_worker(&worker_id).await?;
 
@@ -5826,10 +7066,31 @@ async fn create_invoke_delete_create_invoke(
         .start_agent(&component.id, counter_id.clone())
         .await?;
 
+    // The key names a new invocation of the new incarnation, so it runs instead of returning
+    // the deleted agent's result.
     let r3 = executor
-        .invoke_and_await_agent(&component, &counter_id, "increment", data_value!())
+        .invoke_and_await_agent_with_key(&component, &counter_id, &key, "increment", data_value!())
         .await?;
     assert_eq!(r3.into_typed::<u32>()?, 1);
+    let recreated_invocation = executor
+        .external_invocation_key(&worker_id.agent_id, &key, "increment")
+        .await?;
+    assert_ne!(recreated_invocation, deleted_invocation);
+    let started = executor
+        .get_oplog(&worker_id, OplogIndex::INITIAL)
+        .await?
+        .into_iter()
+        .filter_map(|entry| match entry.entry {
+            PublicOplogEntry::AgentInvocationStarted(started) => match started.invocation {
+                golem_common::model::oplog::PublicAgentInvocation::AgentMethodInvocation(
+                    method,
+                ) => Some(method.invocation_id),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(started, vec![recreated_invocation]);
 
     executor.check_oplog_is_queryable(&worker_id).await?;
 
@@ -5853,8 +7114,8 @@ async fn recovering_an_old_worker_after_updating_a_component(
         .store()
         .await?;
 
-    let counter_id = agent_id!("Counter", "recover-test");
-    let _worker_id = executor
+    let counter_id = agent_key!("Counter", "recover-test");
+    let worker_id = executor
         .start_agent(&component.id, counter_id.clone())
         .await?;
 
@@ -5868,7 +7129,7 @@ async fn recovering_an_old_worker_after_updating_a_component(
         .await?;
 
     // Creating a new worker of the updated component and call it
-    let new_agent_id = agent_id!("SimpleChildAgent", "recover-test-new");
+    let new_agent_id = agent_key!("SimpleChildAgent", "recover-test-new");
     let _worker_id2 = executor
         .start_agent(&component.id, new_agent_id.clone())
         .await?;
@@ -5881,14 +7142,20 @@ async fn recovering_an_old_worker_after_updating_a_component(
     drop(executor);
     let executor = start(deps, &context).await?;
 
-    // Call the first worker again to check if it is still working
+    // Call the first worker again to check if it is still working. The updated component no
+    // longer implements `Counter`, so its key does not resolve, but its ID still reaches it.
     let r3 = executor
-        .invoke_and_await_agent(&component, &counter_id, "increment", data_value!())
+        .invoke_and_await_agent_by_id(&component, &worker_id, None, "increment", data_value!())
         .await?;
 
-    let worker_id = AgentId::from_agent_id(component.id, &counter_id)
-        .map_err(|err| anyhow!("Invalid agent id: {err}"))?;
     executor.check_oplog_is_queryable(&worker_id).await?;
+    executor.delete_worker(&worker_id).await?;
+    assert!(
+        executor
+            .get_worker_metadata_opt(&worker_id)
+            .await?
+            .is_none()
+    );
     drop(executor);
 
     assert_eq!(r1.into_typed::<u32>()?, 1);
@@ -5914,7 +7181,7 @@ async fn recreating_a_worker_after_it_got_deleted_with_a_different_version(
         .store()
         .await?;
 
-    let counter_id = agent_id!("Counter", "recreate-after-delete");
+    let counter_id = agent_key!("Counter", "recreate-after-delete");
     let worker_id = executor
         .start_agent(&component.id, counter_id.clone())
         .await?;
@@ -5959,7 +7226,13 @@ async fn trying_to_use_a_wasm_that_wasmtime_cannot_load_provides_good_error_mess
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     // case: WASM can be parsed, but wasmtime does not support it
-    let executor = start(deps, &context).await?;
+    let blob_dir = tempfile::tempdir()?;
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        isolated_compilation_cache(blob_dir.path().to_path_buf()),
+    )
+    .await?;
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
         .store()
@@ -5984,7 +7257,7 @@ async fn trying_to_use_a_wasm_that_wasmtime_cannot_load_provides_good_error_mess
     .await
     .unwrap();
 
-    let agent_id = agent_id!("Clocks", "bad-wasm-1");
+    let agent_id = agent_key!("Clocks", "bad-wasm-1");
     let result = executor.try_start_agent(&component.id, agent_id).await?;
 
     let Err(WorkerExecutorError::ComponentParseFailed {
@@ -6001,6 +7274,19 @@ async fn trying_to_use_a_wasm_that_wasmtime_cannot_load_provides_good_error_mess
     Ok(())
 }
 
+// These tests corrupt Wasm and must not read or remove an artifact shared with another test.
+fn isolated_compilation_cache(root: std::path::PathBuf) -> TestExecutorOverrides {
+    TestExecutorOverrides {
+        configure: Some(Arc::new(move |config| {
+            config.blob_storage =
+                BlobStorageConfig::LocalFileSystem(LocalFileSystemBlobStorageConfig {
+                    root: root.clone(),
+                });
+        })),
+        ..Default::default()
+    }
+}
+
 #[test]
 #[tracing::instrument]
 #[timeout("4m")]
@@ -6010,13 +7296,15 @@ async fn trying_to_use_a_wasm_that_wasmtime_cannot_load_provides_good_error_mess
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
+    let blob_dir = tempfile::tempdir()?;
+    let overrides = isolated_compilation_cache(blob_dir.path().to_path_buf());
+    let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
         .store()
         .await?;
 
-    let agent_id = agent_id!("Clocks", "bad-wasm-2");
+    let agent_id = agent_key!("Clocks", "bad-wasm-2");
     let worker_id = executor
         .try_start_agent(&component.id, agent_id.clone())
         .await??;
@@ -6033,10 +7321,8 @@ async fn trying_to_use_a_wasm_that_wasmtime_cannot_load_provides_good_error_mess
     )?;
     let artifact_fingerprint =
         golem_common::wasmtime_config::wasmtime_artifact_fingerprint(&engine);
-    let compiled_component_path = join_blob_key(
-        &format!("{}/0", component.id),
-        &format!("{artifact_fingerprint}.cwasm"),
-    );
+    let compiled_component_path =
+        DefaultCompiledComponentService::key(component.wasm_hash, &artifact_fingerprint);
 
     let span = Span::current();
     tokio::task::spawn_blocking(move || {
@@ -6055,20 +7341,18 @@ async fn trying_to_use_a_wasm_that_wasmtime_cannot_load_provides_good_error_mess
     .unwrap();
 
     debug!("Deleting {:?}", compiled_component_path);
-    FileSystemBlobStorage::new(&deps.blob_storage_root())
+    FileSystemBlobStorage::new(blob_dir.path())
         .await?
         .delete(
             "test",
             "delete-compiled-component",
-            BlobStorageNamespace::CompilationCache {
-                environment_id: component.environment_id,
-            },
+            BlobStorageNamespace::CompilationCache,
             compiled_component_path.as_ref(),
         )
         .await
         .expect("Failed to delete compiled component");
 
-    let executor = start(deps, &context).await?;
+    let executor = start_with_overrides(deps, &context, overrides).await?;
 
     debug!("Trying to invoke recovered worker");
 
@@ -6126,7 +7410,7 @@ async fn long_running_poll_loop_works_as_expected(
         .component_dep(&context.default_environment_id, http_tests)
         .store()
         .await?;
-    let agent_id = agent_id!("HttpClient2");
+    let agent_id = agent_key!("HttpClient2");
     let mut env = HashMap::new();
     env.insert("PORT".to_string(), host_http_port.to_string());
     env.insert("RUST_BACKTRACE".to_string(), "1".to_string());
@@ -6318,7 +7602,7 @@ async fn long_running_poll_loop_http_failures_are_retried(
         .component_dep(&context.default_environment_id, http_tests)
         .store()
         .await?;
-    let agent_id = agent_id!("HttpClient2");
+    let agent_id = agent_key!("HttpClient2");
     let mut env = HashMap::new();
     env.insert("PORT".to_string(), host_http_port.to_string());
     env.insert("POLL_DELAY_NANOS".to_string(), "10000000".to_string());
@@ -6480,7 +7764,7 @@ async fn long_running_poll_loop_works_as_expected_async_http(
         .component_dep(&context.default_environment_id, http_tests)
         .store()
         .await?;
-    let agent_id = agent_id!("HttpClient3");
+    let agent_id = agent_key!("HttpClient3");
     let mut env = HashMap::new();
     env.insert("PORT".to_string(), host_http_port.to_string());
     env.insert("RUST_BACKTRACE".to_string(), "1".to_string());
@@ -6551,7 +7835,7 @@ async fn long_running_poll_loop_interrupting_and_resuming_by_second_invocation(
         .component_dep(&context.default_environment_id, http_tests)
         .store()
         .await?;
-    let agent_id = agent_id!("HttpClient2");
+    let agent_id = agent_key!("HttpClient2");
     let mut env = HashMap::new();
     env.insert("PORT".to_string(), host_http_port.to_string());
     let worker_id = executor
@@ -6593,10 +7877,11 @@ async fn long_running_poll_loop_interrupting_and_resuming_by_second_invocation(
 
     let values1 = executor
         .get_running_workers_metadata(
-            &worker_id.component_id,
-            Some(AgentFilter::new_name(
+            &worker_id.environment_id,
+            &agent_id.agent_type,
+            Some(AgentFilter::new_key(
                 StringFilterComparator::Equal,
-                worker_id.agent_id.clone(),
+                agent_id.to_string(),
             )),
         )
         .await?;
@@ -6609,10 +7894,11 @@ async fn long_running_poll_loop_interrupting_and_resuming_by_second_invocation(
 
     let values2 = executor
         .get_running_workers_metadata(
-            &worker_id.component_id,
-            Some(AgentFilter::new_name(
+            &worker_id.environment_id,
+            &agent_id.agent_type,
+            Some(AgentFilter::new_key(
                 StringFilterComparator::Equal,
-                worker_id.agent_id.clone(),
+                agent_id.to_string(),
             )),
         )
         .await?;
@@ -6711,7 +7997,7 @@ async fn long_running_poll_loop_connection_breaks_on_interrupt(
         .component_dep(&context.default_environment_id, http_tests)
         .store()
         .await?;
-    let agent_id = agent_id!("HttpClient2");
+    let agent_id = agent_key!("HttpClient2");
     let mut env = HashMap::new();
     env.insert("PORT".to_string(), host_http_port.to_string());
     let worker_id = executor
@@ -6794,7 +8080,7 @@ async fn long_running_poll_loop_connection_retry_does_not_resume_interrupted_wor
         .component_dep(&context.default_environment_id, http_tests)
         .store()
         .await?;
-    let agent_id = agent_id!("HttpClient2");
+    let agent_id = agent_key!("HttpClient2");
     let mut env = HashMap::new();
     env.insert("PORT".to_string(), host_http_port.to_string());
 
@@ -6899,7 +8185,7 @@ async fn long_running_poll_loop_connection_can_be_restored_after_resume(
         .component_dep(&context.default_environment_id, http_tests)
         .store()
         .await?;
-    let agent_id = agent_id!("HttpClient2");
+    let agent_id = agent_key!("HttpClient2");
     let mut env = HashMap::new();
     env.insert("PORT".to_string(), host_http_port.to_string());
 
@@ -7060,7 +8346,7 @@ async fn long_running_poll_loop_worker_can_be_deleted_after_interrupt(
         .component_dep(&context.default_environment_id, http_tests)
         .store()
         .await?;
-    let agent_id = agent_id!("HttpClient2");
+    let agent_id = agent_key!("HttpClient2");
     let mut env = HashMap::new();
     env.insert("PORT".to_string(), host_http_port.to_string());
 
@@ -7136,7 +8422,7 @@ async fn counter_resource_test_1(
         .store()
         .await?;
 
-    let agent_id = agent_id!("RpcCounter", "counter1");
+    let agent_id = agent_key!("RpcCounter", "counter1");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
@@ -7164,15 +8450,21 @@ async fn reconstruct_interrupted_state(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    #[dimension(durable_storage)] durable_storage: &Arc<PersistentStorage>,
 ) -> anyhow::Result<()> {
+    use futures::StreamExt;
+
     let context = TestContext::new(last_unique_id);
-    let executor = start_with_redis_storage(deps, &context).await?;
+    let executor = durable_storage.start(deps, &context, None).await?;
 
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
         .store()
         .await?;
-    let agent_id = agent_id!("Clocks", "interruption-2");
+    let agent_id = agent_key!("Clocks", "interruption-2");
+    let warmup_key = IdempotencyKey::fresh();
+    let interrupted_key = IdempotencyKey::fresh();
+    let fresh_key = IdempotencyKey::fresh();
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
@@ -7180,18 +8472,29 @@ async fn reconstruct_interrupted_state(
     // Warmup: ensure the agent constructor has completed before we invoke the
     // long-running function we intend to interrupt.
     executor
-        .invoke_and_await_agent(&component, &agent_id, "sleep_for", data_value!(0.0f64))
+        .invoke_and_await_agent_with_key(
+            &component,
+            &agent_id,
+            &warmup_key,
+            "sleep_for",
+            data_value!(0.0f64),
+        )
         .await?;
 
+    let output = tokio_stream::wrappers::UnboundedReceiverStream::new(
+        executor.capture_output(&worker_id).await?,
+    );
     let executor_clone = executor.clone();
     let component_clone = component.clone();
     let agent_id_clone = agent_id.clone();
+    let invocation_key = interrupted_key.clone();
     let fiber = tokio::spawn(
         async move {
             executor_clone
-                .invoke_and_await_agent(
+                .invoke_and_await_agent_with_key(
                     &component_clone,
                     &agent_id_clone,
+                    &invocation_key,
                     "interruption",
                     data_value!(),
                 )
@@ -7200,25 +8503,38 @@ async fn reconstruct_interrupted_state(
         .in_current_span(),
     );
 
-    executor
-        .wait_for_status(&worker_id, AgentStatus::Running, Duration::from_secs(10))
-        .await?;
+    assert!(
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            output.any(|event| futures::future::ready(stdout_event_matching(
+                &event,
+                "Starting interruption test\n"
+            )))
+        )
+        .await?,
+        "the interrupted method must enter the guest before the interrupt"
+    );
 
     executor.interrupt(&worker_id).await?;
     let result = fiber.await?;
 
-    // Explicitly deleting the status information from Redis to check if it can be
-    // reconstructed from Redis
-
-    let mut redis = executor.redis().get_connection(0);
-    let _: () = redis
-        .del(format!(
-            "{}instance:status:{}",
-            context.redis_prefix(),
-            worker_id.to_redis_key()
-        ))
-        .unwrap();
-    debug!("Deleted status information from Redis");
+    let before = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    let expected_keys = [
+        constructor_key(&before),
+        executor
+            .external_invocation_key(&worker_id.agent_id, &warmup_key, "sleep_for")
+            .await?,
+        executor
+            .external_invocation_key(&worker_id.agent_id, &interrupted_key, "interruption")
+            .await?,
+        executor
+            .external_invocation_key(&worker_id.agent_id, &fresh_key, "sleep_for")
+            .await?,
+    ];
+    executor.shutdown_and_wait_for_invocation_loops().await?;
+    executor.remove_cached_status(&worker_id.agent_id).await?;
+    drop(executor);
+    let executor = durable_storage.start(deps, &context, None).await?;
 
     let status = executor.get_worker_metadata(&worker_id).await?.status;
 
@@ -7227,7 +8543,361 @@ async fn reconstruct_interrupted_state(
     assert!(err_msg.contains("Interrupted via the Golem API"));
     assert_eq!(status, AgentStatus::Interrupted);
 
+    let after = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    assert_eq!(after, before);
+
+    executor.resume(&worker_id, false).await?;
+    executor
+        .wait_for_status(&worker_id, AgentStatus::Idle, Duration::from_secs(30))
+        .await?;
+    let completed = executor
+        .invoke_and_await_agent_with_key(
+            &component,
+            &agent_id,
+            &interrupted_key,
+            "interruption",
+            data_value!(),
+        )
+        .await?;
+    assert_eq!(completed.into_typed::<String>()?, "done");
+    executor
+        .invoke_and_await_agent_with_key(
+            &component,
+            &agent_id,
+            &fresh_key,
+            "sleep_for",
+            data_value!(0.0f64),
+        )
+        .await?;
+    let recovered = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    assert_settled_history(&recovered, &expected_keys);
     executor.check_oplog_is_queryable(&worker_id).await?;
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("6m")]
+async fn losing_redis_ends_cached_sessions_but_preserves_agent_state(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    #[dimension(durable_storage)] durable_storage: &Arc<PersistentStorage>,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = durable_storage.start_with_cache(deps, &context).await?;
+    let entered = Arc::new(Semaphore::new(0));
+    let release = Arc::new(Semaphore::new(0));
+    let requests = Arc::new(AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let _http_server = AbortOnDropHandle::new(tokio::spawn({
+        let entered = entered.clone();
+        let release = release.clone();
+        let requests = requests.clone();
+        async move {
+            let route = Router::new().route(
+                "/post-example",
+                axum::routing::post(move || {
+                    let entered = entered.clone();
+                    let release = release.clone();
+                    let requests = requests.clone();
+                    async move {
+                        requests.fetch_add(1, Ordering::SeqCst);
+                        entered.add_permits(1);
+                        release.acquire().await.unwrap().forget();
+                        axum::Json(serde_json::json!({
+                            "percentage": 17.5,
+                            "message": "cache loss did not interrupt the request"
+                        }))
+                    }
+                }),
+            );
+            axum::serve(listener, route).await.unwrap();
+        }
+    }));
+    let component = executor
+        .component_dep(&context.default_environment_id, host_api_tests)
+        .store()
+        .await?;
+    let agent_id = agent_key!("GolemWasiHttp", "cache-loss");
+    let keys = [(); 6].map(|()| IdempotencyKey::fresh());
+    let worker_id = executor
+        .start_agent_with(
+            &component.id,
+            agent_id.clone(),
+            HashMap::from([("PORT".to_string(), port.to_string())]),
+            Vec::new(),
+        )
+        .await?;
+    executor
+        .invoke_and_await_agent_with_key(
+            &component,
+            &agent_id,
+            &keys[0],
+            "increment",
+            data_value!(),
+        )
+        .await?;
+    let before = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    let expected_keys = futures::future::try_join_all(
+        keys.iter()
+            .zip([
+                "increment",
+                "run",
+                "get_count",
+                "get_count",
+                "increment",
+                "get_count",
+            ])
+            .map(|(key, method)| {
+                executor.external_invocation_key(&worker_id.agent_id, key, method)
+            }),
+    )
+    .await?;
+    let expected_keys = expected_keys
+        .into_iter()
+        .chain([constructor_key(&before)])
+        .collect::<Box<[_]>>();
+
+    let redis_pool = RedisPool::configured(&RedisConfig {
+        host: deps.redis.public_host(),
+        port: deps.redis.public_port(),
+        key_prefix: context.redis_prefix(),
+        ..Default::default()
+    })
+    .await?;
+    let oidc = OidcFixture::start().await?;
+    let scheme = Arc::new(SecuritySchemeDetails {
+        id: SecuritySchemeId::new(),
+        revision: SecuritySchemeRevision::INITIAL,
+        name: SecuritySchemeName("cache-loss-sign-in".into()),
+        provider_type: Provider::custom("fixture".into(), oidc.issuer.to_string())
+            .map_err(anyhow::Error::msg)?,
+        client_id: ClientId::new("fixture-client".into()),
+        client_secret: ClientSecret::new("fixture-secret".into()),
+        redirect_url: RedirectUrl::new("http://cache-loss.example.com/oidc/callback".into())?,
+        scopes: vec![Scope::new("email".into())],
+        login: SecuritySchemeLogin::Cookie(golem_schema::Empty {}),
+    });
+    let protected_route = ResolvedRouteEntry {
+        domain: Domain("cache-loss.example.com".into()),
+        public_scheme: "http".into(),
+        public_authority: "cache-loss.example.com".into(),
+        route: Arc::new(RichCompiledRoute {
+            account_id: AccountId::new(),
+            account_email: AccountEmail::new("owner@example.com"),
+            environment_id: context.default_environment_id,
+            deployment_revision: DeploymentRevision::INITIAL,
+            route_id: 1,
+            route_match: golem_common::model::agent::HttpMethod::Method(
+                golem_schema::http::HttpMethod::Get(Default::default()),
+            )
+            .into(),
+            path: vec![PathSegment::Literal {
+                value: "protected".into(),
+            }],
+            behavior: RichRouteBehaviour::WebhookCallback(WebhookCallbackBehaviour {
+                component_id: component.id,
+            }),
+            security: RichRouteSecurity::SecurityScheme(RichSecuritySchemeRouteSecurity {
+                security_scheme: scheme.clone(),
+            }),
+            cors: CorsOptions {
+                allowed_patterns: Vec::new(),
+            },
+        }),
+        captured_path_parameters: Vec::new(),
+        request_target: golem_schema::http::HttpRequestTarget::parse("/protected")
+            .map_err(anyhow::Error::msg)?,
+        openapi_inputs: None,
+    };
+    let oidc_handler = OidcHandler::new(
+        Arc::new(RedisSessionStore::new(
+            redis_pool.clone(),
+            Expiration::EX(300),
+        )),
+        Arc::new(DefaultIdentityProvider),
+    );
+    let mut unauthenticated =
+        RichRequest::new(poem::Request::builder().uri_str("/protected").finish());
+    let redirect = oidc_handler
+        .apply_oidc_incoming_middleware(&mut unauthenticated, &protected_route)
+        .await?
+        .expect("a protected route must require sign-in");
+    assert!(unauthenticated.authenticated_session().is_none());
+    assert_eq!(redirect.status, http::StatusCode::FOUND);
+    let provider = OidcFixture::client_without_redirects()
+        .get(redirect.headers[http::header::LOCATION].to_str()?)
+        .send()
+        .await?;
+    let callback_url = url::Url::parse(provider.headers()[http::header::LOCATION].to_str()?)?;
+    let mut callback = RichRequest::new(
+        poem::Request::builder()
+            .uri_str(format!(
+                "{}?{}",
+                callback_url.path(),
+                callback_url.query().unwrap()
+            ))
+            .finish(),
+    );
+    let callback = oidc_handler
+        .handle_oidc_callback_behaviour(&mut callback, &protected_route, &scheme)
+        .await?;
+    assert_eq!(callback.status, http::StatusCode::FOUND);
+    let cookie = callback.headers[http::header::SET_COOKIE]
+        .to_str()?
+        .split(';')
+        .next()
+        .expect("sign-in cookie");
+    let authenticated_request = || {
+        RichRequest::new(
+            poem::Request::builder()
+                .uri_str("/protected")
+                .header(http::header::COOKIE, cookie)
+                .finish(),
+        )
+    };
+    let mut authenticated = authenticated_request();
+    assert!(
+        oidc_handler
+            .apply_oidc_incoming_middleware(&mut authenticated, &protected_route)
+            .await?
+            .is_none()
+    );
+    assert_eq!(
+        authenticated.authenticated_session().unwrap().subject,
+        "fixture-user"
+    );
+
+    let invocation = AbortOnDropHandle::new(tokio::spawn({
+        let executor = executor.clone();
+        let component = component.clone();
+        let agent_id = agent_id.clone();
+        let key = keys[1].clone();
+        async move {
+            executor
+                .invoke_and_await_agent_with_key(&component, &agent_id, &key, "run", data_value!())
+                .await
+        }
+    }));
+    tokio::time::timeout(Duration::from_secs(30), entered.acquire())
+        .await??
+        .forget();
+
+    let mut redis = deps.redis.get_async_connection(0).await;
+    let redis_keys: Vec<String> = redis::cmd("KEYS")
+        .arg(format!("{}*", context.redis_prefix()))
+        .query_async(&mut redis)
+        .await?;
+    assert!(!redis_keys.is_empty());
+    let removed: u64 = redis::cmd("DEL")
+        .arg(redis_keys)
+        .query_async(&mut redis)
+        .await?;
+    assert!(removed > 0);
+    let mut expired = authenticated_request();
+    let sign_in = oidc_handler
+        .apply_oidc_incoming_middleware(&mut expired, &protected_route)
+        .await?
+        .expect("the lost sign-in session must not authenticate the cookie");
+    assert_eq!(sign_in.status, http::StatusCode::FOUND);
+    assert!(expired.authenticated_session().is_none());
+    let sign_in_url = url::Url::parse(sign_in.headers[http::header::LOCATION].to_str()?)?;
+    assert_eq!(sign_in_url.origin(), oidc.issuer.origin());
+    assert_eq!(sign_in_url.path(), "/authorize");
+    release.add_permits(1);
+    invocation.await??;
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+
+    let agent = CacheLossAgent {
+        component,
+        agent_id,
+        worker_id,
+        keys,
+        expected_keys,
+    };
+    cache_loss_before_restart(executor, &agent).await?;
+    let redis_keys: Vec<String> = redis::cmd("KEYS")
+        .arg(format!("{}*", context.redis_prefix()))
+        .query_async(&mut redis)
+        .await?;
+    if !redis_keys.is_empty() {
+        let _: u64 = redis::cmd("DEL")
+            .arg(redis_keys)
+            .query_async(&mut redis)
+            .await?;
+    }
+    let executor = durable_storage.start_with_cache(deps, &context).await?;
+    cache_loss_after_restart(&executor, &agent).await?;
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+struct CacheLossAgent {
+    component: ComponentDto,
+    agent_id: ParsedAgentKey,
+    worker_id: OwnedAgentId,
+    keys: [IdempotencyKey; 6],
+    expected_keys: Box<[InvocationId]>,
+}
+
+async fn cache_loss_before_restart(
+    executor: TestWorkerExecutor,
+    agent: &CacheLossAgent,
+) -> anyhow::Result<()> {
+    let count = executor
+        .invoke_and_await_agent_with_key(
+            &agent.component,
+            &agent.agent_id,
+            &agent.keys[2],
+            "get_count",
+            data_value!(),
+        )
+        .await?;
+    assert_eq!(count.into_typed::<u64>()?, 1);
+    executor.shutdown_and_wait_for_invocation_loops().await?;
+    drop(executor);
+    Ok(())
+}
+
+async fn cache_loss_after_restart(
+    executor: &TestWorkerExecutor,
+    agent: &CacheLossAgent,
+) -> anyhow::Result<()> {
+    let count = executor
+        .invoke_and_await_agent_with_key(
+            &agent.component,
+            &agent.agent_id,
+            &agent.keys[3],
+            "get_count",
+            data_value!(),
+        )
+        .await?;
+    assert_eq!(count.into_typed::<u64>()?, 1);
+    executor
+        .invoke_and_await_agent_with_key(
+            &agent.component,
+            &agent.agent_id,
+            &agent.keys[4],
+            "increment",
+            data_value!(),
+        )
+        .await?;
+    let count = executor
+        .invoke_and_await_agent_with_key(
+            &agent.component,
+            &agent.agent_id,
+            &agent.keys[5],
+            "get_count",
+            data_value!(),
+        )
+        .await?;
+    assert_eq!(count.into_typed::<u64>()?, 2);
+    let entries = executor
+        .get_oplog(&agent.worker_id, OplogIndex::INITIAL)
+        .await?;
+    assert_settled_history(&entries, &agent.expected_keys);
     Ok(())
 }
 
@@ -7281,7 +8951,7 @@ async fn invocation_queue_is_persistent(
         .component_dep(&context.default_environment_id, http_tests)
         .store()
         .await?;
-    let agent_id = agent_id!("HttpClient2");
+    let agent_id = agent_key!("HttpClient2");
     let mut env = HashMap::new();
     env.insert("PORT".to_string(), host_http_port.to_string());
 
@@ -7356,25 +9026,234 @@ async fn invocation_queue_is_persistent(
 #[test]
 #[tracing::instrument]
 #[timeout("4m")]
+async fn invalid_fresh_invocations_leave_no_agent(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    use golem_common::model::agent::{AgentMethodInput, JsonMethodInput};
+
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_counters)
+        .store()
+        .await?;
+    let counter = agent_key!("Counter", "invalid-fresh-call");
+    let worker_id = executor.keyed_agent_id(component.environment_id, &counter)?;
+    for (method, params) in [
+        ("WRONG", data_value!()),
+        ("increment", data_value!("unexpected")),
+    ] {
+        assert!(
+            executor
+                .invoke_and_await_agent(&component, &counter, method, params)
+                .await
+                .is_err()
+        );
+        assert!(executor.get_worker_metadata(&worker_id).await.is_err());
+        assert!(executor.stored_oplog(&worker_id.agent_id).await.is_empty());
+        assert_eq!(executor.instance_load_count(&worker_id.agent_id), 0);
+    }
+    let json =
+        AgentMethodInput::PublicJson(JsonMethodInput::capture(br#"{"unexpected":7}"#).unwrap());
+    let start = golem_api_grpc::proto::golem::worker::InvocationStart {
+        target: Some(golem_api_grpc::proto::golem::worker::AgentTarget {
+            target: Some(
+                golem_api_grpc::proto::golem::worker::agent_target::Target::Key(
+                    counter.clone().try_into().map_err(anyhow::Error::msg)?,
+                ),
+            ),
+        }),
+        method_name: Some("increment".into()),
+        captured_method_input: Some(
+            golem_common::serialization::serialize(&json).map_err(anyhow::Error::msg)?,
+        ),
+        component_id: Some(component.id.into()),
+        environment_id: Some(component.environment_id.into()),
+        component_owner_account_id: Some(component.account_id.into()),
+        auth_ctx: Some(executor.auth_ctx().into()),
+        caller: Some(golem_common::model::caller::Caller::anonymous().into()),
+        request_key: Some(golem_common::model::InvocationRequestKey::external(None, None).into()),
+        mode: golem_api_grpc::proto::golem::worker::AgentInvocationMode::Await as i32,
+        ..Default::default()
+    };
+    assert!(executor.invoke_agent_session(start).await.is_err());
+    assert!(executor.get_worker_metadata(&worker_id).await.is_err());
+    assert!(executor.stored_oplog(&worker_id.agent_id).await.is_empty());
+    assert_eq!(executor.instance_load_count(&worker_id.agent_id), 0);
+
+    let (valid, invalid) = tokio::join!(
+        executor.invoke_and_await_agent(&component, &counter, "increment", data_value!()),
+        executor.invoke_and_await_agent(&component, &counter, "WRONG", data_value!()),
+    );
+    assert_eq!(valid?.into_typed::<u32>()?, 1);
+    assert!(invalid.is_err());
+    assert_eq!(executor.instance_load_count(&worker_id.agent_id), 1);
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn fenced_pre_guest_rejection_does_not_publish_a_recorded_rejection(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    use golem_common::model::oplog::OplogEntry;
+
+    let context = TestContext::new(last_unique_id);
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            configure: Some(Arc::new(|config| {
+                config.oplog.max_operations_before_commit = 100_000;
+            })),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_counters)
+        .store()
+        .await?;
+    let name = agent_key!("Counter", "fenced-pre-guest-rejection");
+    executor
+        .invoke_and_await_agent(&component, &name, "count", data_value!())
+        .await?;
+    let id = executor.keyed_agent_id(component.environment_id, &name)?;
+    let mut rejection = executor
+        .gate_before_next_oplog_commit(&id.agent_id, |entry| {
+            matches!(
+                entry,
+                OplogEntry::Error {
+                    error: golem_common::model::oplog::AgentError::InvalidRequest(_),
+                    ..
+                }
+            )
+        })
+        .await;
+    let invoke = {
+        let executor = executor.clone();
+        let component = component.clone();
+        let name = name.clone();
+        tokio::spawn(async move {
+            executor
+                .invoke_and_await_agent(&component, &name, "WRONG", data_value!())
+                .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(20), rejection.entered()).await?;
+    take_agent_oplog_over_at_epoch(deps, &context, &id, 1).await?;
+    rejection.release();
+    let error = tokio::time::timeout(Duration::from_secs(20), invoke)
+        .await??
+        .expect_err("a refused rejection commit must not succeed");
+    let details = format!("{error:#}");
+    assert!(
+        details.contains("fenced") || details.contains("Sharding not ready"),
+        "{details}"
+    );
+    assert!(
+        !executor
+            .stored_oplog(&id.agent_id)
+            .await
+            .iter()
+            .any(|entry| matches!(
+                entry,
+                OplogEntry::Error {
+                    error: golem_common::model::oplog::AgentError::InvalidRequest(_),
+                    ..
+                }
+            ))
+    );
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
 async fn invoke_with_non_existing_function(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
+    use golem_common::model::AgentInvocation;
+    use golem_common::model::caller::Caller;
+    use golem_common::model::oplog::{AgentError, OplogEntry};
+    use golem_worker_executor::model::LookupResult;
+
     let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
+    let overrides = TestExecutorOverrides {
+        configure: Some(Arc::new(|config| {
+            config.invocation_results.recent_capacity = 1;
+            config.invocation_results.hydrated_cache_capacity = 0;
+        })),
+        ..Default::default()
+    };
+    let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
 
     let component = executor
         .component_dep(&context.default_environment_id, agent_counters)
         .store()
         .await?;
 
-    let counter_id = agent_id!("Counter", "invoke-with-non-existing-function");
+    let counter_id = agent_key!("Counter", "invoke-with-non-existing-function");
     let worker_id = executor
         .start_agent(&component.id, counter_id.clone())
         .await?;
 
-    // First we invoke a function that does not exist and expect a failure
+    executor
+        .invoke_and_await_agent(&component, &counter_id, "count", data_value!())
+        .await?;
+    let loads = executor.instance_load_count(&worker_id.agent_id);
+
+    // Queue directly so the selected Store rejects this method.
+    let rejected_key = InvocationId(uuid::Uuid::new_v4());
+    let cancelled_key = InvocationId(uuid::Uuid::new_v4());
+    let invocation = |key, method_name: &str| AgentInvocation::AgentMethod {
+        idempotency_key: key,
+        method_name: method_name.to_string(),
+        allow_streams: false,
+        input: SchemaValue::Record { fields: vec![] }.try_into().unwrap(),
+        invocation_context: InvocationContextStack::fresh(),
+        caller: Caller::anonymous(),
+        scope_card: None,
+    };
+    let worker = executor.active_agent(&worker_id).await.unwrap().primary();
+    let rejection = worker
+        .clone()
+        .invoke_and_await(invocation(rejected_key, "WRONG"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&rejection, WorkerExecutorError::InvalidRequest { details }
+        if details.contains("WRONG") && details.contains("not found"))
+    );
+    let oplog = executor.stored_oplog(&worker_id.agent_id).await;
+    assert!(oplog.windows(2).any(|pair| matches!(
+        (&pair[0], &pair[1]),
+        (
+            OplogEntry::CancelPendingInvocation { invocation_id: cancelled, .. },
+            OplogEntry::Error {
+                kind: OplogErrorKind::Invocation,
+                invocation_id: Some(rejected),
+                error: AgentError::InvalidRequest(details),
+                ..
+            }
+        ) if *cancelled == rejected_key && *rejected == rejected_key && details.contains("WRONG")
+    )));
+    worker
+        .schedule_invocation(
+            invocation(cancelled_key, "increment"),
+            jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1),
+        )
+        .await?;
+    worker.cancel_invocation(cancelled_key).await?;
+
+    // The public ingress still returns a typed error for the same invalid method.
     let failure = executor
         .invoke_and_await_agent(&component, &counter_id, "WRONG", data_value!())
         .await;
@@ -7386,7 +9265,79 @@ async fn invoke_with_non_existing_function(
 
     assert!(failure.is_err());
     assert_eq!(success.into_typed::<u32>()?, 1);
+    assert_eq!(executor.instance_load_count(&worker_id.agent_id), loads);
 
+    for input in [
+        SchemaValue::Record {
+            fields: vec![SchemaValue::String("unexpected".into())],
+        }
+        .try_into()
+        .unwrap(),
+        golem_common::model::agent::AgentMethodInput::PublicJson(
+            golem_common::model::agent::JsonMethodInput::capture(br#"{"unexpected":7}"#).unwrap(),
+        ),
+    ] {
+        let mut rejected = invocation(InvocationId(uuid::Uuid::new_v4()), "increment");
+        if let AgentInvocation::AgentMethod { input: value, .. } = &mut rejected {
+            *value = input;
+        }
+        assert!(worker.clone().invoke_and_await(rejected).await.is_err());
+    }
+    assert_eq!(
+        executor
+            .invoke_and_await_agent(&component, &counter_id, "count", data_value!())
+            .await?
+            .into_typed::<u32>()?,
+        1
+    );
+    assert_eq!(executor.instance_load_count(&worker_id.agent_id), loads);
+
+    drop(worker);
+    executor.release().await?;
+    let executor = start_with_overrides(deps, &context, overrides).await?;
+    assert_eq!(
+        executor
+            .invoke_and_await_agent(&component, &counter_id, "increment", data_value!())
+            .await?
+            .into_typed::<u32>()?,
+        2
+    );
+    let worker = executor.active_agent(&worker_id).await.unwrap().primary();
+    assert_eq!(
+        worker.lookup_invocation_result(&rejected_key).await?,
+        LookupResult::Complete(Err(rejection.clone()))
+    );
+    let rejected_entries = |entries: Vec<OplogEntry>| {
+        entries
+            .into_iter()
+            .filter(|entry| match entry {
+                OplogEntry::PendingAgentInvocation { invocation_id, .. }
+                | OplogEntry::CancelPendingInvocation { invocation_id, .. } => {
+                    *invocation_id == rejected_key
+                }
+                OplogEntry::Error { invocation_id, .. } => {
+                    invocation_id.as_ref() == Some(&rejected_key)
+                }
+                _ => false,
+            })
+            .collect::<Vec<_>>()
+    };
+    let before_retry = rejected_entries(executor.stored_oplog(&worker_id.agent_id).await);
+    assert_eq!(
+        worker
+            .clone()
+            .invoke_and_await(invocation(rejected_key, "WRONG"))
+            .await,
+        Err(rejection)
+    );
+    assert_eq!(
+        rejected_entries(executor.stored_oplog(&worker_id.agent_id).await),
+        before_retry
+    );
+    assert_eq!(
+        worker.lookup_invocation_result(&cancelled_key).await?,
+        LookupResult::Complete(Err(WorkerExecutorError::InvocationCancelled))
+    );
     executor.check_oplog_is_queryable(&worker_id).await?;
     Ok(())
 }
@@ -7408,7 +9359,7 @@ async fn invoke_with_wrong_parameters(
         .store()
         .await?;
 
-    let counter_id = agent_id!("Counter", "invoke-with-wrong-parameters");
+    let counter_id = agent_key!("Counter", "invoke-with-wrong-parameters");
     let worker_id = executor
         .start_agent(&component.id, counter_id.clone())
         .await?;
@@ -7450,7 +9401,7 @@ async fn stderr_returned_for_failed_component(
         .component_dep(&context.default_environment_id, agent_counters)
         .store()
         .await?;
-    let agent_id = agent_id!("FailingCounter", "failing-worker-1");
+    let agent_id = agent_key!("FailingCounter", "failing-worker-1");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
@@ -7472,7 +9423,14 @@ async fn stderr_returned_for_failed_component(
     let metadata = executor.get_worker_metadata(&worker_id).await?;
 
     let (next, all) = executor
-        .get_workers_metadata(&component.id, None, ScanCursor::default(), 100, true)
+        .get_workers_metadata(
+            &component.environment_id,
+            &agent_id.agent_type,
+            None,
+            ScanCursor::default(),
+            100,
+            true,
+        )
         .await?;
 
     assert!(result2.is_err());
@@ -7545,7 +9503,7 @@ async fn cancelling_pending_invocations(
         .store()
         .await?;
 
-    let agent_id = agent_id!("RpcBlockingCounter", "cancel-pending");
+    let agent_id = agent_key!("RpcBlockingCounter", "cancel-pending");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
@@ -7568,14 +9526,39 @@ async fn cancelling_pending_invocations(
         .ok_or_else(|| anyhow!("expected return value"))?;
 
     // await_promise (fire-and-forget) - worker suspends
+    let ik_await = IdempotencyKey::fresh();
     executor
-        .invoke_agent(
+        .invoke_agent_with_key(
             &component,
             &agent_id,
+            &ik_await,
             "await_promise",
             crate::raw_params(vec![promise_id_value.clone()]),
         )
         .await?;
+    let stored_ik_await = executor
+        .external_invocation_key(&worker_id.agent_id, &ik_await, "await_promise")
+        .await?;
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let started = executor
+                .get_oplog(&worker_id, OplogIndex::INITIAL)
+                .await?
+                .into_iter()
+                .any(|entry| {
+                    matches!(&entry.entry,
+                        PublicOplogEntry::AgentInvocationStarted(parameters)
+                            if matches!(&parameters.invocation,
+                                golem_common::model::oplog::PublicAgentInvocation::AgentMethodInvocation(method)
+                                    if method.invocation_id == stored_ik_await))
+                });
+            if started {
+                break anyhow::Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await??;
 
     // Queue inc_by(6) with ik2 and inc_by(7) with ik3 while suspended
     executor
@@ -7586,19 +9569,61 @@ async fn cancelling_pending_invocations(
         .invoke_agent_with_key(&component, &agent_id, &ik3, "inc_by", data_value!(7u64))
         .await?;
 
-    let cancel1 = executor.cancel_invocation(&worker_id, &ik1).await;
-    let cancel2 = executor.cancel_invocation(&worker_id, &ik2).await;
-    let cancel4 = executor.cancel_invocation(&worker_id, &ik4).await;
+    let stored_ik1 = executor
+        .external_invocation_key(&worker_id.agent_id, &ik1, "inc_by")
+        .await?;
+    let stored_ik2 = executor
+        .external_invocation_key(&worker_id.agent_id, &ik2, "inc_by")
+        .await?;
+    // A caller already waiting for ik2 is woken by its cancellation.
+    let waiter = tokio::spawn({
+        let executor = executor.clone();
+        let component = component.clone();
+        let agent_id = agent_id.clone();
+        let ik2 = ik2.clone();
+        async move {
+            executor
+                .invoke_and_await_agent_with_key(
+                    &component,
+                    &agent_id,
+                    &ik2,
+                    "inc_by",
+                    data_value!(6u64),
+                )
+                .await
+        }
+    });
+    let cancel1 = executor.cancel_invocation(&worker_id, &stored_ik1).await;
+    let cancel2 = executor.cancel_invocation(&worker_id, &stored_ik2).await;
+    let waited = tokio::time::timeout(Duration::from_secs(60), waiter)
+        .await
+        .map_err(|_| anyhow!("a waiter of a cancelled invocation must be woken"))??;
+    let waited_error = format!(
+        "{:?}",
+        waited.expect_err("a waiter of a cancelled invocation must not get a result")
+    );
+    assert!(
+        waited_error.contains("InvocationCancelled"),
+        "expected a cancelled outcome, got {waited_error}"
+    );
+    let cancel_running = executor
+        .cancel_invocation(&worker_id, &stored_ik_await)
+        .await
+        .expect_err("the running invocation cannot be cancelled yet");
+    assert!(
+        format!("{cancel_running:?}").contains("CannotCancelRunningInvocation"),
+        "{cancel_running:?}"
+    );
+    let stored_ik4 = executor
+        .external_invocation_key(&worker_id.agent_id, &ik4, "inc_by")
+        .await?;
+    let cancel4 = executor.cancel_invocation(&worker_id, &stored_ik4).await;
 
     // Extract oplog_idx from promise value to complete it
-    let oplog_idx = extract_oplog_idx_from_promise_id(&promise_id_value);
-
     executor
         .complete_promise(
-            &PromiseId {
-                agent_id: worker_id.clone(),
-                oplog_idx,
-            },
+            &executor.context.default_environment_id,
+            &promise_id_from_value(&promise_id_value),
             vec![42],
         )
         .await?;
@@ -7616,6 +9641,89 @@ async fn cancelling_pending_invocations(
     assert!(cancel2.is_ok() && cancel2.unwrap());
     assert!(cancel4.is_err()); // cannot cancel a non-existing invocation
     assert_eq!(final_value, 12);
+
+    // Reusing the cancelled key answers `cancelled` and does not run the call.
+    let reused = executor
+        .invoke_and_await_agent_with_key(&component, &agent_id, &ik2, "inc_by", data_value!(6u64))
+        .await;
+    let reused_error = format!(
+        "{:?}",
+        reused.expect_err("a cancelled key must not run again")
+    );
+    assert!(
+        reused_error.contains("InvocationCancelled"),
+        "expected a cancelled outcome, got {reused_error}"
+    );
+    // A second cancel of the same key reports that it is no longer pending.
+    assert!(!executor.cancel_invocation(&worker_id, &stored_ik2).await?);
+
+    let lookup_status = |executor: &TestWorkerExecutor| {
+        let start = golem_api_grpc::proto::golem::worker::InvocationStart {
+            target: Some(crate::agent::id_target(&worker_id)),
+            mode: golem_api_grpc::proto::golem::worker::AgentInvocationMode::Lookup as i32,
+            idempotency_key: Some(IdempotencyKey::new(stored_ik2.to_string()).into()),
+            component_owner_account_id: Some(component.account_id.into()),
+            environment_id: Some(component.environment_id.into()),
+            auth_ctx: Some(executor.auth_ctx().into()),
+            freshness_disposition:
+                golem_api_grpc::proto::golem::worker::InvocationFreshnessDisposition::MayExist
+                    as i32,
+            caller: Some(callers::anonymous().into()),
+            ..Default::default()
+        };
+        let executor = executor.clone();
+        async move {
+            executor
+                .invoke_agent_session(start)
+                .await
+                .map(|result| result.status)
+        }
+    };
+    assert_eq!(
+        lookup_status(&executor).await?,
+        Some(golem_api_grpc::proto::golem::worker::InvocationStatus::Cancelled as i32)
+    );
+
+    drop(executor);
+    let executor = start(deps, &context).await?;
+
+    assert_eq!(
+        lookup_status(&executor).await?,
+        Some(golem_api_grpc::proto::golem::worker::InvocationStatus::Cancelled as i32)
+    );
+
+    let reused = executor
+        .invoke_and_await_agent_with_key(&component, &agent_id, &ik2, "inc_by", data_value!(6u64))
+        .await;
+    let reused_error = format!(
+        "{:?}",
+        reused.expect_err("a cancelled key must stay cancelled after a restart")
+    );
+    assert!(
+        reused_error.contains("InvocationCancelled"),
+        "expected a cancelled outcome after restart, got {reused_error}"
+    );
+    let value_after_restart = executor
+        .invoke_and_await_agent(&component, &agent_id, "get_value", data_value!())
+        .await?
+        .into_typed::<u64>()?;
+    assert_eq!(value_after_restart, 12);
+    let cancelled_starts = executor
+        .get_oplog(&worker_id, OplogIndex::INITIAL)
+        .await?
+        .into_iter()
+        .filter(|entry| {
+            matches!(&entry.entry,
+                PublicOplogEntry::AgentInvocationStarted(parameters)
+                    if matches!(&parameters.invocation,
+                        golem_common::model::oplog::PublicAgentInvocation::AgentMethodInvocation(method)
+                            if method.invocation_id == stored_ik2))
+        })
+        .count();
+    assert_eq!(
+        cancelled_starts, 0,
+        "a cancelled invocation must never start"
+    );
     Ok(())
 }
 
@@ -7648,12 +9756,12 @@ async fn resolve_components_from_name(
         .store()
         .await?;
 
-    let target_agent_id = agent_id!("RpcCounter", "counter-1");
+    let target_agent_id = agent_key!("RpcCounter", "counter-1");
     executor
         .start_agent(&counter_component.id, target_agent_id)
         .await?;
 
-    let agent_id = agent_id!("GolemHostApi", "resolver-1");
+    let agent_id = agent_key!("GolemHostApi", "resolver-1");
     let resolve_worker = executor
         .start_agent(&resolver_component.id, agent_id.clone())
         .await?;
@@ -7704,8 +9812,8 @@ async fn scheduled_invocation(
     let server_agent_name = format!("scheduled-server-{}", context.redis_prefix());
     let client_agent_name = format!("scheduled-client-{}", context.redis_prefix());
 
-    let server_agent_id = agent_id!("ScheduledInvocationServer", server_agent_name.clone());
-    let client_agent_id = agent_id!("ScheduledInvocationClient", client_agent_name.clone());
+    let server_agent_id = agent_key!("ScheduledInvocationServer", server_agent_name.clone());
+    let client_agent_id = agent_key!("ScheduledInvocationClient", client_agent_name.clone());
 
     let server_worker = executor
         .start_agent(&component.id, server_agent_id.clone())
@@ -7714,12 +9822,18 @@ async fn scheduled_invocation(
         .start_agent(&component.id, client_agent_id.clone())
         .await?;
 
+    // The account that starts each schedule, and another account that calls the client before the
+    // scheduled call runs.
+    let scheduling_account = callers::account(AccountId::new());
+    let other_account = callers::account(AccountId::new());
+
     // first invocation: schedule increment in the future and poll
     {
         executor
-            .invoke_and_await_agent(
+            .invoke_and_await_agent_as_caller(
                 &component,
                 &client_agent_id,
+                scheduling_account.clone(),
                 "test1",
                 data_value!(server_agent_name.clone()),
             )
@@ -7805,8 +9919,262 @@ async fn scheduled_invocation(
         }
     }
 
+    // fourth invocation: a schedule keeps the caller of the invocation that made it, also when
+    // another caller invokes the scheduling agent before the scheduled call runs
+    {
+        let late_server_name = format!("scheduled-late-server-{}", context.redis_prefix());
+        let late_server_agent_id =
+            agent_key!("ScheduledInvocationServer", late_server_name.clone());
+        let late_server = executor
+            .start_agent(&component.id, late_server_agent_id.clone())
+            .await?;
+        let due = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(3);
+        executor
+            .invoke_and_await_agent_as_caller(
+                &component,
+                &client_agent_id,
+                scheduling_account.clone(),
+                "schedule_at",
+                data_value!(
+                    late_server_name,
+                    due.as_second() as u64,
+                    due.subsec_nanosecond() as u32
+                ),
+            )
+            .await?;
+        executor
+            .invoke_and_await_agent_as_caller(
+                &component,
+                &client_agent_id,
+                other_account,
+                "get_global_value",
+                data_value!(),
+            )
+            .await?;
+        assert!(
+            jiff::Timestamp::now() < due,
+            "the second caller must reach the client before the scheduled call runs"
+        );
+        loop {
+            let value = executor
+                .invoke_and_await_agent(
+                    &component,
+                    &late_server_agent_id,
+                    "get_global_value",
+                    data_value!(),
+                )
+                .await?
+                .into_typed::<u64>()?;
+            if value == 17 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        let client = callers::agent_in(
+            client_worker.agent_id,
+            client_agent_id.agent_type.clone(),
+            executor
+                .get_worker_metadata(&client_worker)
+                .await?
+                .fingerprint,
+            component.environment_id,
+        )
+        .immediate;
+        let expected = golem_common::model::caller::Caller {
+            immediate: client,
+            ..scheduling_account.clone()
+        };
+        let recorded = executor
+            .recorded_callers(&late_server.agent_id)
+            .await
+            .into_iter()
+            .filter(|(name, _)| name.ends_with("inc_global_by"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            recorded
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>(),
+            ["pending inc_global_by", "inc_global_by"]
+        );
+        for (name, recorded) in recorded {
+            assert_eq!(recorded, expected, "{name}");
+        }
+
+        // The first schedule recorded the same caller.
+        let first = executor
+            .recorded_callers(&server_worker.agent_id)
+            .await
+            .into_iter()
+            .filter(|(name, _)| name == "inc_global_by")
+            .map(|(_, caller)| caller)
+            .collect::<Vec<_>>();
+        assert_eq!(first, [expected]);
+    }
+
     executor.check_oplog_is_queryable(&client_worker).await?;
     executor.check_oplog_is_queryable(&server_worker).await?;
+    Ok(())
+}
+
+#[test]
+#[timeout("4m")]
+async fn invocation_identity_rejects_changed_payload_and_scope_after_reconstruction(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    use golem_common::model::AgentInvocation;
+    use golem_common::model::oplog::PublicAgentInvocation;
+
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_rpc_rust)
+        .store()
+        .await?;
+    let agent = agent_key!("ScheduledInvocationServer", "request-conflict");
+    let target = executor.start_agent(&component.id, agent.clone()).await?;
+    let owned = target.clone();
+    drop(executor);
+
+    let pending_key = golem_common::model::InvocationId(uuid::Uuid::new_v4());
+    let complete_key = golem_common::model::InvocationId(uuid::Uuid::new_v4());
+    let raced_key = golem_common::model::InvocationId(uuid::Uuid::new_v4());
+    let deadline = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1);
+    let request =
+        |key: &golem_common::model::InvocationId, value, scope_card| AgentInvocation::AgentMethod {
+            idempotency_key: *key,
+            method_name: "inc_global_by".to_string(),
+            allow_streams: false,
+            input: data_value!(value).into_parts().1.try_into().unwrap(),
+            invocation_context: InvocationContextStack::fresh(),
+            caller: callers::anonymous(),
+            scope_card,
+        };
+    let changed_card = ScopeCard {
+        scope_card_id: CardId::new(),
+        root_card_ids: vec![],
+        lower_positive: vec![],
+        lower_negative: vec![],
+        upper_positive: vec![],
+        upper_negative: vec![],
+        expires_at: None,
+    };
+    for round in 0..2 {
+        let executor = start(deps, &context).await?;
+        assert_eq!(
+            executor
+                .invoke_and_await_agent(&component, &agent, "get_global_value", data_value!())
+                .await?
+                .into_typed::<u64>()?,
+            if round == 0 { 0 } else { 23 }
+        );
+        let worker = executor.active_agent(&owned).await.unwrap().primary();
+        let (left, right) = tokio::join!(
+            worker.schedule_invocation(request(&raced_key, 31u64, None), deadline),
+            worker.schedule_invocation(request(&raced_key, 37u64, None), deadline),
+        );
+        let conflict = match (left, right) {
+            (Ok(_), Err(error)) | (Err(error), Ok(_)) => error,
+            other => panic!("concurrent changed requests must accept exactly one: {other:?}"),
+        };
+        assert!(
+            matches!(conflict, WorkerExecutorError::InvalidRequest { details } if details.starts_with("IdempotencyConflict:"))
+        );
+        let receipt = worker
+            .schedule_invocation(request(&pending_key, 17u64, None), deadline)
+            .await?;
+        assert_eq!(
+            worker
+                .schedule_invocation(
+                    request(&pending_key, 17u64, None),
+                    deadline + jiff::SignedDuration::from_hours(1)
+                )
+                .await?,
+            receipt,
+        );
+        worker
+            .clone()
+            .invoke_and_await(request(&complete_key, 23u64, None))
+            .await?;
+        worker
+            .clone()
+            .invoke_and_await(request(&complete_key, 23u64, None))
+            .await?;
+
+        for key in [&pending_key, &complete_key] {
+            for changed in [
+                request(key, 999u64, None),
+                request(
+                    key,
+                    if key == &pending_key { 17u64 } else { 23 },
+                    Some(changed_card.clone()),
+                ),
+            ] {
+                let error = worker
+                    .clone()
+                    .invoke(changed)
+                    .await
+                    .err()
+                    .expect("changed request must be rejected");
+                assert!(
+                    matches!(error, WorkerExecutorError::InvalidRequest { details } if details.starts_with("IdempotencyConflict:")),
+                    "round {round}"
+                );
+            }
+        }
+        let error = worker
+            .schedule_invocation(request(&pending_key, 999u64, None), deadline)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, WorkerExecutorError::InvalidRequest { details } if details.starts_with("IdempotencyConflict:"))
+        );
+        assert_eq!(
+            executor
+                .invoke_and_await_agent(&component, &agent, "get_global_value", data_value!())
+                .await?
+                .into_typed::<u64>()?,
+            23
+        );
+        let entries = executor.get_oplog(&target, OplogIndex::INITIAL).await?;
+        let mut pending_count = 0;
+        let mut raced_count = 0;
+        let mut started_count = 0;
+        for entry in entries {
+            match entry.entry {
+                PublicOplogEntry::PendingAgentInvocation(parameters) => {
+                    raced_count += usize::from(
+                        matches!(&parameters.invocation, PublicAgentInvocation::AgentMethodInvocation(method) if method.invocation_id == raced_key),
+                    );
+                    if matches!(&parameters.invocation, PublicAgentInvocation::AgentMethodInvocation(method) if method.invocation_id == pending_key)
+                    {
+                        pending_count += 1;
+                        assert_eq!(
+                            parameters.not_before.unwrap().to_millis(),
+                            deadline.as_millisecond() as u64
+                                + u64::from(
+                                    !(deadline.subsec_nanosecond() as u32)
+                                        .is_multiple_of(1_000_000)
+                                )
+                        );
+                    }
+                }
+                PublicOplogEntry::AgentInvocationStarted(parameters) => {
+                    if matches!(&parameters.invocation, PublicAgentInvocation::AgentMethodInvocation(method) if method.invocation_id == complete_key)
+                    {
+                        started_count += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(pending_count, 1);
+        assert_eq!(raced_count, 1);
+        assert_eq!(started_count, 1);
+    }
     Ok(())
 }
 
@@ -7821,16 +10189,17 @@ async fn grpc_schedule_commits_pending_without_loading_target(
         InvocationRequest, InvocationStart, invocation_request, invocation_response,
     };
     use golem_common::model::oplog::PublicAgentInvocation;
+    use golem_common::model::{IdempotencyScope, InvocationRequestKey, OwnedInvocationId};
 
     let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
+    let mut executor = start(deps, &context).await?;
     let component = executor
         .component_dep(&context.default_environment_id, agent_rpc_rust)
         .store()
         .await?;
-    let agent = agent_id!("ScheduledInvocationServer", "grpc-scheduled");
+    let agent = agent_key!("ScheduledInvocationServer", "grpc-scheduled");
     let target = executor.start_agent(&component.id, agent.clone()).await?;
-    let owned = OwnedAgentId::new(component.environment_id, &target);
+    let owned = target.clone();
     tokio::time::timeout(Duration::from_secs(30), async {
         while executor.worker_is_loaded(&owned).await {
             executor.stop_worker_if_idle(&owned).await?;
@@ -7841,81 +10210,128 @@ async fn grpc_schedule_commits_pending_without_loading_target(
     .await??;
     assert!(!executor.worker_is_loaded(&owned).await);
     let fingerprint = executor.get_worker_metadata(&target).await?.fingerprint;
-    let key = IdempotencyKey::new("scheduled-key-not-a-uuid".to_string());
-    let future = Utc::now() + chrono::Duration::hours(1);
+    let raw_key = IdempotencyKey::new("scheduled-key-not-a-uuid".to_string());
+    let scope = executor.idempotency_scope().unwrap();
+    assert!(matches!(scope, IdempotencyScope::Pair { .. }));
+    let request_key = InvocationRequestKey::external(Some(scope.clone()), Some(&raw_key));
+    let key = OwnedInvocationId::external(
+        target.agent_id,
+        fingerprint,
+        "inc_global_by",
+        Some(scope),
+        Some(&raw_key),
+    )
+    .id();
+    assert_ne!(key.to_string(), raw_key.value);
+    let future = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1);
 
-    // A same-key retry must preserve both the original input and the original deadline.
-    for (at, value) in [(future, 101u64), (future + chrono::Duration::hours(1), 999)] {
-        let (_, input) = data_value!(value).into_parts();
-        let request = InvocationRequest {
-            request: Some(invocation_request::Request::Start(InvocationStart {
-                agent_id: Some(target.clone().into()),
-                method_name: Some("inc_global_by".to_string()),
-                input: Some(input.try_into().map_err(anyhow::Error::msg)?),
-                idempotency_key: Some(key.clone().into()),
-                auth_ctx: Some(executor.auth_ctx().into()),
-                environment_id: Some(component.environment_id.into()),
-                component_owner_account_id: Some(component.account_id.into()),
-                mode: golem_api_grpc::proto::golem::worker::AgentInvocationMode::Schedule as i32,
-                schedule_at: Some(prost_types::Timestamp {
-                    seconds: at.timestamp(),
-                    nanos: at.timestamp_subsec_nanos() as i32,
-                }),
-                ..Default::default()
-            })),
-        };
-        let (sender, receiver) = tokio::sync::mpsc::channel(1);
-        sender.send(request).await?;
-        let mut responses = executor
-            .client
-            .clone()
-            .invoke_agent_session(tokio_stream::wrappers::ReceiverStream::new(receiver))
-            .await?
-            .into_inner();
-        let mut accepted = false;
-        while let Some(response) = responses.message().await? {
-            match response.response {
-                Some(invocation_response::Response::Accepted(_)) => accepted = true,
-                Some(invocation_response::Response::Rejected(error)) => {
-                    bail!("schedule was rejected: {error:?}")
-                }
-                Some(invocation_response::Response::Finished(completion)) => {
-                    assert!(matches!(
+    for round in 0..2 {
+        if round == 1 {
+            drop(executor);
+            executor = start(deps, &context).await?;
+        }
+        // A repair may change its proposed deadline, but cannot change the accepted input.
+        for (at, value) in [
+            (future, 101u64),
+            (future + jiff::SignedDuration::from_hours(1), 101),
+            (future + jiff::SignedDuration::from_hours(1), 999),
+        ] {
+            let (_, input) = data_value!(value).into_parts();
+            let request = InvocationRequest {
+                request: Some(invocation_request::Request::Start(InvocationStart {
+                    target: Some(crate::agent::id_target(&target)),
+                    method_name: Some("inc_global_by".to_string()),
+                    input: Some(input.try_into().map_err(anyhow::Error::msg)?),
+                    idempotency_key: Some(raw_key.clone().into()),
+                    request_key: Some(request_key.clone().into()),
+                    expected_callee_fingerprint: Some(fingerprint.0.into()),
+                    auth_ctx: Some(executor.auth_ctx().into()),
+                    environment_id: Some(component.environment_id.into()),
+                    component_owner_account_id: Some(component.account_id.into()),
+                    mode: golem_api_grpc::proto::golem::worker::AgentInvocationMode::Schedule
+                        as i32,
+                    schedule_at: Some(prost_types::Timestamp {
+                        seconds: at.as_second(),
+                        nanos: at.subsec_nanosecond() as u32 as i32,
+                    }),
+                    caller: Some(callers::anonymous().into()),
+                    ..Default::default()
+                })),
+            };
+            let (sender, receiver) = tokio::sync::mpsc::channel(1);
+            sender.send(request).await?;
+            let mut responses = executor
+                .client
+                .clone()
+                .invoke_agent_session(tokio_stream::wrappers::ReceiverStream::new(receiver))
+                .await?
+                .into_inner();
+            let mut accepted = false;
+            let mut conflict = false;
+            while let Some(response) = responses.message().await? {
+                match response.response {
+                    Some(invocation_response::Response::Accepted(acceptance)) => {
+                        assert_eq!(acceptance.idempotency_key, Some(key.into()));
+                        assert_eq!(acceptance.callee_fingerprint, None);
+                        accepted = true;
+                    }
+                    Some(invocation_response::Response::Rejected(error)) => {
+                        assert_eq!(value, 999, "unchanged schedule was rejected: {error:?}");
+                        assert_eq!(
+                        error.reason,
+                        golem_api_grpc::proto::golem::worker::InvocationRejectionReason::IdempotencyConflict as i32,
+                    );
+                        let worker_error: WorkerExecutorError = error
+                            .worker_error
+                            .expect("conflict must retain its worker error")
+                            .try_into()
+                            .map_err(anyhow::Error::msg)?;
+                        assert!(
+                            matches!(worker_error, WorkerExecutorError::InvalidRequest { details } if details.starts_with("IdempotencyConflict:"))
+                        );
+                        conflict = true;
+                    }
+                    Some(invocation_response::Response::Finished(completion)) => {
+                        assert!(matches!(
                         completion.outcome,
                         Some(golem_api_grpc::proto::golem::worker::invocation_session_completion::Outcome::Success(_))
                     ), "schedule failed: {completion:?}");
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
+            assert_eq!(accepted, value == 101);
+            assert_eq!(conflict, value == 999);
+            assert!(!executor.worker_is_loaded(&owned).await);
+            drop(sender);
         }
-        assert!(accepted);
-        assert!(!executor.worker_is_loaded(&owned).await);
-        drop(sender);
-    }
-    let entries = executor.get_oplog(&target, OplogIndex::INITIAL).await?;
-    let pending = entries
+        let entries = executor.get_oplog(&target, OplogIndex::INITIAL).await?;
+        assert!(!entries.iter().any(|entry| matches!(&entry.entry,
+            PublicOplogEntry::PendingAgentInvocation(parameters)
+                if matches!(&parameters.invocation, PublicAgentInvocation::AgentMethodInvocation(method)
+                    if method.invocation_id.to_string() == raw_key.value)
+        )), "the raw external seed must not become a persisted invocation or alias");
+        let pending = entries
         .iter()
         .filter_map(|entry| match &entry.entry {
             PublicOplogEntry::PendingAgentInvocation(parameters)
                 if matches!(&parameters.invocation, PublicAgentInvocation::AgentMethodInvocation(method)
-                    if method.idempotency_key == key) => Some(parameters),
+                    if method.invocation_id == key) => Some(parameters),
             _ => None,
         })
         .collect::<Vec<_>>();
-    assert_eq!(pending.len(), 1);
-    let expected_millis = future.timestamp_millis() as u64
-        + u64::from(!future.timestamp_subsec_nanos().is_multiple_of(1_000_000));
-    assert_eq!(pending[0].not_before.unwrap().to_millis(), expected_millis);
-    let PublicAgentInvocation::AgentMethodInvocation(method) = &pending[0].invocation else {
-        unreachable!()
-    };
-    assert_eq!(
-        method.function_input.clone().into_parts().1,
-        data_value!(101u64).into_parts().1
-    );
-
-    drop(executor);
-    let executor = start(deps, &context).await?;
+        assert_eq!(pending.len(), 1);
+        let expected_millis = future.as_millisecond() as u64
+            + u64::from(!(future.subsec_nanosecond() as u32).is_multiple_of(1_000_000));
+        assert_eq!(pending[0].not_before.unwrap().to_millis(), expected_millis);
+        let PublicAgentInvocation::AgentMethodInvocation(method) = &pending[0].invocation else {
+            unreachable!()
+        };
+        assert_eq!(
+            golem_test_framework::dsl::original_native_method_input(&method.function_input)?,
+            data_value!(101u64).into_parts().1
+        );
+    }
     assert_eq!(
         executor.get_worker_metadata(&target).await?.fingerprint,
         fingerprint
@@ -7924,7 +10340,7 @@ async fn grpc_schedule_commits_pending_without_loading_target(
         .invoke_and_await_agent(&component, &agent, "get_global_value", data_value!())
         .await?;
     assert_eq!(value.into_typed::<u64>()?, 0);
-    let status = executor.attached_agent_status(&target).await?;
+    let status = executor.attached_agent_status(&target.agent_id).await?;
     assert!(
         status
             .pending_invocations
@@ -7951,11 +10367,11 @@ async fn due_wake_runs_scheduled_invocation_on_unloaded_target(
         .store()
         .await?;
     let server_name = "unloaded-due-wake";
-    let server = agent_id!("ScheduledInvocationServer", server_name);
-    let caller = agent_id!("ScheduledInvocationClient", "unloaded-due-wake-owner");
+    let server = agent_key!("ScheduledInvocationServer", server_name);
+    let caller = agent_key!("ScheduledInvocationClient", "unloaded-due-wake-owner");
     let target = executor.start_agent(&component.id, server.clone()).await?;
     executor.start_agent(&component.id, caller.clone()).await?;
-    let owned = OwnedAgentId::new(component.environment_id, &target);
+    let owned = target.clone();
     tokio::time::timeout(Duration::from_secs(30), async {
         while executor.worker_is_loaded(&owned).await {
             executor.stop_worker_if_idle(&owned).await?;
@@ -7965,7 +10381,7 @@ async fn due_wake_runs_scheduled_invocation_on_unloaded_target(
     })
     .await??;
 
-    let due = Utc::now() + chrono::Duration::seconds(3);
+    let due = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(3);
     executor
         .invoke_and_await_agent(
             &component,
@@ -7973,8 +10389,8 @@ async fn due_wake_runs_scheduled_invocation_on_unloaded_target(
             "schedule_at",
             data_value!(
                 server_name.to_string(),
-                due.timestamp() as u64,
-                due.timestamp_subsec_nanos()
+                due.as_second() as u64,
+                due.subsec_nanosecond() as u32
             ),
         )
         .await?;
@@ -7997,14 +10413,14 @@ async fn due_wake_runs_scheduled_invocation_on_unloaded_target(
                         if let PublicAgentInvocation::AgentMethodInvocation(method) =
                             parameters.invocation
                         {
-                            key = Some(method.idempotency_key);
+                            key = Some(method.invocation_id);
                             not_before = parameters.not_before;
                         }
                     }
                     PublicOplogEntry::AgentInvocationStarted(parameters) => {
                         current = matches!(&parameters.invocation,
                             PublicAgentInvocation::AgentMethodInvocation(method)
-                                if Some(&method.idempotency_key) == key.as_ref());
+                                if Some(&method.invocation_id) == key.as_ref());
                         if current {
                             started += 1;
                             started_at.push(parameters.timestamp);
@@ -8033,7 +10449,7 @@ async fn due_wake_runs_scheduled_invocation_on_unloaded_target(
     assert_eq!(finished, 1);
     assert!(
         executor
-            .attached_agent_status(&target)
+            .attached_agent_status(&target.agent_id)
             .await?
             .pending_invocations
             .iter()
@@ -8075,10 +10491,20 @@ async fn owner_load_restores_lost_invocation_wake(
 
     #[async_trait]
     impl SchedulerStorage for LoseFirstWake {
+        async fn reschedule(
+            &self,
+            id: &ScheduleId,
+            owner: uuid::Uuid,
+            due: jiff::Timestamp,
+            now: jiff::Timestamp,
+        ) -> Result<bool, SchedulerStorageError> {
+            self.inner.reschedule(id, owner, due, now).await
+        }
+
         async fn insert(
             &self,
             id: ScheduleId,
-            due: chrono::DateTime<Utc>,
+            due: jiff::Timestamp,
             shard: ShardId,
             action: &[u8],
         ) -> Result<(), SchedulerStorageError> {
@@ -8096,9 +10522,26 @@ async fn owner_load_restores_lost_invocation_wake(
             self.inner.cancel(id).await
         }
 
+        async fn get_action(
+            &self,
+            id: &ScheduleId,
+        ) -> Result<Option<Vec<u8>>, SchedulerStorageError> {
+            self.inner.get_action(id).await
+        }
+
+        async fn replace_action(
+            &self,
+            id: &ScheduleId,
+            expected: &[u8],
+            action: &[u8],
+            due: jiff::Timestamp,
+        ) -> Result<bool, SchedulerStorageError> {
+            self.inner.replace_action(id, expected, action, due).await
+        }
+
         async fn claim_due(
             &self,
-            now: chrono::DateTime<Utc>,
+            now: jiff::Timestamp,
             assignment: &ShardAssignment,
             limit: u32,
             ttl: Duration,
@@ -8108,7 +10551,7 @@ async fn owner_load_restores_lost_invocation_wake(
 
         async fn count_due(
             &self,
-            now: chrono::DateTime<Utc>,
+            now: jiff::Timestamp,
             assignment: &ShardAssignment,
         ) -> Result<u64, SchedulerStorageError> {
             self.inner.count_due(now, assignment).await
@@ -8118,17 +10561,19 @@ async fn owner_load_restores_lost_invocation_wake(
             &self,
             id: &ScheduleId,
             owner: uuid::Uuid,
-            until: chrono::DateTime<Utc>,
+            until: jiff::Timestamp,
+            now: jiff::Timestamp,
         ) -> Result<bool, SchedulerStorageError> {
-            self.inner.extend_lease(id, owner, until).await
+            self.inner.extend_lease(id, owner, until, now).await
         }
 
         async fn ack(
             &self,
             id: &ScheduleId,
             owner: uuid::Uuid,
+            now: jiff::Timestamp,
         ) -> Result<bool, SchedulerStorageError> {
-            self.inner.ack(id, owner).await
+            self.inner.ack(id, owner, now).await
         }
     }
 
@@ -8152,17 +10597,17 @@ async fn owner_load_restores_lost_invocation_wake(
         .store()
         .await?;
     let server_name = "lost-wake-target";
-    let server = agent_id!("ScheduledInvocationServer", server_name);
-    let caller = agent_id!("ScheduledInvocationClient", "lost-wake-owner");
+    let server = agent_key!("ScheduledInvocationServer", server_name);
+    let caller = agent_key!("ScheduledInvocationClient", "lost-wake-owner");
     let target = executor.start_agent(&component.id, server.clone()).await?;
     executor.start_agent(&component.id, caller.clone()).await?;
-    let due = Utc::now() + chrono::Duration::seconds(20);
+    let due = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(20);
     executor
         .invoke_and_await_agent(
             &component,
             &caller,
             "schedule_at",
-            data_value!(server_name.to_string(), due.timestamp() as u64, 0u32),
+            data_value!(server_name.to_string(), due.as_second() as u64, 0u32),
         )
         .await?;
     assert!(
@@ -8182,7 +10627,7 @@ async fn owner_load_restores_lost_invocation_wake(
         0
     );
     assert!(
-        Utc::now() < due,
+        jiff::Timestamp::now() < due,
         "the owner load must precede the scheduled deadline"
     );
 
@@ -8200,13 +10645,13 @@ async fn owner_load_restores_lost_invocation_wake(
                         if let PublicAgentInvocation::AgentMethodInvocation(method) =
                             parameters.invocation
                         {
-                            scheduled = Some(method.idempotency_key);
+                            scheduled = Some(method.invocation_id);
                         }
                     }
                     PublicOplogEntry::AgentInvocationStarted(parameters) => {
                         current = matches!(&parameters.invocation,
                             PublicAgentInvocation::AgentMethodInvocation(method)
-                                if Some(&method.idempotency_key) == scheduled.as_ref());
+                                if Some(&method.invocation_id) == scheduled.as_ref());
                         started += usize::from(current);
                     }
                     PublicOplogEntry::AgentInvocationFinished(_) if current => finished = true,
@@ -8248,40 +10693,46 @@ async fn local_schedule_rejects_recreated_cached_target(
         .component_dep(&context.default_environment_id, agent_rpc_rust)
         .store()
         .await?;
-    let server = agent_id!("ScheduledInvocationServer", "stale-local-schedule");
+    let server = agent_key!("ScheduledInvocationServer", "stale-local-schedule");
     let target = executor.start_agent(&component.id, server.clone()).await?;
     let original = executor.get_worker_metadata(&target).await?.fingerprint;
     executor.delete_worker(&target).await?;
     executor.start_agent(&component.id, server).await?;
     let successor = executor.get_worker_metadata(&target).await?.fingerprint;
     assert_ne!(original, successor);
-    let owned = OwnedAgentId::new(component.environment_id, &target);
+    let owned = target.clone();
     let worker = executor.active_agent(&owned).await.unwrap().primary();
     let key = IdempotencyKey::new("stale-incarnation-schedule".to_string());
+    let accepted_id = golem_common::model::InvocationRequestKey::Internal(key.clone())
+        .finalize(target.agent_id, original, "inc_global_by")
+        .id();
     let result = worker
         .all()
         .rpc()
         .schedule_invocation(
             &owned,
             original,
+            golem_common::model::InvocationRequestKey::Internal(key.clone()),
             AgentInvocation::AgentMethod {
-                idempotency_key: key.clone(),
+                idempotency_key: accepted_id,
                 method_name: "inc_global_by".to_string(),
-                input: data_value!(91u64).into_parts().1,
+                allow_streams: false,
+                input: data_value!(91u64).into_parts().1.try_into().unwrap(),
                 invocation_context: InvocationContextStack::fresh(),
-                principal: Principal::anonymous(),
+                caller: callers::anonymous(),
                 scope_card: None,
             },
-            Utc::now() + chrono::Duration::hours(1),
+            jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1),
+            &target.agent_id,
             &AuthCtx::System,
         )
         .await;
     let successor_pending = executor
-        .attached_agent_status(&target)
+        .attached_agent_status(&target.agent_id)
         .await?
         .pending_invocations
         .iter()
-        .any(|pending| pending.has_idempotency_key(&key));
+        .any(|pending| pending.has_idempotency_key(&accepted_id));
     assert!(
         result.is_err() && !successor_pending,
         "an exact-existing schedule for {original:?} must reject its cached successor {successor:?} without pending work; result={result:?}, successor_pending={successor_pending}"
@@ -8299,7 +10750,6 @@ async fn scheduled_cancellation_linearizes_with_invocation_start(
 ) -> anyhow::Result<()> {
     use anyhow::Context;
     use golem_common::model::AgentInvocation;
-    use golem_common::model::agent::AgentPrincipal;
     use golem_common::model::oplog::PublicAgentInvocation;
 
     let context = TestContext::new(last_unique_id);
@@ -8308,34 +10758,35 @@ async fn scheduled_cancellation_linearizes_with_invocation_start(
         .component_dep(&context.default_environment_id, agent_rpc_rust)
         .store()
         .await?;
-    let server = agent_id!("ScheduledInvocationServer", "schedule-start-race");
+    let server = agent_key!("ScheduledInvocationServer", "schedule-start-race");
     let target = executor.start_agent(&component.id, server.clone()).await?;
     let owner = executor
         .start_agent(
             &component.id,
-            agent_id!("ScheduledInvocationClient", "schedule-race-owner"),
+            agent_key!("ScheduledInvocationClient", "schedule-race-owner"),
         )
         .await?;
-    let owned = OwnedAgentId::new(component.environment_id, &target);
+    let owned = target.clone();
     let worker = executor.active_agent(&owned).await.unwrap().primary();
-    let cancelled_key = IdempotencyKey::new("cancel-before-start".to_string());
-    let started_key = IdempotencyKey::new("start-before-cancel".to_string());
+    let cancelled_key = golem_common::model::InvocationId(uuid::Uuid::new_v4());
+    let started_key = golem_common::model::InvocationId(uuid::Uuid::new_v4());
 
-    for (key, value, cancel_wins) in [
-        (cancelled_key.clone(), 71u64, true),
-        (started_key.clone(), 29u64, false),
-    ] {
-        let due = Utc::now() + chrono::Duration::seconds(5);
-        let receipt = worker
+    for (key, value, cancel_wins) in [(cancelled_key, 71u64, true), (started_key, 29u64, false)] {
+        let due = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(5);
+        worker
             .schedule_invocation(
                 AgentInvocation::AgentMethod {
-                    idempotency_key: key.clone(),
+                    idempotency_key: key,
                     method_name: "inc_global_by".to_string(),
-                    input: data_value!(value).into_parts().1,
+                    allow_streams: false,
+                    input: data_value!(value).into_parts().1.try_into().unwrap(),
                     invocation_context: InvocationContextStack::fresh(),
-                    principal: Principal::Agent(AgentPrincipal {
-                        agent_id: owner.clone(),
-                    }),
+                    caller: callers::agent(
+                        owner.agent_id,
+                        golem_common::model::agent::AgentTypeName(
+                            "ScheduledInvocationClient".to_string(),
+                        ),
+                    ),
                     scope_card: None,
                 },
                 due,
@@ -8357,7 +10808,7 @@ async fn scheduled_cancellation_linearizes_with_invocation_start(
             0,
             "the scheduled mutation must not execute before its deadline"
         );
-        let status = executor.attached_agent_status(&target).await?;
+        let status = executor.attached_agent_status(&target.agent_id).await?;
         let pending = status
             .pending_invocations
             .iter()
@@ -8366,28 +10817,28 @@ async fn scheduled_cancellation_linearizes_with_invocation_start(
 
         if cancel_wins {
             let (selected, release_selection) =
-                executor.gate_next_oplog_read(&target, pending.oplog_index);
+                executor.gate_next_oplog_read(&target.agent_id, pending.oplog_index);
             assert!(
-                Utc::now() < due,
+                jiff::Timestamp::now() < due,
                 "the selection gate must precede the deadline"
             );
             tokio::time::timeout(Duration::from_secs(30), selected)
                 .await
                 .context("waiting for selected invocation hydration timed out")??;
             // Hydration has selected the pending item, but cancellation can still remove it.
-            assert!(
-                tokio::time::timeout(
-                    Duration::from_secs(30),
-                    worker.cancel_scheduled_invocation(key.clone(), receipt, &owner),
-                )
-                .await
-                .context("cancelling the selected invocation before Started timed out")??
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(30), worker.cancel_invocation(key))
+                    .await
+                    .context("cancelling the selected invocation before Started timed out")??,
+                golem_worker_executor::worker::CancelInvocationOutcome::Withdrawn
             );
             release_selection.send(()).unwrap();
         } else {
-            let mut started = executor.gate_next_invocation_started_append(&target).await;
+            let mut started = executor
+                .gate_next_invocation_started_append(&target.agent_id)
+                .await;
             assert!(
-                Utc::now() < due,
+                jiff::Timestamp::now() < due,
                 "the Started gate must precede the deadline"
             );
             assert!(
@@ -8400,10 +10851,8 @@ async fn scheduled_cancellation_linearizes_with_invocation_start(
             let (blocked_tx, blocked_rx) = tokio::sync::oneshot::channel();
             let cancel = tokio::spawn({
                 let worker = worker.clone();
-                let owner = owner.clone();
                 async move {
-                    let mut cancellation =
-                        Box::pin(worker.cancel_scheduled_invocation(key, receipt, &owner));
+                    let mut cancellation = Box::pin(worker.cancel_invocation(key));
                     assert!(futures::poll!(&mut cancellation).is_pending());
                     blocked_tx.send(()).unwrap();
                     cancellation.await
@@ -8414,10 +10863,11 @@ async fn scheduled_cancellation_linearizes_with_invocation_start(
                 .context("waiting for cancellation to block behind Started timed out")??;
             // The Started append holds the instance lock; cancellation has already tried it.
             drop(started);
-            assert!(
-                !tokio::time::timeout(Duration::from_secs(30), cancel)
+            assert_ne!(
+                tokio::time::timeout(Duration::from_secs(30), cancel)
                     .await
-                    .context("cancellation did not finish after releasing Started")???
+                    .context("cancellation did not finish after releasing Started")???,
+                golem_worker_executor::worker::CancelInvocationOutcome::Withdrawn
             );
         }
 
@@ -8439,14 +10889,14 @@ async fn scheduled_cancellation_linearizes_with_invocation_start(
 
         let entries = executor.get_oplog(&target, OplogIndex::INITIAL).await?;
         let mut current_key = None;
-        let mut pairs = HashMap::<IdempotencyKey, (usize, usize)>::new();
+        let mut pairs = HashMap::<golem_common::model::InvocationId, (usize, usize)>::new();
         for entry in entries {
             match entry.entry {
                 PublicOplogEntry::AgentInvocationStarted(parameters) => {
                     current_key = match parameters.invocation {
                         PublicAgentInvocation::AgentMethodInvocation(method) => {
-                            pairs.entry(method.idempotency_key.clone()).or_default().0 += 1;
-                            Some(method.idempotency_key)
+                            pairs.entry(method.invocation_id).or_default().0 += 1;
+                            Some(method.invocation_id)
                         }
                         _ => None,
                     };
@@ -8479,7 +10929,6 @@ async fn cancelled_schedule_retry_stays_cancelled_after_restart(
     #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
     use golem_common::model::AgentInvocation;
-    use golem_common::model::agent::AgentPrincipal;
     use golem_common::model::oplog::OplogEntry;
     use golem_worker_executor::model::LookupResult;
 
@@ -8496,35 +10945,37 @@ async fn cancelled_schedule_retry_stays_cancelled_after_restart(
         .component_dep(&context.default_environment_id, agent_rpc_rust)
         .store()
         .await?;
-    let server = agent_id!("ScheduledInvocationServer", "cancelled-schedule-retry");
+    let server = agent_key!("ScheduledInvocationServer", "cancelled-schedule-retry");
     let target = executor.start_agent(&component.id, server.clone()).await?;
     let owner = executor
         .start_agent(
             &component.id,
-            agent_id!("ScheduledInvocationClient", "cancelled-schedule-owner"),
+            agent_key!("ScheduledInvocationClient", "cancelled-schedule-owner"),
         )
         .await?;
-    let invocation = |key: &IdempotencyKey, value: u64| AgentInvocation::AgentMethod {
-        idempotency_key: key.clone(),
-        method_name: "inc_global_by".to_string(),
-        input: data_value!(value).into_parts().1,
-        invocation_context: InvocationContextStack::fresh(),
-        principal: Principal::Agent(AgentPrincipal {
-            agent_id: owner.clone(),
-        }),
-        scope_card: None,
-    };
-    let owned = OwnedAgentId::new(component.environment_id, &target);
-    let key = IdempotencyKey::fresh();
-    let due = Utc::now() + chrono::Duration::seconds(5);
+    let invocation =
+        |key: &golem_common::model::InvocationId, value: u64| AgentInvocation::AgentMethod {
+            idempotency_key: *key,
+            method_name: "inc_global_by".to_string(),
+            allow_streams: false,
+            input: data_value!(value).into_parts().1.try_into().unwrap(),
+            invocation_context: InvocationContextStack::fresh(),
+            caller: callers::agent(
+                owner.agent_id,
+                golem_common::model::agent::AgentTypeName("ScheduledInvocationClient".to_string()),
+            ),
+            scope_card: None,
+        };
+    let owned = target.clone();
+    let key = golem_common::model::InvocationId(uuid::Uuid::new_v4());
+    let due = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(5);
     let worker = executor.active_agent(&owned).await.unwrap().primary();
     let receipt = worker
         .schedule_invocation(invocation(&key, 71), due)
         .await?;
-    assert!(
-        worker
-            .cancel_scheduled_invocation(key.clone(), receipt, &owner)
-            .await?
+    assert_eq!(
+        worker.cancel_invocation(key).await?,
+        golem_worker_executor::worker::CancelInvocationOutcome::Withdrawn
     );
     assert_eq!(
         worker
@@ -8553,19 +11004,17 @@ async fn cancelled_schedule_retry_stays_cancelled_after_restart(
         receipt
     );
     assert_eq!(
-        worker.lookup_invocation_result(&key).await,
-        LookupResult::Complete(Err(WorkerExecutorError::invalid_request(
-            "Invocation was cancelled before execution"
-        )))
+        worker.lookup_invocation_result(&key).await?,
+        LookupResult::Complete(Err(WorkerExecutorError::InvocationCancelled))
     );
-    let fresh_key = IdempotencyKey::fresh();
+    let fresh_key = golem_common::model::InvocationId(uuid::Uuid::new_v4());
     worker
         .schedule_invocation(invocation(&fresh_key, 29), due)
         .await?;
     let result = tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             if let LookupResult::Complete(result) =
-                worker.lookup_invocation_result(&fresh_key).await
+                worker.lookup_invocation_result(&fresh_key).await?
             {
                 break result;
             }
@@ -8573,7 +11022,7 @@ async fn cancelled_schedule_retry_stays_cancelled_after_restart(
         }
     })
     .await??;
-    assert!(Utc::now() >= due);
+    assert!(jiff::Timestamp::now() >= due);
     assert_eq!(
         worker
             .schedule_invocation(invocation(&key, 71), due)
@@ -8581,9 +11030,9 @@ async fn cancelled_schedule_retry_stays_cancelled_after_restart(
         receipt
     );
     // A redundant cancellation must not replace a completed invocation's result.
-    worker.cancel_invocation(fresh_key.clone()).await?;
+    worker.cancel_invocation(fresh_key).await?;
     assert_eq!(
-        worker.lookup_invocation_result(&fresh_key).await,
+        worker.lookup_invocation_result(&fresh_key).await?,
         LookupResult::Complete(Ok(result))
     );
     assert_eq!(
@@ -8593,19 +11042,135 @@ async fn cancelled_schedule_retry_stays_cancelled_after_restart(
             .into_typed::<u64>()?,
         29
     );
-    let history = executor.stored_oplog(&target).await;
+    let history = executor.stored_oplog(&target.agent_id).await;
     assert_eq!(
         history
             .iter()
             .filter(|entry| matches!(entry,
-        OplogEntry::PendingAgentInvocation { idempotency_key, .. } if idempotency_key == &key))
+        OplogEntry::PendingAgentInvocation { invocation_id, .. } if invocation_id == &key))
             .count(),
         1
     );
     assert!(!history.iter().any(|entry| matches!(entry,
-        OplogEntry::AgentInvocationStarted { idempotency_key, .. } if idempotency_key == &key)));
-    assert_eq!(history.iter().filter(|entry| matches!(entry,
-        OplogEntry::AgentInvocationStarted { idempotency_key, .. } if idempotency_key == &fresh_key)).count(), 1);
+        OplogEntry::AgentInvocationStarted { invocation_id, .. } if invocation_id == &key)));
+    assert_eq!(
+        history
+            .iter()
+            .filter(|entry| matches!(entry,
+        OplogEntry::AgentInvocationStarted { invocation_id, .. } if invocation_id == &fresh_key))
+            .count(),
+        1
+    );
+    drop(worker);
+    Ok(())
+}
+
+#[test]
+#[timeout("4m")]
+async fn scheduled_cancellation_by_another_agent_is_refused(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    use golem_common::model::AgentInvocation;
+    use golem_worker_executor::model::LookupResult;
+
+    let context = TestContext::new(last_unique_id);
+    // Without management permission, only the recorded starter may cancel.
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            create_direct_invocation_auth: Some(Arc::new(|| {
+                Arc::new(crate::invocation_reads::HandleManagementAuth::new(
+                    Arc::new(AtomicBool::new(false)),
+                ))
+            })),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_rpc_rust)
+        .store()
+        .await?;
+    let server = agent_key!("ScheduledInvocationServer", "wrong-canceller");
+    let target = executor.start_agent(&component.id, server.clone()).await?;
+    let owner = executor
+        .start_agent(
+            &component.id,
+            agent_key!("ScheduledInvocationClient", "wrong-canceller-owner"),
+        )
+        .await?;
+    let other = executor
+        .start_agent(
+            &component.id,
+            agent_key!("ScheduledInvocationClient", "wrong-canceller-other"),
+        )
+        .await?;
+    let owned = target.clone();
+    let key = golem_common::model::InvocationId(uuid::Uuid::new_v4());
+    let due = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(5);
+    let worker = executor.active_agent(&owned).await.unwrap().primary();
+    worker
+        .schedule_invocation(
+            AgentInvocation::AgentMethod {
+                idempotency_key: key,
+                method_name: "inc_global_by".to_string(),
+                input: data_value!(37u64).into_parts().1.try_into().unwrap(),
+                allow_streams: false,
+                invocation_context: InvocationContextStack::fresh(),
+                caller: callers::agent(
+                    owner.agent_id,
+                    golem_common::model::agent::AgentTypeName(
+                        "ScheduledInvocationClient".to_string(),
+                    ),
+                ),
+                scope_card: None,
+            },
+            due,
+        )
+        .await?;
+
+    // Another agent knows the invocation's ID, but it is not the recorded immediate caller and
+    // has no management permission.
+    let refused = crate::invocation_reads::handle_operation(
+        &executor,
+        &target,
+        &other.agent_id,
+        key,
+        golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation::Cancel,
+    )
+    .await?;
+    assert!(
+        matches!(
+            &refused,
+            golem_api_grpc::proto::golem::workerexecutor::v1::invocation_handle_response::Result::Failure(error)
+                if matches!(
+                    error.error,
+                    Some(golem_api_grpc::proto::golem::worker::v1::worker_execution_error::Error::PermissionDenied(_))
+                )
+        ),
+        "{refused:?}"
+    );
+
+    // The call completes with a successful result: it was not cancelled.
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            if let LookupResult::Complete(result) = worker.lookup_invocation_result(&key).await? {
+                break result;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await??;
+    assert_eq!(
+        executor
+            .invoke_and_await_agent(&component, &server, "get_global_value", data_value!())
+            .await?
+            .into_typed::<u64>()?,
+        37
+    );
     drop(worker);
     Ok(())
 }
@@ -8617,7 +11182,6 @@ async fn guest_schedule_cancellation_survives_restart_and_stale_wakes(
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use golem_common::model::agent::AgentPrincipal;
     use golem_common::model::{AgentInvocation, ScheduleId};
     use golem_worker_executor::services::worker_activator::ExactExistingDelivery;
     use golem_worker_executor::services::{HasWorkerActivator, UsesAllDeps};
@@ -8629,11 +11193,11 @@ async fn guest_schedule_cancellation_survives_restart_and_stale_wakes(
         .store()
         .await?;
     let server_name = "guest-schedule-cancellation";
-    let server = agent_id!("ScheduledInvocationServer", server_name);
-    let caller = agent_id!("ScheduledInvocationClient", "schedule-owner");
+    let server = agent_key!("ScheduledInvocationServer", server_name);
+    let caller = agent_key!("ScheduledInvocationClient", "schedule-owner");
     let target = executor.start_agent(&component.id, server.clone()).await?;
     let caller_id = executor.start_agent(&component.id, caller.clone()).await?;
-    let owned = OwnedAgentId::new(component.environment_id, &target);
+    let owned = target.clone();
     tokio::time::timeout(Duration::from_secs(30), async {
         while executor.worker_is_loaded(&owned).await {
             executor.stop_worker_if_idle(&owned).await?;
@@ -8642,27 +11206,27 @@ async fn guest_schedule_cancellation_survives_restart_and_stale_wakes(
         anyhow::Ok(())
     })
     .await??;
-    let due = Utc::now() + chrono::Duration::hours(1);
+    let due = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1);
     executor
         .invoke_and_await_agent(
             &component,
             &caller,
             "schedule_at",
-            data_value!(server_name.to_string(), due.timestamp() as u64, 0u32),
+            data_value!(server_name.to_string(), due.as_second() as u64, 0u32),
         )
         .await?;
     assert!(!executor.worker_is_loaded(&owned).await);
-    let status = executor.attached_agent_status(&target).await?;
+    let status = executor.attached_agent_status(&target.agent_id).await?;
     let scheduled = status
         .pending_invocations
         .iter()
         .filter(|pending| pending.not_before.is_some())
         .collect::<Vec<_>>();
     assert_eq!(scheduled.len(), 1);
-    let key = scheduled[0].idempotency_key().unwrap().clone();
+    let key = *scheduled[0].idempotency_key().unwrap();
     assert_eq!(
         scheduled[0].not_before.unwrap().to_millis(),
-        due.timestamp() as u64 * 1000
+        due.as_second() as u64 * 1000
     );
     let fingerprint = executor.get_worker_metadata(&target).await?.fingerprint;
     let receipt = ScheduleId::for_invocation(fingerprint, &key);
@@ -8676,7 +11240,7 @@ async fn guest_schedule_cancellation_survives_restart_and_stale_wakes(
     assert!(!executor.worker_is_loaded(&owned).await);
     assert!(
         executor
-            .attached_agent_status(&target)
+            .attached_agent_status(&target.agent_id)
             .await?
             .pending_invocations
             .iter()
@@ -8692,7 +11256,7 @@ async fn guest_schedule_cancellation_survives_restart_and_stale_wakes(
                     .enqueue_exact_existing(
                         &owned,
                         fingerprint,
-                        ExactExistingDelivery::WakeInvocation(key.clone()),
+                        ExactExistingDelivery::WakeInvocation(key),
                     )
                     .await?
             );
@@ -8721,18 +11285,28 @@ async fn guest_schedule_cancellation_survives_restart_and_stale_wakes(
     executor.start_agent(&component.id, server.clone()).await?;
     let successor = executor.get_worker_metadata(&target).await?.fingerprint;
     assert_ne!(successor, fingerprint);
+    // The successor's invocations get IDs derived from its own fingerprint, so the same request
+    // key gives it another ID, and the old ID names nothing there: a cancel through it is not
+    // found and leaves the successor's schedule alone.
+    let request_key = golem_common::model::InvocationRequestKey::Internal(IdempotencyKey::fresh());
+    let derived = |fingerprint| {
+        request_key
+            .finalize(target.agent_id, fingerprint, "inc_global_by")
+            .id()
+    };
+    let successor_key = derived(successor);
+    assert_ne!(successor_key, derived(fingerprint));
     {
         let worker = executor.active_agent(&owned).await.unwrap().primary();
         let successor_receipt = worker
             .schedule_invocation(
                 AgentInvocation::AgentMethod {
-                    idempotency_key: key.clone(),
+                    idempotency_key: successor_key,
                     method_name: "inc_global_by".to_string(),
-                    input: data_value!(91u64).into_parts().1,
+                    allow_streams: false,
+                    input: data_value!(91u64).into_parts().1.try_into().unwrap(),
                     invocation_context: InvocationContextStack::fresh(),
-                    principal: Principal::Agent(AgentPrincipal {
-                        agent_id: caller_id,
-                    }),
+                    caller: callers::agent(caller_id.agent_id, caller.agent_type.clone()),
                     scope_card: None,
                 },
                 due,
@@ -8740,16 +11314,32 @@ async fn guest_schedule_cancellation_survives_restart_and_stale_wakes(
             .await?;
         assert_ne!(successor_receipt, receipt);
     }
-    executor
-        .invoke_and_await_agent(&component, &caller, "cancel_scheduled", data_value!())
-        .await?;
+    let stale = crate::invocation_reads::handle_operation(
+        &executor,
+        &target,
+        &caller_id.agent_id,
+        key,
+        golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation::Cancel,
+    )
+    .await?;
+    assert!(
+        matches!(
+            &stale,
+            golem_api_grpc::proto::golem::workerexecutor::v1::invocation_handle_response::Result::Success(success)
+                if matches!(
+                    success.result,
+                    Some(golem_api_grpc::proto::golem::workerexecutor::v1::invocation_handle_success::Result::NotFound(_))
+                )
+        ),
+        "{stale:?}"
+    );
     assert!(
         executor
-            .attached_agent_status(&target)
+            .attached_agent_status(&target.agent_id)
             .await?
             .pending_invocations
             .iter()
-            .any(|pending| pending.has_idempotency_key(&key))
+            .any(|pending| pending.has_idempotency_key(&successor_key))
     );
     assert_eq!(
         executor
@@ -8777,7 +11367,7 @@ async fn error_handling_when_worker_is_invoked_with_wrong_parameter_type(
         .store()
         .await?;
 
-    let agent_id = agent_id!("FailingCounter", "wrong-parameter-type-1");
+    let agent_id = agent_key!("FailingCounter", "wrong-parameter-type-1");
     let _worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
@@ -8815,7 +11405,7 @@ async fn delete_worker_during_invocation(
         .store()
         .await?;
 
-    let agent_id = agent_id!("Clock", "delete-worker-during-invocation");
+    let agent_id = agent_key!("Clock", "delete-worker-during-invocation");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
@@ -8875,7 +11465,7 @@ async fn invoking_worker_while_its_getting_deleted_works(
         .store()
         .await?;
 
-    let agent_id = agent_id!("RpcGlobalState", "worker");
+    let agent_id = agent_key!("RpcGlobalState", "worker");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
@@ -9021,29 +11611,31 @@ async fn worker_created_by_reflects_component_owner_not_caller(
             upper: Vec::new(),
         },
         delegation_surface: None,
+        authenticated_by: None,
     })
     .into();
 
-    let agent_id = AgentId {
-        component_id: component.id,
-        agent_id: agent_id!("Clock", "cross-account-attribution-test").to_string(),
-    };
+    let agent_key = agent_key!("Clock", "cross-account-attribution-test");
+    let agent_id = crate::agent::keyed_agent_id(component.environment_id, &agent_key);
 
     let response = executor
         .client
         .clone()
         .create_worker(CreateWorkerRequest {
-            agent_id: Some(agent_id.clone().into()),
+            constructor: Some(crate::agent::proto_agent_key(&agent_key)?),
+            unkeyed_id: None,
+            component_id: Some(component.id.into()),
             component_owner_account_id: Some(component_owner_account_id.into()),
             environment_id: Some(component.environment_id.into()),
             env: Default::default(),
             config: Vec::new(),
             ignore_already_existing: false,
             auth_ctx: Some(caller_auth_ctx),
-            principal: None,
+            caller: Some(callers::anonymous().into()),
             invocation_context: None,
             idempotency_key: None,
             freshness_disposition: 0,
+            invocation: None,
         })
         .await?
         .into_inner();
@@ -9070,14 +11662,12 @@ async fn worker_created_by_reflects_component_owner_not_caller(
     Ok(())
 }
 
-/// Different environment, different account: when a caller in environment A
-/// creates a worker for a component owned by account B in environment B,
-/// the worker must be stored in environment B's namespace and be retrievable
-/// using the component's environment_id. Both `created_by` and `environment_id`
-/// in the worker metadata must reflect the component owner, not the caller.
+/// Different environment, different account: an agent lives in the environment of its
+/// component, so a create that names the caller's environment A for a component of
+/// environment B is rejected, and no agent exists in either environment afterwards.
 #[test]
 #[tracing::instrument]
-async fn worker_environment_reflects_component_not_caller(
+async fn create_rejects_an_environment_that_does_not_own_the_component(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     _tracing: &Tracing,
@@ -9118,61 +11708,57 @@ async fn worker_environment_reflects_component_not_caller(
             upper: Vec::new(),
         },
         delegation_surface: None,
+        authenticated_by: None,
     })
     .into();
 
-    let agent_id = AgentId {
-        component_id: component.id,
-        agent_id: agent_id!("Clock", "cross-env-attribution-test").to_string(),
-    };
+    let agent_key = agent_key!("Clock", "cross-env-attribution-test");
+    let agent_id = crate::agent::keyed_agent_id(component.environment_id, &agent_key);
 
-    // Create the worker with the CALLER's environment_id and account.
-    // This simulates what construct_wasm_rpc_resource does: it builds an
-    // OwnedAgentId using the caller's environment_id rather than the target
-    // component's.
+    // An agent lives in the environment of its component. A create that names the caller's
+    // environment for a component of another environment is rejected and stores nothing.
     let response = executor
         .client
         .clone()
         .create_worker(CreateWorkerRequest {
-            agent_id: Some(agent_id.clone().into()),
+            constructor: Some(crate::agent::proto_agent_key(&agent_key)?),
+            unkeyed_id: None,
+            component_id: Some(component.id.into()),
             component_owner_account_id: Some(caller_account_id.into()),
             environment_id: Some(caller_environment_id.into()),
             env: Default::default(),
             config: Vec::new(),
             ignore_already_existing: false,
             auth_ctx: Some(caller_auth_ctx),
-            principal: None,
+            caller: Some(callers::anonymous().into()),
             invocation_context: None,
             idempotency_key: None,
             freshness_disposition: 0,
+            invocation: None,
         })
         .await?
         .into_inner();
 
     match response.result {
-        Some(create_worker_response::Result::Success(_)) => {}
         Some(create_worker_response::Result::Failure(error)) => {
-            return Err(anyhow!("create_worker failed: {error:?}"));
+            let error = WorkerExecutorError::try_from(error).map_err(|error| anyhow!(error))?;
+            assert_eq!(
+                error,
+                WorkerExecutorError::invalid_request(
+                    "The component does not belong to the agent's environment"
+                )
+            );
         }
-        None => return Err(anyhow!("No response from create_worker")),
+        other => return Err(anyhow!("create_worker must fail, got {other:?}")),
     }
 
-    // The worker must be findable using the component's environment_id, not
-    // the caller's. get_worker_metadata looks up using the component's
-    // environment, so if the worker was stored under the wrong namespace this
-    // call will fail with "Worker not found".
-    let metadata = executor.get_worker_metadata(&agent_id).await?;
-
+    let caller_agent_id = OwnedAgentId::new(caller_environment_id, &agent_id.agent_id);
+    assert_eq!(executor.get_worker_metadata_opt(&agent_id).await?, None);
+    assert_eq!(
+        executor.get_worker_metadata_opt(&caller_agent_id).await?,
+        None
+    );
     drop(executor);
-
-    assert_eq!(
-        metadata.environment_id, component_environment_id,
-        "Worker environment_id should be the component's environment (B), not the caller's (A)"
-    );
-    assert_eq!(
-        metadata.created_by, component_owner_account_id,
-        "Worker created_by should be the component owner's account (B), not the caller's (A)"
-    );
 
     Ok(())
 }
@@ -9266,30 +11852,31 @@ async fn resource_limits_initialized_for_component_owner_not_caller(
             upper: Vec::new(),
         },
         delegation_surface: None,
+        authenticated_by: None,
     })
     .into();
 
-    let agent_id = AgentId {
-        component_id: component.id,
-        agent_id: agent_id!("Clock", "resource-limits-attribution-test").to_string(),
-    };
+    let agent_key = agent_key!("Clock", "resource-limits-attribution-test");
 
     // Create the worker with the CALLER's auth_ctx (account A).
     let response = executor
         .client
         .clone()
         .create_worker(CreateWorkerRequest {
-            agent_id: Some(agent_id.clone().into()),
+            constructor: Some(crate::agent::proto_agent_key(&agent_key)?),
+            unkeyed_id: None,
+            component_id: Some(component.id.into()),
             component_owner_account_id: Some(component_owner_account_id.into()),
             environment_id: Some(component.environment_id.into()),
             env: Default::default(),
             config: Vec::new(),
             ignore_already_existing: false,
             auth_ctx: Some(caller_auth_ctx),
-            principal: None,
+            caller: Some(callers::anonymous().into()),
             invocation_context: None,
             idempotency_key: None,
             freshness_disposition: 0,
+            invocation: None,
         })
         .await?
         .into_inner();
@@ -9671,16 +12258,17 @@ async fn a_caller_is_answered_when_its_agents_shard_is_taken_away_while_the_even
     )
     .await?;
 
-    let events = executor.event_bus(&parked.agent_id).await?;
+    let events = executor.event_bus(&parked.agent_id.agent_id).await?;
 
     info!("Reporting the agent as moved, then flooding the event bus with somebody else's news");
 
     controls.pretend_the_agent_moved();
 
-    let somebody_else = AgentId {
-        component_id: parked.agent_id.component_id,
-        agent_id: agent_id!("GolemHostApi", "somebody-else-entirely").to_string(),
-    };
+    let somebody_else = crate::agent::keyed_agent_id(
+        context.default_environment_id,
+        &agent_key!("GolemHostApi", "somebody-else-entirely"),
+    )
+    .agent_id;
     // A probe that is never read, on the same bus. A quiet bus answers the
     // caller too, so without this the assertion below passes whether or not
     // the flood reaches the buffer at all.
@@ -9689,7 +12277,7 @@ async fn a_caller_is_answered_when_its_agents_shard_is_taken_away_while_the_even
         loop {
             for _ in 0..64 {
                 events.publish(Event::WorkerLoaded {
-                    agent_id: somebody_else.clone(),
+                    agent_id: somebody_else,
                     start_attempt: uuid::Uuid::new_v4(),
                     result: Ok(()),
                 });
@@ -9764,11 +12352,11 @@ async fn a_stop_through_a_given_up_generation_leaves_the_next_generation_cached(
         .component_dep(&context.default_environment_id, host_api_tests)
         .store()
         .await?;
-    let agent_id = agent_id!("Clocks", "stale-generation-stop");
+    let agent_id = agent_key!("Clocks", "stale-generation-stop");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
-    let owned_agent_id = OwnedAgentId::new(context.default_environment_id, &worker_id);
+    let owned_agent_id = OwnedAgentId::new(context.default_environment_id, &worker_id.agent_id);
 
     executor
         .invoke_and_await_agent(&component, &agent_id, "sleep_for", data_value!(0.0f64))
@@ -9847,11 +12435,11 @@ async fn a_retry_scheduled_before_a_revoke_does_not_resume_the_agent(
         .component_dep(&context.default_environment_id, host_api_tests)
         .store()
         .await?;
-    let agent_id = agent_id!("Clocks", "retry-after-revoke");
+    let agent_id = agent_key!("Clocks", "retry-after-revoke");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
-    let owned_agent_id = OwnedAgentId::new(context.default_environment_id, &worker_id);
+    let owned_agent_id = worker_id.clone();
 
     let invocation = {
         let executor = executor.clone();
@@ -9928,11 +12516,11 @@ async fn a_start_through_a_given_up_generation_is_refused(
         .component_dep(&context.default_environment_id, host_api_tests)
         .store()
         .await?;
-    let agent_id = agent_id!("Clocks", "stale-generation-start");
+    let agent_id = agent_key!("Clocks", "stale-generation-start");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
-    let owned_agent_id = OwnedAgentId::new(context.default_environment_id, &worker_id);
+    let owned_agent_id = worker_id.clone();
 
     executor
         .invoke_and_await_agent(&component, &agent_id, "sleep_for", data_value!(0.0f64))
@@ -10023,11 +12611,11 @@ async fn a_caller_waiting_on_an_invocation_fenced_inside_a_host_call_is_told_to_
         .component_dep(&context.default_environment_id, host_api_tests)
         .store()
         .await?;
-    let agent_id = agent_id!("Clocks", "fenced-inside-a-host-call");
+    let agent_id = agent_key!("Clocks", "fenced-inside-a-host-call");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
-    let owned_agent_id = OwnedAgentId::new(context.default_environment_id, &worker_id);
+    let owned_agent_id = worker_id.clone();
 
     let mut caller = {
         let executor = executor.clone();
@@ -10153,11 +12741,11 @@ async fn an_invocation_enqueued_onto_a_fenced_oplog_is_refused_rather_than_accep
         .component_dep(&context.default_environment_id, host_api_tests)
         .store()
         .await?;
-    let agent_id = agent_id!("Clocks", "fenced-enqueue");
+    let agent_id = agent_key!("Clocks", "fenced-enqueue");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
-    let owned_agent_id = OwnedAgentId::new(context.default_environment_id, &worker_id);
+    let owned_agent_id = worker_id.clone();
 
     executor
         .invoke_and_await_agent(&component, &agent_id, "sleep_for", data_value!(0.0f64))
@@ -10229,12 +12817,12 @@ async fn a_deletion_that_outlived_the_shard_leaves_the_agent_to_its_new_owner(
         .component_dep(&context.default_environment_id, host_api_tests)
         .store()
         .await?;
-    let name = agent_id!("Clocks", "deleted-after-its-shard-moved");
+    let name = agent_key!("Clocks", "deleted-after-its-shard-moved");
     let worker_id = executor.start_agent(&component.id, name.clone()).await?;
     executor
         .invoke_and_await_agent(&component, &name, "sleep_for", data_value!(0.0f64))
         .await?;
-    let owned = OwnedAgentId::new(context.default_environment_id, &worker_id);
+    let owned = worker_id.clone();
 
     let hook = Arc::new(DeletionStageHook::new(
         owned.clone(),
@@ -10326,12 +12914,12 @@ async fn a_deletion_that_fails_before_the_oplog_is_finished_by_its_retry(
         .component_dep(&context.default_environment_id, host_api_tests)
         .store()
         .await?;
-    let name = agent_id!("Clocks", "deletion-retried-before-the-oplog-went");
+    let name = agent_key!("Clocks", "deletion-retried-before-the-oplog-went");
     let worker_id = executor.start_agent(&component.id, name.clone()).await?;
     executor
         .invoke_and_await_agent(&component, &name, "sleep_for", data_value!(0.0f64))
         .await?;
-    let owned = OwnedAgentId::new(context.default_environment_id, &worker_id);
+    let owned = worker_id.clone();
 
     // Armed once the deletion reaches the durable state, so the failure lands in the removal of the
     // derived state, before the oplog delete, rather than in an earlier stage.
@@ -10393,11 +12981,11 @@ async fn a_stop_that_finds_the_fence_on_its_own_commit_tells_the_caller_to_rerou
         .component_dep(&context.default_environment_id, host_api_tests)
         .store()
         .await?;
-    let agent_id = agent_id!("Clocks", "fenced-on-the-stops-commit");
+    let agent_id = agent_key!("Clocks", "fenced-on-the-stops-commit");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
-    let owned_agent_id = OwnedAgentId::new(context.default_environment_id, &worker_id);
+    let owned_agent_id = worker_id.clone();
     executor
         .invoke_and_await_agent(&component, &agent_id, "sleep_for", data_value!(0.0f64))
         .await?;
@@ -10498,6 +13086,7 @@ async fn revoke_shard_zero(executor: &TestWorkerExecutor) -> anyhow::Result<()> 
             shard_ids: vec![ShardId { value: 0 }],
             revision: 1,
             incarnation_id: TEST_SHARD_MANAGER.to_string(),
+            executor_count: 1,
         })
         .await?
         .into_inner();
@@ -10518,6 +13107,7 @@ async fn assign_shard_zero(executor: &TestWorkerExecutor) -> anyhow::Result<()> 
         .client
         .clone()
         .assign_shards(AssignShardsRequest {
+            executor_count: 1,
             shard_epochs: vec![ShardEpochEntry {
                 shard_id: Some(ShardId { value: 0 }),
                 epoch: 0,
@@ -10551,7 +13141,7 @@ async fn park_a_caller_on_a_promise(
         .store()
         .await?;
 
-    let agent_id = agent_id!("GolemHostApi", agent_name);
+    let agent_id = agent_key!("GolemHostApi", agent_name);
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
@@ -10607,12 +13197,12 @@ async fn park_a_caller_on_a_promise(
 /// A caller left parked inside `invoke_and_await`, and what a test needs to
 /// either answer it or take its agent away.
 struct ParkedCaller {
-    agent_id: AgentId,
+    agent_id: OwnedAgentId,
     promise_id: SchemaValue,
     caller: JoinHandle<anyhow::Result<AgentResult>>,
     /// What it takes to reissue the parked call under its own idempotency key.
     component: ComponentDto,
-    parsed_agent_id: golem_common::model::agent::ParsedAgentId,
+    parsed_agent_id: golem_common::model::agent::ParsedAgentKey,
     idempotency_key: IdempotencyKey,
     promise_data: golem_common::schema::TypedSchemaValue,
 }
@@ -10641,13 +13231,10 @@ impl ParkedCaller {
         executor: &TestWorkerExecutor,
         payload: Vec<u8>,
     ) -> anyhow::Result<()> {
-        let oplog_idx = extract_oplog_idx_from_promise_id(&self.promise_id);
         executor
             .complete_promise(
-                &PromiseId {
-                    agent_id: self.agent_id.clone(),
-                    oplog_idx,
-                },
+                &executor.context.default_environment_id,
+                &promise_id_from_value(&self.promise_id),
                 payload,
             )
             .await?;
@@ -10737,11 +13324,11 @@ async fn shard_assignment_recovery_skips_an_agent_whose_shard_is_revoked_mid_sca
         .component_dep(&context.default_environment_id, host_api_tests)
         .store()
         .await?;
-    let agent_id = agent_id!("Clocks", "recovery-revoked-mid-scan");
+    let agent_id = agent_key!("Clocks", "recovery-revoked-mid-scan");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
-    let owned_agent_id = OwnedAgentId::new(context.default_environment_id, &worker_id);
+    let owned_agent_id = worker_id.clone();
 
     // A long invocation keeps the worker Running, which is what puts it in the recovery index.
     executor
@@ -10758,6 +13345,7 @@ async fn shard_assignment_recovery_skips_an_agent_whose_shard_is_revoked_mid_sca
             shard_ids: vec![shard],
             revision: 1,
             incarnation_id: TEST_SHARD_MANAGER.to_string(),
+            executor_count: 1,
         })
         .await?
         .into_inner();
@@ -10783,6 +13371,7 @@ async fn shard_assignment_recovery_skips_an_agent_whose_shard_is_revoked_mid_sca
             async move {
                 client
                     .assign_shards(AssignShardsRequest {
+                        executor_count: 1,
                         shard_epochs: vec![ShardEpochEntry {
                             shard_id: Some(shard),
                             epoch: 0,
@@ -10804,6 +13393,7 @@ async fn shard_assignment_recovery_skips_an_agent_whose_shard_is_revoked_mid_sca
             shard_ids: vec![shard],
             revision: 3,
             incarnation_id: TEST_SHARD_MANAGER.to_string(),
+            executor_count: 1,
         })
         .await?
         .into_inner();
@@ -10831,3 +13421,1191 @@ async fn shard_assignment_recovery_skips_an_agent_whose_shard_is_revoked_mid_sca
     drop(executor);
     Ok(())
 }
+
+// Sends an `increment` in `mode`, scheduled an hour ahead when `delayed`, that names the
+// incarnation by `fingerprint` when one is given, and describes how it was answered.
+async fn send_increment(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    worker_id: &OwnedAgentId,
+    fingerprint: Option<AgentFingerprint>,
+    mode: golem_api_grpc::proto::golem::worker::AgentInvocationMode,
+    delayed: bool,
+) -> anyhow::Result<String> {
+    let start = golem_api_grpc::proto::golem::worker::InvocationStart {
+        target: Some(crate::agent::id_target(worker_id)),
+        method_name: Some("increment".to_string()),
+        input: Some(
+            SchemaValue::Record { fields: vec![] }
+                .try_into()
+                .map_err(anyhow::Error::msg)?,
+        ),
+        mode: mode as i32,
+        schedule_at: delayed.then(|| prost_types::Timestamp {
+            seconds: jiff::Timestamp::now().as_second() + 3600,
+            nanos: 0,
+        }),
+        idempotency_key: Some(IdempotencyKey::fresh().into()),
+        component_owner_account_id: Some(component.account_id.into()),
+        environment_id: Some(component.environment_id.into()),
+        auth_ctx: Some(executor.auth_ctx().into()),
+        freshness_disposition:
+            golem_api_grpc::proto::golem::worker::InvocationFreshnessDisposition::MayExist as i32,
+        expected_callee_fingerprint: fingerprint.map(|fingerprint| fingerprint.0.into()),
+        request_key: Some(golem_common::model::InvocationRequestKey::external(None, None).into()),
+        caller: Some(callers::anonymous().into()),
+        ..Default::default()
+    };
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        executor.invoke_agent_session(start),
+    )
+    .await;
+    let pinned = fingerprint.is_some();
+    Ok(match result {
+        Err(_) => format!("{mode:?} delayed={delayed} pinned={pinned}: timed out"),
+        Ok(Ok(_)) => format!("{mode:?} delayed={delayed} pinned={pinned}: admitted"),
+        Ok(Err(error)) => format!("{mode:?} delayed={delayed} pinned={pinned}: {error:#}"),
+    })
+}
+
+// Sends an `increment` with the incarnation's expected fingerprint while a deletion of that
+// incarnation is held before `stage`, and returns how each mode was answered.
+async fn fingerprinted_calls_during_deletion(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    agent_counters: &PrecompiledComponent,
+    stage: WorkerDeletionStage,
+) -> anyhow::Result<Vec<String>> {
+    use golem_api_grpc::proto::golem::worker::AgentInvocationMode as Mode;
+    let mut report = Vec::new();
+    for (mode, delayed) in [
+        (Mode::Await, false),
+        (Mode::Schedule, false),
+        (Mode::Schedule, true),
+    ] {
+        let context = TestContext::new(last_unique_id);
+        let executor = start(deps, &context).await?;
+        let component = executor
+            .component_dep(&context.default_environment_id, agent_counters)
+            .store()
+            .await?;
+        let name = agent_key!("Counter", "fingerprinted-deleting");
+        let worker_id = executor.start_agent(&component.id, name.clone()).await?;
+        let fingerprint = executor.get_worker_metadata(&worker_id).await?.fingerprint;
+        let owned = worker_id.clone();
+        let hook = Arc::new(DeletionStageHook::new(owned.clone(), Some(stage), None));
+        executor.set_worker_deletion_hook(hook.clone());
+        let deleting = tokio::spawn({
+            let executor = executor.clone();
+            let worker_id = worker_id.clone();
+            async move { executor.delete_worker(&worker_id).await }
+        });
+        hook.wait_until_gated().await;
+        let answer = send_increment(
+            &executor,
+            &component,
+            &worker_id,
+            Some(fingerprint),
+            mode,
+            delayed,
+        )
+        .await?;
+        report.push(format!("{stage:?} {answer}"));
+        hook.release();
+        let _ = tokio::time::timeout(Duration::from_secs(20), deleting).await;
+        drop(executor);
+    }
+    Ok(report)
+}
+
+// A caller that names an incarnation by its fingerprint gets the deletion's refusal while a
+// deletion of that incarnation runs, because the deletion can still fail and leave the agent in
+// place, and not found once the deletion has removed its durable state.
+#[test]
+#[tracing::instrument]
+#[timeout("5m")]
+async fn expected_fingerprint_of_a_deleting_incarnation_is_not_found_once_removed(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let mut failures = Vec::new();
+    for (stage, expected) in [
+        (WorkerDeletionStage::ExecutionFenced, "VALIDATION"),
+        (WorkerDeletionStage::StreamsCleaned, "VALIDATION"),
+        (WorkerDeletionStage::DurableStateRemoved, "VALIDATION"),
+        (WorkerDeletionStage::CacheRemoved, "NOT_FOUND"),
+    ] {
+        failures.extend(
+            fingerprinted_calls_during_deletion(last_unique_id, deps, agent_counters, stage)
+                .await?
+                .into_iter()
+                .filter(|line| !line.contains(expected)),
+        );
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+    Ok(())
+}
+
+// A deletion that fails after stopping the incarnation's runtime leaves the agent in place, with
+// the stopped generation still resident. A caller gets the deletion's refusal, as reads do,
+// whether or not it names that incarnation by its fingerprint, and the executor keeps serving:
+// the retried deletion succeeds.
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn expected_fingerprint_after_a_failed_deletion_gets_the_deletion_refusal(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    use golem_api_grpc::proto::golem::worker::AgentInvocationMode as Mode;
+    use golem_worker_executor::storage::keyvalue::KeyValueStorageError;
+    use golem_worker_executor::storage::keyvalue::fault_injecting::{
+        FaultInjectingKeyValueStorage, KeyValueStorageFaults,
+    };
+
+    let context = TestContext::new(last_unique_id);
+    let faults = KeyValueStorageFaults::default();
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            wrap_key_value_storage: Some(Arc::new({
+                let faults = faults.clone();
+                move |storage| Arc::new(FaultInjectingKeyValueStorage::new(storage, faults.clone()))
+            })),
+            ..TestExecutorOverrides::default()
+        },
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_counters)
+        .store()
+        .await?;
+    let worker_id = executor
+        .start_agent(
+            &component.id,
+            agent_key!("Counter", "fingerprinted-failed-delete"),
+        )
+        .await?;
+    let fingerprint = executor.get_worker_metadata(&worker_id).await?.fingerprint;
+    let owned = worker_id.clone();
+
+    // Armed once the delete reaches the durable state, so the failure lands after the runtime
+    // and its status actor stopped and before the oplog is deleted.
+    let hook = Arc::new(DeletionStageHook::new(
+        owned,
+        Some(WorkerDeletionStage::DurableStateRemoved),
+        None,
+    ));
+    executor.set_worker_deletion_hook(hook.clone());
+    let deleting = tokio::spawn({
+        let executor = executor.clone();
+        let worker_id = worker_id.clone();
+        async move { executor.delete_worker(&worker_id).await }
+    });
+    tokio::time::timeout(Duration::from_secs(10), hook.wait_until_gated()).await?;
+    faults.fail(
+        "remove",
+        1,
+        KeyValueStorageError::Other("injected: key-value storage unavailable".to_string()),
+    );
+    hook.release();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(30), deleting)
+            .await??
+            .is_err(),
+        "the injected failure has to fail the first delete"
+    );
+    assert!(
+        executor
+            .get_worker_metadata_opt(&worker_id)
+            .await?
+            .is_some()
+    );
+
+    let mut failures = Vec::new();
+    for (mode, delayed, fingerprint) in [
+        (Mode::Await, false, Some(fingerprint)),
+        (Mode::Schedule, false, Some(fingerprint)),
+        (Mode::Schedule, true, Some(fingerprint)),
+        (Mode::Await, false, None),
+        (Mode::Schedule, false, None),
+        (Mode::Schedule, true, None),
+    ] {
+        let answer = send_increment(
+            &executor,
+            &component,
+            &worker_id,
+            fingerprint,
+            mode,
+            delayed,
+        )
+        .await?;
+        // The deletion's refusal is a validation error, not the runtime error of a refused bind.
+        if !(answer.contains("VALIDATION") && answer.contains("being deleted")) {
+            failures.push(answer);
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+
+    executor.delete_worker(&worker_id).await?;
+    assert!(
+        executor
+            .get_worker_metadata_opt(&worker_id)
+            .await?
+            .is_none()
+    );
+    Ok(())
+}
+
+// A deletion that fails after stopping the incarnation's state actor leaves the stopped generation
+// resident. The management calls, a create that waits for initialization, and the scheduler's wake
+// of a delayed invocation resolve it and read its status before any deletion check. Each must get
+// the deletion's refusal instead of panicking on the stopped actor, which aborts an executor built
+// with panic = "abort". A cancel of a key that only the Bloom filter of the result index may contain
+// is the one that reads the status. The executor keeps serving: the retried deletion succeeds.
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn calls_after_a_failed_deletion_get_the_deletion_refusal_without_a_panic(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    use golem_api_grpc::proto::golem::workerexecutor::v1::{
+        ActivatePluginRequest, CreateWorkerRequest, InterruptWorkerRequest,
+        activate_plugin_response, create_worker_response, interrupt_worker_response,
+    };
+    use golem_common::model::{
+        OwnedInvocationId, ScheduleId, ScheduledAction, ShardAssignment, ShardId,
+    };
+    use golem_worker_executor::storage::keyvalue::KeyValueStorageError;
+    use golem_worker_executor::storage::keyvalue::fault_injecting::{
+        FaultInjectingKeyValueStorage, KeyValueStorageFaults,
+    };
+    use golem_worker_executor::storage::scheduler::{
+        ClaimedScheduledAction, SchedulerStorage, SchedulerStorageError,
+    };
+
+    /// Claims nothing until armed, so a wake is delivered only to the generation the failed
+    /// deletion left. Counts the claims that follow the claim of the wake of `target`: the
+    /// scheduler processes what it claimed before it claims again. Records whether that wake was
+    /// acknowledged, which only a delivery to a live generation does.
+    #[derive(Debug)]
+    struct WakeAfterArming {
+        inner: Arc<dyn SchedulerStorage + Send + Sync>,
+        target: std::sync::OnceLock<AgentId>,
+        armed: AtomicBool,
+        wakes: std::sync::Mutex<Vec<ScheduleId>>,
+        wake_acked: AtomicBool,
+        processed: tokio::sync::Semaphore,
+    }
+
+    #[async_trait]
+    impl SchedulerStorage for WakeAfterArming {
+        async fn reschedule(
+            &self,
+            id: &ScheduleId,
+            owner: uuid::Uuid,
+            due: jiff::Timestamp,
+            now: jiff::Timestamp,
+        ) -> Result<bool, SchedulerStorageError> {
+            self.inner.reschedule(id, owner, due, now).await
+        }
+
+        async fn insert(
+            &self,
+            id: ScheduleId,
+            due: jiff::Timestamp,
+            shard: ShardId,
+            action: &[u8],
+        ) -> Result<(), SchedulerStorageError> {
+            self.inner.insert(id, due, shard, action).await
+        }
+
+        async fn cancel(&self, id: &ScheduleId) -> Result<(), SchedulerStorageError> {
+            self.inner.cancel(id).await
+        }
+
+        async fn get_action(
+            &self,
+            id: &ScheduleId,
+        ) -> Result<Option<Vec<u8>>, SchedulerStorageError> {
+            self.inner.get_action(id).await
+        }
+
+        async fn replace_action(
+            &self,
+            id: &ScheduleId,
+            expected: &[u8],
+            action: &[u8],
+            due: jiff::Timestamp,
+        ) -> Result<bool, SchedulerStorageError> {
+            self.inner.replace_action(id, expected, action, due).await
+        }
+
+        async fn claim_due(
+            &self,
+            now: jiff::Timestamp,
+            assignment: &ShardAssignment,
+            limit: u32,
+            ttl: Duration,
+        ) -> Result<Vec<ClaimedScheduledAction>, SchedulerStorageError> {
+            if !self.armed.load(Ordering::Acquire) {
+                return Ok(Vec::new());
+            }
+            if !self.wakes.lock().unwrap().is_empty() {
+                self.processed.add_permits(1);
+            }
+            let claimed = self.inner.claim_due(now, assignment, limit, ttl).await?;
+            self.wakes
+                .lock()
+                .unwrap()
+                .extend(claimed.iter().filter_map(|claimed| {
+                    matches!(&claimed.action, ScheduledAction::WakeInvocation { owned_agent_id, .. }
+                    if self.target.get() == Some(&owned_agent_id.agent_id))
+                    .then_some(claimed.schedule_id)
+                }));
+            Ok(claimed)
+        }
+
+        async fn count_due(
+            &self,
+            now: jiff::Timestamp,
+            assignment: &ShardAssignment,
+        ) -> Result<u64, SchedulerStorageError> {
+            self.inner.count_due(now, assignment).await
+        }
+
+        async fn extend_lease(
+            &self,
+            id: &ScheduleId,
+            owner: uuid::Uuid,
+            until: jiff::Timestamp,
+            now: jiff::Timestamp,
+        ) -> Result<bool, SchedulerStorageError> {
+            self.inner.extend_lease(id, owner, until, now).await
+        }
+
+        async fn ack(
+            &self,
+            id: &ScheduleId,
+            owner: uuid::Uuid,
+            now: jiff::Timestamp,
+        ) -> Result<bool, SchedulerStorageError> {
+            if self.wakes.lock().unwrap().contains(id) {
+                self.wake_acked.store(true, Ordering::Release);
+            }
+            self.inner.ack(id, owner, now).await
+        }
+    }
+
+    let name = "failed-delete-management";
+    crate::panic_watch::watch_panics_naming(name);
+    let context = TestContext::new(last_unique_id);
+    let faults = KeyValueStorageFaults::default();
+    let scheduler = Arc::new(std::sync::OnceLock::<Arc<WakeAfterArming>>::new());
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            // The oldest results leave the exact index and stay only in its Bloom filter.
+            configure: Some(Arc::new(|config| {
+                config.invocation_results.recent_capacity = 1;
+                config.invocation_results.bloom_bits = 64;
+            })),
+            wrap_key_value_storage: Some(Arc::new({
+                let faults = faults.clone();
+                move |storage| Arc::new(FaultInjectingKeyValueStorage::new(storage, faults.clone()))
+            })),
+            wrap_scheduler_storage: Some(Arc::new({
+                let scheduler = scheduler.clone();
+                move |inner| {
+                    scheduler
+                        .get_or_init(|| {
+                            Arc::new(WakeAfterArming {
+                                inner,
+                                target: std::sync::OnceLock::new(),
+                                armed: AtomicBool::new(false),
+                                wakes: std::sync::Mutex::new(Vec::new()),
+                                wake_acked: AtomicBool::new(false),
+                                processed: tokio::sync::Semaphore::new(0),
+                            })
+                        })
+                        .clone()
+                }
+            })),
+            ..TestExecutorOverrides::default()
+        },
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_counters)
+        .store()
+        .await?;
+    let agent_id = agent_key!("Counter", name);
+    let worker_id = executor
+        .start_agent(&component.id, agent_id.clone())
+        .await?;
+    let fingerprint = executor.get_worker_metadata(&worker_id).await?.fingerprint;
+    let mut oldest_key = None;
+    for _ in 0..8 {
+        let key = IdempotencyKey::fresh();
+        executor
+            .invoke_and_await_agent_with_key(
+                &component,
+                &agent_id,
+                &key,
+                "increment",
+                data_value!(),
+            )
+            .await?;
+        oldest_key.get_or_insert(key);
+    }
+    let oldest_invocation = OwnedInvocationId::external(
+        worker_id.agent_id,
+        fingerprint,
+        "increment",
+        executor.idempotency_scope(),
+        oldest_key.as_ref(),
+    )
+    .id();
+
+    // Due before the deletion fails, and woken only once the scheduler is armed after it.
+    let scheduler = scheduler
+        .get()
+        .expect("the executor wraps its scheduler storage");
+    scheduler.target.set(worker_id.agent_id).unwrap();
+    executor
+        .invoke_agent_session(golem_api_grpc::proto::golem::worker::InvocationStart {
+            target: Some(crate::agent::id_target(&worker_id)),
+            method_name: Some("increment".to_string()),
+            input: Some(
+                SchemaValue::Record { fields: vec![] }
+                    .try_into()
+                    .map_err(anyhow::Error::msg)?,
+            ),
+            mode: golem_api_grpc::proto::golem::worker::AgentInvocationMode::Schedule as i32,
+            schedule_at: Some(prost_types::Timestamp {
+                seconds: jiff::Timestamp::now().as_second() + 1,
+                nanos: 0,
+            }),
+            idempotency_key: Some(IdempotencyKey::fresh().into()),
+            component_owner_account_id: Some(component.account_id.into()),
+            environment_id: Some(component.environment_id.into()),
+            auth_ctx: Some(executor.auth_ctx().into()),
+            freshness_disposition:
+                golem_api_grpc::proto::golem::worker::InvocationFreshnessDisposition::MayExist
+                    as i32,
+            request_key: Some(
+                golem_common::model::InvocationRequestKey::external(None, None).into(),
+            ),
+            caller: Some(callers::anonymous().into()),
+            ..Default::default()
+        })
+        .await?;
+
+    let hook = Arc::new(DeletionStageHook::new(
+        worker_id.clone(),
+        Some(WorkerDeletionStage::DurableStateRemoved),
+        None,
+    ));
+    executor.set_worker_deletion_hook(hook.clone());
+    let deleting = tokio::spawn({
+        let executor = executor.clone();
+        let worker_id = worker_id.clone();
+        async move { executor.delete_worker(&worker_id).await }
+    });
+    tokio::time::timeout(Duration::from_secs(10), hook.wait_until_gated()).await?;
+    faults.fail(
+        "remove",
+        1,
+        KeyValueStorageError::Other("injected: key-value storage unavailable".to_string()),
+    );
+    hook.release();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(30), deleting)
+            .await??
+            .is_err(),
+        "the injected failure has to fail the first delete"
+    );
+
+    // Called on the client, because the test DSL panics on a refused interrupt.
+    let interrupt = |worker_id: AgentId| {
+        let mut client = executor.client.clone();
+        let request = InterruptWorkerRequest {
+            agent_id: Some(worker_id.into()),
+            recover_immediately: false,
+            environment_id: Some(component.environment_id.into()),
+            auth_ctx: Some(executor.auth_ctx().into()),
+            caller: Some(callers::anonymous().into()),
+            expected_fingerprint: None,
+        };
+        async move {
+            let response = client.interrupt_worker(request).await?.into_inner();
+            match response.result {
+                Some(interrupt_worker_response::Result::Success(_)) => Ok(()),
+                Some(interrupt_worker_response::Result::Failure(error)) => {
+                    Err(anyhow!("{error:?}"))
+                }
+                None => Err(anyhow!("no result")),
+            }
+        }
+    };
+    let activate_plugin = |worker_id: AgentId| {
+        let mut client = executor.client.clone();
+        let request = ActivatePluginRequest {
+            agent_id: Some(worker_id.into()),
+            plugin_priority: 0,
+            environment_id: Some(component.environment_id.into()),
+            auth_ctx: Some(executor.auth_ctx().into()),
+            caller: Some(callers::anonymous().into()),
+            expected_fingerprint: None,
+        };
+        async move {
+            let response = client.activate_plugin(request).await?.into_inner();
+            match response.result {
+                Some(activate_plugin_response::Result::Success(_)) => Ok(()),
+                Some(activate_plugin_response::Result::Failure(error)) => Err(anyhow!("{error:?}")),
+                None => Err(anyhow!("no result")),
+            }
+        }
+    };
+    let create = async {
+        let response = executor
+            .client
+            .clone()
+            .create_worker(CreateWorkerRequest {
+                constructor: Some(crate::agent::proto_agent_key(&agent_id)?),
+                component_id: Some(component.id.into()),
+                component_owner_account_id: Some(component.account_id.into()),
+                environment_id: Some(component.environment_id.into()),
+                ignore_already_existing: true,
+                auth_ctx: Some(executor.auth_ctx().into()),
+                caller: Some(callers::anonymous().into()),
+                ..Default::default()
+            })
+            .await?
+            .into_inner();
+        match response.result {
+            Some(create_worker_response::Result::Success(_)) => Ok(()),
+            Some(create_worker_response::Result::Failure(error)) => Err(anyhow!("{error:?}")),
+            None => Err(anyhow!("no result")),
+        }
+    };
+    let answers = [
+        ("create", format!("{:?}", create.await)),
+        (
+            "interrupt",
+            format!("{:?}", interrupt(worker_id.agent_id).await),
+        ),
+        (
+            "resume",
+            format!("{:?}", executor.resume(&worker_id, false).await),
+        ),
+        (
+            "update",
+            format!(
+                "{:?}",
+                executor
+                    .auto_update_worker(&worker_id, component.revision, false)
+                    .await
+            ),
+        ),
+        (
+            "activate plugin",
+            format!("{:?}", activate_plugin(worker_id.agent_id).await),
+        ),
+        (
+            "cancel",
+            format!(
+                "{:?}",
+                executor
+                    .cancel_invocation(&worker_id, &oldest_invocation)
+                    .await
+            ),
+        ),
+    ];
+    let failures: Vec<_> = answers
+        .iter()
+        .filter(|(operation, answer)| {
+            let refusal = if *operation == "cancel" {
+                "Cannot cancel invocation on a deleting worker"
+            } else {
+                "being deleted"
+            };
+            !answer.starts_with("Err(") || !answer.contains(refusal)
+        })
+        .collect();
+    assert!(failures.is_empty(), "{failures:#?}");
+
+    scheduler.armed.store(true, Ordering::Release);
+    let woken = tokio::time::timeout(Duration::from_secs(30), scheduler.processed.acquire()).await;
+    let panics = crate::panic_watch::panics_naming(name);
+    assert!(panics.is_empty(), "{panics:#?}");
+    woken
+        .map_err(|_| anyhow!("the scheduler did not process the wake of the agent"))?
+        .unwrap()
+        .forget();
+    assert!(
+        !scheduler.wake_acked.load(Ordering::Acquire),
+        "the wake must reach the generation the failed deletion left, which refuses it"
+    );
+
+    executor.delete_worker(&worker_id).await?;
+    assert!(
+        executor
+            .get_worker_metadata_opt(&worker_id)
+            .await?
+            .is_none()
+    );
+
+    // A deletion that fails before it stops the state actor gets the same refusal.
+    let early_worker_id = executor
+        .start_agent(
+            &component.id,
+            agent_key!("Counter", "failed-delete-management-early"),
+        )
+        .await?;
+    executor.set_worker_deletion_hook(Arc::new(DeletionStageHook::new(
+        early_worker_id.clone(),
+        None,
+        Some(WorkerDeletionStage::StreamsCleaned),
+    )));
+    assert!(
+        executor.delete_worker(&early_worker_id).await.is_err(),
+        "the injected failure has to fail the first delete"
+    );
+    let answers = [
+        (
+            "interrupt",
+            format!("{:?}", interrupt(early_worker_id.agent_id).await),
+        ),
+        (
+            "resume",
+            format!("{:?}", executor.resume(&early_worker_id, false).await),
+        ),
+        (
+            "update",
+            format!(
+                "{:?}",
+                executor
+                    .auto_update_worker(&early_worker_id, component.revision, false)
+                    .await
+            ),
+        ),
+        (
+            "activate plugin",
+            format!("{:?}", activate_plugin(early_worker_id.agent_id).await),
+        ),
+    ];
+    let failures: Vec<_> = answers
+        .iter()
+        .filter(|(_, answer)| !answer.contains("being deleted"))
+        .collect();
+    assert!(failures.is_empty(), "{failures:#?}");
+    executor.delete_worker(&early_worker_id).await?;
+    assert!(
+        executor
+            .get_worker_metadata_opt(&early_worker_id)
+            .await?
+            .is_none()
+    );
+    let panics = crate::panic_watch::panics_naming(name);
+    assert!(panics.is_empty(), "{panics:#?}");
+    Ok(())
+}
+
+// A wallet read holds the worker without a task-scope bind. Once the invocation loop has taken
+// the read off the queue it answers it, and a deletion that stops the state actor before the
+// caller reads the status gets the deletion's refusal rather than a panic.
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn wallet_read_answered_before_a_deletion_gets_the_deletion_refusal(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let name = "wallet-read-before-delete";
+    crate::panic_watch::watch_panics_naming(name);
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_counters)
+        .store()
+        .await?;
+    let agent_id = agent_key!("Counter", name);
+    let worker_id = executor
+        .start_agent(&component.id, agent_id.clone())
+        .await?;
+    executor
+        .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
+        .await?;
+    let worker = executor
+        .active_agents()
+        .try_get(&worker_id)
+        .await
+        .expect("the agent is resident");
+
+    let mut wallet = Box::pin(worker.get_wallet_cards());
+    assert!(futures::poll!(&mut wallet).is_pending());
+    // Taken off the queue, so the loop answers it before any stop does.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while worker.queued_command_count_for_test().await > 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    executor.delete_worker(&worker_id).await?;
+
+    let wallet = wallet.await;
+    let panics = crate::panic_watch::panics_naming(name);
+    assert!(panics.is_empty(), "{panics:#?}");
+    let error = wallet.expect_err("the deletion stopped the state actor before the status read");
+    assert!(error.to_string().contains("being deleted"), "{error}");
+    Ok(())
+}
+
+// An external-tool lookup that names an incarnation is answered by the existing-only guard for
+// that incarnation: the matching incarnation is looked up, another one is not found, and one whose
+// deletion is running gets the deletion's refusal, for a lookup and for a call, rather than an
+// answer from the deleting generation. A virtual receipt can be looked up without a fingerprint,
+// but that lookup never creates an owner. A fresh owner cannot be named by a fingerprint.
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn expected_fingerprint_external_tool_lookup_is_guarded(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_counters)
+        .store()
+        .await?;
+    let worker_id = executor
+        .start_agent(&component.id, agent_key!("Counter", "tool-lookup"))
+        .await?;
+    let fingerprint = executor.get_worker_metadata(&worker_id).await?.fingerprint;
+    let lookup =
+        |fingerprint: AgentFingerprint| golem_api_grpc::proto::golem::worker::InvocationStart {
+            target: Some(crate::agent::id_target(&worker_id)),
+            mode: golem_api_grpc::proto::golem::worker::AgentInvocationMode::Lookup as i32,
+            idempotency_key: Some(IdempotencyKey::fresh().into()),
+            component_owner_account_id: Some(component.account_id.into()),
+            environment_id: Some(component.environment_id.into()),
+            auth_ctx: Some(executor.auth_ctx().into()),
+            freshness_disposition:
+                golem_api_grpc::proto::golem::worker::InvocationFreshnessDisposition::MayExist
+                    as i32,
+            expected_callee_fingerprint: Some(fingerprint.0.into()),
+            external_tool: Some(
+                golem_api_grpc::proto::golem::worker::ExternalToolInvocation {
+                    tool_name: "tool".into(),
+                    command_path: vec!["run".into()],
+                    fresh_owner: false,
+                    ..Default::default()
+                },
+            ),
+            caller: Some(callers::anonymous().into()),
+            ..Default::default()
+        };
+    let answer = |result: anyhow::Result<_>| match result {
+        Ok(_) => "admitted".to_string(),
+        Err(error) => format!("{error:#}"),
+    };
+
+    let matching = answer(executor.invoke_agent_session(lookup(fingerprint)).await);
+    assert_eq!(matching, "admitted");
+    let stale = answer(
+        executor
+            .invoke_agent_session(lookup(AgentFingerprint::new()))
+            .await,
+    );
+    assert!(stale.contains("NOT_FOUND"), "{stale}");
+    // A fresh owner is created for the call, so a fingerprint cannot name it in any mode.
+    for mode in [
+        golem_api_grpc::proto::golem::worker::AgentInvocationMode::Lookup,
+        golem_api_grpc::proto::golem::worker::AgentInvocationMode::Await,
+    ] {
+        let mut fresh = lookup(fingerprint);
+        fresh.mode = mode as i32;
+        fresh.component_id = Some(component.id.into());
+        if let Some(tool) = fresh.external_tool.as_mut() {
+            tool.fresh_owner = true;
+        }
+        let fresh = answer(executor.invoke_agent_session(fresh).await);
+        assert!(
+            fresh.contains("VALIDATION")
+                && fresh.contains(
+                    "a fresh external tool owner cannot have an expected agent fingerprint",
+                ),
+            "{mode:?}: {fresh}"
+        );
+    }
+    let mut unnamed = lookup(fingerprint);
+    unnamed.expected_callee_fingerprint = None;
+    let unnamed = answer(executor.invoke_agent_session(unnamed).await);
+    assert!(
+        unnamed.contains("VALIDATION")
+            && unnamed.contains("requires its expected agent fingerprint"),
+        "{unnamed}"
+    );
+
+    let virtual_owner = OwnedAgentId::new(
+        context.default_environment_id,
+        &AgentId::external_tool_owner(
+            context.default_environment_id,
+            component.id,
+            &IdempotencyKey::fresh(),
+        ),
+    );
+    assert!(
+        executor
+            .get_worker_metadata_opt(&virtual_owner)
+            .await?
+            .is_none()
+    );
+    let mut virtual_lookup = lookup(fingerprint);
+    virtual_lookup.target = Some(crate::agent::id_target(&virtual_owner));
+    virtual_lookup.expected_callee_fingerprint = None;
+    for _ in 0..2 {
+        let result = executor
+            .invoke_agent_session(virtual_lookup.clone())
+            .await?;
+        assert_eq!(
+            result.status,
+            Some(golem_api_grpc::proto::golem::worker::InvocationStatus::Unknown as i32)
+        );
+        assert!(
+            executor
+                .get_worker_metadata_opt(&virtual_owner)
+                .await?
+                .is_none()
+        );
+    }
+    virtual_lookup.mode = golem_api_grpc::proto::golem::worker::AgentInvocationMode::Await as i32;
+    let virtual_call = answer(executor.invoke_agent_session(virtual_lookup).await);
+    assert!(
+        virtual_call.contains("VALIDATION")
+            && virtual_call.contains("existing tool target must be a real agent"),
+        "{virtual_call}"
+    );
+    assert!(
+        executor
+            .get_worker_metadata_opt(&virtual_owner)
+            .await?
+            .is_none()
+    );
+
+    let owned = worker_id.clone();
+    let hook = Arc::new(DeletionStageHook::new(
+        owned,
+        Some(WorkerDeletionStage::ExecutionFenced),
+        None,
+    ));
+    executor.set_worker_deletion_hook(hook.clone());
+    let deleting = tokio::spawn({
+        let executor = executor.clone();
+        let worker_id = worker_id.clone();
+        async move { executor.delete_worker(&worker_id).await }
+    });
+    hook.wait_until_gated().await;
+    let during_deletion = answer(
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            executor.invoke_agent_session(lookup(fingerprint)),
+        )
+        .await?,
+    );
+    // A call, not only a lookup, is refused before it is resolved against the deleting generation.
+    let mut call = lookup(fingerprint);
+    call.mode = golem_api_grpc::proto::golem::worker::AgentInvocationMode::Await as i32;
+    call.request_key = Some(golem_common::model::InvocationRequestKey::external(None, None).into());
+    if let Some(tool) = call.external_tool.as_mut() {
+        tool.input = Some(
+            golem_common::schema::TypedSchemaValue::new(
+                golem_common::schema::SchemaGraph::anonymous(
+                    golem_common::schema::SchemaType::record(vec![]),
+                ),
+                SchemaValue::Record { fields: vec![] },
+            )
+            .try_into()
+            .map_err(anyhow::Error::msg)?,
+        );
+    }
+    let call_during_deletion = answer(
+        tokio::time::timeout(Duration::from_secs(10), executor.invoke_agent_session(call)).await?,
+    );
+    hook.release();
+    let _ = tokio::time::timeout(Duration::from_secs(20), deleting).await;
+    assert!(
+        during_deletion.contains("VALIDATION") && during_deletion.contains("being deleted"),
+        "{during_deletion}"
+    );
+    assert!(
+        call_during_deletion.contains("VALIDATION")
+            && call_during_deletion.contains("being deleted"),
+        "{call_during_deletion}"
+    );
+    drop(executor);
+    Ok(())
+}
+
+/// A duplicate request is compared with the accepted one by reading the request entry that the
+/// status or the result index points at. It must not search the oplog for it, so the reads of a
+/// duplicate check do not grow with the body of the invocation: while it runs, after it
+/// completed and left the in-memory result index, and after a restart.
+#[test]
+#[timeout("4m")]
+async fn duplicate_request_checks_do_not_read_more_for_longer_invocations(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let overrides = TestExecutorOverrides {
+        configure: Some(Arc::new(|config| {
+            // A suspension while the invocation waits would replay it, which reads the oplog.
+            config.suspend.wait_suspend_grace = Duration::from_secs(300);
+            // Every entry of the running body is committed, so the test sees it grow.
+            config.oplog.max_operations_before_commit = 1;
+            // Completed results leave the exact in-memory index after a few more results and
+            // are found through the persisted index instead.
+            config.invocation_results.recent_capacity = 1;
+            config.invocation_results.bloom_bits = 64;
+            config.invocation_results.hydrated_cache_capacity = 0;
+            // A search of the oplog would read it in many small chunks.
+            config.invocation_results.physical_index_catch_up_chunk_size = 16;
+        })),
+        ..Default::default()
+    };
+    let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, host_api_tests)
+        .store()
+        .await?;
+    let request = |calls: u64, promise_id: &SchemaValue| {
+        crate::raw_params(vec![SchemaValue::U64(calls), promise_id.clone()])
+    };
+
+    let mut agents = Vec::new();
+    let mut reads = Vec::new();
+    for calls in [5u64, 400] {
+        let agent_id = agent_key!("GolemHostApi", format!("duplicate-reads-{calls}"));
+        let worker_id = executor
+            .start_agent(&component.id, agent_id.clone())
+            .await?;
+        let promise_id = executor
+            .invoke_and_await_agent(&component, &agent_id, "create_promise", data_value!())
+            .await?
+            .into_return_value()
+            .expect("create_promise must return an id");
+        let key = IdempotencyKey::fresh();
+        let started = executor.oplog_max_index(&worker_id).await?;
+        executor
+            .invoke_agent_with_key(
+                &component,
+                &agent_id,
+                &key,
+                "local_calls_then_await_promise",
+                request(calls, &promise_id),
+            )
+            .await?;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while executor.oplog_max_index(&worker_id).await?.as_u64() < started.as_u64() + calls {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+
+        let before = executor.oplog_entries_read(&worker_id.agent_id);
+        executor
+            .invoke_agent_with_key(
+                &component,
+                &agent_id,
+                &key,
+                "local_calls_then_await_promise",
+                request(calls, &promise_id),
+            )
+            .await?;
+        let running = executor.oplog_entries_read(&worker_id.agent_id) - before;
+        let conflict = executor
+            .invoke_agent_with_key(
+                &component,
+                &agent_id,
+                &key,
+                "local_calls_then_await_promise",
+                request(calls + 1, &promise_id),
+            )
+            .await
+            .expect_err("a changed request must conflict while the invocation runs");
+        assert!(
+            conflict.to_string().contains("IdempotencyConflict"),
+            "{conflict}"
+        );
+
+        executor
+            .complete_promise(
+                &executor.context.default_environment_id,
+                &promise_id_from_value(&promise_id),
+                vec![5],
+            )
+            .await?;
+        let result = executor
+            .invoke_and_await_agent_with_key(
+                &component,
+                &agent_id,
+                &key,
+                "local_calls_then_await_promise",
+                request(calls, &promise_id),
+            )
+            .await?;
+        assert_eq!(result.into_typed::<Vec<u8>>()?, vec![5]);
+        // Later results move this one out of the exact in-memory index.
+        for _ in 0..3 {
+            executor
+                .invoke_and_await_agent(&component, &agent_id, "create_promise", data_value!())
+                .await?;
+        }
+        let completed = measured_duplicate_reads(
+            &executor,
+            &component,
+            (&agent_id, &worker_id.agent_id),
+            &key,
+            calls,
+            &promise_id,
+        )
+        .await?;
+        reads.push((running, completed));
+        agents.push((agent_id, worker_id, key, calls, promise_id));
+    }
+    assert_eq!(reads[0], reads[1], "running and completed duplicate reads");
+
+    drop(executor);
+    let executor = start_with_overrides(deps, &context, overrides).await?;
+    let mut restarted = Vec::new();
+    for (agent_id, worker_id, key, calls, promise_id) in &agents {
+        restarted.push(
+            measured_duplicate_reads(
+                &executor,
+                &component,
+                (agent_id, &worker_id.agent_id),
+                key,
+                *calls,
+                promise_id,
+            )
+            .await?,
+        );
+    }
+    assert_eq!(
+        restarted[0], restarted[1],
+        "duplicate reads after a restart"
+    );
+    Ok(())
+}
+
+/// The oplog entries one duplicate of a completed invocation reads. A first duplicate loads the
+/// agent and may fold the oplog into the persisted result index; only the second is measured. A
+/// changed request must still conflict.
+async fn measured_duplicate_reads(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    (agent_id, worker_id): (
+        &golem_common::model::agent::ParsedAgentKey,
+        &golem_common::model::AgentId,
+    ),
+    key: &IdempotencyKey,
+    calls: u64,
+    promise_id: &SchemaValue,
+) -> anyhow::Result<u64> {
+    let duplicate = async |calls: u64| {
+        executor
+            .invoke_and_await_agent_with_key(
+                component,
+                agent_id,
+                key,
+                "local_calls_then_await_promise",
+                crate::raw_params(vec![SchemaValue::U64(calls), promise_id.clone()]),
+            )
+            .await
+    };
+    duplicate(calls).await?;
+    let before = executor.oplog_entries_read(worker_id);
+    assert_eq!(duplicate(calls).await?.into_typed::<Vec<u8>>()?, vec![5]);
+    let reads = executor.oplog_entries_read(worker_id) - before;
+    let conflict = duplicate(calls + 1)
+        .await
+        .expect_err("a changed request must conflict after the invocation completed");
+    assert!(
+        conflict.to_string().contains("IdempotencyConflict"),
+        "{conflict}"
+    );
+    Ok(reads)
+}
+
+// A wallet read that the invocation loop answered before the executor shut down finds the status
+// actor stopped. It answers with the routing miss, which the worker service retries on the
+// agent's next owner, rather than with an error it would pass to the user.
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn wallet_read_answered_before_an_executor_shutdown_is_retried_elsewhere(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let name = "wallet-read-before-shutdown";
+    crate::panic_watch::watch_panics_naming(name);
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_counters)
+        .store()
+        .await?;
+    let agent_id = agent_key!("Counter", name);
+    let worker_id = executor
+        .start_agent(&component.id, agent_id.clone())
+        .await?;
+    executor
+        .invoke_and_await_agent(&component, &agent_id, "increment", data_value!())
+        .await?;
+    let worker = executor
+        .active_agents()
+        .try_get(&worker_id)
+        .await
+        .expect("the agent is resident");
+    let mut wallet = Box::pin(worker.get_wallet_cards());
+    assert!(futures::poll!(&mut wallet).is_pending());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while worker.queued_command_count_for_test().await > 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    executor.shutdown_and_wait_for_invocation_loops().await?;
+    let wallet = wallet.await;
+    let panics = crate::panic_watch::panics_naming(name);
+    assert!(panics.is_empty(), "{panics:#?}");
+    assert!(
+        matches!(wallet, Err(WorkerExecutorError::ShardingNotReady)),
+        "{wallet:?}"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+mod unix;

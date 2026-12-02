@@ -14,6 +14,8 @@
 
 use super::spans::{decode_public_span_data, encode_public_span_data};
 use crate::base_model::OplogIndex;
+use crate::base_model::caller::PublicCaller;
+use crate::model::AgentInvocationResult;
 use crate::model::invocation_context::TraceId;
 use crate::model::oplog::payload::types::{
     SerializableCustomToolError, SerializableToolError, SerializableToolInvocationResult,
@@ -29,11 +31,11 @@ use crate::model::oplog::{
     PublicAgentEntity, PublicAgentEntityKind, PublicAgentInvocation, PublicAgentInvocationResult,
     PublicEntityCallMode, PublicEntityInvocation, PublicEntityInvocationContext,
     PublicEntityInvocationOperation, PublicExternalToolResult, PublicSnapshotData,
-    PublicToolInvocationOperation, RawSnapshotData, ReadOnlyViolationError,
+    PublicToolInvocationOperation, RawSnapshotData, ReadOnlyViolationError, SaveSnapshotParameters,
     SaveSnapshotResultParameters,
 };
 use crate::model::quota::ResourceName;
-use crate::model::{AgentInvocationResult, Empty};
+use golem_schema::Empty;
 
 impl TryFrom<golem_api_grpc::proto::golem::worker::AgentError> for AgentError {
     type Error = String;
@@ -164,6 +166,13 @@ impl From<AgentError> for golem_api_grpc::proto::golem::worker::AgentError {
     }
 }
 
+/// Every recorded invocation has a caller, so a public invocation without one does not decode.
+fn caller_from_protobuf(
+    caller: Option<golem_api_grpc::proto::golem::component::PublicCaller>,
+) -> Result<PublicCaller, String> {
+    caller.ok_or("Missing caller field")?.try_into()
+}
+
 impl TryFrom<golem_api_grpc::proto::golem::worker::PublicAgentInvocation>
     for PublicAgentInvocation
 {
@@ -182,14 +191,15 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::PublicAgentInvocation>
                 let invocation_context = encode_public_span_data(init.invocation_context)?;
                 Ok(PublicAgentInvocation::AgentInitialization(
                     AgentInitializationParameters {
-                        idempotency_key: init
-                            .idempotency_key
-                            .ok_or("Missing idempotency_key field")?
+                        invocation_id: init
+                            .invocation_id
+                            .ok_or("Missing invocation_id field")?
                             .into(),
                         constructor_parameters,
                         trace_id: TraceId::from_string(init.trace_id)?,
                         trace_states: init.trace_states,
                         invocation_context,
+                        caller: caller_from_protobuf(init.caller)?,
                     },
                 ))
             }
@@ -201,15 +211,16 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::PublicAgentInvocation>
                 let invocation_context = encode_public_span_data(method.invocation_context)?;
                 Ok(PublicAgentInvocation::AgentMethodInvocation(
                     AgentMethodInvocationParameters {
-                        idempotency_key: method
-                            .idempotency_key
-                            .ok_or("Missing idempotency_key field")?
+                        invocation_id: method
+                            .invocation_id
+                            .ok_or("Missing invocation_id field")?
                             .into(),
                         method_name: method.method_name,
                         function_input,
                         trace_id: TraceId::from_string(method.trace_id)?,
                         trace_states: method.trace_states,
                         invocation_context,
+                        caller: caller_from_protobuf(method.caller)?,
                     },
                 ))
             }
@@ -218,9 +229,9 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::PublicAgentInvocation>
                 let invocation_context = encode_public_span_data(tool.invocation_context)?;
                 Ok(PublicAgentInvocation::ExternalTool(
                     ExternalToolInvocationParameters {
-                        idempotency_key: tool
-                            .idempotency_key
-                            .ok_or("Missing idempotency_key field")?
+                        invocation_id: tool
+                            .invocation_id
+                            .ok_or("Missing invocation_id field")?
                             .into(),
                         tool_name: tool.tool_name,
                         command_path: tool.command_path,
@@ -228,11 +239,17 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::PublicAgentInvocation>
                         trace_id: TraceId::from_string(tool.trace_id)?,
                         trace_states: tool.trace_states,
                         invocation_context,
+                        caller: caller_from_protobuf(tool.caller)?,
                     },
                 ))
             }
-            Invocation::SaveSnapshot(_) => Ok(PublicAgentInvocation::SaveSnapshot(Empty {})),
+            Invocation::SaveSnapshot(save) => Ok(PublicAgentInvocation::SaveSnapshot(
+                SaveSnapshotParameters {
+                    caller: caller_from_protobuf(save.caller)?,
+                },
+            )),
             Invocation::LoadSnapshot(load) => {
+                let caller = caller_from_protobuf(load.caller)?;
                 let snapshot = load.snapshot.ok_or("Missing snapshot field")?;
                 let data = match snapshot.data.ok_or("Missing data field")? {
                     golem_api_grpc::proto::golem::worker::snapshot_data::Data::Raw(raw) => {
@@ -277,20 +294,28 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::PublicAgentInvocation>
                     }),
                 };
                 Ok(PublicAgentInvocation::LoadSnapshot(
-                    LoadSnapshotParameters { snapshot: data },
+                    LoadSnapshotParameters {
+                        snapshot: data,
+                        caller,
+                    },
                 ))
             }
             Invocation::ProcessOplogEntries(process) => Ok(
                 PublicAgentInvocation::ProcessOplogEntries(ProcessOplogEntriesParameters {
-                    idempotency_key: process
-                        .idempotency_key
-                        .ok_or("Missing idempotency_key field")?
+                    invocation_id: process
+                        .invocation_id
+                        .ok_or("Missing invocation_id field")?
                         .into(),
+                    caller: caller_from_protobuf(process.caller)?,
                 }),
             ),
             Invocation::ManualUpdate(manual) => Ok(PublicAgentInvocation::ManualUpdate(
                 ManualUpdateParameters {
                     target_revision: manual.target_revision.try_into()?,
+                    requester: manual
+                        .requester
+                        .ok_or("Missing requester field")?
+                        .try_into()?,
                 },
             )),
         }
@@ -309,11 +334,12 @@ impl TryFrom<PublicAgentInvocation>
                 let invocation_context = decode_public_span_data(&init.invocation_context, 0);
                 Invocation::AgentInitialization(
                     golem_api_grpc::proto::golem::worker::PublicAgentInitializationInvocation {
-                        idempotency_key: Some(init.idempotency_key.into()),
+                        invocation_id: Some(init.invocation_id.into()),
                         constructor_parameters: Some(init.constructor_parameters.try_into()?),
                         trace_id: init.trace_id.to_string(),
                         trace_states: init.trace_states,
                         invocation_context,
+                        caller: Some(init.caller.into()),
                     },
                 )
             }
@@ -321,12 +347,13 @@ impl TryFrom<PublicAgentInvocation>
                 let invocation_context = decode_public_span_data(&method.invocation_context, 0);
                 Invocation::AgentMethod(
                     golem_api_grpc::proto::golem::worker::PublicAgentMethodInvocation {
-                        idempotency_key: Some(method.idempotency_key.into()),
+                        invocation_id: Some(method.invocation_id.into()),
                         method_name: method.method_name,
                         function_input: Some(method.function_input.try_into()?),
                         trace_id: method.trace_id.to_string(),
                         trace_states: method.trace_states,
                         invocation_context,
+                        caller: Some(method.caller.into()),
                     },
                 )
             }
@@ -334,19 +361,22 @@ impl TryFrom<PublicAgentInvocation>
                 let invocation_context = decode_public_span_data(&tool.invocation_context, 0);
                 Invocation::ExternalTool(
                     golem_api_grpc::proto::golem::worker::PublicExternalToolInvocation {
-                        idempotency_key: Some(tool.idempotency_key.into()),
+                        invocation_id: Some(tool.invocation_id.into()),
                         tool_name: tool.tool_name,
                         command_path: tool.command_path,
                         input: Some(tool.input.try_into()?),
                         trace_id: tool.trace_id.to_string(),
                         trace_states: tool.trace_states,
                         invocation_context,
+                        caller: Some(tool.caller.into()),
                     },
                 )
             }
-            PublicAgentInvocation::SaveSnapshot(_) => {
-                Invocation::SaveSnapshot(golem_schema::proto::golem::common::Empty {})
-            }
+            PublicAgentInvocation::SaveSnapshot(save) => Invocation::SaveSnapshot(
+                golem_api_grpc::proto::golem::worker::SaveSnapshotInvocationParameters {
+                    caller: Some(save.caller.into()),
+                },
+            ),
             PublicAgentInvocation::LoadSnapshot(load) => {
                 let snapshot_data = match load.snapshot {
                     PublicSnapshotData::Raw(raw) => {
@@ -415,17 +445,20 @@ impl TryFrom<PublicAgentInvocation>
                 Invocation::LoadSnapshot(
                     golem_api_grpc::proto::golem::worker::LoadSnapshotInvocationParameters {
                         snapshot: Some(snapshot_data),
+                        caller: Some(load.caller.into()),
                     },
                 )
             }
             PublicAgentInvocation::ProcessOplogEntries(process) => Invocation::ProcessOplogEntries(
                 golem_api_grpc::proto::golem::worker::ProcessOplogEntriesInvocationParameters {
-                    idempotency_key: Some(process.idempotency_key.into()),
+                    invocation_id: Some(process.invocation_id.into()),
+                    caller: Some(process.caller.into()),
                 },
             ),
             PublicAgentInvocation::ManualUpdate(manual) => Invocation::ManualUpdate(
                 golem_api_grpc::proto::golem::worker::ManualUpdateInvocationParameters {
                     target_revision: manual.target_revision.into(),
+                    requester: Some(manual.requester.into()),
                 },
             ),
         };

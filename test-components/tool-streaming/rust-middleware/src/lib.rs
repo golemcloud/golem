@@ -4,9 +4,10 @@ use golem_rust::schema::tool::{ErrorCase, ErrorKind};
 use golem_rust::schema::try_into_schema_graph;
 use golem_rust::secrets::GuestSecretHandle;
 use golem_rust::tool::{
-    EmptyMiddlewareParameters, InputStream, InvocationResult, MonomorphicToolMiddlewareScope,
-    OutputStream, Principal, RawCustomToolError, Tool, ToolInvokeError, ToolMiddleware,
-    ToolMiddlewareInvokeFuture, ToolMiddlewareScope, ToolUnderlying, UnderlyingTool,
+    EmptyMiddlewareParameters, InputStream, InvocationContext, InvocationResult,
+    MonomorphicToolMiddlewareScope, OutputStream, RawCustomToolError, Tool, ToolInvokeError,
+    ToolMiddleware, ToolMiddlewareInvokeFuture, ToolMiddlewareScope, ToolUnderlying,
+    UnderlyingTool,
 };
 use golem_rust::{
     FromSchema, FromWire, IntoSchema, IntoTypedSchemaValue, IntoWire, SchemaType, SchemaValue,
@@ -41,7 +42,7 @@ pub trait Streaming {
         mode: String,
         stdin: InputStream,
         stdout: OutputStream,
-        principal: golem_rust::agentic::Principal,
+        context: golem_rust::agentic::InvocationContext,
     ) -> Result<StreamSummary, StreamingError>;
 }
 
@@ -215,7 +216,7 @@ fn invoke_mcp_projection(
     stdin: Option<InputStream>,
     stdout: Option<OutputStream>,
     stderr: Option<OutputStream>,
-    _principal: Principal,
+    _context: InvocationContext,
     underlying: UnderlyingTool,
 ) -> ToolMiddlewareInvokeFuture {
     Box::pin(async move {
@@ -333,7 +334,8 @@ impl
         let mut source = underlying.produce(tag).await?;
         let (mut writer, output) = AgentStream::new();
         spawn_local(async move {
-            while let Some(item) = source.next().await.expect("read provider typed output") {
+            while let Some(item) = source.next().await {
+                let item = item.expect("read provider typed output");
                 writer
                     .write_one(presented_typed_output::Item {
                         label: item.label,
@@ -342,6 +344,7 @@ impl
                     .await
                     .expect("write projected typed output");
             }
+            writer.close().await.unwrap();
         });
         Ok(output)
     }
@@ -411,7 +414,7 @@ async fn universal_pass_through(
     stdin: Option<InputStream>,
     stdout: Option<OutputStream>,
     stderr: Option<OutputStream>,
-    _principal: Principal,
+    _context: InvocationContext,
     underlying: UnderlyingTool,
 ) -> Result<InvocationResult, ToolInvokeError<RawCustomToolError>> {
     underlying
@@ -428,7 +431,7 @@ async fn k3_rate_limit_pre_leaf_checkpoint(
     stdin: Option<InputStream>,
     stdout: Option<OutputStream>,
     stderr: Option<OutputStream>,
-    _principal: Principal,
+    _context: InvocationContext,
     underlying: UnderlyingTool,
 ) -> Result<InvocationResult, ToolInvokeError<RawCustomToolError>> {
     if tool_name == "middleware-probe" {
@@ -448,7 +451,7 @@ fn invoke_streaming_pass_through(
     stdin: Option<InputStream>,
     stdout: Option<OutputStream>,
     stderr: Option<OutputStream>,
-    _principal: Principal,
+    _context: InvocationContext,
     underlying: UnderlyingTool,
 ) -> ToolMiddlewareInvokeFuture {
     Box::pin(async move {
@@ -491,6 +494,7 @@ struct HumanApprovalRequest {
     request_id: String,
     owner: HumanApprovalOwner,
     promise_oplog_idx: u64,
+    promise_fingerprint: String,
     policy: String,
     tool_name: String,
     command_path: Vec<String>,
@@ -500,8 +504,8 @@ struct HumanApprovalRequest {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct HumanApprovalOwner {
-    component_id: String,
-    agent_name: String,
+    environment_id: String,
+    agent_id: String,
 }
 
 #[derive(Deserialize)]
@@ -533,7 +537,7 @@ async fn human_approval(
     stdin: Option<InputStream>,
     stdout: Option<OutputStream>,
     stderr: Option<OutputStream>,
-    principal: Principal,
+    context: InvocationContext,
     underlying: UnderlyingTool,
 ) -> Result<InvocationResult, ToolInvokeError<RawCustomToolError>> {
     let request_id = golem_rust::generate_idempotency_key();
@@ -541,22 +545,18 @@ async fn human_approval(
     let metadata = golem_rust::get_self_metadata()
         .map_err(|error| ToolInvokeError::InternalError(format!("owner metadata: {error:?}")))?;
     let owner = HumanApprovalOwner {
-        component_id: metadata.agent_id.component_id.uuid.to_string(),
-        agent_name: metadata.agent_id.agent_id,
+        environment_id: metadata.environment_id.uuid.to_string(),
+        agent_id: metadata.agent_id.uuid.to_string(),
     };
     let request = HumanApprovalRequest {
         request_id: request_id.to_string(),
         owner,
         promise_oplog_idx: promise.oplog_idx,
+        promise_fingerprint: promise.fingerprint.to_string(),
         policy: parameters.policy,
         tool_name,
         command_path: command_path.clone(),
-        principal: match principal {
-            Principal::Anonymous => "anonymous",
-            Principal::Oidc(_) => "oidc",
-            Principal::Agent(_) => "agent",
-            Principal::GolemUser(_) => "golem-user",
-        },
+        principal: context.caller().immediate().kind().as_str(),
     };
     let token = std::env::var("GOLEM_HUMAN_APPROVAL_REQUEST_TOKEN").map_err(|_| {
         ToolInvokeError::InternalError(
@@ -678,7 +678,7 @@ async fn universal_secret_policy_audit(
     stdin: Option<InputStream>,
     stdout: Option<OutputStream>,
     stderr: Option<OutputStream>,
-    _principal: Principal,
+    _context: InvocationContext,
     underlying: UnderlyingTool,
 ) -> Result<InvocationResult, ToolInvokeError<RawCustomToolError>> {
     if tool_name != "secret-policy-probe" {
@@ -729,7 +729,7 @@ async fn universal_transform_input(
     stdin: Option<InputStream>,
     stdout: Option<OutputStream>,
     stderr: Option<OutputStream>,
-    _principal: Principal,
+    _context: InvocationContext,
     underlying: UnderlyingTool,
 ) -> Result<InvocationResult, ToolInvokeError<RawCustomToolError>> {
     let (graph, mut value) = input.into_parts();
@@ -760,7 +760,7 @@ async fn universal_mcp_fanout(
     stdin: Option<InputStream>,
     stdout: Option<OutputStream>,
     stderr: Option<OutputStream>,
-    _principal: Principal,
+    _context: InvocationContext,
     underlying: UnderlyingTool,
 ) -> Result<InvocationResult, ToolInvokeError<RawCustomToolError>> {
     fn with_suffix(input: &TypedSchemaValue, suffix: &str) -> TypedSchemaValue {
@@ -861,6 +861,38 @@ streaming_middleware!(
             .await?;
         drop(admitted);
         Ok(format!("early-return({value})"))
+    }
+);
+
+streaming_middleware!(
+    ReturnCutoff,
+    [name = "streaming-return-cutoff"],
+    |underlying, value| {
+        let result = underlying.apply(value).await?;
+        let started = std::rc::Rc::new(std::cell::Cell::new(false));
+        let signal = started.clone();
+        spawn_local(async move {
+            let mut wait = std::pin::pin!(golem_rust::wasip3::clocks::monotonic_clock::wait_for(
+                60_000_000_000
+            ));
+            std::future::poll_fn(|cx| {
+                assert!(std::future::Future::poll(wait.as_mut(), cx).is_pending());
+                signal.set(true);
+                std::task::Poll::Ready(())
+            })
+            .await;
+            wait.await;
+            panic!("middleware guest tail ran after return");
+        });
+        while !started.get() {
+            golem_rust::wasip3::wit_bindgen::yield_async().await;
+        }
+        // The test requires the timer's Start and internal clock read to be
+        // recorded before publication, not merely a queued guest import.
+        for _ in 0..2_000 {
+            golem_rust::wasip3::wit_bindgen::yield_async().await;
+        }
+        Ok(result)
     }
 );
 

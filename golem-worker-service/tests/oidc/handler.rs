@@ -13,11 +13,10 @@
 // limitations under the License.
 
 use super::{AuthorizationCodeWriteFailureStores, BearerWriteFailureStores};
-use chrono::Utc;
-use golem_common::model::Empty;
 use golem_common::model::component::ComponentId;
 use golem_common::model::domain_registration::Domain;
 use golem_common::model::security_scheme::{Provider, SecuritySchemeId, SecuritySchemeName};
+use golem_schema::Empty;
 use golem_service_base::custom_api::{
     CorsOptions, OriginPattern, PathSegment, SecuritySchemeDetails, WebhookCallbackBehaviour,
 };
@@ -40,6 +39,7 @@ use golem_worker_service::custom_api::{
     ResponseBody, RichCompiledRoute, RichRequest, RichRouteBehaviour, RichRouteSecurity,
     RichSecuritySchemeRouteSecurity,
 };
+use jiff::Timestamp;
 use openidconnect::core::CoreIdTokenClaims;
 use openidconnect::{
     Audience, AuthorizationCode, EmptyAdditionalClaims, IssuerUrl, StandardClaims,
@@ -115,8 +115,8 @@ impl IdentityProvider for FakeIdentityProvider {
         let claims = CoreIdTokenClaims::new(
             issuer,
             vec![aud],
-            Utc::now() + chrono::Duration::hours(8),
-            Utc::now(),
+            (std::time::SystemTime::now() + std::time::Duration::from_secs(8 * 3600)).into(),
+            std::time::SystemTime::now().into(),
             standard_claims,
             EmptyAdditionalClaims {},
         );
@@ -479,8 +479,10 @@ pub fn resolved_route_entry_with_oidc(scheme: Arc<SecuritySchemeDetails>) -> Res
         environment_id: Default::default(),
         deployment_revision: golem_common::model::deployment::DeploymentRevision::INITIAL,
         route_id: 1,
-        route_match: golem_common::model::agent::HttpMethod::Get(golem_common::model::Empty {})
-            .into(),
+        route_match: golem_common::model::agent::HttpMethod::Method(
+            golem_schema::http::HttpMethod::Get(Default::default()),
+        )
+        .into(),
         path: vec![PathSegment::Literal {
             value: "redirect".to_string(),
         }],
@@ -501,10 +503,7 @@ pub fn resolved_route_entry_with_oidc(scheme: Arc<SecuritySchemeDetails>) -> Res
         public_authority: "example.com".to_string(),
         route: Arc::new(compiled_route),
         captured_path_parameters: vec![],
-        request_target: golem_common::model::agent::http_files::HttpRequestTarget::parse(
-            "/redirect",
-        )
-        .unwrap(),
+        request_target: golem_schema::http::HttpRequestTarget::parse("/redirect").unwrap(),
         openapi_inputs: None,
     }
 }
@@ -655,7 +654,7 @@ async fn pkce_authorization_and_callback_issue_bound_code_without_cookie(
     assert_eq!(issued.redirect_uri, FRONTEND_REDIRECT);
     assert_eq!(issued.code_challenge, CHALLENGE);
     assert_eq!(issued.principal.subject, "sub");
-    assert!(issued.expires_at > Utc::now());
+    assert!(issued.expires_at > Timestamp::now());
     Ok(())
 }
 
@@ -719,7 +718,7 @@ async fn pkce_callback_is_atomic_and_rejects_unknown_expired_and_changed_scheme(
                 frontend_state: FRONTEND_STATE.into(),
                 code_challenge: CHALLENGE.into(),
                 upstream_nonce: Nonce::new("nonce".into()),
-                expires_at: Utc::now() - chrono::TimeDelta::seconds(1),
+                expires_at: Timestamp::now() - jiff::SignedDuration::from_secs(1),
             },
         )
         .await?;
@@ -854,7 +853,10 @@ async fn pkce_token_exchange_and_bearer_authenticate_without_cookie_fallback(
         .handle_pkce_token(&mut request, &route, &scheme)
         .await?;
     assert_eq!(result.status, http::StatusCode::OK);
-    assert_eq!(result.headers[http::header::CACHE_CONTROL], "no-store");
+    assert_eq!(
+        result.headers[http::header::CACHE_CONTROL],
+        "private, no-store"
+    );
     assert_eq!(result.headers[http::header::PRAGMA], "no-cache");
     let response = token_response(result).await;
     assert_eq!(response.token_type, "Bearer");
@@ -984,7 +986,7 @@ async fn pkce_token_redemption_consumes_code_on_all_proof_failures(
 
     let code = issue_code(&handler, &route, &scheme).await?;
     let mut expired = store.take_authorization_code(&code).await?.unwrap();
-    expired.expires_at = Utc::now() - chrono::TimeDelta::seconds(1);
+    expired.expires_at = Timestamp::now() - jiff::SignedDuration::from_secs(1);
     let expired_code = GolemAuthorizationCode::from_str(&code).unwrap();
     store
         .store_authorization_code(&expired_code, expired)
@@ -1135,7 +1137,7 @@ async fn pkce_bearer_is_bound_to_current_scheme_environment_and_origin(
         .get_bearer_credential(&token, &pkce_binding(&route, &scheme))
         .await?
         .unwrap();
-    credential.expires_at = Utc::now() - chrono::TimeDelta::seconds(1);
+    credential.expires_at = Timestamp::now() - jiff::SignedDuration::from_secs(1);
     store
         .store_bearer_credential(&parsed_token, credential)
         .await?;

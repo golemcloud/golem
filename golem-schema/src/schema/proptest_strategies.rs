@@ -38,7 +38,7 @@ use crate::schema::schema_value::{
     ResultValuePayload, SchemaValue, SecretValuePayload, TextValuePayload, UnionValuePayload,
     VariantValuePayload,
 };
-use chrono::{DateTime, TimeZone, Utc};
+use jiff::Timestamp;
 use proptest::collection::{hash_set, vec};
 use proptest::option;
 use proptest::prelude::*;
@@ -64,11 +64,9 @@ fn finite_f64() -> impl Strategy<Value = f64> {
 
 /// Datetime within a safe range that survives the WIT (seconds, nanoseconds)
 /// representation.
-fn datetime_strategy() -> impl Strategy<Value = DateTime<Utc>> {
+fn datetime_strategy() -> impl Strategy<Value = Timestamp> {
     (-100_000_000_000i64..100_000_000_000i64, 0u32..1_000_000_000).prop_map(|(s, n)| {
-        Utc.timestamp_opt(s, n)
-            .single()
-            .expect("strategy bounds keep timestamps valid")
+        Timestamp::new(s, n as i32).expect("strategy bounds keep timestamps valid")
     })
 }
 
@@ -77,6 +75,8 @@ fn role_strategy() -> impl Strategy<Value = Role> {
         Just(Role::Multimodal),
         Just(Role::UnstructuredText),
         Just(Role::UnstructuredBinary),
+        Just(Role::StandardMultimodal),
+        Just(Role::TaskUpdate),
         ident_strategy().prop_map(Role::Other),
     ]
 }
@@ -252,6 +252,7 @@ fn leaf_schema_type_strategy(def_ids: Vec<TypeId>) -> BoxedStrategy<SchemaType> 
         Just(SchemaType::char()).boxed(),
         Just(SchemaType::string()).boxed(),
         Just(SchemaType::uuid()).boxed(),
+        Just(SchemaType::json()).boxed(),
         Just(SchemaType::datetime()).boxed(),
         Just(SchemaType::duration()).boxed(),
         text_restrictions().prop_map(SchemaType::text).boxed(),
@@ -411,6 +412,9 @@ fn base_leaf_schema_value_strategy() -> BoxedStrategy<SchemaValue> {
         short_string().prop_map(|path| SchemaValue::Path { path }),
         short_string().prop_map(|url| SchemaValue::Url { url }),
         any::<u128>().prop_map(|value| SchemaValue::Uuid(uuid::Uuid::from_u128(value))),
+        short_string().prop_map(|value| SchemaValue::Json(
+            serde_json::json!({"value": value, "items": [1.5, null, false]}).to_string()
+        )),
         datetime_strategy().prop_map(|value| SchemaValue::Datetime { value }),
         any::<i64>().prop_map(|nanoseconds| {
             SchemaValue::Duration(DurationValuePayload { nanoseconds })
@@ -436,15 +440,15 @@ fn secret_value_strategy() -> BoxedStrategy<SchemaValue> {
     (
         any::<u128>(),
         option::of(vec(ident_strategy(), 0..3)),
-        any::<u64>(),
         datetime_strategy(),
         option::of(ident_strategy()),
     )
-        .prop_map(|(id, config_key, version, resolved_at, category)| {
+        .prop_map(|(id, config_key, resolved_at, category)| {
             SchemaValue::Secret(SecretValuePayload {
                 secret_id: uuid::Uuid::from_u128(id),
+                environment_id: uuid::Uuid::from_u128(id.rotate_left(17)).into(),
+                owner: crate::schema::schema_value::SecretOwner::Environment,
                 config_key,
-                version,
                 resolved_at,
                 category,
             })
@@ -593,62 +597,5 @@ pub fn transportable_typed_schema_value_strategy() -> impl Strategy<Value = Type
 /// Compares two [`SchemaValue`]s for round-trip equality, treating NaN
 /// floats as equal to themselves (since `f32::NAN != f32::NAN`).
 pub fn schema_values_eq(a: &SchemaValue, b: &SchemaValue) -> bool {
-    use SchemaValue::*;
-    match (a, b) {
-        (F32(x), F32(y)) => bitwise_f32_eq(*x, *y),
-        (F64(x), F64(y)) => bitwise_f64_eq(*x, *y),
-        (Record { fields: a }, Record { fields: b }) => seq_eq(a, b),
-        (Tuple { elements: a }, Tuple { elements: b }) => seq_eq(a, b),
-        (List { elements: a }, List { elements: b }) => seq_eq(a, b),
-        (FixedList { elements: a }, FixedList { elements: b }) => seq_eq(a, b),
-        (Map { entries: a }, Map { entries: b }) => {
-            a.len() == b.len()
-                && a.iter().zip(b.iter()).all(|((ak, av), (bk, bv))| {
-                    schema_values_eq(ak, bk) && schema_values_eq(av, bv)
-                })
-        }
-        (Option { inner: a }, Option { inner: b }) => match (a, b) {
-            (None, None) => true,
-            (Some(a), Some(b)) => schema_values_eq(a, b),
-            _ => false,
-        },
-        (Variant(a), Variant(b)) => {
-            a.case == b.case
-                && match (&a.payload, &b.payload) {
-                    (None, None) => true,
-                    (Some(x), Some(y)) => schema_values_eq(x, y),
-                    _ => false,
-                }
-        }
-        (
-            Result(ResultValuePayload::Ok { value: a }),
-            Result(ResultValuePayload::Ok { value: b }),
-        ) => opt_eq(a.as_deref(), b.as_deref()),
-        (
-            Result(ResultValuePayload::Err { value: a }),
-            Result(ResultValuePayload::Err { value: b }),
-        ) => opt_eq(a.as_deref(), b.as_deref()),
-        (Union(a), Union(b)) => a.tag == b.tag && schema_values_eq(&a.body, &b.body),
-        _ => a == b,
-    }
-}
-
-fn seq_eq(a: &[SchemaValue], b: &[SchemaValue]) -> bool {
-    a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| schema_values_eq(x, y))
-}
-
-fn opt_eq(a: Option<&SchemaValue>, b: Option<&SchemaValue>) -> bool {
-    match (a, b) {
-        (None, None) => true,
-        (Some(x), Some(y)) => schema_values_eq(x, y),
-        _ => false,
-    }
-}
-
-fn bitwise_f32_eq(a: f32, b: f32) -> bool {
-    a.to_bits() == b.to_bits()
-}
-
-fn bitwise_f64_eq(a: f64, b: f64) -> bool {
-    a.to_bits() == b.to_bits()
+    a.bitwise_eq(b)
 }

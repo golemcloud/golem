@@ -18,6 +18,7 @@ use syn::ItemImpl;
 
 use crate::agentic::helpers::{
     AgentConfigAttrRemover, has_agent_config_attr, has_async_trait_attr, is_constructor_method,
+    takes_mut_self,
 };
 use crate::rpc_client_common::{Asyncness, FunctionOutputInfo, get_asyncness, is_static_method};
 use syn::visit_mut::VisitMut;
@@ -55,7 +56,7 @@ pub fn agent_implementation_impl(_attrs: TokenStream, item: TokenStream) -> Toke
         <#self_ty as #trait_path>::__golem_agent_type_name()
     };
 
-    let (match_arms, constructor_method) = build_match_arms(&impl_block);
+    let (match_arms, constructor_method, exclusive) = build_match_arms(&impl_block);
 
     let constructor_method = match constructor_method {
         Some(m) => m,
@@ -142,22 +143,31 @@ pub fn agent_implementation_impl(_attrs: TokenStream, item: TokenStream) -> Toke
         &ty_generics,
         where_clause,
         snapshot_mode,
+        exclusive,
     );
 
+    let resolve = |agent: proc_macro2::TokenStream| {
+        if exclusive {
+            quote! { golem_rust::agentic::ResolvedAgent::exclusive(#agent) }
+        } else {
+            quote! { golem_rust::agentic::ResolvedAgent::new(Box::new(#agent)) }
+        }
+    };
+
     let constructor_kind = get_asyncness(&constructor_method.sig);
+    let resolved = resolve(quote! { agent_instance });
 
     let constructor_param_extraction_call_back = match constructor_kind {
         Asyncness::Future => {
             quote! {
-                let agent_instance_raw = <#self_ty as #trait_path>::#ctor_ident(#(#ctor_param_idents),*).await;
-                let agent_instance = Box::new(agent_instance_raw);
-                Ok(golem_rust::agentic::ResolvedAgent::new(agent_instance))
+                let agent_instance = <#self_ty as #trait_path>::#ctor_ident(#(#ctor_param_idents),*).await;
+                Ok(#resolved)
             }
         }
         Asyncness::Immediate => {
             quote! {
-                let agent_instance = Box::new(<#self_ty as #trait_path>::#ctor_ident(#(#ctor_param_idents),*));
-                Ok(golem_rust::agentic::ResolvedAgent::new(agent_instance))
+                let agent_instance = <#self_ty as #trait_path>::#ctor_ident(#(#ctor_param_idents),*);
+                Ok(#resolved)
             }
         }
     };
@@ -176,6 +186,7 @@ pub fn agent_implementation_impl(_attrs: TokenStream, item: TokenStream) -> Toke
         self_ty,
         &trait_path,
         snapshot_mode,
+        &resolve(quote! { restored }),
     );
 
     let register_initiator_fn = generate_register_initiator_fn(
@@ -241,9 +252,15 @@ fn extract_param_idents(method: &syn::ImplItemFn) -> Vec<(syn::Ident, syn::PatTy
         .collect()
 }
 
+/// Builds the dispatch arms, and reports whether any agent method takes `&mut self`, which makes
+/// the agent an `ExclusiveAgent`.
 fn build_match_arms(
     impl_block: &ItemImpl,
-) -> (Vec<proc_macro2::TokenStream>, Option<&syn::ImplItemFn>) {
+) -> (
+    Vec<proc_macro2::TokenStream>,
+    Option<&syn::ImplItemFn>,
+    bool,
+) {
     let mut match_arms = Vec::new();
     let mut constructor_method = None;
     let (_, trait_path) = extract_trait(impl_block);
@@ -297,6 +314,9 @@ fn build_match_arms(
     }
 
     eligible_methods.sort_by(|a, b| a.name.cmp(&b.name));
+    let exclusive = eligible_methods
+        .iter()
+        .any(|info| takes_mut_self(&info.method.sig));
 
     for info in &eligible_methods {
         let method_name = &info.name;
@@ -357,7 +377,7 @@ fn build_match_arms(
         });
     }
 
-    (match_arms, constructor_method)
+    (match_arms, constructor_method, exclusive)
 }
 
 fn generate_method_param_extraction(
@@ -366,12 +386,12 @@ fn generate_method_param_extraction(
     post_method_param_extraction_logic: proc_macro2::TokenStream,
 ) -> proc_macro2::TokenStream {
     let input_variant = fresh_method_local(params, "__golem_input_variant");
-    let invocation_principal = fresh_method_local(params, "__golem_invocation_principal");
+    let invocation_context = fresh_method_local(params, "__golem_invocation_context");
     let extraction = params.iter().enumerate().map(|(index, (ident, pat_type))| {
         let ty = &pat_type.ty;
         quote! {
             let #ident = (&golem_rust::agentic::AgentParameterProbe::<#ty>(::std::marker::PhantomData))
-                .read_parameter(&mut #input_variant, #invocation_principal)
+                .read_parameter(&mut #input_variant, #invocation_context)
                 .map_err(|error| golem_rust::agentic::invalid_input_error(format!(
                     "Failed parsing arg {} for method {}: {}", #index, #method_name, error
                 )))?;
@@ -380,7 +400,7 @@ fn generate_method_param_extraction(
 
     quote! {
         use golem_rust::agentic::ReadAgentParameter as _;
-        let #invocation_principal = &principal;
+        let #invocation_context = &context;
         let mut #input_variant = golem_rust::agentic::DirectAgentInput::new(input)
             .map_err(|error| golem_rust::agentic::invalid_input_error(error.to_string()))?;
         #(#extraction)*
@@ -417,8 +437,14 @@ fn generate_base_agent_impl(
     ty_generics: &syn::TypeGenerics<'_>,
     where_clause: Option<&syn::WhereClause>,
     snapshot_mode: SnapshotMode,
+    exclusive: bool,
 ) -> proc_macro2::TokenStream {
     let self_ty = &impl_block.self_ty;
+    let (agent_trait, receiver) = if exclusive {
+        (quote! { ExclusiveAgent }, quote! { &mut self })
+    } else {
+        (quote! { BaseAgent }, quote! { &self })
+    };
 
     let snapshot_impl = match snapshot_mode {
         SnapshotMode::Multipart => quote! {
@@ -447,12 +473,12 @@ fn generate_base_agent_impl(
 
     quote! {
         #[golem_rust::async_trait::async_trait(?Send)]
-        impl #impl_generics golem_rust::agentic::BaseAgent for #self_ty #ty_generics #where_clause {
-            fn get_agent_id(&self) -> String {
-                golem_rust::agentic::get_agent_id().agent_id
+        impl #impl_generics golem_rust::agentic::#agent_trait for #self_ty #ty_generics #where_clause {
+            fn get_agent_id(&self) -> golem_rust::AgentId {
+                golem_rust::agentic::get_agent_id()
             }
 
-            async fn invoke(&mut self, method_name: String, input: golem_rust::schema::wit::wire::SchemaValueTree, principal: golem_rust::golem_agentic::golem::agent::common::Principal)
+            async fn invoke(#receiver, method_name: String, input: golem_rust::schema::wit::wire::SchemaValueTree, context: golem_rust::agentic::InvocationContext)
                 -> Result<golem_rust::agentic::AgentInvocationResult, golem_rust::golem_agentic::golem::agent::common::AgentError> {
                 match method_name.as_str() {
                     #(#match_arms,)*
@@ -478,7 +504,7 @@ fn generate_constructor_extraction(
     call_back: proc_macro2::TokenStream,
 ) -> proc_macro2::TokenStream {
     let input = fresh_method_local(ctor_params, "__golem_constructor_input");
-    let caller = fresh_method_local(ctor_params, "__golem_constructor_principal");
+    let invocation_context = fresh_method_local(ctor_params, "__golem_constructor_context");
     let extractions = ctor_params.iter().enumerate().map(|(index, (ident, pat_type))| {
         let ty = &pat_type.ty;
         if has_agent_config_attr(pat_type) {
@@ -488,7 +514,7 @@ fn generate_constructor_extraction(
         } else {
             quote! {
                 let #ident = (&golem_rust::agentic::AgentParameterProbe::<#ty>(::std::marker::PhantomData))
-                    .read_parameter(&mut #input, #caller)
+                    .read_parameter(&mut #input, #invocation_context)
                     .map_err(|error| golem_rust::agentic::invalid_input_error(format!(
                         "Failed parsing constructor arg {} for agent {}: {}", #index, #agent_type_name, error
                     )))?;
@@ -498,7 +524,7 @@ fn generate_constructor_extraction(
 
     quote! {
         use golem_rust::agentic::ReadAgentParameter as _;
-        let #caller = &principal;
+        let #invocation_context = &context;
         let mut #input = golem_rust::agentic::DirectAgentInput::new(params)
             .map_err(|error| golem_rust::agentic::invalid_input_error(error.to_string()))?;
         #(#extractions)*
@@ -514,6 +540,7 @@ fn generate_initiator_impl(
     self_ty: &syn::Type,
     trait_path: &syn::Path,
     snapshot_mode: SnapshotMode,
+    resolved_restored: &proc_macro2::TokenStream,
 ) -> proc_macro2::TokenStream {
     let restore = match snapshot_mode {
         SnapshotMode::Multipart => quote! {
@@ -536,7 +563,7 @@ fn generate_initiator_impl(
 
         #[golem_rust::async_trait::async_trait(?Send)]
         impl golem_rust::agentic::AgentInitiator for #initiator_ident {
-            async fn initiate(&self, params: golem_rust::schema::wit::wire::SchemaValueTree, principal: golem_rust::golem_agentic::golem::agent::common::Principal)
+            async fn initiate(&self, params: golem_rust::schema::wit::wire::SchemaValueTree, context: golem_rust::agentic::InvocationContext)
                 -> Result<golem_rust::agentic::ResolvedAgent, golem_rust::golem_agentic::golem::agent::common::AgentError> {
                 #constructor_param_extraction
             }
@@ -547,7 +574,7 @@ fn generate_initiator_impl(
                 context: golem_rust::agentic::SnapshotRestoreContext,
             ) -> Result<golem_rust::agentic::ResolvedAgent, String> {
                 let restored = { #restore };
-                Ok(golem_rust::agentic::ResolvedAgent::new(Box::new(restored)))
+                Ok(#resolved_restored)
             }
         }
     }

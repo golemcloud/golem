@@ -14,6 +14,92 @@
 
 use crate::worker::*;
 
+type MemoryAccountingCommit = Shared<BoxFuture<'static, Result<(), WorkerExecutorError>>>;
+
+#[derive(Default)]
+pub(super) struct MemoryAccounting {
+    generations: StdMutex<Vec<MemoryAccountingGeneration>>,
+}
+
+struct MemoryAccountingGeneration {
+    // Each tracker has its own transition lock, shared by all of its clones. A weak identity
+    // keeps receipts generation-scoped without retaining a discarded Store's memory grants.
+    owner: std::sync::Weak<StdMutex<()>>,
+    commit: Arc<Mutex<Option<MemoryAccountingCommit>>>,
+}
+
+impl MemoryAccounting {
+    pub(super) async fn reconcile(
+        &self,
+        tracker: &LinearMemoryTracker,
+        reset: bool,
+        enqueue: impl FnOnce(u64) -> tokio::sync::oneshot::Receiver<Result<(), WorkerExecutorError>>,
+    ) -> Result<(), WorkerExecutorError> {
+        self.transition(tracker, || tracker.start_memory_accounting(reset, enqueue))
+            .await
+    }
+
+    pub(super) async fn finalize_instantiation(
+        &self,
+        tracker: &LinearMemoryTracker,
+        bytes: u64,
+        enqueue: impl FnOnce(u64) -> tokio::sync::oneshot::Receiver<Result<(), WorkerExecutorError>>,
+    ) -> Result<(), WorkerExecutorError> {
+        self.transition(tracker, || {
+            tracker.finalize_instantiation(bytes, Instant::now(), enqueue)
+        })
+        .await
+    }
+
+    async fn transition(
+        &self,
+        tracker: &LinearMemoryTracker,
+        apply: impl FnOnce() -> Option<tokio::sync::oneshot::Receiver<Result<(), WorkerExecutorError>>>,
+    ) -> Result<(), WorkerExecutorError> {
+        let owner = Arc::downgrade(&tracker.resource_transition());
+        let commit = {
+            let mut generations = self.generations.lock().unwrap();
+            generations.retain(|generation| generation.owner.strong_count() != 0);
+            match generations
+                .iter()
+                .find(|generation| generation.owner.ptr_eq(&owner))
+            {
+                Some(generation) => generation.commit.clone(),
+                None => {
+                    let commit = Arc::new(Mutex::new(None));
+                    generations.push(MemoryAccountingGeneration {
+                        owner,
+                        commit: commit.clone(),
+                    });
+                    commit
+                }
+            }
+        };
+        let mut commit = commit.lock().await;
+        if let Some(previous) = commit.as_ref() {
+            previous.clone().await?;
+        }
+        if let Some(receipt) = apply() {
+            // Install before the first await so cancellation cannot lose the commit or its error.
+            *commit = Some(
+                async move {
+                    receipt.await.map_err(|_| {
+                        WorkerExecutorError::runtime(
+                            "Memory reconciliation acknowledgement stopped",
+                        )
+                    })?
+                }
+                .boxed()
+                .shared(),
+            );
+        }
+        if let Some(commit) = commit.as_ref() {
+            commit.clone().await?;
+        }
+        Ok(())
+    }
+}
+
 impl<Ctx: WorkerCtx> Worker<Ctx> {
     /// This method is supposed to be called on a worker for what `is_currently_idle_but_running`
     /// previously returned true.
@@ -53,13 +139,13 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         if instance_guard.ensure_not_deleting().is_err() {
             return false;
         }
-        let stop_result = match &*instance_guard {
+        let stop_result = match instance_guard.state() {
             WorkerInstance::Running(running) => {
                 if self.is_running_worker_idle(running).await {
                     let stop_result = self
                         .stop_internal_locked(
                             &mut instance_guard,
-                            false,
+                            StopOrigin::External,
                             None,
                             UnloadRequest::ordinary(UnloadReason::Idle),
                             FinalWorkerState::Unloaded {
@@ -76,8 +162,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             }
             WorkerInstance::WaitingForPermit(_) => None,
             WorkerInstance::Stopping(_) => None,
-            WorkerInstance::Unloaded { .. } | WorkerInstance::CleanupFailed(_) => None,
-            WorkerInstance::Deleting(_) | WorkerInstance::StoppedForDeletion => None,
+            WorkerInstance::Unloaded { .. }
+            | WorkerInstance::Inactive(_)
+            | WorkerInstance::CleanupFailed(_) => None,
+            WorkerInstance::Deleting(_) => None,
             WorkerInstance::Unresolved | WorkerInstance::Initializing(_) => None,
         };
 
@@ -237,7 +325,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     ///
     /// These workers can be stopped to free up available worker memory.
     pub async fn is_currently_idle_but_running(&self) -> bool {
-        match &*self.instance.lock().await {
+        match self.instance.lock().await.state() {
             WorkerInstance::Running(running) => self.is_running_worker_idle(running).await,
             WorkerInstance::WaitingForPermit(_) => {
                 debug!(
@@ -246,7 +334,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 );
                 false
             }
-            WorkerInstance::Unloaded { .. } => {
+            WorkerInstance::Unloaded { .. } | WorkerInstance::Inactive(_) => {
                 debug!(
                     "Worker {} is unloaded, cannot be used to free up memory",
                     self.owned_agent_id
@@ -269,7 +357,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 false
             }
             // TODO: this probably wants to cooperate with memory free up
-            WorkerInstance::Deleting(_) | WorkerInstance::StoppedForDeletion => {
+            WorkerInstance::Deleting(_) => {
                 debug!(
                     "Worker {} is deleting, cannot be used to free up memory",
                     self.owned_agent_id
@@ -284,7 +372,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         let has_pending_invocations = self.has_due_invocations().await;
         let has_queued_internal_work = {
             let mut queue = running.queue.write().await;
-            queue.retain(|invocation| !invocation.is_abandoned());
+            queue.prune_abandoned();
             !queue.is_empty()
         };
         let has_interrupt = running.interrupts.lock().await.has_interrupt();
@@ -321,7 +409,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     /// invocations, …) can keep serving. This accessor lets callers
     /// distinguish those two states.
     pub async fn is_loaded(&self) -> bool {
-        matches!(&*self.instance.lock().await, WorkerInstance::Running(_))
+        matches!(
+            self.instance.lock().await.state(),
+            WorkerInstance::Running(_)
+        )
     }
     /// Starts a conditional ordinary `ActiveAgents` retirement unless deletion already owns it.
     /// The returned guard rolls the marker back unless the cache removal commits.
@@ -362,7 +453,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             changed: self.durable_stream_producer.changed(),
             committed: false,
         };
-        matches!(&*self.instance.lock().await, WorkerInstance::Deleting(_)).then_some(retirement)
+        matches!(
+            self.instance.lock().await.state(),
+            WorkerInstance::Deleting(_)
+        )
+        .then_some(retirement)
     }
     pub(in crate::worker) fn cache_retirement_in_progress(&self) -> bool {
         self.cache_retirement_in_progress.load(Ordering::Acquire)
@@ -389,12 +484,12 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         {
             return None;
         }
-        match &*self.instance.lock().await {
+        match self.instance.lock().await.state() {
             WorkerInstance::Running(running) => {
                 let waiting_for_command = running.waiting_for_command.load(Ordering::Acquire);
                 let has_queued_internal_work = {
                     let mut queue = running.queue.write().await;
-                    queue.retain(|invocation| !invocation.is_abandoned());
+                    queue.prune_abandoned();
                     !queue.is_empty()
                 };
                 let has_interrupt = running.interrupts.lock().await.has_interrupt();
@@ -454,12 +549,12 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         if instance_guard.ensure_not_deleting().is_err() {
             return EvictionStopOutcome::Ineligible;
         }
-        let should_stop = match &*instance_guard {
+        let should_stop = match instance_guard.state() {
             WorkerInstance::Running(running) => {
                 let waiting_for_command = running.waiting_for_command.load(Ordering::Acquire);
                 let has_queued_internal_work = {
                     let mut queue = running.queue.write().await;
-                    queue.retain(|invocation| !invocation.is_abandoned());
+                    queue.prune_abandoned();
                     !queue.is_empty()
                 };
                 let has_interrupt = running.interrupts.lock().await.has_interrupt();
@@ -494,7 +589,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             let stop_result = self
                 .stop_internal_locked(
                     &mut instance_guard,
-                    false,
+                    StopOrigin::External,
                     None,
                     unload_request,
                     FinalWorkerState::Unloaded {
@@ -505,9 +600,11 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 .await;
             drop(instance_guard);
             self.handle_stop_result(stop_result).await;
-            let outcome = match &*self.instance.lock().await {
+            let outcome = match self.instance.lock().await.state() {
                 WorkerInstance::CleanupFailed(_) => EvictionStopOutcome::CleanupFailed,
-                WorkerInstance::Unloaded { .. } => EvictionStopOutcome::Unloaded,
+                WorkerInstance::Unloaded { .. } | WorkerInstance::Inactive(_) => {
+                    EvictionStopOutcome::Unloaded
+                }
                 _ => EvictionStopOutcome::CleanupFailed,
             };
             if outcome == EvictionStopOutcome::Unloaded && self.has_due_invocations().await {
@@ -535,7 +632,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     pub(crate) async fn filesystem_pressure_eligibility(
         &self,
     ) -> Option<FilesystemPressureEligibility> {
-        match &*self.instance.lock().await {
+        match self.instance.lock().await.state() {
             WorkerInstance::Running(running) => {
                 Some(self.current_filesystem_pressure_eligibility(running))
             }
@@ -578,6 +675,34 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             self.state_actor.grow_memory(self.clone(), growth.clone());
         }
     }
+    /// Orders the baseline before subsequent growth and joins its generation's storage barrier.
+    pub(crate) async fn reconcile_memory_accounting(
+        self: &Arc<Self>,
+        tracker: &LinearMemoryTracker,
+        reset: bool,
+    ) -> Result<(), WorkerExecutorError> {
+        self.memory_accounting
+            .reconcile(tracker, reset, |bytes| {
+                let mut growth = self.memory_growth.lock().unwrap();
+                *growth = Arc::new(PendingMemoryGrowth::default());
+                self.state_actor.reconcile_memory(self.clone(), bytes)
+            })
+            .await
+    }
+
+    pub(crate) async fn finalize_instantiation_memory(
+        self: &Arc<Self>,
+        tracker: &LinearMemoryTracker,
+        bytes: u64,
+    ) -> Result<(), WorkerExecutorError> {
+        self.memory_accounting
+            .finalize_instantiation(tracker, bytes, |delta| {
+                self.state_actor
+                    .finalize_instantiation_memory(self.clone(), bytes, delta)
+            })
+            .await
+    }
+
     pub(in crate::worker) async fn persist_pending_memory_growth(
         self: &Arc<Self>,
         growth: Arc<PendingMemoryGrowth>,
@@ -626,7 +751,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     ) -> Result<(), WorkerExecutorError> {
         let receiver = {
             let instance = self.lock_non_stopping_worker().await;
-            let WorkerInstance::Running(running) = &*instance else {
+            let WorkerInstance::Running(running) = instance.state() else {
                 return Ok(());
             };
             let (sender, receiver) = oneshot::channel();

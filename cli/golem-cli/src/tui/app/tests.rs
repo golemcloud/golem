@@ -930,6 +930,90 @@ fn visual_preferences_round_trip_without_operational_state() {
 }
 
 #[test]
+fn review_session_restores_views_and_search_without_restarting_commands() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("session.json");
+    let mut app = test_app();
+    app.ops.agents.query = "ledger".to_string();
+    app.ops.agents.query_scope = AgentQueryScope::AgentType;
+    app.ops.agents.dataset_scope = AgentDatasetScope::Component("payments".to_string());
+    app.ops.agents.mode = agents::AgentModeFilter::All;
+    app.ops.open_oplog(OplogRoute {
+        agents: vec![AgentIdentity {
+            component: "payments".to_string(),
+            agent_id: "ledger(alice)".to_string(),
+        }],
+        focus: None,
+        from_unix_nanos: Some(1_700_000_000_000_000_000),
+        to_unix_nanos: Some(1_700_000_060_000_000_000),
+    });
+    app.ops.oplog.query = "refund".to_string();
+    app.ops.oplog.applied_query.text = "refund".to_string();
+    app.ops.oplog.loaded_filter = "invoice".to_string();
+    app.ops.oplog.input_kind = OplogInputKind::Server;
+    app.ops.oplog.order = OplogOrder::Oldest;
+    app.command_run = Some(CommandRun::new(
+        1,
+        CommandKind::Build,
+        vec!["build".to_string()],
+        CommandOptions::default(),
+        "sample-app:local".to_string(),
+    ));
+    let mut file = session::SessionFile::open(path.clone(), &mut test_app()).unwrap();
+    file.update(&app).unwrap();
+
+    let mut restored = test_app();
+    session::SessionFile::open(path.clone(), &mut restored).unwrap();
+    assert!(render_app_text(&restored).contains("Oplog"));
+    assert_eq!(restored.ops.current_oplog(), app.ops.current_oplog());
+    assert_eq!(restored.ops.agents.query, "ledger");
+    assert_eq!(restored.ops.agents.query_scope, AgentQueryScope::AgentType);
+    assert_eq!(
+        restored.ops.agents.dataset_scope,
+        app.ops.agents.dataset_scope
+    );
+    assert_eq!(restored.ops.agents.mode, agents::AgentModeFilter::All);
+    assert_eq!(restored.ops.oplog.query, "refund");
+    assert_eq!(restored.ops.oplog.applied_query.text, "refund");
+    assert_eq!(restored.ops.oplog.loaded_filter, "invoice");
+    assert_eq!(restored.ops.oplog.input_kind, OplogInputKind::Server);
+    assert_eq!(restored.ops.oplog.order, OplogOrder::Oldest);
+    assert!(restored.command_run.is_none());
+    assert!(restored.repl.run.runtime.is_none());
+    assert!(restored.server.run.runtime.is_none());
+
+    let mut other = test_app();
+    other.selected_target.context.environment = "production".to_string();
+    session::SessionFile::open(path, &mut other).unwrap();
+    assert!(other.ops.agents.query.is_empty());
+    assert!(other.ops.current_oplog().is_none());
+}
+
+#[test]
+fn review_reload_refuses_starting_sessions_and_accepts_idle_views() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("session.json");
+    let request = session::SessionFile::request_path(&path);
+    let mut app = test_app();
+    let mut file = session::SessionFile::open(path, &mut app).unwrap();
+    app.server.run.status = ServerStatus::Starting;
+    fs::write(&request, "reload").unwrap();
+    assert!(!file.take_reload_request(&app).unwrap());
+    assert!(!request.exists());
+
+    app.server.run.status = ServerStatus::Stopped;
+    app.ops.ssh.status = SshStatus::Connecting;
+    fs::write(&request, "reload").unwrap();
+    assert!(!file.take_reload_request(&app).unwrap());
+
+    app.ops.ssh.status = SshStatus::Disconnected;
+    fs::write(&request, "reload").unwrap();
+    assert!(file.take_reload_request(&app).unwrap());
+    assert!(!request.exists());
+    assert!(!file.take_reload_request(&app).unwrap());
+}
+
+#[test]
 fn unsupported_preferences_version_is_not_applied() {
     let directory = TempDir::new().unwrap();
     let path = directory.path().join("preferences.json");
@@ -4125,6 +4209,7 @@ fn oplog_typed_groups_progress_and_details_render_responsively() {
         next: Some(golem_common::model::oplog::OplogCursor {
             next_oplog_index: 10,
             current_component_revision: 1,
+            query_hash: String::new(),
         }),
         scanned_through_index: Some(9),
         last_index: 20,
@@ -4617,14 +4702,18 @@ fn typed_agent_metadata_maps_to_agent_list_item() {
 
     let items = agents::items_from_metadata_response(response);
 
-    assert_eq!(items[0].agent_id, "CartAgent(\"cart-1\")");
+    assert_eq!(items[0].agent_id, "e97d5add-7699-57f2-b744-40414108d97d");
     assert_eq!(items[0].component.as_deref(), Some("cart"));
     assert_eq!(items[0].agent_type.as_deref(), Some("CartAgent"));
     assert_eq!(items[0].revision, "1");
     assert_eq!(items[0].pending, "0");
     assert_eq!(items[0].created_at, "2024-01-01T00:00:00.000Z");
     assert_eq!(items[0].status, AgentStatus::Running);
-    assert_eq!(items[0].raw["agentId"], "CartAgent(\"cart-1\")");
+    assert_eq!(
+        items[0].raw["agentId"],
+        "e97d5add-7699-57f2-b744-40414108d97d"
+    );
+    assert_eq!(items[0].raw["agentKey"], "CartAgent(\"cart-1\")");
 }
 
 #[test]
@@ -4653,7 +4742,10 @@ fn agent_refresh_result_updates_agents() {
 
     assert!(!app.ops.agents.refresh_running);
     assert_eq!(app.ops.agents.agents.len(), 1);
-    assert_eq!(app.ops.agents.agents[0].agent_id, "cart-1");
+    assert_eq!(
+        app.ops.agents.agents[0].agent_id,
+        "e88dd7c5-72ef-5d84-88eb-b6255a6edf25"
+    );
 }
 
 #[test]
@@ -6244,10 +6336,13 @@ fn continuation_is_requested_explicitly_not_by_navigation() {
     let (tx, _rx) = test_event_channel();
     app.active_workspace = Workspace::Ops;
     app.ops.agents.agents = sample_agents();
-    app.ops.agents.paging.finish_request(
-        false,
-        BTreeMap::from([("cart".to_string(), Some("0/42".parse().unwrap()))]),
+    let mut cursor = crate::model::agent::AgentListCursor::default();
+    cursor.insert(
+        golem_common::model::component::ComponentId(uuid::Uuid::nil()),
+        &golem_common::model::agent::AgentTypeName("CartAgent".to_string()),
+        golem_common::model::ScanCursor::new("next".to_string()),
     );
+    app.ops.agents.paging.finish_request(false, Some(cursor));
     render_app_text_at(&app, 120, 32);
     let list = snapshot_region(&app, RegionKind::OpsList);
 
@@ -6746,7 +6841,7 @@ fn agent_refresh_success(
         TuiContextId::new(context_id),
         Ok(AgentRefreshPayload {
             agents: response,
-            cursor: AgentListPageCursor::default(),
+            cursor: None,
             agent_types: None,
         }),
         Vec::new(),
@@ -6781,7 +6876,7 @@ fn sample_overview_capability(now: i64) -> LocalObservabilityCapability {
 fn sample_agents_metadata_response(agents: Vec<AgentMetadataView>) -> AgentsMetadataResponseView {
     AgentsMetadataResponseView {
         agents,
-        cursors: BTreeMap::new(),
+        cursor: None,
     }
 }
 
@@ -6792,7 +6887,20 @@ fn sample_agent_metadata_view(
 ) -> AgentMetadataView {
     AgentMetadataView {
         component_name: golem_common::model::component::ComponentName(component_name.to_string()),
-        agent_id: crate::model::agent::RawAgentId(agent_name.to_string()),
+        agent_id: golem_common::model::AgentId(uuid::Uuid::new_v5(
+            &uuid::Uuid::NAMESPACE_OID,
+            agent_name.as_bytes(),
+        )),
+        agent_type: agent_name
+            .split_once('(')
+            .map(|(name, _)| golem_common::model::agent::AgentTypeName(name.to_string())),
+        agent_key: agent_name.contains('(').then(|| agent_name.to_string()),
+        origin: if agent_name.contains('(') {
+            golem_common::model::agent::AgentOrigin::Keyed
+        } else {
+            golem_common::model::agent::AgentOrigin::Created
+        },
+        fingerprint: golem_common::model::AgentFingerprint(uuid::Uuid::nil()),
         created_by: golem_common::model::account::AccountId(uuid::Uuid::nil()),
         environment_id: golem_common::model::environment::EnvironmentId(uuid::Uuid::nil()),
         env: BTreeMap::new().into_iter().collect(),
@@ -6800,6 +6908,7 @@ fn sample_agent_metadata_view(
         config: Vec::new(),
         default_config: Vec::new(),
         status,
+        underlying_status: None,
         component_revision: golem_common::model::component::ComponentRevision::new(1).unwrap(),
         retry_count: 0,
         pending_invocation_count: 0,

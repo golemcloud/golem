@@ -39,7 +39,7 @@ use golem_common::model::tool::{
 };
 use golem_common::model::tool_release::{ToolReleaseByCoordinates, ToolReleaseReference};
 use golem_common::schema::{ExternalSchemaValue, SchemaGraph, SchemaType, SchemaValue};
-use golem_common::{agent_id, data_value};
+use golem_common::{agent_key, data_value};
 use golem_test_framework::config::dsl_impl::TestUserContext;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::{TestDsl, TestDslExtended};
@@ -122,12 +122,13 @@ fn remote_hash_input(release: &EnvironmentToolGrantWithDetails) -> DiffRemoteToo
         owner_account_email: release.release_owner.email.clone(),
         metadata_version: release.release.metadata_version.clone(),
         metadata_digest: release.release.metadata_digest,
-        provision: ToolProvisionConfig {
+        provision: (&ToolProvisionConfig {
             config: NormalizedJsonValue::new(json!({"marker": "publisher"})),
             env: BTreeMap::from([("OWNER_MARKER".to_string(), "publisher".to_string())]),
             plugins: Vec::new(),
             files: Vec::new(),
-        },
+        })
+            .into(),
         component_bindings: BTreeMap::new(),
         bindings: BTreeMap::from([(
             AgentTypeName(CALLER.to_string()),
@@ -181,6 +182,7 @@ async fn prepare_consumer_environment(
         .create_agent_secret(
             &env.id.0,
             &AgentSecretCreation {
+                destinations: Vec::new(),
                 path: AgentSecretPath(vec!["secret".to_string()]),
                 secret_type: SchemaGraph::anonymous(SchemaType::string()),
                 secret_value: Some(
@@ -241,7 +243,7 @@ fn assert_evidence(value: SchemaValue, marker: &str, secret: &str, reserved: boo
 async fn invoke_probe(
     user: &TestUserContext<EnvBasedTestDependencies>,
     component: &golem_common::model::component::ComponentDto,
-    agent: &golem_common::model::agent::ParsedAgentId,
+    agent: &golem_common::model::agent::ParsedAgentKey,
     expected_use: u64,
     amount: u64,
     commit_amount: u64,
@@ -339,8 +341,8 @@ async fn granted_tool_uses_calling_owner_environment_for_config_secrets_and_name
         prepare_consumer_environment(deps, &consumer, &env1, &grant1, "e1", "secret-e1", 2).await?;
     let component2 =
         prepare_consumer_environment(deps, &consumer, &env2, &grant2, "e2", "secret-e2", 4).await?;
-    let agent1 = agent_id!(CALLER, "e1-caller");
-    let agent2 = agent_id!(CALLER, "e2-caller");
+    let agent1 = agent_key!(CALLER, "e1-caller");
+    let agent2 = agent_key!(CALLER, "e2-caller");
     consumer
         .start_agent_with(
             &component1.id,

@@ -42,6 +42,8 @@ pub mod cache;
 pub mod component_introspection;
 #[cfg(feature = "full")]
 pub mod config;
+#[cfg(feature = "javascript")]
+pub mod javascript;
 #[cfg(feature = "full")]
 pub mod json_yaml;
 #[cfg(feature = "full")]
@@ -66,7 +68,7 @@ pub mod retries;
 pub mod serialization;
 #[cfg(feature = "full")]
 pub mod tracing;
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "javascript"))]
 pub mod wasmtime_config;
 
 mod macros;

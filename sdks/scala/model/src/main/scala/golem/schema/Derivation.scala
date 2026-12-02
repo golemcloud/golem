@@ -20,6 +20,7 @@ import golem.{UByte, UInt, ULong, UShort}
 import zio.blocks.chunk.Chunk
 import zio.blocks.schema.{DynamicValue => DV, Modifier, PrimitiveType, PrimitiveValue, Reflect, Schema}
 import zio.blocks.typeid.{TypeId, TypeIdPrinter, TypeRepr}
+import zio.blocks.schema.json.Json
 
 import java.net.URI
 import java.time.{Duration => JDuration, Instant}
@@ -39,9 +40,10 @@ import scala.util.control.NonFatal
  * The engine is host-agnostic and has no `js.*` imports.
  *
  * Rich types with a dedicated schema node (path, url, text, datetime, duration,
- * quantity, and the role-marked [[UnstructuredText]] / [[UnstructuredBinary]]
- * variants) are recognized by their `TypeId` before structural unwrapping.
- * `golem.config.Secret` is rejected loudly rather than silently unwrapped.
+ * quantity, the role-marked [[UnstructuredText]] / [[UnstructuredBinary]]
+ * variants, and the role-marked [[Multimodal]] / [[TaskUpdate]]) are recognized
+ * by their `TypeId` before structural unwrapping. `golem.config.Secret` is
+ * rejected loudly rather than silently unwrapped.
  */
 private[golem] object Derivation {
 
@@ -59,6 +61,7 @@ private[golem] object Derivation {
   private val instantTypeId: TypeId[Instant]       = TypeId.of[Instant]
   private val durationTypeId: TypeId[JDuration]    = TypeId.of[JDuration]
   private val uriTypeId: TypeId[URI]               = TypeId.of[URI]
+  private val jsonTypeId: TypeId[Json]             = TypeId.of[Json]
 
   // Inclusive upper bounds of the WIT unsigned ranges.
   private final val MaxU8: Long  = 0xffL
@@ -152,9 +155,17 @@ private[golem] object Derivation {
   // Stable, generic-aware TypeId rendering
   // ---------------------------------------------------------------------------
 
+  /**
+   * The def id every SDK uses for `golem.PrincipalRef`: the named record
+   * `principal-ref`.
+   */
+  private val PrincipalRefFqn = "golem.PrincipalRef"
+  private val PrincipalRefId  = "principal-ref"
+
   private def stableId(id: TypeId[?]): String = {
     val n = TypeId.normalize(id)
-    if (n.typeArgs.isEmpty) n.fullName
+    if (n.typeArgs.isEmpty && n.fullName == PrincipalRefFqn) PrincipalRefId
+    else if (n.typeArgs.isEmpty) n.fullName
     else n.fullName + "<" + n.typeArgs.map(renderRepr).mkString(",") + ">"
   }
 
@@ -168,14 +179,21 @@ private[golem] object Derivation {
 
   private def shortName(reflect: Reflect.Bound[?]): Option[String] = {
     val raw = reflect.typeId.name.stripSuffix("$")
-    Option.when(raw.nonEmpty)(raw)
+    if (normalizedName(reflect) == PrincipalRefFqn) Some(PrincipalRefId)
+    else Option.when(raw.nonEmpty)(raw)
   }
 
   // ---------------------------------------------------------------------------
   // Shared classification helpers
   // ---------------------------------------------------------------------------
 
-  private def failIfUnsupported(reflect: Reflect.Bound[?]): Unit =
+  private def failIfUnsupported(reflect: Reflect.Bound[?]): Unit = {
+    if (golem.LiveValues.TypeNames.contains(TypeId.normalize(reflect.typeId).fullName))
+      throw SchemaEncodeError(golem.LiveValues.Message)
+    failIfSecret(reflect)
+  }
+
+  private def failIfSecret(reflect: Reflect.Bound[?]): Unit =
     if (TypeId.normalize(reflect.typeId).fullName == SecretFqn)
       throw SchemaEncodeError(
         "golem.config.Secret is not supported by structural schema derivation; " +
@@ -214,11 +232,14 @@ private[golem] object Derivation {
   private def isUnstructuredText(reflect: Reflect.Bound[?]): Boolean   = normalizedName(reflect) == Unstructured.TextFqn
   private def isUnstructuredBinary(reflect: Reflect.Bound[?]): Boolean =
     normalizedName(reflect) == Unstructured.BinaryFqn
+  private def isMultimodal(reflect: Reflect.Bound[?]): Boolean                     = normalizedName(reflect) == StandardShapes.MultimodalFqn
+  private def isTaskUpdate(reflect: Reflect.Bound[?]): Boolean                     = normalizedName(reflect) == StandardShapes.TaskUpdateFqn
   private def unstructuredAllowed(reflect: Reflect.Bound[?]): Option[List[String]] =
     Unstructured.restrictionFromModifiers(reflect.modifiers)
 
   private def richBody(reflect: Reflect.Bound[?]): Option[SchemaTypeBody] =
-    if (isPath(reflect)) Some(SchemaTypeBody.PathType(GolemPath.defaultSpec))
+    if (TypeId.structurallyEqual(reflect.typeId, jsonTypeId)) Some(SchemaTypeBody.JsonType)
+    else if (isPath(reflect)) Some(SchemaTypeBody.PathType(GolemPath.defaultSpec))
     else if (isUrl(reflect)) Some(SchemaTypeBody.UrlType(UrlText.defaultRestrictions))
     else if (isText(reflect)) Some(SchemaTypeBody.TextType(Text.defaultRestrictions))
     else if (isInstant(reflect)) Some(SchemaTypeBody.DatetimeType)
@@ -338,6 +359,8 @@ private[golem] object Derivation {
 
     if (isUnstructuredText(reflect)) Unstructured.textType(unstructuredAllowed(reflect))
     else if (isUnstructuredBinary(reflect)) Unstructured.binaryType(unstructuredAllowed(reflect))
+    else if (isMultimodal(reflect)) StandardShapes.multimodalType
+    else if (isTaskUpdate(reflect)) StandardShapes.taskUpdateType
     else reflectToSchemaNonUnstructured(reflect, ctx)
   }
 
@@ -456,6 +479,8 @@ private[golem] object Derivation {
       Unstructured.textToSchemaValue(Unstructured.textFromDynamic(d), unstructuredAllowed(reflect))
     else if (isUnstructuredBinary(reflect))
       Unstructured.binaryToSchemaValue(Unstructured.binaryFromDynamic(d), unstructuredAllowed(reflect))
+    else if (isMultimodal(reflect)) StandardShapes.fromDynamic(StandardShapes.multimodalType, d)
+    else if (isTaskUpdate(reflect)) StandardShapes.fromDynamic(StandardShapes.taskUpdateType, d)
     else dynamicToSchemaValueNonUnstructured(reflect, d)
   }
 
@@ -484,7 +509,11 @@ private[golem] object Derivation {
     extractSingleRecordPrimitive[String](d, typeName) { case PrimitiveValue.String(v) => v }
 
   private def richToSchemaValue[A](reflect: Reflect.Bound[A], d: DV): SchemaValue =
-    if (isPath(reflect))
+    if (TypeId.structurallyEqual(reflect.typeId, jsonTypeId)) {
+      val value =
+        reflect.fromDynamicValue(d).fold(e => throw SchemaEncodeError(e.toString), identity).asInstanceOf[Json]
+      SchemaValue.JsonValue(NativeJson.encode(value).fold(e => throw SchemaEncodeError(e), identity))
+    } else if (isPath(reflect))
       SchemaValue.PathValue(UnicodeText.encodeText("path", stringFromSingleValueRecord(d, "GolemPath")))
     else if (isUrl(reflect))
       d match {
@@ -770,6 +799,16 @@ private[golem] object Derivation {
       Unstructured.binaryToDynamic(
         Unstructured.binaryFromSchemaValue(value, unstructuredAllowed(reflect)).fold(e => throw e, identity)
       )
+    else if (isMultimodal(reflect))
+      StandardShapes.toDynamic(
+        StandardShapes.multimodalType,
+        StandardShapes.multimodalToValue(StandardShapes.multimodalFromValue(value))
+      )
+    else if (isTaskUpdate(reflect))
+      StandardShapes.toDynamic(
+        StandardShapes.taskUpdateType,
+        StandardShapes.taskUpdateToValue(StandardShapes.taskUpdateFromValue(value))
+      )
     else schemaValueToDynamicNonUnstructured(reflect, value)
   }
 
@@ -795,7 +834,14 @@ private[golem] object Derivation {
     }
 
   private def richToDynamic[A](reflect: Reflect.Bound[A], value: SchemaValue): DV =
-    if (isPath(reflect))
+    if (TypeId.structurallyEqual(reflect.typeId, jsonTypeId))
+      value match {
+        case SchemaValue.JsonValue(text) =>
+          val parsed = NativeJson.parse(text).fold(e => throw FromSchemaError(e), identity)
+          reflect.toDynamicValue(parsed.asInstanceOf[A])
+        case other => throw FromSchemaError(s"expected JSON value, got $other")
+      }
+    else if (isPath(reflect))
       value match {
         case SchemaValue.PathValue(v) => DV.Record(Chunk("value" -> DV.Primitive(PrimitiveValue.String(v))))
         case other                    => throw FromSchemaError(s"expected path value for GolemPath, got $other")

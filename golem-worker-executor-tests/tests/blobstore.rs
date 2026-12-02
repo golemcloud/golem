@@ -15,10 +15,10 @@
 use crate::Tracing;
 use crate::oplog_blob_archive::new_s3_test;
 use golem_common::config::DbSqliteConfig;
-use golem_common::model::agent::ParsedAgentId;
+use golem_common::model::agent::ParsedAgentKey;
 use golem_common::model::component::ComponentDto;
 use golem_common::model::oplog::{OplogIndex, PublicOplogEntry};
-use golem_common::{agent_id, data_value};
+use golem_common::{agent_key, data_value};
 use golem_service_base::db::sqlite::SqlitePool;
 use golem_service_base::storage::blob::BlobStorage;
 use golem_service_base::storage::blob::memory::InMemoryBlobStorage;
@@ -60,7 +60,7 @@ async fn blobstore_exists_return_true_if_the_container_was_created(
         .component_dep(&context.default_environment_id, host_api_tests)
         .store()
         .await?;
-    let agent_id = agent_id!("BlobStore", "blob-store-service-1");
+    let agent_id = agent_key!("BlobStore", "blob-store-service-1");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
@@ -110,7 +110,7 @@ async fn blobstore_exists_return_false_if_the_container_was_not_created(
         .component_dep(&context.default_environment_id, host_api_tests)
         .store()
         .await?;
-    let agent_id = agent_id!("BlobStore", "blob-store-service-1");
+    let agent_id = agent_key!("BlobStore", "blob-store-service-1");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
@@ -147,7 +147,7 @@ async fn blobstore_rejects_root_container_names_without_retrying(
         .component_dep(&context.default_environment_id, host_api_tests)
         .store()
         .await?;
-    let agent_id = agent_id!("BlobStore", "root-container-contract");
+    let agent_id = agent_key!("BlobStore", "root-container-contract");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
@@ -199,7 +199,7 @@ async fn blobstore_rejects_root_object_names_without_hiding_the_container(
         .component_dep(&context.default_environment_id, host_api_tests)
         .store()
         .await?;
-    let agent_id = agent_id!("BlobStore", "root-object-contract");
+    let agent_id = agent_key!("BlobStore", "root-object-contract");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
@@ -356,7 +356,7 @@ async fn blobstore_missing_copy_and_move_return_without_retrying(
         .component_dep(&context.default_environment_id, host_api_tests)
         .store()
         .await?;
-    let agent_id = agent_id!("BlobStore", "missing-copy-contract");
+    let agent_id = agent_key!("BlobStore", "missing-copy-contract");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
@@ -406,7 +406,7 @@ async fn blobstore_writes_an_object_below_an_object_and_over_a_container_without
         .component_dep(&context.default_environment_id, host_api_tests)
         .store()
         .await?;
-    let agent_id = agent_id!("BlobStore", "object-below-object");
+    let agent_id = agent_key!("BlobStore", "object-below-object");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
@@ -481,18 +481,16 @@ async fn blobstore_write_increments_storage_bytes_written_metric(
         .component_dep(&context.default_environment_id, host_api_tests)
         .store()
         .await?;
-    let agent_id = agent_id!("BlobStore", "blob-store-metrics-write-1");
+    let agent_id = agent_key!("BlobStore", "blob-store-metrics-write-1");
 
     let container_name = format!("{}-metrics-write-container", component.id);
     let data: Vec<u8> = vec![1u8; 128];
-    let account_id = context.account_id.to_string();
-    let environment_id = context.default_environment_id.to_string();
 
     let bytes_before = STORAGE_BYTES_WRITTEN_TOTAL
-        .with_label_values(&[STORAGE_TYPE_BLOB_STORE, &account_id, &environment_id])
+        .with_label_values(&[STORAGE_TYPE_BLOB_STORE])
         .get();
     let objects_before = STORAGE_OBJECTS_WRITTEN_TOTAL
-        .with_label_values(&[STORAGE_TYPE_BLOB_STORE, &account_id, &environment_id])
+        .with_label_values(&[STORAGE_TYPE_BLOB_STORE])
         .get();
 
     executor
@@ -524,19 +522,19 @@ async fn blobstore_write_increments_storage_bytes_written_metric(
 
     drop(executor);
 
-    assert_eq!(
+    assert!(
         STORAGE_BYTES_WRITTEN_TOTAL
-            .with_label_values(&[STORAGE_TYPE_BLOB_STORE, &account_id, &environment_id])
-            .get(),
-        bytes_before + 256.0,
-        "bytes_written should increase by 128 + 128 = 256"
+            .with_label_values(&[STORAGE_TYPE_BLOB_STORE])
+            .get()
+            >= bytes_before + 256.0,
+        "bytes_written should increase by at least 128 + 128 = 256"
     );
-    assert_eq!(
+    assert!(
         STORAGE_OBJECTS_WRITTEN_TOTAL
-            .with_label_values(&[STORAGE_TYPE_BLOB_STORE, &account_id, &environment_id])
-            .get(),
-        objects_before + 2.0,
-        "objects_written should increase by 2"
+            .with_label_values(&[STORAGE_TYPE_BLOB_STORE])
+            .get()
+            >= objects_before + 2.0,
+        "objects_written should increase by at least 2"
     );
 
     Ok(())
@@ -557,12 +555,10 @@ async fn blobstore_delete_increments_storage_objects_deleted_metric(
         .component_dep(&context.default_environment_id, host_api_tests)
         .store()
         .await?;
-    let agent_id = agent_id!("BlobStore", "blob-store-metrics-delete-1");
+    let agent_id = agent_key!("BlobStore", "blob-store-metrics-delete-1");
 
     let container_name = format!("{}-metrics-delete-container", component.id);
     let data: Vec<u8> = vec![42u8; 64];
-    let account_id = context.account_id.to_string();
-    let environment_id = context.default_environment_id.to_string();
 
     executor
         .invoke_and_await_agent(
@@ -587,7 +583,7 @@ async fn blobstore_delete_increments_storage_objects_deleted_metric(
         .await?;
 
     let objects_deleted_before = STORAGE_OBJECTS_DELETED_TOTAL
-        .with_label_values(&[STORAGE_TYPE_BLOB_STORE, &account_id, &environment_id])
+        .with_label_values(&[STORAGE_TYPE_BLOB_STORE])
         .get();
 
     executor
@@ -601,12 +597,12 @@ async fn blobstore_delete_increments_storage_objects_deleted_metric(
 
     drop(executor);
 
-    assert_eq!(
+    assert!(
         STORAGE_OBJECTS_DELETED_TOTAL
-            .with_label_values(&[STORAGE_TYPE_BLOB_STORE, &account_id, &environment_id])
-            .get(),
-        objects_deleted_before + 1.0,
-        "objects_deleted should increase by 1 after delete_object"
+            .with_label_values(&[STORAGE_TYPE_BLOB_STORE])
+            .get()
+            >= objects_deleted_before + 1.0,
+        "objects_deleted should increase by at least 1 after delete_object"
     );
 
     Ok(())
@@ -627,7 +623,7 @@ async fn blobstore_get_data_outside_the_object_gives_the_guest_an_error(
         .component_dep(&context.default_environment_id, host_api_tests)
         .store()
         .await?;
-    let agent_id = agent_id!("BlobStore", "blob-store-range-1");
+    let agent_id = agent_key!("BlobStore", "blob-store-range-1");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
@@ -808,7 +804,7 @@ async fn check_the_root_container_names(
         .component_dep(&context.default_environment_id, host_api_tests)
         .store()
         .await?;
-    let agent_id = agent_id!("BlobStore", "blob-store-root-name-1");
+    let agent_id = agent_key!("BlobStore", "blob-store-root-name-1");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
@@ -854,7 +850,7 @@ async fn check_the_root_container_names(
 async fn probe_the_root_container_names(
     executor: &TestWorkerExecutor,
     component: &ComponentDto,
-    agent_id: &ParsedAgentId,
+    agent_id: &ParsedAgentKey,
     container: &str,
 ) -> anyhow::Result<Vec<(&'static str, &'static str, Result<(), String>)>> {
     let mut results = Vec::new();

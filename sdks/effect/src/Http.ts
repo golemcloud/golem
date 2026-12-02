@@ -6,6 +6,7 @@ import {
   type FileResponseHeaders,
 } from "@golemcloud/http-contract"
 import type * as AgentCommon from "golem:agent/common@2.0.0"
+import type * as ToolCommon from "golem:tool/common@0.1.0"
 import { withPipe } from "./internal/pipeable.js"
 import type {
   EndpointBound,
@@ -43,7 +44,7 @@ export type {
  * `effect-golem` is a *metadata-only* SDK on the HTTP side: agent code
  * never sees raw HTTP requests. The Golem host owns the HTTP server —
  * it matches the request, enforces auth/CORS, decodes path/query/header
- * values, and ultimately calls `invoke(methodName, dataValue, principal)`
+ * values, and ultimately calls `invoke(methodName, dataValue)`
  * with the resulting `DataValue`. The SDK's job is to *advertise* the
  * routing structure via `discoverAgentTypes()` so the host knows how to
  * route incoming requests.
@@ -187,32 +188,32 @@ export type HttpVerb =
   | { readonly custom: string }
 
 const verbToWit = (v: HttpVerb): AgentCommon.HttpMethod => {
-  if (typeof v !== "string") return { tag: "custom", val: v.custom }
+  if (typeof v !== "string") return { tag: "method", val: { tag: "custom", val: v.custom } }
   switch (v) {
     case "GET":
-      return { tag: "get" }
+      return { tag: "method", val: { tag: "get" } }
     case "HEAD":
-      return { tag: "head" }
+      return { tag: "method", val: { tag: "head" } }
     case "POST":
-      return { tag: "post" }
+      return { tag: "method", val: { tag: "post" } }
     case "PUT":
-      return { tag: "put" }
+      return { tag: "method", val: { tag: "put" } }
     case "DELETE":
-      return { tag: "delete" }
+      return { tag: "method", val: { tag: "delete" } }
     case "CONNECT":
-      return { tag: "connect" }
+      return { tag: "method", val: { tag: "connect" } }
     case "OPTIONS":
-      return { tag: "options" }
+      return { tag: "method", val: { tag: "options" } }
     case "TRACE":
-      return { tag: "trace" }
+      return { tag: "method", val: { tag: "trace" } }
     case "PATCH":
-      return { tag: "patch" }
+      return { tag: "method", val: { tag: "patch" } }
   }
 }
 
 /** Verbs that may not carry a request body (per the SDK convention). */
 const isBodylessVerb = (v: HttpVerb): boolean =>
-  typeof v === "string" && (v === "GET" || v === "HEAD")
+  typeof v === "string" && (v === "GET" || v === "HEAD" || v === "DELETE")
 
 // ---------------------------------------------------------------------------
 // Typed failures
@@ -363,16 +364,9 @@ declare const endpointBoundBrand: unique symbol
 declare const endpointHeaderNamesBrand: unique symbol
 
 /**
- * Whether an endpoint's HTTP verb permits a request body. Used as a
- * phantom on {@link EndpointDef} so the `method({...})` factory can
- * statically reject bodyless endpoints (`GET` / `HEAD`) whose path /
- * query / header bindings do not cover every method parameter — the
- * Golem host has no body in which to deliver an unbound value.
- *
- * Custom verbs (`Http.endpoint(verb, ...)` / `Http.custom(verb, ...)`)
- * always tag as `"bodyful"` regardless of the verb string, matching
- * the runtime `isBodylessVerb` convention which only treats the
- * literal `"GET"` / `"HEAD"` shorthands as bodyless.
+ * The endpoint's implicit input source. GET, HEAD, and DELETE use query
+ * parameters for remaining inputs; custom and other verbs use a request body.
+ * The phantom lets `method({...})` validate concrete input schemas.
  *
  * @since 1.5.0
  * @category models
@@ -414,11 +408,16 @@ export interface DurableStreamLoadOptions {
  */
 export interface DurableStreamOptions {
   readonly slots: ReadonlyArray<DurableStreamSlotOptions>
-  readonly allowExternalWrites?: boolean
-  readonly allowStreamDelete?: boolean
-  readonly allowInvocationDelete?: boolean
   readonly load?: DurableStreamLoadOptions
 }
+
+/**
+ * Declared HTTP transport. Omission leaves the default to the registry.
+ *
+ * @since 1.6.0
+ * @category models
+ */
+export type HttpRouteMode = "durableStreams" | "plain" | "sse" | "webSocket"
 
 /**
  * Mount declaration carried by `AgentMetadata.http`. Compiled to
@@ -455,7 +454,8 @@ export interface MountDef<MountVars extends string, WebhookVars extends string =
   readonly authRequired: boolean
   readonly cors: ReadonlyArray<string>
   readonly phantomAgent: boolean
-  readonly phantomId?: PhantomIdSpec
+  readonly agentIdBinding?: AgentIdSpec
+  readonly createRoute?: ReadonlyArray<PathSegment>
   readonly webhookSuffix: ReadonlyArray<PathSegment>
   readonly exposeFiles?: readonly FileExposure[]
   readonly fileResponseHeaders?: FileResponseHeaders
@@ -524,6 +524,11 @@ export interface EndpointDef<
   readonly authRequired?: boolean
   readonly cors: ReadonlyArray<string>
   readonly durableStreams?: DurableStreamOptions
+  readonly mode?: HttpRouteMode
+  /** Stable tool route identity. */
+  readonly routeId?: string
+  /** Response headers for a tool endpoint. */
+  readonly responseHeaders?: FileResponseHeaders
 }
 
 // ---------------------------------------------------------------------------
@@ -759,7 +764,11 @@ const runParse = <A>(eff: Effect.Effect<A, HttpRouteError>): A => {
  * @since 1.5.0
  * @category models
  */
-export interface MountOptions<W extends string = string, S extends PhantomIdSpec = PhantomIdSpec> {
+export interface MountOptions<
+  W extends string = string,
+  S extends AgentIdSpec = AgentIdSpec,
+  R extends string = string,
+> {
   /** Ordered live-file mappings for regular durable non-phantom agents. */
   readonly exposeFiles?: readonly FileExposure[]
   /** Response headers applied by the host when serving mounted files. */
@@ -770,7 +779,12 @@ export interface MountOptions<W extends string = string, S extends PhantomIdSpec
   readonly cors?: ReadonlyArray<string>
   /** Mark this agent as a phantom agent (one fresh instance per HTTP request). */
   readonly phantomAgent?: boolean
-  readonly phantomId?: S
+  readonly agentIdBinding?: S
+  /** Full exact POST path for creating an unkeyed agent on an ID mount. */
+  readonly createRoute?: ValidMountPath<R> &
+    (Exclude<PathVarsOf<R>, SystemVariableName> extends never
+      ? unknown
+      : Invalid<"create route permits only literals and system variables">)
   /**
    * Optional custom webhook suffix path. Parsed with the same rules as
    * the mount path (no query, no catch-all). Validated at the type
@@ -783,40 +797,31 @@ export interface MountOptions<W extends string = string, S extends PhantomIdSpec
 }
 
 /**
- * Explicit phantom UUID selection; optional omission selects the original.
+ * Required exact agent ID selection, independent of constructor input.
  * @since 1.6.0
  * @category models
  */
-export type PhantomIdSpec<N extends string = string> =
-  | { readonly source: "path"; readonly name: N; readonly optional: boolean }
-  | { readonly source: "query"; readonly name: N; readonly optional: boolean }
+export type AgentIdSpec<N extends string = string> =
+  | { readonly source: "path"; readonly name: N }
+  | { readonly source: "query"; readonly name: N }
 
 /**
- * Select an exact phantom UUID scoped to this agent's constructor.
+ * Select an existing agent by its required path or query ID.
  * @since 1.6.0
  * @category constructors
  */
-export const phantomId = {
-  path: <const N extends string>(name: N, options?: { readonly optional?: boolean }) =>
-    ({
-      source: "path",
-      name,
-      optional: options?.optional === undefined ? false : options.optional,
-    }) as const,
-  query: <const N extends string>(name: N, options?: { readonly optional?: boolean }) =>
-    ({
-      source: "query",
-      name,
-      optional: options?.optional === undefined ? false : options.optional,
-    }) as const,
+export const agentId = {
+  path: <const N extends string>(name: N) => ({ source: "path", name }) as const,
+  query: <const N extends string>(name: N) => ({ source: "query", name }) as const,
 }
 
-type PhantomPathName<S> = S extends { readonly source: "path"; readonly name: infer N } ? N : never
+type AgentIdPathName<S> = S extends { readonly source: "path"; readonly name: infer N } ? N : never
 
 /**
  * Declare an HTTP mount for an agent. The path may include `{var}` and
- * `{agent-type}` / `{agent-version}` segments; every `{var}` must
- * correspond to a constructor parameter on the agent.
+ * `{agent-type}` / `{agent-version}` segments. Key mounts bind each
+ * constructor parameter from a `{var}`. ID mounts bind only the required
+ * agent ID and do not bind constructor input from the URL.
  *
  * The optional `opts.webhookSuffix` is parsed with the same rules as
  * the mount path (no query, no catch-all). Its `{var}` names are
@@ -863,22 +868,36 @@ type PhantomPathName<S> = S extends { readonly source: "path"; readonly name: in
  * @since 1.5.0
  * @category constructors
  */
-export const mount: <
-  const Path extends string,
-  const W extends string = string,
-  const S extends PhantomIdSpec = never,
->(
-  path: ValidMountPath<Path>,
-  opts?: MountOptions<W, S> &
-    (string extends Path
-      ? unknown
-      : Exclude<PhantomPathName<S>, Exclude<PathVarsOf<Path>, SystemVariableName>> extends never
+export const mount: {
+  <
+    const Path extends string,
+    const W extends string = string,
+    const S extends AgentIdSpec = AgentIdSpec,
+    const R extends string = string,
+  >(
+    path: ValidMountPath<Path>,
+    opts: MountOptions<W, S, R> & {
+      readonly agentIdBinding: S
+      readonly phantomAgent?: false
+    } & (string extends Path
         ? unknown
-        : Invalid<"phantom path selector must name a mount capture">),
-) => MountDef<
-  Exclude<PathVarsOf<Path>, SystemVariableName | PhantomPathName<S>>,
-  Exclude<PathVarsOf<W>, SystemVariableName>
-> = ((path: string, opts?: MountOptions) => {
+        : Exclude<AgentIdPathName<S>, Exclude<PathVarsOf<Path>, SystemVariableName>> extends never
+          ? Exclude<PathVarsOf<Path>, SystemVariableName | AgentIdPathName<S>> extends never
+            ? unknown
+            : Invalid<"ID mounts cannot bind constructor captures">
+          : Invalid<"agent ID path binding must name a mount capture">),
+  ): MountDef<
+    Exclude<PathVarsOf<Path>, SystemVariableName | AgentIdPathName<S>>,
+    Exclude<PathVarsOf<W>, SystemVariableName>
+  > & { readonly agentIdBinding: S }
+  <const Path extends string, const W extends string = string>(
+    path: ValidMountPath<Path>,
+    opts?: MountOptions<W, never> & { readonly createRoute?: never },
+  ): MountDef<
+    Exclude<PathVarsOf<Path>, SystemVariableName>,
+    Exclude<PathVarsOf<W>, SystemVariableName>
+  >
+} = ((path: string, opts?: MountOptions) => {
   const segments = runParse(parseMountPath(path))
   const webhookSuffix = opts?.webhookSuffix ? runParse(parseMountPath(opts.webhookSuffix)) : []
   return withPipe({
@@ -886,7 +905,9 @@ export const mount: <
     authRequired: opts?.auth ?? false,
     cors: opts?.cors ?? [],
     phantomAgent: opts?.phantomAgent ?? false,
-    phantomId: opts?.phantomId,
+    agentIdBinding: opts?.agentIdBinding,
+    createRoute:
+      opts?.createRoute !== undefined ? runParse(parseMountPath(opts.createRoute)) : undefined,
     webhookSuffix,
     exposeFiles: opts?.exposeFiles?.map((mapping) => ({ ...mapping })),
     fileResponseHeaders: opts?.fileResponseHeaders ? { ...opts.fileResponseHeaders } : undefined,
@@ -923,6 +944,9 @@ export interface EndpointOptions<H extends Readonly<Record<string, string>> = No
   readonly cors?: ReadonlyArray<string>
   /** Durable-stream route customization for this endpoint. */
   readonly durableStreams?: DurableStreamOptions
+  readonly mode?: HttpRouteMode
+  readonly routeId?: string
+  readonly responseHeaders?: FileResponseHeaders
 }
 
 const buildEndpoint = <H extends Readonly<Record<string, string>>>(
@@ -945,6 +969,9 @@ const buildEndpoint = <H extends Readonly<Record<string, string>>>(
     authRequired: opts?.auth,
     cors: opts?.cors ?? [],
     durableStreams: opts?.durableStreams,
+    mode: opts?.mode,
+    routeId: opts?.routeId,
+    responseHeaders: opts?.responseHeaders,
   }) as unknown as EndpointDef<string>
 }
 
@@ -975,11 +1002,8 @@ export type HeaderValuesArray<H extends Readonly<Record<string, string>>> = [Val
 /**
  * Shape of a verb-shorthand factory, parameterised by {@link EndpointKind}.
  *
- * `Http.get` / `Http.head` instantiate it with `"bodyless"` so the
- * compile-time check rejecting `GET` / `HEAD` endpoints with unbound
- * method parameters fires; every other verb shorthand instantiates it
- * with `"bodyful"` so unbound parameters are allowed to map to the
- * request body.
+ * GET, HEAD, and DELETE use `"bodyless"` to validate remaining input schemas
+ * for query binding. Other verbs use `"bodyful"` for request-body binding.
  *
  * @since 1.5.0
  * @category models
@@ -1007,12 +1031,8 @@ export type EndpointFactory<Kind extends EndpointKind> = <
  * `{agent-type}`, `{agent-version}`, and inline `?key={var}&…` query
  * bindings.
  *
- * The returned endpoint is tagged `"bodyful"` regardless of the verb
- * string — `Http.endpoint("GET", ...)` does NOT participate in the
- * compile-time bodyless-binding check; use the `Http.get(...)`
- * shorthand if you want that. This matches the runtime `isBodylessVerb`
- * convention in `validateEndpoint`, which only treats the literal
- * `"GET"` / `"HEAD"` shorthands as bodyless.
+ * Declared GET, HEAD, and DELETE endpoints bind remaining user inputs from
+ * query parameters. Custom and other verbs retain body binding.
  *
  * **Compile-time guarantees**
  *
@@ -1042,9 +1062,7 @@ export type EndpointFactory<Kind extends EndpointKind> = <
  *   (path / query / header) within the same endpoint.
  * - Header names declared on the same endpoint must be unique when
  *   compared case-insensitively.
- * - Bodyless verbs (`GET` / `HEAD`) — only via the {@link get} /
- *   {@link head} shorthands — may not have any unbound method
- *   parameter, since there is no request body in which to deliver it.
+ * - GET, HEAD, and DELETE require query-bindable schemas for remaining inputs.
  * - Path bindings are primitive-only. Query/header bindings may also
  *   target `Schema.Array` of a host-supported primitive so repeated
  *   request values arrive as one collection. Multimodal,
@@ -1064,15 +1082,16 @@ export type EndpointFactory<Kind extends EndpointKind> = <
  * @category constructors
  */
 export const endpoint: <
+  const Verb extends HttpVerb,
   const Path extends string,
   H extends Readonly<Record<string, string>> = NoHeaderBindings,
 >(
-  verb: HttpVerb,
+  verb: Verb,
   path: ValidEndpointPath<Path>,
   opts?: EndpointOptions<H>,
 ) => EndpointDef<
   Exclude<PathVarsOf<Path> | QueryVarsOf<Path>, SystemVariableName> | ValuesOf<H>,
-  "bodyful",
+  Verb extends "GET" | "HEAD" | "DELETE" ? "bodyless" : "bodyful",
   {
     readonly path: PathTupleOf<Path>
     readonly query: QueryTupleOf<Path>
@@ -1086,15 +1105,8 @@ const verbHelper = <Kind extends EndpointKind>(verb: HttpVerb): EndpointFactory<
     buildEndpoint(verb, path, opts) as never) as never
 
 /**
- * Shorthand for `Http.endpoint("GET", path, opts?)`. Bodyless: every
- * method parameter MUST be bound from a path / query / header variable
- * within the same endpoint; unbound params would otherwise have to
- * travel in the request body, which `GET` does not have. The
- * "no-unbound-param" check is enforced at compile time by tagging the
- * returned endpoint as `"bodyless"` and surfacing an `Invalid<…>`
- * carrier at the offending `method({ http: [...] })` call site;
- * see {@link endpoint} for the full set of compile-time guarantees
- * shared with every verb shorthand.
+ * Shorthand for `Http.endpoint("GET", path, opts?)`. Remaining inputs bind
+ * from query parameters. See {@link endpoint} for schema eligibility checks.
  *
  * @since 1.5.0
  * @category constructors
@@ -1128,13 +1140,14 @@ export const post: EndpointFactory<"bodyful"> = verbHelper<"bodyful">("POST")
  */
 export const put: EndpointFactory<"bodyful"> = verbHelper<"bodyful">("PUT")
 /**
- * Shorthand for `Http.endpoint("DELETE", path, opts?)`. Bodyful — see
- * {@link post}.
+ * Shorthand for `Http.endpoint("DELETE", path, opts?)`. Remaining inputs bind from query.
  *
  * @since 1.5.0
  * @category constructors
  */
-export const del: EndpointFactory<"bodyful"> = verbHelper<"bodyful">("DELETE")
+export const del: EndpointFactory<"bodyless"> = verbHelper<"bodyless">("DELETE")
+/** DELETE endpoint constructor. @since 1.6.0 @category constructors */
+export { del as delete }
 /**
  * Shorthand for `Http.endpoint("PATCH", path, opts?)`. Bodyful — see
  * {@link post}.
@@ -1170,10 +1183,7 @@ export const connect: EndpointFactory<"bodyful"> = verbHelper<"bodyful">("CONNEC
 
 /**
  * Shorthand for a custom (non-standard) HTTP verb. Always tagged
- * `"bodyful"` — custom verbs do NOT participate in the compile-time
- * bodyless-binding check, matching the runtime `isBodylessVerb`
- * convention which only treats the literal `"GET"` / `"HEAD"`
- * shorthands as bodyless. All other compile-time guarantees on the
+ * `"bodyful"` — remaining inputs bind from the request body. Other guarantees on the
  * path string (shape, query-key uniqueness, …) and on the resulting
  * endpoint (duplicate bindings, case-fold header uniqueness,
  * `BindableKeys` filtering of multimodal/unstructured params) apply
@@ -1376,8 +1386,8 @@ export const withHeaders =
  */
 export const withPhantomAgent =
   (phantom: boolean = true) =>
-  <V extends string, W extends string>(m: MountDef<V, W>): MountDef<V, W> =>
-    withPipe({ ...m, phantomAgent: phantom }) as unknown as MountDef<V, W>
+  <T extends MountDef<string, string>>(m: T): T =>
+    withPipe({ ...m, phantomAgent: phantom }) as unknown as T
 
 /**
  * Override the webhook-suffix path on a mount.
@@ -1414,13 +1424,14 @@ export const withPhantomAgent =
  */
 export const withWebhookSuffix =
   <const Suffix extends string>(suffix: ValidMountPath<Suffix>) =>
-  <V extends string>(
-    m: MountDef<V, string>,
-  ): MountDef<V, Exclude<PathVarsOf<Suffix>, SystemVariableName>> =>
+  <V extends string, T extends MountDef<V, string>>(
+    m: MountDef<V, string> & T,
+  ): MountDef<V, Exclude<PathVarsOf<Suffix>, SystemVariableName>> & Pick<T, "agentIdBinding"> =>
     withPipe({
       ...m,
       webhookSuffix: runParse(parseMountPath(suffix as unknown as string)),
-    }) as unknown as MountDef<V, Exclude<PathVarsOf<Suffix>, SystemVariableName>>
+    }) as unknown as MountDef<V, Exclude<PathVarsOf<Suffix>, SystemVariableName>> &
+      Pick<T, "agentIdBinding">
 
 // ---------------------------------------------------------------------------
 // Compilation: MountDef / EndpointDef → WIT records
@@ -1429,11 +1440,14 @@ export const withWebhookSuffix =
 const segmentToWit = (s: PathSegment): AgentCommon.PathSegment => {
   switch (s._tag) {
     case "Literal":
-      return { tag: "literal", val: s.value }
+      return { tag: "segment", val: { tag: "literal", val: s.value } }
     case "PathVar":
-      return { tag: "path-variable", val: { variableName: s.name } }
+      return { tag: "segment", val: { tag: "path-variable", val: { variableName: s.name } } }
     case "RestVar":
-      return { tag: "remaining-path-variable", val: { variableName: s.name } }
+      return {
+        tag: "segment",
+        val: { tag: "remaining-path-variable", val: { variableName: s.name } },
+      }
     case "SystemVar":
       return { tag: "system-variable", val: s.name }
   }
@@ -1449,12 +1463,13 @@ export const compileMount = (mountDef: MountDef<string, string>): AgentCommon.Ht
   pathPrefix: mountDef.pathPrefix.map(segmentToWit),
   authDetails: mountDef.authRequired ? { required: true } : undefined,
   phantomAgent: mountDef.phantomAgent,
-  phantomIdBinding: mountDef.phantomId
+  agentIdBinding: mountDef.agentIdBinding
     ? {
-        tag: mountDef.phantomId.source,
-        val: { name: mountDef.phantomId.name, optional: mountDef.phantomId.optional },
+        tag: mountDef.agentIdBinding.source,
+        val: { name: mountDef.agentIdBinding.name },
       }
     : undefined,
+  createRoute: mountDef.createRoute?.map(segmentToWit),
   corsOptions: { allowedPatterns: [...mountDef.cors] },
   webhookSuffix: mountDef.webhookSuffix.map(segmentToWit),
   staticBindings: [],
@@ -1469,46 +1484,121 @@ export const compileMount = (mountDef: MountDef<string, string>): AgentCommon.Ht
  * @since 1.5.0
  * @category metadata
  */
-export const compileEndpoint = (ep: EndpointDef<string>): AgentCommon.HttpEndpointDetails => ({
-  httpMethod: verbToWit(ep.verb),
-  pathSuffix: ep.pathSuffix.map(segmentToWit),
-  headerVars: ep.headerVars.map((h) => ({
-    headerName: h.header,
-    variableName: h.varName,
-  })),
-  queryVars: ep.queryVars.map((q) => ({
-    queryParamName: q.queryParam,
-    variableName: q.varName,
-  })),
-  authDetails: ep.authRequired === undefined ? undefined : { required: ep.authRequired },
-  corsOptions: { allowedPatterns: [...ep.cors] },
-  durableStreams:
-    ep.durableStreams === undefined
-      ? undefined
-      : {
-          slots: ep.durableStreams.slots.map((slot) => ({
-            source: { tag: slot.source, val: slot.slot },
-            name: slot.name,
-            contentType: slot.contentType,
-          })),
-          allowExternalWrites: ep.durableStreams.allowExternalWrites,
-          allowStreamDelete: ep.durableStreams.allowStreamDelete,
-          allowInvocationDelete: ep.durableStreams.allowInvocationDelete,
-          load:
-            ep.durableStreams.load === undefined
-              ? undefined
-              : {
-                  maxConcurrentReadersPerStream:
-                    ep.durableStreams.load.maxConcurrentReadersPerStream,
-                  maxAppendRequestsPerSecondPerStream:
-                    ep.durableStreams.load.maxAppendRequestsPerSecondPerStream,
-                },
-        },
-})
+export const compileEndpoint = (ep: EndpointDef<string>): AgentCommon.HttpEndpointDetails => {
+  if (ep.routeId !== undefined || ep.responseHeaders !== undefined) {
+    throw new TypeError("routeId and responseHeaders are tool endpoint options")
+  }
+  if (
+    ep.mode !== undefined &&
+    ep.mode !== "durableStreams" &&
+    ep.mode !== "plain" &&
+    ep.mode !== "sse" &&
+    ep.mode !== "webSocket"
+  ) {
+    throw new TypeError("mode must be durableStreams, plain, sse, or webSocket")
+  }
+  return {
+    httpMethod: verbToWit(ep.verb),
+    pathSuffix: ep.pathSuffix.map(segmentToWit),
+    headerVars: ep.headerVars.map((h) => ({
+      headerName: h.header,
+      variableName: h.varName,
+    })),
+    queryVars: ep.queryVars.map((q) => ({
+      queryParamName: q.queryParam,
+      variableName: q.varName,
+    })),
+    authDetails: ep.authRequired === undefined ? undefined : { required: ep.authRequired },
+    corsOptions: { allowedPatterns: [...ep.cors] },
+    mode:
+      ep.mode === "durableStreams"
+        ? "durable-streams"
+        : ep.mode === "webSocket"
+          ? "web-socket"
+          : ep.mode,
+    durableStreams:
+      ep.durableStreams === undefined
+        ? undefined
+        : {
+            slots: ep.durableStreams.slots.map((slot) => ({
+              source: { tag: slot.source, val: slot.slot },
+              name: slot.name,
+              contentType: slot.contentType,
+            })),
+            load:
+              ep.durableStreams.load === undefined
+                ? undefined
+                : {
+                    maxConcurrentReadersPerStream:
+                      ep.durableStreams.load.maxConcurrentReadersPerStream,
+                    maxAppendRequestsPerSecondPerStream:
+                      ep.durableStreams.load.maxAppendRequestsPerSecondPerStream,
+                  },
+          },
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Validation
 // ---------------------------------------------------------------------------
+
+/** Command-group HTTP suffix; publishes no endpoint. @since 1.6.0 @category models */
+export interface PrefixDef {
+  readonly prefix: ReadonlyArray<PathSegment>
+}
+
+/** Declare the suffix inherited by a command group's descendants. @since 1.6.0 @category constructors */
+export const prefix = (path: string): PrefixDef => ({ prefix: runParse(parseMountPath(path)) })
+
+const toolPath = (
+  path: ReadonlyArray<AgentCommon.PathSegment>,
+): ToolCommon.ToolHttpMount["pathPrefix"] =>
+  path.map((segment) => {
+    if (segment.tag !== "segment")
+      throw new TypeError("Tool paths cannot use agent system variables")
+    return segment.val
+  })
+
+/** Compile a tool mount without agent admission metadata. @since 1.6.0 @category metadata */
+export const compileToolMount = (mount: MountDef<string, string>): ToolCommon.ToolHttpMount => {
+  if (
+    mount.authRequired ||
+    mount.cors.length ||
+    mount.phantomAgent ||
+    mount.agentIdBinding ||
+    mount.createRoute !== undefined ||
+    mount.webhookSuffix.length ||
+    mount.exposeFiles?.length ||
+    mount.fileResponseHeaders
+  ) {
+    throw new TypeError("Tool mounts declare only a path; admission belongs to the export")
+  }
+  return { pathPrefix: toolPath(mount.pathPrefix.map(segmentToWit)) }
+}
+
+/** Compile a tool command endpoint or prefix with neutral route types. @since 1.6.0 @category metadata */
+export const compileToolHttp = (spec: EndpointDef<string> | PrefixDef): ToolCommon.CommandHttp => {
+  if ("prefix" in spec)
+    return { tag: "prefix", val: { pathSuffix: toolPath(spec.prefix.map(segmentToWit)) } }
+  if (spec.authRequired !== undefined || spec.cors.length)
+    throw new TypeError("Tool endpoint admission and CORS belong to the export")
+  const endpoint = compileEndpoint({ ...spec, routeId: undefined, responseHeaders: undefined })
+  if (endpoint.httpMethod.tag !== "method")
+    throw new TypeError("Tools require a concrete HTTP method")
+  return {
+    tag: "endpoint",
+    val: {
+      routeId: spec.routeId,
+      httpMethod: endpoint.httpMethod.val,
+      pathSuffix: toolPath(endpoint.pathSuffix),
+      queryVars: endpoint.queryVars,
+      headerVars: endpoint.headerVars,
+      responseHeaders: compileFileResponseHeaders(spec.responseHeaders),
+      mode: endpoint.mode,
+      durableStreams: endpoint.durableStreams,
+    },
+  }
+}
 
 /**
  * Result of `validateAgentHttp`: the compiled WIT mount (when present)
@@ -1554,6 +1644,12 @@ export interface MethodHttpInput {
    * scalar-only set.
    */
   readonly queryOrHeaderBindableParams?: ReadonlySet<string>
+  /** Inputs whose compiled wire schemas support query binding. */
+  readonly queryBindableParams: ReadonlySet<string>
+  /** Top-level stream inputs classified as DurableStreams resource slots by the host. */
+  readonly streamParams: ReadonlySet<string>
+  /** Whether the compiled method input or output contains a stream. */
+  readonly usesStreams: boolean
 }
 
 /**
@@ -1666,7 +1762,7 @@ const validateEndpoint = (
           ),
         )
       }
-      if (!(m.queryOrHeaderBindableParams ?? m.stringBindableParams).has(q.varName)) {
+      if (!m.queryBindableParams.has(q.varName)) {
         return yield* Effect.fail(
           new HttpRouteError(
             `${ctx}: parameter '${q.varName}' has a schema that is not bindable from a query parameter (only primitive schemas, branded variants thereof, or arrays of those primitives are supported)`,
@@ -1726,13 +1822,17 @@ const validateEndpoint = (
       seenSources.set(h.varName, "header")
     }
 
-    // Body restrictions on bodyless verbs.
+    // Inference belongs to the registry compiler; validate without adding templates.
     if (isBodylessVerb(ep.verb)) {
       for (const paramName of Object.keys(m.params)) {
-        if (!seenSources.has(paramName)) {
+        if (
+          !seenSources.has(paramName) &&
+          !m.streamParams.has(paramName) &&
+          !m.queryBindableParams.has(paramName)
+        ) {
           return yield* Effect.fail(
             new HttpRouteError(
-              `${ctx}: ${verbLabel(ep.verb)} endpoints may not have unbound parameters (parameter '${paramName}' is not bound to any path/query/header variable, so it would map to the request body)`,
+              `${ctx}: ${verbLabel(ep.verb)} cannot bind implicit query input '${paramName}': expected a scalar, scalar list, scalar map, or outer option`,
             ),
           )
         }
@@ -1791,27 +1891,36 @@ const validateMount = (
   Effect.gen(function* () {
     const mountDef = input.mount!
     const ctx = `agent '${input.agentName}' mount`
-    const selector = mountDef.phantomId
+    const selector = mountDef.agentIdBinding
+    if (
+      mountDef.createRoute !== undefined &&
+      (!selector ||
+        mountDef.createRoute.some((s) => s._tag !== "Literal" && s._tag !== "SystemVar"))
+    ) {
+      return yield* Effect.fail(
+        new HttpRouteError(
+          `${ctx}: create route requires an ID mount and only literal/system segments`,
+        ),
+      )
+    }
     if (selector) {
-      if (typeof selector.optional !== "boolean") {
-        return yield* Effect.fail(
-          new HttpRouteError(`${ctx}: phantom selector optionality must be a boolean`),
-        )
-      }
       if (
         !selector.name ||
-        mountDef.exposeFiles?.length ||
+        (selector.source !== "path" && selector.source !== "query") ||
+        mountDef.phantomAgent ||
         (selector.source === "path" &&
-          (input.constructorParamNames.includes(selector.name) ||
-            mountDef.pathPrefix.filter((s) => s._tag === "PathVar" && s.name === selector.name)
-              .length !== 1))
+          mountDef.pathPrefix.filter((s) => s._tag === "PathVar" && s.name === selector.name)
+            .length !== 1)
       ) {
         return yield* Effect.fail(
-          new HttpRouteError(`${ctx}: invalid phantom selector ownership or file exposure`),
+          new HttpRouteError(`${ctx}: invalid agent ID binding ownership or phantomAgent`),
         )
       }
       for (const m of input.methods) {
         for (const ep of m.endpoints) {
+          const durableStreams =
+            ep.mode === "durableStreams" ||
+            (ep.mode === undefined && (ep.durableStreams !== undefined || m.usesStreams))
           if (
             (selector.source === "path" &&
               ep.pathSuffix.some(
@@ -1819,11 +1928,22 @@ const validateMount = (
               )) ||
             (selector.source === "query" &&
               (ep.queryVars.some((q) => q.queryParam === selector.name) ||
-                (ep.durableStreams && ["offset", "cursor", "live"].includes(selector.name))))
+                (isBodylessVerb(ep.verb) &&
+                  Object.keys(m.params).some(
+                    (name) =>
+                      name === selector.name &&
+                      !ep.pathSuffix.some(
+                        (s) => (s._tag === "PathVar" || s._tag === "RestVar") && s.name === name,
+                      ) &&
+                      !ep.queryVars.some((q) => q.varName === name) &&
+                      !ep.headerVars.some((h) => h.varName === name) &&
+                      !m.streamParams.has(name),
+                  )) ||
+                (durableStreams && ["offset", "cursor", "live"].includes(selector.name))))
           ) {
             return yield* Effect.fail(
               new HttpRouteError(
-                `${ctx}: phantom selector conflicts with an endpoint binding or durable-stream control`,
+                `${ctx}: agent ID binding conflicts with an endpoint binding or durable-stream control`,
               ),
             )
           }
@@ -1846,6 +1966,11 @@ const validateMount = (
       }
       mountVars.add(s.name)
       if (selector?.source === "path" && selector.name === s.name) continue
+      if (selector) {
+        return yield* Effect.fail(
+          new HttpRouteError(`${ctx}: ID mounts cannot bind constructor path variable '${s.name}'`),
+        )
+      }
       if (!input.constructorParamNames.includes(s.name)) {
         return yield* Effect.fail(
           new HttpRouteError(
@@ -1869,7 +1994,7 @@ const validateMount = (
       }
     }
     // Every constructor param must be covered by a mount path variable.
-    for (const cp of input.constructorParamNames) {
+    for (const cp of selector ? [] : input.constructorParamNames) {
       if (!mountVars.has(cp)) {
         return yield* Effect.fail(
           new HttpRouteError(

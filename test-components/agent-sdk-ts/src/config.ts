@@ -6,19 +6,26 @@ import {
   awaitPromise,
   createPromise,
   Uuid,
+  isRemoteCallError,
 } from '@golemcloud/golem-ts-sdk';
 import type { PromiseId } from 'golem:api/host@1.5.0';
+import { getConfigValue } from 'golem:agent/host@2.0.0';
+import { reveal } from 'golem:secrets/reveal@0.1.0';
+import type { SecretError } from 'golem:secrets/types@0.1.0';
+import {
+  compileSchema,
+  schemaGraphToWit,
+  schemaValueFromWit,
+} from '@golemcloud/golem-ts-sdk/schema';
 
 // A `PromiseId` is a nested host record carrying bigints and a UUID; declare
 // it as an explicit Standard Schema so it can be returned / accepted by a
 // method.
 const PromiseIdSchema = z.object({
   agentId: z.object({
-    componentId: z.object({
-      uuid: s.uuid(),
-    }),
-    agentId: z.string(),
+    uuid: s.uuid(),
   }),
+  fingerprint: s.uuid(),
   oplogIdx: s.u64(),
 });
 
@@ -118,6 +125,10 @@ export const SharedConfigAgent = defineAgent({
       input: { promiseId: PromiseIdSchema },
       returns: z.string(),
     }),
+    revealHeldSecretAcrossReplayGates: method({
+      input: { beforeDelete: PromiseIdSchema, afterDelete: PromiseIdSchema },
+      returns: z.string(),
+    }),
   },
 });
 
@@ -137,11 +148,9 @@ export const SharedConfigAgentImpl = SharedConfigAgent.implement({
         ...promiseId,
         agentId: {
           ...promiseId.agentId,
-          componentId: {
-            ...promiseId.agentId.componentId,
-            uuid: Uuid.from(promiseId.agentId.componentId.uuid),
-          },
+          uuid: Uuid.from(promiseId.agentId.uuid),
         },
+        fingerprint: Uuid.from(promiseId.fingerprint),
       };
     },
     async revealSecretThenAwaitReplayGate({ promiseId }) {
@@ -151,13 +160,39 @@ export const SharedConfigAgentImpl = SharedConfigAgent.implement({
         ...promiseId,
         agentId: {
           ...promiseId.agentId,
-          componentId: {
-            ...promiseId.agentId.componentId,
-            uuid: promiseId.agentId.componentId.uuid,
-          },
+          uuid: promiseId.agentId.uuid,
         },
       } as PromiseId);
       return secret;
+    },
+    async revealHeldSecretAcrossReplayGates({ beforeDelete, afterDelete }) {
+      const codec = compileSchema(z.string());
+      const tree = getConfigValue(
+        ['secret'],
+        schemaGraphToWit(compileSchema(s.secret(z.string())).graph),
+      );
+      const node = tree.valueNodes[tree.root];
+      if (node?.tag !== 'secret-value') throw new Error('expected a secret handle');
+      const handle = node.val;
+      try {
+        const before = codec.fromValue(
+          schemaValueFromWit(reveal(handle, schemaGraphToWit(codec.graph))),
+        );
+        await awaitPromise(beforeDelete as PromiseId);
+        try {
+          reveal(handle, schemaGraphToWit(codec.graph));
+          throw new Error('held handle must fail after deletion');
+        } catch (error) {
+          const failure = (
+            error instanceof Error && 'payload' in error ? error.payload : error
+          ) as SecretError;
+          if (failure.tag !== 'unavailable') throw error;
+        }
+        await awaitPromise(afterDelete as PromiseId);
+        return JSON.stringify({ before, error: 'unavailable' });
+      } finally {
+        (handle as typeof handle & { [Symbol.dispose](): void })[Symbol.dispose]();
+      }
     },
   },
 });
@@ -277,10 +312,10 @@ export const NestedRequiredGroupConfigAgentImpl = NestedRequiredGroupConfigAgent
   },
 });
 
-// `RpcLocalConfigAgent` invokes `LocalConfigAgent` with per-call config
-// overrides via `definition.client.get(id, config)`:
-// the non-secret override leaves present in `config` are encoded into the target
-// `WasmRpc`'s `agentConfig` list (see `agent_config/rpc.rs`).
+// `RpcLocalConfigAgent` creates the keyed `LocalConfigAgent` with config overrides via
+// `definition.client.create(id, { keyed: true, config })`: the non-secret override leaves
+// present in `config` are encoded into the created agent's `agentConfig` list (see
+// `agent_config/rpc.rs`). An existing agent keeps its configuration and is reused.
 export const RpcLocalConfigAgent = defineAgent({
   name: 'RpcLocalConfigAgent',
   id: { name: z.string() },
@@ -298,14 +333,24 @@ export const RpcLocalConfigAgentImpl = RpcLocalConfigAgent.implement({
   methods: {
     async echoLocalConfig() {
       const config = this.config;
-      // Mirror the decorator agent's `getWithConfig(name, { foo, nested: { a } })`:
-      // override `foo`, and `nested.a` only when it is actually set (omitting an
+      // Override `foo`, and `nested.a` only when it is actually set (omitting an
       // undefined leaf leaves the callee's manifest value in place).
-      const overrides: Record<string, unknown> = { foo: config.foo };
+      const overrides: { foo: number; nested?: { a: boolean } } = { foo: config.foo };
       if (config.nested_a !== undefined) {
         overrides.nested = { a: config.nested_a };
       }
-      const client = LocalConfigAgent.client.get({ _name: this.name }, overrides);
+      let client;
+      try {
+        client = await LocalConfigAgent.client.create(
+          { _name: this.name },
+          { keyed: true, config: overrides },
+        );
+      } catch (error) {
+        if (!isRemoteCallError(error) || error.cause.tag !== 'conflict') {
+          throw error;
+        }
+        client = LocalConfigAgent.client.upsert({ _name: this.name });
+      }
       return await client.echoLocalConfig();
     },
   },

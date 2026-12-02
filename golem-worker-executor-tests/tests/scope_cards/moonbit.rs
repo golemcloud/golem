@@ -16,14 +16,14 @@
 //! `MoonBitPermissionAgent` of the MoonBit tool-streaming test component.
 
 use super::*;
-use chrono::DateTime;
+
 use futures::future::BoxFuture;
 use golem_api_grpc::proto::golem::worker::UpdateMode;
 use golem_common::model::account::AccountId;
-use golem_common::model::agent::{AgentInvocationMode, InvocationFreshnessDisposition, Principal};
+use golem_common::model::agent::{AgentInvocationMode, InvocationFreshnessDisposition};
 use golem_common::model::agent::{ResolvedRevert, RevertWorkerTarget};
 use golem_common::model::card::ScopeCard;
-use golem_common::model::component::ComponentRevision;
+use golem_common::model::component::{ComponentId, ComponentRevision};
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::invocation_context::InvocationContextStack;
 use golem_common::model::{
@@ -31,6 +31,7 @@ use golem_common::model::{
 };
 use golem_service_base::model::auth::AuthCtx;
 use golem_worker_executor::services::worker_proxy::{WorkerProxy, WorkerProxyError};
+use golem_worker_executor::worker::target::ResolvedTarget;
 use std::sync::Mutex;
 use test_r::{test, timeout};
 
@@ -55,28 +56,40 @@ struct LocalCardTransferProxy {
 
 #[async_trait]
 impl WorkerProxy for LocalCardTransferProxy {
+    async fn invocation_handle(
+        &self,
+        request: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleRequest,
+    ) -> Result<
+        golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleSuccess,
+        WorkerProxyError,
+    > {
+        self.inner.invocation_handle(request).await
+    }
+
     async fn prepare(
         &self,
-        owned_agent_id: &OwnedAgentId,
+        target: &ResolvedTarget,
         method_name: &str,
+        invocation: Option<golem_api_grpc::proto::golem::worker::InvocationStart>,
         caller_agent_id: &AgentId,
         caller_env: HashMap<String, String>,
         caller_stack: InvocationContextStack,
         config: Vec<AgentConfigEntryDto>,
-        principal: Principal,
+        caller: golem_common::model::caller::Caller,
         auth_ctx: &AuthCtx,
         idempotency_key: Option<IdempotencyKey>,
         freshness_disposition: golem_common::model::agent::InvocationFreshnessDisposition,
     ) -> Result<AgentFingerprint, WorkerProxyError> {
         self.inner
             .prepare(
-                owned_agent_id,
+                target,
                 method_name,
+                invocation,
                 caller_agent_id,
                 caller_env,
                 caller_stack,
                 config,
-                principal,
+                caller,
                 auth_ctx,
                 idempotency_key,
                 freshness_disposition,
@@ -84,66 +97,72 @@ impl WorkerProxy for LocalCardTransferProxy {
             .await
     }
 
-    async fn start(
+    async fn create(
         &self,
-        owned_agent_id: &OwnedAgentId,
-        method_name: &str,
+        target: &ResolvedTarget,
+        exclusive: bool,
         caller_agent_id: &AgentId,
         caller_env: HashMap<String, String>,
         caller_stack: InvocationContextStack,
         config: Vec<AgentConfigEntryDto>,
-        principal: Principal,
+        caller: golem_common::model::caller::Caller,
         auth_ctx: &AuthCtx,
+        idempotency_key: Option<IdempotencyKey>,
     ) -> Result<AgentFingerprint, WorkerProxyError> {
         self.inner
-            .start(
-                owned_agent_id,
-                method_name,
+            .create(
+                target,
+                exclusive,
                 caller_agent_id,
                 caller_env,
                 caller_stack,
                 config,
-                principal,
+                caller,
                 auth_ctx,
+                idempotency_key,
             )
             .await
     }
 
     async fn invoke_agent(
         &self,
-        agent_id: &AgentId,
+        target: &ResolvedTarget,
         method_name: String,
         method_parameters: SchemaValue,
         mode: AgentInvocationMode,
-        schedule_at: Option<DateTime<Utc>>,
+        schedule_at: Option<jiff::Timestamp>,
         idempotency_key: Option<IdempotencyKey>,
         freshness_disposition: InvocationFreshnessDisposition,
+        expected_callee_fingerprint: Option<AgentFingerprint>,
         caller_agent_id: AgentId,
         caller_env: HashMap<String, String>,
         caller_stack: InvocationContextStack,
         config: Vec<AgentConfigEntryDto>,
-        principal: Principal,
+        caller: golem_common::model::caller::Caller,
         environment_id: EnvironmentId,
         auth_ctx: &AuthCtx,
         scope_card: Option<ScopeCard>,
+        requires_own_record: bool,
     ) -> Result<AgentInvocationOutput, WorkerProxyError> {
         self.inner
             .invoke_agent(
-                agent_id,
+                target,
                 method_name,
                 method_parameters,
                 mode,
                 schedule_at,
                 idempotency_key,
                 freshness_disposition,
+                expected_callee_fingerprint,
                 caller_agent_id,
                 caller_env,
                 caller_stack,
                 config,
-                principal,
+                caller,
                 environment_id,
                 auth_ctx,
                 scope_card,
+                requires_own_record,
             )
             .await
     }
@@ -162,7 +181,7 @@ impl WorkerProxy for LocalCardTransferProxy {
             ))
         })?;
         delivery(
-            target_agent_id.clone(),
+            *target_agent_id,
             environment_id,
             transfer_id,
             source_card_id,
@@ -177,6 +196,7 @@ impl WorkerProxy for LocalCardTransferProxy {
         target_revision: ComponentRevision,
         mode: UpdateMode,
         disable_wakeup: bool,
+        requester: golem_common::model::caller::Caller,
         auth_ctx: &AuthCtx,
     ) -> Result<(), WorkerProxyError> {
         self.inner
@@ -185,6 +205,7 @@ impl WorkerProxy for LocalCardTransferProxy {
                 target_revision,
                 mode,
                 disable_wakeup,
+                requester,
                 auth_ctx,
             )
             .await
@@ -192,7 +213,7 @@ impl WorkerProxy for LocalCardTransferProxy {
 
     async fn resume(
         &self,
-        owned_agent_id: &AgentId,
+        owned_agent_id: &OwnedAgentId,
         force: bool,
         auth_ctx: &AuthCtx,
     ) -> Result<(), WorkerProxyError> {
@@ -201,9 +222,10 @@ impl WorkerProxy for LocalCardTransferProxy {
 
     async fn fork_worker(
         &self,
-        source_agent_id: &AgentId,
+        source_agent_id: &OwnedAgentId,
         target_agent_id: &AgentId,
         oplog_index_cutoff: &OplogIndex,
+        caller: golem_common::model::caller::Caller,
         auth_ctx: &AuthCtx,
     ) -> Result<(), WorkerProxyError> {
         self.inner
@@ -211,6 +233,7 @@ impl WorkerProxy for LocalCardTransferProxy {
                 source_agent_id,
                 target_agent_id,
                 oplog_index_cutoff,
+                caller,
                 auth_ctx,
             )
             .await
@@ -218,55 +241,43 @@ impl WorkerProxy for LocalCardTransferProxy {
 
     async fn revert(
         &self,
-        agent_id: &AgentId,
+        owned_agent_id: &OwnedAgentId,
         target: RevertWorkerTarget,
         resolved_revert: Option<ResolvedRevert>,
         auth_ctx: &AuthCtx,
     ) -> Result<(), WorkerProxyError> {
         self.inner
-            .revert(agent_id, target, resolved_revert, auth_ctx)
+            .revert(owned_agent_id, target, resolved_revert, auth_ctx)
             .await
     }
 
     async fn complete_promise(
         &self,
+        environment_id: EnvironmentId,
         promise_id: PromiseId,
         data: Vec<u8>,
         auth_ctx: &AuthCtx,
     ) -> Result<bool, WorkerProxyError> {
         self.inner
-            .complete_promise(promise_id, data, auth_ctx)
+            .complete_promise(environment_id, promise_id, data, auth_ctx)
             .await
     }
 
     async fn cancel_invocation(
         &self,
-        agent_id: &AgentId,
-        idempotency_key: IdempotencyKey,
+        owned_agent_id: &OwnedAgentId,
+        idempotency_key: golem_common::model::InvocationId,
         auth_ctx: &AuthCtx,
     ) -> Result<bool, WorkerProxyError> {
         self.inner
-            .cancel_invocation(agent_id, idempotency_key, auth_ctx)
-            .await
-    }
-
-    async fn cancel_scheduled_invocation(
-        &self,
-        target: &golem_common::model::OwnedAgentId,
-        key: IdempotencyKey,
-        receipt: golem_common::model::agent::ScheduleId,
-        owner: &AgentId,
-        auth: &AuthCtx,
-    ) -> Result<bool, WorkerProxyError> {
-        self.inner
-            .cancel_scheduled_invocation(target, key, receipt, owner, auth)
+            .cancel_invocation(owned_agent_id, idempotency_key, auth_ctx)
             .await
     }
 
     async fn lookup_invocation_status(
         &self,
         agent_id: &AgentId,
-        idempotency_key: IdempotencyKey,
+        idempotency_key: golem_common::model::InvocationId,
         environment_id: Option<EnvironmentId>,
         auth_ctx: &AuthCtx,
     ) -> Result<InvocationStatus, WorkerProxyError> {
@@ -279,19 +290,22 @@ impl WorkerProxy for LocalCardTransferProxy {
         &self,
         target_agent_id: &AgentId,
         environment_id: EnvironmentId,
+        component_id: ComponentId,
         component_revision: ComponentRevision,
-        idempotency_key: IdempotencyKey,
+        idempotency_key: golem_common::model::InvocationId,
         account_id: AccountId,
         config: Vec<(String, String)>,
         metadata: golem_api_grpc::proto::golem::worker::AgentMetadata,
         first_entry_index: OplogIndex,
         entries: Vec<golem_api_grpc::proto::golem::worker::RawOplogEntry>,
         auth_ctx: &AuthCtx,
+        caller: &golem_common::model::caller::Caller,
     ) -> Result<(), WorkerProxyError> {
         self.inner
             .process_oplog_entries(
                 target_agent_id,
                 environment_id,
+                component_id,
                 component_revision,
                 idempotency_key,
                 account_id,
@@ -300,6 +314,7 @@ impl WorkerProxy for LocalCardTransferProxy {
                 first_entry_index,
                 entries,
                 auth_ctx,
+                caller,
             )
             .await
     }
@@ -423,7 +438,7 @@ async fn start_moonbit_permission_executor(
 async fn invoke(
     executor: &TestWorkerExecutor,
     component: &golem_common::model::component::ComponentDto,
-    agent: &golem_common::model::agent::ParsedAgentId,
+    agent: &golem_common::model::agent::ParsedAgentKey,
     method: &str,
     params: golem_common::schema::TypedSchemaValue,
 ) -> anyhow::Result<golem_test_framework::dsl::AgentResult> {
@@ -450,11 +465,11 @@ async fn moonbit_sdk_derives_inspects_and_rejects_permission_cards(
         tool_streaming_moonbit,
     )
     .await?;
-    let caller = agent_id!(AGENT_TYPE, "derive-caller");
-    let target = agent_id!(AGENT_TYPE, "derive-target");
+    let caller = agent_key!(AGENT_TYPE, "derive-caller");
+    let target = agent_key!(AGENT_TYPE, "derive-target");
     configure_scope_card_root(&authority, &component, &caller)?;
     executor.start_agent(&component.id, caller.clone()).await?;
-    executor.start_agent(&component.id, target.clone()).await?;
+    let target_id = executor.start_agent(&component.id, target.clone()).await?;
 
     let observations = invoke(
         &executor,
@@ -490,7 +505,7 @@ async fn moonbit_sdk_derives_inspects_and_rejects_permission_cards(
         &component,
         &caller,
         "negative_cases",
-        data_value!(target.to_string()),
+        data_value!(target_id.agent_id.to_string()),
     )
     .await?
     .into_typed::<Result<Vec<String>, String>>()?
@@ -553,32 +568,28 @@ async fn moonbit_sdk_lends_scope_cards_installs_and_revokes(
         tool_streaming_moonbit,
     )
     .await?;
-    let caller = agent_id!(AGENT_TYPE, "scope-caller");
+    let caller = agent_key!(AGENT_TYPE, "scope-caller");
     let scope_target_name = "scope-target";
-    let scope_target = agent_id!(AGENT_TYPE, scope_target_name);
-    let install_target = agent_id!(AGENT_TYPE, "install-target");
+    let scope_target = agent_key!(AGENT_TYPE, scope_target_name);
+    let install_target = agent_key!(AGENT_TYPE, "install-target");
     configure_scope_card_root(&authority, &component, &caller)?;
-    executor.start_agent(&component.id, caller.clone()).await?;
+    let caller_id = executor.start_agent(&component.id, caller.clone()).await?;
     executor
         .start_agent(&component.id, scope_target.clone())
         .await?;
-    executor
+    let install_target_id = executor
         .start_agent(&component.id, install_target.clone())
         .await?;
 
     // A requested grant must be concrete, so the caller gets its own owner
     // path. The test executor stores every component under the application
-    // `test-app` and the environment `test-env`; an agent name escapes `%`,
-    // `/` and `?`.
+    // `test-app` and the environment `test-env`; the agent segment is the
+    // agent ID.
     let caller_owner = format!(
         "{}/test-app/test-env/{}/{}",
         executor.account_email().as_str(),
         component.component_name.0,
-        caller
-            .to_string()
-            .replace('%', "%25")
-            .replace('/', "%2F")
-            .replace('?', "%3F")
+        caller_id.agent_id
     );
 
     // Step 4: the callee sees the scope card only during awaited calls that
@@ -621,7 +632,7 @@ async fn moonbit_sdk_lends_scope_cards_installs_and_revokes(
 
     // Step 5: installing a card adds it to the target's wallet, and with it
     // the authority to read the caller's oplog.
-    let caller_name = caller.to_string();
+    let caller_name = caller_id.agent_id.to_string();
     let can_read_caller_oplog = async || -> anyhow::Result<bool> {
         invoke(
             &executor,
@@ -654,7 +665,7 @@ async fn moonbit_sdk_lends_scope_cards_installs_and_revokes(
         &component,
         &caller,
         "install_on",
-        data_value!(install_target.to_string(), caller_owner.clone()),
+        data_value!(install_target_id.agent_id.to_string(), caller_owner.clone()),
     )
     .await?
     .into_typed::<Result<bool, String>>()?
@@ -724,7 +735,7 @@ async fn moonbit_sdk_derive_from_wallet_reports_permission_errors(
         tool_streaming_moonbit,
     )
     .await?;
-    let caller = agent_id!(AGENT_TYPE, "wallet-errors-caller");
+    let caller = agent_key!(AGENT_TYPE, "wallet-errors-caller");
     configure_scope_card_root(&authority, &component, &caller)?;
     executor.start_agent(&component.id, caller.clone()).await?;
 

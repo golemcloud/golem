@@ -1,4 +1,5 @@
 import {
+  "golemcloud/golem_sdk/caller",
   "golemcloud/golem_sdk/async-core",
   "golemcloud/golem_sdk/interface/golem/agent/common" @agentCommon,
   "golemcloud/golem_sdk/interface/golem/core/types",
@@ -18,4 +19,4 @@ import {
 
 warnings = "-44"
 
-supported_targets = "+wasm"
+supported_targets = "+wasm+wasm-gc"

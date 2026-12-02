@@ -1,5 +1,6 @@
 import { describe, expect, it, beforeEach } from "@effect/vitest"
 import { vi } from "vitest"
+import { parseUuid } from "golem:core/types@2.0.0"
 import { Effect, Fiber, Redacted, Ref, Schema } from "effect"
 import { defineAgent, __resetAgents, dispatchSaveSnapshot } from "../src/Agent.js"
 import { SelfAgentId } from "../src/SelfAgentId.js"
@@ -8,7 +9,8 @@ import { decodeEnvelope } from "../src/internal/snapshotEnvelope.js"
 import * as ApiHostMock from "./mocks/golem-api-host.js"
 import { method } from "../src/Method.js"
 import { guest } from "../src/internal/guest.js"
-import { Principal, PrincipalSchema, type PrincipalValue } from "../src/Principal.js"
+import { InvocationContext } from "../src/InvocationContext.js"
+import { accountPrincipal, anonymousPrincipal, toolPrincipal, userPrincipal } from "./callers.js"
 import { toWitCodec } from "../src/WitCodec.js"
 import { defineConfig } from "../src/Config.js"
 import { schemaValueFromWit, schemaValueToWit } from "../src/internal/schema-model/wit.js"
@@ -17,6 +19,7 @@ import {
   __resetGetConfigValueImpl as __resetGetConfigValueForTest,
   __setGetConfigValueImpl as __setGetConfigValueForTest,
 } from "./mocks/golem-agent-host.js"
+import { __setCaller, callerReads, withCaller } from "./mocks/golem-agent-invocation-context.js"
 
 const secretHost = vi.hoisted(() => ({
   reveal: (_handle: unknown, _expected: unknown): unknown => {
@@ -82,87 +85,56 @@ const Counter = defineAgent({
   }),
 })
 
-const anonymousPrincipal = { tag: "anonymous" } as const
-
-const oidcPrincipal = (sub: string): PrincipalValue => ({
-  tag: "oidc",
-  val: {
-    sub,
-    issuer: "https://example.test",
-    claims: "{}",
-  },
-})
-
-const principalTag = (p: PrincipalValue): string => (p.tag === "oidc" ? `oidc:${p.val.sub}` : p.tag)
+const callerTag = (context: { readonly caller: { readonly immediate: { toString(): string } } }) =>
+  context.caller.immediate.toString()
+const userText = (subject: string) => `user ("https://example.test",${JSON.stringify(subject)})`
 
 /**
- * Exercises the Principal service in BOTH the constructor effect (where
- * it should resolve to the initialize-time principal) AND a method
- * handler (where it should resolve to the per-call principal — which
- * may differ from the initialize-time one).
+ * Exercises the InvocationContext service in BOTH the constructor effect (where it resolves to the
+ * caller of `initialize`) AND a method handler (where it resolves to the caller of that specific
+ * call, which may differ from the initialize-time one).
  */
-const PrincipalAgent = defineAgent({
-  name: "PrincipalAgent",
+const CallerAgent = defineAgent({
+  name: "CallerAgent",
   id: {},
   methods: {
     owner: method({ input: {}, success: Schema.String }),
     caller: method({ input: {}, success: Schema.String }),
+    original: method({ input: {}, success: Schema.String }),
     callerForked: method({ input: {}, success: Schema.String }),
+    unread: method({ input: {}, success: Schema.String }),
   },
 }).implement({
   init: () =>
     Effect.gen(function* () {
-      const ownerPrincipal = yield* Principal
-      return principalTag(ownerPrincipal)
+      return callerTag(yield* InvocationContext)
     }),
   methods: (owner) => ({
     owner: () => Effect.succeed(owner),
-    caller: () =>
-      Effect.gen(function* () {
-        const callerPrincipal = yield* Principal
-        return principalTag(callerPrincipal)
-      }),
-    // Verifies that the per-call Principal service propagates to
+    caller: () => Effect.map(InvocationContext, callerTag),
+    original: () => Effect.map(InvocationContext, (context) => context.caller.original.toString()),
+    // Verifies that the per-call InvocationContext service propagates to
     // child fibers spawned inside a handler.
     callerForked: () =>
       Effect.gen(function* () {
-        const fiber = yield* Effect.forkChild(
-          Effect.gen(function* () {
-            const childPrincipal = yield* Principal
-            return principalTag(childPrincipal)
-          }),
-        )
+        const fiber = yield* Effect.forkChild(Effect.map(InvocationContext, callerTag))
         return yield* Fiber.join(fiber)
       }),
+    // Never reads the caller: the host must not be asked for it.
+    unread: () => Effect.succeed("unread"),
   }),
 })
 
-const ReadOnlyPrincipalAgent = defineAgent({
-  name: "ReadOnlyPrincipalAgent",
+const ReadOnlyCallerAgent = defineAgent({
+  name: "ReadOnlyCallerAgent",
   id: {},
   methods: {
-    bypass: method({ input: {}, success: Schema.String, readOnly: true }),
-    explicit: method({
-      input: { principal: PrincipalSchema },
-      success: Schema.String,
-      readOnly: true,
-    }),
-    mixed: method({
-      input: { before: Schema.String, principal: PrincipalSchema, after: Schema.Number },
-      success: Schema.String,
-    }),
+    whoami: method({ input: {}, success: Schema.String, readOnly: true }),
   },
 }).implement({
   init: () => Effect.void,
   methods: () => ({
-    bypass: (() => Effect.map(Principal, principalTag)) as never,
-    explicit: ({ principal }) =>
-      Effect.map(Principal, (current) => {
-        expect(principal).toEqual(current)
-        return principalTag(principal)
-      }),
-    mixed: ({ before, principal, after }) =>
-      Effect.succeed(`${before}:${principalTag(principal)}:${after}`),
+    whoami: () => Effect.map(InvocationContext, callerTag),
   }),
 })
 
@@ -225,8 +197,8 @@ describe("agent-guest exports", () => {
     // (their `defineAgent` calls auto-register at import time).
     void Greeter
     void Counter
-    void PrincipalAgent
-    void ReadOnlyPrincipalAgent
+    void CallerAgent
+    void ReadOnlyCallerAgent
     void ConfigAgent
   })
 
@@ -234,24 +206,21 @@ describe("agent-guest exports", () => {
     Effect.gen(function* () {
       const types = yield* Effect.sync(() => guest.discoverAgentTypes())
       expect(types.map((t) => t.typeName).sort()).toEqual([
+        "CallerAgent",
         "ConfigAgent",
         "Counter",
         "Greeter",
-        "PrincipalAgent",
-        "ReadOnlyPrincipalAgent",
+        "ReadOnlyCallerAgent",
       ])
       const greeter = types.find((t) => t.typeName === "Greeter")!
       expect(greeter.methods.map((m) => m.name).sort()).toEqual(["greet", "ping"])
-      const principal = types.find((t) => t.typeName === "ReadOnlyPrincipalAgent")!
-      expect(
-        principal.methods
-          .find((m) => m.name === "mixed")!
-          .inputSchema.val.map((field) => [field.name, field.source.tag]),
-      ).toEqual([
-        ["before", "user-supplied"],
-        ["principal", "auto-injected"],
-        ["after", "user-supplied"],
-      ])
+      // The invocation context is injected: it is never part of an input schema.
+      for (const type of types) {
+        for (const m of type.methods) {
+          for (const field of m.inputSchema.val) expect(field.source.tag).toBe("user-supplied")
+          expect(m.readOnly === undefined || !("usesPrincipal" in m.readOnly)).toBe(true)
+        }
+      }
     }),
   )
 
@@ -283,7 +252,9 @@ describe("agent-guest exports", () => {
 
   it.effect("initialize + invoke + getDefinition round-trip a greet call", () =>
     Effect.gen(function* () {
-      yield* Effect.promise(() => guest.initialize("Greeter", wire(), anonymousPrincipal))
+      yield* Effect.promise(() =>
+        withCaller(anonymousPrincipal, () => guest.initialize("Greeter", wire())),
+      )
 
       const def = yield* Effect.sync(() => guest.getDefinition())
       expect(def.typeName).toBe("Greeter")
@@ -294,7 +265,7 @@ describe("agent-guest exports", () => {
       const greetingWv = yield* Schema.encodeEffect(stringCodec.codec)("Hello")
 
       const out = yield* Effect.promise(() =>
-        guest.invoke("greet", wire(personWv, greetingWv), anonymousPrincipal),
+        withCaller(anonymousPrincipal, () => guest.invoke("greet", wire(personWv, greetingWv))),
       )
       const decoded = read<string>(out!)
       expect(decoded).toBe("Hello, Ada (36)!")
@@ -303,8 +274,12 @@ describe("agent-guest exports", () => {
 
   it.effect("invoke returns an empty tuple for unit-returning methods", () =>
     Effect.gen(function* () {
-      yield* Effect.promise(() => guest.initialize("Greeter", wire(), anonymousPrincipal))
-      const out = yield* Effect.promise(() => guest.invoke("ping", wire(), anonymousPrincipal))
+      yield* Effect.promise(() =>
+        withCaller(anonymousPrincipal, () => guest.initialize("Greeter", wire())),
+      )
+      const out = yield* Effect.promise(() =>
+        withCaller(anonymousPrincipal, () => guest.invoke("ping", wire())),
+      )
       expect(out).toBeUndefined()
     }),
   )
@@ -315,15 +290,21 @@ describe("agent-guest exports", () => {
 
       // initialize Counter with initial = 10
       const initialWv = yield* Schema.encodeEffect(numberCodec.codec)(10)
-      yield* Effect.promise(() => guest.initialize("Counter", wire(initialWv), anonymousPrincipal))
+      yield* Effect.promise(() =>
+        withCaller(anonymousPrincipal, () => guest.initialize("Counter", wire(initialWv))),
+      )
 
       // add 5 twice
       const fiveWv = yield* Schema.encodeEffect(numberCodec.codec)(5)
       for (let i = 0; i < 2; i++) {
-        yield* Effect.promise(() => guest.invoke("add", wire(fiveWv), anonymousPrincipal))
+        yield* Effect.promise(() =>
+          withCaller(anonymousPrincipal, () => guest.invoke("add", wire(fiveWv))),
+        )
       }
 
-      const out = yield* Effect.promise(() => guest.invoke("getValue", wire(), anonymousPrincipal))
+      const out = yield* Effect.promise(() =>
+        withCaller(anonymousPrincipal, () => guest.invoke("getValue", wire())),
+      )
       const value = read<number>(out!)
       expect(value).toBe(20)
     }),
@@ -339,6 +320,7 @@ describe("agent-guest exports", () => {
         kind: "regular",
         sourceLanguage: "typescript",
         mode: "durable",
+        serial: true,
         dependencies: [],
         snapshotting: { tag: "disabled" },
         config: [],
@@ -369,16 +351,109 @@ describe("agent-guest exports", () => {
   )
 
   it("invoke fails before initialize", async () => {
-    await expect(guest.invoke("greet", wire(), anonymousPrincipal)).rejects.toThrow(
-      /not initialized/,
-    )
+    await expect(
+      withCaller(anonymousPrincipal, () => guest.invoke("greet", wire())),
+    ).rejects.toThrow(/not initialized/)
   })
 
   it("initialize twice fails", async () => {
-    await guest.initialize("Greeter", wire(), anonymousPrincipal)
-    await expect(guest.initialize("Greeter", wire(), anonymousPrincipal)).rejects.toThrow(
-      /already initialized/,
-    )
+    await withCaller(anonymousPrincipal, () => guest.initialize("Greeter", wire()))
+    await expect(
+      withCaller(anonymousPrincipal, () => guest.initialize("Greeter", wire())),
+    ).rejects.toThrow(/already initialized/)
+  })
+
+  it("normalizes escaped method failures without changing declared errors or interruption", async () => {
+    defineAgent({
+      name: "MethodFailures",
+      id: {},
+      methods: {
+        thrown: method({ input: {}, success: Schema.Void }),
+        defect: method({ input: {}, success: Schema.Void }),
+        declared: method({ input: {}, success: Schema.Void, error: Schema.String }),
+        interrupted: method({ input: {}, success: Schema.Void }),
+      },
+    }).implement({
+      init: () => Effect.void,
+      methods: () => ({
+        thrown: () => {
+          throw new Error("synchronous method error")
+        },
+        defect: () => Effect.die("method defect"),
+        declared: () => Effect.fail("declared error"),
+        interrupted: () => Effect.interrupt,
+      }),
+    })
+    await withCaller(anonymousPrincipal, () => guest.initialize("MethodFailures", wire()))
+    for (const [methodName, message] of [
+      ["thrown", "synchronous method error"],
+      ["defect", "method defect"],
+    ]) {
+      const error = await withCaller(anonymousPrincipal, () =>
+        guest.invoke(methodName!, wire()),
+      ).then(
+        () => {
+          throw new Error("method must fail")
+        },
+        (error: unknown) => error,
+      )
+      expect(error).toMatchObject({ tag: "custom-error" })
+      const payload = (error as { val: { value: Parameters<typeof schemaValueFromWit>[0] } }).val
+      expect(schemaValueFromWit(payload.value)).toEqual({
+        tag: "string",
+        value: expect.stringContaining(message!),
+      })
+    }
+    const result = await withCaller(anonymousPrincipal, () => guest.invoke("declared", wire()))
+    expect(schemaValueFromWit(result!)).toEqual({
+      tag: "result",
+      result: { tag: "err", value: { tag: "string", value: "declared error" } },
+    })
+    await expect(
+      withCaller(anonymousPrincipal, () => guest.invoke("interrupted", wire())),
+    ).rejects.not.toMatchObject({
+      tag: "custom-error",
+    })
+  })
+
+  it("keeps input and output codec failures outside the method error channel", async () => {
+    let calls = 0
+    defineAgent({
+      name: "CodecFailures",
+      id: {},
+      methods: {
+        decode: method({ input: { text: Schema.String }, success: Schema.Void }),
+        encode: method({ input: {}, success: Schema.String.check(Schema.isPattern(/^valid$/)) }),
+      },
+    }).implement({
+      init: () => Effect.void,
+      methods: () => ({
+        decode: () =>
+          Effect.sync(() => {
+            calls++
+          }),
+        encode: () => Effect.succeed("invalid"),
+      }),
+    })
+    await withCaller(anonymousPrincipal, () => guest.initialize("CodecFailures", wire()))
+    for (const methodName of ["decode", "encode"]) {
+      await expect(
+        withCaller(anonymousPrincipal, () => guest.invoke(methodName, wire())),
+      ).rejects.not.toMatchObject({
+        tag: "custom-error",
+      })
+    }
+    expect(calls).toBe(0)
+  })
+
+  it("does not normalize constructor defects as method failures", async () => {
+    defineAgent({ name: "ConstructorDefect", id: {}, methods: {} }).implement({
+      init: () => Effect.die("constructor defect"),
+      methods: () => ({}),
+    })
+    await expect(
+      withCaller(anonymousPrincipal, () => guest.initialize("ConstructorDefect", wire())),
+    ).rejects.toThrow("constructor defect")
   })
 
   it("defining two agents with the same name surfaces from discoverAgentTypes", async () => {
@@ -407,90 +482,86 @@ describe("agent-guest exports", () => {
     expect(val).toMatch(/Greeter/)
   })
 
-  it.effect("Principal service resolves to the initialize-time principal in impl", () =>
+  it.effect("InvocationContext resolves to the initialize-time caller in impl", () =>
     Effect.gen(function* () {
       yield* Effect.promise(() =>
-        guest.initialize("PrincipalAgent", wire(), oidcPrincipal("alice")),
+        withCaller(userPrincipal("alice"), () => guest.initialize("CallerAgent", wire())),
       )
       const out = yield* Effect.promise(() =>
-        guest.invoke(
-          "owner",
-          wire(),
-          // The 'caller' principal here is irrelevant for `owner`, which
-          // captured the initialize-time principal in its closure.
-          anonymousPrincipal,
-        ),
+        // The 'caller' here is irrelevant for `owner`, which captured the
+        // initialize-time caller in its closure.
+        withCaller(anonymousPrincipal, () => guest.invoke("owner", wire())),
       )
-      const decoded = read<string>(out!)
-      expect(decoded).toBe("oidc:alice")
+      expect(read<string>(out!)).toBe(userText("alice"))
     }),
   )
 
-  it.effect("Principal service resolves to the per-call principal in method handlers", () =>
+  it.effect("InvocationContext resolves to the per-call caller in method handlers", () =>
     Effect.gen(function* () {
       yield* Effect.promise(() =>
-        guest.initialize("PrincipalAgent", wire(), oidcPrincipal("alice")),
+        withCaller(userPrincipal("alice"), () => guest.initialize("CallerAgent", wire())),
       )
 
       // First call as Bob: should see Bob, not Alice.
-      const out1 = yield* Effect.promise(() => guest.invoke("caller", wire(), oidcPrincipal("bob")))
-      const decoded1 = read<string>(out1!)
-      expect(decoded1).toBe("oidc:bob")
+      const out1 = yield* Effect.promise(() =>
+        withCaller(userPrincipal("bob"), () => guest.invoke("caller", wire())),
+      )
+      expect(read<string>(out1!)).toBe(userText("bob"))
 
-      // Second call as anonymous, on the SAME initialized agent: per-call
-      // principal must update, owner closure must not.
-      const out2 = yield* Effect.promise(() => guest.invoke("caller", wire(), anonymousPrincipal))
-      const decoded2 = read<string>(out2!)
-      expect(decoded2).toBe("anonymous")
+      // Second call as anonymous, on the SAME initialized agent: the per-call
+      // caller must update, the owner closure must not.
+      const out2 = yield* Effect.promise(() =>
+        withCaller(anonymousPrincipal, () => guest.invoke("caller", wire())),
+      )
+      expect(read<string>(out2!)).toBe("anonymous")
 
       const ownerOut = yield* Effect.promise(() =>
-        guest.invoke("owner", wire(), anonymousPrincipal),
+        withCaller(anonymousPrincipal, () => guest.invoke("owner", wire())),
       )
-      const ownerDecoded = read<string>(ownerOut!)
-      expect(ownerDecoded).toBe("oidc:alice")
+      expect(read<string>(ownerOut!)).toBe(userText("alice"))
     }),
   )
 
-  it("does not provide Principal to read-only handlers without PrincipalSchema input", async () => {
-    await guest.initialize("ReadOnlyPrincipalAgent", wire(), anonymousPrincipal)
-    await expect(guest.invoke("bypass", wire(), oidcPrincipal("bypassed"))).rejects.toThrow(
-      /Principal|service/i,
+  it("exposes both roles of the caller", async () => {
+    __setCaller(userPrincipal("alice"), userPrincipal("root"))
+    await guest.initialize("CallerAgent", wire())
+    __setCaller(accountPrincipal(7n), toolPrincipal("fmt"))
+    expect(read<string>((await guest.invoke("caller", wire()))!)).toBe(
+      'account ("golem","account:7")',
     )
+    expect(read<string>((await guest.invoke("original", wire()))!)).toBe(
+      'tool ("golem","tool:fmt")',
+    )
+    expect(read<string>((await guest.invoke("owner", wire()))!)).toBe(userText("alice"))
   })
 
-  it("provides Principal to read-only handlers with explicit PrincipalSchema input", async () => {
-    await guest.initialize("ReadOnlyPrincipalAgent", wire(), anonymousPrincipal)
-    const principal = oidcPrincipal("allowed")
-    const out = await guest.invoke("explicit", wire(), principal)
-    expect(read<string>(out!)).toBe("oidc:allowed")
-    const anonymous = await guest.invoke("explicit", wire(), anonymousPrincipal)
+  it("asks the host for the caller only when a handler reads it", async () => {
+    __setCaller(userPrincipal("alice"))
+    await guest.initialize("CallerAgent", wire())
+    const afterInit = callerReads()
+    await guest.invoke("unread", wire())
+    expect(callerReads()).toBe(afterInit)
+    await guest.invoke("caller", wire())
+    expect(callerReads()).toBe(afterInit + 1)
+  })
+
+  it("provides the invocation context to read-only handlers", async () => {
+    await withCaller(anonymousPrincipal, () => guest.initialize("ReadOnlyCallerAgent", wire()))
+    const out = await withCaller(userPrincipal("allowed"), () => guest.invoke("whoami", wire()))
+    expect(read<string>(out!)).toBe(userText("allowed"))
+    const anonymous = await withCaller(anonymousPrincipal, () => guest.invoke("whoami", wire()))
     expect(read<string>(anonymous!)).toBe("anonymous")
   })
 
-  it("injects the current principal between caller-supplied method fields", async () => {
-    await guest.initialize("ReadOnlyPrincipalAgent", wire(), oidcPrincipal("owner"))
-    const before = await Effect.runPromise(toWitCodec(Schema.String))
-    const after = await Effect.runPromise(toWitCodec(Schema.Number))
-    const first = await Effect.runPromise(
-      Schema.encodeEffect(before.codec)("first") as Effect.Effect<SchemaValue>,
-    )
-    const last = await Effect.runPromise(
-      Schema.encodeEffect(after.codec)(7) as Effect.Effect<SchemaValue>,
-    )
-    const out = await guest.invoke("mixed", wire(first, last), oidcPrincipal("caller"))
-    expect(read<string>(out!)).toBe("first:oidc:caller:7")
-  })
-
-  it.effect("Principal service propagates to child fibers forked inside a handler", () =>
+  it.effect("InvocationContext propagates to child fibers forked inside a handler", () =>
     Effect.gen(function* () {
       yield* Effect.promise(() =>
-        guest.initialize("PrincipalAgent", wire(), oidcPrincipal("alice")),
+        withCaller(userPrincipal("alice"), () => guest.initialize("CallerAgent", wire())),
       )
       const out = yield* Effect.promise(() =>
-        guest.invoke("callerForked", wire(), oidcPrincipal("carol")),
+        withCaller(userPrincipal("carol"), () => guest.invoke("callerForked", wire())),
       )
-      const decoded = read<string>(out!)
-      expect(decoded).toBe("oidc:carol")
+      expect(read<string>(out!)).toBe(userText("carol"))
     }),
   )
 
@@ -525,7 +596,9 @@ describe("agent-guest exports", () => {
           return schemaValueToWit(wv(apiKey) as SchemaValue)
         }
 
-        yield* Effect.promise(() => guest.initialize("ConfigAgent", wire(), anonymousPrincipal))
+        yield* Effect.promise(() =>
+          withCaller(anonymousPrincipal, () => guest.initialize("ConfigAgent", wire())),
+        )
 
         // initialize ran impl which captured greeting at init-time = "hello".
         // The mock was queried once for "greeting".
@@ -534,7 +607,7 @@ describe("agent-guest exports", () => {
         // First invoke: greeting still "hello", read twice → 1 host call.
         callLog.length = 0
         const out1 = yield* Effect.promise(() =>
-          guest.invoke("currentGreeting", wire(), anonymousPrincipal),
+          withCaller(anonymousPrincipal, () => guest.invoke("currentGreeting", wire())),
         )
         const decoded1 = read<string>(out1!)
         expect(decoded1).toBe("hello/hello")
@@ -545,14 +618,14 @@ describe("agent-guest exports", () => {
         callLog.length = 0
         greeting = "hola"
         const out2 = yield* Effect.promise(() =>
-          guest.invoke("currentGreeting", wire(), anonymousPrincipal),
+          withCaller(anonymousPrincipal, () => guest.invoke("currentGreeting", wire())),
         )
         const decoded2 = read<string>(out2!)
         expect(decoded2).toBe("hola/hola")
 
         // initialGreeting captured at init time: still "hello", not "hola".
         const out3 = yield* Effect.promise(() =>
-          guest.invoke("initialGreeting", wire(), anonymousPrincipal),
+          withCaller(anonymousPrincipal, () => guest.invoke("initialGreeting", wire())),
         )
         const decoded3 = read<string>(out3!)
         expect(decoded3).toBe("hello")
@@ -560,7 +633,7 @@ describe("agent-guest exports", () => {
         // Secret reads resolve the current capability value and are never cached.
         apiKey = "sk-newer-key-xyz789"
         const out4 = yield* Effect.promise(() =>
-          guest.invoke("keyTail", wire(), anonymousPrincipal),
+          withCaller(anonymousPrincipal, () => guest.invoke("keyTail", wire())),
         )
         expect(read<string>(out4!)).toBe("z789")
         expect(callLog.filter((p) => p === "apiKey")).toHaveLength(1)
@@ -570,8 +643,10 @@ describe("agent-guest exports", () => {
 
   it("reads self identity afresh within a method and snapshot, without rewriting saved state", async () => {
     const metadata = ApiHostMock.getSelfMetadata()
-    const parent = { ...metadata, agentId: { ...metadata.agentId, agentId: "Identity(parent)" } }
-    const child = { ...metadata, agentId: { ...metadata.agentId, agentId: "Identity(child)" } }
+    const parentId = "00000001-0000-8000-8000-0000000000a1"
+    const childId = "00000001-0000-8000-8000-0000000000c1"
+    const parent = { ...metadata, agentId: { uuid: parseUuid(parentId) } }
+    const child = { ...metadata, agentId: { uuid: parseUuid(childId) } }
     const host = vi.spyOn(ApiHostMock, "getSelfMetadata").mockReturnValue(parent)
     try {
       defineAgent({
@@ -580,7 +655,7 @@ describe("agent-guest exports", () => {
         snapshotting: Snapshot.custom({ policy: Snapshot.policy.manual }),
         methods: { read: method({ input: {}, success: Schema.String }) },
       }).implement({
-        init: () => SelfAgentId.pipe(Effect.map((id) => ({ saved: id.agentId }))),
+        init: () => SelfAgentId.pipe(Effect.map((id) => ({ saved: String(id) }))),
         methods: (state) => ({
           read: () =>
             Effect.gen(function* () {
@@ -588,8 +663,8 @@ describe("agent-guest exports", () => {
               const after = yield* SelfAgentId
               return JSON.stringify({
                 saved: state.saved,
-                before: before.agentId,
-                after: after.agentId,
+                before: String(before),
+                after: String(after),
               })
             }),
         }),
@@ -598,7 +673,7 @@ describe("agent-guest exports", () => {
             SelfAgentId.pipe(
               Effect.map((id) =>
                 new TextEncoder().encode(
-                  JSON.stringify({ saved: state.saved, current: id.agentId }),
+                  JSON.stringify({ saved: state.saved, current: String(id) }),
                 ),
               ),
             ),
@@ -606,21 +681,21 @@ describe("agent-guest exports", () => {
             Effect.sync(() => JSON.parse(new TextDecoder().decode(bytes)) as { saved: string }),
         },
       })
-      await guest.initialize("FreshSelfIdentity", wire(), anonymousPrincipal)
+      await withCaller(anonymousPrincipal, () => guest.initialize("FreshSelfIdentity", wire()))
       host.mockReturnValueOnce(parent).mockReturnValue(child)
-      const result = await guest.invoke("read", wire(), anonymousPrincipal)
+      const result = await withCaller(anonymousPrincipal, () => guest.invoke("read", wire()))
       expect(JSON.parse(read<string>(result!))).toEqual({
-        saved: "Identity(parent)",
-        before: "Identity(parent)",
-        after: "Identity(child)",
+        saved: parentId,
+        before: parentId,
+        after: childId,
       })
       const snapshot = await dispatchSaveSnapshot()
-      const envelope = decodeEnvelope(snapshot, anonymousPrincipal)
+      const envelope = decodeEnvelope(snapshot)
       expect(envelope.kind).toBe("binary")
       if (envelope.kind !== "binary") throw new Error("expected binary snapshot")
       expect(JSON.parse(new TextDecoder().decode(envelope.userPayload))).toEqual({
-        saved: "Identity(parent)",
-        current: "Identity(child)",
+        saved: parentId,
+        current: childId,
       })
     } finally {
       host.mockRestore()

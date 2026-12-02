@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use super::*;
-use golem_common::model::entity::{AgentEntity, InvocationExecutionMode, OwnerRuntime};
+use golem_common::model::entity::{AgentEntity, OwnerRuntime};
 use golem_common::model::oplog::payload::types::SerializableToolAdmissionRefusal;
 use golem_service_base::model::auth::AuthCtx;
 
@@ -28,9 +28,7 @@ pub(crate) struct EntitySettlementContext<Ctx: WorkerCtx> {
     pub(super) authoritative_failure: Arc<std::sync::atomic::AtomicBool>,
     linear_memory: crate::services::linear_memory::LinearMemoryTracker,
     public_state: PublicDurableWorkerState<Ctx>,
-    role: ReplayToLiveRole,
-    local_live_tail: Arc<std::sync::atomic::AtomicBool>,
-    replaying_incomplete_entity: bool,
+    store_replay_state: StoreReplayState,
     tool_entity: bool,
     operation: Option<crate::durable_host::tool::operation::OwnerToolOperation>,
     suppressed: bool,
@@ -85,14 +83,7 @@ impl<Ctx: WorkerCtx> EntitySettlementContext<Ctx> {
                 authoritative_failure: ctx.state.authoritative_replay_failure.clone(),
                 linear_memory: ctx.linear_memory.clone(),
                 public_state: ctx.public_state.clone(),
-                role: if ctx.runtime == OwnerRuntime::Agent {
-                    ReplayToLiveRole::PrimaryAgent
-                } else {
-                    ReplayToLiveRole::NonPrimary
-                },
-                local_live_tail: ctx.state.local_live_tail(),
-                replaying_incomplete_entity: ctx.state.entity_execution_mode
-                    == Some(InvocationExecutionMode::ReplayingIncomplete),
+                store_replay_state: ctx.state.store_replay_state.clone(),
                 tool_entity: matches!(
                     ctx.runtime,
                     OwnerRuntime::Entity(AgentEntity::Tool(_) | AgentEntity::ToolMiddleware(_))
@@ -102,7 +93,9 @@ impl<Ctx: WorkerCtx> EntitySettlementContext<Ctx> {
                 replay_application: None,
             }
         });
-        if captured.role == ReplayToLiveRole::PrimaryAgent && !captured.suppressed {
+        if captured.store_replay_state.role() == ReplayToLiveRole::PrimaryAgent
+            && !captured.suppressed
+        {
             let (sender, requests) = tokio::sync::mpsc::unbounded_channel();
             let task = ApplyEntityReplay {
                 get_ctx,
@@ -120,14 +113,12 @@ impl<Ctx: WorkerCtx> EntitySettlementContext<Ctx> {
         start: OplogIndex,
     ) -> Result<FinishReplayToLive, WorkerExecutorError> {
         let pending = match crate::durable_host::begin_replay_to_live(
-            self.replaying_incomplete_entity,
+            &self.store_replay_state,
             self.tool_entity,
             self.operation.clone(),
             &self.public_state,
             &self.linear_memory,
             &self.replay,
-            self.role,
-            self.local_live_tail.clone(),
         )
         .await?
         {
@@ -205,6 +196,10 @@ pub(crate) trait DurableAccess<T: 'static, D: HasData + ?Sized>: Sync {
         get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
         observed_by_custom_invocation: bool,
     ) -> Result<Option<golem_common::model::oplog::DurableInvocationId>, WorkerExecutorError>;
+
+    /// The runtime activity that runs this access, which a passive wait registers with the
+    /// suspension coordinator. `None` when the access runs outside a Store's runtime.
+    fn runtime_activity(&self) -> Option<wasmtime::component::RuntimeActivityId>;
 }
 
 pub(crate) struct ContextWindow<'a, T> {
@@ -218,8 +213,9 @@ impl<T> ContextWindow<'_, T> {
 }
 
 impl<T: 'static, D: HasData + ?Sized> DurableAccess<T, D> for Accessor<T, D> {
+    /// A guest import's host code reads its authority with the cut-off state it was made with.
     fn with<R>(&self, f: impl FnOnce(ContextWindow<'_, T>) -> R) -> R {
-        self.with(|mut access| {
+        crate::durable_host::attribution::with_import_access(self, |mut access| {
             f(ContextWindow {
                 data: access.data_mut(),
             })
@@ -230,10 +226,10 @@ impl<T: 'static, D: HasData + ?Sized> DurableAccess<T, D> for Accessor<T, D> {
         &self,
     ) -> Result<Option<CustomInvocationScope>, WorkerExecutorError> {
         Ok(self
-            .guest_task_context::<CustomInvocationContext>()
+            .guest_task_context::<GuestTaskContext>()
             .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?
             .as_deref()
-            .and_then(CustomInvocationContext::current))
+            .and_then(GuestTaskContext::current))
     }
 
     fn call_invocation_id<Ctx: WorkerCtx>(
@@ -242,6 +238,10 @@ impl<T: 'static, D: HasData + ?Sized> DurableAccess<T, D> for Accessor<T, D> {
         observed_by_custom_invocation: bool,
     ) -> Result<Option<golem_common::model::oplog::DurableInvocationId>, WorkerExecutorError> {
         super::call::guest_import_invocation_id(self, get_ctx, observed_by_custom_invocation)
+    }
+
+    fn runtime_activity(&self) -> Option<wasmtime::component::RuntimeActivityId> {
+        Accessor::runtime_activity(self)
     }
 }
 
@@ -320,6 +320,10 @@ impl<Ctx: WorkerCtx> DurableAccess<Ctx, wasmtime::component::HasSelf<Ctx>>
         self.with_worker_ctx(|ctx| {
             super::call::import_invocation_id(get_ctx(ctx), None).map(|source| source.reserved())
         })
+    }
+
+    fn runtime_activity(&self) -> Option<wasmtime::component::RuntimeActivityId> {
+        None
     }
 }
 
@@ -546,19 +550,13 @@ mod tests {
     use golem_common::model::environment::EnvironmentId;
     use golem_common::model::oplog::OplogIndex;
     use golem_common::model::tool::{SecretKeyScope, ToolFilesystemAccess};
-    use golem_common::model::{AgentId, IdempotencyKey, OwnedAgentId};
+    use golem_common::model::{AgentId, OwnedAgentId};
     use std::sync::{Arc, Mutex};
     use test_r::test;
 
     #[test]
     fn shared_context_drops_before_its_registration() {
-        let owner = OwnedAgentId::new(
-            EnvironmentId::new(),
-            &AgentId {
-                component_id: ComponentId::new(),
-                agent_id: "owner".into(),
-            },
-        );
+        let owner = OwnedAgentId::new(EnvironmentId::new(), &AgentId::from_parts(7, 1));
         let activation = Arc::new(
             EntityActivation::new(
                 ExecutableTarget::new(ComponentId::new(), 1_u64.try_into().unwrap()),
@@ -584,15 +582,11 @@ mod tests {
             EntityInvocationId::new(entity, OplogIndex::from_u64(2)).unwrap(),
             OplogIndex::from_u64(1),
             activation,
-            golem_common::model::agent::Principal::Agent(
-                golem_common::model::agent::AgentPrincipal {
-                    agent_id: owner.agent_id,
-                },
-            ),
+            crate::test_callers::agent_principal(owner.agent_id),
             InvocationExecutionMode::Live,
-            IdempotencyKey::fresh(),
+            uuid::Uuid::new_v4().into(),
             false,
-            IdempotencyKey::fresh(),
+            uuid::Uuid::new_v4().into(),
         )
         .unwrap();
         let registration = slot.register(&scope, Default::default()).unwrap();

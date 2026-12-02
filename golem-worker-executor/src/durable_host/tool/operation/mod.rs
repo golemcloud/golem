@@ -13,24 +13,20 @@
 // limitations under the License.
 
 mod admission;
-mod deferred;
-mod lane;
 mod owner;
 mod state;
 mod terminal;
 
-use lane::drain_lane_ownerships;
 use state::{OperationState, OwnerPhase};
 pub(crate) use state::{OwnerFailureCleanupToken, TerminalResolution};
 
 use super::attachment::{AttachmentController, ToolAttachmentMetadata};
 use crate::model::TrapType;
-use crate::worker::owner_lane::{
-    OwnerInvocationId, OwnerInvocationPermit, OwnerInvocationTicket, OwnerLane, OwnerLaneWait,
-};
+use crate::worker::owner_lane::OwnerInvocationId;
 use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
-use golem_common::model::agent::Principal;
+use golem_common::model::InterruptKind;
+use golem_common::model::caller::Caller;
 use golem_common::model::entity::{
     EntityActivation, EntityCallMode, EntityInvocationDescriptor, EntityInvocationId,
     FilesystemCapability,
@@ -40,17 +36,15 @@ use golem_common::model::oplog::payload::types::{
     SerializableToolAdmissionRefusal, SerializableToolOperationTerminal,
 };
 use golem_common::schema::TypedSchemaValue;
-use golem_service_base::error::worker_executor::{InterruptKind, WorkerExecutorError};
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use golem_service_base::error::worker_executor::WorkerExecutorError;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{Notify, watch};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum BodyAdmissionState {
     Staging,
-    Ready,
-    Registered,
     Running,
     SettledWithoutBody,
 }
@@ -98,18 +92,8 @@ struct LiveAttachmentPreparationRollback {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ToolBodyAdmissionMetadata {
     Staging,
-    Ready,
-    Registered,
     Running,
     SettledWithoutBody,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ToolOperationLaneMetadata {
-    None,
-    Queued,
-    Acquiring,
-    Granted,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -130,7 +114,6 @@ pub struct ToolOperationMetadata {
     pub call_mode: EntityCallMode,
     pub filesystem: FilesystemCapability,
     pub admission: ToolBodyAdmissionMetadata,
-    pub lane: ToolOperationLaneMetadata,
     pub winner: ToolOperationWinnerMetadata,
     pub attachment_count: usize,
     pub stdin: Option<ToolAttachmentMetadata>,
@@ -220,7 +203,7 @@ pub(crate) struct OwnerToolOperationContext {
     pub parent: OwnerInvocationId,
     pub call_mode: EntityCallMode,
     pub activation: Arc<EntityActivation>,
-    pub principal: Principal,
+    pub caller: Caller,
     pub descriptor: EntityInvocationDescriptor,
     pub input: TypedSchemaValue,
 }
@@ -238,29 +221,6 @@ struct RegisteredOperation {
 
 struct OperationLease {
     handles: AtomicUsize,
-}
-
-enum LaneOwnership {
-    None,
-    Ticket(OwnerInvocationTicket),
-    Acquiring(AcquisitionControl),
-    Permit { _permit: OwnerInvocationPermit },
-}
-
-struct AcquisitionControl {
-    abort: tokio::task::AbortHandle,
-    drained: Arc<AcquisitionDrain>,
-}
-
-#[derive(Default)]
-struct AcquisitionDrain {
-    done: AtomicBool,
-    notify: Notify,
-}
-
-struct AcquisitionDrainGuard {
-    drained: Arc<AcquisitionDrain>,
-    permit: Option<OwnerInvocationPermit>,
 }
 
 struct OwnerToolOperationsState {
@@ -350,65 +310,6 @@ impl OwnerToolOperation {
             })?
             .execution = execution;
         Ok(())
-    }
-
-    #[cfg(test)]
-    fn owns_lane_value_if_active(&self) -> Option<bool> {
-        let state = self.owner.state.lock().unwrap();
-        state
-            .operations
-            .get(&self.id)
-            .map(|operation| !matches!(operation.state.lane(), LaneOwnership::None))
-    }
-
-    #[cfg(test)]
-    fn is_acquiring_lane_if_active(&self) -> Option<bool> {
-        self.owner
-            .state
-            .lock()
-            .unwrap()
-            .operations
-            .get(&self.id)
-            .map(|operation| matches!(operation.state.lane(), LaneOwnership::Acquiring(_)))
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum DeferredAdmissionReadiness {
-    Staging,
-    Ready,
-    SettledWithoutBody,
-}
-
-struct DeferredAdmission {
-    readiness: DeferredAdmissionReadiness,
-    cohort: Option<DeferredAdmissionCohort>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum DeferredAdmissionCohort {
-    ResultAwait(OplogIndex),
-    ParentEnd,
-}
-
-pub(crate) struct DeferredAdmissionTable {
-    parents: Mutex<HashMap<OwnerInvocationId, BTreeMap<OplogIndex, DeferredAdmission>>>,
-    closed_parents: Mutex<HashSet<OwnerInvocationId>>,
-    changed: Notify,
-}
-
-impl DeferredAdmissionTable {
-    #[cfg(test)]
-    fn release_cohort(
-        &self,
-        parent: &OwnerInvocationId,
-        cohort: DeferredAdmissionCohort,
-        starts: impl IntoIterator<Item = OplogIndex>,
-    ) -> Option<Vec<OplogIndex>> {
-        self.try_claim_cohort(parent, cohort, starts, |ready| {
-            Ok::<_, std::convert::Infallible>(ready.to_vec())
-        })
-        .map(Result::unwrap)
     }
 }
 

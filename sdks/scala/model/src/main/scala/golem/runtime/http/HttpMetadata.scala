@@ -68,13 +68,12 @@ object FileMapping {
   final case class Subtree(publicPrefix: List[String], filesystemRoot: String) extends FileMapping
 }
 
-sealed trait PhantomIdBinding extends Product with Serializable {
+sealed trait AgentIdBinding extends Product with Serializable {
   def name: String
-  def optional: Boolean
 }
-object PhantomIdBinding {
-  final case class Path(name: String, optional: Boolean = false)  extends PhantomIdBinding
-  final case class Query(name: String, optional: Boolean = false) extends PhantomIdBinding
+object AgentIdBinding {
+  final case class Path(name: String)  extends AgentIdBinding
+  final case class Query(name: String) extends AgentIdBinding
 }
 
 final case class HttpMountDetails(
@@ -87,7 +86,8 @@ final case class HttpMountDetails(
   filesystemBindings: List[FileMapping],
   openapiProviderMethod: Option[String],
   fileResponseHeaders: List[FileResponseHeader] = Nil,
-  phantomIdBinding: Option[PhantomIdBinding] = None
+  agentIdBinding: Option[AgentIdBinding] = None,
+  createRoute: Option[List[PathSegment]] = None
 )
 
 final case class HttpEndpointDetails(
@@ -97,8 +97,19 @@ final case class HttpEndpointDetails(
   queryVars: List[QueryVariable],
   authOverride: Option[Boolean],
   corsOverride: Option[List[String]],
-  durableStreams: Option[DurableStreamRouteOptions] = None
+  durableStreams: Option[DurableStreamRouteOptions] = None,
+  mode: Option[HttpRouteMode] = None
 )
+
+sealed trait HttpRouteMode extends Product with Serializable {
+  def wireValue: String
+}
+object HttpRouteMode {
+  case object DurableStreams extends HttpRouteMode { val wireValue = "durable-streams" }
+  case object Plain          extends HttpRouteMode { val wireValue = "plain"           }
+  case object Sse            extends HttpRouteMode { val wireValue = "sse"             }
+  case object WebSocket      extends HttpRouteMode { val wireValue = "web-socket"      }
+}
 
 sealed trait DurableStreamSlotSource extends Product with Serializable
 object DurableStreamSlotSource {
@@ -119,8 +130,5 @@ final case class DurableStreamRouteLoadOptions(
 
 final case class DurableStreamRouteOptions(
   slots: List[DurableStreamSlotOptions],
-  allowExternalWrites: Option[Boolean],
-  allowStreamDelete: Option[Boolean],
-  allowInvocationDelete: Option[Boolean],
   load: Option[DurableStreamRouteLoadOptions]
 )

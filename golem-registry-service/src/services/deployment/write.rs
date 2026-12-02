@@ -22,7 +22,9 @@ use crate::repo::model::deployment::{
 };
 use crate::services::agent_secret::{AgentSecretError, AgentSecretService};
 use crate::services::component::{ComponentError, ComponentService};
+use crate::services::decision::{Decisions, environment_target};
 use crate::services::deployment::deploy_validation_error::format_validation_errors;
+use crate::services::deployment::environment_check;
 use crate::services::environment::{EnvironmentError, EnvironmentService};
 use crate::services::environment_tool_grant::{
     EnvironmentToolGrantError, EnvironmentToolGrantService,
@@ -45,7 +47,13 @@ use crate::services::tool_middleware_release::{
 };
 use crate::services::tool_release::{ToolReleaseError, ToolReleaseService};
 use futures::TryFutureExt;
+use golem_common::model::account::AccountId;
+use golem_common::model::agent::schema_evolution::{
+    SchemaEvolutionError, constructor_key_schema, validate_constructor_evolution,
+};
+use golem_common::model::authority::{CatalogOperation, Operation, Resource};
 use golem_common::model::card::EnvironmentVerb;
+use golem_common::model::component::{InstalledPlugin, PluginInstallationId};
 use golem_common::model::deployment::{CurrentDeployment, DeploymentRevision, DeploymentRollback};
 use golem_common::model::diff;
 use golem_common::model::environment::Environment;
@@ -58,9 +66,11 @@ use golem_common::model::{
     deployment::{Deployment, DeploymentCreation},
     environment::EnvironmentId,
 };
+use golem_common::schema::AgentTypeSchema;
+use golem_common::schema::graph::SchemaGraph;
 use golem_common::{SafeDisplay, error_forwarding};
 use golem_service_base::model::auth::{AuthCtx, AuthorizationError};
-use golem_service_base::repo::RepoError;
+use golem_service_base::repo::{Blob, RepoError};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
@@ -105,6 +115,8 @@ pub enum DeploymentWriteError {
     AmbientToolConflict(String),
     #[error("Duplicate remote tool name '{0}'")]
     DuplicateRemoteToolName(golem_common::model::tool::ToolName),
+    #[error("Invalid processor installations for '{owner}': {reason}")]
+    InvalidProcessorInstallations { owner: String, reason: String },
     #[error(transparent)]
     ToolPublication(#[from] ToolReleaseError),
     #[error(transparent)]
@@ -134,6 +146,7 @@ impl SafeDisplay for DeploymentWriteError {
             Self::ToolMiddlewareReleaseDePublishedConflict => self.to_string(),
             Self::AmbientToolConflict(_) => self.to_string(),
             Self::DuplicateRemoteToolName(_) => self.to_string(),
+            Self::InvalidProcessorInstallations { .. } => self.to_string(),
             Self::ToolPublication(inner) => inner.to_safe_string(),
             Self::ToolMiddlewarePublication(inner) => inner.to_safe_string(),
             Self::Unauthorized(inner) => inner.to_safe_string(),
@@ -174,6 +187,8 @@ pub struct DeploymentWriteService {
     tool_middleware_release_service: Arc<ToolMiddlewareReleaseService>,
     native_tool_catalog: Arc<NativeToolCatalog>,
     mcp_import_resolver: Arc<McpImportResolver>,
+    stream_limits: crate::config::DurableStreamRouteLimits,
+    decisions: Decisions,
 }
 
 impl DeploymentWriteService {
@@ -194,6 +209,8 @@ impl DeploymentWriteService {
         tool_middleware_release_service: Arc<ToolMiddlewareReleaseService>,
         native_tool_catalog: Arc<NativeToolCatalog>,
         mcp_import_resolver: Arc<McpImportResolver>,
+        stream_limits: crate::config::DurableStreamRouteLimits,
+        decisions: Decisions,
     ) -> DeploymentWriteService {
         Self {
             environment_service,
@@ -212,6 +229,8 @@ impl DeploymentWriteService {
             tool_middleware_release_service,
             native_tool_catalog,
             mcp_import_resolver,
+            stream_limits,
+            decisions,
         }
     }
 
@@ -246,7 +265,23 @@ impl DeploymentWriteService {
             DeploymentWriteError::ParentEnvironmentNotFound(environment_id),
         )?;
 
-        authorize_environment_permission(auth, &environment, EnvironmentVerb::Deploy)?;
+        self.decisions
+            .decide(
+                auth,
+                Operation::single(
+                    CatalogOperation::DeployEnvironment,
+                    Resource::None,
+                    environment_target(
+                        environment.owner_account_id,
+                        environment.application_id,
+                        environment.id,
+                    ),
+                ),
+                environment_check(&environment, EnvironmentVerb::Deploy),
+            )
+            .await?;
+
+        let mut data = data;
 
         let mcp_imports = data
             .mcp_imports
@@ -276,6 +311,69 @@ impl DeploymentWriteService {
         {
             return Err(DeploymentWriteError::ConcurrentDeployment);
         };
+
+        if data
+            .remote_tools
+            .iter()
+            .any(|tool| !tool.provision.plugins.is_empty())
+            || data
+                .remote_tool_middlewares
+                .iter()
+                .any(|middleware| !middleware.provision.plugins.is_empty())
+        {
+            let previous = match environment
+                .current_deployment
+                .as_ref()
+                .map(|d| d.deployment_revision)
+            {
+                Some(revision) => {
+                    self.deployment_repo
+                        .get_tool_deployment_state(environment_id.0, revision.into())
+                        .await?
+                }
+                None => None,
+            };
+            for tool in &mut data.remote_tools {
+                let prior = previous.as_ref().and_then(|state| {
+                    state.registered_tools.iter().find(|record| {
+                        !record.published
+                            && record.tool_release_id.is_some()
+                            && record.tool_name == tool.name.as_str()
+                    })
+                });
+                assign_remote_installations(
+                    tool.name.as_str(),
+                    &mut tool.provision.plugins,
+                    prior
+                        .map(|record| record.tool_provision_config.value().plugins.as_slice())
+                        .unwrap_or_default(),
+                    auth.access_account_id(),
+                )?;
+            }
+            for middleware in &mut data.remote_tool_middlewares {
+                let prior = previous
+                    .as_ref()
+                    .and_then(|state| state.middleware_snapshot.as_ref())
+                    .and_then(|snapshot| {
+                        snapshot
+                            .registered_middlewares
+                            .value()
+                            .iter()
+                            .find(|record| {
+                                record.release_id.is_some()
+                                    && record.definition.name == middleware.name.as_str()
+                            })
+                    });
+                assign_remote_installations(
+                    middleware.name.as_str(),
+                    &mut middleware.provision.plugins,
+                    prior
+                        .map(|record| record.provision.plugins.as_slice())
+                        .unwrap_or_default(),
+                    auth.access_account_id(),
+                )?;
+            }
+        }
 
         let deployment_hash_unchanged = environment
             .current_deployment
@@ -407,7 +505,8 @@ impl DeploymentWriteService {
             };
             if let Some(requested) = requested
                 && (requested.release != canonical.release
-                    || requested.provision != canonical.provision
+                    || diff::ToolProvision::from(&requested.provision)
+                        != diff::ToolProvision::from(&canonical.provision)
                     || requested.environment_binding != canonical.environment_binding)
             {
                 return Err(DeploymentWriteError::AmbientToolConflict(
@@ -436,6 +535,38 @@ impl DeploymentWriteService {
 
         if data.replace_incompatible_agent_secrets && compatibility_check_enabled {
             errors.push(DeployValidationError::ResetOverrideRequiresCompatibilityCheckDisabled);
+        }
+
+        // The routing epoch captured above makes the deployment fail if another deployment
+        // changes these baselines before this one commits.
+        let constructor_baselines = self
+            .deployment_repo
+            .list_agent_type_constructor_schemas(environment_id.0)
+            .await?;
+        for incompatibility in constructor_evolution_errors(
+            constructor_baselines,
+            deployment_context
+                .registered_agent_types
+                .values()
+                .map(|registered| &registered.agent_type),
+        ) {
+            if compatibility_check_enabled {
+                errors.push(DeployValidationError::IncompatibleConstructorChange {
+                    agent_type: incompatibility.agent_type_name,
+                    path: incompatibility.path,
+                    reason: incompatibility.description,
+                });
+            } else {
+                warnings.push(
+                    super::DeployValidationWarning::IncompatibleConstructorChange(
+                        golem_common::model::deployment::IncompatibleConstructorChange {
+                            agent_type: incompatibility.agent_type_name,
+                            path: incompatibility.path,
+                            reason: incompatibility.description,
+                        },
+                    ),
+                );
+            }
         }
 
         let security_schemes_list = self
@@ -469,6 +600,7 @@ impl DeploymentWriteService {
             &security_schemes_map,
             &mut errors,
             &mut warnings,
+            &self.stream_limits,
         );
         for (index, import, _) in &mcp_imports {
             if let Some(security_scheme) = &import.security_scheme
@@ -564,6 +696,11 @@ impl DeploymentWriteService {
                 .components
                 .values()
                 .map(|component| (component.id, component.component_name.clone()))
+                .collect(),
+            &deployment_context
+                .components
+                .values()
+                .filter_map(|component| Some((component.id, component.package_metadata.as_ref()?)))
                 .collect(),
             deployment_context.environment.tool_compatibility_mode,
         );
@@ -1090,5 +1227,141 @@ impl DeploymentWriteService {
             .transpose()?;
 
         Ok(deployment)
+    }
+}
+
+fn assign_remote_installations(
+    owner: &str,
+    plugins: &mut [InstalledPlugin],
+    previous: &[InstalledPlugin],
+    installer: AccountId,
+) -> Result<(), DeploymentWriteError> {
+    let mut names = BTreeSet::new();
+    let mut priorities = BTreeSet::new();
+    for plugin in plugins.iter_mut() {
+        let reason = if plugin.installation_name.trim().is_empty() {
+            Some("Installation name must not be blank".to_string())
+        } else if !names.insert(plugin.installation_name.clone()) {
+            Some(format!(
+                "Duplicate installation name {:?}",
+                plugin.installation_name
+            ))
+        } else if !priorities.insert(plugin.priority) {
+            Some(format!(
+                "Duplicate installation priority {}",
+                plugin.priority.0
+            ))
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            return Err(DeploymentWriteError::InvalidProcessorInstallations {
+                owner: owner.to_string(),
+                reason,
+            });
+        }
+        if let Some(prior) = previous.iter().find(|prior| {
+            prior.installation_name == plugin.installation_name
+                && prior.environment_plugin_grant_id == plugin.environment_plugin_grant_id
+        }) {
+            plugin.installation_id = prior.installation_id;
+            // An update preserves the original installer, as for a component installation.
+            plugin.installed_by = prior.installed_by;
+        } else {
+            plugin.installation_id = PluginInstallationId::new();
+            plugin.installed_by = installer;
+        }
+    }
+    Ok(())
+}
+
+/// Compares each deployed agent type's constructor with the last deployed constructor of
+/// its name, ordered by agent type name. Names without a baseline are new and pass.
+fn constructor_evolution_errors<'a>(
+    baselines: Vec<(String, Blob<SchemaGraph>)>,
+    agent_types: impl IntoIterator<Item = &'a AgentTypeSchema>,
+) -> Vec<SchemaEvolutionError> {
+    let baselines: HashMap<String, SchemaGraph> = baselines
+        .into_iter()
+        .map(|(name, schema)| (name, schema.into_value()))
+        .collect();
+    let mut agent_types: Vec<&AgentTypeSchema> = agent_types.into_iter().collect();
+    agent_types.sort_by(|a, b| a.type_name.cmp(&b.type_name));
+    agent_types
+        .into_iter()
+        .filter_map(|agent_type| {
+            baselines
+                .get(&agent_type.type_name.0)
+                .map(|baseline| (agent_type, baseline))
+        })
+        .flat_map(|(agent_type, baseline)| {
+            validate_constructor_evolution(
+                &agent_type.type_name,
+                baseline,
+                &constructor_key_schema(agent_type),
+            )
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod remote_installation_tests {
+    use super::*;
+    use golem_common::model::component::PluginPriority;
+    use test_r::test;
+
+    #[test]
+    fn remote_installation_identity_survives_parameter_changes_but_not_grant_changes() {
+        let old = InstalledPlugin {
+            installation_id: PluginInstallationId::new(),
+            installation_name: "audit".to_string(),
+            environment_plugin_grant_id: Default::default(),
+            priority: PluginPriority(0),
+            parameters: Default::default(),
+            plugin_registration_id: Default::default(),
+            plugin_name: "exporter".to_string(),
+            plugin_version: "1".to_string(),
+            oplog_processor_component_id: None,
+            oplog_processor_component_revision: None,
+            installed_by: AccountId::new(),
+        };
+        let mut current = old.clone();
+        let deployer = AccountId::new();
+        current.installation_id = PluginInstallationId::new();
+        current
+            .parameters
+            .insert("destination".into(), "new".into());
+        assign_remote_installations(
+            "remote",
+            std::slice::from_mut(&mut current),
+            std::slice::from_ref(&old),
+            deployer,
+        )
+        .unwrap();
+        assert_eq!(current.installation_id, old.installation_id);
+        assert_eq!(current.installed_by, old.installed_by);
+        assert_eq!(current.parameters["destination"], "new");
+
+        current.environment_plugin_grant_id = Default::default();
+        assign_remote_installations(
+            "remote",
+            std::slice::from_mut(&mut current),
+            std::slice::from_ref(&old),
+            deployer,
+        )
+        .unwrap();
+        assert_ne!(current.installation_id, old.installation_id);
+        assert_eq!(current.installed_by, deployer);
+
+        current.installation_name = " \t".to_string();
+        assert!(matches!(
+            assign_remote_installations(
+                "remote",
+                std::slice::from_mut(&mut current),
+                &[],
+                deployer
+            ),
+            Err(DeploymentWriteError::InvalidProcessorInstallations { .. })
+        ));
     }
 }

@@ -14,8 +14,9 @@
 
 use super::golem_config::WorkerServiceGrpcConfig;
 use super::rpc::DurableStreamRemoteError;
+use crate::worker::target::ResolvedTarget;
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+
 use desert_rust::BinaryCodec;
 use futures::Stream;
 use golem_api_grpc::proto::golem::worker::v1::worker_service_client::WorkerServiceClient;
@@ -40,18 +41,17 @@ use golem_common::base_model::durable_stream::{
     DurableStreamReadRequest, StreamAttachmentControlRequest,
 };
 use golem_common::model::account::AccountId;
-use golem_common::model::agent::{
-    AgentConfigEntryDto, ResolvedRevert, RevertWorkerTarget, ScheduleId,
-};
-use golem_common::model::agent::{AgentInvocationMode, InvocationFreshnessDisposition, Principal};
+use golem_common::model::agent::{AgentConfigEntryDto, ResolvedRevert, RevertWorkerTarget};
+use golem_common::model::agent::{AgentInvocationMode, InvocationFreshnessDisposition};
+use golem_common::model::caller::Caller;
 use golem_common::model::card::{CardId, ScopeCard, StoredCard};
-use golem_common::model::component::ComponentRevision;
+use golem_common::model::component::{ComponentId, ComponentRevision};
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::invocation_context::InvocationContextStack;
 use golem_common::model::oplog::OplogIndex;
 use golem_common::model::{
     AgentFingerprint, AgentId, AgentInvocationOutput, AgentInvocationResult, IdempotencyKey,
-    InvocationStatus, OwnedAgentId, PromiseId,
+    InvocationId, InvocationRequestKey, InvocationStatus, OwnedAgentId, PromiseId,
 };
 use golem_common::schema::SchemaValue;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
@@ -93,51 +93,95 @@ fn invoke_agent_session_once<'a>(
     }
 }
 
+/// The component, constructor and pre-allocated ID with which the worker service creates the
+/// owner of `target`.
+fn launch_target(
+    target: &ResolvedTarget,
+) -> Result<
+    (
+        ComponentId,
+        golem_api_grpc::proto::golem::worker::AgentKey,
+        Option<golem_api_grpc::proto::golem::worker::AgentId>,
+    ),
+    WorkerProxyError,
+> {
+    let missing = || {
+        WorkerProxyError::InternalError(WorkerExecutorError::invalid_request(format!(
+            "agent {} cannot be created without a constructor",
+            target.owned_agent_id
+        )))
+    };
+    let owner = target.new_owner.as_ref().ok_or_else(missing)?;
+    let constructor = target.to_proto().map_err(WorkerProxyError::InternalError)?;
+    let (constructor, unkeyed_id) = match (constructor.target.target, constructor.constructor) {
+        (Some(golem_api_grpc::proto::golem::worker::agent_target::Target::Key(key)), _) => {
+            (key, None)
+        }
+        (Some(golem_api_grpc::proto::golem::worker::agent_target::Target::Id(id)), Some(key)) => {
+            (key, Some(id))
+        }
+        _ => return Err(missing()),
+    };
+    Ok((owner.component_id, constructor, unkeyed_id))
+}
+
 #[async_trait]
 pub trait WorkerProxy: Send + Sync {
+    async fn invocation_handle(
+        &self,
+        request: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleRequest,
+    ) -> Result<
+        golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleSuccess,
+        WorkerProxyError,
+    >;
+
     async fn prepare(
         &self,
-        owned_agent_id: &OwnedAgentId,
+        target: &ResolvedTarget,
         method_name: &str,
+        invocation: Option<golem_api_grpc::proto::golem::worker::InvocationStart>,
         caller_agent_id: &AgentId,
         caller_env: HashMap<String, String>,
         caller_stack: InvocationContextStack,
         config: Vec<AgentConfigEntryDto>,
-        principal: Principal,
+        caller: Caller,
         auth_ctx: &AuthCtx,
         idempotency_key: Option<IdempotencyKey>,
         freshness_disposition: InvocationFreshnessDisposition,
     ) -> Result<AgentFingerprint, WorkerProxyError>;
 
-    async fn start(
+    async fn create(
         &self,
-        owned_agent_id: &OwnedAgentId,
-        method_name: &str,
+        target: &ResolvedTarget,
+        exclusive: bool,
         caller_agent_id: &AgentId,
         caller_env: HashMap<String, String>,
         caller_stack: InvocationContextStack,
         config: Vec<AgentConfigEntryDto>,
-        principal: Principal,
+        caller: Caller,
         auth_ctx: &AuthCtx,
+        idempotency_key: Option<IdempotencyKey>,
     ) -> Result<AgentFingerprint, WorkerProxyError>;
 
     async fn invoke_agent(
         &self,
-        agent_id: &AgentId,
+        target: &ResolvedTarget,
         method_name: String,
         method_parameters: SchemaValue,
         mode: AgentInvocationMode,
-        schedule_at: Option<DateTime<Utc>>,
+        schedule_at: Option<jiff::Timestamp>,
         idempotency_key: Option<IdempotencyKey>,
         freshness_disposition: InvocationFreshnessDisposition,
+        expected_callee_fingerprint: Option<AgentFingerprint>,
         caller_agent_id: AgentId,
         caller_env: HashMap<String, String>,
         caller_stack: InvocationContextStack,
         config: Vec<AgentConfigEntryDto>,
-        principal: Principal,
+        caller: Caller,
         environment_id: EnvironmentId,
         auth_ctx: &AuthCtx,
         scope_card: Option<ScopeCard>,
+        requires_own_record: bool,
     ) -> Result<AgentInvocationOutput, WorkerProxyError>;
 
     async fn invoke_agent_session(
@@ -186,33 +230,37 @@ pub trait WorkerProxy: Send + Sync {
         card: &StoredCard,
     ) -> Result<(), WorkerProxyError>;
 
+    /// Asks the worker service to update an agent. `requester` is who asked for the update; the
+    /// target records it in the update's `PendingUpdate` entries.
     async fn update(
         &self,
         owned_agent_id: &OwnedAgentId,
         target_revision: ComponentRevision,
         mode: UpdateMode,
         disable_wakeup: bool,
+        requester: Caller,
         auth_ctx: &AuthCtx,
     ) -> Result<(), WorkerProxyError>;
 
     async fn resume(
         &self,
-        owned_agent_id: &AgentId,
+        owned_agent_id: &OwnedAgentId,
         force: bool,
         auth_ctx: &AuthCtx,
     ) -> Result<(), WorkerProxyError>;
 
     async fn fork_worker(
         &self,
-        source_agent_id: &AgentId,
+        source_agent_id: &OwnedAgentId,
         target_agent_id: &AgentId,
         oplog_index_cutoff: &OplogIndex,
+        caller: Caller,
         auth_ctx: &AuthCtx,
     ) -> Result<(), WorkerProxyError>;
 
     async fn revert(
         &self,
-        agent_id: &AgentId,
+        owned_agent_id: &OwnedAgentId,
         target: RevertWorkerTarget,
         resolved_revert: Option<ResolvedRevert>,
         auth_ctx: &AuthCtx,
@@ -220,6 +268,7 @@ pub trait WorkerProxy: Send + Sync {
 
     async fn complete_promise(
         &self,
+        environment_id: EnvironmentId,
         promise_id: PromiseId,
         data: Vec<u8>,
         auth_ctx: &AuthCtx,
@@ -227,24 +276,15 @@ pub trait WorkerProxy: Send + Sync {
 
     async fn cancel_invocation(
         &self,
-        agent_id: &AgentId,
-        idempotency_key: IdempotencyKey,
+        owned_agent_id: &OwnedAgentId,
+        idempotency_key: InvocationId,
         auth_ctx: &AuthCtx,
-    ) -> Result<bool, WorkerProxyError>;
-
-    async fn cancel_scheduled_invocation(
-        &self,
-        target: &OwnedAgentId,
-        key: IdempotencyKey,
-        receipt: ScheduleId,
-        owner: &AgentId,
-        auth: &AuthCtx,
     ) -> Result<bool, WorkerProxyError>;
 
     async fn lookup_invocation_status(
         &self,
         agent_id: &AgentId,
-        idempotency_key: IdempotencyKey,
+        idempotency_key: InvocationId,
         environment_id: Option<EnvironmentId>,
         auth_ctx: &AuthCtx,
     ) -> Result<InvocationStatus, WorkerProxyError>;
@@ -253,14 +293,16 @@ pub trait WorkerProxy: Send + Sync {
         &self,
         target_agent_id: &AgentId,
         environment_id: EnvironmentId,
+        component_id: ComponentId,
         component_revision: ComponentRevision,
-        idempotency_key: IdempotencyKey,
+        idempotency_key: InvocationId,
         account_id: AccountId,
         config: Vec<(String, String)>,
         metadata: golem_api_grpc::proto::golem::worker::AgentMetadata,
         first_entry_index: OplogIndex,
         entries: Vec<golem_api_grpc::proto::golem::worker::RawOplogEntry>,
         auth_ctx: &AuthCtx,
+        caller: &Caller,
     ) -> Result<(), WorkerProxyError>;
 }
 
@@ -377,21 +419,54 @@ impl RemoteWorkerProxy {
 }
 
 #[async_trait]
+#[golem_async_trait::region_simple]
 impl WorkerProxy for RemoteWorkerProxy {
+    async fn invocation_handle(
+        &self,
+        request: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleRequest,
+    ) -> Result<
+        golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleSuccess,
+        WorkerProxyError,
+    > {
+        use golem_api_grpc::proto::golem::workerexecutor::v1::invocation_handle_response;
+        let response = self
+            .worker_service_client
+            .call_without_retry("invocation_handle", move |client| {
+                Box::pin(client.invocation_handle(request.clone()))
+            })
+            .await?
+            .into_inner();
+        match response.result {
+            Some(invocation_handle_response::Result::Success(success)) => Ok(success),
+            Some(invocation_handle_response::Result::Failure(error)) => {
+                Err(WorkerProxyError::InternalError(error.try_into().unwrap_or(
+                    WorkerExecutorError::unknown(
+                        "Unknown error from the worker executor".to_string(),
+                    ),
+                )))
+            }
+            None => Err(WorkerProxyError::InternalError(
+                WorkerExecutorError::unknown("Empty invocation handle response".to_string()),
+            )),
+        }
+    }
+
     async fn prepare(
         &self,
-        owned_agent_id: &OwnedAgentId,
+        target: &ResolvedTarget,
         method_name: &str,
+        invocation: Option<golem_api_grpc::proto::golem::worker::InvocationStart>,
         caller_agent_id: &AgentId,
         caller_env: HashMap<String, String>,
         caller_stack: InvocationContextStack,
         config: Vec<AgentConfigEntryDto>,
-        principal: Principal,
+        caller: Caller,
         auth_ctx: &AuthCtx,
         idempotency_key: Option<IdempotencyKey>,
         freshness_disposition: InvocationFreshnessDisposition,
     ) -> Result<AgentFingerprint, WorkerProxyError> {
-        debug!(owned_agent_id=%owned_agent_id, "Preparing remote worker");
+        debug!(owned_agent_id=%target.owned_agent_id, "Preparing remote worker");
+        let (component_id, constructor, unkeyed_id) = launch_target(target)?;
 
         let first_dispatch = AtomicBool::new(true);
         let response: LaunchNewWorkerResponse = self
@@ -404,19 +479,21 @@ impl WorkerProxy for RemoteWorkerProxy {
                     InvocationFreshnessDisposition::MayExist
                 };
                 Box::pin(client.prepare_worker(LaunchNewWorkerRequest {
-                    component_id: Some(owned_agent_id.component_id().into()),
-                    name: owned_agent_id.agent_name(),
+                    component_id: Some(component_id.into()),
+                    constructor: Some(constructor.clone()),
+                    unkeyed_id,
                     env: caller_env.clone(),
                     config: config.clone().into_iter().map(Into::into).collect(),
                     ignore_already_existing: true,
                     auth_ctx: Some(auth_ctx.clone().into()),
                     context: Some(golem_api_grpc::proto::golem::worker::InvocationContext {
-                        parent: Some(caller_agent_id.clone().into()),
+                        parent: Some((*caller_agent_id).into()),
                         env: caller_env,
                         tracing: Some(caller_stack.clone().into()),
                     }),
-                    principal: Some(principal.clone().into()),
+                    caller: Some(caller.clone().into()),
                     method_name: Some(method_name.to_string()),
+                    invocation: invocation.clone(),
                     idempotency_key: idempotency_key.clone().map(Into::into),
                     freshness_disposition: match freshness_disposition {
                         InvocationFreshnessDisposition::KnownFresh => golem_api_grpc::proto::golem::worker::InvocationFreshnessDisposition::KnownFresh as i32,
@@ -443,38 +520,42 @@ impl WorkerProxy for RemoteWorkerProxy {
         }
     }
 
-    async fn start(
+    async fn create(
         &self,
-        owned_agent_id: &OwnedAgentId,
-        method_name: &str,
+        target: &ResolvedTarget,
+        exclusive: bool,
         caller_agent_id: &AgentId,
         caller_env: HashMap<String, String>,
         caller_stack: InvocationContextStack,
         config: Vec<AgentConfigEntryDto>,
-        principal: Principal,
+        caller: Caller,
         auth_ctx: &AuthCtx,
+        idempotency_key: Option<IdempotencyKey>,
     ) -> Result<AgentFingerprint, WorkerProxyError> {
-        debug!(owned_agent_id=%owned_agent_id, "Starting remote worker");
+        debug!(owned_agent_id=%target.owned_agent_id, "Creating remote worker");
+        let (component_id, constructor, unkeyed_id) = launch_target(target)?;
 
         let response: LaunchNewWorkerResponse = self
             .worker_service_client
             .call("launch_new_worker", move |client| {
                 let caller_env = caller_env.clone();
                 Box::pin(client.launch_new_worker(LaunchNewWorkerRequest {
-                    component_id: Some(owned_agent_id.component_id().into()),
-                    name: owned_agent_id.agent_name(),
+                    component_id: Some(component_id.into()),
+                    constructor: Some(constructor.clone()),
+                    unkeyed_id,
                     env: caller_env.clone(),
                     config: config.clone().into_iter().map(Into::into).collect(),
-                    ignore_already_existing: true,
+                    ignore_already_existing: !exclusive,
                     auth_ctx: Some(auth_ctx.clone().into()),
                     context: Some(golem_api_grpc::proto::golem::worker::InvocationContext {
-                        parent: Some(caller_agent_id.clone().into()),
+                        parent: Some((*caller_agent_id).into()),
                         env: caller_env,
                         tracing: Some(caller_stack.clone().into()),
                     }),
-                    principal: Some(principal.clone().into()),
-                    method_name: Some(method_name.to_string()),
-                    idempotency_key: None,
+                    caller: Some(caller.clone().into()),
+                    method_name: None,
+                    invocation: None,
+                    idempotency_key: idempotency_key.clone().map(Into::into),
                     freshness_disposition: 0,
                 }))
             })
@@ -490,10 +571,7 @@ impl WorkerProxy for RemoteWorkerProxy {
                 })?;
                 Ok(AgentFingerprint(instance_id.into()))
             }
-            Some(launch_new_worker_response::Result::Error(error)) => match error.error {
-                Some(agent_error::Error::AlreadyExists(_)) => Ok(AgentFingerprint::new()),
-                _ => Err(error.into()),
-            },
+            Some(launch_new_worker_response::Result::Error(error)) => Err(error.into()),
             None => Err(WorkerProxyError::InternalError(
                 WorkerExecutorError::unknown("Empty response through the worker API".to_string()),
             )),
@@ -502,30 +580,34 @@ impl WorkerProxy for RemoteWorkerProxy {
 
     async fn invoke_agent(
         &self,
-        agent_id: &AgentId,
+        target: &ResolvedTarget,
         method_name: String,
         method_parameters: SchemaValue,
         mode: AgentInvocationMode,
-        schedule_at: Option<DateTime<Utc>>,
+        schedule_at: Option<jiff::Timestamp>,
         idempotency_key: Option<IdempotencyKey>,
         freshness_disposition: InvocationFreshnessDisposition,
+        expected_callee_fingerprint: Option<AgentFingerprint>,
         caller_agent_id: AgentId,
         caller_env: HashMap<String, String>,
         caller_stack: InvocationContextStack,
         config: Vec<AgentConfigEntryDto>,
-        principal: Principal,
+        caller: Caller,
         environment_id: EnvironmentId,
         auth_ctx: &AuthCtx,
         scope_card: Option<ScopeCard>,
+        requires_own_record: bool,
     ) -> Result<AgentInvocationOutput, WorkerProxyError> {
+        let agent_id = &target.owned_agent_id.agent_id;
         debug!("Invoking remote agent method {method_name} on worker {agent_id}");
+        let proto_target = target.to_proto().map_err(WorkerProxyError::InternalError)?;
 
         let proto_mode: golem_api_grpc::proto::golem::worker::AgentInvocationMode = mode.into();
         let proto_mode = proto_mode as i32;
 
         let proto_schedule_at = schedule_at.map(|dt| prost_types::Timestamp {
-            seconds: dt.timestamp(),
-            nanos: dt.timestamp_subsec_nanos() as i32,
+            seconds: dt.as_nanosecond().div_euclid(1_000_000_000) as i64,
+            nanos: dt.as_nanosecond().rem_euclid(1_000_000_000) as i32,
         });
 
         let proto_method_parameters: golem_schema::proto::golem::schema::SchemaValue =
@@ -541,6 +623,10 @@ impl WorkerProxy for RemoteWorkerProxy {
             .map_err(|error: String| {
                 WorkerProxyError::InternalError(WorkerExecutorError::invalid_request(error))
             })?;
+        let request_key = idempotency_key
+            .clone()
+            .map(InvocationRequestKey::Internal)
+            .unwrap_or_else(|| InvocationRequestKey::external(None, None));
         let first_dispatch = AtomicBool::new(true);
 
         let response: InvokeAgentResponse = self
@@ -562,23 +648,29 @@ impl WorkerProxy for RemoteWorkerProxy {
                     }
                 };
                 Box::pin(client.invoke_agent(InvokeAgentRequest {
-                    agent_id: Some(agent_id.clone().into()),
+                    requires_own_record,
+                    target: Some(proto_target.target.clone()),
+                    constructor: proto_target.constructor.clone(),
+                    component_id: proto_target.component_id,
                     method_name: Some(method_name.clone()),
                     method_parameters: Some(proto_method_parameters.clone()),
                     mode: proto_mode,
                     schedule_at: proto_schedule_at,
                     idempotency_key: idempotency_key.clone().map(|k| k.into()),
+                    request_key: Some(request_key.clone().into()),
                     context: Some(golem_api_grpc::proto::golem::worker::InvocationContext {
-                        parent: Some(caller_agent_id.clone().into()),
+                        parent: Some(caller_agent_id.into()),
                         env: caller_env.clone(),
                         tracing: Some(caller_stack.clone().into()),
                     }),
                     auth_ctx: Some(auth_ctx.clone().into()),
-                    principal: Some(principal.clone().into()),
+                    caller: Some(caller.clone().into()),
                     environment_id: Some(environment_id.into()),
                     freshness_disposition: proto_freshness_disposition,
                     config: config.clone().into_iter().map(Into::into).collect(),
                     scope_card: proto_scope_card.clone(),
+                    expected_callee_fingerprint: expected_callee_fingerprint
+                        .map(|fingerprint| fingerprint.0.into()),
                 }))
             })
             .await?
@@ -632,6 +724,7 @@ impl WorkerProxy for RemoteWorkerProxy {
                         idempotency_key,
                         oplog_index,
                         agent_fingerprint,
+                        background_failure: None,
                     },
                     None => AgentInvocationOutput {
                         result: AgentInvocationResult::AgentInitialization,
@@ -642,6 +735,7 @@ impl WorkerProxy for RemoteWorkerProxy {
                         idempotency_key,
                         oplog_index,
                         agent_fingerprint,
+                        background_failure: None,
                     },
                 };
                 Ok(output)
@@ -678,11 +772,11 @@ impl WorkerProxy for RemoteWorkerProxy {
     ) -> Result<bool, DurableStreamRemoteError<WorkerProxyError>> {
         let key = request.operation.key();
         let (target_agent_id, target_environment_id) = if request.operation.targets_consumer() {
-            (key.consumer.clone(), key.consumer_environment_id)
+            (key.consumer, key.consumer_environment_id)
         } else {
-            (key.producer.clone(), key.producer_environment_id)
+            (key.producer, key.producer_environment_id)
         };
-        let consumer_agent_id = key.consumer.clone();
+        let consumer_agent_id = key.consumer;
         let consumer_environment_id = key.consumer_environment_id;
         let expected_consumer_fingerprint = key.expected_consumer_fingerprint;
         let payload = golem_common::serialization::serialize(&request).map_err(|error| {
@@ -693,11 +787,11 @@ impl WorkerProxy for RemoteWorkerProxy {
             .call("control_durable_stream_attachment", move |client| {
                 Box::pin(client.control_durable_stream_attachment(
                     DurableStreamAttachmentControlRequest {
-                        producer_agent_id: Some(target_agent_id.clone().into()),
+                        producer_agent_id: Some(target_agent_id.into()),
                         producer_environment_id: Some(target_environment_id.into()),
                         payload: payload.clone(),
                         auth_ctx: Some(auth_ctx.clone().into()),
-                        consumer_agent_id: Some(consumer_agent_id.clone().into()),
+                        consumer_agent_id: Some(consumer_agent_id.into()),
                         consumer_environment_id: Some(consumer_environment_id.into()),
                         expected_consumer_fingerprint: Some(expected_consumer_fingerprint.0.into()),
                     },
@@ -737,17 +831,17 @@ impl WorkerProxy for RemoteWorkerProxy {
             DurableStreamReadRequest::AttachedConsumer(request) => {
                 let key = &request.attachment;
                 (
-                    key.producer.clone(),
+                    key.producer,
                     key.producer_environment_id,
                     Some((
-                        key.consumer.clone(),
+                        key.consumer,
                         key.consumer_environment_id,
                         key.expected_consumer_fingerprint,
                     )),
                 )
             }
             DurableStreamReadRequest::AuthorizedExport(request) => (
-                request.handle.producer.clone(),
+                request.handle.producer,
                 request.handle.producer_environment_id,
                 None,
             ),
@@ -768,11 +862,11 @@ impl WorkerProxy for RemoteWorkerProxy {
             .call("read_durable_stream_segment", move |client| {
                 Box::pin(
                     client.read_durable_stream_segment(DurableStreamSegmentReadRequest {
-                        producer_agent_id: Some(producer_agent_id.clone().into()),
+                        producer_agent_id: Some(producer_agent_id.into()),
                         producer_environment_id: Some(producer_environment_id.into()),
                         payload: payload.clone(),
                         auth_ctx: Some(auth_ctx.clone().into()),
-                        consumer_agent_id: consumer_agent_id.clone(),
+                        consumer_agent_id,
                         consumer_environment_id,
                         expected_consumer_fingerprint,
                     }),
@@ -821,7 +915,7 @@ impl WorkerProxy for RemoteWorkerProxy {
             .worker_service_client
             .call("deliver_card_transfer", move |client| {
                 Box::pin(client.deliver_card_transfer(DeliverCardTransferRequest {
-                    target_agent_id: Some(target_agent_id.clone().into()),
+                    target_agent_id: Some((*target_agent_id).into()),
                     environment_id: Some(environment_id.into()),
                     transfer_id: Some(transfer_id.into()),
                     card: card.clone(),
@@ -847,6 +941,7 @@ impl WorkerProxy for RemoteWorkerProxy {
         target_revision: ComponentRevision,
         mode: UpdateMode,
         disable_wakeup: bool,
+        requester: Caller,
         auth_ctx: &AuthCtx,
     ) -> Result<(), WorkerProxyError> {
         debug!("Updating remote worker to revision {target_revision} in {mode:?} mode");
@@ -860,6 +955,8 @@ impl WorkerProxy for RemoteWorkerProxy {
                     mode: mode as i32,
                     auth_ctx: Some(auth_ctx.clone().into()),
                     disable_wakeup,
+                    environment_id: Some(owned_agent_id.environment_id.into()),
+                    caller: Some(requester.clone().into()),
                 }))
             })
             .await?
@@ -876,7 +973,7 @@ impl WorkerProxy for RemoteWorkerProxy {
 
     async fn resume(
         &self,
-        agent_id: &AgentId,
+        owned_agent_id: &OwnedAgentId,
         force: bool,
         auth_ctx: &AuthCtx,
     ) -> Result<(), WorkerProxyError> {
@@ -886,9 +983,10 @@ impl WorkerProxy for RemoteWorkerProxy {
             .worker_service_client
             .call("resume_worker", move |client| {
                 Box::pin(client.resume_worker(ResumeWorkerRequest {
-                    agent_id: Some(agent_id.clone().into()),
+                    agent_id: Some(owned_agent_id.agent_id().into()),
                     force: Some(force),
                     auth_ctx: Some(auth_ctx.clone().into()),
+                    environment_id: Some(owned_agent_id.environment_id.into()),
                 }))
             })
             .await?
@@ -905,9 +1003,10 @@ impl WorkerProxy for RemoteWorkerProxy {
 
     async fn fork_worker(
         &self,
-        source_agent_id: &AgentId,
+        source_agent_id: &OwnedAgentId,
         target_agent_id: &AgentId,
         oplog_index_cutoff: &OplogIndex,
+        caller: Caller,
         auth_ctx: &AuthCtx,
     ) -> Result<(), WorkerProxyError> {
         debug!("Forking remote worker");
@@ -916,10 +1015,12 @@ impl WorkerProxy for RemoteWorkerProxy {
             .worker_service_client
             .call("fork_worker", move |client| {
                 Box::pin(client.fork_worker(ForkWorkerRequest {
-                    source_agent_id: Some(source_agent_id.clone().into()),
-                    target_agent_id: Some(target_agent_id.clone().into()),
+                    source_agent_id: Some(source_agent_id.agent_id().into()),
+                    target_agent_id: Some((*target_agent_id).into()),
                     oplog_index_cutoff: u64::from(*oplog_index_cutoff),
                     auth_ctx: Some(auth_ctx.clone().into()),
+                    caller: Some(caller.clone().into()),
+                    environment_id: Some(source_agent_id.environment_id.into()),
                 }))
             })
             .await?
@@ -938,7 +1039,7 @@ impl WorkerProxy for RemoteWorkerProxy {
 
     async fn revert(
         &self,
-        agent_id: &AgentId,
+        owned_agent_id: &OwnedAgentId,
         target: RevertWorkerTarget,
         resolved_revert: Option<ResolvedRevert>,
         auth_ctx: &AuthCtx,
@@ -947,13 +1048,13 @@ impl WorkerProxy for RemoteWorkerProxy {
             .worker_service_client
             .call("revert_worker", move |client| {
                 Box::pin(client.revert_worker(RevertWorkerRequest {
-                    agent_id: Some(agent_id.clone().into()),
+                    agent_id: Some(owned_agent_id.agent_id().into()),
+                    environment_id: Some(owned_agent_id.environment_id.into()),
                     target: Some(target.clone().into()),
                     auth_ctx: Some(auth_ctx.clone().into()),
                     resolved_revert: resolved_revert.clone().map(|resolved| {
                         golem_api_grpc::proto::golem::common::ResolvedRevert {
                             last_oplog_index: resolved.last_oplog_index.as_u64(),
-                            observed_oplog_index: resolved.observed_oplog_index.as_u64(),
                         }
                     }),
                 }))
@@ -972,6 +1073,7 @@ impl WorkerProxy for RemoteWorkerProxy {
 
     async fn complete_promise(
         &self,
+        environment_id: EnvironmentId,
         promise_id: PromiseId,
         data: Vec<u8>,
         auth_ctx: &AuthCtx,
@@ -980,12 +1082,14 @@ impl WorkerProxy for RemoteWorkerProxy {
             .worker_service_client
             .call("complete_promise", move |client| {
                 Box::pin(client.complete_promise(CompletePromiseRequest {
-                    agent_id: Some(promise_id.agent_id.clone().into()),
+                    agent_id: Some(promise_id.agent_id.into()),
                     complete_parameters: Some(CompleteParameters {
                         oplog_idx: promise_id.oplog_idx.into(),
+                        fingerprint: Some(promise_id.fingerprint.0.into()),
                         data: data.clone(),
                     }),
                     auth_ctx: Some(auth_ctx.clone().into()),
+                    environment_id: Some(environment_id.into()),
                 }))
             })
             .await?
@@ -1002,60 +1106,25 @@ impl WorkerProxy for RemoteWorkerProxy {
 
     async fn cancel_invocation(
         &self,
-        agent_id: &AgentId,
-        idempotency_key: IdempotencyKey,
+        owned_agent_id: &OwnedAgentId,
+        idempotency_key: InvocationId,
         auth_ctx: &AuthCtx,
     ) -> Result<bool, WorkerProxyError> {
-        debug!(agent_id=%agent_id, idempotency_key=%idempotency_key, "Cancelling invocation on remote agent");
+        debug!(agent_id=%owned_agent_id, idempotency_key=%idempotency_key, "Cancelling invocation on remote agent");
 
         let response: CancelInvocationResponse = self
             .worker_service_client
             .call("cancel_invocation", move |client| {
                 Box::pin(client.cancel_invocation(CancelInvocationRequest {
-                    agent_id: Some(agent_id.clone().into()),
-                    idempotency_key: Some(idempotency_key.clone().into()),
+                    agent_id: Some(owned_agent_id.agent_id().into()),
+                    idempotency_key: Some(idempotency_key.into()),
                     auth_ctx: Some(auth_ctx.clone().into()),
-                    scheduled: None,
+                    environment_id: Some(owned_agent_id.environment_id.into()),
                 }))
             })
             .await?
             .into_inner();
 
-        match response.result {
-            Some(cancel_invocation_response::Result::Success(canceled)) => Ok(canceled),
-            Some(cancel_invocation_response::Result::Error(error)) => Err(error.into()),
-            None => Err(WorkerProxyError::InternalError(
-                WorkerExecutorError::unknown("Empty response through the worker API".to_string()),
-            )),
-        }
-    }
-
-    async fn cancel_scheduled_invocation(
-        &self,
-        target: &OwnedAgentId,
-        key: IdempotencyKey,
-        receipt: ScheduleId,
-        owner: &AgentId,
-        auth: &AuthCtx,
-    ) -> Result<bool, WorkerProxyError> {
-        let response = self
-            .worker_service_client
-            .call("cancel_invocation", move |client| {
-                Box::pin(client.cancel_invocation(CancelInvocationRequest {
-                    agent_id: Some(target.agent_id().into()),
-                    idempotency_key: Some(key.clone().into()),
-                    auth_ctx: Some(auth.clone().into()),
-                    scheduled: Some(
-                        golem_api_grpc::proto::golem::worker::ScheduledInvocationCancellation {
-                            owner_agent_id: Some(owner.clone().into()),
-                            schedule_id: Some(receipt.id.into()),
-                            target_environment_id: Some(target.environment_id.into()),
-                        },
-                    ),
-                }))
-            })
-            .await?
-            .into_inner();
         match response.result {
             Some(cancel_invocation_response::Result::Success(canceled)) => Ok(canceled),
             Some(cancel_invocation_response::Result::Error(error)) => Err(error.into()),
@@ -1068,7 +1137,7 @@ impl WorkerProxy for RemoteWorkerProxy {
     async fn lookup_invocation_status(
         &self,
         agent_id: &AgentId,
-        idempotency_key: IdempotencyKey,
+        idempotency_key: InvocationId,
         environment_id: Option<EnvironmentId>,
         auth_ctx: &AuthCtx,
     ) -> Result<InvocationStatus, WorkerProxyError> {
@@ -1080,20 +1149,31 @@ impl WorkerProxy for RemoteWorkerProxy {
             .worker_service_client
             .call("lookup_invocation_status", move |client| {
                 Box::pin(client.invoke_agent(InvokeAgentRequest {
-                    agent_id: Some(agent_id.clone().into()),
+                    requires_own_record: false,
+                    target: Some(golem_api_grpc::proto::golem::worker::AgentTarget {
+                        target: Some(
+                            golem_api_grpc::proto::golem::worker::agent_target::Target::Id(
+                                (*agent_id).into(),
+                            ),
+                        ),
+                    }),
+                    constructor: None,
+                    component_id: None,
                     method_name: None,
                     method_parameters: None,
                     mode: proto_mode,
                     schedule_at: None,
-                    idempotency_key: Some(idempotency_key.clone().into()),
+                    idempotency_key: Some(IdempotencyKey::from_uuid(idempotency_key.0).into()),
+                    request_key: None,
                     context: None,
                     auth_ctx: Some(auth_ctx.clone().into()),
-                    principal: Some(Principal::anonymous().into()),
+                    caller: Some(Caller::anonymous().into()),
                     environment_id: environment_id.map(|id| id.into()),
                     freshness_disposition: golem_api_grpc::proto::golem::worker::v1::InvocationFreshnessDisposition::MayExist
                         as i32,
                     config: Vec::new(),
                     scope_card: None,
+                    expected_callee_fingerprint: None,
                 }))
             })
             .await?
@@ -1119,14 +1199,16 @@ impl WorkerProxy for RemoteWorkerProxy {
         &self,
         target_agent_id: &AgentId,
         environment_id: EnvironmentId,
+        component_id: ComponentId,
         component_revision: ComponentRevision,
-        idempotency_key: IdempotencyKey,
+        idempotency_key: InvocationId,
         account_id: AccountId,
         config: Vec<(String, String)>,
         metadata: golem_api_grpc::proto::golem::worker::AgentMetadata,
         first_entry_index: OplogIndex,
         entries: Vec<golem_api_grpc::proto::golem::worker::RawOplogEntry>,
         auth_ctx: &AuthCtx,
+        caller: &Caller,
     ) -> Result<(), WorkerProxyError> {
         debug!(target_agent_id=%target_agent_id, "Processing oplog entries on remote agent");
 
@@ -1134,16 +1216,18 @@ impl WorkerProxy for RemoteWorkerProxy {
             .worker_service_client
             .call("process_oplog_entries", move |client| {
                 Box::pin(client.process_oplog_entries(ProcessOplogEntriesRequest {
-                    agent_id: Some(target_agent_id.clone().into()),
+                    agent_id: Some((*target_agent_id).into()),
                     environment_id: Some(environment_id.into()),
                     component_revision: component_revision.into(),
-                    idempotency_key: Some(idempotency_key.clone().into()),
+                    idempotency_key: Some(idempotency_key.into()),
                     account_id: Some(account_id.into()),
                     config: config.clone().into_iter().collect(),
                     metadata: Some(metadata.clone()),
                     first_entry_index: first_entry_index.into(),
                     entries: entries.clone(),
                     auth_ctx: Some(auth_ctx.clone().into()),
+                    component_id: Some(component_id.into()),
+                    caller: Some(caller.clone().into()),
                 }))
             })
             .await?
@@ -1175,7 +1259,8 @@ mod tests {
         StreamInvocationIdentity, StreamMappingRole, invocation_request, invocation_response,
         invocation_session_result,
     };
-    use golem_common::model::agent::AgentTarget;
+    use golem_api_grpc::proto::golem::workerexecutor::v1 as handle_proto;
+    use golem_common::model::InvocationId;
     use golem_common::model::component::ComponentId;
     use golem_schema::proto::golem::schema::{
         SchemaValue as ProtoSchemaValue, SchemaValueStreamReference, schema_value,
@@ -1186,10 +1271,125 @@ mod tests {
     use tokio::net::TcpListener;
     use tokio_stream::wrappers::TcpListenerStream;
     use tonic::{Request, Response, Status};
+    use uuid::Uuid;
+
+    /// A keyed target reaches another executor as its key, which derives the same ID there; an
+    /// unkeyed target as its pre-allocated ID with the constructor; an existing-only target is
+    /// never created.
+    #[test]
+    fn launch_target_carries_the_identity_the_receiver_derives() {
+        let environment_id = golem_common::model::environment::EnvironmentId::new();
+        let component_id = ComponentId(Uuid::from_u128(3));
+        let type_id = golem_common::model::type_id::TypeId::try_from(7u32).unwrap();
+        let constructor = golem_common::model::agent::ParsedAgentKey::try_new(
+            golem_common::model::agent::AgentTypeName("counter".to_string()),
+            golem_common::data_value!("first"),
+        )
+        .unwrap();
+
+        let keyed = crate::worker::target::keyed_target(
+            environment_id,
+            type_id,
+            component_id,
+            constructor.clone(),
+        )
+        .unwrap();
+        let (launched_component, key, unkeyed_id) = launch_target(&keyed).unwrap();
+        assert_eq!(launched_component, component_id);
+        assert_eq!(unkeyed_id, None);
+        let key = golem_common::model::agent::AgentKey::try_from(key).unwrap();
+        assert_eq!(
+            AgentId::keyed(environment_id, type_id, &key),
+            keyed.owned_agent_id.agent_id
+        );
+
+        let allocated = AgentId::from_parts(7, 42);
+        let unkeyed = crate::worker::target::unkeyed_target(
+            environment_id,
+            allocated,
+            component_id,
+            constructor.clone(),
+            golem_common::model::agent::AgentMode::Durable,
+        );
+        let (launched_component, key, unkeyed_id) = launch_target(&unkeyed).unwrap();
+        assert_eq!(launched_component, component_id);
+        assert_eq!(
+            unkeyed_id.map(AgentId::try_from).transpose().unwrap(),
+            Some(allocated)
+        );
+        let key = golem_common::model::agent::AgentKey::try_from(key).unwrap();
+        assert_eq!(
+            golem_common::model::agent::ParsedAgentKey::from(key),
+            constructor
+        );
+
+        let existing = ResolvedTarget::existing(OwnedAgentId::new(environment_id, &allocated));
+        assert!(launch_target(&existing).is_err());
+
+        for mode in [
+            golem_common::model::agent::AgentMode::Durable,
+            golem_common::model::agent::AgentMode::Ephemeral,
+        ] {
+            let constructor = golem_common::model::agent::ParsedAgentKey::try_new(
+                golem_common::model::agent::AgentTypeName("counter".into()),
+                golem_common::data_value!("é".repeat(520)),
+            )
+            .unwrap();
+            let target = crate::worker::target::unkeyed_target(
+                environment_id,
+                allocated,
+                component_id,
+                constructor.clone(),
+                mode,
+            );
+            let (_, encoded, unkeyed_id) = launch_target(&target).unwrap();
+            assert_eq!(
+                unkeyed_id.map(AgentId::try_from).transpose().unwrap(),
+                Some(allocated)
+            );
+            assert_eq!(
+                golem_common::model::agent::ParsedAgentKey::try_from(encoded).unwrap(),
+                constructor
+            );
+        }
+    }
+
+    fn accepted_invocation_id() -> InvocationId {
+        InvocationId(Uuid::from_u128(18))
+    }
+
+    /// A target that creates the keyed agent `owned_agent_id` when it is missing.
+    fn creating_target(owned_agent_id: OwnedAgentId) -> ResolvedTarget {
+        let constructor = golem_common::model::agent::ParsedAgentKey::try_new(
+            golem_common::model::agent::AgentTypeName("counter".to_string()),
+            golem_common::data_value!("constructor"),
+        )
+        .unwrap();
+        ResolvedTarget {
+            owned_agent_id,
+            new_owner: Some(crate::worker::NewOwner::keyed(
+                ComponentId(Uuid::from_u128(5)),
+                constructor,
+            )),
+            agent_mode: Some(golem_common::model::agent::AgentMode::Durable),
+        }
+    }
+
+    /// The agent ID of the ID target of an invocation `Start`.
+    fn start_agent_id(
+        start: &golem_api_grpc::proto::golem::worker::InvocationStart,
+    ) -> Option<golem_api_grpc::proto::golem::worker::AgentId> {
+        match start.target.as_ref()?.target.as_ref()? {
+            golem_api_grpc::proto::golem::worker::agent_target::Target::Id(id) => Some(*id),
+            golem_api_grpc::proto::golem::worker::agent_target::Target::Key(_) => None,
+        }
+    }
 
     #[derive(Clone, Default)]
     struct FlakyWorkerService {
         dispositions: Arc<Mutex<Vec<i32>>>,
+        expected_callee_fingerprints:
+            Arc<Mutex<Vec<Option<golem_schema::proto::golem::common::Uuid>>>>,
         streaming_requests: Arc<Mutex<Vec<InvocationRequest>>>,
         require_takeover: bool,
         reject_takeover: bool,
@@ -1209,6 +1409,15 @@ mod tests {
         prepared_workers: Arc<Mutex<Vec<LaunchNewWorkerRequest>>>,
         prepared_fingerprint: AgentFingerprint,
         lose_first_prepare_response: bool,
+        created_workers: Arc<Mutex<Vec<LaunchNewWorkerRequest>>>,
+        create_responses:
+            Arc<Mutex<std::collections::VecDeque<Result<LaunchNewWorkerResponse, Status>>>>,
+        handle_requests: Arc<Mutex<Vec<handle_proto::InvocationHandleRequest>>>,
+        handle_responses: Arc<
+            Mutex<
+                std::collections::VecDeque<Result<handle_proto::InvocationHandleResponse, Status>>,
+            >,
+        >,
     }
 
     macro_rules! unimplemented_rpc {
@@ -1233,15 +1442,26 @@ mod tests {
     }
 
     #[tonic::async_trait]
+    #[golem_async_trait::region_simple]
     impl WorkerService for FlakyWorkerService {
         type InvokeAgentSessionStream =
             Pin<Box<dyn Stream<Item = Result<InvocationResponse, Status>> + Send + 'static>>;
 
-        unimplemented_rpc!(
-            launch_new_worker,
-            LaunchNewWorkerRequest,
-            LaunchNewWorkerResponse
-        );
+        async fn launch_new_worker(
+            &self,
+            request: Request<LaunchNewWorkerRequest>,
+        ) -> Result<Response<LaunchNewWorkerResponse>, Status> {
+            self.created_workers
+                .lock()
+                .unwrap()
+                .push(request.into_inner());
+            self.create_responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| Err(Status::unimplemented("no scripted create response")))
+                .map(Response::new)
+        }
         async fn prepare_worker(
             &self,
             request: Request<LaunchNewWorkerRequest>,
@@ -1265,6 +1485,21 @@ mod tests {
         }
         unimplemented_rpc!(update_worker, UpdateWorkerRequest, UpdateWorkerResponse);
         unimplemented_rpc!(resume_worker, ResumeWorkerRequest, ResumeWorkerResponse);
+        async fn invocation_handle(
+            &self,
+            request: Request<handle_proto::InvocationHandleRequest>,
+        ) -> Result<Response<handle_proto::InvocationHandleResponse>, Status> {
+            self.handle_requests
+                .lock()
+                .unwrap()
+                .push(request.into_inner());
+            self.handle_responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| Err(Status::unimplemented("no scripted handle response")))
+                .map(Response::new)
+        }
         unimplemented_rpc!(fork_worker, ForkWorkerRequest, ForkWorkerResponse);
         unimplemented_rpc!(revert_worker, RevertWorkerRequest, RevertWorkerResponse);
         unimplemented_rpc!(
@@ -1339,8 +1574,8 @@ mod tests {
                     let accepted = InvocationResponse {
                         response: Some(invocation_response::Response::Accepted(
                             InvocationAccepted {
-                                agent_id: start.agent_id.clone(),
-                                idempotency_key: start.idempotency_key.clone(),
+                                agent_id: start_agent_id(&start),
+                                idempotency_key: Some(accepted_invocation_id().into()),
                                 component_revision: Some(0),
                                 attachment_id: (!self.joined_origin_observer)
                                     .then(|| uuid::Uuid::from_u128(17).into()),
@@ -1365,8 +1600,8 @@ mod tests {
                                         ProtoSchemaValue::try_from(SchemaValue::U64(42)).unwrap(),
                                     )),
                                     component_revision: Some(0),
-                                    agent_id: start.agent_id,
-                                    idempotency_key: start.idempotency_key,
+                                    agent_id: start_agent_id(&start),
+                                    idempotency_key: Some(accepted_invocation_id().into()),
                                     agent_fingerprint: start.expected_callee_fingerprint,
                                     ..Default::default()
                                 },
@@ -1418,8 +1653,8 @@ mod tests {
                     let accepted = InvocationResponse {
                         response: Some(invocation_response::Response::Accepted(
                             InvocationAccepted {
-                                agent_id: resume.agent_id.clone(),
-                                idempotency_key: resume.idempotency_key.clone(),
+                                agent_id: resume.agent_id,
+                                idempotency_key: resume.idempotency_key,
                                 component_revision: Some(0),
                                 attachment_id: resume.attachment_id,
                                 attempt_id: resume.attempt_id,
@@ -1461,6 +1696,10 @@ mod tests {
             let mut dispositions = self.dispositions.lock().unwrap();
             let request = request.into_inner();
             dispositions.push(request.freshness_disposition);
+            self.expected_callee_fingerprints
+                .lock()
+                .unwrap()
+                .push(request.expected_callee_fingerprint);
             if let Some(scope_card) = request.scope_card {
                 self.scope_card_payloads
                     .lock()
@@ -1471,12 +1710,211 @@ mod tests {
                 Err(Status::unavailable("ambiguous transport failure"))
             } else {
                 Ok(Response::new(InvokeAgentResponse {
-                    result: Some(invoke_agent_response::Result::Success(
-                        InvokeAgentSuccess::default(),
-                    )),
+                    result: Some(invoke_agent_response::Result::Success(InvokeAgentSuccess {
+                        result: Some(SchemaValue::Tuple { elements: vec![] }.try_into().unwrap()),
+                        ..Default::default()
+                    })),
                 }))
             }
         }
+    }
+
+    async fn assert_handle_failure_is_not_replayed(routing_error: bool) {
+        use handle_proto::invocation_handle_response::Result as Reply;
+
+        let service = FlakyWorkerService::default();
+        let requests = service.handle_requests.clone();
+        let responses = service.handle_responses.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (shutdown, stopped) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(
+                    WorkerServiceServer::new(service)
+                        .accept_compressed(CompressionEncoding::Gzip)
+                        .send_compressed(CompressionEncoding::Gzip),
+                )
+                .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async {
+                    let _ = stopped.await;
+                })
+                .await
+                .unwrap();
+        });
+        let mut config = WorkerServiceGrpcConfig {
+            host: "127.0.0.1".to_string(),
+            port,
+            ..Default::default()
+        };
+        config.client_config.retries_on_unavailable.max_attempts = 2;
+        config.client_config.retries_on_unavailable.min_delay = std::time::Duration::from_millis(1);
+        config.client_config.retries_on_unavailable.max_delay = std::time::Duration::from_millis(1);
+        let proxy = RemoteWorkerProxy::new(&config);
+        for operation in [
+            handle_proto::InvocationHandleOperation::Status,
+            handle_proto::InvocationHandleOperation::Await,
+            handle_proto::InvocationHandleOperation::Cancel,
+        ] {
+            requests.lock().unwrap().clear();
+            let failure = if routing_error {
+                Ok(handle_proto::InvocationHandleResponse {
+                    result: Some(Reply::Failure(WorkerExecutorError::ShardingNotReady.into())),
+                })
+            } else {
+                Err(Status::unavailable("handle response lost after dispatch"))
+            };
+            *responses.lock().unwrap() = [
+                failure,
+                Ok(handle_proto::InvocationHandleResponse {
+                    result: Some(Reply::Success(Default::default())),
+                }),
+            ]
+            .into();
+            let request = handle_proto::InvocationHandleRequest {
+                agent_id: Some(AgentId::from_parts(7, 1).into()),
+                environment_id: Some(EnvironmentId::new().into()),
+                invocation_id: Some(Uuid::new_v4().into()),
+                caller: None,
+                auth_ctx: Some(AuthCtx::System.into()),
+                operation: operation as i32,
+            };
+            let error = proxy.invocation_handle(request.clone()).await.unwrap_err();
+            if routing_error {
+                assert_eq!(
+                    error,
+                    WorkerProxyError::InternalError(WorkerExecutorError::ShardingNotReady)
+                );
+            } else {
+                assert_eq!(
+                    error,
+                    WorkerProxyError::from(Status::unavailable(
+                        "handle response lost after dispatch"
+                    ))
+                );
+            }
+            assert_eq!(*requests.lock().unwrap(), vec![request]);
+        }
+        let _ = shutdown.send(());
+        server.await.unwrap();
+    }
+
+    #[test]
+    #[test_r::timeout("20s")]
+    async fn invocation_handle_does_not_replay_target_routing_failure() {
+        assert_handle_failure_is_not_replayed(true).await;
+    }
+
+    #[test]
+    #[test_r::timeout("20s")]
+    async fn invocation_handle_does_not_replay_ambiguous_transport_failure() {
+        assert_handle_failure_is_not_replayed(false).await;
+    }
+
+    #[test]
+    #[test_r::timeout("20s")]
+    async fn remote_create_preserves_the_key_fingerprint_and_typed_errors() {
+        use golem_api_grpc::proto::golem::common::ErrorBody;
+        use golem_api_grpc::proto::golem::worker::v1::LaunchNewWorkerSuccessResponse;
+
+        let service = FlakyWorkerService::default();
+        let requests = service.created_workers.clone();
+        let caller = AgentId::from_parts(7, 1);
+        let target = creating_target(OwnedAgentId::new(EnvironmentId::new(), &caller));
+        let fingerprint = AgentFingerprint::new();
+        let creation_error =
+            WorkerExecutorError::worker_creation_failed(caller, "constructor failed");
+        service.create_responses.lock().unwrap().extend([
+            Err(Status::unavailable("creation response lost")),
+            Ok(LaunchNewWorkerResponse {
+                result: Some(launch_new_worker_response::Result::Success(
+                    LaunchNewWorkerSuccessResponse {
+                        instance_id: Some(fingerprint.0.into()),
+                        ..Default::default()
+                    },
+                )),
+            }),
+            Ok(LaunchNewWorkerResponse {
+                result: Some(launch_new_worker_response::Result::Error(AgentError {
+                    error: Some(agent_error::Error::AlreadyExists(ErrorBody {
+                        error: "creation conflict".to_string(),
+                        code: String::new(),
+                    })),
+                })),
+            }),
+            Ok(LaunchNewWorkerResponse {
+                result: Some(launch_new_worker_response::Result::Error(AgentError {
+                    error: Some(agent_error::Error::InternalError(creation_error.into())),
+                })),
+            }),
+            Ok(LaunchNewWorkerResponse {
+                result: Some(launch_new_worker_response::Result::Success(
+                    LaunchNewWorkerSuccessResponse::default(),
+                )),
+            }),
+            Ok(LaunchNewWorkerResponse { result: None }),
+        ]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (shutdown, stopped) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(
+                    WorkerServiceServer::new(service)
+                        .accept_compressed(CompressionEncoding::Gzip)
+                        .send_compressed(CompressionEncoding::Gzip),
+                )
+                .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async {
+                    let _ = stopped.await;
+                })
+                .await
+                .unwrap();
+        });
+        let mut config = WorkerServiceGrpcConfig {
+            host: "127.0.0.1".to_string(),
+            port,
+            ..Default::default()
+        };
+        config.client_config.retries_on_unavailable.max_attempts = 2;
+        config.client_config.retries_on_unavailable.min_delay = std::time::Duration::from_millis(1);
+        config.client_config.retries_on_unavailable.max_delay = std::time::Duration::from_millis(1);
+        let proxy = RemoteWorkerProxy::new(&config);
+        let key = IdempotencyKey::fresh();
+        for case in 0..5 {
+            let result = proxy
+                .create(
+                    &target,
+                    false,
+                    &caller,
+                    HashMap::new(),
+                    InvocationContextStack::fresh(),
+                    vec![],
+                    Caller::anonymous(),
+                    &AuthCtx::System,
+                    Some(key.clone()),
+                )
+                .await;
+            match case {
+                0 => assert_eq!(result.unwrap(), fingerprint),
+                1 => assert!(
+                    matches!(result, Err(WorkerProxyError::AlreadyExists(details))
+                    if details == "creation conflict")
+                ),
+                2 => assert!(matches!(result, Err(WorkerProxyError::InternalError(
+                    WorkerExecutorError::AgentCreationFailed { agent_id, details }
+                )) if agent_id == caller && details == "constructor failed")),
+                _ => assert!(matches!(result, Err(WorkerProxyError::InternalError(_)))),
+            }
+        }
+        let requests = requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 6);
+        for request in &requests {
+            assert_eq!(request.method_name, None);
+            assert_eq!(request.idempotency_key, Some(key.clone().into()));
+            assert!(request.ignore_already_existing);
+        }
+        assert_eq!(requests[0], requests[1]);
+        let _ = shutdown.send(());
+        server.await.unwrap();
     }
 
     #[test]
@@ -1514,22 +1952,20 @@ mod tests {
         config.client_config.retries_on_unavailable.min_delay = std::time::Duration::from_millis(1);
         config.client_config.retries_on_unavailable.max_delay = std::time::Duration::from_millis(1);
         let proxy = RemoteWorkerProxy::new(&config);
-        let caller = AgentId {
-            component_id: ComponentId::new(),
-            agent_id: "caller".to_string(),
-        };
-        let target = OwnedAgentId::new(EnvironmentId::new(), &caller);
+        let caller = AgentId::from_parts(7, 2);
+        let target = creating_target(OwnedAgentId::new(EnvironmentId::new(), &caller));
         let key = IdempotencyKey::fresh();
         assert_eq!(
             proxy
                 .prepare(
                     &target,
                     "transform",
+                    None,
                     &caller,
                     HashMap::new(),
                     InvocationContextStack::fresh(),
                     vec![],
-                    Principal::anonymous(),
+                    Caller::anonymous(),
                     &AuthCtx::System,
                     Some(key.clone()),
                     InvocationFreshnessDisposition::KnownFresh,
@@ -1594,7 +2030,7 @@ mod tests {
             format_version: DURABLE_STREAM_FORMAT_VERSION,
             stream_id: StreamId(uuid::Uuid::new_v4()),
             producer_environment_id: identity.environment_id,
-            producer: identity.agent_id.clone(),
+            producer: identity.agent_id,
             expected_producer_fingerprint: identity.fingerprint,
             producer_generation: OplogIndex::NONE,
             source_invocation: identity.invocation.clone(),
@@ -1688,10 +2124,7 @@ mod tests {
                     actual.payload,
                     golem_common::serialization::serialize(&request).unwrap()
                 );
-                assert_eq!(
-                    actual.producer_agent_id,
-                    Some(identity.agent_id.clone().into())
-                );
+                assert_eq!(actual.producer_agent_id, Some(identity.agent_id.into()));
                 assert_eq!(
                     actual.consumer_agent_id.is_some(),
                     matches!(request, DurableStreamReadRequest::AttachedConsumer(_))
@@ -1754,7 +2187,7 @@ mod tests {
                 format_version: DURABLE_STREAM_FORMAT_VERSION,
                 stream_id,
                 producer_environment_id: identity.environment_id,
-                producer: identity.agent_id.clone(),
+                producer: identity.agent_id,
                 expected_producer_fingerprint: identity.fingerprint,
                 producer_generation: OplogIndex::NONE,
                 source_invocation: identity.invocation.clone(),
@@ -1849,11 +2282,8 @@ mod tests {
         let recorded = std::mem::take(&mut *requests.lock().unwrap());
         assert_eq!(recorded.len(), 4);
         for actual in &recorded {
-            assert_eq!(
-                actual.producer_agent_id,
-                Some(identity.agent_id.clone().into())
-            );
-            assert_eq!(actual.consumer_agent_id, Some(key.consumer.clone().into()));
+            assert_eq!(actual.producer_agent_id, Some(identity.agent_id.into()));
+            assert_eq!(actual.consumer_agent_id, Some(key.consumer.into()));
             assert_eq!(actual.payload, recorded[0].payload);
         }
         assert!(responses.lock().unwrap().is_empty());
@@ -1886,9 +2316,12 @@ mod tests {
             control
                 .cancel_stream(
                     key.clone(),
-                    StreamCancelRole::OutputConsumer,
-                    StreamCancelReason::Cancelled,
-                    None,
+                    StreamCancellationRequest {
+                        direction: SessionStreamRole::Output,
+                        side: StreamEndpointSide::Consumer,
+                        authored_by: StreamTerminalAuthor::Guest,
+                        terminal: StreamTerminal::ConsumerCancelled { details: None },
+                    },
                 )
                 .await,
             Err(StreamStoreError::Oplog(_))
@@ -1901,9 +2334,12 @@ mod tests {
             control
                 .cancel_stream(
                     key.clone(),
-                    StreamCancelRole::OutputConsumer,
-                    StreamCancelReason::Cancelled,
-                    None,
+                    StreamCancellationRequest {
+                        direction: SessionStreamRole::Output,
+                        side: StreamEndpointSide::Consumer,
+                        authored_by: StreamTerminalAuthor::Guest,
+                        terminal: StreamTerminal::ConsumerCancelled { details: None },
+                    },
                 )
                 .await
                 .unwrap()
@@ -1938,26 +2374,25 @@ mod tests {
             port,
             ..Default::default()
         });
-        let agent_id = AgentId {
-            component_id: ComponentId::new(),
-            agent_id: "retry-freshness".to_string(),
-        };
+        let agent_id = AgentId::from_parts(7, 3);
+        let environment_id = EnvironmentId::new();
 
         proxy
             .invoke_agent(
-                &agent_id,
+                &ResolvedTarget::existing(OwnedAgentId::new(environment_id, &agent_id)),
                 "run".to_string(),
                 SchemaValue::Tuple { elements: vec![] },
                 AgentInvocationMode::Await,
                 None,
                 None,
                 InvocationFreshnessDisposition::KnownFresh,
-                agent_id.clone(),
+                None,
+                agent_id,
                 HashMap::new(),
                 InvocationContextStack::fresh(),
                 vec![],
-                Principal::anonymous(),
-                EnvironmentId::new(),
+                Caller::anonymous(),
+                environment_id,
                 &AuthCtx::System,
                 Some(ScopeCard {
                     scope_card_id: CardId::new(),
@@ -1968,6 +2403,7 @@ mod tests {
                     upper_negative: Vec::new(),
                     expires_at: None,
                 }),
+                false,
             )
             .await
             .unwrap();
@@ -1984,6 +2420,77 @@ mod tests {
         let scope_card_payloads = scope_card_payloads.lock().unwrap();
         assert_eq!(scope_card_payloads.len(), 2);
         assert_eq!(scope_card_payloads[0], scope_card_payloads[1]);
+    }
+
+    #[test]
+    async fn remote_rpc_sends_the_expected_callee_fingerprint_on_every_attempt() {
+        let service = FlakyWorkerService::default();
+        let expected_callee_fingerprints = service.expected_callee_fingerprints.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(
+                    WorkerServiceServer::new(service)
+                        .accept_compressed(CompressionEncoding::Gzip)
+                        .send_compressed(CompressionEncoding::Gzip),
+                )
+                .serve_with_incoming(TcpListenerStream::new(listener))
+                .await
+                .unwrap();
+        });
+
+        let proxy = Arc::new(RemoteWorkerProxy::new(&WorkerServiceGrpcConfig {
+            host: "127.0.0.1".to_string(),
+            port,
+            ..Default::default()
+        }));
+        let rpc = RemoteInvocationRpc::new(proxy, Arc::new(ShardServiceDefault::new()));
+        let callee = AgentId::from_parts(7, 4);
+        let caller = AgentId::from_parts(7, 5);
+        let fingerprint = AgentFingerprint(uuid::Uuid::new_v4());
+
+        // The first attempt fails as unavailable, so the fire-and-forget call is sent twice.
+        rpc.invoke(
+            ResolvedTarget::existing(OwnedAgentId::new(EnvironmentId::new(), &callee)),
+            Some(IdempotencyKey::fresh()),
+            InvocationFreshnessDisposition::MayExist,
+            Some(fingerprint),
+            "run".to_string(),
+            SchemaValue::Tuple { elements: vec![] },
+            AccountId::new(),
+            &caller,
+            &[],
+            InvocationContextStack::fresh(),
+            &golem_common::model::caller::Caller::anonymous(),
+            vec![],
+            &AuthCtx::System,
+        )
+        .await
+        .unwrap();
+        rpc.invoke_and_await(
+            ResolvedTarget::existing(OwnedAgentId::new(EnvironmentId::new(), &callee)),
+            Some(IdempotencyKey::fresh()),
+            InvocationFreshnessDisposition::MayExist,
+            Some(fingerprint),
+            "run".to_string(),
+            SchemaValue::Tuple { elements: vec![] },
+            AccountId::new(),
+            &caller,
+            &[],
+            InvocationContextStack::fresh(),
+            &golem_common::model::caller::Caller::anonymous(),
+            vec![],
+            &AuthCtx::System,
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            *expected_callee_fingerprints.lock().unwrap(),
+            vec![Some(fingerprint.0.into()); 3]
+        );
     }
 
     #[test]
@@ -2050,14 +2557,8 @@ mod tests {
             ..Default::default()
         }));
         let rpc = RemoteInvocationRpc::new(proxy, Arc::new(ShardServiceDefault::new()));
-        let callee = AgentId {
-            component_id: ComponentId::new(),
-            agent_id: "remote-callee".to_string(),
-        };
-        let caller = AgentId {
-            component_id: ComponentId::new(),
-            agent_id: "local-caller".to_string(),
-        };
+        let callee = AgentId::from_parts(7, 6);
+        let caller = AgentId::from_parts(7, 7);
         let caller_environment = EnvironmentId::new();
         let caller_fingerprint = AgentFingerprint::new();
         let input = ProtoSchemaValue {
@@ -2071,14 +2572,14 @@ mod tests {
                 format_version: 1,
                 stream_id: Some(uuid::Uuid::new_v4().into()),
                 producer_environment_id: Some(caller_environment.into()),
-                producer: Some(caller.clone().into()),
+                producer: Some(caller.into()),
                 expected_producer_fingerprint: Some(caller_fingerprint.0.into()),
                 producer_generation: 0,
                 source_invocation: Some(StreamInvocationIdentity {
                     callee_environment_id: Some(caller_environment.into()),
-                    callee: Some(caller.clone().into()),
+                    callee: Some(caller.into()),
                     callee_fingerprint: Some(caller_fingerprint.0.into()),
-                    idempotency_key: Some(IdempotencyKey::fresh().into()),
+                    idempotency_key: Some(InvocationId(Uuid::new_v4()).into()),
                 }),
                 component_revision: Some(0),
                 element_schema_fingerprint: vec![5; 32],
@@ -2090,27 +2591,27 @@ mod tests {
 
         let origin = StreamInvocationIdentity {
             callee_environment_id: Some(caller_environment.into()),
-            callee: Some(caller.clone().into()),
+            callee: Some(caller.into()),
             callee_fingerprint: Some(caller_fingerprint.0.into()),
-            idempotency_key: Some(IdempotencyKey::new("origin-invocation".into()).into()),
+            idempotency_key: Some(InvocationId(Uuid::from_u128(1)).into()),
         };
         let (accepted_sender, accepted_receiver) = tokio::sync::oneshot::channel();
         let result = rpc
             .invoke_and_await_streaming(
-                AgentTarget::Current(callee.clone()),
-                EnvironmentId::new(),
+                ResolvedTarget::existing(OwnedAgentId::new(EnvironmentId::new(), &callee)),
                 IdempotencyKey::fresh(),
                 "streaming-method".to_string(),
                 input,
                 vec![input_mapping],
                 AgentFingerprint::new(),
                 uuid::Uuid::new_v4(),
-                origin.clone(),
+                origin,
                 accepted_sender,
                 AccountId::new(),
                 &caller,
                 &[],
                 InvocationContextStack::fresh(),
+                &golem_common::model::caller::Caller::anonymous(),
                 Vec::new(),
                 &AuthCtx::System,
                 None,
@@ -2138,8 +2639,11 @@ mod tests {
         };
         assert_eq!(first_start, replayed_start);
         assert_eq!(first_start.origin_invocation, Some(origin));
-        assert_eq!(accepted.agent_id, first_start.agent_id);
-        assert_eq!(accepted.idempotency_key, first_start.idempotency_key);
+        assert_eq!(accepted.agent_id, start_agent_id(first_start));
+        assert_eq!(
+            accepted.idempotency_key,
+            Some(accepted_invocation_id().into())
+        );
         assert_eq!(accepted.environment_id, first_start.environment_id);
         assert_eq!(
             accepted.callee_fingerprint,
@@ -2168,8 +2672,8 @@ mod tests {
         let Some(invocation_request::Request::ResumeAttach(resume)) = &requests[2].request else {
             panic!("third request was not ResumeAttach");
         };
-        assert_eq!(resume.idempotency_key, first_start.idempotency_key);
-        assert_eq!(resume.agent_id, first_start.agent_id);
+        assert_eq!(resume.idempotency_key, accepted.idempotency_key);
+        assert_eq!(resume.agent_id, start_agent_id(first_start));
         assert_eq!(resume.environment_id, first_start.environment_id);
         assert_eq!(
             resume.expected_callee_fingerprint,

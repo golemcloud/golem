@@ -25,10 +25,11 @@ use axum::Router;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::routing::post;
-use chrono::{DateTime, Utc};
+
+use golem_common::model::InterruptKind;
 use golem_common::model::account::{AccountEmail, AccountId};
+use golem_common::model::agent::AgentTypeName;
 use golem_common::model::agent::extraction::extract_component_metadata;
-use golem_common::model::agent::{AgentTypeName, GolemUserPrincipal, Principal};
 use golem_common::model::agent_secret::{
     AgentSecretId, AgentSecretRevision, CanonicalAgentSecretPath,
 };
@@ -55,8 +56,8 @@ use golem_common::model::{
 };
 use golem_common::schema::{SchemaValue, TypedSchemaValue};
 use golem_common::serialization::deserialize;
-use golem_common::{agent_id, data_value};
-use golem_service_base::error::worker_executor::{InterruptKind, WorkerExecutorError};
+use golem_common::{agent_key, data_value};
+use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::agent_secret::AgentSecret;
 use golem_test_framework::dsl::TestDsl;
 use golem_worker_executor::services::card::{CardService, CardState, RuntimeCardCreation};
@@ -64,6 +65,7 @@ use golem_worker_executor::storage::scheduler::{
     ClaimedScheduledAction, SchedulerStorage, SchedulerStorageError,
 };
 use golem_worker_executor_test_utils::agent_deployments_service::TestEnvironmentStateService;
+use golem_worker_executor_test_utils::callers;
 use golem_worker_executor_test_utils::{
     LastUniqueId, PrecompiledComponent, TestCardService, TestContext, TestExecutorOverrides,
     TestWorkerExecutor, WorkerExecutorTestDependencies, start_with_overrides,
@@ -184,7 +186,7 @@ async fn record_effect(
 struct PermissionFixture {
     executor: TestWorkerExecutor,
     owner_component: ComponentDto,
-    owner_id: golem_common::model::AgentId,
+    owner_id: golem_common::model::OwnedAgentId,
     environment_id: EnvironmentId,
     account_id: AccountId,
     fingerprint: golem_common::model::AgentFingerprint,
@@ -230,6 +232,8 @@ async fn permission_fixture_with_overrides(
     let (effect_port, effect_server, effects) = start_effect_server().await?;
     environment.set_agent_secret(AgentSecret {
         id: AgentSecretId::new(),
+        owner: golem_common::model::agent_secret::AgentSecretOwner::Environment,
+        destinations: vec![],
         environment_id: context.default_environment_id,
         path: CanonicalAgentSecretPath(vec!["contextSecret".to_string()]),
         revision: AgentSecretRevision::INITIAL,
@@ -319,7 +323,7 @@ async fn permission_fixture_with_overrides(
         owner_component.revision,
         Some(deployment),
     );
-    let owner_agent = agent_id!("ToolRuntimeBypassOwner", "permission-owner");
+    let owner_agent = agent_key!("ToolRuntimeBypassOwner", "permission-owner");
     let owner_id = executor
         .start_agent_with(
             &owner_component.id,
@@ -404,7 +408,7 @@ fn tool_card(grants: Vec<PolymorphicPermissionPattern>) -> StoredCard {
         lower_negative: Vec::new(),
         upper_positive: Vec::new(),
         upper_negative: Vec::new(),
-        created_at: chrono::Utc::now(),
+        created_at: jiff::Timestamp::now(),
         expires_at: None,
         system_card: false,
     })
@@ -415,7 +419,7 @@ async fn install_card(fixture: &PermissionFixture, card: StoredCard) -> anyhow::
     fixture.cards.register(card.clone());
     fixture
         .executor
-        .queue_card_install(&fixture.owner_id, card)
+        .queue_card_install(&fixture.owner_id.agent_id, card)
         .await
 }
 
@@ -424,7 +428,7 @@ async fn revoke_card(fixture: &PermissionFixture, card_id: CardId) -> anyhow::Re
     fixture.cards.revoke(card_id);
     fixture
         .executor
-        .queue_card_revocation(&fixture.owner_id, card_id)
+        .queue_card_revocation(&fixture.owner_id.agent_id, card_id)
         .await
 }
 
@@ -478,7 +482,7 @@ async fn probe(
         .executor
         .invoke_external_tool_in_environment(
             fixture.environment_id,
-            &fixture.owner_id,
+            &fixture.owner_id.agent_id,
             fixture.fingerprint,
             key.clone(),
             ToolName::try_from(PERMISSION_PROBE).unwrap(),
@@ -490,9 +494,7 @@ async fn probe(
                 },
             ),
             InvocationContextStack::fresh(),
-            Principal::GolemUser(GolemUserPrincipal {
-                account_id: fixture.account_id,
-            }),
+            callers::account(fixture.account_id),
             scope,
         )
         .await?;
@@ -971,8 +973,10 @@ async fn revocation_between_underlying_calls(
     fixture
         .executor
         .complete_promise(
+            &fixture.owner_id.environment_id,
             &PromiseId {
-                agent_id: fixture.owner_id.clone(),
+                agent_id: fixture.owner_id.agent_id,
+                fingerprint: fixture.fingerprint,
                 oplog_idx: OplogIndex::from_u64(checkpoint.parse()?),
             },
             Vec::new(),
@@ -1196,8 +1200,10 @@ async fn crash_during_an_admitted_call_repairs_it_and_denies_later_descendants(
     fixture
         .executor
         .complete_promise(
+            &fixture.owner_id.environment_id,
             &PromiseId {
-                agent_id: fixture.owner_id.clone(),
+                agent_id: fixture.owner_id.agent_id,
+                fingerprint: fixture.fingerprint,
                 oplog_idx: OplogIndex::from_u64(checkpoint.parse()?),
             },
             Vec::new(),
@@ -1249,7 +1255,7 @@ async fn crash_during_an_admitted_call_repairs_it_and_denies_later_descendants(
     Ok(())
 }
 
-type WakeInsert = (ScheduleId, DateTime<Utc>, ShardId, ScheduledAction);
+type WakeInsert = (ScheduleId, jiff::Timestamp, ShardId, ScheduledAction);
 
 /// Pauses the first invocation wake after the pending invocation commit, then loses that put.
 /// Subsequent puts use the real storage so a retry must repair the missing registration.
@@ -1264,10 +1270,20 @@ struct LostInvocationWake {
 
 #[async_trait]
 impl SchedulerStorage for LostInvocationWake {
+    async fn reschedule(
+        &self,
+        id: &ScheduleId,
+        owner: uuid::Uuid,
+        due: jiff::Timestamp,
+        now: jiff::Timestamp,
+    ) -> Result<bool, SchedulerStorageError> {
+        self.inner.reschedule(id, owner, due, now).await
+    }
+
     async fn insert(
         &self,
         id: ScheduleId,
-        due: DateTime<Utc>,
+        due: jiff::Timestamp,
         shard: ShardId,
         action: &[u8],
     ) -> Result<(), SchedulerStorageError> {
@@ -1290,9 +1306,23 @@ impl SchedulerStorage for LostInvocationWake {
         self.inner.cancel(id).await
     }
 
+    async fn get_action(&self, id: &ScheduleId) -> Result<Option<Vec<u8>>, SchedulerStorageError> {
+        self.inner.get_action(id).await
+    }
+
+    async fn replace_action(
+        &self,
+        id: &ScheduleId,
+        expected: &[u8],
+        action: &[u8],
+        due: jiff::Timestamp,
+    ) -> Result<bool, SchedulerStorageError> {
+        self.inner.replace_action(id, expected, action, due).await
+    }
+
     async fn claim_due(
         &self,
-        now: DateTime<Utc>,
+        now: jiff::Timestamp,
         assignment: &ShardAssignment,
         limit: u32,
         ttl: Duration,
@@ -1302,7 +1332,7 @@ impl SchedulerStorage for LostInvocationWake {
 
     async fn count_due(
         &self,
-        now: DateTime<Utc>,
+        now: jiff::Timestamp,
         assignment: &ShardAssignment,
     ) -> Result<u64, SchedulerStorageError> {
         self.inner.count_due(now, assignment).await
@@ -1312,13 +1342,19 @@ impl SchedulerStorage for LostInvocationWake {
         &self,
         id: &ScheduleId,
         owner: Uuid,
-        until: DateTime<Utc>,
+        until: jiff::Timestamp,
+        now: jiff::Timestamp,
     ) -> Result<bool, SchedulerStorageError> {
-        self.inner.extend_lease(id, owner, until).await
+        self.inner.extend_lease(id, owner, until, now).await
     }
 
-    async fn ack(&self, id: &ScheduleId, owner: Uuid) -> Result<bool, SchedulerStorageError> {
-        self.inner.ack(id, owner).await
+    async fn ack(
+        &self,
+        id: &ScheduleId,
+        owner: Uuid,
+        now: jiff::Timestamp,
+    ) -> Result<bool, SchedulerStorageError> {
+        self.inner.ack(id, owner, now).await
     }
 }
 
@@ -1371,11 +1407,12 @@ async fn existing_owner_schedule_retry_repairs_lost_wake_with_original_pending_i
     fixture
         .executor
         .interrupt_loaded_worker(
-            &fixture.owner_id,
+            &fixture.owner_id.agent_id,
             InterruptKind::Suspend(golem_common::model::Timestamp::now_utc()),
         )
         .await?;
-    let owned = golem_common::model::OwnedAgentId::new(fixture.environment_id, &fixture.owner_id);
+    let owned =
+        golem_common::model::OwnedAgentId::new(fixture.environment_id, &fixture.owner_id.agent_id);
     tokio::time::timeout(Duration::from_secs(30), async {
         while fixture.executor.worker_is_loaded(&owned).await {
             tokio::task::yield_now().await;
@@ -1393,10 +1430,22 @@ async fn existing_owner_schedule_retry_repairs_lost_wake_with_original_pending_i
     );
 
     let key = IdempotencyKey::fresh();
-    let due = DateTime::from_timestamp_millis(Utc::now().timestamp_millis()).unwrap()
-        + chrono::Duration::hours(24);
+    let request_key = golem_common::model::InvocationRequestKey::external(
+        fixture.executor.idempotency_scope(),
+        Some(&key),
+    );
+    let stored_key = fixture
+        .executor
+        .finalized_invocation_key(
+            &fixture.owner_id.agent_id,
+            &request_key,
+            &format!("tool:{PERMISSION_PROBE}/read"),
+        )
+        .await?;
+    let due = jiff::Timestamp::from_millisecond(jiff::Timestamp::now().as_millisecond()).unwrap()
+        + jiff::SignedDuration::from_hours(24);
     let request =
-        |command: &str, path: &str, at: DateTime<Utc>| -> anyhow::Result<InvocationStart> {
+        |command: &str, path: &str, at: jiff::Timestamp| -> anyhow::Result<InvocationStart> {
             let command_path = vec![command.to_string()];
             let index = fixture.probe.command_index_by_path(&command_path).unwrap();
             let input = TypedSchemaValue::new(
@@ -1406,20 +1455,15 @@ async fn existing_owner_schedule_retry_repairs_lost_wake_with_original_pending_i
                 },
             );
             Ok(InvocationStart {
-                agent_id: Some(fixture.owner_id.clone().into()),
+                target: Some(crate::agent::id_target(&fixture.owner_id)),
                 idempotency_key: Some(key.clone().into()),
                 mode: AgentInvocationMode::Schedule as i32,
                 schedule_at: Some(prost_types::Timestamp {
-                    seconds: at.timestamp(),
-                    nanos: at.timestamp_subsec_nanos() as i32,
+                    seconds: at.as_second(),
+                    nanos: at.subsec_nanosecond() as u32 as i32,
                 }),
                 auth_ctx: Some(fixture.executor.auth_ctx().into()),
-                principal: Some(
-                    Principal::GolemUser(GolemUserPrincipal {
-                        account_id: fixture.account_id,
-                    })
-                    .into(),
-                ),
+                caller: Some(callers::account(fixture.account_id).into()),
                 environment_id: Some(fixture.environment_id.into()),
                 component_owner_account_id: Some(fixture.account_id.into()),
                 expected_callee_fingerprint: Some(fixture.fingerprint.0.into()),
@@ -1430,11 +1474,12 @@ async fn existing_owner_schedule_retry_repairs_lost_wake_with_original_pending_i
                     fresh_owner: false,
                     ..Default::default()
                 }),
+                request_key: Some(request_key.clone().into()),
                 ..Default::default()
             })
         };
     let first_request = request("read", "/public", due)?;
-    let retry_request = request("delete", "/other", due + chrono::Duration::hours(1))?;
+    let retry_request = request("read", "/public", due + jiff::SignedDuration::from_hours(1))?;
     let first = tokio::spawn({
         let fixture = fixture.clone();
         async move { fixture.executor.invoke_agent_session(first_request).await }
@@ -1443,7 +1488,7 @@ async fn existing_owner_schedule_retry_repairs_lost_wake_with_original_pending_i
     let before = owner_oplog(&fixture).await?;
     let pending = before.iter().filter_map(|entry| match &entry.entry {
         PublicOplogEntry::PendingAgentInvocation(params)
-            if matches!(&params.invocation, PublicAgentInvocation::ExternalTool(tool) if tool.idempotency_key == key) => Some(params),
+            if matches!(&params.invocation, PublicAgentInvocation::ExternalTool(tool) if tool.invocation_id == stored_key) => Some(params),
         _ => None,
     }).collect::<Vec<_>>();
     assert_eq!(
@@ -1453,7 +1498,7 @@ async fn existing_owner_schedule_retry_repairs_lost_wake_with_original_pending_i
     );
     assert_eq!(
         pending[0].not_before.unwrap().to_millis(),
-        due.timestamp_millis() as u64
+        due.as_millisecond() as u64
     );
     let PublicAgentInvocation::ExternalTool(original) = &pending[0].invocation else {
         unreachable!()
@@ -1477,6 +1522,28 @@ async fn existing_owner_schedule_retry_repairs_lost_wake_with_original_pending_i
         missing.iter().all(|wake| wake.schedule_id != id),
         "the first wake registration was lost"
     );
+
+    // Retries without a schedule time take the existing-result path; a changed request must
+    // still be compared with the accepted one there, also without a deployment revision pin.
+    let mut changed_input = request("read", "/other", due)?;
+    changed_input.schedule_at = None;
+    let mut changed_principal = request("read", "/public", due)?;
+    changed_principal.schedule_at = None;
+    changed_principal.caller = Some(callers::account(AccountId::new()).into());
+    for (name, conflicting) in [
+        ("changed input", changed_input),
+        ("changed caller", changed_principal),
+    ] {
+        let conflict = fixture
+            .executor
+            .invoke_agent_session(conflicting)
+            .await
+            .expect_err(name);
+        assert!(
+            conflict.to_string().contains("IdempotencyConflict"),
+            "{name}: {conflict}"
+        );
+    }
 
     fixture.executor.invoke_agent_session(retry_request).await?;
     assert_eq!(
@@ -1511,9 +1578,12 @@ async fn existing_owner_schedule_retry_repairs_lost_wake_with_original_pending_i
         panic!("the repaired wake must wake the original owner's pending invocation");
     };
     assert_eq!(*target_worker_fingerprint, fixture.fingerprint);
-    assert_eq!(owned_agent_id.agent_id, fixture.owner_id);
-    assert_eq!(idempotency_key, &key);
-    assert_eq!(id, ScheduleId::for_invocation(fixture.fingerprint, &key));
+    assert_eq!(owned_agent_id.agent_id, fixture.owner_id.agent_id);
+    assert_eq!(idempotency_key, &stored_key);
+    assert_eq!(
+        id,
+        ScheduleId::for_invocation(fixture.fingerprint, &stored_key)
+    );
     let after = owner_oplog(&fixture).await?;
     assert_eq!(
         after.iter().map(comparable).collect::<Vec<_>>(),
@@ -1549,8 +1619,13 @@ async fn invoke_owner_method_with_scope(
     let result = fixture
         .executor
         .invoke_agent_session(InvocationStart {
-            agent_id: Some(fixture.owner_id.clone().into()),
+            requires_own_record: false,
+            target: Some(crate::agent::id_target(&fixture.owner_id)),
+            constructor: None,
+            component_id: Some(fixture.owner_component.id.into()),
             method_name: Some(method.to_string()),
+            allow_streams: false,
+            captured_method_input: None,
             input: Some(input.try_into().map_err(anyhow::Error::msg)?),
             mode: AgentInvocationMode::Await as i32,
             schedule_at: None,
@@ -1559,7 +1634,7 @@ async fn invoke_owner_method_with_scope(
             environment_id: Some(fixture.owner_component.environment_id.into()),
             auth_ctx: Some(fixture.executor.auth_ctx().into()),
             context: None,
-            principal: None,
+            caller: Some(callers::anonymous().into()),
             freshness_disposition: InvocationFreshnessDisposition::MayExist as i32,
             config: Vec::new(),
             attempt_id: None,
@@ -1568,6 +1643,9 @@ async fn invoke_owner_method_with_scope(
             scope_card: Some(scope.try_into().map_err(anyhow::Error::msg)?),
             origin_invocation: None,
             external_tool: None,
+            request_key: Some(
+                golem_common::model::InvocationRequestKey::external(None, None).into(),
+            ),
         })
         .await?;
     let Some(invocation_session_result::Result::MethodResult(value)) = result.result else {
@@ -1625,8 +1703,10 @@ async fn scope_revocation_consumed_by_middleware_gives_ambient_and_underlying_th
     fixture
         .executor
         .complete_promise(
+            &fixture.owner_id.environment_id,
             &PromiseId {
-                agent_id: fixture.owner_id.clone(),
+                agent_id: fixture.owner_id.agent_id,
+                fingerprint: fixture.fingerprint,
                 oplog_idx: OplogIndex::from_u64(checkpoint.parse()?),
             },
             Vec::new(),

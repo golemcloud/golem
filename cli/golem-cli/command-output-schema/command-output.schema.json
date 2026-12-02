@@ -55,7 +55,19 @@
       "$ref": "#/definitions/agent-type.list"
     },
     {
-      "$ref": "#/definitions/agent.cancel-invocation"
+      "$ref": "#/definitions/invocation.cancel"
+    },
+    {
+      "$ref": "#/definitions/invocation.get"
+    },
+    {
+      "$ref": "#/definitions/invocation.get-matches"
+    },
+    {
+      "$ref": "#/definitions/invocation.list"
+    },
+    {
+      "$ref": "#/definitions/agent.create"
     },
     {
       "$ref": "#/definitions/agent.delete"
@@ -85,10 +97,22 @@
       "$ref": "#/definitions/agent.list"
     },
     {
-      "$ref": "#/definitions/agent.new"
+      "$ref": "#/definitions/agent.oplog"
     },
     {
-      "$ref": "#/definitions/agent.oplog"
+      "$ref": "#/definitions/agent.oplog-export"
+    },
+    {
+      "$ref": "#/definitions/agent.oplog-export-header"
+    },
+    {
+      "$ref": "#/definitions/agent.oplog-export-entry"
+    },
+    {
+      "$ref": "#/definitions/agent.oplog-export-coverage"
+    },
+    {
+      "$ref": "#/definitions/agent.oplog-page"
     },
     {
       "$ref": "#/definitions/agent.plugin-toggle"
@@ -110,6 +134,9 @@
     },
     {
       "$ref": "#/definitions/agent.update"
+    },
+    {
+      "$ref": "#/definitions/agent.upsert"
     },
     {
       "$ref": "#/definitions/api-token.delete"
@@ -196,6 +223,9 @@
       "$ref": "#/definitions/component.manifest-trace"
     },
     {
+      "$ref": "#/definitions/package.digest"
+    },
+    {
       "$ref": "#/definitions/deploy.deployment"
     },
     {
@@ -251,6 +281,9 @@
     },
     {
       "$ref": "#/definitions/tool.invoke-session"
+    },
+    {
+      "$ref": "#/definitions/tool.invoke-help"
     },
     {
       "$ref": "#/definitions/deploy.environment-setup-plan"
@@ -1802,29 +1835,103 @@
       },
       "additionalProperties": false
     },
-    "agent.cancel-invocation": {
+    "invocation.cancel": {
       "type": "object",
-      "description": "Single structured output document emitted by `golem agent cancel-invocation`.",
+      "description": "The invocation after `golem invocation cancel`: its state is `cancelled` when the cancel took effect, or the state that kept it from being cancelled.",
       "x-golem-output-mode": "single",
-      "x-golem-command": "agent cancel-invocation",
+      "x-golem-command": "invocation cancel",
+      "required": ["$type", "invocationId", "agentId", "environmentId", "state", "kind", "operation", "acceptedAt", "changedAt"],
+      "properties": {
+        "$type": { "const": "invocation.cancel" },
+        "invocationId": { "type": "string" },
+        "agentId": { "$ref": "#/definitions/AgentId" },
+        "environmentId": { "type": "string" },
+        "state": { "$ref": "#/definitions/InvocationState" },
+        "kind": { "oneOf": [{ "$ref": "#/definitions/InvocationKind" }, { "type": "null" }] },
+        "operation": { "type": ["string", "null"] },
+        "acceptedAt": { "type": ["string", "null"] },
+        "changedAt": { "type": "string" }
+      },
+      "additionalProperties": false
+    },
+    "invocation.get": {
+      "type": "object",
+      "description": "An invocation and, once it is `completed` or `failed`, its result. Emitted by `golem invocation get`.",
+      "x-golem-output-mode": "single",
+      "x-golem-command": "invocation get",
+      "required": ["$type", "summary", "result"],
+      "properties": {
+        "$type": { "const": "invocation.get" },
+        "summary": { "$ref": "#/definitions/InvocationSummary" },
+        "result": { "oneOf": [{ "$ref": "#/definitions/InvocationOutcome" }, { "type": "null" }] }
+      },
+      "additionalProperties": false
+    },
+    "invocation.get-matches": {
+      "type": "object",
+      "description": "Every invocation that `--agent` and `--idempotency-key` select when the key was used for more than one operation of the agent. Each invocation names its operation in `summary.operation`. Emitted by `golem invocation get` instead of `invocation.get` when the key selects more than one invocation.",
+      "x-golem-output-mode": "single",
+      "x-golem-command": "invocation get",
+      "required": ["$type", "invocations"],
+      "properties": {
+        "$type": { "const": "invocation.get-matches" },
+        "invocations": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["summary", "result"],
+            "properties": {
+              "summary": { "$ref": "#/definitions/InvocationSummary" },
+              "result": { "oneOf": [{ "$ref": "#/definitions/InvocationOutcome" }, { "type": "null" }] }
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "invocation.list": {
+      "type": "object",
+      "description": "One page of the invocations of an agent, newest change first. `nextCursor` is present when more invocations may follow. Emitted by `golem invocation list`.",
+      "x-golem-output-mode": "single",
+      "x-golem-command": "invocation list",
+      "required": ["$type", "invocations", "nextCursor"],
+      "properties": {
+        "$type": { "const": "invocation.list" },
+        "invocations": { "type": "array", "items": { "$ref": "#/definitions/InvocationSummary" } },
+        "nextCursor": { "type": ["string", "null"] }
+      },
+      "additionalProperties": false
+    },
+    "agent.create": {
+      "type": "object",
+      "description": "Single structured output document emitted by `golem agent create`: the ID and fingerprint of the created agent.",
+      "x-golem-output-mode": "single",
+      "x-golem-command": "agent create",
       "required": [
         "$type",
-        "canceled",
+        "componentName",
+        "agentType",
         "agentId",
-        "idempotencyKey"
+        "agentFingerprint"
       ],
       "properties": {
         "$type": {
-          "const": "agent.cancel-invocation"
+          "const": "agent.create"
         },
-        "canceled": {
-          "type": "boolean"
+        "componentName": {
+          "type": "string"
+        },
+        "agentType": {
+          "type": "string"
         },
         "agentId": {
-          "type": "string"
+          "type": "string",
+          "format": "uuid"
         },
-        "idempotencyKey": {
-          "type": "string"
+        "agentFingerprint": {
+          "type": "string",
+          "format": "uuid"
         }
       },
       "additionalProperties": false
@@ -1847,7 +1954,8 @@
           "type": "boolean"
         },
         "agentId": {
-          "type": "string"
+          "type": "string",
+          "format": "uuid"
         }
       },
       "additionalProperties": false
@@ -1906,7 +2014,8 @@
           "type": "boolean"
         },
         "agentId": {
-          "type": "string"
+          "type": "string",
+          "format": "uuid"
         },
         "path": {
           "type": "string"
@@ -1984,7 +2093,8 @@
           "type": "boolean"
         },
         "agentId": {
-          "type": "string"
+          "type": "string",
+          "format": "uuid"
         }
       },
       "additionalProperties": false
@@ -2019,6 +2129,10 @@
         },
         "resultFormat": {
           "type": "string"
+        },
+        "backgroundFailure": {
+          "type": "string",
+          "description": "The failure of the agent during the background work of the invocation, after it recorded the result."
         }
       },
       "additionalProperties": false
@@ -2059,6 +2173,9 @@
         "error": {
           "type": "string"
         },
+        "stderr": {
+          "type": "string"
+        },
         "streamId": {
           "type": "integer",
           "minimum": 0
@@ -2088,7 +2205,7 @@
       "required": [
         "$type",
         "agents",
-        "cursors"
+        "cursor"
       ],
       "properties": {
         "$type": {
@@ -2100,41 +2217,16 @@
             "$ref": "#/definitions/AgentMetadataView"
           }
         },
-        "cursors": {
-          "type": "object",
-          "additionalProperties": {
-            "type": "string"
-          }
-        }
-      },
-      "additionalProperties": false
-    },
-    "agent.new": {
-      "type": "object",
-      "description": "Single structured output document emitted by `golem agent new`.",
-      "x-golem-output-mode": "single",
-      "x-golem-command": "agent new",
-      "required": [
-        "$type",
-        "componentName",
-        "agentId"
-      ],
-      "properties": {
-        "$type": {
-          "const": "agent.new"
-        },
-        "componentName": {
-          "type": "string"
-        },
-        "agentId": {
-          "type": "string"
+        "cursor": {
+          "description": "Opaque cursor of the next page, covering every listed agent type that has more results; null when every listed agent type was fully listed.",
+          "type": ["string", "null"]
         }
       },
       "additionalProperties": false
     },
     "agent.oplog": {
       "type": "object",
-      "description": "One document emitted per oplog entry by `golem agent oplog` in structured formats. Parse stdout as a sequence of documents, not as one array or object.",
+      "description": "One document emitted per oplog entry by `golem agent oplog` without `--obfuscate` in structured formats. Parse stdout as a sequence of documents, not as one array or object.",
       "x-golem-output-mode": "stream",
       "x-golem-command": "agent oplog",
       "required": [
@@ -2167,6 +2259,1062 @@
       },
       "additionalProperties": false
     },
+    "agent.oplog-export": {
+      "type": "object",
+      "description": "One complete bounded obfuscated oplog report, returned by the `agent_oplog_export` MCP tool: the header, every entry of the inclusive range `from` to `to` in index order, and the coverage of the whole range. Customer values are tokens; tokens are equal only inside one report. A call that cannot read the whole range within the scan budget of the server, or whose report is larger than the result limit, fails and returns no report.",
+      "x-golem-output-mode": "single",
+      "x-golem-mcp-tool": "agent_oplog_export",
+      "required": [
+        "$type",
+        "header",
+        "entries",
+        "coverage"
+      ],
+      "properties": {
+        "$type": {
+          "const": "agent.oplog-export"
+        },
+        "header": {
+          "$ref": "#/definitions/OplogExportReportHeader"
+        },
+        "entries": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/OplogExportReportEntry"
+          }
+        },
+        "coverage": {
+          "$ref": "#/definitions/OplogExportReportCoverage"
+        }
+      },
+      "additionalProperties": false
+    },
+    "agent.oplog-export-header": {
+      "type": "object",
+      "description": "The header of an obfuscated oplog export by `golem agent oplog --obfuscate` in structured formats: the keep flags, whether a query filtered the entries, and the root agent reference. One run writes one `agent.oplog-export-header` document first, one `agent.oplog-export-entry` document per entry in index order, and one `agent.oplog-export-coverage` document last. A sequence of documents without the coverage document is a failed export. Parse stdout as a sequence of documents, not as one array or object.",
+      "x-golem-output-mode": "multi-document",
+      "x-golem-command": "agent oplog",
+      "required": [
+        "$type",
+        "obfuscate",
+        "keepScalars",
+        "keepShape",
+        "keepErrorText",
+        "filtered",
+        "root",
+        "cliVersion",
+        "generatedAt"
+      ],
+      "properties": {
+        "$type": {
+          "const": "agent.oplog-export-header"
+        },
+        "obfuscate": {
+          "type": "boolean"
+        },
+        "keepScalars": {
+          "type": "boolean"
+        },
+        "keepShape": {
+          "type": "boolean"
+        },
+        "keepErrorText": {
+          "type": "boolean"
+        },
+        "filtered": {
+          "type": "boolean"
+        },
+        "root": {
+          "$ref": "#/definitions/ReportAgentRef"
+        },
+        "cliVersion": {
+          "type": "string"
+        },
+        "generatedAt": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "agent.oplog-export-entry": {
+      "type": "object",
+      "description": "One oplog entry of an obfuscated oplog export by `golem agent oplog --obfuscate`: either a rendered `body` or an `omitted` marker. `attribution` is present only for an entry attributed to an entity. One run writes one `agent.oplog-export-header` document first, one `agent.oplog-export-entry` document per entry in index order, and one `agent.oplog-export-coverage` document last. A sequence of documents without the coverage document is a failed export. Parse stdout as a sequence of documents, not as one array or object.",
+      "oneOf": [
+        {
+          "required": [
+            "body"
+          ]
+        },
+        {
+          "required": [
+            "omitted"
+          ]
+        }
+      ],
+      "x-golem-output-mode": "multi-document",
+      "x-golem-command": "agent oplog",
+      "required": [
+        "$type",
+        "index",
+        "timestamp",
+        "kind"
+      ],
+      "properties": {
+        "$type": {
+          "const": "agent.oplog-export-entry"
+        },
+        "index": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "timestamp": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "attribution": {
+          "$ref": "#/definitions/ReportNode"
+        },
+        "body": {
+          "$ref": "#/definitions/ReportNode"
+        },
+        "omitted": {
+          "$ref": "#/definitions/ReportOmission"
+        }
+      },
+      "additionalProperties": false
+    },
+    "agent.oplog-export-coverage": {
+      "type": "object",
+      "description": "The coverage of an obfuscated oplog export by `golem agent oplog --obfuscate`: the entries and values that the report does not show in full. One run writes one `agent.oplog-export-header` document first, one `agent.oplog-export-entry` document per entry in index order, and one `agent.oplog-export-coverage` document last. A sequence of documents without the coverage document is a failed export. Parse stdout as a sequence of documents, not as one array or object.",
+      "x-golem-output-mode": "multi-document",
+      "x-golem-command": "agent oplog",
+      "required": [
+        "$type",
+        "incomplete",
+        "hydrationFailures",
+        "startUnknown",
+        "schemaLessRpcValues",
+        "hostTypeMismatches",
+        "notes"
+      ],
+      "properties": {
+        "$type": {
+          "const": "agent.oplog-export-coverage"
+        },
+        "incomplete": {
+          "type": "boolean"
+        },
+        "hydrationFailures": {
+          "$ref": "#/definitions/OplogExportOmittedEntryRefList"
+        },
+        "startUnknown": {
+          "$ref": "#/definitions/OplogExportStartUnknownRefList"
+        },
+        "schemaLessRpcValues": {
+          "$ref": "#/definitions/OplogExportSchemaLessRpcValueRefList"
+        },
+        "hostTypeMismatches": {
+          "$ref": "#/definitions/OplogExportHostTypeMismatchRefList"
+        },
+        "notes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "ReportToken": {
+      "type": "string",
+      "description": "A keyed token, `<domain>:<32 lower-case hex chars>`. Tokens are equal only inside one export.",
+      "pattern": "^[a-z]+(:[a-z]+)*:[0-9a-f]{32}$"
+    },
+    "OplogExportReportCoverage": {
+      "type": "object",
+      "required": [
+        "incomplete",
+        "hydrationFailures",
+        "startUnknown",
+        "schemaLessRpcValues",
+        "hostTypeMismatches",
+        "notes"
+      ],
+      "properties": {
+        "incomplete": {
+          "type": "boolean"
+        },
+        "hydrationFailures": {
+          "$ref": "#/definitions/OplogExportOmittedEntryRefList"
+        },
+        "startUnknown": {
+          "$ref": "#/definitions/OplogExportStartUnknownRefList"
+        },
+        "schemaLessRpcValues": {
+          "$ref": "#/definitions/OplogExportSchemaLessRpcValueRefList"
+        },
+        "hostTypeMismatches": {
+          "$ref": "#/definitions/OplogExportHostTypeMismatchRefList"
+        },
+        "notes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "description": "The coverage of a bounded obfuscated oplog report: the entries and values of the whole range that the report does not show in full."
+    },
+    "OplogExportReportEntry": {
+      "type": "object",
+      "oneOf": [
+        {
+          "required": [
+            "body"
+          ]
+        },
+        {
+          "required": [
+            "omitted"
+          ]
+        }
+      ],
+      "required": [
+        "index",
+        "timestamp",
+        "kind"
+      ],
+      "properties": {
+        "index": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "timestamp": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "attribution": {
+          "$ref": "#/definitions/ReportNode"
+        },
+        "body": {
+          "$ref": "#/definitions/ReportNode"
+        },
+        "omitted": {
+          "$ref": "#/definitions/ReportOmission"
+        }
+      },
+      "additionalProperties": false,
+      "description": "One oplog entry of a bounded obfuscated oplog report: either a rendered `body` or an `omitted` marker. `attribution` is present only for an entry attributed to an entity."
+    },
+    "OplogExportReportHeader": {
+      "type": "object",
+      "required": [
+        "obfuscate",
+        "keepScalars",
+        "keepShape",
+        "keepErrorText",
+        "filtered",
+        "root",
+        "cliVersion",
+        "generatedAt",
+        "from",
+        "to"
+      ],
+      "properties": {
+        "obfuscate": {
+          "type": "boolean"
+        },
+        "keepScalars": {
+          "type": "boolean"
+        },
+        "keepShape": {
+          "type": "boolean"
+        },
+        "keepErrorText": {
+          "type": "boolean"
+        },
+        "filtered": {
+          "type": "boolean"
+        },
+        "root": {
+          "$ref": "#/definitions/ReportAgentRef"
+        },
+        "cliVersion": {
+          "type": "string"
+        },
+        "generatedAt": {
+          "type": "string"
+        },
+        "from": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "to": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "additionalProperties": false,
+      "description": "The header of a bounded obfuscated oplog report: the keep flags, the root agent reference, and the inclusive range `from` to `to` that the report covers. `filtered` is always false."
+    },
+    "ReportAgentRef": {
+      "type": "object",
+      "description": "A reference to an agent, in clear: the agent ID, and the agent type name only on the own reference of the exported agent.",
+      "required": [
+        "agentId"
+      ],
+      "properties": {
+        "agentId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "agentType": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "ReportKnownRole": {
+      "type": "string",
+      "enum": [
+        "multimodal",
+        "unstructuredText",
+        "unstructuredBinary",
+        "standardMultimodal",
+        "taskUpdate"
+      ]
+    },
+    "ReportNode": {
+      "description": "One node of a rendered value or of the rendered entry structure, tagged by `kind`.",
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "fields"
+          ],
+          "properties": {
+            "kind": {
+              "const": "record"
+            },
+            "typeName": {
+              "type": "string"
+            },
+            "role": {
+              "$ref": "#/definitions/ReportKnownRole"
+            },
+            "fields": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/ReportField"
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "elements"
+          ],
+          "properties": {
+            "kind": {
+              "const": "tuple"
+            },
+            "elements": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/ReportNode"
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "caseKind"
+          ],
+          "properties": {
+            "kind": {
+              "const": "case"
+            },
+            "caseKind": {
+              "type": "string",
+              "enum": [
+                "variant",
+                "enum",
+                "flags",
+                "union",
+                "option",
+                "result"
+              ]
+            },
+            "typeName": {
+              "type": "string"
+            },
+            "role": {
+              "$ref": "#/definitions/ReportKnownRole"
+            },
+            "case": {
+              "type": "string"
+            },
+            "caseIndex": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "payload": {
+              "$ref": "#/definitions/ReportNode"
+            },
+            "tagToken": {
+              "$ref": "#/definitions/ReportToken"
+            },
+            "token": {
+              "$ref": "#/definitions/ReportToken"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "token"
+          ],
+          "properties": {
+            "kind": {
+              "const": "list"
+            },
+            "length": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "token": {
+              "$ref": "#/definitions/ReportToken"
+            },
+            "elements": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/ReportNode"
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "token"
+          ],
+          "properties": {
+            "kind": {
+              "const": "map"
+            },
+            "length": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "token": {
+              "$ref": "#/definitions/ReportToken"
+            },
+            "entries": {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/ReportMapEntry"
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "token"
+          ],
+          "properties": {
+            "kind": {
+              "const": "bytes"
+            },
+            "length": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "token": {
+              "$ref": "#/definitions/ReportToken"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "scalarKind",
+            "token"
+          ],
+          "properties": {
+            "kind": {
+              "const": "scalar"
+            },
+            "scalarKind": {
+              "type": "string",
+              "enum": [
+                "int",
+                "float",
+                "bool",
+                "datetime",
+                "duration"
+              ]
+            },
+            "value": {
+              "type": [
+                "number",
+                "string",
+                "boolean"
+              ]
+            },
+            "token": {
+              "$ref": "#/definitions/ReportToken"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "token"
+          ],
+          "properties": {
+            "kind": {
+              "const": "quantity"
+            },
+            "mantissa": {
+              "type": "integer"
+            },
+            "scale": {
+              "type": "integer"
+            },
+            "unit": {
+              "type": "string"
+            },
+            "unitToken": {
+              "$ref": "#/definitions/ReportToken"
+            },
+            "token": {
+              "$ref": "#/definitions/ReportToken"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "const": "str"
+            },
+            "token": {
+              "$ref": "#/definitions/ReportToken"
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "agentId"
+          ],
+          "properties": {
+            "kind": {
+              "const": "agent"
+            },
+            "agentId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "agentType": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "reason"
+          ],
+          "properties": {
+            "kind": {
+              "const": "redacted"
+            },
+            "reason": {
+              "type": "string",
+              "enum": [
+                "secret",
+                "quotaToken",
+                "permissionCard",
+                "stream"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "description"
+          ],
+          "properties": {
+            "kind": {
+              "const": "typeDescription"
+            },
+            "description": {
+              "$ref": "#/definitions/ReportTypeDescription"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "value"
+          ],
+          "properties": {
+            "kind": {
+              "const": "text"
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "value"
+          ],
+          "properties": {
+            "kind": {
+              "const": "number"
+            },
+            "value": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "value"
+          ],
+          "properties": {
+            "kind": {
+              "const": "timestamp"
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "value"
+          ],
+          "properties": {
+            "kind": {
+              "const": "flag"
+            },
+            "value": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "ReportField": {
+      "type": "object",
+      "required": [
+        "value"
+      ],
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "value": {
+          "$ref": "#/definitions/ReportNode"
+        }
+      },
+      "additionalProperties": false
+    },
+    "ReportMapEntry": {
+      "type": "object",
+      "required": [
+        "key",
+        "value"
+      ],
+      "properties": {
+        "key": {
+          "$ref": "#/definitions/ReportNode"
+        },
+        "value": {
+          "$ref": "#/definitions/ReportNode"
+        }
+      },
+      "additionalProperties": false
+    },
+    "ReportTypeDescription": {
+      "type": "object",
+      "description": "A schema held as data, without its metadata texts, restrictions and discriminator literals.",
+      "required": [
+        "kind"
+      ],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "ref",
+            "bool",
+            "s8",
+            "s16",
+            "s32",
+            "s64",
+            "u8",
+            "u16",
+            "u32",
+            "u64",
+            "f32",
+            "f64",
+            "char",
+            "string",
+            "json",
+            "record",
+            "variant",
+            "enum",
+            "flags",
+            "tuple",
+            "list",
+            "fixedList",
+            "map",
+            "option",
+            "result",
+            "text",
+            "binary",
+            "path",
+            "url",
+            "uuid",
+            "datetime",
+            "duration",
+            "quantity",
+            "union",
+            "secret",
+            "quotaToken",
+            "permissionCard",
+            "future",
+            "stream"
+          ]
+        },
+        "typeName": {
+          "type": "string"
+        },
+        "role": {
+          "$ref": "#/definitions/ReportKnownRole"
+        },
+        "members": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ReportNamedTypeDescription"
+          }
+        },
+        "elements": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ReportTypeDescription"
+          }
+        },
+        "names": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "baseUnit": {
+          "type": "string"
+        },
+        "allowedSuffixes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "definitions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ReportNamedTypeDescription"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "ReportNamedTypeDescription": {
+      "type": "object",
+      "required": [
+        "name"
+      ],
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "body": {
+          "$ref": "#/definitions/ReportTypeDescription"
+        }
+      },
+      "additionalProperties": false
+    },
+    "ReportOmission": {
+      "type": "object",
+      "required": [
+        "reason",
+        "size"
+      ],
+      "properties": {
+        "reason": {
+          "$ref": "#/definitions/ReportOmittedReason"
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "ReportOmittedReason": {
+      "type": "string",
+      "enum": [
+        "tooLarge",
+        "hydrationFailed"
+      ]
+    },
+    "OplogExportOmittedEntryRef": {
+      "type": "object",
+      "required": [
+        "index",
+        "kind",
+        "size",
+        "reason"
+      ],
+      "properties": {
+        "index": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "kind": {
+          "type": "string"
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "reason": {
+          "$ref": "#/definitions/ReportOmittedReason"
+        }
+      },
+      "additionalProperties": false
+    },
+    "OplogExportStartUnknownRef": {
+      "type": "object",
+      "required": [
+        "index",
+        "startIndex"
+      ],
+      "properties": {
+        "index": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "startIndex": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "OplogExportSchemaLessRpcValueRef": {
+      "type": "object",
+      "required": [
+        "index",
+        "path"
+      ],
+      "properties": {
+        "index": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "OplogExportHostTypeMismatchRef": {
+      "type": "object",
+      "description": "A payload of a known host function whose type differs from the type that the CLI expects. The whole payload is tokens.",
+      "required": [
+        "index",
+        "direction"
+      ],
+      "properties": {
+        "index": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "direction": {
+          "type": "string",
+          "enum": [
+            "request",
+            "response"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "OplogExportOmittedEntryRefList": {
+      "type": "object",
+      "description": "The first 100 items of a coverage list; `discovered` counts every item.",
+      "required": [
+        "shown",
+        "discovered"
+      ],
+      "properties": {
+        "shown": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/OplogExportOmittedEntryRef"
+          }
+        },
+        "discovered": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "OplogExportStartUnknownRefList": {
+      "type": "object",
+      "description": "The first 100 items of a coverage list; `discovered` counts every item.",
+      "required": [
+        "shown",
+        "discovered"
+      ],
+      "properties": {
+        "shown": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/OplogExportStartUnknownRef"
+          }
+        },
+        "discovered": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "OplogExportSchemaLessRpcValueRefList": {
+      "type": "object",
+      "description": "The first 100 items of a coverage list; `discovered` counts every item.",
+      "required": [
+        "shown",
+        "discovered"
+      ],
+      "properties": {
+        "shown": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/OplogExportSchemaLessRpcValueRef"
+          }
+        },
+        "discovered": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "OplogExportHostTypeMismatchRefList": {
+      "type": "object",
+      "description": "The first 100 items of a coverage list; `discovered` counts every item.",
+      "required": [
+        "shown",
+        "discovered"
+      ],
+      "properties": {
+        "shown": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/OplogExportHostTypeMismatchRef"
+          }
+        },
+        "discovered": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "agent.oplog-page": {
+      "type": "object",
+      "description": "One page of an agent's oplog, emitted by `golem agent oplog --page`. Each entry is the `agent.oplog` document that `golem agent oplog` streams for it. A page can be empty and still have a cursor, when the server's scan budget ended a search before a match.",
+      "x-golem-output-mode": "single",
+      "x-golem-command": "agent oplog",
+      "required": [
+        "$type",
+        "entries"
+      ],
+      "properties": {
+        "$type": {
+          "const": "agent.oplog-page"
+        },
+        "entries": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/agent.oplog"
+          }
+        },
+        "cursor": {
+          "type": "string",
+          "description": "The cursor of the next page, present when the oplog has entries after this page. Pass it back unchanged as `--cursor` with the same `--query`."
+        }
+      },
+      "additionalProperties": false
+    },
     "OmittedOplogEntryContent": {
       "type": "object",
       "description": "An oplog entry that the oplog page omitted because its encoded form is larger than the server limit. `golem agent oplog` emits it with `--omit-payloads`, or when it cannot read the full entry.",
@@ -2195,9 +3343,13 @@
     },
     "agent.plugin-toggle": {
       "type": "object",
-      "description": "Single structured output document emitted by `golem agent plugin-toggle`.",
+      "description": "Single structured output document emitted by `golem agent activate-plugin` and `golem agent deactivate-plugin`.",
       "x-golem-output-mode": "single",
-      "x-golem-command": "agent plugin-toggle",
+      "x-golem-command": "agent activate-plugin",
+      "x-golem-commands": [
+        "agent activate-plugin",
+        "agent deactivate-plugin"
+      ],
       "required": [
         "$type",
         "activated",
@@ -2213,7 +3365,8 @@
           "type": "boolean"
         },
         "agentId": {
-          "type": "string"
+          "type": "string",
+          "format": "uuid"
         },
         "plugin": {
           "type": "string"
@@ -2226,10 +3379,10 @@
     },
     "agent.redeploy": {
       "type": "object",
-      "description": "Single structured output document emitted by `golem agent redeploy`. Redeploying is best-effort: `agents` lists the redeployed agents, `errors` the agents that failed with their errors, and `redeployed` is true only when there are no errors.",
+      "description": "Single structured output document emitted by `golem redeploy-agents` and `golem component redeploy-agents`. Redeploying is best-effort: `agents` lists the redeployed agents, `errors` the agents that failed with their errors, and `redeployed` is true only when there are no errors.",
       "x-golem-output-mode": "single",
-      "x-golem-command": "agent redeploy",
-      "x-golem-commands": ["agent redeploy","redeploy-agents","component redeploy-agents"],
+      "x-golem-command": "redeploy-agents",
+      "x-golem-commands": ["redeploy-agents","component redeploy-agents"],
       "required": [
         "$type",
         "redeployed",
@@ -2276,7 +3429,8 @@
           "type": "boolean"
         },
         "agentId": {
-          "type": "string"
+          "type": "string",
+          "format": "uuid"
         }
       },
       "additionalProperties": false
@@ -2299,7 +3453,8 @@
           "type": "boolean"
         },
         "agentId": {
-          "type": "string"
+          "type": "string",
+          "format": "uuid"
         },
         "lastOplogIndex": {
           "type": "integer",
@@ -2330,7 +3485,8 @@
           "type": "boolean"
         },
         "agentId": {
-          "type": "string"
+          "type": "string",
+          "format": "uuid"
         }
       },
       "additionalProperties": false
@@ -2370,8 +3526,9 @@
         "functionName": {
           "type": "string"
         },
-        "idempotencyKey": {
-          "type": "string"
+        "invocationId": {
+          "type": "string",
+          "description": "The invocation that produced the event, as `<agent-id>.<uuid>`. Absent for output written outside an invocation."
         },
         "numberOfMissedMessages": {
           "type": "integer",
@@ -2409,6 +3566,39 @@
           "items": {
             "$ref": "#/definitions/AgentActionError"
           }
+        }
+      },
+      "additionalProperties": false
+    },
+    "agent.upsert": {
+      "type": "object",
+      "description": "Single structured output document emitted by `golem agent upsert`: the ID and fingerprint of the keyed agent, created when it did not exist.",
+      "x-golem-output-mode": "single",
+      "x-golem-command": "agent upsert",
+      "required": [
+        "$type",
+        "componentName",
+        "agentType",
+        "agentId",
+        "agentFingerprint"
+      ],
+      "properties": {
+        "$type": {
+          "const": "agent.upsert"
+        },
+        "componentName": {
+          "type": "string"
+        },
+        "agentType": {
+          "type": "string"
+        },
+        "agentId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "agentFingerprint": {
+          "type": "string",
+          "format": "uuid"
         }
       },
       "additionalProperties": false
@@ -3509,6 +4699,31 @@
       },
       "additionalProperties": false
     },
+    "package.digest": {
+      "type": "object",
+      "description": "The SHA-256 digest of a Golem package's OCI manifest and the publisher exports omitted from the package.",
+      "x-golem-output-mode": "single",
+      "x-golem-command": "package pack",
+      "x-golem-commands": ["package pack", "publish"],
+      "required": ["$type", "digest", "omittedExports"],
+      "properties": {
+        "$type": { "const": "package.digest" },
+        "digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+        "omittedExports": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["kind", "name"],
+            "properties": {
+              "kind": { "enum": ["http-api", "mcp"] },
+              "name": { "type": "string", "description": "The resolved domain of the omitted export." }
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
+    },
     "component.manifest-trace": {
       "type": "object",
       "description": "Single structured output document emitted by `golem component manifest-trace`.",
@@ -3528,6 +4743,11 @@
         },
         "properties": {
           "$ref": "#/definitions/ComponentLayerProperties"
+        },
+        "agents": {
+          "type": "object",
+          "description": "The resolved layers of each agent type, keyed by agent type name. Absent when the component is not built.",
+          "additionalProperties": { "$ref": "#/definitions/AgentLayerProperties" }
         }
       },
       "additionalProperties": false
@@ -3571,6 +4791,760 @@
         "files": { "$ref": "#/definitions/ComponentLayerManifestFileVecProperty" },
         "initialCard": { "$ref": "#/definitions/ComponentLayerManifestInitialCardProperty" },
         "toolBindings": { "$ref": "#/definitions/ComponentLayerToolBindingsProperty" }
+      },
+      "additionalProperties": false
+    },
+    "AgentLayerProperties": {
+      "type": "object",
+      "required": [
+        "config",
+        "initialCard",
+        "env",
+        "plugins",
+        "files",
+        "toolBindings"
+      ],
+      "properties": {
+        "appliedLayers": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "config": {
+          "$ref": "#/definitions/AgentLayerJsonProperty"
+        },
+        "initialCard": {
+          "$ref": "#/definitions/AgentLayerManifestInitialCardProperty"
+        },
+        "env": {
+          "$ref": "#/definitions/AgentLayerStringMapProperty"
+        },
+        "plugins": {
+          "$ref": "#/definitions/AgentLayerManifestPluginVecProperty"
+        },
+        "files": {
+          "$ref": "#/definitions/AgentLayerProvisionFileVecProperty"
+        },
+        "toolBindings": {
+          "$ref": "#/definitions/AgentLayerToolBindingsProperty"
+        }
+      },
+      "additionalProperties": false
+    },
+    "AgentLayerId": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "component"
+          ],
+          "properties": {
+            "component": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "agentTemplate"
+          ],
+          "properties": {
+            "agentTemplate": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "minItems": 2,
+              "maxItems": 2
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "agentCommon"
+          ],
+          "properties": {
+            "agentCommon": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "agentEnvironmentPresets"
+          ],
+          "properties": {
+            "agentEnvironmentPresets": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "agentCustomPresets"
+          ],
+          "properties": {
+            "agentCustomPresets": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "AgentLayerJsonProperty": {
+      "type": "object",
+      "required": [
+        "value",
+        "trace"
+      ],
+      "properties": {
+        "value": {
+          "$ref": "#/definitions/JsonValue"
+        },
+        "trace": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/AgentLayerJsonTraceElem"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "AgentLayerJsonTraceElem": {
+      "oneOf": [
+        {
+          "$ref": "#/definitions/AgentLayerJsonObjectMergeTraceElem"
+        },
+        {
+          "$ref": "#/definitions/AgentLayerJsonReplaceTraceElem"
+        },
+        {
+          "$ref": "#/definitions/AgentLayerJsonSkipTraceElem"
+        }
+      ]
+    },
+    "AgentLayerJsonObjectMergeTraceElem": {
+      "type": "object",
+      "required": [
+        "type",
+        "id"
+      ],
+      "properties": {
+        "type": {
+          "const": "object-merge"
+        },
+        "id": {
+          "$ref": "#/definitions/AgentLayerId"
+        },
+        "selection": {
+          "type": "string"
+        },
+        "insertedEntries": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/JsonValue"
+          }
+        },
+        "updatedEntries": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/JsonValue"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "AgentLayerJsonReplaceTraceElem": {
+      "type": "object",
+      "required": [
+        "type",
+        "id",
+        "mode",
+        "newValue"
+      ],
+      "properties": {
+        "type": {
+          "const": "replace"
+        },
+        "id": {
+          "$ref": "#/definitions/AgentLayerId"
+        },
+        "selection": {
+          "type": "string"
+        },
+        "mode": {
+          "$ref": "#/definitions/JsonMergeMode"
+        },
+        "newValue": {
+          "$ref": "#/definitions/JsonValue"
+        }
+      },
+      "additionalProperties": false
+    },
+    "AgentLayerJsonSkipTraceElem": {
+      "type": "object",
+      "required": [
+        "type",
+        "id"
+      ],
+      "properties": {
+        "type": {
+          "const": "skip"
+        },
+        "id": {
+          "$ref": "#/definitions/AgentLayerId"
+        },
+        "selection": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "AgentLayerStringMapProperty": {
+      "type": "object",
+      "required": [
+        "value",
+        "trace"
+      ],
+      "properties": {
+        "value": {
+          "$ref": "#/definitions/StringMap"
+        },
+        "trace": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/AgentLayerStringMapTraceElem"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "AgentLayerStringMapTraceElem": {
+      "oneOf": [
+        {
+          "$ref": "#/definitions/AgentLayerStringMapUpsertTraceElem"
+        },
+        {
+          "$ref": "#/definitions/AgentLayerStringMapReplaceTraceElem"
+        },
+        {
+          "$ref": "#/definitions/AgentLayerStringMapRemoveTraceElem"
+        }
+      ]
+    },
+    "AgentLayerStringMapUpsertTraceElem": {
+      "type": "object",
+      "required": [
+        "type",
+        "id"
+      ],
+      "properties": {
+        "type": {
+          "const": "upsert"
+        },
+        "id": {
+          "$ref": "#/definitions/AgentLayerId"
+        },
+        "selection": {
+          "type": "string"
+        },
+        "insertedEntries": {
+          "$ref": "#/definitions/StringMap"
+        },
+        "updatedEntries": {
+          "$ref": "#/definitions/StringMap"
+        }
+      },
+      "additionalProperties": false
+    },
+    "AgentLayerStringMapReplaceTraceElem": {
+      "type": "object",
+      "required": [
+        "type",
+        "id",
+        "newEntries"
+      ],
+      "properties": {
+        "type": {
+          "const": "replace"
+        },
+        "id": {
+          "$ref": "#/definitions/AgentLayerId"
+        },
+        "selection": {
+          "type": "string"
+        },
+        "newEntries": {
+          "$ref": "#/definitions/StringMap"
+        }
+      },
+      "additionalProperties": false
+    },
+    "AgentLayerStringMapRemoveTraceElem": {
+      "type": "object",
+      "required": [
+        "type",
+        "id"
+      ],
+      "properties": {
+        "type": {
+          "const": "remove"
+        },
+        "id": {
+          "$ref": "#/definitions/AgentLayerId"
+        },
+        "selection": {
+          "type": "string"
+        },
+        "removedEntries": {
+          "$ref": "#/definitions/StringMap"
+        }
+      },
+      "additionalProperties": false
+    },
+    "AgentLayerManifestPluginVecProperty": {
+      "type": "object",
+      "required": [
+        "value",
+        "trace"
+      ],
+      "properties": {
+        "value": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ManifestPluginInstallation"
+          }
+        },
+        "trace": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/AgentLayerManifestPluginVecTraceElem"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "AgentLayerManifestPluginVecTraceElem": {
+      "oneOf": [
+        {
+          "$ref": "#/definitions/AgentLayerManifestPluginAppendTraceElem"
+        },
+        {
+          "$ref": "#/definitions/AgentLayerManifestPluginPrependTraceElem"
+        },
+        {
+          "$ref": "#/definitions/AgentLayerManifestPluginReplaceTraceElem"
+        }
+      ]
+    },
+    "AgentLayerManifestPluginAppendTraceElem": {
+      "type": "object",
+      "required": [
+        "type",
+        "id",
+        "appendedElems"
+      ],
+      "properties": {
+        "type": {
+          "const": "append"
+        },
+        "id": {
+          "$ref": "#/definitions/AgentLayerId"
+        },
+        "selection": {
+          "type": "string"
+        },
+        "appendedElems": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ManifestPluginInstallation"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "AgentLayerManifestPluginPrependTraceElem": {
+      "type": "object",
+      "required": [
+        "type",
+        "id",
+        "prependedElems"
+      ],
+      "properties": {
+        "type": {
+          "const": "prepend"
+        },
+        "id": {
+          "$ref": "#/definitions/AgentLayerId"
+        },
+        "selection": {
+          "type": "string"
+        },
+        "prependedElems": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ManifestPluginInstallation"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "AgentLayerManifestPluginReplaceTraceElem": {
+      "type": "object",
+      "required": [
+        "type",
+        "id",
+        "newElems"
+      ],
+      "properties": {
+        "type": {
+          "const": "replace"
+        },
+        "id": {
+          "$ref": "#/definitions/AgentLayerId"
+        },
+        "selection": {
+          "type": "string"
+        },
+        "newElems": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ManifestPluginInstallation"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "AgentLayerProvisionFileVecProperty": {
+      "type": "object",
+      "required": [
+        "value",
+        "trace"
+      ],
+      "properties": {
+        "value": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ManifestProvisionFile"
+          }
+        },
+        "trace": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/AgentLayerProvisionFileVecTraceElem"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "AgentLayerProvisionFileVecTraceElem": {
+      "oneOf": [
+        {
+          "$ref": "#/definitions/AgentLayerProvisionFileAppendTraceElem"
+        },
+        {
+          "$ref": "#/definitions/AgentLayerProvisionFilePrependTraceElem"
+        },
+        {
+          "$ref": "#/definitions/AgentLayerProvisionFileReplaceTraceElem"
+        }
+      ]
+    },
+    "AgentLayerProvisionFileAppendTraceElem": {
+      "type": "object",
+      "required": [
+        "type",
+        "id",
+        "appendedElems"
+      ],
+      "properties": {
+        "type": {
+          "const": "append"
+        },
+        "id": {
+          "$ref": "#/definitions/AgentLayerId"
+        },
+        "selection": {
+          "type": "string"
+        },
+        "appendedElems": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ManifestProvisionFile"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "AgentLayerProvisionFilePrependTraceElem": {
+      "type": "object",
+      "required": [
+        "type",
+        "id",
+        "prependedElems"
+      ],
+      "properties": {
+        "type": {
+          "const": "prepend"
+        },
+        "id": {
+          "$ref": "#/definitions/AgentLayerId"
+        },
+        "selection": {
+          "type": "string"
+        },
+        "prependedElems": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ManifestProvisionFile"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "AgentLayerProvisionFileReplaceTraceElem": {
+      "type": "object",
+      "required": [
+        "type",
+        "id",
+        "newElems"
+      ],
+      "properties": {
+        "type": {
+          "const": "replace"
+        },
+        "id": {
+          "$ref": "#/definitions/AgentLayerId"
+        },
+        "selection": {
+          "type": "string"
+        },
+        "newElems": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ManifestProvisionFile"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "ManifestProvisionFile": {
+      "type": "object",
+      "required": [
+        "source",
+        "file"
+      ],
+      "properties": {
+        "source": {
+          "type": "string"
+        },
+        "file": {
+          "$ref": "#/definitions/ManifestInitialComponentFile"
+        }
+      },
+      "additionalProperties": false
+    },
+    "AgentLayerManifestInitialCardProperty": {
+      "type": "object",
+      "required": [
+        "value",
+        "trace"
+      ],
+      "properties": {
+        "value": {
+          "$ref": "#/definitions/AgentLayerManifestInitialCardValue"
+        },
+        "trace": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/AgentLayerManifestInitialCardTraceElem"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "AgentLayerManifestInitialCardValue": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "$ref": "#/definitions/ManifestInitialCard"
+        }
+      ]
+    },
+    "AgentLayerManifestInitialCardTraceElem": {
+      "oneOf": [
+        {
+          "$ref": "#/definitions/AgentLayerManifestInitialCardOverrideTraceElem"
+        },
+        {
+          "$ref": "#/definitions/AgentLayerManifestInitialCardSkipTraceElem"
+        }
+      ]
+    },
+    "AgentLayerManifestInitialCardOverrideTraceElem": {
+      "type": "object",
+      "required": [
+        "type",
+        "id",
+        "value"
+      ],
+      "properties": {
+        "type": {
+          "const": "override"
+        },
+        "id": {
+          "$ref": "#/definitions/AgentLayerId"
+        },
+        "selection": {
+          "type": "string"
+        },
+        "value": {
+          "$ref": "#/definitions/ManifestInitialCard"
+        }
+      },
+      "additionalProperties": false
+    },
+    "AgentLayerManifestInitialCardSkipTraceElem": {
+      "type": "object",
+      "required": [
+        "type",
+        "id"
+      ],
+      "properties": {
+        "type": {
+          "const": "skip"
+        },
+        "id": {
+          "$ref": "#/definitions/AgentLayerId"
+        },
+        "selection": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "AgentLayerToolBindingsProperty": {
+      "type": "object",
+      "required": [
+        "value",
+        "trace"
+      ],
+      "properties": {
+        "value": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/ToolBindingState"
+          }
+        },
+        "trace": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/AgentLayerToolBindingsTraceElem"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "AgentLayerToolBindingsTraceElem": {
+      "oneOf": [
+        {
+          "$ref": "#/definitions/AgentLayerToolBindingsUpsertTraceElem"
+        },
+        {
+          "$ref": "#/definitions/AgentLayerToolBindingsReplaceTraceElem"
+        },
+        {
+          "$ref": "#/definitions/AgentLayerToolBindingsRemoveTraceElem"
+        }
+      ]
+    },
+    "AgentLayerToolBindingsUpsertTraceElem": {
+      "type": "object",
+      "required": [
+        "type",
+        "id",
+        "bindings"
+      ],
+      "properties": {
+        "type": {
+          "const": "upsert"
+        },
+        "id": {
+          "$ref": "#/definitions/AgentLayerId"
+        },
+        "selection": {
+          "type": "string"
+        },
+        "bindings": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/ManifestToolBinding"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "AgentLayerToolBindingsReplaceTraceElem": {
+      "type": "object",
+      "required": [
+        "type",
+        "id",
+        "bindings"
+      ],
+      "properties": {
+        "type": {
+          "const": "replace"
+        },
+        "id": {
+          "$ref": "#/definitions/AgentLayerId"
+        },
+        "selection": {
+          "type": "string"
+        },
+        "bindings": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/ManifestToolBinding"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "AgentLayerToolBindingsRemoveTraceElem": {
+      "type": "object",
+      "required": [
+        "type",
+        "id",
+        "removedNames"
+      ],
+      "properties": {
+        "type": {
+          "const": "remove"
+        },
+        "id": {
+          "$ref": "#/definitions/AgentLayerId"
+        },
+        "selection": {
+          "type": "string"
+        },
+        "removedNames": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
       },
       "additionalProperties": false
     },
@@ -4074,8 +6048,8 @@
     },
     "ComponentLayerManifestInitialCardTraceElem": {
       "oneOf": [
-        { "$ref": "#/definitions/ComponentLayerOptionalStringOverrideTraceElem" },
-        { "$ref": "#/definitions/ComponentLayerOptionalStringSkipTraceElem" }
+        { "$ref": "#/definitions/ComponentLayerManifestInitialCardOverrideTraceElem" },
+        { "$ref": "#/definitions/ComponentLayerManifestInitialCardSkipTraceElem" }
       ]
     },
     "ComponentLayerManifestInitialCardOverrideTraceElem": {
@@ -4529,17 +6503,19 @@
     },
     "PreinitializeJs": {
       "type": "object",
-      "required": ["preinitializeJs", "into"],
+      "required": ["preinitializeJs", "module", "into"],
       "properties": {
         "preinitializeJs": { "type": "string" },
+        "module": { "type": "string" },
         "into": { "type": "string" }
       },
       "additionalProperties": false
     },
     "ManifestPluginInstallation": {
       "type": "object",
-      "required": ["name", "version"],
+      "required": ["installationName", "name", "version"],
       "properties": {
+        "installationName": { "type": "string" },
         "account": { "type": "string" },
         "name": { "type": "string" },
         "version": { "type": "string" },
@@ -4564,16 +6540,14 @@
     },
     "ManifestInitialCard": {
       "type": "object",
-      "required": ["lower_bound", "upper_bound"],
       "properties": {
-        "lower_bound": { "$ref": "#/definitions/ManifestInitialCardBound" },
-        "upper_bound": { "$ref": "#/definitions/ManifestInitialCardBound" }
+        "lowerBound": { "$ref": "#/definitions/ManifestInitialCardBound" },
+        "upperBound": { "$ref": "#/definitions/ManifestInitialCardBound" }
       },
       "additionalProperties": false
     },
     "ManifestInitialCardBound": {
       "type": "object",
-      "required": ["positive", "negative"],
       "properties": {
         "positive": { "type": "array", "items": { "type": "string" } },
         "negative": { "type": "array", "items": { "type": "string" } }
@@ -4706,12 +6680,66 @@
     },
     "Tool": {
       "type": "object",
-      "required": ["version", "requires_filesystem", "commands", "schema"],
+      "required": ["version", "requires_filesystem", "http_mount", "commands", "schema"],
       "properties": {
         "version": { "type": "string" },
         "requires_filesystem": { "type": "boolean" },
+        "http_mount": { "oneOf": [{ "$ref": "#/definitions/ToolHttpMount" }, { "type": "null" }] },
         "commands": { "$ref": "#/definitions/CommandTree" },
         "schema": { "$ref": "#/definitions/SchemaGraph" }
+      },
+      "additionalProperties": false
+    },
+    "ToolHttpMount": {
+      "type": "object",
+      "required": ["path_prefix"],
+      "properties": {
+        "path_prefix": { "type": "array", "items": { "$ref": "#/definitions/PathSegment" } }
+      },
+      "additionalProperties": false
+    },
+    "CommandHttp": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["kind", "value"],
+          "properties": {
+            "kind": { "const": "endpoint" },
+            "value": { "$ref": "#/definitions/ToolHttpEndpoint" }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["kind", "value"],
+          "properties": {
+            "kind": { "const": "prefix" },
+            "value": { "$ref": "#/definitions/ToolHttpPrefix" }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "ToolHttpPrefix": {
+      "type": "object",
+      "required": ["path_suffix"],
+      "properties": {
+        "path_suffix": { "type": "array", "items": { "$ref": "#/definitions/PathSegment" } }
+      },
+      "additionalProperties": false
+    },
+    "ToolHttpEndpoint": {
+      "type": "object",
+      "required": ["route_id", "http_method", "path_suffix", "query_vars", "header_vars", "response_headers", "mode", "durable_streams"],
+      "properties": {
+        "route_id": { "type": ["string", "null"] },
+        "http_method": { "$ref": "#/definitions/HttpMethod" },
+        "path_suffix": { "type": "array", "items": { "$ref": "#/definitions/PathSegment" } },
+        "query_vars": { "type": "array", "items": { "$ref": "#/definitions/QueryVariable" } },
+        "header_vars": { "type": "array", "items": { "$ref": "#/definitions/HeaderVariable" } },
+        "response_headers": { "type": "array", "items": { "$ref": "#/definitions/FileResponseHeader" } },
+        "mode": { "oneOf": [{ "$ref": "#/definitions/HttpRouteMode" }, { "type": "null" }] },
+        "durable_streams": { "oneOf": [{ "$ref": "#/definitions/DurableStreamRouteOptions" }, { "type": "null" }] }
       },
       "additionalProperties": false
     },
@@ -4725,11 +6753,12 @@
     },
     "CommandNode": {
       "type": "object",
-      "required": ["name", "aliases", "doc", "globals", "subcommands", "body"],
+      "required": ["name", "aliases", "doc", "http", "globals", "subcommands", "body"],
       "properties": {
         "name": { "type": "string" },
         "aliases": { "type": "array", "items": { "type": "string" } },
         "doc": { "$ref": "#/definitions/ToolDoc" },
+        "http": { "oneOf": [{ "$ref": "#/definitions/CommandHttp" }, { "type": "null" }] },
         "globals": { "$ref": "#/definitions/ToolGlobals" },
         "subcommands": {
           "type": "array",
@@ -5222,14 +7251,19 @@
     "InstalledPlugin": {
       "type": "object",
       "required": [
+        "installationId",
+        "installationName",
         "environmentPluginGrantId",
         "priority",
         "parameters",
         "pluginRegistrationId",
         "pluginName",
-        "pluginVersion"
+        "pluginVersion",
+        "installedBy"
       ],
       "properties": {
+        "installationId": { "type": "string", "format": "uuid" },
+        "installationName": { "type": "string" },
         "environmentPluginGrantId": { "type": "string" },
         "priority": { "type": "integer", "minimum": 0 },
         "parameters": { "type": "object", "additionalProperties": { "type": "string" } },
@@ -5237,7 +7271,8 @@
         "pluginName": { "type": "string" },
         "pluginVersion": { "type": "string" },
         "oplogProcessorComponentId": { "type": ["string", "null"] },
-        "oplogProcessorComponentRevision": { "type": ["integer", "null"], "minimum": 0 }
+        "oplogProcessorComponentRevision": { "type": ["integer", "null"], "minimum": 0 },
+        "installedBy": { "type": "string" }
       },
       "additionalProperties": false
     },
@@ -5426,7 +7461,7 @@
             "componentId": { "type": "string" },
             "agentType": { "type": "string" },
             "methodName": { "type": "string" },
-            "httpMethod": { "$ref": "#/definitions/DeployValidationHttpMethod" },
+            "httpMethod": { "$ref": "#/definitions/AgentHttpMethod" },
             "path": { "type": "string" }
           },
           "additionalProperties": false
@@ -5453,47 +7488,19 @@
             "reason": { "type": "string" }
           },
           "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["type", "agentType", "path", "reason"],
+          "properties": {
+            "type": { "const": "IncompatibleConstructorChange" },
+            "agentType": { "type": "string" },
+            "path": { "type": "string" },
+            "reason": { "type": "string" }
+          },
+          "additionalProperties": false
         }
       ]
-    },
-    "DeployValidationHttpMethod": {
-      "type": "object",
-      "required": ["type"],
-      "properties": {
-        "type": {
-          "type": "string",
-          "enum": [
-            "Get",
-            "Head",
-            "Post",
-            "Put",
-            "Delete",
-            "Connect",
-            "Options",
-            "Trace",
-            "Patch",
-            "Custom"
-          ]
-        },
-        "value": {
-          "type": "string"
-        }
-      },
-      "allOf": [
-        {
-          "if": {
-            "properties": { "type": { "const": "Custom" } },
-            "required": ["type"]
-          },
-          "then": {
-            "required": ["value"]
-          },
-          "else": {
-            "not": { "required": ["value"] }
-          }
-        }
-      ],
-      "additionalProperties": false
     },
     "FileNode": {
       "type": "object",
@@ -5512,6 +7519,10 @@
       "required": [
         "componentName",
         "agentId",
+        "agentType",
+        "agentKey",
+        "origin",
+        "fingerprint",
         "createdBy",
         "environmentId",
         "env",
@@ -5530,7 +7541,11 @@
       ],
       "properties": {
         "componentName": { "type": "string" },
-        "agentId": { "type": "string" },
+        "agentId": { "type": "string", "format": "uuid" },
+        "agentType": { "type": ["string", "null"] },
+        "agentKey": { "type": ["string", "null"] },
+        "origin": { "type": "string", "enum": ["keyed", "created", "forked"] },
+        "fingerprint": { "type": "string", "format": "uuid" },
         "createdBy": { "type": "string" },
         "environmentId": { "type": "string" },
         "env": { "type": "object", "additionalProperties": { "type": "string" } },
@@ -5538,6 +7553,7 @@
         "config": { "type": "array", "items": { "$ref": "#/definitions/AgentConfigEntryDto" } },
         "defaultConfig": { "type": "array", "items": { "$ref": "#/definitions/AgentConfigEntryDto" } },
         "status": { "type": "string" },
+        "underlyingStatus": { "type": ["string", "null"] },
         "componentRevision": { "type": "integer", "minimum": 0 },
         "retryCount": { "type": "integer", "minimum": 0 },
         "pendingInvocationCount": { "type": "integer", "minimum": 0 },
@@ -5595,7 +7611,7 @@
         },
         {
           "type": "object",
-          "required": ["type", "timestamp", "targetRevision", "pendingUpdateIndex", "mode", "snapshotAssistedDetails"],
+          "required": ["type", "timestamp", "targetRevision", "pendingUpdateIndex", "mode", "snapshotAssistedDetails", "failureClass", "divergence"],
           "properties": {
             "type": { "const": "FailedUpdate" },
             "timestamp": { "type": "string" },
@@ -5603,7 +7619,9 @@
             "details": { "type": ["string", "null"] },
             "pendingUpdateIndex": { "type": ["integer", "null"], "minimum": 0 },
             "mode": { "$ref": "#/definitions/AgentUpdateMode" },
-            "snapshotAssistedDetails": { "anyOf": [{ "$ref": "#/definitions/SnapshotAssistedUpdateMetadata" }, { "type": "null" }] }
+            "snapshotAssistedDetails": { "anyOf": [{ "$ref": "#/definitions/SnapshotAssistedUpdateMetadata" }, { "type": "null" }] },
+            "failureClass": { "$ref": "#/definitions/UpdateFailureClass" },
+            "divergence": { "anyOf": [{ "$ref": "#/definitions/ReplayDivergence" }, { "type": "null" }] }
           },
           "additionalProperties": false
         }
@@ -5725,10 +7743,12 @@
         { "$ref": "#/definitions/PublicOplogEntryToolAttachmentControl" },
         { "$ref": "#/definitions/PublicOplogEntryAgentInvocationStarted" },
         { "$ref": "#/definitions/PublicOplogEntryAgentInvocationFinished" },
+        { "$ref": "#/definitions/PublicOplogEntryAgentInvocationFailed" },
+        { "$ref": "#/definitions/PublicOplogEntryAgentInvocationSettled" },
+        { "$ref": "#/definitions/PublicOplogEntryFilesystemOrderingPoint" },
         { "$ref": "#/definitions/PublicOplogEntrySuspend" },
         { "$ref": "#/definitions/PublicOplogEntryError" },
         { "$ref": "#/definitions/PublicOplogEntryRecoverySucceeded" },
-        { "$ref": "#/definitions/PublicOplogEntryJump" },
         { "$ref": "#/definitions/PublicOplogEntryInterrupted" },
         { "$ref": "#/definitions/PublicOplogEntryExited" },
         { "$ref": "#/definitions/PublicOplogEntryPendingAgentInvocation" },
@@ -5736,6 +7756,7 @@
         { "$ref": "#/definitions/PublicOplogEntrySuccessfulUpdate" },
         { "$ref": "#/definitions/PublicOplogEntryFailedUpdate" },
         { "$ref": "#/definitions/PublicOplogEntryGrowMemory" },
+        { "$ref": "#/definitions/PublicOplogEntryMemorySizeReconciled" },
         { "$ref": "#/definitions/PublicOplogEntryCreateResource" },
         { "$ref": "#/definitions/PublicOplogEntryDropResource" },
         { "$ref": "#/definitions/PublicOplogEntryLog" },
@@ -5752,7 +7773,9 @@
         { "$ref": "#/definitions/PublicOplogEntryRolledBackRemoteTransaction" },
         { "$ref": "#/definitions/PublicOplogEntrySnapshot" },
         { "$ref": "#/definitions/PublicOplogEntrySnapshotConfirmed" },
+        { "$ref": "#/definitions/PublicOplogEntrySpanClosed" },
         { "$ref": "#/definitions/PublicOplogEntryOplogProcessorCheckpoint" },
+        { "$ref": "#/definitions/PublicOplogEntrySecretStandInCreated" },
         { "$ref": "#/definitions/PublicOplogEntrySetRetryPolicy" },
         { "$ref": "#/definitions/PublicOplogEntryRemoveRetryPolicy" },
         { "$ref": "#/definitions/PublicOplogEntryCardEventQueued" },
@@ -5768,19 +7791,15 @@
       ]
     },
     "AgentId": {
-      "type": "object",
-      "required": ["componentId", "agentId"],
-      "properties": {
-        "componentId": { "type": "string" },
-        "agentId": { "type": "string" }
-      },
-      "additionalProperties": false
+      "type": "string",
+      "format": "uuid"
     },
     "PluginInstallationDescription": {
       "type": "object",
-      "required": ["environmentPluginGrantId", "pluginPriority", "pluginName", "pluginVersion", "parameters"],
+      "required": ["installationId", "installationName", "pluginPriority", "pluginName", "pluginVersion", "parameters"],
       "properties": {
-        "environmentPluginGrantId": { "type": "string" },
+        "installationId": { "type": "string", "format": "uuid" },
+        "installationName": { "type": "string" },
         "pluginPriority": { "type": "integer" },
         "pluginName": { "type": "string" },
         "pluginVersion": { "type": "string" },
@@ -5799,12 +7818,13 @@
     },
     "PublicOplogEntryCreate": {
       "type": "object",
-      "required": ["type", "timestamp", "agentId", "ownerKind", "agentMode", "componentRevision", "env", "createdBy", "environmentId", "componentSize", "initialTotalLinearMemorySize", "initialActivePlugins", "localAgentConfig", "instanceId"],
+      "required": ["type", "timestamp", "agentId", "agentTypeName", "ownerKind", "agentMode", "componentRevision", "env", "createdBy", "environmentId", "componentSize", "initialTotalLinearMemorySize", "initialActivePlugins", "localAgentConfig", "instanceId", "neverLive", "standaloneTool"],
       "properties": {
         "type": { "const": "Create" },
         "timestamp": { "type": "string" },
         "agentId": { "$ref": "#/definitions/AgentId" },
-        "ownerKind": { "type": "string", "enum": ["component-agent", "ephemeral-external-tool", "oplog-processor"] },
+        "agentTypeName": { "type": ["string", "null"] },
+        "ownerKind": { "type": "string", "enum": ["component-agent", "ephemeral-external-tool", "oplog-processor", "standalone-tool"] },
         "agentMode": { "$ref": "#/definitions/AgentMode" },
         "componentRevision": { "type": "integer", "minimum": 0 },
         "env": { "type": "object", "additionalProperties": { "type": "string" } },
@@ -5815,8 +7835,20 @@
         "componentSize": { "type": "integer", "minimum": 0 },
         "initialTotalLinearMemorySize": { "type": "integer", "minimum": 0 },
         "initialActivePlugins": { "type": "array", "items": { "$ref": "#/definitions/PluginInstallationDescription" } },
-        "originalPhantomId": { "type": ["string", "null"] },
-        "instanceId": { "type": "string" }
+        "instanceId": { "type": "string" },
+        "neverLive": { "type": "boolean" },
+        "standaloneTool": { "oneOf": [{ "$ref": "#/definitions/PublicStandaloneToolInvocation" }, { "type": "null" }] }
+      },
+      "additionalProperties": false
+    },
+    "PublicStandaloneToolInvocation": {
+      "type": "object",
+      "required": ["toolName", "commandPath", "invocationId", "caller"],
+      "properties": {
+        "toolName": { "type": "string" },
+        "commandPath": { "type": "array", "items": { "type": "string" } },
+        "invocationId": { "type": "string", "format": "uuid" },
+        "caller": { "$ref": "#/definitions/PublicCaller" }
       },
       "additionalProperties": false
     },
@@ -5885,14 +7917,49 @@
     },
     "PublicOplogEntryAgentInvocationFinished": {
       "type": "object",
-      "required": ["type", "timestamp", "result", "consumedFuel", "componentRevision"],
+      "required": ["type", "timestamp", "invocationId", "result", "consumedFuel", "componentRevision"],
       "properties": {
         "type": { "const": "AgentInvocationFinished" },
         "timestamp": { "type": "string" },
+        "invocationId": { "type": "string" },
         "result": { "$ref": "#/definitions/PublicAgentInvocationResult" },
         "methodName": { "type": ["string", "null"] },
         "consumedFuel": { "type": "integer" },
         "componentRevision": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": false
+    },
+    "PublicOplogEntryAgentInvocationFailed": {
+      "type": "object",
+      "required": ["type", "timestamp", "invocationId", "error", "startIndex"],
+      "properties": {
+        "type": { "const": "AgentInvocationFailed" },
+        "timestamp": { "type": "string" },
+        "invocationId": { "type": "string" },
+        "error": { "type": "string" },
+        "startIndex": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": false
+    },
+    "PublicOplogEntryAgentInvocationSettled": {
+      "type": "object",
+      "required": ["type", "timestamp", "invocationId", "consumedFuel"],
+      "properties": {
+        "type": { "const": "AgentInvocationSettled" },
+        "timestamp": { "type": "string" },
+        "invocationId": { "type": "string" },
+        "consumedFuel": { "type": "integer" }
+      },
+      "additionalProperties": false
+    },
+    "PublicOplogEntryFilesystemOrderingPoint": {
+      "type": "object",
+      "required": ["type", "timestamp", "anchor", "point"],
+      "properties": {
+        "type": { "const": "FilesystemOrderingPoint" },
+        "timestamp": { "type": "string" },
+        "anchor": { "type": "integer", "minimum": 0 },
+        "point": { "type": "integer", "minimum": 0 }
       },
       "additionalProperties": false
     },
@@ -5918,16 +7985,13 @@
         "type": { "const": "Error" },
         "timestamp": { "type": "string" },
         "kind": { "type": "string", "enum": ["invocation", "recovery"] },
+        "invocationId": { "type": ["string", "null"] },
         "error": { "type": "string" },
         "retryFrom": { "type": "integer", "minimum": 0 },
-        "retryPolicyState": { "oneOf": [{ "$ref": "#/definitions/PublicRetryPolicyState" }, { "type": "null" }] }
+        "retryPolicyState": { "oneOf": [{ "$ref": "#/definitions/PublicRetryPolicyState" }, { "type": "null" }] },
+        "retryAt": { "type": ["string", "null"] },
+        "retryingStartIndex": { "type": ["integer", "null"], "minimum": 0 }
       },
-      "additionalProperties": false
-    },
-    "PublicOplogEntryJump": {
-      "type": "object",
-      "required": ["type", "timestamp", "jump"],
-      "properties": { "type": { "const": "Jump" }, "timestamp": { "type": "string" }, "jump": { "$ref": "#/definitions/OplogRegion" } },
       "additionalProperties": false
     },
     "PublicOplogEntryPendingAgentInvocation": {
@@ -5938,26 +8002,80 @@
     },
     "PublicOplogEntryPendingUpdate": {
       "type": "object",
-      "required": ["type", "timestamp", "targetRevision", "description", "updateAttemptIndex"],
-      "properties": { "type": { "const": "PendingUpdate" }, "timestamp": { "type": "string" }, "targetRevision": { "type": "integer", "minimum": 0 }, "description": { "$ref": "#/definitions/PublicUpdateDescription" }, "updateAttemptIndex": { "type": "integer", "minimum": 0 } },
+      "required": ["type", "timestamp", "targetRevision", "description", "updateAttemptIndex", "requester"],
+      "properties": { "type": { "const": "PendingUpdate" }, "timestamp": { "type": "string" }, "targetRevision": { "type": "integer", "minimum": 0 }, "description": { "$ref": "#/definitions/PublicUpdateDescription" }, "updateAttemptIndex": { "type": "integer", "minimum": 0 }, "requester": { "$ref": "#/definitions/PublicCaller" } },
       "additionalProperties": false
     },
     "PublicOplogEntrySuccessfulUpdate": {
       "type": "object",
       "required": ["type", "timestamp", "targetRevision", "newComponentSize", "newActivePlugins"],
-      "properties": { "type": { "const": "SuccessfulUpdate" }, "timestamp": { "type": "string" }, "targetRevision": { "type": "integer", "minimum": 0 }, "newComponentSize": { "type": "integer", "minimum": 0 }, "newActivePlugins": { "type": "array", "items": { "$ref": "#/definitions/PluginInstallationDescription" } }, "snapshotAssistedDetails": { "anyOf": [{ "$ref": "#/definitions/PublicSnapshotAssistedUpdateDetails" }, { "type": "null" }] } },
+      "properties": { "type": { "const": "SuccessfulUpdate" }, "timestamp": { "type": "string" }, "targetRevision": { "type": "integer", "minimum": 0 }, "newComponentSize": { "type": "integer", "minimum": 0 }, "newActivePlugins": { "type": "array", "items": { "$ref": "#/definitions/PluginInstallationDescription" } }, "snapshotAssistedDetails": { "anyOf": [{ "$ref": "#/definitions/PublicSnapshotAssistedUpdateDetails" }, { "type": "null" }] }, "bootstrap": { "anyOf": [{ "$ref": "#/definitions/OplogRegion" }, { "type": "null" }] } },
       "additionalProperties": false
     },
     "PublicOplogEntryFailedUpdate": {
       "type": "object",
-      "required": ["type", "timestamp", "targetRevision", "updateAttemptIndex"],
-      "properties": { "type": { "const": "FailedUpdate" }, "timestamp": { "type": "string" }, "targetRevision": { "type": "integer", "minimum": 0 }, "details": { "type": ["string", "null"] }, "snapshotAssistedDetails": { "anyOf": [{ "$ref": "#/definitions/PublicFailedSnapshotAssistedUpdateDetails" }, { "type": "null" }] }, "updateAttemptIndex": { "type": ["integer", "null"], "minimum": 0 } },
+      "required": ["type", "timestamp", "targetRevision", "updateAttemptIndex", "failureClass", "divergence"],
+      "properties": { "type": { "const": "FailedUpdate" }, "timestamp": { "type": "string" }, "targetRevision": { "type": "integer", "minimum": 0 }, "details": { "type": ["string", "null"] }, "snapshotAssistedDetails": { "anyOf": [{ "$ref": "#/definitions/PublicFailedSnapshotAssistedUpdateDetails" }, { "type": "null" }] }, "updateAttemptIndex": { "type": ["integer", "null"], "minimum": 0 }, "failureClass": { "$ref": "#/definitions/UpdateFailureClass" }, "divergence": { "anyOf": [{ "$ref": "#/definitions/ReplayDivergence" }, { "type": "null" }] } },
       "additionalProperties": false
+    },
+    "UpdateFailureClass": {
+      "type": "string",
+      "enum": ["divergence", "target-trap", "not-replayable", "target-rejected", "interrupted", "operational", "other"]
+    },
+    "ReplayDivergence": {
+      "type": "object",
+      "required": ["oplogIndex", "expected", "actual", "mismatched", "replayStart"],
+      "properties": {
+        "oplogIndex": { "type": "integer", "minimum": 0 },
+        "expected": { "$ref": "#/definitions/ReplayStep" },
+        "actual": { "$ref": "#/definitions/ReplayStep" },
+        "mismatched": { "type": "array", "items": { "$ref": "#/definitions/StartIdentityField" } },
+        "replayStart": { "anyOf": [{ "$ref": "#/definitions/ReplayStart" }, { "type": "null" }] }
+      },
+      "additionalProperties": false
+    },
+    "ReplayStart": {
+      "oneOf": [
+        { "type": "object", "required": ["type", "snapshotIndex", "rejectedSnapshots"], "properties": { "type": { "const": "Snapshot" }, "snapshotIndex": { "type": "integer", "minimum": 0 }, "rejectedSnapshots": { "type": "array", "items": { "type": "integer", "minimum": 0 } } }, "additionalProperties": false },
+        { "type": "object", "required": ["type", "rejectedSnapshots"], "properties": { "type": { "const": "FullReplay" }, "rejectedSnapshots": { "type": "array", "items": { "type": "integer", "minimum": 0 } } }, "additionalProperties": false }
+      ]
+    },
+    "ReplayStep": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["type", "functionName", "durableFunctionType", "parentStartIndex", "invocationId", "observationalOwner", "carriesRequest", "request"],
+          "properties": {
+            "type": { "const": "HostCall" },
+            "functionName": { "type": "string" },
+            "durableFunctionType": { "$ref": "#/definitions/PublicDurableFunctionType" },
+            "parentStartIndex": { "type": ["integer", "null"], "minimum": 0 },
+            "invocationId": { "anyOf": [{ "$ref": "#/definitions/DurableInvocationId" }, { "type": "null" }] },
+            "observationalOwner": { "type": ["integer", "null"], "minimum": 0 },
+            "carriesRequest": { "type": "boolean" },
+            "request": { "anyOf": [{ "$ref": "#/definitions/TypedSchemaValue" }, { "type": "null" }] }
+          },
+          "additionalProperties": false
+        },
+        { "type": "object", "required": ["type"], "properties": { "type": { "const": "InvocationEnd" } }, "additionalProperties": false },
+        { "type": "object", "required": ["type"], "properties": { "type": { "const": "EndOfHistory" } }, "additionalProperties": false },
+        { "type": "object", "required": ["type", "description"], "properties": { "type": { "const": "Other" }, "description": { "type": "string" } }, "additionalProperties": false }
+      ]
+    },
+    "StartIdentityField": {
+      "type": "string",
+      "enum": ["function-name", "function-type", "invocation-id", "observational-owner", "request-presence", "parent"]
     },
     "PublicOplogEntryGrowMemory": {
       "type": "object",
       "required": ["type", "timestamp", "delta"],
       "properties": { "type": { "const": "GrowMemory" }, "timestamp": { "type": "string" }, "delta": { "type": "integer", "minimum": 0 } },
+      "additionalProperties": false
+    },
+    "PublicOplogEntryMemorySizeReconciled": {
+      "type": "object",
+      "required": ["type", "timestamp", "bytes"],
+      "properties": { "type": { "const": "MemorySizeReconciled" }, "timestamp": { "type": "string" }, "bytes": { "type": "integer", "minimum": 0 } },
       "additionalProperties": false
     },
     "PublicOplogEntryCreateResource": {
@@ -6007,8 +8125,8 @@
     },
     "PublicOplogEntryCancelPendingInvocation": {
       "type": "object",
-      "required": ["type", "timestamp", "idempotencyKey"],
-      "properties": { "type": { "const": "CancelPendingInvocation" }, "timestamp": { "type": "string" }, "idempotencyKey": { "type": "string" } },
+      "required": ["type", "timestamp", "invocationId"],
+      "properties": { "type": { "const": "CancelPendingInvocation" }, "timestamp": { "type": "string" }, "invocationId": { "type": "string" } },
       "additionalProperties": false
     },
     "PublicOplogEntryBeginRemoteTransaction": {
@@ -6069,7 +8187,7 @@
     "PublicOplogEntrySnapshot": {
       "type": "object",
       "required": ["type", "timestamp", "data"],
-      "properties": { "type": { "const": "Snapshot" }, "timestamp": { "type": "string" }, "data": { "$ref": "#/definitions/PublicSnapshotData" }, "filesystemSnapshot": { "type": ["string", "null"] } },
+      "properties": { "type": { "const": "Snapshot" }, "timestamp": { "type": "string" }, "data": { "$ref": "#/definitions/PublicSnapshotData" }, "filesystemSnapshot": { "type": ["string", "null"] }, "bootstrap": { "anyOf": [{ "$ref": "#/definitions/OplogRegion" }, { "type": "null" }] } },
       "additionalProperties": false
     },
     "PublicOplogEntrySnapshotConfirmed": {
@@ -6078,22 +8196,34 @@
       "properties": { "type": { "const": "SnapshotConfirmed" }, "timestamp": { "type": "string" }, "filesystemSnapshot": { "type": "string" } },
       "additionalProperties": false
     },
+    "PublicOplogEntrySpanClosed": {
+      "type": "object",
+      "required": ["type", "timestamp", "resourceStartIndex", "spanFinished"],
+      "properties": { "type": { "const": "SpanClosed" }, "timestamp": { "type": "string" }, "resourceStartIndex": { "type": ["integer", "null"], "minimum": 0 }, "spanFinished": { "$ref": "#/definitions/PublicSpanFinished" } },
+      "additionalProperties": false
+    },
     "PublicOplogEntryOplogProcessorCheckpoint": {
       "type": "object",
-      "required": ["type", "timestamp", "plugin", "targetAgentId", "confirmedUpTo", "sendingUpTo", "lastBatchStart"],
-      "properties": { "type": { "const": "OplogProcessorCheckpoint" }, "timestamp": { "type": "string" }, "plugin": { "$ref": "#/definitions/PluginInstallationDescription" }, "targetAgentId": { "$ref": "#/definitions/AgentId" }, "confirmedUpTo": { "type": "integer", "minimum": 0 }, "sendingUpTo": { "type": "integer", "minimum": 0 }, "lastBatchStart": { "type": "integer", "minimum": 0 } },
+      "required": ["type", "timestamp", "plugin", "sourceComponentRevision", "targetAgentId", "confirmedUpTo", "sendingUpTo", "lastBatchStart"],
+      "properties": { "type": { "const": "OplogProcessorCheckpoint" }, "timestamp": { "type": "string" }, "plugin": { "$ref": "#/definitions/PluginInstallationDescription" }, "sourceComponentRevision": { "type": "integer", "minimum": 0 }, "targetAgentId": { "$ref": "#/definitions/AgentId" }, "confirmedUpTo": { "type": "integer", "minimum": 0 }, "sendingUpTo": { "type": "integer", "minimum": 0 }, "lastBatchStart": { "type": "integer", "minimum": 0 } },
+      "additionalProperties": false
+    },
+    "PublicOplogEntrySecretStandInCreated": {
+      "type": "object",
+      "required": ["type", "timestamp", "secret"],
+      "properties": { "type": { "const": "SecretStandInCreated" }, "timestamp": { "type": "string" }, "secret": { "type": "string" } },
       "additionalProperties": false
     },
     "PublicOplogEntrySetRetryPolicy": {
       "type": "object",
-      "required": ["type", "timestamp", "policy"],
-      "properties": { "type": { "const": "SetRetryPolicy" }, "timestamp": { "type": "string" }, "policy": { "$ref": "#/definitions/PublicNamedRetryPolicy" } },
+      "required": ["type", "timestamp", "invocationId", "policy"],
+      "properties": { "type": { "const": "SetRetryPolicy" }, "timestamp": { "type": "string" }, "invocationId": { "oneOf": [{ "$ref": "#/definitions/DurableInvocationId" }, { "type": "null" }] }, "policy": { "$ref": "#/definitions/PublicNamedRetryPolicy" } },
       "additionalProperties": false
     },
     "PublicOplogEntryRemoveRetryPolicy": {
       "type": "object",
-      "required": ["type", "timestamp", "name"],
-      "properties": { "type": { "const": "RemoveRetryPolicy" }, "timestamp": { "type": "string" }, "name": { "type": "string" } },
+      "required": ["type", "timestamp", "invocationId", "name"],
+      "properties": { "type": { "const": "RemoveRetryPolicy" }, "timestamp": { "type": "string" }, "invocationId": { "oneOf": [{ "$ref": "#/definitions/DurableInvocationId" }, { "type": "null" }] }, "name": { "type": "string" } },
       "additionalProperties": false
     },
     "CardHolder": {
@@ -6232,28 +8362,80 @@
         { "$ref": "#/definitions/PublicAgentInvocationAgentInitialization" },
         { "$ref": "#/definitions/PublicAgentInvocationAgentMethodInvocation" },
         { "$ref": "#/definitions/PublicAgentInvocationExternalTool" },
-        { "type": "object", "required": ["type"], "properties": { "type": { "const": "SaveSnapshot" } }, "additionalProperties": false },
-        { "type": "object", "required": ["type", "snapshot"], "properties": { "type": { "const": "LoadSnapshot" }, "snapshot": { "$ref": "#/definitions/PublicSnapshotData" } }, "additionalProperties": false },
-        { "type": "object", "required": ["type", "idempotencyKey"], "properties": { "type": { "const": "ProcessOplogEntries" }, "idempotencyKey": { "type": "string" } }, "additionalProperties": false },
-        { "type": "object", "required": ["type", "targetRevision"], "properties": { "type": { "const": "ManualUpdate" }, "targetRevision": { "type": "integer", "minimum": 0 } }, "additionalProperties": false }
+        { "type": "object", "required": ["type", "caller"], "properties": { "type": { "const": "SaveSnapshot" }, "caller": { "$ref": "#/definitions/PublicCaller" } }, "additionalProperties": false },
+        { "type": "object", "required": ["type", "snapshot", "caller"], "properties": { "type": { "const": "LoadSnapshot" }, "snapshot": { "$ref": "#/definitions/PublicSnapshotData" }, "caller": { "$ref": "#/definitions/PublicCaller" } }, "additionalProperties": false },
+        { "type": "object", "required": ["type", "invocationId", "caller"], "properties": { "type": { "const": "ProcessOplogEntries" }, "invocationId": { "type": "string" }, "caller": { "$ref": "#/definitions/PublicCaller" } }, "additionalProperties": false },
+        { "type": "object", "required": ["type", "targetRevision", "requester"], "properties": { "type": { "const": "ManualUpdate" }, "targetRevision": { "type": "integer", "minimum": 0 }, "requester": { "$ref": "#/definitions/PublicCaller" } }, "additionalProperties": false }
       ]
     },
     "PublicAgentInvocationAgentInitialization": {
       "type": "object",
-      "required": ["type", "idempotencyKey", "constructorParameters", "traceId", "traceStates", "invocationContext"],
-      "properties": { "type": { "const": "AgentInitialization" }, "idempotencyKey": { "type": "string" }, "constructorParameters": { "$ref": "#/definitions/TypedSchemaValue" }, "traceId": { "type": "string" }, "traceStates": { "type": "array", "items": { "type": "string" } }, "invocationContext": { "$ref": "#/definitions/PublicInvocationContext" } },
+      "required": ["type", "invocationId", "constructorParameters", "traceId", "traceStates", "invocationContext", "caller"],
+      "properties": { "type": { "const": "AgentInitialization" }, "invocationId": { "type": "string" }, "constructorParameters": { "$ref": "#/definitions/TypedSchemaValue" }, "traceId": { "type": "string" }, "traceStates": { "type": "array", "items": { "type": "string" } }, "invocationContext": { "$ref": "#/definitions/PublicInvocationContext" }, "caller": { "$ref": "#/definitions/PublicCaller" } },
       "additionalProperties": false
     },
     "PublicAgentInvocationAgentMethodInvocation": {
       "type": "object",
-      "required": ["type", "idempotencyKey", "methodName", "functionInput", "traceId", "traceStates", "invocationContext"],
-      "properties": { "type": { "const": "AgentMethodInvocation" }, "idempotencyKey": { "type": "string" }, "methodName": { "type": "string" }, "functionInput": { "$ref": "#/definitions/TypedSchemaValue" }, "traceId": { "type": "string" }, "traceStates": { "type": "array", "items": { "type": "string" } }, "invocationContext": { "$ref": "#/definitions/PublicInvocationContext" } },
+      "required": ["type", "invocationId", "methodName", "functionInput", "traceId", "traceStates", "invocationContext", "caller"],
+      "properties": { "type": { "const": "AgentMethodInvocation" }, "invocationId": { "type": "string" }, "methodName": { "type": "string" }, "functionInput": { "$ref": "#/definitions/TypedSchemaValue" }, "traceId": { "type": "string" }, "traceStates": { "type": "array", "items": { "type": "string" } }, "invocationContext": { "$ref": "#/definitions/PublicInvocationContext" }, "caller": { "$ref": "#/definitions/PublicCaller" } },
       "additionalProperties": false
     },
     "PublicAgentInvocationExternalTool": {
       "type": "object",
-      "required": ["type", "idempotencyKey", "toolName", "commandPath", "input", "traceId", "traceStates", "invocationContext"],
-      "properties": { "type": { "const": "ExternalTool" }, "idempotencyKey": { "type": "string" }, "toolName": { "type": "string" }, "commandPath": { "type": "array", "items": { "type": "string" } }, "input": { "$ref": "#/definitions/TypedSchemaValue" }, "traceId": { "type": "string" }, "traceStates": { "type": "array", "items": { "type": "string" } }, "invocationContext": { "$ref": "#/definitions/PublicInvocationContext" } },
+      "required": ["type", "invocationId", "toolName", "commandPath", "input", "traceId", "traceStates", "invocationContext", "caller"],
+      "properties": { "type": { "const": "ExternalTool" }, "invocationId": { "type": "string" }, "toolName": { "type": "string" }, "commandPath": { "type": "array", "items": { "type": "string" } }, "input": { "$ref": "#/definitions/TypedSchemaValue" }, "traceId": { "type": "string" }, "traceStates": { "type": "array", "items": { "type": "string" } }, "invocationContext": { "$ref": "#/definitions/PublicInvocationContext" }, "caller": { "$ref": "#/definitions/PublicCaller" } },
+      "additionalProperties": false
+    },
+    "PublicCaller": {
+      "type": "object",
+      "description": "The caller of a recorded invocation or update request: the principal that started the chain, the principal that made the call, and the tokens presented at the entry point. A user's claims show only with --show-claims.",
+      "required": ["original", "immediate", "tokens"],
+      "properties": {
+        "original": { "$ref": "#/definitions/PublicPrincipal" },
+        "immediate": { "$ref": "#/definitions/PublicPrincipal" },
+        "tokens": { "type": "array", "items": { "$ref": "#/definitions/PublicTokenProvenance" } }
+      },
+      "additionalProperties": false
+    },
+    "PublicPrincipal": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["kind", "pair", "authenticatedAt"],
+          "properties": { "kind": { "const": "user" }, "pair": { "$ref": "#/definitions/Pair" }, "authenticatedAt": { "type": "string" }, "claims": { "type": "object" } },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["kind", "pair", "accountId", "authentication"],
+          "properties": { "kind": { "const": "account" }, "pair": { "$ref": "#/definitions/Pair" }, "accountId": { "type": "string", "format": "uuid" }, "authentication": { "enum": ["apiToken", "bootstrapToken", "signIn"] } },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["kind", "pair", "agentId", "agentType", "environmentId"],
+          "properties": { "kind": { "const": "agent" }, "pair": { "$ref": "#/definitions/Pair" }, "agentId": { "$ref": "#/definitions/AgentId" }, "agentType": { "type": "string" }, "environmentId": { "type": "string", "format": "uuid" } },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["kind", "pair", "environmentId", "toolName"],
+          "properties": { "kind": { "const": "tool" }, "pair": { "$ref": "#/definitions/Pair" }, "environmentId": { "type": "string", "format": "uuid" }, "toolName": { "type": "string" } },
+          "additionalProperties": false
+        },
+        { "type": "object", "required": ["kind"], "properties": { "kind": { "const": "anonymous" } }, "additionalProperties": false }
+      ]
+    },
+    "Pair": {
+      "type": "object",
+      "required": ["issuer", "subject"],
+      "properties": { "issuer": { "type": "string" }, "subject": { "type": "string" } },
+      "additionalProperties": false
+    },
+    "PublicTokenProvenance": {
+      "type": "object",
+      "required": ["id", "maker"],
+      "properties": { "id": { "type": "string", "format": "uuid" }, "maker": { "anyOf": [{ "$ref": "#/definitions/Pair" }, { "type": "null" }] } },
       "additionalProperties": false
     },
     "PublicAgentInvocationResult": {
@@ -6421,7 +8603,7 @@
       "required": ["componentName", "agentId"],
       "properties": {
         "componentName": { "type": "string" },
-        "agentId": { "type": "string" }
+        "agentId": { "type": "string", "format": "uuid" }
       },
       "additionalProperties": false
     },
@@ -6430,7 +8612,7 @@
       "required": ["componentName", "agentId", "error"],
       "properties": {
         "componentName": { "type": "string" },
-        "agentId": { "type": "string" },
+        "agentId": { "type": "string", "format": "uuid" },
         "error": { "type": "string" }
       },
       "additionalProperties": false
@@ -6440,7 +8622,7 @@
       "required": ["componentName", "agentId", "fromRevision", "revision"],
       "properties": {
         "componentName": { "type": "string" },
-        "agentId": { "type": "string" },
+        "agentId": { "type": "string", "format": "uuid" },
         "fromRevision": { "type": "integer", "minimum": 0 },
         "revision": { "type": "integer", "minimum": 0 }
       },
@@ -6448,10 +8630,11 @@
     },
     "AgentRedeploymentMeta": {
       "type": "object",
-      "required": ["componentName", "agentId", "fromRevision", "revision"],
+      "required": ["componentName", "agentId", "recreatedAgentId", "fromRevision", "revision"],
       "properties": {
         "componentName": { "type": "string" },
-        "agentId": { "type": "string" },
+        "agentId": { "type": "string", "format": "uuid" },
+        "recreatedAgentId": { "type": "string", "format": "uuid" },
         "fromRevision": { "type": "integer", "minimum": 0 },
         "revision": { "type": "integer", "minimum": 0 }
       },
@@ -6614,9 +8797,14 @@
     },
     "ComponentDiffPayload": {
       "type": "object",
-      "required": ["wasmChanged", "componentConfigChanged"],
+      "required": ["wasmChanged", "packageMetadataChanged", "componentConfigChanged"],
       "properties": {
         "wasmChanged": { "type": "boolean" },
+        "packageMetadataChanged": { "type": "boolean" },
+        "agentTypeChanges": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/definitions/AgentTypeDiffMapValue" }
+        },
         "componentConfigChanged": { "type": "boolean" },
         "agentTypeProvisionConfigChanges": {
           "type": "object",
@@ -6628,6 +8816,13 @@
         }
       },
       "additionalProperties": false
+    },
+    "AgentTypeDiffMapValue": {
+      "oneOf": [
+        { "type": "string", "enum": ["create", "delete"] },
+        { "$ref": "#/definitions/HashDiffPayload" },
+        { "$ref": "#/definitions/AgentType" }
+      ]
     },
     "AgentTypeProvisionConfigDiffMapValue": {
       "oneOf": [
@@ -6711,8 +8906,9 @@
     },
     "PluginInstallationDiffPayload": {
       "type": "object",
-      "required": ["priorityChanged", "parametersChanged"],
+      "required": ["grantChanged", "priorityChanged", "parametersChanged"],
       "properties": {
+        "grantChanged": { "type": "boolean" },
         "priorityChanged": { "type": "boolean" },
         "parametersChanged": { "type": "boolean" }
       },
@@ -6956,7 +9152,7 @@
     },
     "AgentType": {
       "type": "object",
-      "required": ["type_name", "kind", "description", "source_language", "schema", "constructor", "methods", "dependencies", "mode", "snapshotting", "config"],
+      "required": ["type_name", "kind", "description", "source_language", "schema", "constructor", "methods", "dependencies", "mode", "serial", "snapshotting", "config"],
       "properties": {
         "type_name": { "type": "string" },
         "kind": { "type": "string", "enum": ["regular", "http-router"] },
@@ -6967,9 +9163,34 @@
         "methods": { "type": "array", "items": { "$ref": "#/definitions/AgentMethod" } },
         "dependencies": { "type": "array", "items": { "$ref": "#/definitions/AgentDependency" } },
         "mode": { "$ref": "#/definitions/AgentMode" },
+        "serial": { "type": "boolean" },
         "http_mount": { "oneOf": [{ "$ref": "#/definitions/HttpMountDetails" }, { "type": "null" }] },
         "snapshotting": { "$ref": "#/definitions/Snapshotting" },
-        "config": { "type": "array", "items": { "$ref": "#/definitions/AgentConfigDeclaration" } }
+        "config": { "type": "array", "items": { "$ref": "#/definitions/AgentConfigDeclaration" } },
+        "a2a": { "$ref": "#/definitions/A2aDetails" }
+      },
+      "additionalProperties": false
+    },
+    "A2aDetails": {
+      "type": "object",
+      "required": ["handler"],
+      "properties": {
+        "handler": { "type": "string" },
+        "accepts": { "type": "array", "items": { "type": "string" } },
+        "produces": { "type": "array", "items": { "type": "string" } },
+        "skills": { "type": "array", "items": { "$ref": "#/definitions/A2aSkill" } }
+      },
+      "additionalProperties": false
+    },
+    "A2aSkill": {
+      "type": "object",
+      "required": ["id", "name"],
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "description": { "type": "string" },
+        "tags": { "type": "array", "items": { "type": "string" } },
+        "examples": { "type": "array", "items": { "type": "string" } }
       },
       "additionalProperties": false
     },
@@ -7057,25 +9278,14 @@
           "required": ["tag"],
           "properties": { "tag": { "const": "user-supplied" } },
           "additionalProperties": false
-        },
-        {
-          "type": "object",
-          "required": ["tag", "value"],
-          "properties": { "tag": { "const": "auto-injected" }, "value": { "$ref": "#/definitions/AutoInjectedKind" } },
-          "additionalProperties": false
         }
       ]
     },
-    "AutoInjectedKind": {
-      "type": "string",
-      "enum": ["principal"]
-    },
     "ReadOnlyConfig": {
       "type": "object",
-      "required": ["cachePolicy", "usesPrincipal"],
+      "required": ["cachePolicy"],
       "properties": {
-        "cachePolicy": { "$ref": "#/definitions/CachePolicy" },
-        "usesPrincipal": { "type": "boolean" }
+        "cachePolicy": { "$ref": "#/definitions/CachePolicy" }
       },
       "additionalProperties": false
     },
@@ -7107,14 +9317,15 @@
     },
     "HttpMountDetails": {
       "type": "object",
-      "required": ["pathPrefix", "authDetails", "phantomAgent", "phantomIdBinding", "corsOptions", "webhookSuffix", "staticBindings", "filesystemBindings", "fileResponseHeaders", "openapiProviderMethod"],
+      "required": ["pathPrefix", "authDetails", "phantomAgent", "agentIdBinding", "createRoute", "corsOptions", "webhookSuffix", "staticBindings", "filesystemBindings", "fileResponseHeaders", "openapiProviderMethod"],
       "properties": {
-        "pathPrefix": { "type": "array", "items": { "$ref": "#/definitions/PathSegment" } },
+        "pathPrefix": { "type": "array", "items": { "$ref": "#/definitions/AgentPathSegment" } },
         "authDetails": { "oneOf": [{ "$ref": "#/definitions/AgentHttpAuthDetails" }, { "type": "null" }] },
         "phantomAgent": { "type": "boolean" },
-        "phantomIdBinding": { "oneOf": [{ "$ref": "#/definitions/PhantomIdBinding" }, { "type": "null" }] },
+        "agentIdBinding": { "oneOf": [{ "$ref": "#/definitions/AgentIdBinding" }, { "type": "null" }] },
+        "createRoute": { "type": ["array", "null"], "items": { "$ref": "#/definitions/AgentPathSegment" } },
         "corsOptions": { "$ref": "#/definitions/CorsOptions" },
-        "webhookSuffix": { "type": "array", "items": { "$ref": "#/definitions/PathSegment" } },
+        "webhookSuffix": { "type": "array", "items": { "$ref": "#/definitions/AgentPathSegment" } },
         "staticBindings": { "type": "array", "items": { "$ref": "#/definitions/FileMapping" } },
         "filesystemBindings": { "type": "array", "items": { "$ref": "#/definitions/FileMapping" } },
         "fileResponseHeaders": { "type": "array", "items": { "$ref": "#/definitions/FileResponseHeader" } },
@@ -7122,13 +9333,12 @@
       },
       "additionalProperties": false
     },
-    "PhantomIdBinding": {
+    "AgentIdBinding": {
       "type": "object",
-      "required": ["type", "name", "optional"],
+      "required": ["type", "name"],
       "properties": {
         "type": { "type": "string", "enum": ["Path", "Query"] },
-        "name": { "type": "string" },
-        "optional": { "type": "boolean" }
+        "name": { "type": "string" }
       },
       "additionalProperties": false
     },
@@ -7165,28 +9375,30 @@
         }
       ]
     },
+    "HttpRouteMode": {
+      "type": "string",
+      "enum": ["durableStreams", "plain", "sse", "webSocket"]
+    },
     "HttpEndpointDetails": {
       "type": "object",
-      "required": ["httpMethod", "pathSuffix", "headerVars", "queryVars", "authDetails", "corsOptions", "durableStreams"],
+      "required": ["httpMethod", "pathSuffix", "headerVars", "queryVars", "authDetails", "corsOptions", "mode", "durableStreams"],
       "properties": {
-        "httpMethod": { "$ref": "#/definitions/HttpMethod" },
-        "pathSuffix": { "type": "array", "items": { "$ref": "#/definitions/PathSegment" } },
+        "httpMethod": { "$ref": "#/definitions/AgentHttpMethod" },
+        "pathSuffix": { "type": "array", "items": { "$ref": "#/definitions/AgentPathSegment" } },
         "headerVars": { "type": "array", "items": { "$ref": "#/definitions/HeaderVariable" } },
         "queryVars": { "type": "array", "items": { "$ref": "#/definitions/QueryVariable" } },
         "authDetails": { "oneOf": [{ "$ref": "#/definitions/AgentHttpAuthDetails" }, { "type": "null" }] },
         "corsOptions": { "$ref": "#/definitions/CorsOptions" },
+        "mode": { "oneOf": [{ "$ref": "#/definitions/HttpRouteMode" }, { "type": "null" }] },
         "durableStreams": { "oneOf": [{ "$ref": "#/definitions/DurableStreamRouteOptions" }, { "type": "null" }] }
       },
       "additionalProperties": false
     },
     "DurableStreamRouteOptions": {
       "type": "object",
-      "required": ["slots", "allowExternalWrites", "allowStreamDelete", "allowInvocationDelete", "load"],
+      "required": ["slots", "load"],
       "properties": {
         "slots": { "type": "array", "items": { "$ref": "#/definitions/DurableStreamSlotOptions" } },
-        "allowExternalWrites": { "type": ["boolean", "null"] },
-        "allowStreamDelete": { "type": ["boolean", "null"] },
-        "allowInvocationDelete": { "type": ["boolean", "null"] },
         "load": { "oneOf": [{ "$ref": "#/definitions/DurableStreamRouteLoadOptions" }, { "type": "null" }] }
       },
       "additionalProperties": false
@@ -7216,10 +9428,15 @@
       },
       "additionalProperties": false
     },
+    "AgentPathSegment": {
+      "oneOf": [
+        { "type": "object", "required": ["type", "value"], "properties": { "type": { "const": "Segment" }, "value": { "$ref": "#/definitions/PathSegment" } }, "additionalProperties": false },
+        { "type": "object", "required": ["type", "value"], "properties": { "type": { "const": "SystemVariable" }, "value": { "type": "object", "required": ["value"], "properties": { "value": { "$ref": "#/definitions/SystemVariable" } }, "additionalProperties": false } }, "additionalProperties": false }
+      ]
+    },
     "PathSegment": {
       "oneOf": [
         { "type": "object", "required": ["type", "value"], "properties": { "type": { "const": "Literal" }, "value": { "type": "string" } }, "additionalProperties": false },
-        { "type": "object", "required": ["type", "value"], "properties": { "type": { "const": "SystemVariable" }, "value": { "$ref": "#/definitions/SystemVariable" } }, "additionalProperties": false },
         { "type": "object", "required": ["type", "variableName"], "properties": { "type": { "const": "PathVariable" }, "variableName": { "type": "string" } }, "additionalProperties": false },
         { "type": "object", "required": ["type", "variableName"], "properties": { "type": { "const": "RemainingPathVariable" }, "variableName": { "type": "string" } }, "additionalProperties": false }
       ]
@@ -7249,11 +9466,16 @@
       "properties": { "queryParamName": { "type": "string" }, "variableName": { "type": "string" } },
       "additionalProperties": false
     },
+    "AgentHttpMethod": {
+      "oneOf": [
+        { "type": "object", "required": ["type", "value"], "properties": { "type": { "const": "Method" }, "value": { "$ref": "#/definitions/HttpMethod" } }, "additionalProperties": false },
+        { "type": "object", "required": ["type", "value"], "properties": { "type": { "const": "Any" }, "value": { "type": "object", "properties": {}, "additionalProperties": false } }, "additionalProperties": false }
+      ]
+    },
     "HttpMethod": {
       "oneOf": [
         { "type": "object", "required": ["type"], "properties": { "type": { "enum": ["Get", "Head", "Post", "Put", "Delete", "Connect", "Options", "Trace", "Patch"] } }, "additionalProperties": false },
-        { "type": "object", "required": ["type", "value"], "properties": { "type": { "const": "Custom" }, "value": { "type": "string" } }, "additionalProperties": false },
-        { "type": "object", "required": ["type"], "properties": { "type": { "const": "Any" } }, "additionalProperties": false }
+        { "type": "object", "required": ["type", "value"], "properties": { "type": { "const": "Custom" }, "value": { "type": "string" } }, "additionalProperties": false }
       ]
     },
     "ApiPredicateValue": {
@@ -7651,9 +9873,10 @@
         "$type": { "const": "tool.invoke" },
         "response": {
           "type": "object",
-          "required": ["agentId", "idempotencyKey", "result", "status", "componentRevision", "agentFingerprint", "oplogIndex"],
+          "required": ["invocationId", "agentId", "idempotencyKey", "result", "status", "componentRevision", "agentFingerprint", "oplogIndex"],
           "properties": {
-            "agentId": { "type": "object" },
+            "invocationId": { "type": "string" },
+            "agentId": { "type": "string", "format": "uuid" },
             "idempotencyKey": { "type": "string" },
             "result": { "type": ["object", "null"] },
             "status": {},
@@ -7668,15 +9891,28 @@
     },
     "tool.invoke-session": {
       "type": "object",
-      "description": "Result of a live native external-tool invocation session, with its resolved target and idempotency key.",
+      "description": "Result of a live native external-tool invocation session, with its target, invocation ID and idempotency key.",
       "x-golem-output-mode": "single",
       "x-golem-command": "tool invoke",
-      "required": ["$type", "target", "idempotencyKey", "result"],
+      "required": ["$type", "target", "invocationId", "idempotencyKey", "result"],
       "properties": {
         "$type": { "const": "tool.invoke-session" },
         "target": { "$ref": "#/definitions/PublicNativeToolTarget" },
+        "invocationId": { "type": "string" },
         "idempotencyKey": { "type": "string" },
         "result": { "$ref": "#/definitions/PublicToolInvocationResult" }
+      },
+      "additionalProperties": false
+    },
+    "tool.invoke-help": {
+      "type": "object",
+      "description": "Help of a native external tool or of one of its subcommands, which `golem tool invoke` returns for `-- --help` instead of invoking the tool.",
+      "x-golem-output-mode": "single",
+      "x-golem-command": "tool invoke",
+      "required": ["$type", "help"],
+      "properties": {
+        "$type": { "const": "tool.invoke-help" },
+        "help": { "type": "string" }
       },
       "additionalProperties": false
     },
@@ -7684,11 +9920,10 @@
       "oneOf": [
         {
           "type": "object",
-          "required": ["kind", "componentId", "agentId"],
+          "required": ["kind", "agentId"],
           "properties": {
             "kind": { "const": "agent" },
-            "componentId": { "type": "string", "format": "uuid" },
-            "agentId": { "type": "string" }
+            "agentId": { "type": "string", "format": "uuid" }
           },
           "additionalProperties": false
         },
@@ -7702,6 +9937,99 @@
           "additionalProperties": false
         }
       ]
+    },
+    "InvocationSummary": {
+      "type": "object",
+      "required": ["invocationId", "agentId", "environmentId", "state", "kind", "operation", "acceptedAt", "changedAt"],
+      "properties": {
+        "invocationId": { "type": "string" },
+        "agentId": { "$ref": "#/definitions/AgentId" },
+        "environmentId": { "type": "string" },
+        "state": { "$ref": "#/definitions/InvocationState" },
+        "kind": { "oneOf": [{ "$ref": "#/definitions/InvocationKind" }, { "type": "null" }] },
+        "operation": { "type": ["string", "null"] },
+        "acceptedAt": { "type": ["string", "null"] },
+        "changedAt": { "type": "string" }
+      },
+      "additionalProperties": false
+    },
+    "InvocationState": {
+      "enum": ["scheduled", "pending", "running", "waiting", "retrying", "interrupted", "completed", "background-failed", "failed", "cancelled"]
+    },
+    "InvocationKind": {
+      "enum": ["method", "constructor", "tool"]
+    },
+    "InvocationOutcome": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["type", "value"],
+          "properties": {
+            "type": { "const": "Method" },
+            "value": { "$ref": "#/definitions/ExternalTypedSchemaValue" }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["type", "result"],
+          "properties": {
+            "type": { "const": "Tool" },
+            "result": { "$ref": "#/definitions/NativeToolResult" }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["type", "error"],
+          "properties": {
+            "type": { "const": "Failure" },
+            "error": { "type": "string" }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["type", "value", "error"],
+          "properties": {
+            "type": { "const": "BackgroundFailure" },
+            "value": { "oneOf": [{ "$ref": "#/definitions/ExternalTypedSchemaValue" }, { "type": "null" }] },
+            "error": { "type": "string" }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "NativeToolResult": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["type", "result"],
+          "properties": {
+            "type": { "const": "Success" },
+            "result": { "oneOf": [{ "$ref": "#/definitions/ExternalTypedSchemaValue" }, { "type": "null" }] }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["type", "error"],
+          "properties": {
+            "type": { "const": "Failure" },
+            "error": { "$ref": "#/definitions/JsonValue" }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "ExternalTypedSchemaValue": {
+      "type": "object",
+      "required": ["graph", "value"],
+      "properties": {
+        "graph": { "$ref": "#/definitions/SchemaGraph" },
+        "value": {}
+      },
+      "additionalProperties": false
     },
     "PublicTypedValue": {
       "type": "object",
@@ -8692,7 +11020,7 @@
           "required": ["kind", "value"],
           "properties": {
             "kind": {
-              "enum": ["bool", "s8", "s16", "s32", "s64", "u8", "u16", "u32", "u64", "f32", "f64", "char", "string", "uuid", "datetime", "duration"]
+              "enum": ["bool", "s8", "s16", "s32", "s64", "u8", "u16", "u32", "u64", "f32", "f64", "char", "string", "json", "uuid", "datetime", "duration"]
             },
             "value": {
               "type": "object",
@@ -9197,6 +11525,8 @@
         { "type": "object", "required": ["tag"], "properties": { "tag": { "const": "multimodal" } }, "additionalProperties": false },
         { "type": "object", "required": ["tag"], "properties": { "tag": { "const": "unstructured-text" } }, "additionalProperties": false },
         { "type": "object", "required": ["tag"], "properties": { "tag": { "const": "unstructured-binary" } }, "additionalProperties": false },
+        { "type": "object", "required": ["tag"], "properties": { "tag": { "const": "standard-multimodal" } }, "additionalProperties": false },
+        { "type": "object", "required": ["tag"], "properties": { "tag": { "const": "task-update" } }, "additionalProperties": false },
         { "type": "object", "required": ["tag", "value"], "properties": { "tag": { "const": "other" }, "value": { "type": "string" } }, "additionalProperties": false }
       ]
     },
@@ -9211,7 +11541,7 @@
         {
           "type": "object",
           "required": ["kind", "value"],
-          "properties": { "kind": { "enum": ["string", "char", "uuid"] }, "value": { "type": "string" } },
+          "properties": { "kind": { "enum": ["string", "json", "char", "uuid"] }, "value": { "type": "string" } },
           "additionalProperties": false
         },
         {
@@ -9430,15 +11760,50 @@
     "SecretValuePayload": {
       "type": "object",
       "description": "Secret handle identity and resolution metadata. Plaintext secret material is never included.",
-      "required": ["secretId", "version", "resolvedAt"],
+      "required": ["secretId", "environmentId", "owner", "resolvedAt"],
       "properties": {
         "secretId": { "type": "string" },
+        "environmentId": {
+          "type": "object",
+          "required": ["uuid"],
+          "properties": { "uuid": { "type": "string", "format": "uuid" } },
+          "additionalProperties": false
+        },
+        "owner": { "$ref": "#/definitions/SecretOwner" },
         "configKey": { "type": "array", "items": { "type": "string" } },
-        "version": { "type": "integer", "minimum": 0 },
         "resolvedAt": { "type": "string" },
         "category": { "type": "string" }
       },
       "additionalProperties": false
+    },
+    "SecretOwner": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["kind"],
+          "properties": { "kind": { "const": "environment" } },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["kind", "agentId", "fingerprint"],
+          "properties": {
+            "kind": { "const": "agent" },
+            "agentId": { "type": "string", "format": "uuid" },
+            "fingerprint": { "type": "string", "format": "uuid" }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["kind", "toolName"],
+          "properties": {
+            "kind": { "const": "tool" },
+            "toolName": { "type": "string" }
+          },
+          "additionalProperties": false
+        }
+      ]
     },
     "QuotaTokenValuePayload": {
       "type": "object",
@@ -9497,7 +11862,9 @@
         "environmentId",
         "path",
         "revision",
-        "secretType"
+        "secretType",
+        "hasValue",
+        "destinations"
       ],
       "properties": {
         "$type": {
@@ -9513,12 +11880,8 @@
         "path": { "type": "array", "items": { "type": "string" } },
         "revision": { "type": "integer", "minimum": 0 },
         "secretType": { "$ref": "#/definitions/SchemaGraph" },
-        "secretValue": {
-          "oneOf": [
-            { "$ref": "#/definitions/SchemaValue" },
-            { "type": "null" }
-          ]
-        }
+        "hasValue": { "type": "boolean" },
+        "destinations": { "type": "array", "items": { "type": "string" } }
       },
       "additionalProperties": false
     },
@@ -9558,7 +11921,9 @@
         "environmentId",
         "path",
         "revision",
-        "secretType"
+        "secretType",
+        "hasValue",
+        "destinations"
       ],
       "properties": {
         "$type": {
@@ -9569,12 +11934,8 @@
         "path": { "type": "array", "items": { "type": "string" } },
         "revision": { "type": "integer", "minimum": 0 },
         "secretType": { "$ref": "#/definitions/SchemaGraph" },
-        "secretValue": {
-          "oneOf": [
-            { "$ref": "#/definitions/SchemaValue" },
-            { "type": "null" }
-          ]
-        }
+        "hasValue": { "type": "boolean" },
+        "destinations": { "type": "array", "items": { "type": "string" } }
       },
       "additionalProperties": false
     },
@@ -9611,7 +11972,9 @@
         "environmentId",
         "path",
         "revision",
-        "secretType"
+        "secretType",
+        "hasValue",
+        "destinations"
       ],
       "properties": {
         "$type": {
@@ -9622,12 +11985,8 @@
         "path": { "type": "array", "items": { "type": "string" } },
         "revision": { "type": "integer", "minimum": 0 },
         "secretType": { "$ref": "#/definitions/SchemaGraph" },
-        "secretValue": {
-          "oneOf": [
-            { "$ref": "#/definitions/SchemaValue" },
-            { "type": "null" }
-          ]
-        }
+        "hasValue": { "type": "boolean" },
+        "destinations": { "type": "array", "items": { "type": "string" } }
       },
       "additionalProperties": false
     },
@@ -9638,7 +11997,9 @@
         "environmentId",
         "path",
         "revision",
-        "secretType"
+        "secretType",
+        "hasValue",
+        "destinations"
       ],
       "properties": {
         "id": {
@@ -9658,12 +12019,8 @@
           "minimum": 0
         },
         "secretType": { "$ref": "#/definitions/SchemaGraph" },
-        "secretValue": {
-          "oneOf": [
-            { "$ref": "#/definitions/SchemaValue" },
-            { "type": "null" }
-          ]
-        }
+        "hasValue": { "type": "boolean" },
+        "destinations": { "type": "array", "items": { "type": "string" } }
       },
       "additionalProperties": false
     }
@@ -9738,8 +12095,24 @@
       "rustType": "AgentTypeListView"
     },
     {
-      "type": "agent.cancel-invocation",
-      "rustType": "AgentCancelInvocationResult"
+      "type": "invocation.cancel",
+      "rustType": "InvocationCancelView"
+    },
+    {
+      "type": "invocation.get",
+      "rustType": "InvocationGetView"
+    },
+    {
+      "type": "invocation.get-matches",
+      "rustType": "InvocationGetMatchesView"
+    },
+    {
+      "type": "invocation.list",
+      "rustType": "InvocationListView"
+    },
+    {
+      "type": "agent.create",
+      "rustType": "AgentCreateView"
     },
     {
       "type": "agent.delete",
@@ -9778,12 +12151,28 @@
       "rustType": "AgentsMetadataResponseView"
     },
     {
-      "type": "agent.new",
-      "rustType": "AgentCreateView"
-    },
-    {
       "type": "agent.oplog",
       "rustType": "AgentOplogEntryView"
+    },
+    {
+      "type": "agent.oplog-export",
+      "rustType": "AgentOplogExportReportView"
+    },
+    {
+      "type": "agent.oplog-export-header",
+      "rustType": "AgentOplogExportHeaderView"
+    },
+    {
+      "type": "agent.oplog-export-entry",
+      "rustType": "AgentOplogExportEntryView"
+    },
+    {
+      "type": "agent.oplog-export-coverage",
+      "rustType": "AgentOplogExportCoverageView"
+    },
+    {
+      "type": "agent.oplog-page",
+      "rustType": "AgentOplogPageView"
     },
     {
       "type": "agent.plugin-toggle",
@@ -9812,6 +12201,10 @@
     {
       "type": "agent.update",
       "rustType": "TryUpdateAllWorkersView"
+    },
+    {
+      "type": "agent.upsert",
+      "rustType": "AgentUpsertView"
     },
     {
       "type": "api-token.delete",
@@ -9926,6 +12319,10 @@
       "rustType": "ComponentManifestTraceView"
     },
     {
+      "type": "package.digest",
+      "rustType": "PackageDigest"
+    },
+    {
       "type": "deploy.deployment",
       "rustType": "DeploymentNewView"
     },
@@ -9997,6 +12394,10 @@
     {
       "type": "tool.invoke-session",
       "rustType": "ToolInvocationSessionView"
+    },
+    {
+      "type": "tool.invoke-help",
+      "rustType": "ToolInvokeHelpView"
     },
     {
       "type": "deploy.environment-setup-plan",

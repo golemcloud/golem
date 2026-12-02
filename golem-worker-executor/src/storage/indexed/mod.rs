@@ -20,14 +20,13 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use desert_rust::{BinaryDeserializer, BinarySerializer};
 use golem_common::model::agent::AgentMode;
-use golem_common::model::{AgentId, ShardEpoch};
+use golem_common::model::{OwnedAgentId, ShardEpoch};
 use golem_common::serialization::{DecodeError, decode, serialize};
 use golem_service_base::repo::{RepoError, is_transient_sqlx_error};
 
 pub mod memory;
 pub mod multi_sqlite;
 pub mod postgres;
-pub mod redis;
 pub mod sqlite;
 
 /// Typed error for [`IndexedStorage`] operations.
@@ -274,6 +273,13 @@ fn scan_prefix_upper_bound(prefix: &str) -> Option<String> {
 /// where each entry has a numeric identifier and an arbitrary binary payload. The numeric
 /// identifiers are unique and monotonically increasing within each index, but not necessarily
 /// contiguous.
+///
+/// Keys portable across all backends use [`OwnedAgentId::storage_key`]:
+/// `{environment-uuid}/{agent-uuid}`, with canonical lowercase, hyphenated UUIDs.
+/// In [`IndexedStorageNamespace::StagedOpLog`], a key may also have a `#{stage-uuid}` suffix,
+/// whose UUID uses the same canonical spelling. Postgres requires these formats and returns
+/// [`IndexedStorageError::Other`] for other keys; other backends may accept arbitrary strings.
+/// This restriction applies to index keys, not literal scan prefixes or marker bounds.
 #[async_trait]
 pub trait IndexedStorage: Debug + Sync {
     /// Gets the number of available replicas in the storage cluster
@@ -829,7 +835,7 @@ impl<'a, S: ?Sized + IndexedStorage> LabelledEntityIndexedStorage<'a, S> {
         self.read_try_decode(namespace, key, start_id, end_id)
             .await?
             .into_iter()
-            .map(|(id, value)| Self::expect_decoded(value).map(|value| (id, value)))
+            .map(|(id, value)| Self::expect_decoded(key, id, value).map(|value| (id, value)))
             .collect()
     }
 
@@ -896,7 +902,7 @@ impl<'a, S: ?Sized + IndexedStorage> LabelledEntityIndexedStorage<'a, S> {
     ) -> Result<Option<(u64, V)>, IndexedStorageError> {
         self.first_try_decode(namespace, key)
             .await?
-            .map(|(id, value)| Self::expect_decoded(value).map(|value| (id, value)))
+            .map(|(id, value)| Self::expect_decoded(key, id, value).map(|value| (id, value)))
             .transpose()
     }
 
@@ -929,7 +935,7 @@ impl<'a, S: ?Sized + IndexedStorage> LabelledEntityIndexedStorage<'a, S> {
     ) -> Result<Option<(u64, V)>, IndexedStorageError> {
         self.last_try_decode(namespace, key)
             .await?
-            .map(|(id, value)| Self::expect_decoded(value).map(|value| (id, value)))
+            .map(|(id, value)| Self::expect_decoded(key, id, value).map(|value| (id, value)))
             .transpose()
     }
 
@@ -1002,7 +1008,7 @@ impl<'a, S: ?Sized + IndexedStorage> LabelledEntityIndexedStorage<'a, S> {
     ) -> Result<Option<(u64, V)>, IndexedStorageError> {
         self.closest_try_decode(namespace, key, id)
             .await?
-            .map(|(id, value)| Self::expect_decoded(value).map(|value| (id, value)))
+            .map(|(id, value)| Self::expect_decoded(key, id, value).map(|value| (id, value)))
             .transpose()
     }
 
@@ -1019,14 +1025,16 @@ impl<'a, S: ?Sized + IndexedStorage> LabelledEntityIndexedStorage<'a, S> {
             .map(|(id, bytes)| (id, decode(&bytes))))
     }
 
-    /// Strict reads require a known version; malformed data of a known version stays an error.
-    fn expect_decoded<V>(value: Result<V, DecodeError>) -> Result<V, IndexedStorageError> {
-        match &value {
-            Err(DecodeError::MissingVersion | DecodeError::UnknownVersion(_)) => {
-                Ok(value.expect("invalid serialization version"))
-            }
-            _ => value.map_err(|error| IndexedStorageError::Other(error.to_string())),
-        }
+    fn expect_decoded<V>(
+        key: &str,
+        id: u64,
+        value: Result<V, DecodeError>,
+    ) -> Result<V, IndexedStorageError> {
+        value.map_err(|error| {
+            IndexedStorageError::Other(format!(
+                "Failed to decode entry {id} for key '{key}': {error}"
+            ))
+        })
     }
 
     /// Gets the entry with the closest id to the given id in the index of the given key,
@@ -1047,22 +1055,22 @@ impl<'a, S: ?Sized + IndexedStorage> LabelledEntityIndexedStorage<'a, S> {
 #[derive(Debug, Clone, PartialEq, Eq, Ord, PartialOrd, Hash)]
 pub enum IndexedStorageNamespace {
     OpLog {
-        agent_id: AgentId,
+        owned_agent_id: OwnedAgentId,
         agent_mode: AgentMode,
     },
     StagedOpLog {
-        agent_id: AgentId,
+        owned_agent_id: OwnedAgentId,
         agent_mode: AgentMode,
     },
     CompressedOpLog {
-        agent_id: AgentId,
+        owned_agent_id: OwnedAgentId,
         agent_mode: AgentMode,
         level: usize,
     },
     /// The chunks a blob archive level holds for an agent: the chunk bytes live in blob storage,
     /// and only the chunks listed here are part of the oplog.
     BlobOplogManifest {
-        agent_id: AgentId,
+        owned_agent_id: OwnedAgentId,
         agent_mode: AgentMode,
         level: usize,
     },
@@ -1100,13 +1108,10 @@ mod tests {
         IndexedStorageError, IndexedStorageLabelledApi, IndexedStorageNamespace, ScanResume,
         memory::InMemoryIndexedStorage, scan_prefix_upper_bound, stable_scan_key_bounds,
     };
-    use futures::FutureExt;
-    use golem_common::model::AgentId;
     use golem_common::model::agent::AgentMode;
-    use golem_common::model::component::ComponentId;
+    use golem_common::model::{AgentId, OwnedAgentId};
     use golem_common::serialization::{DecodeError, serialize};
     use proptest::prelude::*;
-    use std::panic::AssertUnwindSafe;
     use test_r::test;
 
     test_r::enable!();
@@ -1116,10 +1121,10 @@ mod tests {
         let storage = InMemoryIndexedStorage::new();
         let labelled = storage.with_entity("test", "decode", "entry");
         let namespace = IndexedStorageNamespace::OpLog {
-            agent_id: AgentId {
-                component_id: ComponentId::new(),
-                agent_id: "decode-errors".to_string(),
-            },
+            owned_agent_id: OwnedAgentId::new(
+                golem_common::model::environment::EnvironmentId(uuid::Uuid::from_u128(1)),
+                &AgentId::from_parts(7, 1),
+            ),
             agent_mode: AgentMode::Durable,
         };
         for (key, bytes, expected) in [
@@ -1162,8 +1167,34 @@ mod tests {
                     .closest_try_decode::<u64>(namespace.clone(), key, 3)
                     .await
                     .unwrap(),
-                Some((7, expected))
+                Some((7, expected.clone()))
             );
+            let reads = [
+                labelled.read::<u64>(namespace.clone(), key, 2, 9).await,
+                labelled
+                    .first::<u64>(namespace.clone(), key)
+                    .await
+                    .map(|entry| entry.into_iter().collect()),
+                labelled
+                    .last::<u64>(namespace.clone(), key)
+                    .await
+                    .map(|entry| entry.into_iter().collect()),
+                labelled
+                    .closest::<u64>(namespace.clone(), key, 3)
+                    .await
+                    .map(|entry| entry.into_iter().collect()),
+            ];
+            reads.into_iter().for_each(|read| match &expected {
+                Ok(value) => assert_eq!(read.unwrap(), vec![(7, *value)]),
+                Err(expected) => {
+                    let error = read.unwrap_err();
+                    assert!(matches!(error, IndexedStorageError::Other(_)));
+                    let message = error.to_string();
+                    assert!(message.contains(key), "{message}");
+                    assert!(message.contains("entry 7"), "{message}");
+                    assert!(message.contains(&expected.to_string()), "{message}");
+                }
+            });
         }
         assert!(
             labelled
@@ -1179,14 +1210,6 @@ mod tests {
                 .unwrap(),
             vec![(7, 37)]
         );
-        for key in ["empty", "unknown"] {
-            assert!(
-                AssertUnwindSafe(labelled.read::<u64>(namespace.clone(), key, 2, 9))
-                    .catch_unwind()
-                    .await
-                    .is_err()
-            );
-        }
         labelled
             .append_raw(namespace.clone(), "malformed", 7, vec![3], None)
             .await

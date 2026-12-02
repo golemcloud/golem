@@ -389,7 +389,7 @@ pub(super) fn admit(
         .get(agent)
         .is_some_and(|job| replaceable(&state, agent, job));
     let skip = if !room {
-        Some(SnapshotSkip::VolumeUnderPressure)
+        Some(SnapshotSkip::DiskUnderPressure)
     } else if all_requested(&state, agent) {
         Some(SnapshotSkip::DeletingAllSnapshots)
     } else if running.is_some() && !replaceable {
@@ -1045,7 +1045,7 @@ pub(super) fn fork_began(mut state: State, from: &AgentSnapshots, flight: &Fligh
     let began = !all_requested(&state, from) && !state.flights.contains_key(flight);
     if began {
         state.busy = with_one_more(state.busy, from);
-        state.flights.insert(flight.clone(), ForkPhase::Copying);
+        state.flights.insert(*flight, ForkPhase::Copying);
     }
     Next::of(Transition::ForkBegan, state, began)
 }

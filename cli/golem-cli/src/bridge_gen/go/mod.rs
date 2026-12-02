@@ -121,11 +121,13 @@ struct AgentNames {
     agent: String,
     id: String,
     client: String,
-    get: String,
-    new_phantom: String,
-    /// The guest client's panicking forms of `get` and `new_phantom`.
-    must_get: String,
-    must_new_phantom: String,
+    upsert: String,
+    create: String,
+    get_by_id: String,
+    /// The guest client's panicking forms of `upsert`, `create` and `get_by_id`.
+    must_upsert: String,
+    must_create: String,
+    must_get_by_id: String,
     /// The typed configuration struct and its option, when the agent declares
     /// local configuration.
     config: Option<(String, String)>,
@@ -146,16 +148,18 @@ impl AgentNames {
                 .collect(),
             // Methods on the client struct that a schema method must not
             // shadow.
-            &["ID", "WithScopeCard"],
+            &["AgentID", "MustAgentID", "WithScopeCard"],
         );
         let inputs = methods.iter().map(|m| format!("{agent}{m}Input")).collect();
         Self {
             id: format!("{agent}ID"),
             client: format!("{agent}Client"),
-            get: format!("Get{agent}"),
-            new_phantom: format!("NewPhantom{agent}"),
-            must_get: format!("MustGet{agent}"),
-            must_new_phantom: format!("MustNewPhantom{agent}"),
+            upsert: format!("Upsert{agent}"),
+            create: format!("Create{agent}"),
+            get_by_id: format!("Get{agent}ByID"),
+            must_upsert: format!("MustUpsert{agent}"),
+            must_create: format!("MustCreate{agent}"),
+            must_get_by_id: format!("MustGet{agent}ByID"),
             config: agent_type
                 .config
                 .iter()
@@ -171,10 +175,12 @@ impl AgentNames {
         let mut out = vec![
             self.id.clone(),
             self.client.clone(),
-            self.get.clone(),
-            self.new_phantom.clone(),
-            self.must_get.clone(),
-            self.must_new_phantom.clone(),
+            self.upsert.clone(),
+            self.create.clone(),
+            self.get_by_id.clone(),
+            self.must_upsert.clone(),
+            self.must_create.clone(),
+            self.must_get_by_id.clone(),
         ];
         if let Some((config, option)) = &self.config {
             out.push(config.clone());
@@ -493,7 +499,9 @@ impl GoBridgeGenerator {
                     "values.UnstructuredBinary[{}]",
                     self.content_markers.marker(false, &mime_types)
                 ),
-                content::Content::BasicMultimodal => "values.Multimodal".to_string(),
+                content::Content::BasicMultimodal => {
+                    "values.MultimodalOf[values.Modality]".to_string()
+                }
                 content::Content::Multimodal(element) => {
                     format!("values.MultimodalOf[{}]", self.named(element)?)
                 }
@@ -793,7 +801,7 @@ impl GoBridgeGenerator {
         writer.doc(&format!(
             "{option} applies the set fields of cfg as configuration overrides."
         ));
-        writer.line(format!("func {option}(cfg {config}) golem.ClientOpt {{"));
+        writer.line(format!("func {option}(cfg {config}) golem.CreateOpt {{"));
         writer.indent();
         writer.line("var entries []golem.ConfigEntry");
         for (decl, ident) in self.local_configs().iter().zip(self.config_field_idents()) {
@@ -896,60 +904,124 @@ impl GoBridgeGenerator {
         ));
         writer.blank();
 
-        // An ephemeral agent has no durable identity, so only phantoms
-        // address one.
-        if !ephemeral {
-            writer.doc(&format!(
-                "{} returns a client for the {agent_name} instance identified by id,\n\
-                 creating it if it does not exist yet. Options address a phantom\n\
-                 (golem.WithPhantomID) and override configuration{}. It returns an\n\
-                 error when the host cannot resolve the target.",
-                n.get,
-                self.config_option_hint()
-            ));
-            writer.line(format!(
-                "func {}(id {}, opts ...golem.ClientOpt) ({}, error) {{",
-                n.get, n.id, n.client
-            ));
-            writer.indent();
-            writer.line(format!("c, err := {remote}.Get(id, opts...)"));
-            writer.line(format!("return {}{{client: c}}, err", n.client));
-            writer.dedent();
-            writer.line("}");
-            writer.blank();
-            write_must_constructor(&n.must_get, &n.get, &n.id, &n.client, &mut writer);
-        }
         writer.doc(&format!(
-            "{} allocates a fresh phantom {agent_name} instance. Options override\n\
-             configuration{}. It returns an error when the host cannot resolve the\n\
+            "{} returns a client for the keyed {agent_name} agent of the constructor\n\
+             parameters id{}. It returns an error when the host cannot resolve the\n\
              target.",
-            n.new_phantom,
-            self.config_option_hint()
+            n.upsert,
+            if ephemeral {
+                "; each call runs on a new one-shot instance"
+            } else {
+                ", which the host creates when it is missing"
+            }
         ));
         writer.line(format!(
-            "func {}(id {}, opts ...golem.ClientOpt) ({}, error) {{",
-            n.new_phantom, n.id, n.client
+            "func {}(id {}) ({}, error) {{",
+            n.upsert, n.id, n.client
         ));
         writer.indent();
-        writer.line(format!("c, err := {remote}.NewPhantom(id, opts...)"));
+        writer.line(format!("c, err := {remote}.Upsert(id)"));
         writer.line(format!("return {}{{client: c}}, err", n.client));
         writer.dedent();
         writer.line("}");
         writer.blank();
         write_must_constructor(
-            &n.must_new_phantom,
-            &n.new_phantom,
-            &n.id,
+            &n.must_upsert,
+            &n.upsert,
+            &format!("id {}", n.id),
+            "id",
             &n.client,
             &mut writer,
         );
+
+        // An ephemeral agent has no durable identity: it is neither created
+        // nor addressed by an ID.
+        if !ephemeral {
+            writer.doc(&format!(
+                "{} creates a {agent_name} agent with the constructor parameters id, and\n\
+                 returns a client for it once its constructor has finished. Without\n\
+                 golem.Keyed the new agent has a new ID and no key; a keyed create of\n\
+                 an existing key fails with a golem.RemoteCallError of kind\n\
+                 golem.RemoteConflict. Options also override configuration{} and add\n\
+                 environment variables (golem.WithEnv).",
+                n.create,
+                self.config_option_hint()
+            ));
+            writer.line(format!(
+                "func {}(id {}, opts ...golem.CreateOpt) ({}, error) {{",
+                n.create, n.id, n.client
+            ));
+            writer.indent();
+            writer.line(format!("c, err := {remote}.Create(id, opts...)"));
+            writer.line(format!("return {}{{client: c}}, err", n.client));
+            writer.dedent();
+            writer.line("}");
+            writer.blank();
+            write_must_constructor(
+                &n.must_create,
+                &n.create,
+                &format!("id {}, opts ...golem.CreateOpt", n.id),
+                "id, opts...",
+                &n.client,
+                &mut writer,
+            );
+
+            writer.doc(&format!(
+                "{} returns a client for the existing {agent_name} agent with the ID. It\n\
+                 never creates the agent: an unknown ID, or the ID of an agent of\n\
+                 another type, is a golem.RemoteCallError of kind golem.RemoteNotFound.",
+                n.get_by_id
+            ));
+            writer.line(format!(
+                "func {}(id golem.AgentID) ({}, error) {{",
+                n.get_by_id, n.client
+            ));
+            writer.indent();
+            writer.line(format!("c, err := {remote}.GetByID(id)"));
+            writer.line(format!("return {}{{client: c}}, err", n.client));
+            writer.dedent();
+            writer.line("}");
+            writer.blank();
+            write_must_constructor(
+                &n.must_get_by_id,
+                &n.get_by_id,
+                "id golem.AgentID",
+                "id",
+                &n.client,
+                &mut writer,
+            );
+
+            writer.doc(
+                "AgentID returns the ID of the client's agent. On a client of the upsert\n\
+                 form the host creates the agent when it is missing.",
+            );
+            writer.line(format!(
+                "func (c {}) AgentID() (golem.AgentID, error) {{",
+                n.client
+            ));
+            writer.indent();
+            writer.line("return c.client.AgentID()");
+            writer.dedent();
+            writer.line("}");
+            writer.blank();
+            writer.doc("MustAgentID is AgentID that panics on a failure.");
+            writer.line(format!(
+                "func (c {}) MustAgentID() golem.AgentID {{",
+                n.client
+            ));
+            writer.indent();
+            writer.line("return c.client.MustAgentID()");
+            writer.dedent();
+            writer.line("}");
+            writer.blank();
+        }
 
         // A scope card rides on the awaited calls only: the host refuses one
         // on a trigger or a schedule.
         writer.doc(
             "WithScopeCard returns a copy of the client whose awaited calls — the\n\
-             call, Must and Async forms — carry card as their scope card, lending\n\
-             the callee its grants for that invocation. The Trigger and Schedule\n\
+             call and Must forms — carry card as their scope card, lending the\n\
+             callee its grants for that invocation. The Trigger and Schedule\n\
              forms never carry one. The card is lent, not moved.\n\
              \n\
              A scope card is valid only during the invocation that derived it. Use\n\
@@ -978,9 +1050,7 @@ impl GoBridgeGenerator {
         Ok(writer.finish(&self.package_name()))
     }
 
-    /// A struct holding the caller-supplied fields of an input schema, in
-    /// schema order. Fields the host injects — the principal — are left out: a
-    /// caller neither knows nor can override them.
+    /// A struct holding the fields of an input schema, in schema order.
     fn write_input_struct(
         &self,
         name: &str,
@@ -1114,41 +1184,30 @@ impl GoBridgeGenerator {
                 format!("return {descriptor}.MustCall(c.client, {input})")
             }],
         );
-        let call_async = &names.call_async[idx];
-        func(
-            format!(
-                "{call_async} starts {} and returns at once with a future, so several\n\
-                 calls can be in flight.",
-                method.name
-            ),
-            call_async,
-            &signature,
-            &format!("*golem.Future[{output}]"),
-            vec![format!("return {descriptor}.CallAsync(c.client, {input})")],
-        );
-
         // A trigger or a schedule cannot hand a stream back, so a method that
         // takes or returns one only has the forms that wait for it.
         if streams {
             return Ok(());
         }
+        let handle = format!("*golem.Invocation[{output}]");
         let trigger = &names.trigger[idx];
         let must_trigger = &names.must_trigger[idx];
         func(
             format!(
-                "{trigger} enqueues {} without waiting for it to run.",
+                "{trigger} starts {} without waiting for it to run, and returns the\n\
+                 handle of the invocation once the target has accepted it.",
                 method.name
             ),
             trigger,
             &signature,
-            "(golem.InvocationID, error)",
+            &format!("({handle}, error)"),
             vec![format!("return {descriptor}.Trigger(c.client, {input})")],
         );
         func(
             format!("{must_trigger} is {trigger} that panics on a failed call."),
             must_trigger,
             &signature,
-            "golem.InvocationID",
+            &handle,
             vec![format!(
                 "return {descriptor}.MustTrigger(c.client, {input})"
             )],
@@ -1161,10 +1220,14 @@ impl GoBridgeGenerator {
         let schedule = &names.schedule[idx];
         let must_schedule = &names.must_schedule[idx];
         func(
-            format!("{schedule} enqueues {} to run at at.", method.name),
+            format!(
+                "{schedule} enqueues {} to run at at, and returns the handle of the\n\
+                 invocation, which can cancel it until it starts.",
+                method.name
+            ),
             schedule,
             &schedule_signature,
-            "(*golem.ScheduledInvocation, error)",
+            &format!("({handle}, error)"),
             vec![format!(
                 "return {descriptor}.Schedule(c.client, at, {input})"
             )],
@@ -1173,25 +1236,40 @@ impl GoBridgeGenerator {
             format!("{must_schedule} is {schedule} that panics on a failed call."),
             must_schedule,
             &schedule_signature,
-            "*golem.ScheduledInvocation",
+            &handle,
             vec![format!(
                 "return {descriptor}.MustSchedule(c.client, at, {input})"
             )],
+        );
+        let invocation = &names.invocation[idx];
+        func(
+            format!(
+                "{invocation} rebuilds the handle of an invocation of {} from the ID\n\
+                 that {trigger} or {schedule} returned. It makes no remote call.",
+                method.name
+            ),
+            invocation,
+            "id golem.InvocationID",
+            &handle,
+            vec![format!("return {descriptor}.Invocation(id)")],
         );
         Ok(())
     }
 }
 
 /// A Must constructor: the error-returning one that panics instead.
-fn write_must_constructor(must: &str, fallible: &str, id: &str, client: &str, w: &mut GoWriter) {
-    w.doc(&format!(
-        "{must} is {fallible} that panics when the host cannot resolve the target."
-    ));
-    w.line(format!(
-        "func {must}(id {id}, opts ...golem.ClientOpt) {client} {{"
-    ));
+fn write_must_constructor(
+    must: &str,
+    fallible: &str,
+    params: &str,
+    args: &str,
+    client: &str,
+    w: &mut GoWriter,
+) {
+    w.doc(&format!("{must} is {fallible} that panics on a failure."));
+    w.line(format!("func {must}({params}) {client} {{"));
     w.indent();
-    w.line(format!("return golem.Must({fallible}(id, opts...))"));
+    w.line(format!("return golem.Must({fallible}({args}))"));
     w.dedent();
     w.line("}");
     w.blank();
@@ -1203,11 +1281,11 @@ fn write_must_constructor(must: &str, fallible: &str, id: &str, client: &str, w:
 struct GuestMethodNames {
     call: Vec<String>,
     must_call: Vec<String>,
-    call_async: Vec<String>,
     trigger: Vec<String>,
     must_trigger: Vec<String>,
     schedule: Vec<String>,
     must_schedule: Vec<String>,
+    invocation: Vec<String>,
 }
 
 impl GuestMethodNames {
@@ -1216,11 +1294,11 @@ impl GuestMethodNames {
         let forms: [fn(&str) -> String; 7] = [
             |m| m.to_string(),
             |m| format!("Must{m}"),
-            |m| format!("{m}Async"),
             |m| format!("Trigger{m}"),
             |m| format!("MustTrigger{m}"),
             |m| format!("Schedule{m}"),
             |m| format!("MustSchedule{m}"),
+            |m| format!("{m}Invocation"),
         ];
         let all = forms
             .iter()
@@ -1232,11 +1310,11 @@ impl GuestMethodNames {
         Self {
             call: next(),
             must_call: next(),
-            call_async: next(),
             trigger: next(),
             must_trigger: next(),
             schedule: next(),
             must_schedule: next(),
+            invocation: next(),
         }
     }
 }
@@ -1292,7 +1370,7 @@ mod tests {
         let names = GuestMethodNames::new(&["Poll".to_string(), "MustPoll".to_string()]);
         assert_eq!(names.call, ["Poll", "MustPoll"]);
         assert_eq!(names.must_call, ["MustPoll2", "MustMustPoll"]);
-        assert_eq!(names.call_async, ["PollAsync", "MustPollAsync"]);
+        assert_eq!(names.invocation, ["PollInvocation", "MustPollInvocation"]);
         assert_eq!(
             names.must_trigger,
             ["MustTriggerPoll", "MustTriggerMustPoll"]

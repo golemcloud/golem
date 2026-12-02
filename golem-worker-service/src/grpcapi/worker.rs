@@ -13,7 +13,10 @@
 // limitations under the License.
 
 use super::error::WorkerTraceErrorKind;
-use super::{bad_request_error, validate_protobuf_agent_id};
+use super::{
+    bad_request_error, validate_protobuf_agent_id, validate_protobuf_environment_id,
+    validate_protobuf_owned_agent_id,
+};
 use crate::service::worker::{
     InvocationRequestStream, InvocationResponseStream, WorkerService, WorkerServiceError,
 };
@@ -44,23 +47,42 @@ use golem_common::model::agent::AgentConfigEntryDto;
 use golem_common::model::agent::AgentTarget;
 use golem_common::model::agent::AgentUpdateMode;
 use golem_common::model::agent::InvocationFreshnessDisposition;
-use golem_common::model::agent::ScheduleId;
 use golem_common::model::card::{CardId, StoredCard};
 use golem_common::model::component::{ComponentId, ComponentRevision};
 use golem_common::model::oplog::OplogIndex;
-use golem_common::model::{AgentFingerprint, AgentId, IdempotencyKey, OwnedAgentId};
+use golem_common::model::{
+    AgentFingerprint, AgentId, IdempotencyKey, IdempotencyScope, InvocationId,
+    InvocationRequestKey, OwnedAgentId, PromiseId,
+};
 use golem_common::recorded_grpc_api_request;
 use golem_schema::proto::golem::common::Empty;
 use golem_service_base::grpc::proto_agent_id_string;
 use golem_service_base::model::auth::AuthCtx;
+use golem_service_base::model::auth::surface::Surface;
 use std::sync::Arc;
 use tonic::{Request, Response, Status};
 use tracing::Instrument;
 
+/// The key of a request. A trusted internal caller keeps the request key that it prepared.
+/// Every other request gets its key from `scope`, the caller scope that this service built from
+/// the verified authority of the request: nothing that the client sends selects the scope.
+fn prepare_request_key(
+    scope: Option<IdempotencyScope>,
+    raw_key: Option<&golem_api_grpc::proto::golem::worker::IdempotencyKey>,
+    prepared: Option<golem_api_grpc::proto::golem::worker::InvocationRequestKey>,
+    trusted_internal_caller: bool,
+) -> Result<InvocationRequestKey, String> {
+    if trusted_internal_caller && let Some(prepared) = prepared {
+        return prepared.try_into();
+    }
+    let raw_key = raw_key.cloned().map(Into::into);
+    Ok(InvocationRequestKey::external(scope, raw_key.as_ref()))
+}
+
 fn service_failure_stream(
     reason: InvocationRejectionReason,
     error: String,
-    idempotency_key: Option<golem_api_grpc::proto::golem::worker::IdempotencyKey>,
+    idempotency_key: Option<golem_schema::proto::golem::common::Uuid>,
     agent_id: Option<golem_api_grpc::proto::golem::worker::AgentId>,
 ) -> InvocationResponseStream {
     Box::pin(stream::once(async move {
@@ -82,15 +104,13 @@ fn service_failure_stream(
 fn request_identity(
     request: &InvocationRequest,
 ) -> (
-    Option<golem_api_grpc::proto::golem::worker::IdempotencyKey>,
+    Option<golem_schema::proto::golem::common::Uuid>,
     Option<golem_api_grpc::proto::golem::worker::AgentId>,
 ) {
     match request.request.as_ref() {
-        Some(invocation_request::Request::Start(start)) => {
-            (start.idempotency_key.clone(), start.agent_id.clone())
-        }
+        Some(invocation_request::Request::Start(start)) => (None, start.target_agent_id().cloned()),
         Some(invocation_request::Request::ResumeAttach(resume)) => {
-            (resume.idempotency_key.clone(), resume.agent_id.clone())
+            (resume.idempotency_key, resume.agent_id)
         }
         _ => (None, None),
     }
@@ -219,6 +239,17 @@ where
     )
 }
 
+/// The caller that a request must carry. A request without one, or with one that does not
+/// decode, is refused: the worker service never makes up a caller for a trusted request.
+fn required_caller(
+    caller: Option<golem_api_grpc::proto::golem::component::Caller>,
+) -> Result<golem_common::model::caller::Caller, GrpcAgentError> {
+    golem_common::model::caller::Caller::try_from(
+        caller.ok_or_else(|| bad_request_error("caller is missing"))?,
+    )
+    .map_err(|e| bad_request_error(format!("failed converting caller: {e}")))
+}
+
 /// The only way to turn a wire-level freshness disposition into the internal
 /// [`InvocationFreshnessDisposition`]. Decoding and trust-sanitization are
 /// deliberately fused into a single function so that no gRPC entry point can
@@ -249,6 +280,7 @@ pub struct WorkerGrpcApi {
 }
 
 #[async_trait::async_trait]
+#[golem_async_trait::region_simple]
 impl GrpcWorkerService for WorkerGrpcApi {
     async fn launch_new_worker(
         &self,
@@ -258,7 +290,6 @@ impl GrpcWorkerService for WorkerGrpcApi {
         let record = recorded_grpc_api_request!(
             "launch_new_worker",
             component_id = ComponentId::render_proto(request.component_id),
-            name = request.name
         );
 
         let response = match self
@@ -292,7 +323,6 @@ impl GrpcWorkerService for WorkerGrpcApi {
         let record = recorded_grpc_api_request!(
             "prepare_worker",
             component_id = ComponentId::render_proto(request.component_id),
-            name = request.name
         );
 
         let response = match self
@@ -463,7 +493,12 @@ impl GrpcWorkerService for WorkerGrpcApi {
         let (_, _, request) = request.into_parts();
         let record = recorded_grpc_api_request!(
             "invoke_agent",
-            agent_id = proto_agent_id_string(&request.agent_id),
+            agent_id = proto_agent_id_string(
+                &request
+                    .target
+                    .as_ref()
+                    .and_then(|target| target.agent_id().cloned())
+            ),
             method_name = request.method_name
         );
 
@@ -557,6 +592,24 @@ impl GrpcWorkerService for WorkerGrpcApi {
                 if !trusted_internal_caller {
                     start.origin_invocation = None;
                 }
+                let request_key = prepare_request_key(
+                    self.worker_service.rest_idempotency_scope(&auth),
+                    start.idempotency_key.as_ref(),
+                    start.request_key.take(),
+                    trusted_internal_caller,
+                );
+                let request_key = match request_key {
+                    Ok(key) => key,
+                    Err(error) => {
+                        return Ok(Response::new(service_failure_stream(
+                            InvocationRejectionReason::Validation,
+                            error,
+                            None,
+                            agent_id,
+                        )));
+                    }
+                };
+                start.request_key = Some(request_key.into());
                 start.freshness_disposition = match sanitize_invocation_freshness_disposition(
                     start.freshness_disposition,
                     trusted_internal_caller,
@@ -571,12 +624,18 @@ impl GrpcWorkerService for WorkerGrpcApi {
                     }
                 };
                 self.worker_service
-                    .invoke_agent_session(start, tail, trusted_internal_caller, auth)
+                    .invoke_agent_session(
+                        start,
+                        tail,
+                        trusted_internal_caller,
+                        auth,
+                        Surface::Internal,
+                    )
                     .await
             }
             invocation_request::Request::ResumeAttach(resume) => {
                 self.worker_service
-                    .resume_agent_session(resume, tail, auth)
+                    .resume_agent_session(resume, tail, auth, Surface::Internal)
                     .await
             }
             _ => unreachable!("the session validator requires start or resume-attach first"),
@@ -589,9 +648,9 @@ impl GrpcWorkerService for WorkerGrpcApi {
             ))),
             Err(error) => {
                 let reason = match &error {
-                    WorkerServiceError::AuthError(_) | WorkerServiceError::LimitError(_) => {
-                        InvocationRejectionReason::Unauthorized
-                    }
+                    WorkerServiceError::AuthError(_)
+                    | WorkerServiceError::AgentAccessDenied { .. }
+                    | WorkerServiceError::LimitError(_) => InvocationRejectionReason::Unauthorized,
                     WorkerServiceError::ComponentNotFound(_)
                     | WorkerServiceError::AgentNotFound(_)
                     | WorkerServiceError::AccountIdNotFound(_) => {
@@ -636,6 +695,48 @@ impl GrpcWorkerService for WorkerGrpcApi {
         Ok(Response::new(CancelInvocationResponse {
             result: Some(response),
         }))
+    }
+
+    async fn invocation_handle(
+        &self,
+        request: Request<golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleRequest>,
+    ) -> Result<
+        Response<golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleResponse>,
+        Status,
+    > {
+        use golem_api_grpc::proto::golem::workerexecutor::v1::{
+            InvocationHandleResponse, invocation_handle_response,
+        };
+        let request = request.into_inner();
+        let record = recorded_grpc_api_request!(
+            "invocation_handle",
+            agent_id = proto_agent_id_string(&request.agent_id),
+        );
+        let result = self
+            .worker_service
+            .invocation_handle(request)
+            .instrument(record.span.clone())
+            .await;
+        match result {
+            Ok(success) => record.succeed(Ok(Response::new(InvocationHandleResponse {
+                result: Some(invocation_handle_response::Result::Success(success)),
+            }))),
+            Err(WorkerServiceError::GolemError(mut error)) => record.fail(
+                Ok(Response::new(InvocationHandleResponse {
+                    result: Some(invocation_handle_response::Result::Failure(
+                        error.clone().into(),
+                    )),
+                })),
+                &mut error,
+            ),
+            Err(error) => {
+                let error: GrpcAgentError = error.into();
+                record.fail(
+                    Err(Status::unavailable("Invocation handle routing failed")),
+                    &mut WorkerTraceErrorKind(&error),
+                )
+            }
+        }
     }
 
     async fn control_durable_stream_attachment(
@@ -762,15 +863,26 @@ impl WorkerGrpcApi {
             .try_into()
             .map_err(|e| bad_request_error(format!("failed converting auth_ctx: {e}")))?;
 
+        if request.invocation.is_some() && !matches!(&auth, AuthCtx::System | AuthCtx::Agent(_)) {
+            return Err(bad_request_error(
+                "invocation is an internal creation context",
+            ));
+        }
+
         let component_id: golem_common::model::component::ComponentId = request
             .component_id
             .and_then(|id| id.try_into().ok())
             .ok_or_else(|| bad_request_error("Missing component id"))?;
 
-        let agent_id = AgentId {
-            component_id,
-            agent_id: request.name,
-        };
+        let constructor: golem_common::model::agent::ParsedAgentKey = request
+            .constructor
+            .ok_or_else(|| bad_request_error("Missing constructor"))?
+            .try_into()
+            .map_err(|e: String| bad_request_error(format!("Invalid constructor: {e}")))?;
+        let unkeyed_id = request
+            .unkeyed_id
+            .map(|id| validate_protobuf_agent_id(Some(id)))
+            .transpose()?;
 
         let config = request
             .config
@@ -779,54 +891,32 @@ impl WorkerGrpcApi {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| bad_request_error(format!("failed converting config: {e}")))?;
 
-        let (latest_component_revision, fingerprint) = if prepare {
-            let method_name = request
-                .method_name
-                .ok_or_else(|| bad_request_error("Missing method name"))?;
-            let freshness_disposition = sanitize_invocation_freshness_disposition(
-                request.freshness_disposition,
-                matches!(&auth, AuthCtx::System | AuthCtx::Agent(_)),
-            );
-            self.worker_service
-                .prepare_for_invocation(
-                    &AgentTarget::Current(agent_id.clone()),
-                    method_name,
-                    request.env,
-                    config,
-                    request.ignore_already_existing,
-                    auth,
-                    request.context,
-                    request.principal,
-                    request.idempotency_key.map(Into::into),
-                    freshness_disposition,
-                )
-                .await?
-        } else if let Some(method_name) = request.method_name {
-            self.worker_service
-                .create_for_invocation(
-                    &AgentTarget::Current(agent_id.clone()),
-                    method_name,
-                    request.env,
-                    config,
-                    request.ignore_already_existing,
-                    auth,
-                    request.context,
-                    request.principal,
-                )
-                .await?
-        } else {
-            self.worker_service
-                .create(
-                    &AgentTarget::Current(agent_id.clone()),
-                    request.env,
-                    config,
-                    request.ignore_already_existing,
-                    auth,
-                    request.context,
-                    request.principal,
-                )
-                .await?
-        };
+        let freshness_disposition = sanitize_invocation_freshness_disposition(
+            request.freshness_disposition,
+            matches!(&auth, AuthCtx::System | AuthCtx::Agent(_)),
+        );
+        let (agent_id, latest_component_revision, fingerprint) = self
+            .worker_service
+            .launch_agent(
+                component_id,
+                constructor,
+                unkeyed_id,
+                request.method_name,
+                prepare,
+                request.env,
+                config,
+                request.ignore_already_existing,
+                auth,
+                request.context,
+                request
+                    .caller
+                    .ok_or_else(|| bad_request_error("caller is missing"))?,
+                request.idempotency_key.map(Into::into),
+                freshness_disposition,
+                request.invocation,
+                Surface::Internal,
+            )
+            .await?;
 
         Ok((agent_id, latest_component_revision, fingerprint))
     }
@@ -841,14 +931,33 @@ impl WorkerGrpcApi {
             .try_into()
             .map_err(|e| bad_request_error(format!("failed converting auth_ctx: {e}")))?;
         let agent_id = validate_protobuf_agent_id(request.agent_id)?;
+        let environment_id = validate_protobuf_environment_id(request.environment_id)?;
 
         let parameters = request
             .complete_parameters
             .ok_or_else(|| bad_request_error("Missing complete parameters"))?;
 
+        let fingerprint = AgentFingerprint(
+            parameters
+                .fingerprint
+                .ok_or_else(|| bad_request_error("Missing fingerprint"))?
+                .into(),
+        );
+        let promise_id = PromiseId {
+            agent_id,
+            fingerprint,
+            oplog_idx: OplogIndex::from_u64(parameters.oplog_idx),
+        };
+
         let result = self
             .worker_service
-            .complete_promise(&agent_id, parameters.oplog_idx, parameters.data, auth)
+            .complete_promise(
+                environment_id,
+                promise_id,
+                parameters.data,
+                auth,
+                Surface::Internal,
+            )
             .await?;
 
         Ok(result)
@@ -860,10 +969,16 @@ impl WorkerGrpcApi {
             .ok_or(bad_request_error("auth_ctx not found"))?
             .try_into()
             .map_err(|e| bad_request_error(format!("failed converting auth_ctx: {e}")))?;
-        let agent_id = validate_protobuf_agent_id(request.agent_id)?;
+        let agent_id = validate_protobuf_owned_agent_id(request.agent_id, request.environment_id)?;
 
         self.worker_service
-            .resume(&agent_id, request.force.unwrap_or(false), auth)
+            .resume(
+                &agent_id,
+                request.force.unwrap_or(false),
+                None,
+                auth,
+                Surface::Internal,
+            )
             .await?;
 
         Ok(())
@@ -880,11 +995,12 @@ impl WorkerGrpcApi {
             .ok_or(bad_request_error("auth_ctx not found"))?
             .try_into()
             .map_err(|e| bad_request_error(format!("failed converting auth_ctx: {e}")))?;
-        let agent_id = validate_protobuf_agent_id(request.agent_id)?;
+        let agent_id = validate_protobuf_owned_agent_id(request.agent_id, request.environment_id)?;
         let target_revision: ComponentRevision = request
             .target_revision
             .try_into()
             .map_err(|e| bad_request_error(format!("failed converting target_revision: {e}")))?;
+        let requester = required_caller(request.caller)?;
 
         self.worker_service
             .update(
@@ -892,7 +1008,10 @@ impl WorkerGrpcApi {
                 worker_update_mode,
                 target_revision,
                 disable_wakeup,
+                None,
+                Some(requester),
                 auth,
+                Surface::Internal,
             )
             .await
             .map_err(Into::into)
@@ -904,12 +1023,25 @@ impl WorkerGrpcApi {
             .ok_or(bad_request_error("auth_ctx not found"))?
             .try_into()
             .map_err(|e| bad_request_error(format!("failed converting auth_ctx: {e}")))?;
-        let source_agent_id = validate_protobuf_agent_id(request.source_agent_id)?;
-        let target_agent_id = validate_protobuf_agent_id(request.target_agent_id)?;
+        let source_agent_id =
+            validate_protobuf_owned_agent_id(request.source_agent_id, request.environment_id)?;
+        let target_agent_id = request
+            .target_agent_id
+            .map(|id| validate_protobuf_agent_id(Some(id)))
+            .transpose()?;
         let oplog_idx = OplogIndex::from_u64(request.oplog_index_cutoff);
+        let caller = required_caller(request.caller)?;
 
         self.worker_service
-            .fork_worker(&source_agent_id, &target_agent_id, oplog_idx, auth)
+            .fork_worker(
+                &source_agent_id,
+                target_agent_id,
+                oplog_idx,
+                Some(caller),
+                None,
+                auth,
+                Surface::Internal,
+            )
             .await?;
 
         Ok(())
@@ -922,7 +1054,7 @@ impl WorkerGrpcApi {
             .try_into()
             .map_err(|e| bad_request_error(format!("failed converting auth_ctx: {e}")))?;
 
-        let agent_id = validate_protobuf_agent_id(request.agent_id)?;
+        let agent_id = validate_protobuf_owned_agent_id(request.agent_id, request.environment_id)?;
 
         let target = request
             .target
@@ -935,11 +1067,17 @@ impl WorkerGrpcApi {
                 .resolved_revert
                 .map(|resolved| golem_common::model::agent::ResolvedRevert {
                     last_oplog_index: OplogIndex::from_u64(resolved.last_oplog_index),
-                    observed_oplog_index: OplogIndex::from_u64(resolved.observed_oplog_index),
                 });
 
         self.worker_service
-            .revert_worker_prepared(&agent_id, target, resolved_revert, auth)
+            .revert_worker_prepared(
+                &agent_id,
+                target,
+                resolved_revert,
+                None,
+                auth,
+                Surface::Internal,
+            )
             .await?;
 
         Ok(())
@@ -965,6 +1103,13 @@ impl WorkerGrpcApi {
             .try_into()
             .map_err(|e| bad_request_error(format!("failed converting auth_ctx: {e}")))?;
         let trusted_internal_caller = matches!(&auth, AuthCtx::System | AuthCtx::Agent(_));
+        let request_key = prepare_request_key(
+            self.worker_service.rest_idempotency_scope(&auth),
+            request.idempotency_key.as_ref(),
+            request.request_key,
+            trusted_internal_caller,
+        )
+        .map_err(bad_request_error)?;
         if request.scope_card.is_some() && !trusted_internal_caller {
             return Err(bad_request_error(
                 "scope cards are accepted only from trusted internal callers",
@@ -982,7 +1127,10 @@ impl WorkerGrpcApi {
             trusted_internal_caller,
         );
 
-        let agent_id = validate_protobuf_agent_id(request.agent_id)?;
+        let environment_id = validate_protobuf_environment_id(request.environment_id)?;
+        let proto_target = request
+            .target
+            .ok_or_else(|| bad_request_error("Missing target"))?;
 
         if !is_lookup {
             if request.method_name.is_none() {
@@ -997,35 +1145,67 @@ impl WorkerGrpcApi {
             }
         }
 
-        let principal = request
-            .principal
-            .unwrap_or_else(|| golem_common::model::agent::Principal::anonymous().into());
+        let caller = request
+            .caller
+            .ok_or_else(|| bad_request_error("caller is missing"))?;
 
-        let environment_id = request
-            .environment_id
-            .map(|id| id.try_into())
-            .transpose()
-            .map_err(|e| bad_request_error(format!("invalid environment_id: {e}")))?;
-
-        let output = self
-            .worker_service
-            .invoke_agent(
-                &AgentTarget::Current(agent_id),
-                request.method_name,
-                request.method_parameters,
-                request.mode,
-                request.schedule_at,
-                request.idempotency_key.map(|k| k.into()),
-                request.context,
-                trusted_internal_caller,
-                freshness_disposition,
-                config,
-                auth,
-                principal,
-                environment_id,
-                request.scope_card,
-            )
-            .await?;
+        let output = if is_lookup {
+            self.worker_service
+                .lookup_agent_invocation(
+                    golem_api_grpc::proto::golem::worker::InvocationStart {
+                        target: Some(proto_target),
+                        idempotency_key: request.idempotency_key,
+                        request_key: Some(request_key.into()),
+                        context: request.context,
+                        caller: Some(caller),
+                        environment_id: Some(environment_id.into()),
+                        attempt_id: Some(uuid::Uuid::new_v4().into()),
+                        expected_callee_fingerprint: request.expected_callee_fingerprint,
+                        ..Default::default()
+                    },
+                    auth,
+                    Surface::Internal,
+                )
+                .await?
+        } else {
+            let target = AgentTarget::try_from(proto_target)
+                .map_err(|e| bad_request_error(format!("Invalid target: {e}")))?;
+            let constructor = request
+                .constructor
+                .map(golem_common::model::agent::ParsedAgentKey::try_from)
+                .transpose()
+                .map_err(|e| bad_request_error(format!("Invalid constructor: {e}")))?;
+            let component_id = request
+                .component_id
+                .map(ComponentId::try_from)
+                .transpose()
+                .map_err(|e| bad_request_error(format!("Invalid component_id: {e}")))?;
+            self.worker_service
+                .invoke_agent(
+                    environment_id,
+                    target,
+                    constructor,
+                    component_id,
+                    request.method_name,
+                    request.method_parameters,
+                    request.mode,
+                    request.schedule_at,
+                    request_key,
+                    request.context,
+                    trusted_internal_caller,
+                    freshness_disposition,
+                    config,
+                    auth,
+                    caller,
+                    request.scope_card,
+                    request
+                        .expected_callee_fingerprint
+                        .map(|fingerprint| AgentFingerprint(fingerprint.into())),
+                    request.requires_own_record,
+                    Surface::Internal,
+                )
+                .await?
+        };
 
         let result_value = match &output.result {
             golem_common::model::AgentInvocationResult::AgentMethod { output } => {
@@ -1076,7 +1256,7 @@ impl WorkerGrpcApi {
             .try_into()
             .map_err(|e| bad_request_error(format!("invalid component_revision: {e}")))?;
 
-        let idempotency_key: IdempotencyKey = request
+        let idempotency_key: InvocationId = request
             .idempotency_key
             .ok_or_else(|| bad_request_error("Missing idempotency_key"))?
             .into();
@@ -1090,11 +1270,21 @@ impl WorkerGrpcApi {
         let metadata = request
             .metadata
             .ok_or_else(|| bad_request_error("Missing metadata"))?;
+        let caller = request
+            .caller
+            .ok_or_else(|| bad_request_error("caller is missing"))?;
+
+        let component_id: ComponentId = request
+            .component_id
+            .ok_or_else(|| bad_request_error("Missing component_id"))?
+            .try_into()
+            .map_err(|e| bad_request_error(format!("invalid component_id: {e}")))?;
 
         self.worker_service
             .process_oplog_entries(
                 &agent_id,
                 environment_id,
+                component_id,
                 component_revision,
                 idempotency_key,
                 account_id,
@@ -1103,6 +1293,7 @@ impl WorkerGrpcApi {
                 OplogIndex::from_u64(request.first_entry_index),
                 request.entries,
                 auth,
+                caller,
             )
             .await?;
 
@@ -1165,42 +1356,21 @@ impl WorkerGrpcApi {
 
         let agent_id = validate_protobuf_agent_id(request.agent_id)?;
 
-        let idempotency_key: IdempotencyKey = request
+        let idempotency_key: InvocationId = request
             .idempotency_key
             .ok_or_else(|| bad_request_error("Missing idempotency_key"))?
             .into();
 
-        if let Some(scheduled) = request.scheduled {
-            let owner = validate_protobuf_agent_id(scheduled.owner_agent_id)?;
-            let receipt = ScheduleId {
-                id: scheduled
-                    .schedule_id
-                    .ok_or_else(|| bad_request_error("Missing schedule_id"))?
-                    .into(),
-            };
-            let environment = scheduled
-                .target_environment_id
-                .ok_or_else(|| bad_request_error("Missing target_environment_id"))?
-                .try_into()
-                .map_err(|error| {
-                    bad_request_error(format!("invalid target_environment_id: {error}"))
-                })?;
-            return self
-                .worker_service
-                .cancel_scheduled_invocation(
-                    &OwnedAgentId::new(environment, &agent_id),
-                    &idempotency_key,
-                    receipt,
-                    &owner,
-                    auth,
-                )
-                .await
-                .map_err(Into::into);
-        }
-
+        let environment_id = validate_protobuf_environment_id(request.environment_id)?;
         let canceled = self
             .worker_service
-            .cancel_invocation(&agent_id, &idempotency_key, auth)
+            .cancel_invocation(
+                &OwnedAgentId::new(environment_id, &agent_id),
+                &IdempotencyKey::new(idempotency_key.to_string()),
+                None,
+                auth,
+                Surface::Internal,
+            )
             .await?;
 
         Ok(canceled)
@@ -1251,6 +1421,7 @@ impl WorkerGrpcApi {
                 expected_consumer_fingerprint,
                 request.payload,
                 auth_ctx,
+                Surface::Internal,
             )
             .await
             .map_err(Into::into)
@@ -1302,6 +1473,7 @@ impl WorkerGrpcApi {
                 expected_consumer_fingerprint,
                 request.payload,
                 auth_ctx,
+                Surface::Internal,
             )
             .await
             .map_err(Into::into)
@@ -1310,12 +1482,93 @@ impl WorkerGrpcApi {
 
 #[cfg(test)]
 mod freshness_tests {
-    use super::sanitize_invocation_freshness_disposition;
+    use super::{prepare_request_key, sanitize_invocation_freshness_disposition};
     use golem_common::model::agent::InvocationFreshnessDisposition;
+    use golem_common::model::{IdempotencyKey, IdempotencyScope, InvocationRequestKey};
     use test_r::test;
 
     const KNOWN_FRESH_WIRE: i32 =
         golem_api_grpc::proto::golem::worker::v1::InvocationFreshnessDisposition::KnownFresh as i32;
+
+    #[test]
+    fn prepared_provenance_is_preserved_only_with_trusted_capability() {
+        let scope = |subject: &str| IdempotencyScope::Pair {
+            issuer: "https://issuer.example".to_string(),
+            subject: subject.to_string(),
+        };
+        let raw = IdempotencyKey::from("public-key");
+        let wire_raw = raw.clone().into();
+        let forged = [
+            InvocationRequestKey::Internal(IdempotencyKey::from("internal-key")),
+            InvocationRequestKey::RouteSession {
+                scope: "route".into(),
+                key: raw.clone(),
+            },
+            InvocationRequestKey::External {
+                scope: scope("another-caller"),
+                key: raw.clone(),
+            },
+            InvocationRequestKey::Unkeyed(uuid::Uuid::new_v4()),
+        ];
+        for prepared in forged {
+            assert_eq!(
+                prepare_request_key(
+                    Some(scope("caller")),
+                    Some(&wire_raw),
+                    Some(prepared.clone().into()),
+                    false
+                )
+                .unwrap(),
+                InvocationRequestKey::external(Some(scope("caller")), Some(&raw))
+            );
+            assert_eq!(
+                prepare_request_key(
+                    Some(scope("caller")),
+                    Some(&wire_raw),
+                    Some(prepared.clone().into()),
+                    true
+                )
+                .unwrap(),
+                prepared
+            );
+        }
+        let malformed = golem_api_grpc::proto::golem::worker::InvocationRequestKey::default();
+        assert!(
+            prepare_request_key(
+                Some(scope("caller")),
+                Some(&wire_raw),
+                Some(malformed.clone()),
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            prepare_request_key(
+                Some(scope("caller")),
+                Some(&wire_raw),
+                Some(malformed),
+                false
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn system_without_explicit_provenance_remains_unkeyed() {
+        let raw = IdempotencyKey::from("looks-like-an-internal-key").into();
+        let first = prepare_request_key(None, Some(&raw), None, true).unwrap();
+        let second = prepare_request_key(None, Some(&raw), None, true).unwrap();
+        assert!(matches!(first, InvocationRequestKey::Unkeyed(_)));
+        assert_ne!(first, second);
+        assert_eq!(
+            prepare_request_key(None, Some(&raw), Some(first.clone().into()), true).unwrap(),
+            first
+        );
+        assert_ne!(
+            prepare_request_key(None, Some(&raw), Some(first.clone().into()), false).unwrap(),
+            first
+        );
+    }
 
     #[test]
     fn invocation_freshness_defaults_unknown_values_to_may_exist() {
@@ -1347,6 +1600,38 @@ mod freshness_tests {
 }
 
 #[cfg(test)]
+mod caller_tests {
+    use super::required_caller;
+    use golem_api_grpc::proto::golem::worker::v1::agent_error;
+    use golem_common::model::caller::{AccountAuthentication, AccountPrincipal, Caller, Principal};
+    use test_r::test;
+
+    #[test]
+    fn a_request_without_a_caller_is_refused() {
+        let error = required_caller(None).unwrap_err();
+        match error.error {
+            Some(agent_error::Error::BadRequest(body)) => {
+                assert_eq!(body.errors, vec!["caller is missing".to_string()])
+            }
+            other => panic!("expected a bad request, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_request_keeps_the_caller_it_carries() {
+        let caller = Caller::entry(Principal::Account(AccountPrincipal {
+            issuer: "https://golem.example".to_string(),
+            account_id: golem_common::model::account::AccountId::new(),
+            authentication: AccountAuthentication::ApiToken,
+        }));
+        assert_eq!(
+            required_caller(Some(caller.clone().into())).unwrap(),
+            caller
+        );
+    }
+}
+
+#[cfg(test)]
 mod protocol_tests {
     use super::{validated_request_tail, validated_response_stream};
     use futures::{FutureExt, StreamExt, stream};
@@ -1355,10 +1640,10 @@ mod protocol_tests {
     use golem_api_grpc::proto::golem::worker::{
         AgentId, DurableStreamHandle, DurableStreamMapping, IdempotencyKey, InvocationAccepted,
         InvocationRequest, InvocationResponse, InvocationSessionCompletion,
-        InvocationSessionResult, InvocationStart, OutputStreamEnd, OutputStreamItem, ResumeAttach,
-        ResumeOperation, StreamCursor, StreamInvocationIdentity, StreamMappingRole,
-        invocation_request, invocation_response, invocation_session_completion,
-        invocation_session_result,
+        InvocationSessionResult, InvocationStart, OutputStreamItem, ResumeAttach, ResumeOperation,
+        StreamCursor, StreamDirection, StreamEnd, StreamInvocationIdentity, StreamMappingRole,
+        StreamTerminalAuthor, invocation_request, invocation_response,
+        invocation_session_completion, invocation_session_result,
     };
     use golem_schema::proto::golem::common::{Empty, Uuid};
     use golem_schema::proto::golem::schema::{SchemaValue, schema_value};
@@ -1366,22 +1651,15 @@ mod protocol_tests {
     use test_r::test;
     use tonic::Status;
 
-    fn key() -> Option<IdempotencyKey> {
-        Some(IdempotencyKey {
-            value: "session-key".to_string(),
+    fn key() -> Option<Uuid> {
+        Some(Uuid {
+            high_bits: 0,
+            low_bits: 6,
         })
     }
 
     fn agent_id() -> Option<AgentId> {
-        Some(AgentId {
-            component_id: Some(golem_api_grpc::proto::golem::component::ComponentId {
-                value: Some(Uuid {
-                    high_bits: 0,
-                    low_bits: 20,
-                }),
-            }),
-            name: "agent".to_string(),
-        })
+        Some(golem_common::model::AgentId::from_parts(7, 20).into())
     }
 
     fn start() -> InvocationRequest {
@@ -1391,7 +1669,9 @@ mod protocol_tests {
                 input: Some(SchemaValue {
                     value: Some(schema_value::Value::U8Value(1)),
                 }),
-                idempotency_key: key(),
+                idempotency_key: Some(IdempotencyKey {
+                    value: "session-key".to_string(),
+                }),
                 ..Default::default()
             })),
         }
@@ -1592,13 +1872,20 @@ mod protocol_tests {
                     },
                 )));
                 if complete_children {
-                    frames.push(response(invocation_response::Response::OutputEnd(
-                        OutputStreamEnd {
+                    frames.push(response(invocation_response::Response::StreamEnd(
+                        StreamEnd {
                             transport_stream_id: id,
                             durable_stream_id: Some(uuid(id)),
                             durable_offset: offset(3),
                             epoch: 2,
                             producer_sequence: 2,
+                            direction: StreamDirection::Output as i32,
+                            authored_by: StreamTerminalAuthor::Guest as i32,
+                            outcome: Some(
+                                golem_common::model::durable_stream::StreamTerminal::Finished
+                                    .try_into()
+                                    .unwrap(),
+                            ),
                         },
                     )));
                 }

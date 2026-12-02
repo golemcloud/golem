@@ -38,6 +38,7 @@ use crate::schema::graph::SchemaGraph;
 use crate::schema::host_managed::HostManagedKind;
 use crate::schema::metadata::{MetadataEnvelope, Role, TypeId};
 use crate::schema::schema_type::SchemaType;
+use crate::schema::validation::a2a_handler::{A2aHandlerError, validate_a2a_handler};
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 
@@ -81,6 +82,11 @@ pub enum PlacementError {
     /// A [`SchemaType::Future`] node appeared in a schema boundary. Future
     /// values are not part of the agent ABI.
     FutureNotAllowed { scope: SchemaScope },
+    /// The agent type's A2A handler breaks the A2A handler contract.
+    InvalidA2aHandler {
+        handler: String,
+        error: A2aHandlerError,
+    },
 }
 
 impl Display for PlacementError {
@@ -107,6 +113,9 @@ impl Display for PlacementError {
             }
             PlacementError::FutureNotAllowed { scope } => {
                 write!(f, "future values are not allowed in scope {scope:?}")
+            }
+            PlacementError::InvalidA2aHandler { handler, error } => {
+                write!(f, "A2A handler `{handler}` is not valid: {error}")
             }
         }
     }
@@ -343,7 +352,10 @@ fn walk_type<'a>(
 }
 
 fn has_multimodal_role(metadata: &MetadataEnvelope) -> bool {
-    matches!(metadata.role, Some(Role::Multimodal))
+    matches!(
+        metadata.role,
+        Some(Role::Multimodal | Role::StandardMultimodal)
+    )
 }
 
 /// Whether `ty` is a `list<variant<…>>` (or `fixed-list<variant<…>>`) tagged
@@ -455,6 +467,13 @@ pub fn validate_agent_type_placement(ty: &AgentTypeSchema) -> Result<(), Vec<Pla
         walk_agent_dependency(dep, &mut errors);
     }
 
+    if let (Some(a2a), Err(error)) = (&ty.a2a, validate_a2a_handler(ty)) {
+        errors.push(PlacementError::InvalidA2aHandler {
+            handler: a2a.handler.clone(),
+            error,
+        });
+    }
+
     if errors.is_empty() {
         Ok(())
     } else {
@@ -505,7 +524,6 @@ fn walk_agent_method(
             for field in fields {
                 let scope = match field.source {
                     FieldSource::UserSupplied => SchemaScope::AgentMethodInput,
-                    FieldSource::AutoInjected(_) => SchemaScope::Boundary,
                 };
                 let mut visited = Vec::new();
                 walk_type(

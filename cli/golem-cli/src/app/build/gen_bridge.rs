@@ -568,6 +568,11 @@ async fn collect_agent_manifest_targets_for_entry(
     }
 
     let is_matching_all = matchers.remove("*");
+    // An agent type matcher reads the metadata of every source component, also after a match,
+    // so that the metadata index rejects an agent type that two components define.
+    let has_agent_type_matchers = matchers
+        .iter()
+        .any(|matcher| !application_component_names.contains(matcher.as_str()));
 
     for component_name in source_component_names {
         if skip_missing_sources && !ctx.application().component(component_name).wasm().exists() {
@@ -576,12 +581,7 @@ async fn collect_agent_manifest_targets_for_entry(
 
         let is_matching_component = matchers.remove(component_name.as_str());
 
-        if !is_matching_all
-            && !is_matching_component
-            && matchers
-                .iter()
-                .all(|matcher| application_component_names.contains(matcher.as_str()))
-        {
+        if !is_matching_all && !is_matching_component && !has_agent_type_matchers {
             continue;
         }
 
@@ -2010,7 +2010,6 @@ mod tests {
     use super::*;
     use crate::model::app::{Application, ApplicationPreload, ComponentPresetSelector};
     use crate::model::app_raw;
-    use golem_common::model::Empty;
     use golem_common::model::agent::{AgentConfigSource, AgentMode, AgentTypeName, Snapshotting};
     use golem_common::model::component::ComponentName;
     use golem_common::schema::agent::AgentConfigDeclarationSchema;
@@ -2018,9 +2017,10 @@ mod tests {
         CommandNode, CommandTree, Doc, Globals, MonomorphicToolMiddlewareScope, Tool,
     };
     use golem_common::schema::{
-        AgentConstructorSchema, AgentMethodSchema, AgentTypeSchema, AutoInjectedKind, InputSchema,
-        NamedField, OutputSchema, SchemaGraph, SchemaType,
+        AgentConstructorSchema, AgentMethodSchema, AgentTypeSchema, InputSchema, NamedField,
+        OutputSchema, SchemaGraph, SchemaType,
     };
+    use golem_schema::Empty;
     use indoc::indoc;
     use strum::IntoEnumIterator;
     use tempfile::{TempDir, tempdir};
@@ -2950,17 +2950,11 @@ components:
             BridgeSdkTargetSubject::Agent(agent) => agent,
             BridgeSdkTargetSubject::Tool { .. } => unreachable!(),
         };
-        constructor_agent.constructor.input_schema = InputSchema::parameters([
-            NamedField::user_supplied(
+        constructor_agent.constructor.input_schema =
+            InputSchema::parameters([NamedField::user_supplied(
                 "authorization",
                 SchemaType::permission_card(Default::default()),
-            ),
-            NamedField::auto_injected(
-                "host-secret",
-                AutoInjectedKind::Principal,
-                SchemaType::secret(Default::default()),
-            ),
-        ]);
+            )]);
 
         let error = validate_host_managed_bridge_targets(&[constructor_target])
             .unwrap_err()
@@ -3007,19 +3001,6 @@ components:
             source: AgentConfigSource::Secret,
             path: vec!["credentials".to_string()],
             value_type: SchemaType::secret(Default::default()),
-        });
-        agent.methods.push(AgentMethodSchema {
-            name: "inspect".to_string(),
-            description: String::new(),
-            prompt_hint: None,
-            input_schema: InputSchema::parameters([NamedField::auto_injected(
-                "authority",
-                AutoInjectedKind::Principal,
-                SchemaType::permission_card(Default::default()),
-            )]),
-            output_schema: OutputSchema::Unit,
-            http_endpoint: vec![],
-            read_only: None,
         });
 
         validate_host_managed_bridge_targets(&[target]).unwrap();
@@ -3198,9 +3179,11 @@ components:
             methods: vec![],
             dependencies: vec![],
             mode: AgentMode::Ephemeral,
+            serial: true,
             http_mount: None,
             snapshotting: Snapshotting::Disabled(Empty {}),
             config: vec![],
+            a2a: None,
         }
     }
 
@@ -3208,11 +3191,13 @@ components:
         Tool {
             version: "1.0.0".to_string(),
             requires_filesystem: false,
+            http_mount: None,
             commands: CommandTree {
                 nodes: vec![CommandNode {
                     name: name.to_string(),
                     aliases: vec![],
                     doc: Doc::default(),
+                    http: None,
                     globals: Globals::default(),
                     subcommands: vec![],
                     body: None,

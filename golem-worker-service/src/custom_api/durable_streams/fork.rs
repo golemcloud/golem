@@ -4,6 +4,7 @@
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at http://license.golem.cloud/LICENSE
 
+use super::super::call_agent::caller_from_request;
 use super::super::error::RequestHandlerError;
 use super::super::route_resolver::ResolvedRouteEntry;
 use super::super::{RichRequest, RouteExecutionResult};
@@ -22,7 +23,6 @@ use golem_service_base::model::auth::AuthCtx;
 use http::StatusCode;
 use std::str::FromStr;
 use tokio::io::AsyncReadExt;
-use uuid::Uuid;
 
 impl DurableStreamsHandler {
     pub(super) async fn fork(
@@ -71,15 +71,10 @@ impl DurableStreamsHandler {
             Err(_) => return Ok(response(StatusCode::BAD_REQUEST)),
         };
         let source_agent_id = match parsed.source_fork.as_deref() {
-            Some(fork) => super::CallAgentHandler::build_agent_id(
-                route,
-                behaviour.component_id,
-                &behaviour.agent_type,
-                &behaviour.constructor_input,
-                &behaviour.constructor_parameters,
-                Some(fork_phantom_id(root_agent_id, fork)),
-            )?,
-            None => root_agent_id.clone(),
+            Some(fork) => {
+                AgentId::durable_stream_fork(route.route.environment_id, *root_agent_id, fork)
+            }
+            None => *root_agent_id,
         };
         let fork_offset = match header!("stream-fork-offset") {
             None => None,
@@ -125,6 +120,7 @@ impl DurableStreamsHandler {
         if initial_content.len() > self.max_append_body_bytes {
             return Ok(response(StatusCode::PAYLOAD_TOO_LARGE));
         }
+        let caller = caller_from_request(request)?;
         let executor_content_type = (!initial_content.is_empty() && content_type.is_some())
             .then(|| canonical_content_type(declared_slot.representation).to_owned());
         let result = self
@@ -132,10 +128,11 @@ impl DurableStreamsHandler {
             .fork_stream_slot(
                 &source_agent_id,
                 ForkStreamSlotRequest {
-                    source_agent_id: Some(source_agent_id.clone().into()),
-                    target_agent_id: Some(target_agent_id.clone().into()),
+                    source_agent_id: Some(source_agent_id.into()),
+                    target_agent_id: Some((*target_agent_id).into()),
                     environment_id: Some(route.route.environment_id.into()),
                     auth_ctx: Some(AuthCtx::System.into()),
+                    route_scope: super::route_scope(route),
                     session: session.to_owned(),
                     slot: slot.to_owned(),
                     expected_method: route_method(route).to_owned(),
@@ -149,6 +146,7 @@ impl DurableStreamsHandler {
                     initial_content,
                     closed,
                     expiry_policy,
+                    caller: Some(caller.into()),
                 },
             )
             .await?;
@@ -164,7 +162,7 @@ impl DurableStreamsHandler {
                         0,
                         0,
                         golem_api_grpc::proto::golem::workerexecutor::v1::StreamSlotReadAdmission::Continuation,
-                        success.invocation_key.clone(),
+                        success.invocation_key,
                     )
                     .await?
                     .ok_or_else(|| anyhow::anyhow!("fork succeeded without stream metadata"))?;
@@ -302,15 +300,6 @@ fn canonical_path(path: &str) -> String {
         .map(|segment| urlencoding::encode(segment).into_owned())
         .collect::<Vec<_>>()
         .join("/")
-}
-
-pub(super) fn fork_phantom_id(root: &AgentId, fork: &str) -> Uuid {
-    let hash = blake3::hash(format!("{}\0{fork}", root.agent_id).as_bytes());
-    let mut bytes = [0; 16];
-    bytes.copy_from_slice(&hash.as_bytes()[..16]);
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    Uuid::from_bytes(bytes)
 }
 
 #[cfg(test)]

@@ -21,10 +21,7 @@ use crate::durable_host::{
 use crate::metrics::wasm::record_allocated_memory;
 use crate::model::{AgentConfig, ExecutionStatus, HydratedUpdate, LastError, TrapType};
 use crate::preview2::golem::agent::host::{
-    AsyncInvocationWithMetadata, CancelableScheduledInvocationReceipt, CancellationToken,
-    FutureInvokeResult, Host as AgentHost, HostCancellationToken, HostFutureInvokeResult,
-    HostWasmRpc, InvocationMetadata, InvocationResultWithMetadata, RpcError,
-    ScheduledInvocationReceipt, WasmRpc,
+    Host as AgentHost, HostInvocation, HostWasmRpc, Invocation, RpcError, WasmRpc,
 };
 use crate::services::active_agents::ActiveAgents;
 use crate::services::agent_types::AgentTypesService;
@@ -50,21 +47,22 @@ use crate::services::worker_event::WorkerEventService;
 use crate::services::worker_fork::WorkerForkService;
 use crate::services::worker_proxy::WorkerProxy;
 use crate::services::{HasAll, NoAdditionalDeps, worker_enumeration};
-use crate::worker::{InvocationFailureDecision, RetryDecision, Worker};
+use crate::worker::{InvocationFailureDecision, Worker};
 use crate::workerctx::{
-    CallCountManagement, EntityInvocationManagement, ExternalOperations, FileSystemReading,
-    FuelManagement, InvocationContextManagement, InvocationHooks, InvocationManagement,
-    StatusManagement, UpdateManagement, WorkerCtx, WorkerFilesystemContext,
+    CallCountManagement, EntityInvocationManagement, ExternalOperations, FuelManagement,
+    InvocationContextManagement, InvocationHooks, InvocationManagement, PreparedInstance,
+    ResultRecordedAt, StatusManagement, UpdateManagement, WorkerCtx, WorkerFilesystemContext,
 };
 use anyhow::Error;
 use async_trait::async_trait;
 use golem_common::base_model::OplogIndex;
+use golem_common::base_model::component::PluginInstallationId;
 use golem_common::base_model::component_metadata::AgentTypeProvisionConfig;
-use golem_common::base_model::environment_plugin_grant::EnvironmentPluginGrantId;
+use golem_common::model::InterruptKind;
 use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::account_usage::AccountUsagePeriod;
-use golem_common::model::agent::{AgentMode, ParsedAgentId, ResolvedOwnerContext};
-use golem_common::model::component::{CanonicalFilePath, ComponentRevision};
+use golem_common::model::agent::{AgentMode, ParsedAgentKey, ResolvedOwnerContext};
+use golem_common::model::component::ComponentRevision;
 use golem_common::model::entity::{
     EntityInvocationScope, FilesystemCapability, InvocationExecutionMode, OwnerRuntime,
 };
@@ -73,21 +71,19 @@ use golem_common::model::oplog::{
     AgentError, EphemeralCannotSuspendError, EphemeralFuelExhaustedError, OplogEntry,
     SnapshotAssistedUpdateDetails,
 };
+use golem_common::model::regions::OplogRegion;
 use golem_common::model::{
-    AgentId, AgentInvocationOutput, AgentStatusRecord, IdempotencyKey, OwnedAgentId,
+    AgentId, AgentInvocationOutput, AgentStatusRecord, InvocationId, OwnedAgentId,
 };
 use golem_common::resource_runtime::Uri;
 use golem_common::resource_runtime::{ResourceStore, ResourceTypeId};
-use golem_service_base::error::worker_executor::{
-    GolemSpecificWasmTrap, InterruptKind, WorkerExecutorError,
-};
-use golem_service_base::model::GetFileSystemNodeResult;
+use golem_common::schema::SchemaValue;
+use golem_service_base::error::worker_executor::{GolemSpecificWasmTrap, WorkerExecutorError};
 use golem_service_base::model::component::Component;
 use std::collections::HashSet;
 use std::future::Future;
 use std::sync::{Arc, Weak};
 use tracing::debug;
-use uuid::Uuid;
 use wasmtime::component::{Instance, Resource, ResourceAny};
 use wasmtime::{MemoryKind, ResourceLimiterAsync};
 use wasmtime_wasi::WasiView;
@@ -566,7 +562,6 @@ impl wasmtime_wasi_http::WasiHttpView for Context {
     }
 }
 
-#[async_trait]
 impl FuelManagement for Context {
     fn fuel_metering_enabled(&self) -> bool {
         self.fuel_tracker.is_some()
@@ -647,13 +642,12 @@ impl CallCountManagement for Context {
     }
 }
 
-#[async_trait]
 impl InvocationManagement for Context {
-    async fn set_current_idempotency_key(&mut self, key: IdempotencyKey) {
+    async fn set_current_idempotency_key(&mut self, key: InvocationId) {
         self.durable_ctx.set_current_idempotency_key(key).await
     }
 
-    async fn get_current_idempotency_key(&self) -> Option<IdempotencyKey> {
+    async fn get_current_idempotency_key(&self) -> Option<InvocationId> {
         self.durable_ctx.get_current_idempotency_key().await
     }
 
@@ -677,7 +671,6 @@ impl InvocationManagement for Context {
     }
 }
 
-#[async_trait]
 impl StatusManagement for Context {
     fn check_interrupt(&self) -> Option<InterruptKind> {
         self.durable_ctx.check_interrupt()
@@ -692,14 +685,14 @@ impl StatusManagement for Context {
     }
 }
 
-#[async_trait]
 impl InvocationHooks for Context {
     async fn on_agent_invocation_started(
         &mut self,
         invocation: crate::worker::HydratedInvocation,
+        input: Option<&SchemaValue>,
     ) -> Result<bool, WorkerExecutorError> {
         self.durable_ctx
-            .on_agent_invocation_started(invocation)
+            .on_agent_invocation_started(invocation, input)
             .await
     }
 
@@ -711,9 +704,21 @@ impl InvocationHooks for Context {
         &mut self,
         full_function_name: &str,
         trap_type: &TrapType,
+        streaming_session: Option<(&InvocationId, String)>,
     ) -> InvocationFailureDecision {
         self.durable_ctx
-            .on_invocation_failure(full_function_name, trap_type)
+            .on_invocation_failure(full_function_name, trap_type, streaming_session)
+            .await
+    }
+
+    async fn record_agent_method_failure(
+        &mut self,
+        full_function_name: &str,
+        error: AgentError,
+        recorded_at: ResultRecordedAt,
+    ) -> Result<(), WorkerExecutorError> {
+        self.durable_ctx
+            .record_agent_method_failure(full_function_name, error, recorded_at)
             .await
     }
 
@@ -722,9 +727,10 @@ impl InvocationHooks for Context {
         full_function_name: &str,
         consumed_fuel: u64,
         output: &mut AgentInvocationOutput,
+        recorded_at: ResultRecordedAt,
     ) -> Result<(), WorkerExecutorError> {
         self.durable_ctx
-            .on_agent_invocation_success(full_function_name, consumed_fuel, output)
+            .on_agent_invocation_success(full_function_name, consumed_fuel, output, recorded_at)
             .await
     }
 
@@ -748,6 +754,7 @@ impl DurableResourceLimiter<Context> for Context {
 }
 
 #[async_trait]
+#[golem_async_trait::region_simple]
 impl ResourceLimiterAsync for Context {
     async fn memory_growing(
         &mut self,
@@ -769,8 +776,8 @@ impl ResourceLimiterAsync for Context {
             .await
     }
 
-    fn memory_grown(&mut self, current: usize, desired: usize, kind: MemoryKind) {
-        if self.durable_memory_grown(current, desired, kind) {
+    fn memory_grown(&mut self, current: usize, desired: usize, _kind: MemoryKind) {
+        if self.durable_memory_grown(current, desired) {
             record_allocated_memory(self.durable_ctx.total_linear_memory_size() as usize);
         }
     }
@@ -778,9 +785,9 @@ impl ResourceLimiterAsync for Context {
     fn memory_grow_failed(
         &mut self,
         _error: wasmtime::Error,
-        kind: MemoryKind,
+        _kind: MemoryKind,
     ) -> wasmtime::Result<()> {
-        self.durable_memory_grow_failed(kind)
+        self.durable_memory_grow_failed()
     }
 
     async fn table_growing(
@@ -801,7 +808,6 @@ impl ResourceLimiterAsync for Context {
     }
 }
 
-#[async_trait]
 impl ExternalOperations<Context> for Context {
     type ExtraDeps = NoAdditionalDeps;
 
@@ -810,7 +816,7 @@ impl ExternalOperations<Context> for Context {
         agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
         worker_status_record: &AgentStatusRecord,
-    ) -> Option<LastError> {
+    ) -> Result<Option<LastError>, crate::services::oplog::UnreadableOplog> {
         DurableWorkerCtx::<Context>::get_last_error_and_retry_count(
             this,
             agent_id,
@@ -824,7 +830,7 @@ impl ExternalOperations<Context> for Context {
         agent_id: &AgentId,
         instance: &Instance,
         store: &mut wasmtime::Store<Self>,
-    ) -> Result<Option<RetryDecision>, WorkerExecutorError> {
+    ) -> Result<PreparedInstance, WorkerExecutorError> {
         DurableWorkerCtx::<Context>::prepare_instance(agent_id, instance, store).await
     }
 
@@ -836,6 +842,7 @@ impl ExternalOperations<Context> for Context {
 }
 
 #[async_trait]
+#[golem_async_trait::region_simple]
 impl ResourceStore for Context {
     fn self_uri(&self) -> Uri {
         self.durable_ctx.self_uri()
@@ -854,7 +861,6 @@ impl ResourceStore for Context {
     }
 }
 
-#[async_trait]
 impl UpdateManagement for Context {
     fn snapshot_boundary_blocker(&self) -> Option<SnapshotBoundaryBlocker> {
         self.durable_ctx.snapshot_boundary_blocker()
@@ -881,8 +887,9 @@ impl UpdateManagement for Context {
         &self,
         target_revision: ComponentRevision,
         new_component_size: u64,
-        new_active_plugins: HashSet<EnvironmentPluginGrantId>,
+        new_active_plugins: HashSet<PluginInstallationId>,
         snapshot_assisted_details: Option<SnapshotAssistedUpdateDetails>,
+        bootstrap: Option<OplogRegion>,
     ) -> Result<(), WorkerExecutorError> {
         self.durable_ctx
             .on_worker_update_succeeded(
@@ -890,110 +897,35 @@ impl UpdateManagement for Context {
                 new_component_size,
                 new_active_plugins,
                 snapshot_assisted_details,
+                bootstrap,
             )
             .await
     }
 }
 
-#[async_trait]
-impl FileSystemReading for Context {
-    async fn get_file_system_node(
-        &self,
-        path: &CanonicalFilePath,
-    ) -> Result<GetFileSystemNodeResult, WorkerExecutorError> {
-        self.durable_ctx.get_file_system_node(path).await
-    }
-}
-
 impl HostWasmRpc for Context {
-    async fn new(
+    async fn upsert(
         &mut self,
         agent_type_name: String,
         constructor: golem_schema::schema::wit::wire::SchemaValueTree,
-        phantom_id: Option<golem_schema::schema::wit::wire::Uuid>,
-        config: Vec<
-            golem_common::schema::agent::bindings::golem::agent::common::TypedAgentConfigValue,
-        >,
-    ) -> anyhow::Result<Resource<WasmRpc>> {
-        self.durable_ctx
-            .new(agent_type_name, constructor, phantom_id, config)
-            .await
-    }
-
-    async fn create(
-        &mut self,
-        agent_type_name: String,
-        constructor: golem_schema::schema::wit::wire::SchemaValueTree,
-        phantom_id: Option<golem_schema::schema::wit::wire::Uuid>,
-        config: Vec<
-            golem_common::schema::agent::bindings::golem::agent::common::TypedAgentConfigValue,
-        >,
     ) -> anyhow::Result<Result<Resource<WasmRpc>, RpcError>> {
-        self.durable_ctx
-            .create(agent_type_name, constructor, phantom_id, config)
-            .await
+        self.durable_ctx.upsert(agent_type_name, constructor).await
     }
 
-    async fn invoke_and_await(
+    async fn get_by_id(
         &mut self,
-        self_: Resource<WasmRpc>,
-        method_name: String,
-        input: golem_schema::schema::wit::wire::SchemaValueTree,
-        scope_card: Option<Resource<golem_schema::schema::wit::PermissionCardHandleRep>>,
-    ) -> anyhow::Result<Result<InvocationResultWithMetadata, RpcError>> {
-        self.durable_ctx
-            .invoke_and_await(self_, method_name, input, scope_card)
-            .await
+        agent_type_name: String,
+        agent_id: golem_schema::schema::wit::wire::AgentId,
+    ) -> anyhow::Result<Result<Resource<WasmRpc>, RpcError>> {
+        self.durable_ctx.get_by_id(agent_type_name, agent_id).await
     }
 
-    async fn invoke(
+    async fn bind_self(
         &mut self,
-        self_: Resource<WasmRpc>,
-        method_name: String,
-        input: golem_schema::schema::wit::wire::SchemaValueTree,
-        scope_card: Option<Resource<golem_schema::schema::wit::PermissionCardHandleRep>>,
-    ) -> anyhow::Result<Result<InvocationMetadata, RpcError>> {
-        self.durable_ctx
-            .invoke(self_, method_name, input, scope_card)
-            .await
-    }
-
-    async fn async_invoke_and_await(
-        &mut self,
-        self_: Resource<WasmRpc>,
-        method_name: String,
-        input: golem_schema::schema::wit::wire::SchemaValueTree,
-        scope_card: Option<Resource<golem_schema::schema::wit::PermissionCardHandleRep>>,
-    ) -> anyhow::Result<AsyncInvocationWithMetadata> {
-        self.durable_ctx
-            .async_invoke_and_await(self_, method_name, input, scope_card)
-            .await
-    }
-
-    async fn schedule_invocation(
-        &mut self,
-        self_: Resource<WasmRpc>,
-        scheduled_time: wasmtime_wasi::p3::bindings::clocks::system_clock::Instant,
-        method_name: String,
-        input: golem_schema::schema::wit::wire::SchemaValueTree,
-        scope_card: Option<Resource<golem_schema::schema::wit::PermissionCardHandleRep>>,
-    ) -> anyhow::Result<Result<ScheduledInvocationReceipt, RpcError>> {
-        self.durable_ctx
-            .schedule_invocation(self_, scheduled_time, method_name, input, scope_card)
-            .await
-    }
-
-    async fn schedule_cancelable_invocation(
-        &mut self,
-        self_: Resource<WasmRpc>,
-        scheduled_time: wasmtime_wasi::p3::bindings::clocks::system_clock::Instant,
-        method_name: String,
-        input: golem_schema::schema::wit::wire::SchemaValueTree,
-        scope_card: Option<Resource<golem_schema::schema::wit::PermissionCardHandleRep>>,
-    ) -> anyhow::Result<Result<CancelableScheduledInvocationReceipt, RpcError>> {
-        self.durable_ctx
-            .schedule_cancelable_invocation(self_, scheduled_time, method_name, input, scope_card)
-            .await
+    ) -> anyhow::Result<
+        Result<(golem_schema::schema::wit::wire::AgentId, Resource<WasmRpc>), RpcError>,
+    > {
+        self.durable_ctx.bind_self().await
     }
 
     async fn drop(&mut self, rep: Resource<WasmRpc>) -> anyhow::Result<()> {
@@ -1001,19 +933,23 @@ impl HostWasmRpc for Context {
     }
 }
 
-impl HostFutureInvokeResult for Context {
-    async fn cancel(&mut self, this: Resource<FutureInvokeResult>) -> anyhow::Result<()> {
-        HostFutureInvokeResult::cancel(&mut self.durable_ctx, this).await
-    }
-}
-
-impl HostCancellationToken for Context {
-    async fn cancel(&mut self, this: Resource<CancellationToken>) -> anyhow::Result<()> {
-        HostCancellationToken::cancel(&mut self.durable_ctx, this).await
+impl HostInvocation for Context {
+    async fn get(
+        &mut self,
+        id: golem_schema::schema::wit::wire::InvocationId,
+    ) -> anyhow::Result<Resource<Invocation>> {
+        HostInvocation::get(&mut self.durable_ctx, id).await
     }
 
-    async fn drop(&mut self, this: Resource<CancellationToken>) -> anyhow::Result<()> {
-        HostCancellationToken::drop(&mut self.durable_ctx, this).await
+    async fn id(
+        &mut self,
+        self_: Resource<Invocation>,
+    ) -> anyhow::Result<golem_schema::schema::wit::wire::InvocationId> {
+        HostInvocation::id(&mut self.durable_ctx, self_).await
+    }
+
+    async fn drop(&mut self, rep: Resource<Invocation>) -> anyhow::Result<()> {
+        HostInvocation::drop(&mut self.durable_ctx, rep).await
     }
 }
 
@@ -1037,38 +973,19 @@ impl AgentHost for Context {
 
     async fn get_agent_type_by_agent_id(
         &mut self,
-        agent_id: String,
+        agent_id: golem_schema::schema::wit::wire::AgentId,
     ) -> anyhow::Result<
         Option<golem_common::schema::agent::bindings::golem::agent::common::RegisteredAgentType>,
     > {
         AgentHost::get_agent_type_by_agent_id(&mut self.durable_ctx, agent_id).await
     }
 
-    async fn make_agent_id(
+    async fn lookup_agent_id(
         &mut self,
         agent_type_name: String,
         input: golem_schema::schema::wit::wire::SchemaValueTree,
-        phantom_id: Option<golem_schema::schema::wit::wire::Uuid>,
-    ) -> anyhow::Result<
-        Result<String, golem_common::schema::agent::bindings::golem::agent::common::AgentError>,
-    > {
-        AgentHost::make_agent_id(&mut self.durable_ctx, agent_type_name, input, phantom_id).await
-    }
-
-    async fn parse_agent_id(
-        &mut self,
-        agent_id: String,
-    ) -> anyhow::Result<
-        Result<
-            (
-                String,
-                golem_schema::schema::wit::wire::TypedSchemaValue,
-                Option<golem_schema::schema::wit::wire::Uuid>,
-            ),
-            golem_common::schema::agent::bindings::golem::agent::common::AgentError,
-        >,
-    > {
-        AgentHost::parse_agent_id(&mut self.durable_ctx, agent_id).await
+    ) -> anyhow::Result<Result<Option<golem_schema::schema::wit::wire::AgentId>, RpcError>> {
+        AgentHost::lookup_agent_id(&mut self.durable_ctx, agent_type_name, input).await
     }
 
     async fn create_webhook(
@@ -1108,7 +1025,6 @@ impl wasmtime_wasi::p2::bindings::cli::environment::Host for Context {
     }
 }
 
-#[async_trait]
 impl InvocationContextManagement for Context {
     fn remove_span(
         &mut self,
@@ -1122,7 +1038,6 @@ impl InvocationContextManagement for Context {
     }
 }
 
-#[async_trait]
 impl WorkerCtx for Context {
     type PublicState = PublicDurableWorkerState<Context>;
 
@@ -1167,7 +1082,6 @@ impl WorkerCtx for Context {
         http_connection_pool: Option<wasmtime_wasi_http::HttpConnectionPool>,
         websocket_connection_pool: WebSocketConnectionPool,
         pending_update: Option<HydratedUpdate>,
-        original_phantom_id: Option<Uuid>,
         runtime: OwnerRuntime,
         entity_execution_mode: Option<InvocationExecutionMode>,
         owner_execution: Arc<crate::worker::instance::OwnerExecution>,
@@ -1217,7 +1131,6 @@ impl WorkerCtx for Context {
             http_connection_pool,
             websocket_connection_pool,
             pending_update,
-            original_phantom_id,
             account_resource_limits.per_invocation_http_call_limit(),
             account_resource_limits.per_invocation_rpc_call_limit(),
             runtime,
@@ -1259,7 +1172,7 @@ impl WorkerCtx for Context {
         self.durable_ctx.owned_agent_id()
     }
 
-    fn parsed_agent_id(&self) -> Option<ParsedAgentId> {
+    fn parsed_agent_id(&self) -> Option<ParsedAgentKey> {
         self.durable_ctx.parsed_agent_id()
     }
 

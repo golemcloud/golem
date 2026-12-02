@@ -40,6 +40,8 @@ message Role {
     string other = 2;
     golem.common.Empty unstructured_text = 3;
     golem.common.Empty unstructured_binary = 4;
+    golem.common.Empty standard_multimodal = 5;
+    golem.common.Empty task_update = 6;
   }
 }
 
@@ -92,6 +94,7 @@ message SchemaType {
     golem.common.Empty duration_type = 45;
     QuantitySpec quantity_type = 46;
     golem.common.Empty uuid_type = 47;
+    golem.common.Empty json_type = 48;
 
     // Discriminated union (closed, inferred-tag)
     UnionSpec union_type = 60;
@@ -330,6 +333,7 @@ message SchemaValue {
     DurationValue duration_value = 45;
     QuantityValue quantity_value = 46;
     golem.common.UUID uuid_value = 47;
+    string json_value = 48;
 
     // Discriminated union
     UnionValue union_value = 60;
@@ -427,9 +431,22 @@ message UnionValue {
 message SecretValue {
   golem.common.UUID secret_id = 1;
   StringList config_key = 2;
-  uint64 version = 3;
   DatetimeValue resolved_at = 4;
   optional string category = 5;
+  golem.common.UUID environment_id = 6;
+  SecretOwner owner = 7;
+}
+
+message SecretOwner {
+  message Agent {
+    golem.common.UUID agent_id = 1;
+    golem.common.UUID fingerprint = 2;
+  }
+  oneof owner {
+    golem.common.Empty environment = 1;
+    Agent agent = 2;
+    string tool_name = 3;
+  }
 }
 
 message QuotaTokenValue {

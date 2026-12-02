@@ -40,10 +40,14 @@ import scala.annotation.StaticAnnotation
 @Retention(RetentionPolicy.RUNTIME)
 @Target(Array(ElementType.METHOD))
 final class endpoint(
-  val method: String,
-  val path: String,
+  val method: String = "",
+  val path: String = "",
   val auth: Boolean = false,
-  val cors: Array[String] = Array.empty
+  val cors: Array[String] = Array.empty,
+  val mode: String = "",
+  val prefix: String = "",
+  val routeId: String = "",
+  val responseHeaders: Array[(String, String)] = Array.empty
 ) extends StaticAnnotation
 
 /** Associates a durable stream slot with one HTTP endpoint on the method. */
@@ -64,9 +68,6 @@ final class durableStreamSlot(
 final class durableStreams(
   val endpointMethod: String = "",
   val endpointPath: String = "",
-  val allowExternalWrites: Boolean = true,
-  val allowStreamDelete: Boolean = true,
-  val allowInvocationDelete: Boolean = true,
   val maxConcurrentReadersPerStream: Int = 0,
   val maxAppendRequestsPerSecondPerStream: Int = 0
 ) extends StaticAnnotation

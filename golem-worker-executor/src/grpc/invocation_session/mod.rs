@@ -12,22 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{WorkerExecutorImpl, extract_owned_agent_id};
+use super::WorkerExecutorImpl;
 use crate::durable_host::durable_session::{
     StreamSession, durable_stream_mapping_from_proto, durable_stream_mapping_to_proto,
+    with_input_server_terminals,
 };
 use crate::durable_host::durable_stream::{ProducerRegistrationRequest, SessionError};
-use crate::durable_host::stream_session::{
-    decode_recursive_stream_value, decode_recursive_stream_value_with_schema,
-    encode_recursive_stream_value_with_schema,
-};
 use crate::grpc::invocation::from_proto_invocation_context;
 use crate::services::oplog::OplogError;
 use crate::services::{HasAll, HasComponentService, UsesAllDeps};
-use crate::worker::invocation::validate_agent_method_invocation;
 use crate::worker::{DurableStreamingInvocationRequest, Worker};
 use crate::workerctx::WorkerCtx;
-use chrono::{DateTime, Utc};
+
 use futures::Stream;
 use golem_api_grpc::invocation_session_protocol::InvocationSessionState;
 use golem_api_grpc::proto::golem;
@@ -41,13 +37,13 @@ use golem_api_grpc::proto::golem::worker::{
 };
 use golem_common::base_model::durable_stream::{
     MAX_DURABLE_STREAM_ITEM_SIZE, MAX_NEW_STREAM_HANDLES_PER_VALUE, ResumeAttemptDescriptor,
-    StreamCancelReason, StreamCancelRole, StreamItemsPayload, StreamRegistrationInvocation,
-    StreamResumeCursor, StreamResumeOperation,
+    StreamCancellationRequest, StreamEndpointSide, StreamItemsPayload,
+    StreamRegistrationInvocation, StreamResumeCursor, StreamResumeOperation, StreamTerminal,
+    StreamTerminalAuthor,
 };
 use golem_common::model::account::AccountId;
-use golem_common::model::agent::{
-    AgentMode, InvocationFreshnessDisposition, ParsedAgentId, Principal,
-};
+use golem_common::model::agent::InvocationFreshnessDisposition;
+use golem_common::model::caller::Principal;
 use golem_common::model::card::ScopeCard;
 use golem_common::model::component::ComponentRevision;
 use golem_common::model::durable_stream::{
@@ -59,12 +55,15 @@ use golem_common::model::durable_stream::{
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::tool::{ToolInvocationInput, ToolInvocationOutput};
 use golem_common::model::{
-    AgentId, AgentInvocation, AgentInvocationOutput, AgentInvocationResult, IdempotencyKey,
-    InvocationStatus,
+    AgentId, AgentInvocation, AgentInvocationOutput, AgentInvocationResult, InvocationStatus,
 };
 use golem_common::schema::SchemaValue;
 use golem_common::schema::agent::FieldSource;
 use golem_common::schema::conversion::{FromSchema, IntoTypedSchemaValue};
+use golem_common::schema::streaming::{
+    decode_recursive_stream_value, decode_recursive_stream_value_with_schema,
+    encode_recursive_stream_value_with_schema,
+};
 use golem_schema::schema::{
     NamedFieldType, SchemaGraph, SchemaType, SchemaValueStream, schema_fingerprint_v1,
 };
@@ -142,14 +141,33 @@ fn retained_response_stream(
 }
 
 struct AcceptedInvocation {
+    /// The agent that accepted the invocation, which a key target resolves to.
+    agent_id: AgentId,
+    idempotency_key: golem_common::model::InvocationId,
     component_revision: Option<ComponentRevision>,
     durable_streams: Option<StreamSession>,
     prepared: Option<golem_common::model::durable_stream::StreamSessionPreparedRecord>,
     durable_replayed: bool,
     joined_origin_observer: bool,
+    queued: Option<(
+        golem_common::model::durable_stream::StreamSessionAttachedRecord,
+        QueuedReadiness,
+    )>,
 }
 
-struct TransportStreamId(u64);
+/// Resolves when a queued method session becomes ready to execute.
+type QueuedReadiness = futures::future::BoxFuture<
+    'static,
+    Result<
+        (
+            golem_common::model::durable_stream::StreamSessionPreparedRecord,
+            StreamSession,
+        ),
+        WorkerExecutorError,
+    >,
+>;
+
+pub(crate) struct TransportStreamId(pub(crate) u64);
 
 mod admission;
 #[cfg(test)]
@@ -157,13 +175,15 @@ use admission::decode_invocation_freshness_disposition;
 use admission::{AcceptanceRace, publish_acceptance, race_invocation_acceptance};
 
 mod request;
-#[cfg(test)]
-use request::effective_session_identity;
-pub(crate) use request::{build_durable_streaming_request, decode_invocation_input};
-use request::{
-    build_resume_attempt, request_agent_id, request_idempotency_key,
-    require_expected_callee_fingerprint, resumed_input_schema, route_durable_request,
+pub(crate) use request::{
+    build_durable_streaming_request, capture_method_input, capture_session_acceptance,
+    decode_invocation_input, resumed_input_schema, stream_element_schema,
 };
+use request::{
+    build_resume_attempt, request_agent_id, request_idempotency_key, route_durable_request,
+};
+#[cfg(test)]
+use request::{effective_session_identity, require_expected_callee_fingerprint};
 
 mod response;
 use response::{

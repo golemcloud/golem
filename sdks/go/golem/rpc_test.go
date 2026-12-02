@@ -19,8 +19,8 @@ import (
 //     encoding, result decoding, error mapping, and the small value projections.
 //     None of these functions reference a `//go:wasmimport` symbol, so they link
 //     and run on the host. We push as much logic as possible into this layer.
-//   - The wasi-touching wrappers — Call, Trigger, Schedule, CallAsync,
-//     Future.Get/Cancel, ClientFor — cannot run natively: calling one references
+//   - The wasi-touching wrappers — Call, Trigger, Schedule,
+//     MethodDef.Invocation, ClientFor — cannot run natively: calling one references
 //     a wasmimport symbol the host linker can't resolve (`empty.s` lets the
 //     generated package compile, but not link a referenced import). These are
 //     covered by the CLI-driven and runtime (worker-executor) integration layers
@@ -62,7 +62,7 @@ func TestCallerEncodingMatchesCalleeDecoding(t *testing.T) {
 	// Decode it the way the callee's invoke path does.
 	fields := defs.StructFields(reflect.TypeFor[tChargeIn]())
 	dst := reflect.New(reflect.TypeFor[tChargeIn]()).Elem()
-	if err := decodeParams(tree, fields, dst, nil); err != nil {
+	if err := decodeParams(tree, fields, dst); err != nil {
 		t.Fatalf("callee could not decode the caller's arguments: %v", err)
 	}
 	if got := dst.Interface().(tChargeIn); !reflect.DeepEqual(got, in) {
@@ -158,7 +158,7 @@ func TestClientConstructorTreeMatchesTheTargetConstructor(t *testing.T) {
 	ctor := encodeParams(e.idFields, reflect.ValueOf(&id).Elem())
 
 	dst := reflect.New(reflect.TypeFor[tPayId]()).Elem()
-	if err := decodeParams(ctor, e.idFields, dst, nil); err != nil {
+	if err := decodeParams(ctor, e.idFields, dst); err != nil {
 		t.Fatalf("target cannot decode the client's constructor tree: %v", err)
 	}
 	if got := dst.Interface().(tPayId); got != id {
@@ -205,6 +205,9 @@ func TestRpcErrorsMapToDistinguishableKinds(t *testing.T) {
 		{"denied", host.MakeRpcErrorDenied("nope"), RemoteDenied},
 		{"not found", host.MakeRpcErrorNotFound("no such agent"), RemoteNotFound},
 		{"internal", host.MakeRpcErrorRemoteInternalError("boom"), RemoteInternalError},
+		{"conflict", host.MakeRpcErrorConflict("the key is current"), RemoteConflict},
+		{"cancelled", host.MakeRpcErrorCancelled("withdrawn"), RemoteCancelled},
+		{"cannot cancel running", host.MakeRpcErrorCannotCancelRunning("running"), RemoteCannotCancelRunning},
 	} {
 		err := rpcErrorToGo("agent-1", "charge", tc.in)
 		var rce *RemoteCallError
@@ -241,13 +244,87 @@ func TestRemoteAgentErrorKeepsItsCause(t *testing.T) {
 	}
 }
 
-// TestInvocationIDFromProjects — invocationIDFrom projects the host's invocation metadata onto the SDK's
-// public InvocationID. Pure, so it is pinned here rather than left to
-// integration.
-func TestInvocationIDFromProjects(t *testing.T) {
-	got := invocationIDFrom(host.InvocationMetadata{AgentId: "agent-7", IdempotencyKey: "key-9"})
-	if got.AgentID != "agent-7" || got.IdempotencyKey != "key-9" {
-		t.Fatalf("invocationIDFrom = %+v, want {agent-7, key-9}", got)
+// TestInvocationMetadataFromProjects — invocationMetadataFrom projects the
+// host's invocation metadata onto the SDK's public InvocationMetadata: the
+// invocation ID takes the metadata's agent ID and the host ID's UUID. Pure, so
+// it is pinned here rather than left to integration.
+func TestInvocationMetadataFromProjects(t *testing.T) {
+	got := invocationMetadataFrom(testHostInvocationMetadata)
+	if got != testInvocationMetadata {
+		t.Fatalf("invocationMetadataFrom = %+v, want %+v", got, testInvocationMetadata)
+	}
+}
+
+var testInvocationUUID = UUID{0x0b, 0x9f, 0x3d, 0x9e, 0x5f, 0x43, 0x4c, 0x3a, 0x9e, 0x7c, 0x0d, 0x6f, 0x1f, 0x2a, 0x3b, 0x4c}
+
+var testAgentID = AgentIDFromUUID(UUID{0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x80, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04})
+
+var testHostInvocationMetadata = host.InvocationMetadata{
+	AgentId: agentIDToWit(testAgentID),
+	InvocationId: types.InvocationId{
+		Owner: types.MakeInvocationOwnerTool("ignored"),
+		Id:    uuidToWit(testInvocationUUID),
+	},
+}
+
+var testInvocationMetadata = InvocationMetadata{
+	AgentID:      testAgentID,
+	InvocationID: InvocationID{AgentID: testAgentID, UUID: testInvocationUUID},
+}
+
+// TestInvocationIDTextFormRoundTrips — the text form is <agent-id>.<uuid>,
+// two UUIDs, and parses back unchanged.
+func TestInvocationIDTextFormRoundTrips(t *testing.T) {
+	id := InvocationID{AgentID: testAgentID, UUID: testInvocationUUID}
+	const text = "00000007-0000-8000-8000-000000000004.0b9f3d9e-5f43-4c3a-9e7c-0d6f1f2a3b4c"
+	if got := id.String(); got != text {
+		t.Fatalf("String() = %q, want %q", got, text)
+	}
+	parsed, err := ParseInvocationID(text)
+	if err != nil {
+		t.Fatalf("ParseInvocationID(%q): %v", text, err)
+	}
+	if parsed != id {
+		t.Fatalf("ParseInvocationID(%q) = %+v, want %+v", text, parsed, id)
+	}
+}
+
+// TestParseInvocationIDAcceptsUpperCaseHex — both UUIDs may use upper-case
+// hex; the parsed ID prints the canonical lower-case form.
+func TestParseInvocationIDAcceptsUpperCaseHex(t *testing.T) {
+	const text = "00000007-0000-8000-8000-000000000004.0B9F3D9E-5F43-4C3A-9E7C-0D6F1F2A3B4C"
+	parsed, err := ParseInvocationID(text)
+	if err != nil {
+		t.Fatalf("ParseInvocationID(%q): %v", text, err)
+	}
+	want := InvocationID{AgentID: testAgentID, UUID: testInvocationUUID}
+	if parsed != want {
+		t.Fatalf("ParseInvocationID(%q) = %+v, want %+v", text, parsed, want)
+	}
+	const canonical = "00000007-0000-8000-8000-000000000004.0b9f3d9e-5f43-4c3a-9e7c-0d6f1f2a3b4c"
+	if got := parsed.String(); got != canonical {
+		t.Fatalf("String() = %q, want %q", got, canonical)
+	}
+}
+
+// TestParseInvocationIDRejectsMalformedText — a missing ".", a readable agent
+// name and a bad or non-hyphenated UUID are errors.
+func TestParseInvocationIDRejectsMalformedText(t *testing.T) {
+	for _, text := range []string{
+		"",
+		"0b9f3d9e-5f43-4c3a-9e7c-0d6f1f2a3b4c",
+		".0b9f3d9e-5f43-4c3a-9e7c-0d6f1f2a3b4c",
+		`shop.v2/cart("a.b").0b9f3d9e-5f43-4c3a-9e7c-0d6f1f2a3b4c`,
+		"00000007-0000-8000-8000-000000000004-0b9f3d9e-5f43-4c3a-9e7c-0d6f1f2a3b4c",
+		"00000007-0000-8000-8000-000000000004.0b9f3d9e-5f43-4c3a-9e7c-0d6f1f2a3b4",
+		"00000007-0000-8000-8000-000000000004.0b9f3d9e-5f43-4c3a-9e7c-0d6f1f2a3b4g",
+		"00000007-0000-8000-8000-00000000000g.0b9f3d9e-5f43-4c3a-9e7c-0d6f1f2a3b4c",
+		"00000007-0000-8000-8000-000000000004.0b9f3d9e-5f43-4c3a-9e7c-0d6f1f2a3b4c.",
+		"00000007-0000-8000-8000-000000000004.0b9f3d9e5f434c3a9e7c0d6f1f2a3b4c",
+	} {
+		if got, err := ParseInvocationID(text); err == nil {
+			t.Errorf("ParseInvocationID(%q) = %+v, want an error", text, got)
+		}
 	}
 }
 
@@ -268,7 +345,7 @@ func TestInstantFromConvertsTime(t *testing.T) {
 	}
 }
 
-// Note: the zero-Client guards on Call/Trigger/CallAsync and the consumed-handle
-// guard on Future.Get are straight-line nil checks, but they cannot be exercised
+// Note: the zero-Client guards on Call/Trigger/Schedule are straight-line nil
+// checks, but they cannot be exercised
 // natively — referencing the wrapper pulls in its wasmimport symbols. They are
 // covered by the integration layers.

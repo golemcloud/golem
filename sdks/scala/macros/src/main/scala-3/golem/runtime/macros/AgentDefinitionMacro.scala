@@ -47,10 +47,11 @@ import golem.runtime.http.{
   HttpMountDetails,
   HttpRequest,
   HttpResponse,
+  HttpRouteMode,
   HttpRouteParser,
   HttpValidation,
   PathSegment,
-  PhantomIdBinding,
+  AgentIdBinding,
   QueryVariable
 }
 
@@ -67,9 +68,6 @@ object AgentDefinitionMacro {
   )
   private final case class StreamOptions(
     selector: EndpointSelector,
-    writes: Option[Boolean],
-    streamDelete: Option[Boolean],
-    invocationDelete: Option[Boolean],
     readers: Option[Int],
     appends: Option[Int]
   )
@@ -105,9 +103,9 @@ object AgentDefinitionMacro {
     def params(method: Symbol): List[(String, TypeRepr)] = method.paramSymss.flatten.filter(_.isTerm).map { p =>
       p.name -> p.tree.asInstanceOf[ValDef].tpt.tpe
     }
-    def isPrincipal(tpe: TypeRepr): Boolean                    = tpe.dealias.typeSymbol.fullName == "golem.Principal"
+    def isInvocationContext(tpe: TypeRepr): Boolean            = tpe.dealias.typeSymbol.fullName == "golem.InvocationContext"
     def input(values: List[(String, TypeRepr)]): InputMetadata = InputMetadata(values.collect {
-      case (name, tpe) if !isPrincipal(tpe) => ParameterMetadata(name, FieldSource.UserSupplied, graph(tpe))
+      case (name, tpe) if !isInvocationContext(tpe) => ParameterMetadata(name, FieldSource.UserSupplied, graph(tpe))
     })
     val (identity, constructorDescription) = if (router) {
       if (sym.declarations.exists(c => c.isClassDef && (c.name == "Id" || HttpDeclarationMacro.has(c, "id"))))
@@ -130,27 +128,31 @@ object AgentDefinitionMacro {
       None,
       input(identity)
     )
-    val methods = sym.methodMembers.collect {
+    val methods = sym.methodMembers.sortBy(_.name).collect {
       case method if method.flags.is(Flags.Deferred) && method.isDefDef =>
         val handler  = HttpDeclarationMacro.has(method, "httpHandler")
         val provider = HttpDeclarationMacro.has(method, "openApiProvider")
         if ((handler || provider) && !router) report.errorAndAbort("HTTP roles require @httpRouter")
         if (router && (handler == provider))
           report.errorAndAbort("router-method-role: each method must have exactly one HTTP role")
-        val arguments      = params(method)
-        val principalNames = arguments.collect { case (name, tpe) if isPrincipal(tpe) => name }.toSet
-        val headers        = extractHeaderVars(method)
+        val arguments = params(method)
+        arguments.foreach { case (parameter, tpe) =>
+          LiveValueCheck.reject(s"Parameter '$parameter' of method '${method.name}' of agent '$name'", tpe)
+        }
+        val contextNames = arguments.collect { case (name, tpe) if isInvocationContext(tpe) => name }.toSet
+        val headers      = extractHeaderVars(method)
         if (router && (HttpDeclarationMacro.has(method, "endpoint") || headers.nonEmpty))
           report.errorAndAbort("handler-endpoint-policy: router policy belongs to the mount")
         if (provider && arguments.nonEmpty)
           report.errorAndAbort("provider-schema: provider must be parameterless")
-        validateEndpoints(method, name, mount.isDefined, arguments.map(_._1).toSet, principalNames, headers)
-        val readonly = extractReadOnly(method, principalNames.nonEmpty)
+        validateEndpoints(method, name, mount.isDefined, arguments.map(_._1).toSet, contextNames, headers)
+        val readonly = extractReadOnly(method)
         if (mode.contains("ephemeral") && readonly.nonEmpty)
           report.errorAndAbort(s"Agent '$name' is ephemeral but method '${method.name}' is marked with @readOnly.")
-        val out         = unwrapAsyncType(method.tree.asInstanceOf[DefDef].returnTpt.tpe)
+        val out = unwrapAsyncType(method.tree.asInstanceOf[DefDef].returnTpt.tpe)
+        LiveValueCheck.reject(s"Result of method '${method.name}' of agent '$name'", out)
         val methodInput = if (handler) {
-          arguments.filterNot { case (_, tpe) => isPrincipal(tpe) } match {
+          arguments.filterNot { case (_, tpe) => isInvocationContext(tpe) } match {
             case List(("request", request)) if request.dealias =:= TypeRepr.of[HttpRequest] =>
               InputMetadata(
                 List(ParameterMetadata("request", FieldSource.UserSupplied, HttpExchangeCodec.requestGraph))
@@ -210,11 +212,16 @@ object AgentDefinitionMacro {
       constructor,
       mount,
       configTypes.flatMap(tpe => config(tpe, Nil)),
-      snapshotting
+      snapshotting,
+      if (router) None else extractA2a(sym)
     )
-    mount.foreach { m =>
+    mount.filter(_.agentIdBinding.isEmpty).foreach { m =>
       HttpValidation
-        .validateMountVarsAreNotPrincipal(name, m, identity.collect { case (n, tpe) if isPrincipal(tpe) => n }.toSet)
+        .validateMountVarsAreNotInvocationContext(
+          name,
+          m,
+          identity.collect { case (n, tpe) if isInvocationContext(tpe) => n }.toSet
+        )
         .left
         .foreach(error => report.errorAndAbort(error))
     }
@@ -280,7 +287,7 @@ object AgentDefinitionMacro {
       }
     }
 
-    val methods = typeSymbol.methodMembers.collect {
+    val methods = typeSymbol.methodMembers.sortBy(_.name).collect {
       case method if method.flags.is(Flags.Deferred) && method.isDefDef =>
         val handler  = HttpDeclarationMacro.has(method, "httpHandler")
         val provider = HttpDeclarationMacro.has(method, "openApiProvider")
@@ -297,16 +304,16 @@ object AgentDefinitionMacro {
     val ctorDescription = traitDescription.getOrElse(agentTypeName)
     val idSchema        = inferIdSchema(typeRepr, Expr(ctorDescription))
 
-    // --- Mount-level Principal validation ---
-    if (hasMount) {
-      val mountPath         = extractAgentDefinitionStringArg(typeSymbol, "mount", positionalIndex = 2).getOrElse("")
-      val mountSegments     = HttpRouteParser.parsePathOnly(mountPath, "mount").getOrElse(Nil)
-      val idPrincipalParams = idConstructorPrincipalParams(typeRepr)
-      if (idPrincipalParams.nonEmpty) {
+    // --- Mount-level InvocationContext validation ---
+    if (hasMount && extractHttpMount(typeSymbol, agentTypeName).forall(_.agentIdBinding.isEmpty)) {
+      val mountPath                 = extractAgentDefinitionStringArg(typeSymbol, "mount", positionalIndex = 2).getOrElse("")
+      val mountSegments             = HttpRouteParser.parsePathOnly(mountPath, "mount").getOrElse(Nil)
+      val idInvocationContextParams = idConstructorInvocationContextParams(typeRepr)
+      if (idInvocationContextParams.nonEmpty) {
         if (HttpDeclarationMacro.exposesFiles(typeSymbol))
           report.errorAndAbort("filesystem-constructor: caller-dependent identities cannot expose files")
         val mount = HttpMountDetails(mountSegments, false, false, Nil, Nil, Nil, Nil, None, Nil)
-        HttpValidation.validateMountVarsAreNotPrincipal(agentTypeName, mount, idPrincipalParams) match {
+        HttpValidation.validateMountVarsAreNotInvocationContext(agentTypeName, mount, idInvocationContextParams) match {
           case Left(err) => report.errorAndAbort(err)
           case Right(()) => ()
         }
@@ -334,6 +341,7 @@ object AgentDefinitionMacro {
     }
 
     val kindExpr = if (router) '{ AgentTypeKind.HttpRouter } else '{ AgentTypeKind.Regular }
+    val a2aExpr  = literal[Option[golem.runtime.A2aDetails]](if (router) None else extractA2a(typeSymbol))
     '{
       HttpAgentValidation.checked(
         AgentMetadata(
@@ -353,7 +361,8 @@ object AgentDefinitionMacro {
           constructor = $idSchema,
           httpMount = $httpMountExpr,
           config = $configExpr,
-          snapshotting = $snapshottingExpr
+          snapshotting = $snapshottingExpr,
+          a2a = $a2aExpr
         )
       )
     }
@@ -470,21 +479,21 @@ object AgentDefinitionMacro {
     val endpointListExpr = literal(endpointDetails)
 
     // --- Compile-time validation ---
-    val principalFullName   = "golem.Principal"
-    val allTermParams       = method.paramSymss.flatten.filter(_.isTerm)
-    val methodParamNames    = allTermParams.map(_.name).toSet
-    val principalParamNames = allTermParams.collect {
+    val contextFullName   = "golem.InvocationContext"
+    val allTermParams     = method.paramSymss.flatten.filter(_.isTerm)
+    val methodParamNames  = allTermParams.map(_.name).toSet
+    val contextParamNames = allTermParams.collect {
       case sym if sym.tree match {
-            case v: ValDef => v.tpt.tpe.dealias.typeSymbol.fullName == principalFullName
+            case v: ValDef => v.tpt.tpe.dealias.typeSymbol.fullName == contextFullName
             case _         => false
           } =>
         sym.name
     }.toSet
 
-    validateEndpoints(method, agentName, hasMount, methodParamNames, principalParamNames, headerVars)
+    validateEndpoints(method, agentName, hasMount, methodParamNames, contextParamNames, headerVars)
 
     // --- Read-only extraction ---
-    val readOnlyExpr = literal(extractReadOnly(method, principalParamNames.nonEmpty))
+    val readOnlyExpr = literal(extractReadOnly(method))
 
     '{
       MethodMetadata(
@@ -504,12 +513,11 @@ object AgentDefinitionMacro {
 
   /**
    * Extract the optional `@readOnly(cache = ...)` annotation from a method and
-   * build its metadata. `usesPrincipal` is derived from whether the method has
-   * a Principal parameter (it is *not* user-configurable).
+   * build its metadata.
    */
   private def extractReadOnly(using
     Quotes
-  )(method: quotes.reflect.Symbol, usesPrincipal: Boolean): Option[ReadOnlyConfig] = {
+  )(method: quotes.reflect.Symbol): Option[ReadOnlyConfig] = {
     import quotes.reflect.*
 
     val readOnlyAnnotations = method.annotations.collect {
@@ -534,7 +542,7 @@ object AgentDefinitionMacro {
         case Right(value) => value
       }
 
-      Some(ReadOnlyConfig(policy, usesPrincipal))
+      Some(ReadOnlyConfig(policy))
     }
   }
 
@@ -547,9 +555,12 @@ object AgentDefinitionMacro {
           case v: ValDef => (sym.name, v.tpt.tpe)
           case other     => report.errorAndAbort(s"Unsupported parameter declaration in ${method.name}: $other")
         }
-    }.filter { case (_, tpe) => tpe.dealias.typeSymbol.fullName != "golem.Principal" }
+    }
+    params.foreach { case (parameter, tpe) =>
+      LiveValueCheck.reject(s"Parameter '$parameter' of method '${method.name}'", tpe)
+    }
 
-    inputMetadataExpr(params)
+    inputMetadataExpr(params.filter { case (_, tpe) => tpe.dealias.typeSymbol.fullName != "golem.InvocationContext" })
   }
 
   /**
@@ -573,6 +584,7 @@ object AgentDefinitionMacro {
     method.tree match {
       case d: DefDef =>
         val outputType = unwrapAsyncType(d.returnTpt.tpe)
+        LiveValueCheck.reject(s"Result of method '${method.name}'", outputType)
         outputMetadataExpr(outputType)
       case other =>
         report.errorAndAbort(s"Unable to read return type for ${method.name}: $other")
@@ -693,9 +705,14 @@ object AgentDefinitionMacro {
               case v: ValDef => (sym.name, v.tpt.tpe)
               case other     => report.errorAndAbort(s"Unsupported parameter declaration in Constructor: $other")
             }
-        }.filter { case (_, tpe) => tpe.dealias.typeSymbol.fullName != "golem.Principal" }
+        }
+        params.foreach { case (parameter, tpe) =>
+          LiveValueCheck.reject(s"Constructor parameter '$parameter' of agent '${typeSymbol.name}'", tpe)
+        }
 
-        val inputMeta           = inputMetadataExpr(params)
+        val inputMeta = inputMetadataExpr(params.filter { case (_, tpe) =>
+          tpe.dealias.typeSymbol.fullName != "golem.InvocationContext"
+        })
         val ctorDescriptionExpr =
           docstringText(classSym) match {
             case Some(doc) => Expr(doc)
@@ -706,17 +723,18 @@ object AgentDefinitionMacro {
   }
 
   /**
-   * Finds the Id constructor class and returns the names of any Principal-typed
-   * parameters. Returns empty set if no Id class or no Principal params.
+   * Finds the Id constructor class and returns the names of any
+   * InvocationContext-typed parameters. Returns empty set if no Id class or no
+   * InvocationContext params.
    */
-  private def idConstructorPrincipalParams(using
+  private def idConstructorInvocationContextParams(using
     Quotes
   )(traitRepr: quotes.reflect.TypeRepr): Set[String] = {
     import quotes.reflect.*
 
-    val typeSymbol   = traitRepr.typeSymbol
-    val idFQN        = "golem.runtime.annotations.id"
-    val principalFQN = "golem.Principal"
+    val typeSymbol = traitRepr.typeSymbol
+    val idFQN      = "golem.runtime.annotations.id"
+    val contextFQN = "golem.InvocationContext"
 
     def hasIdAnnotation(sym: Symbol): Boolean =
       sym.annotations.exists {
@@ -738,8 +756,8 @@ object AgentDefinitionMacro {
         classSym.primaryConstructor.paramSymss.flatten.collect {
           case sym if sym.isTerm =>
             sym.tree match {
-              case v: ValDef if v.tpt.tpe.dealias.typeSymbol.fullName == principalFQN => sym.name
-              case _                                                                  => null
+              case v: ValDef if v.tpt.tpe.dealias.typeSymbol.fullName == contextFQN => sym.name
+              case _                                                                => null
             }
         }.filter(_ != null).toSet
     }
@@ -838,6 +856,82 @@ object AgentDefinitionMacro {
   }
 
   /**
+   * Extract `a2a = A2a(...)` from @agentDefinition. Each argument of `A2a` and
+   * `A2aSkill` must be a literal; omitted arguments take their defaults.
+   */
+  private def extractA2a(using Quotes)(symbol: quotes.reflect.Symbol): Option[golem.runtime.A2aDetails] = {
+    import quotes.reflect.*
+    def strip(term: Term): Term = term match {
+      case Inlined(_, Nil, inner) => strip(inner)
+      case Typed(inner, _)        => strip(inner)
+      case NamedArg(_, inner)     => strip(inner)
+      case other                  => other
+    }
+    def isDefault(term: Term): Boolean = term.symbol.name.contains("default$")
+    // A constructor call with literal arguments, by parameter name.
+    def construct(term: Term, className: String): Map[String, Term] = strip(term) match {
+      case Block(stats, expr) =>
+        val bound = stats.collect { case v: ValDef if v.rhs.nonEmpty => v.symbol -> v.rhs.get }.toMap
+        construct(expr, className).map { case (name, value) =>
+          name -> (strip(value) match {
+            case ref: Ident if bound.contains(ref.symbol) => strip(bound(ref.symbol))
+            case other                                    => other
+          })
+        }.filterNot { case (_, value) => isDefault(value) }
+      case call @ Apply(Select(New(tpt), _), args) if tpt.tpe.dealias.typeSymbol.fullName == className =>
+        val names = call.symbol.paramSymss.flatten.filter(_.isTerm).map(_.name)
+        names.zip(args).collect { case (name, arg) if !isDefault(strip(arg)) => name -> strip(arg) }.toMap
+      case other =>
+        report.errorAndAbort(
+          s"@agentDefinition a2a requires a literal ${className.split('.').last}(...): ${other.show}"
+        )
+    }
+    def string(args: Map[String, Term], name: String, what: String): Option[String] = args.get(name).map {
+      case Literal(StringConstant(value)) => value
+      case other                          => report.errorAndAbort(s"$what $name must be a string literal: ${other.show}")
+    }
+    def elements(term: Term): List[Term] = strip(term) match {
+      case Apply(inner @ Apply(_, _), _)                                             => elements(inner)
+      case Apply(_, List(Typed(Repeated(values, _), _)))                             => values.map(strip)
+      case Apply(TypeApply(function, _), Nil) if function.symbol.name == "apply"     => Nil
+      case TypeApply(function, _) if function.symbol.fullName == "scala.Array.empty" => Nil
+      case Repeated(values, _)                                                       => values.map(strip)
+      case other                                                                     => report.errorAndAbort(s"@agentDefinition a2a requires literal Array(...) arguments: ${other.show}")
+    }
+    def strings(args: Map[String, Term], name: String, what: String): List[String] =
+      args.get(name).toList.flatMap(elements).map {
+        case Literal(StringConstant(value)) => value
+        case other                          => report.errorAndAbort(s"$what $name must hold string literals: ${other.show}")
+      }
+    symbol.annotations.collectFirst {
+      case Apply(Select(New(tpt), _), args)
+          if tpt.tpe.dealias.typeSymbol.fullName == "golem.runtime.annotations.agentDefinition" =>
+        args.collectFirst { case NamedArg("a2a", value) => value }.orElse(args.lift(13)).map(strip).filterNot {
+          case Literal(NullConstant()) => true
+          case value                   => isDefault(value)
+        }
+    }.flatten.map { term =>
+      val a2a     = construct(term, "golem.runtime.annotations.A2a")
+      val handler = string(a2a, "handler", "A2a").map(_.trim).filter(_.nonEmpty).getOrElse {
+        report.errorAndAbort("@agentDefinition a2a requires a nonempty handler")
+      }
+      val skills = a2a.get("skills").toList.flatMap(elements).map { skillTerm =>
+        val skill                  = construct(skillTerm, "golem.runtime.annotations.A2aSkill")
+        def required(name: String) =
+          string(skill, name, "A2aSkill").getOrElse(report.errorAndAbort(s"A2aSkill requires $name"))
+        golem.runtime.A2aSkillDetails(
+          required("id"),
+          required("name"),
+          string(skill, "description", "A2aSkill").filter(_.nonEmpty),
+          strings(skill, "tags", "A2aSkill"),
+          strings(skill, "examples", "A2aSkill")
+        )
+      }
+      golem.runtime.A2aDetails(handler, strings(a2a, "accepts", "A2a"), strings(a2a, "produces", "A2a"), skills)
+    }
+  }
+
+  /**
    * Extract a named Boolean argument from @agentDefinition, with positional
    * fallback.
    */
@@ -909,19 +1003,20 @@ object AgentDefinitionMacro {
     val filesystem          = HttpDeclarationMacro.mappingValues(symbol, "agentDefinition", "exposeFiles", 8)
     val fileResponseHeaders = HttpDeclarationMacro.headerValues(symbol, "agentDefinition", 9)
     val mountPath           = extractAgentDefinitionStringArg(symbol, "mount", positionalIndex = 2)
-    val selectorPath        = extractAgentDefinitionStringArg(symbol, "phantomIdPath", 10, trim = false)
-    val selectorQuery       = extractAgentDefinitionStringArg(symbol, "phantomIdQuery", 11, trim = false)
-    val selectorOptional    = extractAgentDefinitionBoolArg(symbol, "phantomIdOptional", 12).getOrElse(false)
-    if (
-      (selectorPath.nonEmpty && selectorQuery.nonEmpty) || (selectorOptional && selectorPath.isEmpty && selectorQuery.isEmpty)
-    )
-      report.errorAndAbort("Declare exactly one phantomIdPath or phantomIdQuery source")
+    val selectorPath        = extractAgentDefinitionStringArg(symbol, "agentIdPath", 10, trim = false)
+    val selectorQuery       = extractAgentDefinitionStringArg(symbol, "agentIdQuery", 11, trim = false)
+    val createPath          = extractAgentDefinitionStringArg(symbol, "createRoute", 12)
+    if (selectorPath.nonEmpty && selectorQuery.nonEmpty)
+      report.errorAndAbort("Declare exactly one agentIdPath or agentIdQuery source")
     val selector = selectorPath
-      .map(PhantomIdBinding.Path(_, selectorOptional))
-      .orElse(selectorQuery.map(PhantomIdBinding.Query(_, selectorOptional)))
+      .map(AgentIdBinding.Path(_))
+      .orElse(selectorQuery.map(AgentIdBinding.Query(_)))
+    val createRoute = createPath.map(path =>
+      HttpRouteParser.parsePathOnly(path, "createRoute").fold(error => report.errorAndAbort(error), identity)
+    )
     mountPath match {
-      case None if filesystem.nonEmpty || selector.nonEmpty =>
-        report.errorAndAbort("exposeFiles and phantom selectors require an HTTP mount")
+      case None if filesystem.nonEmpty || selector.nonEmpty || createRoute.nonEmpty =>
+        report.errorAndAbort("exposeFiles, agent ID bindings and createRoute require an HTTP mount")
       case None if fileResponseHeaders.nonEmpty => report.errorAndAbort("fileResponseHeaders requires an HTTP mount")
       case None                                 => None
       case Some(mp)                             =>
@@ -963,7 +1058,8 @@ object AgentDefinitionMacro {
           filesystemBindings = filesystem,
           openapiProviderMethod = None,
           fileResponseHeaders = fileResponseHeaders,
-          phantomIdBinding = selector
+          agentIdBinding = selector,
+          createRoute = createRoute
         )
         HttpValidation.validateNoCatchAllInMount(agentName, mount) match {
           case Left(err) => report.errorAndAbort(err)
@@ -980,7 +1076,7 @@ object AgentDefinitionMacro {
   }
 
   /** Extract @header annotations from method parameters. */
-  private def extractHeaderVars(using Quotes)(method: quotes.reflect.Symbol): List[HeaderVariable] = {
+  private[macros] def extractHeaderVars(using Quotes)(method: quotes.reflect.Symbol): List[HeaderVariable] = {
     import quotes.reflect.*
 
     method.paramSymss.flatten.collect {
@@ -1007,7 +1103,7 @@ object AgentDefinitionMacro {
   /**
    * Extract @endpoint annotations from a method and build metadata for each.
    */
-  private def extractEndpoints(using
+  private[macros] def extractEndpoints(using
     Quotes
   )(method: quotes.reflect.Symbol, headerVars: List[HeaderVariable]): List[HttpEndpointDetails] = {
     import quotes.reflect.*
@@ -1045,14 +1141,6 @@ object AgentDefinitionMacro {
         stripTerm(value) match {
           case Literal(StringConstant(result)) => result
           case _                               => report.errorAndAbort(s"@$annotation argument '$name' must be a string literal", value.pos)
-        }
-      }
-
-    def durableStreamBoolArg(args: List[Term], name: String, index: Int): Option[Boolean] =
-      durableStreamArg(args, name, index).map { value =>
-        stripTerm(value) match {
-          case Literal(BooleanConstant(result)) => result
-          case _                                => report.errorAndAbort(s"@durableStreams argument '$name' must be a boolean literal", value.pos)
         }
       }
 
@@ -1119,19 +1207,13 @@ object AgentDefinitionMacro {
       case Apply(Select(New(tpt), _), args)
           if tpt.tpe.dealias.typeSymbol.fullName == "golem.runtime.annotations.durableStreams" =>
         val selected = selector(args, "durableStreams")
-        val readers  = durableStreamIntArg(args, "maxConcurrentReadersPerStream", 5)
-        val appends  = durableStreamIntArg(args, "maxAppendRequestsPerSecondPerStream", 6)
-        if (readers.exists(value => value <= 0 || value > 16))
-          report.errorAndAbort("@durableStreams reader limit must be between 1 and 16")
+        val readers  = durableStreamIntArg(args, "maxConcurrentReadersPerStream", 2)
+        val appends  = durableStreamIntArg(args, "maxAppendRequestsPerSecondPerStream", 3)
+        if (readers.exists(_ <= 0))
+          report.errorAndAbort("@durableStreams reader limit must be positive")
         if (appends.exists(_ <= 0)) report.errorAndAbort("@durableStreams append limit must be positive")
-        val writes = durableStreamBoolArg(args, "allowExternalWrites", 2)
-        if (writes.contains(false) && appends.nonEmpty)
-          report.errorAndAbort("@durableStreams append limit cannot be set when external writes are disabled")
         StreamOptions(
           selected,
-          writes,
-          durableStreamBoolArg(args, "allowStreamDelete", 3),
-          durableStreamBoolArg(args, "allowInvocationDelete", 4),
           readers,
           appends
         )
@@ -1187,6 +1269,13 @@ object AgentDefinitionMacro {
           case Right(p)  => p
         }
 
+        val mode = durableStreamStringArg(args, "mode", 4, "endpoint").map {
+          case "durableStreams" => HttpRouteMode.DurableStreams
+          case "plain"          => HttpRouteMode.Plain
+          case "sse"            => HttpRouteMode.Sse
+          case "webSocket"      => HttpRouteMode.WebSocket
+          case value            => report.errorAndAbort(s"Unknown HTTP route mode '$value'")
+        }
         val selected       = EndpointSelector(methodStr, pathStr)
         val endpointSlots  = slots.filter(_.selector == selected)
         val options        = routeOptions.find(_.selector == selected)
@@ -1201,9 +1290,6 @@ object AgentDefinitionMacro {
                     else DurableStreamSlotSource.Output(slot.slot)
                   DurableStreamSlotOptions(source, slot.name, slot.contentType)
                 },
-                options.flatMap(_.writes),
-                options.flatMap(_.streamDelete),
-                options.flatMap(_.invocationDelete),
                 options.collect {
                   case option if option.readers.nonEmpty || option.appends.nonEmpty =>
                     DurableStreamRouteLoadOptions(option.readers, option.appends)
@@ -1218,7 +1304,8 @@ object AgentDefinitionMacro {
           parsed.queryVars,
           authOverride,
           corsOverride,
-          durableStreams
+          durableStreams,
+          mode
         )
     }
   }
@@ -1234,7 +1321,7 @@ object AgentDefinitionMacro {
     agentName: String,
     hasMount: Boolean,
     methodParamNames: Set[String],
-    principalParamNames: Set[String],
+    contextParamNames: Set[String],
     headerVars: List[HeaderVariable]
   ): Unit = {
     import quotes.reflect.*
@@ -1242,6 +1329,16 @@ object AgentDefinitionMacro {
     method.annotations.foreach {
       case Apply(Select(New(tpt), _), args)
           if tpt.tpe.dealias.typeSymbol.fullName == "golem.runtime.annotations.endpoint" =>
+
+        List("prefix" -> 5, "routeId" -> 6, "responseHeaders" -> 7).foreach { case (name, index) =>
+          val value = args.collectFirst { case NamedArg(`name`, value) => value }.orElse {
+            args.lift(index).collect {
+              case value if (value match { case NamedArg(_, _) => false; case _ => true }) => value
+            }
+          }
+          if (value.exists(value => !value.symbol.name.contains("$default$")))
+            report.errorAndAbort(s"@$name is a tool-only endpoint option")
+        }
 
         val methodStrOpt = args.collectFirst {
           case Literal(StringConstant(v))                     => v
@@ -1283,7 +1380,7 @@ object AgentDefinitionMacro {
             method.name,
             endpoint,
             methodParamNames,
-            principalParamNames,
+            contextParamNames,
             hasMount
           ) match {
             case Left(err) => report.errorAndAbort(err)

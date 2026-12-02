@@ -12,10 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use figment::Figment;
-use figment::providers::{Format, Toml};
 use golem_common::SafeDisplay;
-use golem_common::config::{ConfigExample, ConfigLoader, HasConfigExamples, RedisConfig};
+use golem_common::config::{ConfigExample, ConfigLoader, HasConfigExamples};
 use golem_common::model::RetryConfig;
 use golem_common::model::golem_issuer::GolemIssuer;
 use golem_common::tracing::TracingConfig;
@@ -27,6 +25,7 @@ use golem_service_base::service::compiled_component::CompiledComponentServiceCon
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 mod filesystem;
@@ -58,8 +57,8 @@ pub use resources::{
 mod runtime;
 pub use runtime::{
     ActiveAgentsConfig, AgentStatusCheckpointConfig, AgentStatusFlushConfig, DurableStreamConfig,
-    EngineConfig, InvocationResultsConfig, Limits, ReadOnlyCacheConfig, SchedulerConfig,
-    SuspendConfig,
+    EngineConfig, InvocationResultsConfig, Limits, ReadOnlyCacheConfig, ScanBudget,
+    SchedulerConfig, SuspendConfig,
 };
 mod services;
 pub use services::{
@@ -70,8 +69,8 @@ pub use services::{
 mod storage;
 pub use storage::{
     IndexedStorageConfig, IndexedStorageInMemoryConfig, IndexedStorageKVStoreMultiSqliteConfig,
-    IndexedStorageKVStoreRedisConfig, IndexedStorageKVStoreSqliteConfig,
-    IndexedStorageMultiSqliteConfig, IndexedStoragePostgresConfig, KeyValueStorageConfig,
+    IndexedStorageKVStoreSqliteConfig, IndexedStorageMultiSqliteConfig,
+    IndexedStoragePostgresConfig, KeyValueStorageCacheConfig, KeyValueStorageConfig,
     KeyValueStorageInMemoryConfig, KeyValueStorageInnerConfig, KeyValueStorageMultiSqliteConfig,
     KeyValueStorageNamespaceRoutedConfig, KeyValueStoragePostgresConfig, SchedulerStorageConfig,
     SchedulerStorageInMemoryConfig, SchedulerStoragePostgresConfig,
@@ -85,15 +84,10 @@ mod tests;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GolemConfig {
     /// The installation's Golem issuer: the issuer of the identities of its agents, tools and
-    /// accounts. An https URL on its own host, or a `urn:golem:issuer:<uuid>` value that Golem
-    /// generated. Without it, the executor generates a value at start and logs a warning, and from
-    /// then on this field holds the generated value. Every worker service and executor of one
-    /// installation must use the same value.
-    #[serde(
-        default,
-        deserialize_with = "golem_common::model::golem_issuer::deserialize_setting"
-    )]
-    pub golem_issuer: Option<GolemIssuer>,
+    /// accounts. Registration supplies the registry's value before any agent runs. Configuration
+    /// clones share the pinned issuer. Single-shard embedders set it before startup.
+    #[serde(skip)]
+    pub golem_issuer: Arc<OnceLock<GolemIssuer>>,
     pub tracing: TracingConfig,
     pub tracing_file_name_with_port: bool,
     pub key_value_storage: KeyValueStorageConfig,
@@ -134,6 +128,8 @@ pub struct GolemConfig {
     pub agent_status_checkpoint: AgentStatusCheckpointConfig,
     #[serde(default)]
     pub invocation_results: InvocationResultsConfig,
+    #[serde(with = "humantime_serde")]
+    pub standalone_tool_invocation_retention: Duration,
     pub scheduler: SchedulerConfig,
     pub public_worker_api: WorkerServiceGrpcConfig,
     pub memory: MemoryConfig,
@@ -171,13 +167,20 @@ pub struct GolemConfig {
 }
 
 impl GolemConfig {
-    /// Settles the installation's Golem issuer once: keeps the configured value, or generates one
-    /// and logs a warning when none is configured. The field holds the result afterwards, so a
-    /// second call returns the same value and does not warn again.
-    pub fn resolve_golem_issuer(&mut self) -> GolemIssuer {
-        let resolved = GolemIssuer::configured_or_generated(self.golem_issuer.take());
-        self.golem_issuer = Some(resolved.clone());
-        resolved
+    /// Pins the installation's issuer for an embedded executor before startup.
+    pub fn set_golem_issuer(&mut self, golem_issuer: GolemIssuer) {
+        let pinned = self.golem_issuer.get_or_init(|| golem_issuer.clone());
+        assert_eq!(
+            pinned, &golem_issuer,
+            "the pinned Golem issuer cannot change"
+        );
+    }
+
+    /// The issuer pinned by registration or supplied by the embedder.
+    pub fn resolved_golem_issuer(&self) -> &GolemIssuer {
+        self.golem_issuer.get().expect(
+            "the Golem issuer must be pinned by registration or the embedder before any agent runs",
+        )
     }
 }
 
@@ -187,9 +190,12 @@ impl SafeDisplay for GolemConfig {
 
         let mut result = String::new();
 
-        let _ = match &self.golem_issuer {
+        let _ = match self.golem_issuer.get() {
             Some(golem_issuer) => writeln!(&mut result, "golem issuer: {golem_issuer}"),
-            None => writeln!(&mut result, "golem issuer: generated at start"),
+            None => writeln!(
+                &mut result,
+                "golem issuer: supplied by shard manager registration"
+            ),
         };
         let _ = writeln!(&mut result, "tracing:");
         let _ = writeln!(&mut result, "{}", self.tracing.to_safe_string_indented());
@@ -294,6 +300,11 @@ impl SafeDisplay for GolemConfig {
             &mut result,
             "{}",
             self.invocation_results.to_safe_string_indented()
+        );
+        let _ = writeln!(
+            &mut result,
+            "standalone_tool_invocation_retention: {:?}",
+            self.standalone_tool_invocation_retention
         );
         let _ = writeln!(&mut result, "scheduler:");
         let _ = writeln!(&mut result, "{}", self.scheduler.to_safe_string_indented());
@@ -420,7 +431,7 @@ impl SafeDisplay for GolemConfig {
 impl Default for GolemConfig {
     fn default() -> Self {
         Self {
-            golem_issuer: None,
+            golem_issuer: Arc::new(OnceLock::new()),
             tracing: TracingConfig::local_dev("worker-executor"),
             tracing_file_name_with_port: true,
             key_value_storage: KeyValueStorageConfig::default(),
@@ -443,6 +454,7 @@ impl Default for GolemConfig {
             agent_status_flush: AgentStatusFlushConfig::default(),
             agent_status_checkpoint: AgentStatusCheckpointConfig::default(),
             invocation_results: InvocationResultsConfig::default(),
+            standalone_tool_invocation_retention: Duration::from_secs(7 * 24 * 60 * 60),
             public_worker_api: WorkerServiceGrpcConfig::default(),
             memory: MemoryConfig::default(),
             filesystem_storage: FilesystemStorageConfig::default(),
@@ -512,13 +524,6 @@ impl GolemConfig {
 }
 
 impl GolemConfig {
-    pub fn from_file(path: &str) -> Self {
-        Figment::new()
-            .merge(Toml::file(path))
-            .extract()
-            .expect("Failed to parse config")
-    }
-
     pub fn http_addr(&self) -> SocketAddr {
         SocketAddr::new(self.bind_address, self.http_port)
     }
@@ -560,12 +565,8 @@ impl HasConfigExamples<GolemConfig> for GolemConfig {
     fn examples() -> Vec<ConfigExample<GolemConfig>> {
         vec![
             (
-                "with redis indexed_storage and s3 blob storage",
+                "with s3 blob storage",
                 Self {
-                    key_value_storage: KeyValueStorageConfig::InMemory(
-                        KeyValueStorageInMemoryConfig {},
-                    ),
-                    indexed_storage: IndexedStorageConfig::Redis(RedisConfig::default()),
                     blob_storage: BlobStorageConfig::default_s3(),
                     ..Self::default()
                 },
@@ -600,4 +601,5 @@ impl HasConfigExamples<GolemConfig> for GolemConfig {
 
 pub fn make_config_loader() -> ConfigLoader<GolemConfig> {
     ConfigLoader::new_with_examples(Path::new("config/worker-executor.toml"))
+        .for_service("worker_executor")
 }

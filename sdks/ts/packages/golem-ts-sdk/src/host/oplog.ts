@@ -23,19 +23,20 @@ import {
 import type * as OplogTypes from 'golem:api/oplog@1.5.0';
 
 import { Uuid } from '../uuid';
-import { ComponentId, AccountId, EnvironmentId } from '../ids';
-import type { AgentId } from './hostapi';
+import { AccountId, EnvironmentId } from '../ids';
+import { AgentId } from '../agentId';
 
 // Re-export enriched types for convenience
 export { Uuid } from '../uuid';
 export { ComponentId, AccountId, EnvironmentId } from '../ids';
-export type { AgentId } from './hostapi';
+export { AgentId } from '../agentId';
 
 // Re-export types that don't contain UUID-based types
 export type Datetime = OplogTypes.Datetime;
 export type SchemaValueTree = OplogTypes.SchemaValueTree;
 export type ComponentRevision = OplogTypes.ComponentRevision;
 export type OplogIndex = OplogTypes.OplogIndex;
+export type SecretStandInCreatedParameters = OplogTypes.SecretStandInCreatedParameters;
 export type SnapshotBasedUpdateParameters = OplogTypes.SnapshotBasedUpdateParameters;
 export type Attribute = OplogTypes.Attribute;
 export type AttributeValue = OplogTypes.AttributeValue;
@@ -54,13 +55,22 @@ export type ExternalSpanData = OplogTypes.ExternalSpanData;
 export type OplogErrorKind = OplogTypes.OplogErrorKind;
 export type ErrorParameters = OplogTypes.ErrorParameters;
 export type OplogRegion = OplogTypes.OplogRegion;
-export type JumpParameters = OplogTypes.JumpParameters;
 export type SetRetryPolicyParameters = OplogTypes.SetRetryPolicyParameters;
 export type TypedSchemaValue = OplogTypes.TypedSchemaValue;
 export type AgentInitializationParameters = OplogTypes.AgentInitializationParameters;
 export type AgentMethodInvocationParameters = OplogTypes.AgentMethodInvocationParameters;
 export type LoadSnapshotParameters = OplogTypes.LoadSnapshotParameters;
 export type ProcessOplogEntriesParameters = OplogTypes.ProcessOplogEntriesParameters;
+export type SaveSnapshotParameters = OplogTypes.SaveSnapshotParameters;
+export type PublicCaller = OplogTypes.PublicCaller;
+export type PublicPrincipal = OplogTypes.PublicPrincipal;
+export type PublicPrincipalRef = OplogTypes.PublicPrincipalRef;
+export type PublicUserPrincipal = OplogTypes.PublicUserPrincipal;
+export type PublicAccountPrincipal = OplogTypes.PublicAccountPrincipal;
+export type PublicAccountAuthentication = OplogTypes.PublicAccountAuthentication;
+export type PublicAgentPrincipal = OplogTypes.PublicAgentPrincipal;
+export type PublicToolPrincipal = OplogTypes.PublicToolPrincipal;
+export type PublicTokenProvenance = OplogTypes.PublicTokenProvenance;
 export type ManualUpdateParameters = OplogTypes.ManualUpdateParameters;
 export type AgentInvocation = OplogTypes.AgentInvocation;
 export type AgentInvocationStartedParameters = OplogTypes.AgentInvocationStartedParameters;
@@ -69,12 +79,14 @@ export type FallibleResultParameters = OplogTypes.FallibleResultParameters;
 export type SaveSnapshotResultParameters = OplogTypes.SaveSnapshotResultParameters;
 export type AgentInvocationResult = OplogTypes.AgentInvocationResult;
 export type AgentInvocationFinishedParameters = OplogTypes.AgentInvocationFinishedParameters;
+export type AgentInvocationSettledParameters = OplogTypes.AgentInvocationSettledParameters;
 export type PendingAgentInvocationParameters = OplogTypes.PendingAgentInvocationParameters;
 export type UpdateDescription = OplogTypes.UpdateDescription;
 export type PendingUpdateParameters = OplogTypes.PendingUpdateParameters;
 export type SuccessfulUpdateParameters = OplogTypes.SuccessfulUpdateParameters;
 export type FailedUpdateParameters = OplogTypes.FailedUpdateParameters;
 export type GrowMemoryParameters = OplogTypes.GrowMemoryParameters;
+export type MemorySizeReconciledParameters = OplogTypes.MemorySizeReconciledParameters;
 export type AgentResourceId = OplogTypes.AgentResourceId;
 export type CreateResourceParameters = OplogTypes.CreateResourceParameters;
 export type DropResourceParameters = OplogTypes.DropResourceParameters;
@@ -96,6 +108,7 @@ export type RemoteTransactionParameters = OplogTypes.RemoteTransactionParameters
 export type SnapshotParameters = OplogTypes.SnapshotParameters;
 export type SnapshotConfirmedParameters = OplogTypes.SnapshotConfirmedParameters;
 export type SpanClosedParameters = OplogTypes.SpanClosedParameters;
+export type FilesystemOrderingPointParameters = OplogTypes.FilesystemOrderingPointParameters;
 export type Timestamp = OplogTypes.Timestamp;
 
 // Re-export raw/internal types
@@ -133,13 +146,15 @@ export type OplogEntry = OplogTypes.OplogEntry;
 
 // Enriched types containing UUID-based fields
 
-export type EnvironmentPluginGrantId = {
+export type PluginInstallationId = {
   uuid: Uuid;
 };
 
 export type CreateParameters = {
   timestamp: Datetime;
   agentId: AgentId;
+  /** The name of the agent's type. Owners without an agent type have none. */
+  agentTypeName?: string;
   componentRevision: ComponentRevision;
   env: [string, string][];
   createdBy: AccountId;
@@ -149,11 +164,14 @@ export type CreateParameters = {
   initialTotalLinearMemorySize: bigint;
   initialActivePlugins: PluginInstallationDescription[];
   localAgentConfig: LocalAgentConfigEntry[];
+  /** Whether the agent is a never-live sandbox. A marked agent reports the `sandboxed` status. */
+  neverLive: boolean;
 };
 
 export type OplogProcessorCheckpointParameters = {
   timestamp: Datetime;
   plugin: PluginInstallationDescription;
+  sourceComponentRevision: ComponentRevision;
   targetAgentId: AgentId;
   confirmedUpTo: OplogIndex;
   sendingUpTo: OplogIndex;
@@ -167,10 +185,10 @@ export type PublicOplogEntry =
   | { tag: 'cancelled'; val: CancelledParameters }
   | { tag: 'agent-invocation-started'; val: AgentInvocationStartedParameters }
   | { tag: 'agent-invocation-finished'; val: AgentInvocationFinishedParameters }
+  | { tag: 'agent-invocation-settled'; val: AgentInvocationSettledParameters }
   | { tag: 'suspend'; val: Timestamp }
   | { tag: 'error'; val: ErrorParameters }
   | { tag: 'recovery-succeeded'; val: Timestamp }
-  | { tag: 'jump'; val: JumpParameters }
   | { tag: 'interrupted'; val: Timestamp }
   | { tag: 'exited'; val: Timestamp }
   | { tag: 'set-retry-policy'; val: SetRetryPolicyParameters }
@@ -179,6 +197,7 @@ export type PublicOplogEntry =
   | { tag: 'successful-update'; val: SuccessfulUpdateParameters }
   | { tag: 'failed-update'; val: FailedUpdateParameters }
   | { tag: 'grow-memory'; val: GrowMemoryParameters }
+  | { tag: 'memory-size-reconciled'; val: MemorySizeReconciledParameters }
   | { tag: 'create-resource'; val: CreateResourceParameters }
   | { tag: 'drop-resource'; val: DropResourceParameters }
   | { tag: 'log'; val: LogParameters }
@@ -195,15 +214,14 @@ export type PublicOplogEntry =
   | { tag: 'snapshot'; val: SnapshotParameters }
   | { tag: 'snapshot-confirmed'; val: SnapshotConfirmedParameters }
   | { tag: 'span-closed'; val: SpanClosedParameters }
+  | { tag: 'filesystem-ordering-point'; val: FilesystemOrderingPointParameters }
+  | { tag: 'secret-stand-in-created'; val: SecretStandInCreatedParameters }
   | { tag: 'oplog-processor-checkpoint'; val: OplogProcessorCheckpointParameters };
 
 // Wrapping helpers
 
 function wrapAgentId(raw: RawAgentId): AgentId {
-  return {
-    componentId: ComponentId.from(raw.componentId),
-    agentId: raw.agentId,
-  };
+  return AgentId.fromWit(raw);
 }
 
 function wrapPublicOplogEntry(raw: RawPublicOplogEntry): PublicOplogEntry {
@@ -237,8 +255,8 @@ function wrapPublicOplogEntry(raw: RawPublicOplogEntry): PublicOplogEntry {
 export class GetOplog {
   private readonly inner: RawGetOplog;
 
-  constructor(agentId: RawAgentId, start: OplogIndex) {
-    this.inner = new RawGetOplog(agentId, start);
+  constructor(agentId: AgentId, start: OplogIndex) {
+    this.inner = new RawGetOplog(AgentId.toWit(agentId), start);
   }
 
   getNext(): PublicOplogEntry[] | undefined {
@@ -250,8 +268,8 @@ export class GetOplog {
 export class SearchOplog {
   private readonly inner: RawSearchOplog;
 
-  constructor(agentId: RawAgentId, text: string) {
-    this.inner = new RawSearchOplog(agentId, text);
+  constructor(agentId: AgentId, text: string) {
+    this.inner = new RawSearchOplog(AgentId.toWit(agentId), text);
   }
 
   getNext(): [OplogIndex, PublicOplogEntry][] | undefined {
@@ -266,11 +284,14 @@ export class SearchOplog {
 
 export function enrichOplogEntries(
   environmentId: RawEnvironmentId,
-  agentId: RawAgentId,
+  agentId: AgentId,
   entries: [OplogIndex, import('golem:api/oplog@1.5.0').OplogEntry][],
   componentRevision: ComponentRevision,
 ): PublicOplogEntry[] {
-  return rawEnrichOplogEntries(environmentId, agentId, entries, componentRevision).map(
-    wrapPublicOplogEntry,
-  );
+  return rawEnrichOplogEntries(
+    environmentId,
+    AgentId.toWit(agentId),
+    entries,
+    componentRevision,
+  ).map(wrapPublicOplogEntry);
 }

@@ -13,16 +13,16 @@
 // limitations under the License.
 
 use super::*;
-use crate::base_model::Empty;
 use crate::base_model::agent::{
-    AgentHttpAuthDetails, AgentTypeName, CorsOptions, FileResponseHeader, HttpEndpointDetails,
-    LiteralSegment, PathVariable, SnapshottingConfig,
+    AgentHttpAuthDetails, AgentTypeName, CorsOptions, HttpEndpointDetails, SnapshottingConfig,
 };
 use crate::schema::agent::{
-    AgentConfigDeclarationSchema, AgentConstructorSchema, AgentDependencySchema, AutoInjectedKind,
-    InputSchema, NamedField, OutputSchema,
+    AgentConfigDeclarationSchema, AgentConstructorSchema, AgentDependencySchema, InputSchema,
+    NamedField, OutputSchema,
 };
 use crate::schema::{NamedFieldType, SchemaTypeDef, TypeId};
+use golem_schema::Empty;
+use golem_schema::http::{FileResponseHeader, LiteralSegment, PathVariable};
 use serde_json::Value;
 use test_r::test;
 
@@ -121,13 +121,15 @@ fn path(value: &str) -> Vec<PathSegment> {
                 .strip_prefix('{')
                 .and_then(|segment| segment.strip_suffix('}'))
             {
-                PathSegment::PathVariable(PathVariable {
-                    variable_name: name.into(),
-                })
+                PathSegment::Segment(golem_schema::http::PathSegment::PathVariable(
+                    PathVariable {
+                        variable_name: name.into(),
+                    },
+                ))
             } else {
-                PathSegment::Literal(LiteralSegment {
+                PathSegment::Segment(golem_schema::http::PathSegment::Literal(LiteralSegment {
                     value: segment.into(),
-                })
+                }))
             }
         })
         .collect()
@@ -196,7 +198,9 @@ fn agent(input: &Value) -> AgentTypeSchema {
                     .map(|binding| HttpEndpointDetails {
                         http_method: match binding[0].as_str().unwrap() {
                             "Any" => HttpMethod::Any(Empty {}),
-                            "GET" => HttpMethod::Get(Empty {}),
+                            "GET" => HttpMethod::Method(golem_schema::http::HttpMethod::Get(
+                                Default::default(),
+                            )),
                             other => panic!("unsupported fixture verb {other}"),
                         },
                         path_suffix: path(binding[1].as_str().unwrap()),
@@ -208,6 +212,7 @@ fn agent(input: &Value) -> AgentTypeSchema {
                         cors_options: CorsOptions {
                             allowed_patterns: vec![],
                         },
+                        mode: None,
                         durable_streams: None,
                     })
                     .collect(),
@@ -246,6 +251,7 @@ fn agent(input: &Value) -> AgentTypeSchema {
             "durable" => AgentMode::Durable,
             other => panic!("unknown mode {other}"),
         },
+        serial: true,
         snapshotting: if input["snapshot"] == true {
             Snapshotting::Enabled(SnapshottingConfig::Default(Empty {}))
         } else {
@@ -255,7 +261,8 @@ fn agent(input: &Value) -> AgentTypeSchema {
             path_prefix: path(mounts[0].as_str().unwrap()),
             auth_details: None,
             phantom_agent: input["phantom"] == true,
-            phantom_id_binding: None,
+            agent_id_binding: None,
+            create_route: None,
             cors_options: CorsOptions {
                 allowed_patterns: vec![],
             },
@@ -265,6 +272,7 @@ fn agent(input: &Value) -> AgentTypeSchema {
             file_response_headers: vec![],
             openapi_provider_method: input["provider"].as_str().map(str::to_string),
         }),
+        a2a: None,
     }
 }
 
@@ -291,35 +299,45 @@ fn corpus_category(error: &HttpAgentValidationError) -> &'static str {
         HttpAgentValidationError::HandlerEndpointPolicy(_) => "handler-endpoint-policy",
         HttpAgentValidationError::HandlerSchema(_) => "handler-schema",
         HttpAgentValidationError::UnboundConstructor(_) => "unbound-constructor",
-        HttpAgentValidationError::InvalidPhantomBinding(_) => "phantom-binding",
+        HttpAgentValidationError::InvalidIdBinding(_) => "id-binding",
     }
 }
 
 #[test]
-fn phantom_selector_metadata_validation() {
-    use crate::base_model::agent::{PhantomIdBindingDetails, QueryVariable};
+fn id_mount_metadata_validation() {
+    use crate::base_model::agent::AgentIdBindingDetails;
+    use golem_schema::http::{HeaderVariable, QueryVariable};
     let mut original = from_case("metadata-live-typed-overlap");
     let mount = original.http_mount.as_mut().unwrap();
-    mount.filesystem_bindings.clear();
-    mount.path_prefix = path("/users/{id}/{instance}");
-    mount.phantom_id_binding = Some(PhantomIdBinding::Path(PhantomIdBindingDetails {
+    mount.path_prefix = path("/users/{instance}");
+    mount.agent_id_binding = Some(AgentIdBinding::Path(AgentIdBindingDetails {
         name: "instance".into(),
-        optional: true,
     }));
+    mount.create_route = Some(path("/users"));
     original.validate().unwrap();
+    let mut same_name = original.clone();
+    same_name.constructor.input_schema =
+        InputSchema::parameters([NamedField::user_supplied("instance", SchemaType::string())]);
+    same_name.validate().unwrap();
     for replacement in [
         path("/users/{id}"),
         path("/users/{id}/{instance}/{instance}"),
-        vec![PathSegment::RemainingPathVariable(PathVariable {
-            variable_name: "instance".into(),
-        })],
+        vec![PathSegment::Segment(
+            golem_schema::http::PathSegment::RemainingPathVariable(PathVariable {
+                variable_name: "instance".into(),
+            }),
+        )],
         vec![
-            PathSegment::PathVariable(PathVariable {
-                variable_name: "instance".into(),
-            }),
-            PathSegment::RemainingPathVariable(PathVariable {
-                variable_name: "instance".into(),
-            }),
+            PathSegment::Segment(golem_schema::http::PathSegment::PathVariable(
+                PathVariable {
+                    variable_name: "instance".into(),
+                },
+            )),
+            PathSegment::Segment(golem_schema::http::PathSegment::RemainingPathVariable(
+                PathVariable {
+                    variable_name: "instance".into(),
+                },
+            )),
         ],
     ] {
         let mut invalid = original.clone();
@@ -333,23 +351,27 @@ fn phantom_selector_metadata_validation() {
     invalid.kind = AgentTypeKind::HttpRouter;
     assert!(invalid.validate().is_err());
     let mut invalid = original.clone();
-    invalid.http_mount.as_mut().unwrap().filesystem_bindings =
-        from_case("metadata-live-typed-overlap")
-            .http_mount
-            .unwrap()
-            .filesystem_bindings;
+    invalid.http_mount.as_mut().unwrap().phantom_agent = true;
     assert!(invalid.validate().is_err());
     let mut invalid = original.clone();
-    invalid.http_mount.as_mut().unwrap().phantom_id_binding =
-        Some(PhantomIdBinding::Path(PhantomIdBindingDetails {
+    invalid.http_mount.as_mut().unwrap().agent_id_binding =
+        Some(AgentIdBinding::Path(AgentIdBindingDetails {
             name: "id".into(),
-            optional: false,
         }));
     assert!(invalid.validate().is_err());
-    original.http_mount.as_mut().unwrap().phantom_id_binding =
-        Some(PhantomIdBinding::Query(PhantomIdBindingDetails {
+    let mut invalid = original.clone();
+    invalid.http_mount.as_mut().unwrap().agent_id_binding = None;
+    assert!(invalid.validate().is_err());
+    let mut invalid = original.clone();
+    invalid.http_mount.as_mut().unwrap().create_route = Some(path("/users/{id}"));
+    assert!(invalid.validate().is_err());
+    let mut invalid = original.clone();
+    invalid.http_mount.as_mut().unwrap().path_prefix = path("/users/{id}/{instance}");
+    assert!(invalid.validate().is_err());
+    original.http_mount.as_mut().unwrap().path_prefix = path("/users");
+    original.http_mount.as_mut().unwrap().agent_id_binding =
+        Some(AgentIdBinding::Query(AgentIdBindingDetails {
             name: "instance".into(),
-            optional: false,
         }));
     original.validate().unwrap();
     original.methods[0].http_endpoint[0]
@@ -360,10 +382,39 @@ fn phantom_selector_metadata_validation() {
         });
     assert!(original.validate().is_err());
     original.methods[0].http_endpoint[0].query_vars.clear();
-    original.http_mount.as_mut().unwrap().phantom_id_binding =
-        Some(PhantomIdBinding::Query(PhantomIdBindingDetails {
+    original.methods[0].input_schema =
+        InputSchema::parameters([NamedField::user_supplied("instance", SchemaType::string())]);
+    original.methods[0].http_endpoint[0].http_method =
+        HttpMethod::Method(golem_schema::http::HttpMethod::Get(Default::default()));
+    assert!(original.validate().is_err());
+    let mut stream_slot = original.clone();
+    stream_slot.methods[0].input_schema = InputSchema::parameters([NamedField::user_supplied(
+        "instance",
+        SchemaType::stream(Some(SchemaType::string())),
+    )]);
+    stream_slot.validate().unwrap();
+    original.methods[0].http_endpoint[0]
+        .header_vars
+        .push(HeaderVariable {
+            header_name: "x-instance".into(),
+            variable_name: "instance".into(),
+        });
+    original.validate().unwrap();
+    original.methods[0].http_endpoint[0].header_vars.clear();
+    original.methods[0].http_endpoint[0]
+        .query_vars
+        .push(QueryVariable {
+            query_param_name: "other".into(),
+            variable_name: "instance".into(),
+        });
+    original.validate().unwrap();
+    original.methods[0].http_endpoint[0].query_vars.clear();
+    original.methods[0].http_endpoint[0].http_method =
+        HttpMethod::Method(golem_schema::http::HttpMethod::Post(Default::default()));
+    original.validate().unwrap();
+    original.http_mount.as_mut().unwrap().agent_id_binding =
+        Some(AgentIdBinding::Query(AgentIdBindingDetails {
             name: "".into(),
-            optional: false,
         }));
     assert!(original.validate().is_err());
 }
@@ -422,6 +473,24 @@ fn file_response_headers_validate_names_values_duplicates_and_ownership() {
     ];
     agent.validate().unwrap();
 
+    for name in [
+        "Golem-Invocation-Id",
+        "golem-environment-id",
+        "Golem-Token",
+        "Set-Cookie",
+        "WWW-Authenticate",
+        "aCcEsS-CoNtRoL-Allow-Origin",
+    ] {
+        agent.http_mount.as_mut().unwrap().file_response_headers = vec![FileResponseHeader {
+            name: name.into(),
+            value: "value".into(),
+        }];
+        assert!(matches!(
+            validate(&agent),
+            Err(HttpAgentValidationError::InvalidFileResponseHeader(_))
+        ));
+    }
+
     for headers in [
         vec![FileResponseHeader {
             name: "Content-Length".into(),
@@ -438,6 +507,26 @@ fn file_response_headers_validate_names_values_duplicates_and_ownership() {
         vec![FileResponseHeader {
             name: "Pragma".into(),
             value: "no-cache".into(),
+        }],
+        vec![FileResponseHeader {
+            name: "GoLeM-InVoCaTiOn-Id".into(),
+            value: "id".into(),
+        }],
+        vec![FileResponseHeader {
+            name: "Golem-Environment-Id".into(),
+            value: "id".into(),
+        }],
+        vec![FileResponseHeader {
+            name: "Golem-Token".into(),
+            value: "token".into(),
+        }],
+        vec![FileResponseHeader {
+            name: "Set-Cookie".into(),
+            value: "session=value".into(),
+        }],
+        vec![FileResponseHeader {
+            name: "ACCESS-CONTROL-custom".into(),
+            value: "value".into(),
         }],
         vec![
             FileResponseHeader {
@@ -500,24 +589,6 @@ fn router_roles_are_distinct_and_closed() {
     let InputSchema::Parameters(fields) = &mut wrong_name.methods[0].input_schema;
     fields[0].name = "input".into();
     assert!(wrong_name.validate().is_err());
-}
-
-#[test]
-fn principal_allowed_only_alongside_handler_request() {
-    let principal = NamedField::auto_injected(
-        "principal",
-        AutoInjectedKind::Principal,
-        SchemaType::string(),
-    );
-    let mut router = from_case("metadata-arbitrary-handler-name");
-    let InputSchema::Parameters(fields) = &mut router.methods[0].input_schema;
-    fields.insert(0, principal.clone());
-    router.validate().unwrap();
-    router.constructor.input_schema = InputSchema::parameters([principal.clone()]);
-    assert!(router.validate().is_err());
-    let mut provider = from_case("metadata-provider-only");
-    provider.methods[0].input_schema = InputSchema::parameters([principal]);
-    assert!(provider.validate().is_err());
 }
 
 #[test]

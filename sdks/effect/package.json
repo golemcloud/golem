@@ -97,6 +97,9 @@
       "golem:core/types@2.0.0": [
         "golem-types/golem_core_2_0_0_types.d.ts"
       ],
+      "golem:core/http@2.0.0": [
+        "golem-types/golem_core_2_0_0_http.d.ts"
+      ],
       "golem:durability/durability@1.6.0": [
         "golem-types/golem_durability_1_6_0_durability.d.ts"
       ],
@@ -165,6 +168,7 @@
     "copy-agent-template": "node ./scripts/copy-agent-template.mjs",
     "build-agent-template": "npm run build && npm run build:bundle && npm run generate-agent-template && npm run compile-agent-template && npm run copy-agent-template",
     "typecheck": "tsc --noEmit",
+    "typecheck:integration": "npm --prefix integration-test run typecheck",
     "lint": "eslint .",
     "format": "prettier --write .",
     "format:check": "prettier --check .",

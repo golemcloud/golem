@@ -15,8 +15,8 @@
 use crate::model::EnvironmentId;
 use crate::schema::schema_type::QuantityValue;
 use crate::schema::stream::SchemaValueStream;
-use chrono::{DateTime, Utc};
 use golem_schema_derive::{FromSchema, IntoSchema};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 /// The payload carried by [`SchemaValue::Secret`].
@@ -144,8 +144,10 @@ pub enum SchemaValue {
         url: String,
     },
     Uuid(uuid::Uuid),
+    /// JSON text, validated against `SchemaType::Json` at acceptance.
+    Json(String),
     Datetime {
-        value: DateTime<Utc>,
+        value: Timestamp,
     },
     Duration(DurationValuePayload),
     Quantity(QuantityValue),
@@ -170,6 +172,58 @@ pub enum SchemaValue {
     #[serde(skip)]
     #[cfg_attr(feature = "full", transient)]
     Stream(SchemaValueStream),
+}
+
+impl SchemaValue {
+    /// Compares values recursively using float bits: identical NaNs compare equal,
+    /// while distinct NaN payloads and positive/negative zero remain distinct.
+    /// All other leaves retain their ordinary `PartialEq` semantics.
+    pub fn bitwise_eq(&self, other: &Self) -> bool {
+        fn seq_eq(a: &[SchemaValue], b: &[SchemaValue]) -> bool {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.bitwise_eq(b))
+        }
+
+        fn opt_eq(
+            a: std::option::Option<&SchemaValue>,
+            b: std::option::Option<&SchemaValue>,
+        ) -> bool {
+            match (a, b) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.bitwise_eq(b),
+                _ => false,
+            }
+        }
+
+        use SchemaValue::*;
+        match (self, other) {
+            (F32(a), F32(b)) => a.to_bits() == b.to_bits(),
+            (F64(a), F64(b)) => a.to_bits() == b.to_bits(),
+            (Record { fields: a }, Record { fields: b }) => seq_eq(a, b),
+            (Tuple { elements: a }, Tuple { elements: b })
+            | (List { elements: a }, List { elements: b })
+            | (FixedList { elements: a }, FixedList { elements: b }) => seq_eq(a, b),
+            (Map { entries: a }, Map { entries: b }) => {
+                a.len() == b.len()
+                    && a.iter()
+                        .zip(b)
+                        .all(|((ak, av), (bk, bv))| ak.bitwise_eq(bk) && av.bitwise_eq(bv))
+            }
+            (Option { inner: a }, Option { inner: b }) => opt_eq(a.as_deref(), b.as_deref()),
+            (Variant(a), Variant(b)) => {
+                a.case == b.case && opt_eq(a.payload.as_deref(), b.payload.as_deref())
+            }
+            (
+                Result(ResultValuePayload::Ok { value: a }),
+                Result(ResultValuePayload::Ok { value: b }),
+            )
+            | (
+                Result(ResultValuePayload::Err { value: a }),
+                Result(ResultValuePayload::Err { value: b }),
+            ) => opt_eq(a.as_deref(), b.as_deref()),
+            (Union(a), Union(b)) => a.tag == b.tag && a.body.bitwise_eq(&b.body),
+            _ => self == other,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, IntoSchema, FromSchema)]
@@ -256,12 +310,32 @@ pub struct UnionValuePayload {
 #[cfg_attr(feature = "full", derive(golem_schema_derive::PoemSchema))]
 pub struct SecretValuePayload {
     pub secret_id: uuid::Uuid,
+    pub environment_id: EnvironmentId,
+    pub owner: SecretOwner,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_key: Option<Vec<String>>,
-    pub version: u64,
-    pub resolved_at: DateTime<Utc>,
+    pub resolved_at: Timestamp,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category: Option<String>,
+}
+
+/// The owner of a secret, independent of the holder of its handle.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, IntoSchema, FromSchema)]
+#[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
+#[cfg_attr(feature = "full", desert(evolution()))]
+#[cfg_attr(feature = "full", derive(golem_schema_derive::PoemSchema))]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum SecretOwner {
+    Environment,
+    Agent {
+        #[serde(rename = "agentId")]
+        agent_id: uuid::Uuid,
+        fingerprint: uuid::Uuid,
+    },
+    Tool {
+        #[serde(rename = "toolName")]
+        tool_name: String,
+    },
 }
 
 /// Capability value: the trusted internal/persistent representation of a
@@ -281,7 +355,7 @@ pub struct QuotaTokenValuePayload {
     pub resource_name: String,
     pub expected_use: u64,
     pub last_credit: i64,
-    pub last_credit_at: DateTime<Utc>,
+    pub last_credit_at: Timestamp,
 }
 
 /// Capability value: the trusted internal/persistent representation of a
@@ -311,7 +385,7 @@ pub struct PermissionCardValuePayload {
     pub parent_ids: Vec<uuid::Uuid>,
     /// Absolute expiry of the card, if any. Trusted cache only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expires_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<Timestamp>,
     /// Whether the card is polymorphic (can spawn scoped child cards). Trusted
     /// cache only; the live card store is the source of truth.
     pub polymorphic: bool,

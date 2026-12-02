@@ -199,13 +199,6 @@ export class CliReplInterop {
       return;
     }
 
-    const parameters = safeJsonStringify(request.parameters);
-
-    const idempotencyKey = request.idempotencyKey ?? uuid.v4().toString();
-    if (!request.idempotencyKey) {
-      request.idempotencyKey = idempotencyKey;
-    }
-
     const args = [
       '--environment',
       this.config.clientConfig.environment,
@@ -214,12 +207,7 @@ export class CliReplInterop {
       '--quiet',
       '--logs-only',
       request.agentTypeName,
-      parameters,
-      idempotencyKey,
     ];
-    if (request.phantomId) {
-      args.push(request.phantomId);
-    }
 
     const child = childProcess.spawn(this.config.binary, args, {
       cwd: this.config.appMainDir,
@@ -248,8 +236,18 @@ export class CliReplInterop {
     });
   }
 
-  async stopAgentStream(request: base.AgentInvocationRequest) {
+  /**
+   * The accepted invocation selects the invocation whose output the stream shows. Without it, as
+   * when the call failed, the stream shows nothing more.
+   */
+  async stopAgentStream(
+    request: base.AgentInvocationRequest,
+    accepted?: base.AgentInvocationResult,
+  ) {
     const key = getAgentStreamKey(request);
+    if (accepted) {
+      this.agentStreams.get(key)?.setTarget(`${accepted.agentId}.${accepted.idempotencyKey}`);
+    }
     await this.stopAgentStreamByKey(key);
   }
 
@@ -336,6 +334,7 @@ type CommandHook = {
 };
 
 type AgentStreamState = {
+  setTarget: (invocationId: string) => void;
   stop: () => void;
   onStdout: (chunk: Buffer) => void;
   onStderr: (chunk: Buffer) => void;
@@ -366,7 +365,16 @@ function createAgentStreamState(child: ChildProcess, onSigint: () => void): Agen
     }
   };
 
+  // The child may already have exited; a failed write only means it shows nothing more.
+  child.stdin?.on('error', () => {});
+  const setTarget = (invocationId: string) => {
+    if (child.exitCode === null && child.stdin?.writable) {
+      child.stdin.write(`${invocationId}\n`);
+    }
+  };
+
   return {
+    setTarget,
     stop,
     onStdout,
     onStderr,
@@ -376,11 +384,9 @@ function createAgentStreamState(child: ChildProcess, onSigint: () => void): Agen
 }
 
 function getAgentStreamKey(request: base.AgentInvocationRequest): string {
-  return [
-    request.agentTypeName,
-    safeJsonStringify(request.parameters),
-    request.phantomId ?? '',
-  ].join('|');
+  return [request.agentTypeName, request.agentId ?? safeJsonStringify(request.parameters)].join(
+    '|',
+  );
 }
 
 function safeJsonStringify(value: unknown): string {

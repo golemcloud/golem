@@ -33,7 +33,7 @@ pub(all) enum PendingInputPayload {
   PendingJson(SchemaValue)
   PendingU8(Bytes)
   PendingBinary(Bytes, String?)
-  PendingEnd
+  PendingEnd(Json)
 }
 
 ///|
@@ -42,6 +42,17 @@ pub(all) struct PendingInput {
   mut count : UInt64
   mut payload : PendingInputPayload
   mut bytes : Int32
+}
+
+///|
+/// Owns an admitted producer diagnostic until the pending terminal takes it.
+/// The replay budget exists before attachment and is shared with the session.
+pub struct InputFailure {
+  mut diagnostic : String
+  mut bytes : Int32
+  mut rejected : Bool
+  mut disposed : Bool
+  replay_bytes : Ref[Int32]
 }
 
 ///|
@@ -58,17 +69,19 @@ pub(all) struct InputRegistration {
   mut terminal : Bool
   mut source_ended : Bool
   mut source_failed : Bool
+  failure : InputFailure
   mut pending : PendingInput?
 }
 
 ///|
 pub struct StreamEncodeContext {
   inputs : Array[InputRegistration]
+  replay_bytes : Ref[Int32]
 }
 
 ///|
 pub fn StreamEncodeContext::new() -> StreamEncodeContext {
-  { inputs: [], }
+  { inputs: [], replay_bytes: Ref(0), }
 }
 
 ///|
@@ -76,7 +89,7 @@ priv struct OutputBatch {
   values : Array[SchemaValue]
   mut index : Int32
   cursor : String?
-  error : String?
+  error : BridgeError?
   bytes : Int32
   next_sequence : UInt64
   terminal : Bool
@@ -90,12 +103,13 @@ priv struct LiveStreamSession {
   headers : @http.Headers
   mut session_token : String?
   mut attempt_id : String
+  agent_id : AgentId
   idempotency_key : String
   inputs : Array[InputRegistration]
   input_channels : Map[String, UInt32]
   input_tokens : Map[String, InputRegistration]
   mut next_input_index : Int32
-  mut input_replay_bytes : Int32
+  input_replay_bytes : Ref[Int32]
   output_channels : Map[String, UInt32]
   output_sequences : Map[String, UInt64]
   output_queues : Map[String, @aqueue.Queue[OutputBatch]]
@@ -115,6 +129,9 @@ priv struct LiveStreamSession {
   socket_write : @async.Mutex
   output_space : @cond.Cond
   mut result_seen : Bool
+  /// Whether the current attachment has its stream bindings: its acceptance
+  /// carried mappings, or `invocationReady` followed a queued acceptance.
+  mut execution_ready : Bool
   mut finished : Bool
   mut actor_owner : @io.MemoryReader?
   clock : ReconnectClock
@@ -133,34 +150,36 @@ async fn connect_socket(
 }
 
 ///|
-const FIRST_RECONNECT_DELAY_MS : Int = 50
+const FIRST_RECONNECT_DELAY_MS : Int32 = 50
 
 ///|
-const MAX_RECONNECT_DELAY_MS : Int = 3000
+const MAX_RECONNECT_DELAY_MS : Int32 = 3000
 
 ///|
 /// Bounds one connection attempt: the TCP connect, the TLS handshake and the
 /// WebSocket upgrade together.
-let connect_attempt_timeout_ms : Ref[Int] = { val: 10000 }
+let connect_attempt_timeout_ms : Ref[Int32] = { val: 10000, }
 
 ///|
 /// How long a connection must stay up after the server accepted its operation
 /// for its loss to count as progress.
-let stable_connection_ms : Ref[Int] = { val: 5000 }
+let stable_connection_ms : Ref[Int32] = { val: 5000, }
 
 ///|
 /// Paces reconnects and ends them once the reconnect window passes without
 /// progress.
 priv struct ReconnectClock {
   policy : ReconnectPolicy
-  endpoint : String
+  /// The server base URL until the environment ID is resolved, then the
+  /// session endpoint.
+  mut endpoint : String
   /// When the call last made progress: its start, or when it lost a stable
   /// connection.
   mut progress_at : Int64
   /// When the server accepted the operation of the current connection.
   mut accepted_at : Int64?
   /// The delay before the next attempt; zero makes the next attempt at once.
-  mut delay_ms : Int
+  mut delay_ms : Int32
   mut last_cause : String
 }
 
@@ -217,7 +236,7 @@ fn ReconnectClock::failed(self : ReconnectClock, cause : String) -> Unit {
 }
 
 ///|
-fn ReconnectClock::remaining(self : ReconnectClock) -> Int? {
+fn ReconnectClock::remaining(self : ReconnectClock) -> Int32? {
   match self.policy {
     Unlimited => None
     Within(window_ms) =>
@@ -228,7 +247,7 @@ fn ReconnectClock::remaining(self : ReconnectClock) -> Int? {
 ///|
 /// Waits for the next attempt and returns how long that attempt may take;
 /// raises [BridgeError::Unreachable] once the window has passed.
-async fn ReconnectClock::next_attempt(self : ReconnectClock) -> Int {
+async fn ReconnectClock::next_attempt(self : ReconnectClock) -> Int32 {
   if self.delay_ms > 0 {
     let delay = match self.remaining() {
       None => self.delay_ms
@@ -263,7 +282,7 @@ async fn attach_attempt(
   url : String,
   headers : @http.Headers,
   descriptor : String,
-  timeout_ms : Int,
+  timeout_ms : Int32,
 ) -> Result[(@websocket.Conn, Map[String, Json]), String] {
   try {
     guard @async.with_timeout_opt(timeout_ms, () => connect_socket(url, headers))
@@ -302,9 +321,13 @@ async fn attach_attempt(
 
 ///|
 /// Replaces each provisional stream reference in `value` that `renamed` maps.
-fn replace_provisional_refs(value : Json, renamed : Map[String, String]) -> Json {
+fn replace_provisional_refs(
+  value : Json,
+  renamed : Map[String, String],
+) -> Json {
   match value {
-    Array(items) => Json::array(items.map(item => replace_provisional_refs(item, renamed)))
+    Array(items) =>
+      Json::array(items.map(item => replace_provisional_refs(item, renamed)))
     Object(fields) => {
       if fields.get("kind") is Some(String("stream")) &&
         fields.get("value") is Some(Object(reference)) &&
@@ -355,30 +378,83 @@ fn renew_provisional_refs(
 }
 
 ///|
+/// The session endpoint of the configured environment, which also becomes the
+/// endpoint of `clock`. A cached environment ID needs no lookup; otherwise the
+/// lookup must answer within `timeout_ms`. `Err` is a failed lookup worth
+/// another attempt: a connection error, an answer that cannot be read in full,
+/// no answer in time, or an answer with HTTP 429 or 5xx. Any other failure,
+/// such as an environment missing from the account of the token, is raised.
+async fn session_url(
+  clock : ReconnectClock,
+  configuration : Configuration,
+  timeout_ms : Int32,
+) -> Result[String, String] {
+  try {
+    guard @async.with_timeout_opt(timeout_ms, () => {
+        resolve_environment_id(configuration)
+      })
+      is Some(environment) else {
+      return Err("no answer to the environment lookup within \{timeout_ms} ms")
+    }
+    let url = configuration.server
+      .url()
+      .replace(old="http://", new="ws://")
+      .replace(old="https://", new="wss://") +
+      "/v1/runtime/envs/\{environment}/invoke-agent-session"
+    clock.endpoint = url
+    Ok(url)
+  } catch {
+    EnvironmentUnavailable(message) => Err(message)
+    EnvironmentNotAnswered(error) =>
+      Err("no complete answer to the environment lookup: \{error}")
+    error => raise error
+  }
+}
+
+///|
 /// Sends the start until the server answers it: the same frozen start again
 /// after a lost connection, and a new attempt with new provisional references
-/// after a retryable rejection. Returns the socket, the acceptance and the
-/// accepted attempt.
+/// after a retryable rejection. Each attempt first resolves the session
+/// endpoint until it is known. Returns the socket, the acceptance, the
+/// accepted attempt and the session endpoint.
 async fn start_invocation(
   clock : ReconnectClock,
-  url : String,
+  configuration : Configuration,
   headers : @http.Headers,
   inputs : Array[InputRegistration],
   method_parameters : Json,
   freeze : (String, Json) -> String,
-) -> (@websocket.Conn, Map[String, Json], String) {
+) -> (@websocket.Conn, Map[String, Json], String, String) {
   let mut attempt_id = fresh_id()
   let mut parameters = method_parameters
   let mut frozen_start = freeze(attempt_id, parameters)
+  let mut session_endpoint : String? = None
   for ;; {
     let timeout_ms = clock.next_attempt()
-    match attach_attempt(clock, url, headers, frozen_start, timeout_ms) {
+    let attempt_start = @async.now()
+    let url = match session_endpoint {
+      Some(url) => url
+      None =>
+        match session_url(clock, configuration, timeout_ms) {
+          Ok(url) => {
+            session_endpoint = Some(url)
+            url
+          }
+          Err(cause) => {
+            clock.failed(cause)
+            continue
+          }
+        }
+    }
+    let left_ms = timeout_ms - (@async.now() - attempt_start).to_int()
+    let connect_ms = if left_ms > 0 { left_ms } else { 1 }
+    match attach_attempt(clock, url, headers, frozen_start, connect_ms) {
       Err(cause) => clock.failed(cause)
       Ok((socket, response)) =>
         match expect_string(get_field(response, "type")) {
           "invocationAccepted" => {
             clock.accepted()
-            return (socket, response, attempt_id)
+            return (socket, response, attempt_id, url)
           }
           "invocationRejected" => {
             socket.close()
@@ -393,7 +469,7 @@ async fn start_invocation(
             let message = expect_string(get_field(response, "message"))
             if !expect_bool(get_field(response, "retryable")) ||
               code == "invalid-attachment-state" {
-              raise BridgeError(message)
+              raise reported_failure(response)
             }
             clock.failed("\{code}: \{message}")
             attempt_id = fresh_id()
@@ -428,14 +504,14 @@ async fn send_session_binary(
 /// attachment revoked, or its attempt rejected with the retryable `rejection`.
 /// Losing a stable connection restarts the reconnect window; losing it sooner
 /// counts as a failed attempt.
-async fn resume_session(session : LiveStreamSession, rejection? : String) -> Unit {
+async fn resume_session(
+  session : LiveStreamSession,
+  rejection? : String,
+) -> Unit {
   let stable = session.clock.left_connection()
   match rejection {
     Some(cause) => session.clock.failed(cause)
-    None =>
-      if !stable {
-        session.clock.failed("connection closed")
-      }
+    None => if !stable { session.clock.failed("connection closed") }
   }
   guard session.session_token is Some(token) else {
     raise BridgeError("invalid-attachment-state: accepted session has no token")
@@ -454,13 +530,14 @@ async fn resume_session(session : LiveStreamSession, rejection? : String) -> Uni
   let mut socket : @websocket.Conn? = None
   while accepted is None {
     let timeout_ms = session.clock.next_attempt()
-    match attach_attempt(
-      session.clock,
-      session.url,
-      session.headers,
-      frozen_resume,
-      timeout_ms,
-    ) {
+    match
+      attach_attempt(
+        session.clock,
+        session.url,
+        session.headers,
+        frozen_resume,
+        timeout_ms,
+      ) {
       Err(cause) => session.clock.failed(cause)
       Ok((candidate, response)) =>
         match expect_string(get_field(response, "type")) {
@@ -481,11 +558,9 @@ async fn resume_session(session : LiveStreamSession, rejection? : String) -> Uni
             // A resume refused because the old attachment is still live is
             // retried once as a takeover; other retryable rejections are
             // retried as they are.
-            if !(
-                (!takeover && code == "invalid-attachment-state") ||
-                (retryable && code != "invalid-attachment-state")
-              ) {
-              raise BridgeError(message)
+            if !((!takeover && code == "invalid-attachment-state") ||
+              (retryable && code != "invalid-attachment-state")) {
+              raise reported_failure(response)
             }
             session.clock.failed("\{code}: \{message}")
             takeover = takeover || code == "invalid-attachment-state"
@@ -501,13 +576,21 @@ async fn resume_session(session : LiveStreamSession, rejection? : String) -> Uni
             ])
           }
           _ =>
-            raise BridgeError("invalid-attachment-state: invalid resume response")
+            raise BridgeError(
+              "invalid-attachment-state: invalid resume response",
+            )
         }
     }
   }
   let accepted = accepted.unwrap()
   let socket = socket.unwrap()
-  validate_acceptance_identity(accepted, attempt_id, session.idempotency_key)
+  ignore(
+    validate_acceptance_identity(
+      accepted,
+      attempt_id,
+      Some((session.agent_id, session.idempotency_key)),
+    ),
+  )
   session.clock.accepted()
   session.socket_write.acquire()
   session.socket = socket
@@ -530,6 +613,8 @@ async fn resume_session(session : LiveStreamSession, rejection? : String) -> Uni
       .unwrap_or(false)
   })
   install_mappings(session, accepted)
+  // A resume of queued work is accepted without mappings; its readiness follows.
+  session.execution_ready = !expect_array(get_field(accepted, "mappings")).is_empty()
   for input in session.inputs {
     if input.stream_token is Some(_) && input.channel is None {
       raise BridgeError(
@@ -574,6 +659,13 @@ pub fn[T] register_input_stream(
 ) -> SchemaValue raise {
   stream.acquire()
   let id = fresh_id()
+  let failure : InputFailure = {
+    diagnostic: "",
+    bytes: 0,
+    rejected: false,
+    disposed: false,
+    replay_bytes: context.replay_bytes,
+  }
   let mut next = async fn() {
     match stream.next_input() {
       Some(value) => Some(encode(value))
@@ -590,7 +682,8 @@ pub fn[T] register_input_stream(
       for ;; {
         let value = try stream.next_input() catch {
           error => {
-            prefetched.close(error~)
+            failure.rejected = !admit_input_failure(failure, error)
+            prefetched.close()
             return
           }
         } noraise {
@@ -600,7 +693,8 @@ pub fn[T] register_input_stream(
           Some(value) => {
             let encoded = try encode(value) catch {
               error => {
-                prefetched.close(error~)
+                failure.rejected = !admit_input_failure(failure, error)
+                prefetched.close()
                 return
               }
             } noraise {
@@ -618,7 +712,10 @@ pub fn[T] register_input_stream(
     next = async fn() { prefetched.get() }
     try_next = fn() raise { prefetched.try_get() }
     cancel = async fn() {
+      failure.disposed = true
       owner.close()
+      prefetched.close(clear=true)
+      release_input_failure(failure)
       stream.cancel_input()
     }
   }
@@ -635,6 +732,7 @@ pub fn[T] register_input_stream(
     terminal: false,
     source_ended: false,
     source_failed: false,
+    failure,
     pending: None,
   })
   StreamReferenceValue(Some(id), None)
@@ -738,18 +836,27 @@ async fn read_text(socket : @websocket.Conn) -> Json {
 fn validate_acceptance_identity(
   accepted : Map[String, Json],
   attempt_id : String,
-  idempotency_key : String,
-) -> Unit raise {
+  previous : (AgentId, String)?,
+) -> (AgentId, String) raise {
   if expect_string(get_field(accepted, "attemptId")) != attempt_id {
     raise BridgeError("attempt-conflict: acceptance attempt does not match")
   }
-  if expect_string(get_field(accepted, "idempotencyKey")) != idempotency_key {
-    raise BridgeError("idempotency-conflict: acceptance key does not match")
+  let agent_id = AgentId::from_json(get_field(accepted, "agentId")) catch {
+    _ => raise BridgeError("malformed-message: invalid accepted agent identity")
+  }
+  let key = expect_string(get_field(accepted, "idempotencyKey"))
+  ignore(Uuid::parse_canonical(key))
+  let identity = (agent_id, key)
+  if previous is Some(expected) && expected != identity {
+    raise BridgeError(
+      "idempotency-conflict: accepted invocation identity changed",
+    )
   }
   let token = expect_string(get_field(accepted, "sessionToken"))
   if token == "" || token.length() > 8192 {
     raise BridgeError("token-invalid: invalid session token")
   }
+  identity
 }
 
 ///|
@@ -758,9 +865,10 @@ fn validate_message_fields(
   kind : String,
 ) -> Unit raise {
   let required = match kind {
-    "invocationAccepted" =>
+    "invocationAccepted" | "invocationReady" =>
       [
-        "version", "type", "attemptId", "idempotencyKey", "mappings", "sessionToken",
+        "version", "type", "attemptId", "agentId", "idempotencyKey", "mappings",
+        "sessionToken",
       ]
     "invocationRejected" => ["version", "type", "code", "message", "retryable"]
     "invocationResult" => ["version", "type", "mappings", "result"]
@@ -768,12 +876,12 @@ fn validate_message_fields(
       [
         "version", "type", "channel", "cursorToken", "mappings", "sequence", "value",
       ]
-    "outputStreamEnd" => ["version", "type", "channel", "outcome", "sequence"]
+    "stream-end" =>
+      ["version", "type", "channel", "direction", "outcome", "sequence"]
     "inputStreamAck" =>
       [
         "version", "type", "channel", "highestContiguousSequence", "mappings", "terminal",
       ]
-    "streamCancel" => ["version", "type", "channel", "reason"]
     "attachmentRevoked" => ["version", "type", "reason"]
     "invocationFinished" => ["version", "type", "outcome"]
     _ => raise BridgeError("malformed-message: unknown protocol variant")
@@ -784,12 +892,41 @@ fn validate_message_fields(
     }
   }
   message.each((field, _) => {
-    let optional = (kind == "invocationRejected" && field == "attemptId") ||
-      (kind == "outputStreamEnd" && field == "cursorToken")
+    let optional = (
+        kind == "invocationRejected" &&
+        (field == "attemptId" || field == "stderr")
+      ) ||
+      (kind == "stream-end" && field == "cursorToken") ||
+      ((kind == "invocationAccepted" || kind == "invocationReady") && field == "invocationId")
     if !required.contains(field) && !optional {
       raise BridgeError("malformed-message: unknown field \{field}")
     }
   })
+}
+
+///|
+/// The error for the server-reported failure `report`, a rejection or the
+/// failure outcome of `invocationFinished`: a failure of the agent carries its
+/// code, message and stderr; any other failure is its message.
+fn reported_failure(report : Map[String, Json]) -> BridgeError raise {
+  let code = expect_string(get_field(report, "code"))
+  let message = expect_string(get_field(report, "message"))
+  let stderr = match field_opt(report, "stderr") {
+    Some(value) => Some(expect_string(value))
+    None => None
+  }
+  match code {
+    "invocation-failed" | "previous-invocation-failed" =>
+      InvocationFailed(code~, message~, stderr~)
+    _ => BridgeError(message)
+  }
+}
+
+///|
+/// Validates the failure outcome of `invocationFinished` and returns its error.
+fn failure_outcome(outcome : Map[String, Json]) -> BridgeError raise {
+  validate_object_fields(outcome, ["kind", "code", "message"], ["stderr"])
+  reported_failure(outcome)
 }
 
 ///|
@@ -906,6 +1043,26 @@ fn trim_pending_u8(pending : PendingInput, high_water : UInt64) -> Int32 raise {
 }
 
 ///|
+fn release_input_replay(input : InputRegistration) -> Unit {
+  match input.pending {
+    Some(pending) => {
+      input.failure.replay_bytes.val -= pending.bytes
+      input.pending = None
+    }
+    None => ()
+  }
+  release_input_failure(input.failure)
+}
+
+///|
+fn release_input_failure(failure : InputFailure) -> Unit {
+  failure.disposed = true
+  failure.replay_bytes.val -= failure.bytes
+  failure.diagnostic = ""
+  failure.bytes = 0
+}
+
+///|
 fn apply_input_high_water(
   session : LiveStreamSession,
   input : InputRegistration,
@@ -921,14 +1078,14 @@ fn apply_input_high_water(
         high_water,
       )
       match pending.payload {
-        PendingEnd => {
+        PendingEnd(_) => {
           if high_water != pending.start {
             raise BridgeError(
               "invalid-sequence: terminal ACK advanced sequence",
             )
           }
           if terminal {
-            input.pending = None
+            release_input_replay(input)
             input.terminal = true
           }
         }
@@ -940,11 +1097,11 @@ fn apply_input_high_water(
           }
           let acknowledged = high_water - pending.start
           if acknowledged == pending.count {
-            session.input_replay_bytes -= pending.bytes
+            session.input_replay_bytes.val -= pending.bytes
             input.pending = None
           } else if acknowledged > 0UL {
             let dropped = trim_pending_u8(pending, high_water)
-            session.input_replay_bytes -= dropped
+            session.input_replay_bytes.val -= dropped
           }
         }
       }
@@ -962,10 +1119,10 @@ fn apply_input_high_water(
 }
 
 ///|
-fn install_mappings(
+async fn install_mappings(
   session : LiveStreamSession,
   message : Map[String, Json],
-) -> Unit raise {
+) -> Unit {
   let mappings = expect_array(get_field(message, "mappings"))
   if mappings.length() > 4096 {
     raise BridgeError("resource-exhausted: too many stream mappings")
@@ -973,6 +1130,7 @@ fn install_mappings(
   let channels : Map[UInt32, Bool] = Map([])
   let tokens : Map[String, Bool] = Map([])
   let provisionals : Map[String, Bool] = Map([])
+  let mut server_failure : BridgeError? = None
   for mapping_json in mappings {
     let mapping = expect_object(mapping_json)
     validate_object_fields(mapping, ["channel", "direction", "streamToken"], [
@@ -1001,7 +1159,7 @@ fn install_mappings(
     match expect_string(get_field(mapping, "direction")) {
       "input" => {
         let high_water = expect_object(get_field(mapping, "inputHighWater"))
-        validate_object_fields(high_water, ["sequence", "terminal"], [])
+        validate_object_fields(high_water, ["sequence", "terminal"], ["outcome"])
         let input = match field_opt(mapping, "provisionalRef") {
           Some(value) => {
             let provisional = expect_string(value)
@@ -1031,12 +1189,31 @@ fn install_mappings(
         session.input_tokens[token] = input
         input.stream_token = Some(token)
         input.channel = Some(channel)
-        apply_input_high_water(
-          session,
-          input,
-          parse_canonical_u64(get_field(high_water, "sequence")),
-          expect_bool(get_field(high_water, "terminal")),
-        )
+        let terminal = expect_bool(get_field(high_water, "terminal"))
+        match field_opt(high_water, "outcome") {
+          Some(outcome) => {
+            if !terminal {
+              raise BridgeError(
+                "malformed-message: input high-water has an outcome but is not terminal",
+              )
+            }
+            // The server ended the input, so the items it did not accept are dropped.
+            let failure = decode_stream_outcome(outcome)
+            release_input_replay(input)
+            input.terminal = true
+            (input.cancel)()
+            if server_failure is None && failure is Some(StreamFailed(_)) {
+              server_failure = failure
+            }
+          }
+          None =>
+            apply_input_high_water(
+              session,
+              input,
+              parse_canonical_u64(get_field(high_water, "sequence")),
+              terminal,
+            )
+        }
       }
       "output" => {
         if field_opt(mapping, "provisionalRef") is Some(_) ||
@@ -1064,6 +1241,9 @@ fn install_mappings(
       }
       _ => raise BridgeError("malformed-message: invalid mapping direction")
     }
+  }
+  if server_failure is Some(failure) {
+    raise failure
   }
 }
 
@@ -1110,11 +1290,13 @@ async fn send_pending_input(
       }
       send_session_binary(session, encode_binary_envelope(obj(fields), payload))
     }
-    PendingEnd =>
+    PendingEnd(outcome) =>
       send_session_text(
         session,
-        protocol_message("inputStreamEnd", [
+        protocol_message("stream-end", [
           ("channel", json_uint(channel)),
+          ("direction", Json::string("input")),
+          ("outcome", outcome),
           ("sequence", Json::string(pending.start.to_string())),
         ]),
       )
@@ -1122,20 +1304,60 @@ async fn send_pending_input(
 }
 
 ///|
+fn input_failure_outcome(diagnostic : String) -> Json {
+  obj([
+    (
+      "error",
+      obj([
+        ("kind", Json::string("interrupted")),
+        ("message", Json::string(diagnostic)),
+      ]),
+    ),
+    ("kind", Json::string("failed")),
+  ])
+}
+
+///|
+fn admit_input_failure(failure : InputFailure, error : Error) -> Bool {
+  if failure.disposed {
+    return false
+  }
+  let diagnostic = @debug.to_string(error)
+  let bytes = @utf8.encode(input_failure_outcome(diagnostic).stringify()).length()
+  if bytes > MAX_INPUT_REPLAY_BYTES ||
+    failure.replay_bytes.val + bytes > MAX_INPUT_REPLAY_BYTES {
+    return false
+  }
+  failure.replay_bytes.val += bytes
+  failure.diagnostic = diagnostic
+  failure.bytes = bytes
+  true
+}
+
+///|
+fn retain_input_failure(input : InputRegistration, error : Error) -> Unit raise {
+  if input.failure.rejected ||
+    (input.failure.bytes == 0 && !admit_input_failure(input.failure, error)) {
+    raise BridgeError("resource-exhausted: input replay budget exceeded")
+  }
+  input.source_failed = true
+}
+
+///|
 async fn cancel_failed_input(
   session : LiveStreamSession,
   input : InputRegistration,
 ) -> Unit {
-  guard input.channel is Some(channel) else { return }
-  input.terminal = true
-  (input.cancel)()
-  send_session_text(
-    session,
-    protocol_message("streamCancel", [
-      ("channel", json_uint(channel)),
-      ("reason", Json::string("source-unavailable")),
-    ]),
-  )
+  let pending = {
+    start: input.sequence,
+    count: 0UL,
+    payload: PendingEnd(input_failure_outcome(input.failure.diagnostic)),
+    bytes: input.failure.bytes,
+  }
+  input.failure.diagnostic = ""
+  input.failure.bytes = 0
+  input.pending = Some(pending)
+  send_pending_input(session, input, pending)
 }
 
 ///|
@@ -1151,7 +1373,7 @@ async fn prepare_input(
     let pending = {
       start: input.sequence,
       count: 0UL,
-      payload: PendingEnd,
+      payload: PendingEnd(obj([("kind", Json::string("finished"))])),
       bytes: 0,
     }
     input.pending = Some(pending)
@@ -1167,7 +1389,7 @@ async fn prepare_input(
     }
     let bytes : Array[Byte] = []
     match next {
-      Err(_) => input.source_failed = true
+      Err(error) => retain_input_failure(input, error)
       Ok(None) => input.source_ended = true
       Ok(Some(U8Value(byte))) => bytes.push(byte.to_byte())
       Ok(Some(_)) =>
@@ -1177,8 +1399,8 @@ async fn prepare_input(
           !input.source_failed &&
           bytes.length() < MAX_PACKED_U8_BYTES {
       let prefetched = try (input.try_next)() catch {
-        _ => {
-          input.source_failed = true
+        error => {
+          retain_input_failure(input, error)
           None
         }
       } noraise {
@@ -1208,7 +1430,7 @@ async fn prepare_input(
       value => Ok(value)
     }
     match next {
-      Err(_) => input.source_failed = true
+      Err(error) => retain_input_failure(input, error)
       Ok(None) => input.source_ended = true
       Ok(Some(value)) =>
         match (input.wire_kind, value) {
@@ -1249,10 +1471,10 @@ async fn prepare_input(
           "resource-exhausted: unacknowledged input exceeds 16 MiB",
         )
       }
-      if session.input_replay_bytes + pending.bytes > MAX_INPUT_REPLAY_BYTES {
+      if session.input_replay_bytes.val + pending.bytes > MAX_INPUT_REPLAY_BYTES {
         raise BridgeError("resource-exhausted: input replay budget exceeded")
       }
-      session.input_replay_bytes += pending.bytes
+      session.input_replay_bytes.val += pending.bytes
       input.pending = Some(pending)
       send_pending_input(session, input, pending)
     }
@@ -1278,6 +1500,7 @@ async fn pump_next_input(session : LiveStreamSession) -> Unit {
       return
     }
   }
+  close_unused_attachment(session)
 }
 
 ///|
@@ -1365,8 +1588,7 @@ async fn queue_output(
   if session.output_cancelled.contains(token) {
     return
   }
-  charge_output(session, token, bytes)
-  session.output_queues[token].put({
+  enqueue_output(session, token, {
     values: [value],
     index: 0,
     cursor: Some(cursor),
@@ -1378,22 +1600,30 @@ async fn queue_output(
 }
 
 ///|
-async fn charge_output(
+async fn enqueue_output(
   session : LiveStreamSession,
   token : String,
-  bytes : Int32,
+  batch : OutputBatch,
 ) -> Unit {
+  let bytes = batch.bytes
   if bytes > MAX_QUEUED_OUTPUT_BYTES {
     raise BridgeError("resource-exhausted: one output exceeds queue byte limit")
   }
-  while session.queue_bytes.get(token).unwrap_or(0) + bytes >
-        MAX_QUEUED_OUTPUT_BYTES ||
-        session.total_queue_bytes + bytes > MAX_QUEUED_OUTPUT_BYTES * 2 {
+  for ;; {
+    if session.finished || session.output_cancelled.contains(token) {
+      return
+    }
+    let stream_bytes = session.queue_bytes.get(token).unwrap_or(0) + bytes
+    // Queue ownership and its byte charge change without a suspension point.
+    if stream_bytes <= MAX_QUEUED_OUTPUT_BYTES &&
+      session.total_queue_bytes + bytes <= MAX_QUEUED_OUTPUT_BYTES * 2 &&
+      session.output_queues[token].try_put(batch) {
+      session.queue_bytes[token] = stream_bytes
+      session.total_queue_bytes += bytes
+      return
+    }
     session.output_space.wait()
   }
-  let stream_bytes = session.queue_bytes.get(token).unwrap_or(0) + bytes
-  session.queue_bytes[token] = stream_bytes
-  session.total_queue_bytes += bytes
 }
 
 ///|
@@ -1498,8 +1728,7 @@ async fn queue_binary_output(
   if session.output_cancelled.contains(token) {
     return
   }
-  charge_output(session, token, payload.length())
-  session.output_queues[token].put({
+  enqueue_output(session, token, {
     values,
     index: 0,
     cursor: Some(cursor),
@@ -1537,7 +1766,11 @@ async fn receive_output(
   for ;; {
     let batch = match session.output_active.get(token) {
       Some(active) => active
-      None => queue.get()
+      None => {
+        let batch = queue.get()
+        session.output_space.broadcast()
+        batch
+      }
     }
     if batch.index < batch.values.length() {
       let value = batch.values[batch.index]
@@ -1568,8 +1801,9 @@ async fn receive_output(
       }
       None => ()
     }
+    close_unused_attachment(session)
     match batch.error {
-      Some(error) => raise BridgeError(error)
+      Some(error) => raise error
       None => return None
     }
   }
@@ -1593,6 +1827,95 @@ fn output_token_for_channel(
 }
 
 ///|
+fn decode_stream_outcome(value : Json) -> BridgeError? raise {
+  let outcome = expect_object(value)
+  match expect_string(get_field(outcome, "kind")) {
+    "finished" => {
+      validate_object_fields(outcome, ["kind"], [])
+      None
+    }
+    "consumer-cancelled" => {
+      validate_object_fields(outcome, ["kind"], ["details"])
+      let details = match field_opt(outcome, "details") {
+        None | Some(Null) => None
+        Some(value) => Some(expect_string(value))
+      }
+      Some(ConsumerCancelled(details))
+    }
+    "failed" => {
+      validate_object_fields(outcome, ["kind", "error"], [])
+      let error = expect_object(get_field(outcome, "error"))
+      let failure = match expect_string(get_field(error, "kind")) {
+        "failed" => {
+          validate_object_fields(error, ["kind", "value"], [])
+          let typed = expect_object(get_field(error, "value"))
+          validate_object_fields(typed, ["graph", "value"], [])
+          let graph = get_field(typed, "graph")
+          let value = get_field(typed, "value")
+          let codec = public_value_codec(graph.stringify())
+          ignore(codec.decode(value))
+          if !codec.stream_elements.is_empty() {
+            raise BridgeError(
+              "malformed-message: stream failure contains a stream reference",
+            )
+          }
+          StreamFailure::Failed(graph~, value~)
+        }
+        "trapped" | "interrupted" | "resource-exhausted" as kind => {
+          validate_object_fields(error, ["kind", "message"], [])
+          let message = expect_string(get_field(error, "message"))
+          match kind {
+            "trapped" => Trapped(message)
+            "interrupted" => Interrupted(message)
+            _ => ResourceExhausted(message)
+          }
+        }
+        "cancelled" => {
+          validate_object_fields(error, ["kind"], [])
+          Cancelled
+        }
+        "abandoned" => {
+          validate_object_fields(error, ["kind"], [])
+          Abandoned
+        }
+        _ => raise BridgeError("malformed-message: invalid stream error")
+      }
+      Some(StreamFailed(failure))
+    }
+    _ => raise BridgeError("malformed-message: invalid stream outcome")
+  }
+}
+
+///|
+fn validate_server_stream_end(message : Map[String, Json]) -> String raise {
+  validate_message_fields(message, "stream-end")
+  let direction = expect_string(get_field(message, "direction"))
+  ignore(decode_stream_outcome(get_field(message, "outcome")))
+  if direction != "output" && direction != "input" {
+    raise BridgeError(
+      "protocol-error: invalid server stream terminal direction",
+    )
+  }
+  let channel = @string.parse_uint(
+    number_literal(get_field(message, "channel")),
+  )
+  if channel == 0U {
+    raise BridgeError("invalid-channel: channel zero is reserved")
+  }
+  ignore(parse_canonical_u64(get_field(message, "sequence")))
+  match field_opt(message, "cursorToken") {
+    None | Some(Null) => ()
+    Some(value) => {
+      let cursor = expect_string(value)
+      if cursor == "" || cursor.length() > 8192 {
+        raise BridgeError("malformed-message: invalid terminal cursor")
+      }
+    }
+  }
+  direction
+}
+
+///|
 async fn queue_output_end(
   session : LiveStreamSession,
   message : Map[String, Json],
@@ -1608,26 +1931,9 @@ async fn queue_output_end(
   if sequence != session.output_sequences.get(token).unwrap_or(0UL) {
     raise BridgeError("invalid-sequence: output terminal is not contiguous")
   }
-  let outcome = expect_object(get_field(message, "outcome"))
-  let kind = expect_string(get_field(outcome, "kind"))
-  let error = match kind {
-    "ok" => {
-      validate_object_fields(outcome, ["kind"], [])
-      None
-    }
-    "error" => {
-      validate_object_fields(outcome, ["kind", "code", "message"], [])
-      Some(expect_string(get_field(outcome, "message")))
-    }
-    "cancelled" => {
-      validate_object_fields(outcome, ["kind", "reason"], [])
-      Some(
-        "Output stream cancelled: \{expect_string(get_field(outcome, "reason"))}",
-      )
-    }
-    _ => raise BridgeError("malformed-message: invalid output terminal outcome")
-  }
+  let error = decode_stream_outcome(get_field(message, "outcome"))
   let cursor = match field_opt(message, "cursorToken") {
+    None | Some(Null) => None
     Some(value) => {
       let cursor = expect_string(value)
       if cursor == "" || cursor.length() > 8192 {
@@ -1635,15 +1941,13 @@ async fn queue_output_end(
       }
       Some(cursor)
     }
-    None => None
   }
   session.output_terminals[token] = true
   if session.output_cancelled.contains(token) {
     return
   }
-  let bytes = Json(message).stringify().length()
-  charge_output(session, token, bytes)
-  session.output_queues[token].put({
+  let bytes = @utf8.encode(Json(message).stringify()).length()
+  enqueue_output(session, token, {
     values: [],
     index: 0,
     cursor,
@@ -1683,6 +1987,7 @@ fn drain_output_queue(
 ///|
 async fn fail_session(session : LiveStreamSession, error : Error) -> Unit {
   session.finished = true
+  session.output_space.broadcast()
   session.result_queue.close(error~, clear=true)
   session.output_queues.each((token, queue) => {
     drain_output_queue(session, token, queue)
@@ -1692,13 +1997,7 @@ async fn fail_session(session : LiveStreamSession, error : Error) -> Unit {
   for input in session.inputs {
     if !input.terminal {
       input.terminal = true
-      match input.pending {
-        Some(pending) => {
-          session.input_replay_bytes -= pending.bytes
-          input.pending = None
-        }
-        None => ()
-      }
+      release_input_replay(input)
       (input.cancel)()
     }
   }
@@ -1720,10 +2019,44 @@ fn release_unclaimed_outputs(session : LiveStreamSession) -> Unit {
 ///|
 async fn dispatch_server_message(
   session : LiveStreamSession,
-  resolved : ResolvedAgent,
   message : Map[String, Json],
 ) -> Bool {
   match expect_string(get_field(message, "type")) {
+    "invocationReady" => {
+      // Readiness completes the current attachment of the same accepted
+      // invocation: it installs the stream bindings that a queued acceptance
+      // withheld, but is not a new acceptance.
+      if session.execution_ready {
+        raise BridgeError("protocol-error: unexpected invocation readiness")
+      }
+      ignore(
+        validate_acceptance_identity(
+          message,
+          session.attempt_id,
+          Some((session.agent_id, session.idempotency_key)),
+        ),
+      )
+      install_mappings(session, message)
+      for input in session.inputs {
+        if input.channel is None {
+          raise BridgeError(
+            "invalid-attachment-state: readiness omitted an input mapping",
+          )
+        }
+      }
+      session.output_queues.each((token, _) => {
+        if !session.output_channels.contains(token) {
+          raise BridgeError(
+            "invalid-attachment-state: readiness omitted an output mapping",
+          )
+        }
+      })
+      session.session_token = Some(
+        expect_string(get_field(message, "sessionToken")),
+      )
+      session.execution_ready = true
+      pump_next_input(session)
+    }
     "invocationResult" => {
       if session.result_seen {
         raise BridgeError("protocol-error: duplicate invocation result")
@@ -1752,10 +2085,7 @@ async fn dispatch_server_message(
       }
       session.result_seen = true
       session.result_queue.put({
-        agent_id: resolved.agent_id.unwrap_or({
-          component_id: "",
-          agent_id: "",
-        }),
+        agent_id: session.agent_id,
         idempotency_key: session.idempotency_key,
         result: value,
         component_revision: None,
@@ -1765,9 +2095,13 @@ async fn dispatch_server_message(
       install_mappings(session, message)
       queue_output(session, message)
     }
-    "outputStreamEnd" => queue_output_end(session, message)
     "inputStreamAck" => acknowledge_input(session, message)
-    "streamCancel" => {
+    "stream-end" => {
+      let direction = validate_server_stream_end(message)
+      if direction == "output" {
+        queue_output_end(session, message)
+        return false
+      }
       let channel = @string.parse_uint(
         number_literal(get_field(message, "channel")),
       )
@@ -1776,15 +2110,25 @@ async fn dispatch_server_message(
           "invalid-channel: cancellation references unknown input",
         )
       }
-      match input.pending {
-        Some(pending) => {
-          session.input_replay_bytes -= pending.bytes
-          input.pending = None
-        }
-        None => ()
+      let sequence = parse_canonical_u64(get_field(message, "sequence"))
+      let sent = match input.pending {
+        Some(pending) => pending.start + pending.count
+        None => input.sequence
       }
+      if sequence < input.sequence || sequence > sent {
+        raise BridgeError(
+          "invalid-sequence: input cancellation exceeds sent window",
+        )
+      }
+      release_input_replay(input)
       input.terminal = true
       (input.cancel)()
+      // A failed input end is at an item the caller sent, so the call fails with
+      // it. A consumer cancellation only stops the input.
+      match decode_stream_outcome(get_field(message, "outcome")) {
+        Some(StreamFailed(_) as failure) => raise failure
+        _ => ()
+      }
       pump_next_input(session)
     }
     "attachmentRevoked" => {
@@ -1805,7 +2149,7 @@ async fn dispatch_server_message(
       let text = expect_string(get_field(message, "message"))
       if !expect_bool(get_field(message, "retryable")) ||
         code == "invalid-attachment-state" {
-        raise BridgeError(text)
+        raise reported_failure(message)
       }
       session.socket.close()
       resume_session(session, rejection="\{code}: \{text}")
@@ -1815,12 +2159,9 @@ async fn dispatch_server_message(
       match expect_string(get_field(outcome, "kind")) {
         "success" => validate_object_fields(outcome, ["kind"], [])
         "failure" => {
-          validate_object_fields(outcome, ["kind", "code", "message"], [])
+          let error = failure_outcome(outcome)
           if !session.result_seen {
-            session.result_queue.close(
-              error=BridgeError(expect_string(get_field(outcome, "message"))),
-              clear=true,
-            )
+            session.result_queue.close(error~, clear=true)
           }
         }
         _ => raise BridgeError("malformed-message: invalid invocation outcome")
@@ -1829,8 +2170,8 @@ async fn dispatch_server_message(
         !session.result_seen {
         raise BridgeError("protocol-error: invocation finished before result")
       }
-      session.output_terminals.each((_, terminal) => {
-        if !terminal {
+      session.output_terminals.each((token, terminal) => {
+        if !terminal && !session.output_cancelled.contains(token) {
           raise BridgeError(
             "protocol-error: invocation finished before output terminal",
           )
@@ -1839,17 +2180,12 @@ async fn dispatch_server_message(
       for input in session.inputs {
         if !input.terminal {
           input.terminal = true
-          match input.pending {
-            Some(pending) => {
-              session.input_replay_bytes -= pending.bytes
-              input.pending = None
-            }
-            None => ()
-          }
+          release_input_replay(input)
           (input.cancel)()
         }
       }
       session.finished = true
+      session.output_space.broadcast()
       release_unclaimed_outputs(session)
       session.socket.close()
       return true
@@ -1861,10 +2197,7 @@ async fn dispatch_server_message(
 }
 
 ///|
-async fn receive_actor(
-  session : LiveStreamSession,
-  resolved : ResolvedAgent,
-) -> Unit {
+async fn receive_actor(session : LiveStreamSession) -> Unit {
   for ;; {
     let (kind, bytes) = try {
       let raw = session.socket.recv()
@@ -1907,10 +2240,33 @@ async fn receive_actor(
         }
         let kind = expect_string(get_field(message, "type"))
         validate_message_fields(message, kind)
-        if dispatch_server_message(session, resolved, message) {
+        if dispatch_server_message(session, message) {
           return
         }
       }
+    }
+  }
+}
+
+///|
+fn close_unused_attachment(session : LiveStreamSession) -> Unit {
+  if !session.finished &&
+    session.result_seen &&
+    !session.output_cancelled.is_empty() &&
+    session.inputs.all(input => input.terminal) &&
+    session.output_channels
+    .iter()
+    .all(entry => {
+      session.output_cancelled.contains(entry.0) ||
+      session.cursor_terminals.get(entry.0).unwrap_or(false)
+    }) {
+    session.finished = true
+    session.output_space.broadcast()
+    release_unclaimed_outputs(session)
+    session.socket.close()
+    if session.actor_owner is Some(owner) {
+      session.actor_owner = None
+      owner.close()
     }
   }
 }
@@ -1926,17 +2282,26 @@ async fn cancel_output(
     return
   }
   session.output_cancelled[token] = true
-  session.output_terminals[token] = true
   drain_output_queue(session, token, session.output_queues[token])
+  session.output_space.broadcast()
   if !session.finished {
     send_session_text(
       session,
-      protocol_message("streamCancel", [
+      protocol_message("stream-end", [
         ("channel", json_uint(channel)),
-        ("reason", Json::string(reason)),
+        ("direction", Json::string("output")),
+        (
+          "outcome",
+          obj([
+            ("details", Json::string(reason)),
+            ("kind", Json::string("consumer-cancelled")),
+          ]),
+        ),
+        ("sequence", Json::string("0")),
       ]),
     )
   }
+  close_unused_attachment(session)
 }
 
 ///|
@@ -1950,40 +2315,51 @@ pub async fn invoke_streaming_agent(
   method_parameters : SchemaValue,
 ) -> AgentInvocationResult {
   let server = resolved.configuration.server
-  let url = server
-    .url()
-    .replace(old="http://", new="ws://")
-    .replace(old="https://", new="wss://") +
-    "/v1/agents/invoke-agent-session"
   let headers : @http.Headers = {
     "Authorization": "Bearer " + server.token(),
     "Sec-WebSocket-Protocol": STREAM_SUBPROTOCOL,
   }
   let inputs = context.inputs
+  errdefer (for input in inputs {
+    if !input.terminal {
+      input.terminal = true
+      release_input_replay(input)
+      (input.cancel)()
+    }
+  })
+  let target = match resolved.target {
+    Some(reference) =>
+      obj([
+        ("kind", Json::string("id")),
+        ("agentId", Json::string(reference.agent_id.to_string())),
+        ("expectedFingerprint", Json::string(reference.agent_fingerprint)),
+      ])
+    None =>
+      obj([
+        ("kind", Json::string("key")),
+        (
+          "constructorParameters",
+          constructor_codec.encode(resolved.keyed_parameters()),
+        ),
+      ])
+  }
   let idempotency_key = fresh_id()
   let selector : Array[(String, Json)] = [
     ("agentType", Json::string(resolved.agent_type_name)),
     ("application", Json::string(resolved.configuration.app_name)),
-    ("constructorParameters", constructor_codec.encode(resolved.parameters)),
+    ("target", target),
     ("environment", Json::string(resolved.configuration.env_name)),
     ("method", Json::string(method_name)),
   ]
-  match resolved.phantom_id {
-    Some(id) => selector.push(("phantomId", Json::string(id.to_string())))
-    None => ()
-  }
-  let config = Json::array(
-    resolved.config.map(entry => {
-      obj([
-        ("path", Json::array(entry.path.map(Json::string))),
-        ("value", entry.value),
-      ])
-    }),
+  // The selected agent carries its own configuration, so a session never overrides it.
+  let config = Json::array([])
+  let clock = ReconnectClock::new(
+    resolved.configuration.reconnect,
+    server.url(),
   )
-  let clock = ReconnectClock::new(resolved.configuration.reconnect, url)
-  let (socket, accepted, attempt_id) = start_invocation(
+  let (socket, accepted, attempt_id, url) = start_invocation(
     clock,
-    url,
+    resolved.configuration,
     headers,
     inputs,
     input_codec.encode(method_parameters),
@@ -1997,19 +2373,24 @@ pub async fn invoke_streaming_agent(
       ])
     },
   )
-  validate_acceptance_identity(accepted, attempt_id, idempotency_key)
+  let (agent_id, accepted_key) = validate_acceptance_identity(
+    accepted,
+    attempt_id,
+    None,
+  )
   let session = {
     socket,
     url,
     headers,
     session_token: None,
     attempt_id,
-    idempotency_key,
+    agent_id,
+    idempotency_key: accepted_key,
     inputs,
     input_channels: {},
     input_tokens: {},
     next_input_index: 0,
-    input_replay_bytes: 0,
+    input_replay_bytes: context.replay_bytes,
     output_channels: {},
     output_sequences: {},
     output_queues: {},
@@ -2029,6 +2410,8 @@ pub async fn invoke_streaming_agent(
     socket_write: @async.Mutex(),
     output_space: @cond.Cond(),
     result_seen: false,
+    // A queued acceptance has no mappings; its readiness follows.
+    execution_ready: !expect_array(get_field(accepted, "mappings")).is_empty(),
     finished: false,
     actor_owner: None,
     clock,
@@ -2043,7 +2426,7 @@ pub async fn invoke_streaming_agent(
   pump_next_input(session)
   session.actor_owner = Some(
     @io.MemoryReader(async fn(_) {
-      receive_actor(session, resolved) catch {
+      receive_actor(session) catch {
         error => fail_session(session, error)
       }
     }),

@@ -18,11 +18,12 @@ use golem_common::SafeDisplay;
 use golem_common::metrics::api::ApiErrorDetails;
 use golem_common::model::component::{ComponentId, ComponentRevision};
 use golem_common::model::environment::EnvironmentId;
-use golem_common::model::oplog::AgentError;
+use golem_common::model::oplog::{AgentError, ReplayDivergence};
 use golem_common::model::quota::ResourceName;
-use golem_common::model::{AgentId, OplogIndex, PromiseId, ShardId, Timestamp};
+use golem_common::model::{
+    AgentId, BackgroundFailure, InterruptKind, OplogIndex, PromiseId, ShardId, Timestamp,
+};
 use prost::Message;
-use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::error::Error;
 use std::fmt::{Display, Formatter};
@@ -37,7 +38,18 @@ pub enum WorkerExecutorError {
     AgentAlreadyExists {
         agent_id: AgentId,
     },
+    CreateIdempotencyKeyConflict {
+        agent_id: AgentId,
+    },
+    /// The agent at the ID that a key derives has another key. The request did not act on it.
+    AgentKeyCollision {
+        agent_id: AgentId,
+        requested_key: String,
+    },
     AgentNotFound {
+        agent_id: AgentId,
+    },
+    NotAnAgent {
         agent_id: AgentId,
     },
     AgentCreationFailed {
@@ -85,8 +97,7 @@ pub enum WorkerExecutorError {
         details: String,
     },
     UnexpectedOplogEntry {
-        expected: String,
-        got: String,
+        divergence: Box<ReplayDivergence>,
     },
     /// The golem runtime encountered an error while exeucting the user error. Difference to ComponentTrapped is that the user component did not directly error here.
     Runtime {
@@ -158,14 +169,53 @@ pub enum WorkerExecutorError {
         kind: ComponentServiceRefusal,
         reason: String,
     },
-    /// The agent's oplog failed: it does not give the entries a replay or a recovery needs (a
-    /// source of the oplog failed or gave corrupt data), or an archive layer did not store its
-    /// entries. The agent fails and does not run; its oplog is left as it is, so it can be
-    /// inspected. Crosses the wire as `RuntimeError` with this text.
+    /// The agent's oplog failed, or a read reached below its retained start: the oplog does not
+    /// give the entries that a replay, a recovery or a read needs. The operation that reads fails.
+    /// When that operation is the start or the replay of the agent, the agent fails and does not
+    /// run, and its oplog is left as it is. The failure tells why.
     OplogFailed {
         agent_id: AgentId,
-        details: String,
+        failure: OplogFailure,
     },
+    /// An oplog read refuses its cursor, because the cursor did not come from a page of this
+    /// read. The caller starts again without a cursor.
+    StaleCursor {
+        agent_id: AgentId,
+        next_oplog_index: OplogIndex,
+        reason: StaleCursorReason,
+    },
+    /// The invocation was cancelled before it started (pending or scheduled). Its outcome is
+    /// `cancelled`; reusing its key returns this again and never runs it.
+    InvocationCancelled,
+    /// A cancel request for an invocation that is running. Cancelling a running invocation is
+    /// not supported yet; until it is, this typed answer replaces the spec's `202`.
+    CannotCancelRunningInvocation,
+}
+
+/// Why the oplog of an agent failed.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, BinaryCodec)]
+#[desert(evolution())]
+pub enum OplogFailure {
+    /// A source of the oplog failed or gave corrupt data, or an archive layer did not store its
+    /// entries. Crosses the wire as `RuntimeError` with the text of the error.
+    Failed { details: String },
+    /// The read reaches below the retained start of the oplog, where the oplog gives no entries.
+    /// Crosses the wire as `OplogExpired`.
+    Expired { retained_start: OplogIndex },
+}
+
+/// Why an oplog read refuses a cursor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, BinaryCodec)]
+#[desert(evolution())]
+pub enum StaleCursorReason {
+    /// The cursor points past the last entry of the oplog. A page hands out a cursor only while
+    /// the oplog has entries after it, and the oplog only grows, so the cursor did not come from
+    /// a page of this oplog: the agent was deleted and created again since, or the cursor was
+    /// made up.
+    PastEnd { last_oplog_index: OplogIndex },
+    /// The cursor came from the pages of another query: a search of another query, a search for
+    /// a read without a query, or a read without a query for a search.
+    QueryMismatch,
 }
 
 /// Why the component service refused a request.
@@ -321,14 +371,31 @@ impl WorkerExecutorError {
     pub fn oplog_failed(agent_id: AgentId, details: impl Into<String>) -> Self {
         Self::OplogFailed {
             agent_id,
-            details: details.into(),
+            failure: OplogFailure::Failed {
+                details: details.into(),
+            },
         }
     }
 
-    pub fn unexpected_oplog_entry(expected: impl Into<String>, got: impl Into<String>) -> Self {
+    pub fn oplog_expired(agent_id: AgentId, retained_start: OplogIndex) -> Self {
+        Self::OplogFailed {
+            agent_id,
+            failure: OplogFailure::Expired { retained_start },
+        }
+    }
+
+    /// A replay divergence at `oplog_index` between two steps that only a text describes.
+    pub fn unexpected_oplog_entry(
+        oplog_index: OplogIndex,
+        expected: impl Into<String>,
+        got: impl Into<String>,
+    ) -> Self {
+        Self::replay_divergence(ReplayDivergence::described(oplog_index, expected, got))
+    }
+
+    pub fn replay_divergence(divergence: ReplayDivergence) -> Self {
         Self::UnexpectedOplogEntry {
-            expected: expected.into(),
-            got: got.into(),
+            divergence: Box::new(divergence),
         }
     }
 
@@ -348,9 +415,25 @@ impl Display for WorkerExecutorError {
             Self::AgentAlreadyExists { agent_id } => {
                 write!(f, "Worker already exists: {agent_id}")
             }
+            Self::CreateIdempotencyKeyConflict { agent_id } => {
+                write!(
+                    f,
+                    "Create idempotency key conflicts with the stored request for {agent_id}"
+                )
+            }
+            Self::AgentKeyCollision {
+                agent_id,
+                requested_key,
+            } => {
+                write!(
+                    f,
+                    "Agent {agent_id} has another key than the requested {requested_key}"
+                )
+            }
             Self::AgentNotFound { agent_id } => {
                 write!(f, "Worker not found: {agent_id}")
             }
+            Self::NotAnAgent { agent_id } => write!(f, "Not an agent: {agent_id}"),
             Self::AgentCreationFailed { agent_id, details } => {
                 write!(f, "Failed to create worker: {agent_id}: {details}")
             }
@@ -410,8 +493,8 @@ impl Display for WorkerExecutorError {
             Self::ValueMismatch { details } => {
                 write!(f, "Value mismatch: {details}")
             }
-            Self::UnexpectedOplogEntry { expected, got } => {
-                write!(f, "Unexpected oplog entry: expected {expected}, got {got}")
+            Self::UnexpectedOplogEntry { divergence } => {
+                write!(f, "{divergence}")
             }
             Self::Runtime { details } => {
                 write!(f, "Runtime error: {details}")
@@ -496,8 +579,38 @@ impl Display for WorkerExecutorError {
                 "The component service refused {} ({kind}): {reason}",
                 ComponentRef(component_id, component_revision.as_ref())
             ),
-            Self::OplogFailed { agent_id, details } => {
-                write!(f, "The oplog of {agent_id} failed: {details}")
+            Self::OplogFailed {
+                agent_id,
+                failure: OplogFailure::Failed { details },
+            } => write!(f, "The oplog of {agent_id} failed: {details}"),
+            Self::OplogFailed {
+                agent_id,
+                failure: OplogFailure::Expired { retained_start },
+            } => write!(
+                f,
+                "The oplog of {agent_id} expired: it starts at index {retained_start}"
+            ),
+            Self::StaleCursor {
+                agent_id,
+                next_oplog_index,
+                reason: StaleCursorReason::PastEnd { last_oplog_index },
+            } => write!(
+                f,
+                "Stale oplog cursor: it points to index {next_oplog_index}, but the oplog of \
+                 {agent_id} ends at index {last_oplog_index}"
+            ),
+            Self::StaleCursor {
+                agent_id,
+                next_oplog_index,
+                reason: StaleCursorReason::QueryMismatch,
+            } => write!(
+                f,
+                "Stale oplog cursor: the cursor to index {next_oplog_index} of the oplog of \
+                 {agent_id} comes from the pages of another query"
+            ),
+            Self::InvocationCancelled => write!(f, "Invocation was cancelled before execution"),
+            Self::CannotCancelRunningInvocation => {
+                write!(f, "The invocation is running and cannot be cancelled yet")
             }
         }
     }
@@ -514,7 +627,10 @@ impl Error for WorkerExecutorError {
         match self {
             Self::InvalidRequest { .. } => "Invalid request",
             Self::AgentAlreadyExists { .. } => "Worker already exists",
+            Self::CreateIdempotencyKeyConflict { .. } => "Create idempotency key conflict",
+            Self::AgentKeyCollision { .. } => "Agent key collision",
             Self::AgentNotFound { .. } => "Worker not found",
+            Self::NotAnAgent { .. } => "Not an agent",
             Self::AgentCreationFailed { .. } => "Failed to create worker",
             Self::FailedToResumeAgent { .. } => "Failed to resume worker",
             Self::ComponentNotFound { .. } => "Component not found",
@@ -547,6 +663,9 @@ impl Error for WorkerExecutorError {
             Self::ComponentServiceUnavailable { .. } => "Component service unavailable",
             Self::ComponentServiceRefused { .. } => "Component service refused the request",
             Self::OplogFailed { .. } => "Oplog failed",
+            Self::StaleCursor { .. } => "Stale oplog cursor",
+            Self::InvocationCancelled => "Invocation cancelled",
+            Self::CannotCancelRunningInvocation => "Cannot cancel a running invocation yet",
         }
     }
 }
@@ -556,7 +675,10 @@ impl ApiErrorDetails for WorkerExecutorError {
         match self {
             Self::InvalidRequest { .. } => "InvalidRequest",
             Self::AgentAlreadyExists { .. } => "AgentAlreadyExists",
+            Self::CreateIdempotencyKeyConflict { .. } => "CreateIdempotencyKeyConflict",
+            Self::AgentKeyCollision { .. } => "AgentKeyCollision",
             Self::AgentNotFound { .. } => "AgentNotFound",
+            Self::NotAnAgent { .. } => "NotAnAgent",
             Self::AgentCreationFailed { .. } => "AgentCreationFailed",
             Self::FailedToResumeAgent { .. } => "FailedToResumeAgent",
             Self::ComponentNotFound { .. } => "ComponentNotFound",
@@ -587,19 +709,28 @@ impl ApiErrorDetails for WorkerExecutorError {
             Self::ComponentServiceUnavailable { .. } => "ComponentServiceUnavailable",
             Self::ComponentServiceRefused { .. } => "ComponentServiceRefused",
             Self::OplogFailed { .. } => "OplogFailed",
+            Self::StaleCursor { .. } => "StaleCursor",
+            Self::InvocationCancelled => "InvocationCancelled",
+            Self::CannotCancelRunningInvocation => "CannotCancelRunningInvocation",
         }
     }
 
     fn is_expected(&self) -> bool {
         match self {
             Self::AgentAlreadyExists { .. }
+            | Self::CreateIdempotencyKeyConflict { .. }
+            | Self::AgentKeyCollision { .. }
             | Self::AgentNotFound { .. }
+            | Self::NotAnAgent { .. }
             | Self::PromiseNotFound { .. }
             | Self::PromiseDropped { .. }
             | Self::PromiseAlreadyCompleted { .. }
             | Self::Interrupted { .. }
             | Self::InvalidShardId { .. }
             | Self::OplogFenced { .. }
+            | Self::StaleCursor { .. }
+            | Self::InvocationCancelled
+            | Self::CannotCancelRunningInvocation
             | Self::ComponentNotFound { .. } => true,
             Self::InvalidRequest { .. }
             | Self::AgentCreationFailed { .. }
@@ -682,10 +813,30 @@ impl From<std::io::Error> for WorkerExecutorError {
 impl From<WorkerExecutorError> for Status {
     fn from(value: WorkerExecutorError) -> Self {
         match value {
-            error @ WorkerExecutorError::PreviousInvocationFailed { .. } => {
+            error @ (WorkerExecutorError::PreviousInvocationFailed { .. }
+            | WorkerExecutorError::NotAnAgent { .. }
+            | WorkerExecutorError::CreateIdempotencyKeyConflict { .. }
+            | WorkerExecutorError::InvocationCancelled
+            | WorkerExecutorError::CannotCancelRunningInvocation
+            | WorkerExecutorError::AgentKeyCollision { .. }
+            | WorkerExecutorError::AgentAlreadyExists { .. }) => {
+                let code = if matches!(error, WorkerExecutorError::AgentAlreadyExists { .. }) {
+                    tonic::Code::AlreadyExists
+                } else {
+                    tonic::Code::FailedPrecondition
+                };
                 let message = error.to_string();
                 let details = golem::worker::v1::WorkerExecutionError::from(error).encode_to_vec();
-                Self::with_details(tonic::Code::FailedPrecondition, message, details.into())
+                Self::with_details(code, message, details.into())
+            }
+            error @ (WorkerExecutorError::StaleCursor { .. }
+            | WorkerExecutorError::OplogFailed {
+                failure: OplogFailure::Expired { .. },
+                ..
+            }) => {
+                let message = error.to_string();
+                let details = golem::worker::v1::WorkerExecutionError::from(error).encode_to_vec();
+                Self::with_details(tonic::Code::InvalidArgument, message, details.into())
             }
             WorkerExecutorError::InvalidRequest { details } => Self::invalid_argument(details),
             WorkerExecutorError::PromiseNotFound { promise_id } => {
@@ -719,6 +870,32 @@ impl WorkerExecutorError {
     }
 }
 
+/// A background failure is reported as the error that a fresh invocation of the failed agent gets.
+impl From<BackgroundFailure> for WorkerExecutorError {
+    fn from(value: BackgroundFailure) -> Self {
+        match value {
+            BackgroundFailure::Trapped { error, stderr } => {
+                WorkerExecutorError::PreviousInvocationFailed { error, stderr }
+            }
+            BackgroundFailure::Exited => WorkerExecutorError::PreviousInvocationExited,
+        }
+    }
+}
+
+impl TryFrom<WorkerExecutorError> for BackgroundFailure {
+    type Error = WorkerExecutorError;
+
+    fn try_from(value: WorkerExecutorError) -> Result<Self, Self::Error> {
+        match value {
+            WorkerExecutorError::PreviousInvocationFailed { error, stderr } => {
+                Ok(BackgroundFailure::Trapped { error, stderr })
+            }
+            WorkerExecutorError::PreviousInvocationExited => Ok(BackgroundFailure::Exited),
+            other => Err(other),
+        }
+    }
+}
+
 impl From<WorkerExecutorError> for golem::worker::v1::WorkerExecutionError {
     fn from(value: WorkerExecutorError) -> Self {
         match value {
@@ -734,6 +911,33 @@ impl From<WorkerExecutorError> for golem::worker::v1::WorkerExecutionError {
                     golem::worker::v1::worker_execution_error::Error::AgentAlreadyExists(
                         golem::worker::v1::AgentAlreadyExists {
                             agent_id: Some(agent_id.into()),
+                        },
+                    ),
+                ),
+            },
+            WorkerExecutorError::CreateIdempotencyKeyConflict { agent_id } => Self {
+                error: Some(
+                    golem::worker::v1::worker_execution_error::Error::CreateIdempotencyKeyConflict(
+                        golem::worker::v1::CreateIdempotencyKeyConflict {
+                            agent_id: Some(agent_id.into()),
+                        },
+                    ),
+                ),
+            },
+            WorkerExecutorError::NotAnAgent { agent_id } => Self {
+                error: Some(golem::worker::v1::worker_execution_error::Error::NotAnAgent(
+                    golem::worker::v1::NotAnAgent { agent_id: Some(agent_id.into()) },
+                )),
+            },
+            WorkerExecutorError::AgentKeyCollision {
+                agent_id,
+                requested_key,
+            } => Self {
+                error: Some(
+                    golem::worker::v1::worker_execution_error::Error::AgentKeyCollision(
+                        golem::worker::v1::AgentKeyCollision {
+                            agent_id: Some(agent_id.into()),
+                            requested_key,
                         },
                     ),
                 ),
@@ -875,13 +1079,18 @@ impl From<WorkerExecutorError> for golem::worker::v1::WorkerExecutionError {
                     golem::worker::v1::ValueMismatch { details },
                 )),
             },
-            WorkerExecutorError::UnexpectedOplogEntry { expected, got } => Self {
+            WorkerExecutorError::UnexpectedOplogEntry { divergence } => {
+                let divergence = divergence.into_proto_keeping_structure();
+                Self {
                     error: Some(
                         golem::worker::v1::worker_execution_error::Error::UnexpectedOplogEntry(
-                            golem::worker::v1::UnexpectedOplogEntry { expected, got },
+                            golem::worker::v1::UnexpectedOplogEntry {
+                                divergence: Some(divergence),
+                            },
                         ),
                     ),
-                },
+                }
+            }
             WorkerExecutorError::Runtime { details } => Self {
                 error: Some(golem::worker::v1::worker_execution_error::Error::RuntimeError(
                     golem::worker::v1::RuntimeError { details },
@@ -973,6 +1182,19 @@ impl From<WorkerExecutorError> for golem::worker::v1::WorkerExecutionError {
                     },
                 )),
             },
+            WorkerExecutorError::OplogFailed {
+                agent_id,
+                failure: OplogFailure::Expired { retained_start },
+            } => Self {
+                error: Some(
+                    golem::worker::v1::worker_execution_error::Error::OplogExpired(
+                        golem::worker::v1::OplogExpired {
+                            agent_id: Some(agent_id.into()),
+                            retained_start: retained_start.into(),
+                        },
+                    ),
+                ),
+            },
             failed @ WorkerExecutorError::OplogFailed { .. } => Self {
                 error: Some(golem::worker::v1::worker_execution_error::Error::RuntimeError(
                     golem::worker::v1::RuntimeError {
@@ -984,6 +1206,20 @@ impl From<WorkerExecutorError> for golem::worker::v1::WorkerExecutionError {
                 error: Some(
                     golem::worker::v1::worker_execution_error::Error::PermissionDenied(
                         golem::worker::v1::PermissionDenied { details },
+                    ),
+                ),
+            },
+            WorkerExecutorError::InvocationCancelled => Self {
+                error: Some(
+                    golem::worker::v1::worker_execution_error::Error::InvocationCancelled(
+                        golem::worker::v1::InvocationCancelled {},
+                    ),
+                ),
+            },
+            WorkerExecutorError::CannotCancelRunningInvocation => Self {
+                error: Some(
+                    golem::worker::v1::worker_execution_error::Error::CannotCancelRunningInvocation(
+                        golem::worker::v1::CannotCancelRunningInvocation {},
                     ),
                 ),
             },
@@ -1031,6 +1267,34 @@ impl From<WorkerExecutorError> for golem::worker::v1::WorkerExecutionError {
                     ),
                 ),
             },
+            WorkerExecutorError::StaleCursor {
+                agent_id,
+                next_oplog_index,
+                reason,
+            } => Self {
+                error: Some(
+                    golem::worker::v1::worker_execution_error::Error::StaleCursor(
+                        golem::worker::v1::StaleCursor {
+                            agent_id: Some(agent_id.into()),
+                            next_oplog_index: next_oplog_index.into(),
+                            reason: Some(match reason {
+                                StaleCursorReason::PastEnd { last_oplog_index } => {
+                                    golem::worker::v1::stale_cursor::Reason::PastEnd(
+                                        golem::worker::v1::StaleCursorPastEnd {
+                                            last_oplog_index: last_oplog_index.into(),
+                                        },
+                                    )
+                                }
+                                StaleCursorReason::QueryMismatch => {
+                                    golem::worker::v1::stale_cursor::Reason::QueryMismatch(
+                                        golem::worker::v1::StaleCursorQueryMismatch {},
+                                    )
+                                }
+                            }),
+                        },
+                    ),
+                ),
+            },
         }
     }
 }
@@ -1053,6 +1317,20 @@ impl TryFrom<golem::worker::v1::WorkerExecutionError> for WorkerExecutorError {
                     .agent_id
                     .ok_or("Missing agent_id")?
                     .try_into()?,
+            }),
+            Some(golem::worker::v1::worker_execution_error::Error::CreateIdempotencyKeyConflict(
+                conflict,
+            )) => Ok(Self::CreateIdempotencyKeyConflict {
+                agent_id: conflict.agent_id.ok_or("Missing agent_id")?.try_into()?,
+            }),
+            Some(golem::worker::v1::worker_execution_error::Error::NotAnAgent(error)) => Ok(Self::NotAnAgent {
+                agent_id: error.agent_id.ok_or("Missing agent_id")?.try_into()?,
+            }),
+            Some(golem::worker::v1::worker_execution_error::Error::AgentKeyCollision(
+                collision,
+            )) => Ok(Self::AgentKeyCollision {
+                agent_id: collision.agent_id.ok_or("Missing agent_id")?.try_into()?,
+                requested_key: collision.requested_key,
             }),
             Some(golem::worker::v1::worker_execution_error::Error::AgentNotFound(
                 worker_not_found,
@@ -1198,10 +1476,12 @@ impl TryFrom<golem::worker::v1::WorkerExecutionError> for WorkerExecutorError {
             }),
             Some(golem::worker::v1::worker_execution_error::Error::UnexpectedOplogEntry(
                 unexpected_oplog_entry,
-            )) => Ok(Self::UnexpectedOplogEntry {
-                expected: unexpected_oplog_entry.expected,
-                got: unexpected_oplog_entry.got,
-            }),
+            )) => Ok(Self::replay_divergence(
+                unexpected_oplog_entry
+                    .divergence
+                    .ok_or("Missing field: divergence")?
+                    .try_into()?,
+            )),
             Some(golem::worker::v1::worker_execution_error::Error::InvalidShardId(
                 invalid_shard_id,
             )) => Ok(Self::InvalidShardId {
@@ -1254,6 +1534,36 @@ impl TryFrom<golem::worker::v1::WorkerExecutionError> for WorkerExecutorError {
                     details: error.details,
                 })
             }
+            Some(golem::worker::v1::worker_execution_error::Error::OplogExpired(error)) => {
+                Ok(Self::OplogFailed {
+                    agent_id: error.agent_id.ok_or("Missing agent_id")?.try_into()?,
+                    failure: OplogFailure::Expired {
+                        retained_start: OplogIndex::from_u64(error.retained_start),
+                    },
+                })
+            }
+            Some(golem::worker::v1::worker_execution_error::Error::StaleCursor(error)) => {
+                Ok(Self::StaleCursor {
+                    agent_id: error.agent_id.ok_or("Missing agent_id")?.try_into()?,
+                    next_oplog_index: OplogIndex::from_u64(error.next_oplog_index),
+                    reason: match error.reason.ok_or("Missing reason")? {
+                        golem::worker::v1::stale_cursor::Reason::PastEnd(past_end) => {
+                            StaleCursorReason::PastEnd {
+                                last_oplog_index: OplogIndex::from_u64(past_end.last_oplog_index),
+                            }
+                        }
+                        golem::worker::v1::stale_cursor::Reason::QueryMismatch(_) => {
+                            StaleCursorReason::QueryMismatch
+                        }
+                    },
+                })
+            }
+            Some(golem::worker::v1::worker_execution_error::Error::InvocationCancelled(_)) => {
+                Ok(Self::InvocationCancelled)
+            }
+            Some(
+                golem::worker::v1::worker_execution_error::Error::CannotCancelRunningInvocation(_),
+            ) => Ok(Self::CannotCancelRunningInvocation),
         }
     }
 }
@@ -1338,40 +1648,6 @@ impl Display for GolemSpecificWasmTrap {
 
 impl Error for GolemSpecificWasmTrap {}
 
-#[derive(
-    Debug, Copy, Clone, PartialOrd, PartialEq, Eq, Hash, Serialize, Deserialize, BinaryCodec,
-)]
-pub enum InterruptKind {
-    Interrupt(Timestamp),
-    Restart,
-    Suspend(Timestamp),
-    Jump,
-    /// Cooperative cancellation of one transient entity body, not its owning agent.
-    EntityCancellation,
-    /// This executor no longer owns the agent's shard. Terminal here: the agent is stopped
-    /// without writing to its oplog or its status, dropped from the executor, and left for the
-    /// worker service to resume on the shard's owner. Never a restart in place - that would
-    /// reopen the oplog with the same stale epoch.
-    ShardLost,
-}
-
-impl Display for InterruptKind {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        match self {
-            InterruptKind::Interrupt(_) => write!(f, "Interrupted via the Golem API"),
-            InterruptKind::Restart => write!(f, "Simulated crash via the Golem API"),
-            InterruptKind::Suspend(_) => write!(f, "Suspended"),
-            InterruptKind::Jump => write!(f, "Jumping back in time"),
-            InterruptKind::EntityCancellation => write!(f, "Entity invocation cancelled"),
-            InterruptKind::ShardLost => {
-                write!(f, "This executor no longer owns the agent's shard")
-            }
-        }
-    }
-}
-
-impl Error for InterruptKind {}
-
 #[cfg(feature = "worker-executor")]
 mod service {
     use super::WorkerExecutorError;
@@ -1401,15 +1677,34 @@ mod read_only_violation_trap_tests {
     use test_r::test;
 
     #[test]
-    fn previous_invocation_failure_round_trips_through_grpc_status_details() {
-        let expected = WorkerExecutorError::PreviousInvocationFailed {
-            error: AgentError::Unknown("guest failure".to_string()),
-            stderr: "guest stderr".to_string(),
-        };
-
+    fn worker_failures_round_trip_through_grpc_status_details() {
+        for expected in [
+            WorkerExecutorError::PreviousInvocationFailed {
+                error: AgentError::Unknown("guest failure".to_string()),
+                stderr: "guest stderr".to_string(),
+            },
+            WorkerExecutorError::CreateIdempotencyKeyConflict {
+                agent_id: golem_common::model::AgentId::from_parts(7, 1),
+            },
+            WorkerExecutorError::AgentKeyCollision {
+                agent_id: golem_common::model::AgentId::from_parts(7, 3),
+                requested_key: "Cart(\"a\")".to_string(),
+            },
+            WorkerExecutorError::InvocationCancelled,
+            WorkerExecutorError::CannotCancelRunningInvocation,
+        ] {
+            let status: Status = expected.clone().into();
+            assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+            assert_eq!(
+                WorkerExecutorError::from_status_details(&status),
+                Some(expected)
+            );
+        }
+        let expected = WorkerExecutorError::worker_already_exists(
+            golem_common::model::AgentId::from_parts(7, 2),
+        );
         let status: Status = expected.clone().into();
-
-        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(status.code(), tonic::Code::AlreadyExists);
         assert_eq!(
             WorkerExecutorError::from_status_details(&status),
             Some(expected)
@@ -1418,6 +1713,39 @@ mod read_only_violation_trap_tests {
             WorkerExecutorError::from_status_details(&Status::internal("plain error")).is_none()
         );
     }
+
+    #[test]
+    fn a_stale_cursor_keeps_its_reason_and_indices_through_grpc() {
+        for reason in [
+            StaleCursorReason::PastEnd {
+                last_oplog_index: OplogIndex::from_u64(17),
+            },
+            StaleCursorReason::QueryMismatch,
+        ] {
+            let expected = WorkerExecutorError::StaleCursor {
+                agent_id: AgentId::from_parts(7, 3),
+                next_oplog_index: OplogIndex::from_u64(42),
+                reason,
+            };
+
+            let status: Status = expected.clone().into();
+
+            assert_eq!(status.code(), tonic::Code::InvalidArgument);
+            assert_eq!(
+                WorkerExecutorError::from_status_details(&status),
+                Some(expected.clone())
+            );
+            assert_eq!(
+                WorkerExecutorError::try_from(golem::worker::v1::WorkerExecutionError::from(
+                    expected.clone()
+                )),
+                Ok(expected)
+            );
+        }
+    }
+
+    #[path = "retention/tests.rs"]
+    mod retention;
 
     #[test]
     fn trap_display_includes_method_and_host_function() {

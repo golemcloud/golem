@@ -7,6 +7,7 @@ import "golem/shardmanager/shard_id.proto";
 import "golem/component/component_id.proto";
 import "golem/worker/worker_id.proto";
 import "golem/worker/worker_error.proto";
+import "golem/worker/public_oplog.proto";
 
 message WorkerExecutionError {
   oneof error {
@@ -39,8 +40,44 @@ message WorkerExecutionError {
     PermissionDenied permission_denied = 28;
     ComponentServiceUnavailable component_service_unavailable = 29;
     ComponentServiceRefused component_service_refused = 30;
+    CreateIdempotencyKeyConflict create_idempotency_key_conflict = 31;
+    StaleCursor stale_cursor = 32;
+    AgentKeyCollision agent_key_collision = 33;
+    InvocationCancelled invocation_cancelled = 34;
+    CannotCancelRunningInvocation cannot_cancel_running_invocation = 35;
+    NotAnAgent not_an_agent = 36;
+    OplogExpired oplog_expired = 37;
   }
 }
+
+message NotAnAgent {
+  AgentId agent_id = 1;
+}
+
+// An oplog read reaches below the retained start of the agent's oplog, and the oplog keeps no
+// entry before that start.
+message OplogExpired {
+  AgentId agent_id = 1;
+  uint64 retained_start = 2;
+}
+
+// An oplog read refuses its cursor: the cursor did not come from a page of this read.
+message StaleCursor {
+  AgentId agent_id = 1;
+  uint64 next_oplog_index = 2;
+  oneof reason {
+    StaleCursorPastEnd past_end = 3;
+    StaleCursorQueryMismatch query_mismatch = 4;
+  }
+}
+
+// The cursor points past the last entry of the agent's oplog.
+message StaleCursorPastEnd {
+  uint64 last_oplog_index = 1;
+}
+
+// The cursor came from the pages of another query.
+message StaleCursorQueryMismatch {}
 
 message ComponentServiceUnavailable {
   golem.component.ComponentId component_id = 1;
@@ -72,6 +109,20 @@ message InvalidRequest {
 message AgentAlreadyExists {
   AgentId agent_id = 1;
 }
+
+message CreateIdempotencyKeyConflict {
+  AgentId agent_id = 1;
+}
+
+// The agent at the ID that a key derives has another key. The request did not act on it.
+message AgentKeyCollision {
+  AgentId agent_id = 1;
+  string requested_key = 2;
+}
+
+message InvocationCancelled {}
+
+message CannotCancelRunningInvocation {}
 
 message AgentCreationFailed {
   AgentId agent_id = 1;
@@ -131,8 +182,7 @@ message ValueMismatch {
 }
 
 message UnexpectedOplogEntry {
-  string expected = 1;
-  string got = 2;
+  golem.worker.ReplayDivergence divergence = 1;
 }
 
 message RuntimeError {

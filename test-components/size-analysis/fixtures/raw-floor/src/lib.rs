@@ -40,13 +40,24 @@ use save_snapshot::exports::golem::api::save_snapshot as save;
 #[path = "../../../../../sdks/rust/golem-rust/src/agentic/exports/raw.rs"]
 mod raw;
 
+// The raw dispatch lifts an absent snapshot load through this typed entry point.
+struct Component;
+
+impl load::Guest for Component {
+    async fn load(
+        _: load::Snapshot,
+        _: load_snapshot::golem::core::types::SchemaValueTree,
+    ) -> Result<(), String> {
+        Err(String::new())
+    }
+}
+
 #[cfg(feature = "tool")]
 mod active {
     use super::*;
     use golem_agentic::golem::{
-        agent::common::Principal,
         core::types::TypedSchemaValue,
-        tool::streams::{ByteStreamItem, ToolStdoutWriter},
+        tool::streams::{ByteStreamItem, ToolOutputWriter},
     };
     use wit_bindgen::rt::async_support::StreamReader;
     struct Component;
@@ -68,8 +79,8 @@ mod active {
             _: Vec<String>,
             _: TypedSchemaValue,
             _: Option<StreamReader<ByteStreamItem>>,
-            _: Option<ToolStdoutWriter>,
-            _: Principal,
+            _: Option<ToolOutputWriter>,
+            _: Option<ToolOutputWriter>,
         ) -> Result<tool::InvocationResult, tool::ToolError> {
             Err(tool::ToolError::InvalidToolName(String::new()))
         }

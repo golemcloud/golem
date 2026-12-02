@@ -37,6 +37,8 @@ use crate::durable_host::tool::operation::{OwnerFailureWinner, OwnerToolOperatio
 use crate::preview2::golem::tool::host::{ByteStreamCloseCause, ByteStreamFailure};
 use crate::services::environment_state::ToolDiscoveryError;
 use futures::FutureExt;
+use golem_common::base_model::durable_stream::StreamTerminal;
+use golem_common::model::InterruptKind;
 use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::agent::AgentTypeName;
 use golem_common::model::application::ApplicationName;
@@ -73,7 +75,7 @@ use golem_common::schema::{
     TypeId, TypedSchemaValue,
 };
 use golem_schema::schema::SchemaValueStream;
-use golem_service_base::error::worker_executor::{InterruptKind, WorkerExecutorError};
+use golem_service_base::error::worker_executor::WorkerExecutorError;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -83,6 +85,25 @@ use test_r::timeout;
 use tokio::sync::mpsc;
 use wasmtime::component::{Component, Linker, Resource, ResourceTable, StreamReader};
 use wasmtime::{Config, Engine, Store};
+
+#[test]
+fn underlying_capability_clones_reject_admission_after_revocation() {
+    let position = crate::durable_host::entity::tests::middleware_position();
+    for guard_exit in [false, true] {
+        let entry = UnderlyingToolEntry::new(position.clone());
+        let retained = entry.clone();
+        retained.admit().unwrap();
+        if guard_exit {
+            drop(super::UnderlyingToolRevocationGuard(entry));
+        } else {
+            entry.revoke();
+        }
+        assert_eq!(
+            retained.admit().unwrap_err().to_string(),
+            "underlying-tool capability is no longer active"
+        );
+    }
+}
 
 #[test]
 fn underlying_capability_rejects_missing_and_wrong_type_resource_handles() {
@@ -174,7 +195,10 @@ async fn native_output_unfenced_eof_preserves_bytes_and_end() {
                 assert_eq!(event.offset, bytes.len() as u64);
                 match event.payload {
                     LiveStreamEventPayload::Item(SchemaValue::U8(byte)) => bytes.push(byte),
-                    LiveStreamEventPayload::End => break,
+                    LiveStreamEventPayload::Terminal {
+                        terminal: StreamTerminal::Finished,
+                        ..
+                    } => break,
                     other => panic!("unexpected native output event: {other:?}"),
                 }
             }
@@ -748,8 +772,7 @@ async fn staged_output_publication_preserves_independent_terminals() {
 
     publish_output_completions(
         true,
-        false,
-        false,
+        true,
         Some(&stdout_controller),
         Some(&stderr_controller),
     );
@@ -831,7 +854,8 @@ fn completed_skipped_terminal_selects_no_body_replay() {
             body_execution: SerializableEntityBodyExecution::Skipped,
             result: Err(SerializableToolRpcError::ResourceExhausted(
                 "recorded limit".to_string(),
-            )),
+            ))
+            .into(),
         }
         .into_typed_schema_value()
         .unwrap()),
@@ -924,10 +948,12 @@ fn registered_tool() -> (RegisteredTool, ComponentId) {
     let definition = Tool {
         version: "1.0.0".to_string(),
         requires_filesystem: false,
+        http_mount: None,
         commands: CommandTree {
             nodes: vec![CommandNode {
                 name: "search".to_string(),
                 aliases: vec!["find".to_string()],
+                http: None,
                 doc: Doc {
                     summary: "Search documents".to_string(),
                     description: "Searches indexed documents".to_string(),
@@ -2162,4 +2188,204 @@ fn discovered_tool_wit_encoding_error_has_tool_and_source_context() {
     assert!(message.contains("discovered tool 'search'"));
     assert!(message.contains(&component_id.to_string()));
     assert!(message.contains("duplicate type id: duplicate"));
+}
+
+#[test]
+#[timeout("30s")]
+async fn streamed_tool_response_publishes_mappings_before_body_outcome() {
+    use crate::durable_host::durable_session::StreamSession;
+    use crate::durable_host::durable_stream::tests::{TestOplog, identity};
+    use crate::durable_host::durable_stream::{
+        CommittedProducerStreamEventPayload, DurableStreamStore,
+    };
+    use crate::durable_host::stream_outcome::{InvocationProducers, ProducerOutcomeScope};
+    use crate::durable_host::stream_transport::accounted_output_stream_pair;
+    use crate::worker::tasks::{NativeReconstructionTasks, WorkerTasks};
+    use golem_common::model::durable_stream::{StreamError, StreamRegistrationInvocation};
+
+    for custom_error in [false, true] {
+        let identity = identity();
+        let oplog = Arc::new(TestOplog::default());
+        let store = DurableStreamStore::load(
+            oplog.clone(),
+            identity.environment_id,
+            identity.agent_id,
+            identity.fingerprint,
+            None,
+        )
+        .await
+        .unwrap();
+        let streams = StreamSession::new(
+            store.clone(),
+            oplog,
+            StreamRegistrationInvocation::Local(identity.invocation.idempotency_key),
+            [],
+        )
+        .with_entity_parent_start_index(Some(golem_common::model::OplogIndex::INITIAL));
+        let tasks = WorkerTasks::default();
+        let mut outputs = NativeReconstructionTasks::new(&tasks).unwrap();
+        let mut producers = ProducerOutcomeScope::new(tasks);
+        let mut producers_body = InvocationProducers::default();
+        let producer = producers.register(&mut producers_body);
+        let (_consumer, stream) = accounted_output_stream_pair(
+            1,
+            Arc::new(|| false),
+            None,
+            Box::pin(std::future::pending()),
+            Some(producer.clone()),
+        )
+        .unwrap();
+        let first = producer.publish_item(SchemaValue::U8(23));
+        let second = producer.publish_item(SchemaValue::U8(91));
+        let payload = TypedSchemaValue::new(
+            SchemaGraph::anonymous(SchemaType::stream(Some(SchemaType::u8()))),
+            SchemaValue::Stream(stream),
+        );
+        let response = if custom_error {
+            Err(SerializableToolRpcError::RemoteToolError(Box::new(
+                SerializableToolError::CustomError(Box::new(SerializableCustomToolError {
+                    name: "partial".into(),
+                    payload,
+                })),
+            )))
+        } else {
+            Ok(super::SerializableToolInvocationResult {
+                result: Some(Box::new(payload)),
+            })
+        };
+        let response = super::streams::materialize_response(
+            &streams,
+            ComponentRevision::INITIAL,
+            response,
+            &outputs.spawner(),
+        )
+        .await
+        .unwrap();
+        let golem_common::model::oplog::payload::types::RecordedToolResult::Remote {
+            reference,
+            custom_error: recorded_error,
+            ..
+        } = &response
+        else {
+            panic!("a materialized result must refer to its one journal record");
+        };
+        assert_eq!(recorded_error.as_deref(), custom_error.then_some("partial"));
+        assert_eq!(
+            Some(reference.clone()),
+            streams.remote_result_reference().await.unwrap()
+        );
+        let restored = super::streams::restore_response(&streams, response)
+            .await
+            .unwrap();
+        assert_eq!(restored.is_err(), custom_error);
+        let handle = streams.materialized_mappings()[0].handle.clone();
+        let terminal = if custom_error {
+            producers_body.settle(Err("body trapped".into()));
+            StreamTerminal::Failed(StreamError::Trapped("body trapped".into()))
+        } else {
+            producers_body.settle(Ok(()));
+            StreamTerminal::Failed(StreamError::Abandoned)
+        };
+        producers_body.release();
+        first.await.unwrap().unwrap();
+        second.await.unwrap().unwrap();
+        outputs.seal_and_drain().await.unwrap();
+        let mut reader = store.catch_up(handle, None).await.unwrap();
+        for expected in [23, 91] {
+            assert_eq!(
+                reader.next().await.unwrap().unwrap().payload,
+                CommittedProducerStreamEventPayload::PackedU8(expected)
+            );
+        }
+        assert_eq!(
+            reader.next().await.unwrap().unwrap().payload,
+            CommittedProducerStreamEventPayload::Terminal(terminal)
+        );
+        assert!(reader.next().await.unwrap().is_none());
+    }
+}
+
+#[test]
+#[timeout("30s")]
+async fn schema_output_fence_interrupts_a_parked_body_after_mapping_publication() {
+    use crate::durable_host::durable_session::StreamSession;
+    use crate::durable_host::durable_stream::DurableStreamStore;
+    use crate::durable_host::durable_stream::tests::{TestOplog, identity, test_fence};
+    use crate::durable_host::stream_outcome::{InvocationProducers, ProducerOutcomeScope};
+    use crate::durable_host::stream_transport::accounted_output_stream_pair;
+    use crate::worker::tasks::{NativeReconstructionTasks, WorkerTasks};
+    use golem_common::model::durable_stream::StreamRegistrationInvocation;
+
+    let identity = identity();
+    let oplog = Arc::new(TestOplog::default());
+    let durable = DurableStreamStore::load(
+        oplog.clone(),
+        identity.environment_id,
+        identity.agent_id,
+        identity.fingerprint,
+        None,
+    )
+    .await
+    .unwrap();
+    let streams = StreamSession::new(
+        durable,
+        oplog.clone(),
+        StreamRegistrationInvocation::Local(identity.invocation.idempotency_key),
+        [],
+    )
+    .with_entity_parent_start_index(Some(golem_common::model::OplogIndex::INITIAL));
+    let tasks = WorkerTasks::default();
+    let mut outputs = NativeReconstructionTasks::new(&tasks).unwrap();
+    let mut producers = ProducerOutcomeScope::new(tasks);
+    let mut producers_body = InvocationProducers::default();
+    let producer = producers.register(&mut producers_body);
+    let (_consumer, stream) = accounted_output_stream_pair(
+        1,
+        Arc::new(|| false),
+        None,
+        Box::pin(std::future::pending()),
+        Some(producer.clone()),
+    )
+    .unwrap();
+    super::streams::materialize_response(
+        &streams,
+        ComponentRevision::INITIAL,
+        Ok(super::SerializableToolInvocationResult {
+            result: Some(Box::new(TypedSchemaValue::new(
+                SchemaGraph::anonymous(SchemaType::stream(Some(SchemaType::u8()))),
+                SchemaValue::Stream(stream),
+            ))),
+        }),
+        &outputs.spawner(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(streams.materialized_mappings().len(), 1);
+
+    let engine =
+        Engine::new(&golem_common::wasmtime_config::create_wasmtime_config_without_fs_cache())
+            .unwrap();
+    let mut store = Store::new(&engine, ());
+    let monitor = outputs.monitor();
+    let stop = tokio_util::sync::CancellationToken::new();
+    let _stop = stop.clone().drop_guard();
+    oplog.refuse_adds(test_fence());
+    crate::durable_host::stream_outcome::supervise_schema_outputs(&mut store, monitor, None, stop)
+        .unwrap();
+    let error = store
+        .run_concurrent(async move |_accessor| {
+            let _receipt = producer.publish_item(SchemaValue::U8(73));
+            std::future::pending::<()>().await
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<WorkerExecutorError>(),
+        Some(WorkerExecutorError::OplogFenced { .. })
+    ));
+    assert!(matches!(
+        outputs.monitor().wait_for_failure().now_or_never(),
+        Some(WorkerExecutorError::OplogFenced { .. })
+    ));
+    outputs.abort_and_join().await;
 }

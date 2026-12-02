@@ -9,14 +9,15 @@ mod timed_receive;
 
 use super::*;
 use anyhow::{Context as _, ensure};
+use golem_common::model::InterruptKind;
 use golem_common::model::agent::AgentMode;
 use golem_common::model::oplog::{
     AgentError, OplogEntry, OplogErrorKind, PublicAgentInvocation, PublicDurableFunctionType,
     PublicOplogEntryWithIndex,
 };
-use golem_service_base::error::worker_executor::InterruptKind;
 use golem_worker_executor::services::{HasOplog, HasWebSocketConnectionPool, UsesAllDeps};
 use golem_worker_executor::worker::Worker;
+use golem_worker_executor_test_utils::callers;
 use test_r::test;
 
 use crate::api::interruption::support::{FUEL_BUDGET, Resource, check_accounting};
@@ -24,7 +25,7 @@ use peer::Peer;
 
 macro_rules! pending_case {
     ($name:ident, Storage, $mode:ident) => {
-        pending_case!(#[cfg(target_os = "linux")] #[ignore = "requires the privileged managed XFS test runner"] $name, Storage, $mode);
+        pending_case!(#[ignore = "requires the privileged managed XFS test runner"] $name, Storage, $mode);
     };
     ($(#[$attr:meta])* $name:ident, $resource:ident, $mode:ident) => {
         $(#[$attr])*
@@ -60,23 +61,29 @@ pending_case!(
     Compute,
     Ephemeral
 );
-pending_case!(
-    durable_websocket_receive_managed_xfs_storage_quota,
-    Storage,
-    Durable
-);
-pending_case!(
-    ephemeral_websocket_receive_managed_xfs_storage_quota,
-    Storage,
-    Ephemeral
-);
+#[cfg(target_os = "linux")]
+mod storage {
+    use super::*;
+    use test_r::test;
+
+    pending_case!(
+        durable_websocket_receive_managed_xfs_storage_quota,
+        Storage,
+        Durable
+    );
+    pending_case!(
+        ephemeral_websocket_receive_managed_xfs_storage_quota,
+        Storage,
+        Ephemeral
+    );
+}
 
 const RECEIVE: &str = "golem:websocket/client::receive";
 const CONNECT: &str = "golem:websocket/client::connect";
 
 fn assert_invocation(
     entries: &[PublicOplogEntryWithIndex],
-    key: &IdempotencyKey,
+    key: &golem_common::model::InvocationId,
     finished: usize,
 ) -> anyhow::Result<()> {
     let mut current = false;
@@ -85,7 +92,7 @@ fn assert_invocation(
     for entry in entries {
         match &entry.entry {
             PublicOplogEntry::AgentInvocationStarted(start) => {
-                current = matches!(&start.invocation, PublicAgentInvocation::AgentMethodInvocation(method) if &method.idempotency_key == key);
+                current = matches!(&start.invocation, PublicAgentInvocation::AgentMethodInvocation(method) if &method.invocation_id == key);
                 started += usize::from(current);
             }
             PublicOplogEntry::AgentInvocationFinished(_) if current => terminals += 1,
@@ -134,8 +141,8 @@ fn receive_start(
             }
             PublicOplogEntry::Cancelled(_)
             | PublicOplogEntry::CompletionDiscarded(_)
-            | PublicOplogEntry::Jump(_) => {
-                anyhow::bail!("no invented terminal or replay jump: {entry:?}")
+            | PublicOplogEntry::Revert(_) => {
+                anyhow::bail!("no invented terminal or revert: {entry:?}")
             }
             _ => {}
         }
@@ -184,14 +191,17 @@ async fn pending_receive(
         .store()
         .await?;
     let seed_id = executor
-        .start_agent(&component.id, agent_id!("WebsocketTest", "monthly-ws-seed"))
+        .start_agent(
+            &component.id,
+            agent_key!("WebsocketTest", "monthly-ws-seed"),
+        )
         .await?;
     let seed = executor
-        .production_active_agent(&OwnedAgentId::new(context.default_environment_id, &seed_id))
+        .production_active_agent(&seed_id.clone())
         .await
         .unwrap()
         .primary();
-    wait_for_invocation_pair(&executor, &seed_id, OplogIndex::INITIAL).await?;
+    wait_for_invocation_pair(&executor, &seed_id.agent_id, OplogIndex::INITIAL).await?;
     tokio::time::timeout(Duration::from_secs(10), async {
         while !seed.stop_if_idle().await {
             tokio::task::yield_now().await;
@@ -205,21 +215,21 @@ async fn pending_receive(
     }
     let durable = mode == AgentMode::Durable;
     let name = if durable {
-        agent_id!("WebsocketTest", "monthly-ws-receive")
+        agent_key!("WebsocketTest", "monthly-ws-receive")
     } else {
-        agent_id!("EphemeralWebsocketTest", "monthly-ws-receive")
+        agent_key!("EphemeralWebsocketTest", "monthly-ws-receive")
     };
     let key = IdempotencyKey::fresh();
-    let physical = if durable {
-        name.clone()
-    } else {
-        name.clone()
-            .with_ephemeral_invocation_phantom(&key)
-            .unwrap()
-    };
-    let id = AgentId::from_agent_id(component.id, &physical).unwrap();
+    let id = invocation_agent_id(
+        &executor,
+        component.environment_id,
+        &name,
+        durable,
+        &key,
+        "connect_and_receive_first",
+    );
     let owned = OwnedAgentId::new(context.default_environment_id, &id);
-    let worker = Worker::get_or_create_suspended(
+    let worker = Worker::get_or_create_suspended_with_freshness(
         seed.all(),
         &owned,
         None,
@@ -227,9 +237,21 @@ async fn pending_receive(
         None,
         None,
         &InvocationContextStack::fresh(),
-        Principal::anonymous(),
+        callers::anonymous(),
+        golem_common::model::agent::InvocationFreshnessDisposition::MayExist,
+        invocation_create_intent(
+            &executor,
+            component.id,
+            &name,
+            durable,
+            &key,
+            "connect_and_receive_first",
+        ),
     )
     .await?;
+    let stored_key = executor
+        .external_invocation_key(&id, &key, "connect_and_receive_first")
+        .await?;
     let mut peer = Peer::start().await?;
     let mut invocation = tokio::spawn({
         let executor = executor.clone();
@@ -255,10 +277,10 @@ async fn pending_receive(
         let receive_start = tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 executor.commit_oplog(&id).await?;
-                let entries = executor.get_oplog(&id, OplogIndex::INITIAL).await?;
+                let entries = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
                 if entries.iter().any(|entry| matches!(&entry.entry, PublicOplogEntry::Start(start) if start.function_name == RECEIVE)) {
                     let start = receive_start(&entries, 0)?;
-                    assert_invocation(&entries, &key, 0)?;
+                    assert_invocation(&entries, &stored_key, 0)?;
                     ensure!(count_agent_invocation_pair_since(&entries, OplogIndex::INITIAL) == (2, 1));
                     return Ok::<_, anyhow::Error>(start);
                 }
@@ -338,8 +360,8 @@ async fn pending_receive(
         let released_slot = tokio::time::timeout(Duration::from_secs(5), pool.acquire())
             .await.context("retired socket must release WebSocket slot")??;
         drop(released_slot);
-        let stopped = executor.get_oplog(&id, OplogIndex::INITIAL).await?;
-        assert_invocation(&stopped, &key, 0)?;
+        let stopped = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
+        assert_invocation(&stopped, &stored_key, 0)?;
         ensure!(
             self::receive_start(&stopped, 0)? == receive_start,
             "interruption must leave the original receive Start open"
@@ -402,7 +424,7 @@ async fn pending_receive(
                     .is_err()
             );
         }
-        executor.wait_for_status(&id, if durable { AgentStatus::Suspended } else { AgentStatus::Failed }, Duration::from_secs(10)).await?;
+        executor.wait_for_status(&owned, if durable { AgentStatus::Suspended } else { AgentStatus::Failed }, Duration::from_secs(10)).await?;
         ensure!(count_agent_invocation_pair_since(&stopped, OplogIndex::INITIAL) == (2, 1));
         info!(?resource, ?mode, ?errors, suspends, "WebSocket stop retained one unfinished method with mode-specific lifecycle outcome");
         flush_stopped_usage(&limits, &registry, resource).await?;
@@ -443,22 +465,22 @@ async fn pending_receive(
         registry.set_policy(grant);
         applied_refresh(&limits, &registry, context.account_id).await?.await?;
         if durable {
-            executor.resume(&id, false).await?;
+            executor.resume(&owned, false).await?;
             let second = peer.handshake().await?;
             ensure!(second.number == 2);
             executor.commit_oplog(&id).await?;
-            let repairing = executor.get_oplog(&id, OplogIndex::INITIAL).await?;
+            let repairing = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
             ensure!(self::receive_start(&repairing, 0)? == receive_start);
-            assert_invocation(&repairing, &key, 0)?;
+            assert_invocation(&repairing, &stored_key, 0)?;
             peer.assert_counts(2, 0)?;
             second.send.send("recovered".to_string()).map_err(|_| anyhow::anyhow!("recovery frame gate closed"))?;
             let resumed = tokio::time::timeout(Duration::from_secs(15), &mut invocation)
                 .await.context("retained WebSocket invocation continuation")???;
             ensure!(resumed.into_typed::<String>()? == "recovered");
-            let recovered = executor.get_oplog(&id, OplogIndex::INITIAL).await?;
+            let recovered = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
             ensure!(self::receive_start(&recovered, 1)? == receive_start);
             assert_settled_history(&recovered)?;
-            assert_invocation(&recovered, &key, 1)?;
+            assert_invocation(&recovered, &stored_key, 1)?;
             ensure!(count_agent_invocation_pair_since(&recovered, OplogIndex::INITIAL) == (2, 2));
             let cached = executor.invoke_and_await_agent_with_key(&component, &name, &key, "connect_and_receive_first", data_value!(peer.url.clone())).await?;
             ensure!(cached.into_typed::<String>()? == "recovered");
@@ -478,18 +500,20 @@ async fn pending_receive(
 
             // Reconstruct completed history with an invocation that performs no network work.
             let noop_key = IdempotencyKey::fresh();
+            let stored_noop_key = executor.external_invocation_key(&id, &noop_key, "noop").await?;
             let noop = tokio::time::timeout(Duration::from_secs(15), executor.invoke_and_await_agent_with_key(&component, &name, &noop_key, "noop", data_value!())).await??;
             ensure!(noop.into_typed::<String>()? == "ok");
             peer.assert_counts(2, 1)?;
-            let replayed = executor.get_oplog(&id, OplogIndex::INITIAL).await?;
+            let replayed = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
             ensure!(self::receive_start(&replayed, 1)? == receive_start);
             ensure!(count_agent_invocation_pair_since(&replayed, OplogIndex::INITIAL) == (3, 3));
             assert_settled_history(&replayed)?;
-            assert_invocation(&replayed, &key, 1)?;
-            assert_invocation(&replayed, &noop_key, 1)?;
+            assert_invocation(&replayed, &stored_key, 1)?;
+            assert_invocation(&replayed, &stored_noop_key, 1)?;
 
             // Only a fresh receive may reconnect the reconstructed, persisted handle.
             let fresh_key = IdempotencyKey::fresh();
+            let stored_fresh_key = executor.external_invocation_key(&id, &fresh_key, "receive_next_from_persisted").await?;
             let fresh = executor.invoke_and_await_agent_with_key(&component, &name, &fresh_key, "receive_next_from_persisted", data_value!());
             let response = async {
                 let third = peer.handshake().await?;
@@ -500,23 +524,23 @@ async fn pending_receive(
             let (fresh, ()) = tokio::time::timeout(Duration::from_secs(15), async { tokio::try_join!(fresh, response) }).await??;
             ensure!(fresh.into_typed::<String>()? == "fresh");
             peer.assert_counts(3, 2)?;
-            let history = executor.get_oplog(&id, OplogIndex::INITIAL).await?;
+            let history = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
             ensure!(count_agent_invocation_pair_since(&history, OplogIndex::INITIAL) == (4, 4));
             let receives = starts_named(&history, RECEIVE);
             ensure!(receives.len() == 2 && receives[0] == receive_start);
             ensure!(starts_named(&history, CONNECT) == starts_named(&recovered, CONNECT));
             for start in receives { assert_receive_terminal(&history, start, 1)?; }
             assert_settled_history(&history)?;
-            assert_invocation(&history, &key, 1)?;
-            assert_invocation(&history, &noop_key, 1)?;
-            assert_invocation(&history, &fresh_key, 1)?;
+            assert_invocation(&history, &stored_key, 1)?;
+            assert_invocation(&history, &stored_noop_key, 1)?;
+            assert_invocation(&history, &stored_fresh_key, 1)?;
             info!(?resource, %key, %receive_start, handshakes = 3, frames = 2, "Completed WebSocket history stayed offline; distinct fresh receive completed");
         } else {
             let retry = tokio::time::timeout(Duration::from_secs(10), executor.invoke_and_await_agent_with_key(&component, &name, &key, "connect_and_receive_first", data_value!(peer.url.clone()))).await?;
             ensure!(retry.is_err(), "failed ephemeral invocation cannot recover after capacity returns");
             peer.assert_counts(1, 0)?;
             // An independent durable Worker proves the failed connection released the only slot.
-            let probe_name = agent_id!("WebsocketTest", "monthly-ws-pool-probe");
+            let probe_name = agent_key!("WebsocketTest", "monthly-ws-pool-probe");
             let probe_key = IdempotencyKey::fresh();
             let probe = executor.invoke_and_await_agent_with_key(&component, &probe_name, &probe_key, "connect_and_receive_first", data_value!(peer.url.clone()));
             let response = async {
@@ -527,14 +551,14 @@ async fn pending_receive(
             };
             let (probe, ()) = tokio::time::timeout(Duration::from_secs(15), async { tokio::try_join!(probe, response) }).await??;
             ensure!(probe.into_typed::<String>()? == "probe");
-            let failed = executor.get_oplog(&id, OplogIndex::INITIAL).await?;
+            let failed = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
             ensure!(self::receive_start(&failed, 0)? == receive_start);
-            assert_invocation(&failed, &key, 0)?;
+            assert_invocation(&failed, &stored_key, 0)?;
             ensure!(count_agent_invocation_pair_since(&failed, OplogIndex::INITIAL) == (2, 1));
             ensure!(failed.iter().filter(|entry| matches!(entry.entry, PublicOplogEntry::Error(_))).count() == 1);
             ensure!(!worker.is_loaded().await);
             peer.assert_counts(2, 1)?;
-            executor.wait_for_status(&id, AgentStatus::Failed, Duration::from_secs(10)).await?;
+            executor.wait_for_status(&owned, AgentStatus::Failed, Duration::from_secs(10)).await?;
             info!(?resource, %key, %receive_start, handshakes = 2, frames = 1, "Ephemeral failure stayed terminal after capacity restoration; independent Worker reused WebSocket slot");
         }
         // Keep accepting to detect unintended reconnects after the asserted work has completed.
@@ -545,7 +569,7 @@ async fn pending_receive(
     .await;
     let cleanup = peer.finish().await;
     if result.is_err() {
-        let _ = tokio::time::timeout(Duration::from_secs(10), executor.interrupt(&id)).await;
+        let _ = tokio::time::timeout(Duration::from_secs(10), executor.interrupt(&owned)).await;
         let _ = tokio::time::timeout(
             Duration::from_secs(10),
             worker.join_accepted_stops_for_test(),
@@ -619,7 +643,9 @@ fn assert_settled_history(entries: &[PublicOplogEntryWithIndex]) -> anyhow::Resu
             PublicOplogEntry::Cancelled(_)
             | PublicOplogEntry::Error(_)
             | PublicOplogEntry::CompletionDiscarded(_)
-            | PublicOplogEntry::Jump(_) => anyhow::bail!("unexpected terminal/jump: {entry:?}"),
+            | PublicOplogEntry::Revert(_) => {
+                anyhow::bail!("unexpected terminal or revert: {entry:?}")
+            }
             _ => {}
         }
     }

@@ -13,8 +13,8 @@
 // limitations under the License.
 
 use super::{
-    compile_discovered_tool_middleware_chain, compile_tool_middleware_chains,
-    effective_installations, synthesize_effective_definition,
+    CompiledToolMiddlewareChains, compile_discovered_tool_middleware_chain,
+    compile_tool_middleware_chains, effective_installations, synthesize_effective_definition,
 };
 use crate::model::agent::AgentTypeName;
 use crate::model::agent_secret::CanonicalAgentSecretPath;
@@ -52,11 +52,13 @@ fn tool(name: &str, error: ErrorCase, schema: SchemaGraph) -> Tool {
     Tool {
         version: "1.0.0".to_string(),
         requires_filesystem: false,
+        http_mount: None,
         commands: CommandTree {
             nodes: vec![CommandNode {
                 name: name.to_string(),
                 aliases: Vec::new(),
                 doc: Doc::default(),
+                http: None,
                 globals: Globals::default(),
                 subcommands: Vec::new(),
                 body: Some(CommandBody {
@@ -107,6 +109,7 @@ fn command(name: &str, errors: Vec<ErrorCase>) -> CommandNode {
         name: name.to_string(),
         aliases: Vec::new(),
         doc: Doc::default(),
+        http: None,
         globals: Globals::default(),
         subcommands: Vec::new(),
         body: Some(CommandBody {
@@ -128,6 +131,7 @@ fn simple_tool(name: &str) -> Tool {
     Tool {
         version: "1.0.0".to_string(),
         requires_filesystem: false,
+        http_mount: None,
         commands: CommandTree {
             nodes: vec![command(name, Vec::new())],
         },
@@ -228,6 +232,7 @@ impl CompilerFixture {
                 secret_keys_revealable: Default::default(),
                 filesystem_access: ToolFilesystemAccess::Denied,
                 source,
+                shell: false,
             },
             agent,
             tool_name,
@@ -251,8 +256,111 @@ impl CompilerFixture {
             environment,
             owner,
             &BTreeMap::new(),
+            &BTreeMap::new(),
             mode,
         )
+    }
+}
+
+#[test]
+fn package_tool_alias_applies_only_to_bound_same_package_occurrences() {
+    use crate::model::component::{ComponentId, ComponentPackageMetadata};
+
+    let mut fixture = CompilerFixture::new();
+    let leaf_id = ComponentId::new();
+    let middleware_id = ComponentId::new();
+    let other_middleware_id = ComponentId::new();
+    let external_id = ComponentId::new();
+    let local: ToolName = "local-leaf".parse().unwrap();
+    let package = ComponentPackageMetadata {
+        source: "package.tar".into(),
+        package_digest: "package".into(),
+        layer_digest: "layer".into(),
+        tool_guest_names: BTreeMap::from([(local.clone(), fixture.tool_name.clone())]),
+    };
+    let other_package = ComponentPackageMetadata {
+        package_digest: "other-package".into(),
+        tool_guest_names: BTreeMap::new(),
+        ..package.clone()
+    };
+    let packages = BTreeMap::from([
+        (leaf_id, &package),
+        (middleware_id, &package),
+        (other_middleware_id, &other_package),
+    ]);
+    for (id, wrapper_id, bound_name, presented, effective) in [
+        (
+            leaf_id,
+            middleware_id,
+            "local-leaf",
+            "leaf",
+            Some("local-leaf"),
+        ),
+        (
+            leaf_id,
+            middleware_id,
+            "local-leaf",
+            "custom",
+            Some("custom"),
+        ),
+        (external_id, middleware_id, "leaf", "leaf", Some("leaf")),
+        (external_id, middleware_id, "local-leaf", "leaf", None),
+        (leaf_id, other_middleware_id, "local-leaf", "leaf", None),
+    ] {
+        let mut middleware = registered_middleware(
+            "wrap",
+            ToolMiddlewareScope::Monomorphic(Box::new(MonomorphicToolMiddlewareScope {
+                presented: simple_tool(presented),
+                expected: Some(simple_tool("leaf")),
+            })),
+        );
+        let ToolMiddlewareSource::Component { component_id, .. } = &mut middleware.source;
+        *component_id = wrapper_id;
+        if let ToolSource::Component { component_id, .. } = &mut fixture.tool.source {
+            *component_id = id;
+        }
+        fixture.tool.definition = simple_tool(bound_name);
+        fixture.binding.source = fixture.tool.source.clone();
+        fixture.binding.tool_name = bound_name.parse().unwrap();
+        let inputs = BTreeMap::from([(
+            fixture.binding.tool_name.clone(),
+            ToolBindingInput {
+                middleware: Some(vec![installation("wrap", 1)]),
+                ..Default::default()
+            },
+        )]);
+        let result = compile_tool_middleware_chains(
+            DeploymentRevision::INITIAL,
+            std::slice::from_ref(&fixture.tool),
+            std::slice::from_ref(&fixture.binding),
+            std::slice::from_ref(&middleware),
+            &[],
+            &inputs,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &packages,
+            ToolCompatibilityMode::StructuralSubtype,
+        );
+        if let Some(effective) = effective {
+            assert!(result.errors.is_empty(), "{:?}", result.errors);
+            let chain = &result.chains[0];
+            assert_eq!(chain.effective_definition.name(), Some(effective));
+            let occurrence = &chain.occurrences[0];
+            assert!(occurrence.compatibility.is_some());
+            assert_eq!(
+                occurrence.expected_definition.as_ref().unwrap().name(),
+                Some(bound_name)
+            );
+            assert_eq!(occurrence.middleware, middleware);
+        } else {
+            assert!(result.chains.is_empty());
+            assert!(
+                result
+                    .errors
+                    .iter()
+                    .any(|error| error.message.contains("tool names differ"))
+            );
+        }
     }
 }
 
@@ -396,18 +504,13 @@ fn different_ref_ids_with_equivalent_recursive_schemas_are_accepted() {
     synthesize_effective_definition(&presented, None, &next).unwrap();
 }
 
-#[test]
-fn registry_is_validated_without_bindings() {
-    let invalid = Tool {
-        version: "1.0.0".to_string(),
-        requires_filesystem: false,
-        commands: CommandTree { nodes: Vec::new() },
-        schema: SchemaGraph::empty(),
-    };
+/// Compiles a registry that holds only `definition`, registered by a component, with no
+/// bindings and no middleware.
+fn compile_registry_of(definition: Tool) -> CompiledToolMiddlewareChains {
     let registered = ToolRegistration {
         deployment_revision: DeploymentRevision::INITIAL,
         release_id: None,
-        definition: invalid,
+        definition,
         provision: Default::default(),
         source: ToolSource::Component {
             component_id: Default::default(),
@@ -421,7 +524,7 @@ fn registry_is_validated_without_bindings() {
         metadata_digest: Default::default(),
     };
 
-    let compiled = compile_tool_middleware_chains(
+    compile_tool_middleware_chains(
         DeploymentRevision::INITIAL,
         &[registered],
         &[],
@@ -430,8 +533,22 @@ fn registry_is_validated_without_bindings() {
         &Default::default(),
         &Default::default(),
         &Default::default(),
+        &Default::default(),
         ToolCompatibilityMode::StructuralSubtype,
-    );
+    )
+}
+
+#[test]
+fn registry_is_validated_without_bindings() {
+    let invalid = Tool {
+        version: "1.0.0".to_string(),
+        requires_filesystem: false,
+        http_mount: None,
+        commands: CommandTree { nodes: Vec::new() },
+        schema: SchemaGraph::empty(),
+    };
+
+    let compiled = compile_registry_of(invalid);
 
     assert!(!compiled.errors.is_empty());
     assert!(
@@ -439,6 +556,34 @@ fn registry_is_validated_without_bindings() {
             .errors
             .iter()
             .all(|error| { error.agent_type_name.is_none() && error.tool_name.is_none() })
+    );
+}
+
+#[test]
+fn registered_error_case_with_exit_code_zero_is_reported_with_the_tool_name() {
+    let mut definition = simple_tool("exit-probe");
+    let mut failure = empty_error("failed-with-zero");
+    failure.exit_code = 0;
+    definition
+        .commands
+        .nodes
+        .push(command("fail-zero", vec![failure]));
+    definition.commands.nodes[0].subcommands = vec![CommandIndex(1)];
+
+    let compiled = compile_registry_of(definition);
+
+    let messages = compiled
+        .errors
+        .iter()
+        .map(|error| error.message.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        messages,
+        vec![
+            "invalid registered tool descriptor `exit-probe`: error case \"failed-with-zero\" in \
+             command \"fail-zero\" has exit code 0, which means success; a declared error needs \
+             an exit code from 1 to 255"
+        ]
     );
 }
 
@@ -454,6 +599,7 @@ fn installed_parameters_are_validated_without_compiled_bindings() {
         &[],
         &[registration],
         &[installed],
+        &BTreeMap::new(),
         &BTreeMap::new(),
         &BTreeMap::new(),
         &BTreeMap::new(),
@@ -474,6 +620,7 @@ fn unresolved_unselected_installation_is_not_reported_as_a_parameter_error() {
         &[],
         &[],
         &[installation("missing", 0)],
+        &BTreeMap::new(),
         &BTreeMap::new(),
         &BTreeMap::new(),
         &BTreeMap::new(),
@@ -900,6 +1047,7 @@ fn compiler_rejects_pin_and_leaf_mismatches() {
         &BTreeMap::new(),
         &BTreeMap::new(),
         &BTreeMap::new(),
+        &BTreeMap::new(),
         ToolCompatibilityMode::StructuralSubtype,
     );
     assert!(result.errors[0].message.contains("no registered leaf tool"));
@@ -922,6 +1070,7 @@ fn compiler_rejects_environment_wide_monomorphic_middleware_without_selected_bin
         &[],
         &[monomorphic],
         &[installation("scoped", 1)],
+        &BTreeMap::new(),
         &BTreeMap::new(),
         &BTreeMap::new(),
         &BTreeMap::new(),

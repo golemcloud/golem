@@ -581,8 +581,8 @@ impl GoToolBridgeGenerator {
             ),
             SchemaValue::Datetime { value } => format!(
                 "time.Unix({}, {}).UTC()",
-                value.timestamp(),
-                value.timestamp_subsec_nanos()
+                value.as_nanosecond().div_euclid(1_000_000_000),
+                value.as_nanosecond().rem_euclid(1_000_000_000)
             ),
             SchemaValue::Enum { case } => {
                 let name = self.inner.named(typ)?;
@@ -925,10 +925,12 @@ mod tests {
         let tool = Tool {
             version: "1".to_string(),
             requires_filesystem: false,
+            http_mount: None,
             commands: CommandTree {
                 nodes: vec![CommandNode {
                     name: "presented-search".to_string(),
                     aliases: vec![],
+                    http: None,
                     doc: Doc {
                         summary: String::new(),
                         description: String::new(),

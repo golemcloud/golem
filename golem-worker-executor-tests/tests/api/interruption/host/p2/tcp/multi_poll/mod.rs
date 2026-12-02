@@ -4,11 +4,12 @@ mod peers;
 
 use super::*;
 use anyhow::{Context as _, ensure};
+use golem_common::model::InterruptKind;
 use golem_common::model::agent::AgentMode;
 use golem_common::model::oplog::{AgentError, OplogEntry, PublicOplogEntryWithIndex};
-use golem_service_base::error::worker_executor::InterruptKind;
 use golem_worker_executor::services::{HasOplog, UsesAllDeps};
 use golem_worker_executor::worker::Worker;
+use golem_worker_executor_test_utils::callers;
 use test_r::test;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -18,7 +19,7 @@ use peers::*;
 
 macro_rules! pending_case {
     ($name:ident, Storage, $mode:ident) => {
-        pending_case!(#[cfg(target_os = "linux")] #[ignore = "requires the privileged managed XFS test runner"] $name, Storage, $mode);
+        pending_case!(#[ignore = "requires the privileged managed XFS test runner"] $name, Storage, $mode);
     };
     ($(#[$attr:meta])* $name:ident, $resource:ident, $mode:ident) => {
         $(#[$attr])*
@@ -54,16 +55,22 @@ pending_case!(
     Compute,
     Ephemeral
 );
-pending_case!(
-    durable_p2_multi_poll_managed_xfs_storage_quota,
-    Storage,
-    Durable
-);
-pending_case!(
-    ephemeral_p2_multi_poll_managed_xfs_storage_quota,
-    Storage,
-    Ephemeral
-);
+#[cfg(target_os = "linux")]
+mod storage {
+    use super::*;
+    use test_r::test;
+
+    pending_case!(
+        durable_p2_multi_poll_managed_xfs_storage_quota,
+        Storage,
+        Durable
+    );
+    pending_case!(
+        ephemeral_p2_multi_poll_managed_xfs_storage_quota,
+        Storage,
+        Ephemeral
+    );
+}
 
 async fn pending_multi_poll(
     last_unique_id: &LastUniqueId,
@@ -105,14 +112,17 @@ async fn pending_multi_poll(
         .store()
         .await?;
     let seed_id = executor
-        .start_agent(&component.id, agent_id!("Networking", "p2-multi-poll-seed"))
+        .start_agent(
+            &component.id,
+            agent_key!("Networking", "p2-multi-poll-seed"),
+        )
         .await?;
     let seed = executor
-        .production_active_agent(&OwnedAgentId::new(context.default_environment_id, &seed_id))
+        .production_active_agent(&seed_id.clone())
         .await
         .unwrap()
         .primary();
-    wait_for_invocation_pair(&executor, &seed_id, OplogIndex::INITIAL).await?;
+    wait_for_invocation_pair(&executor, &seed_id.agent_id, OplogIndex::INITIAL).await?;
     tokio::time::timeout(Duration::from_secs(10), async {
         while !seed.stop_if_idle().await {
             tokio::task::yield_now().await;
@@ -126,21 +136,21 @@ async fn pending_multi_poll(
     }
     let durable = mode == AgentMode::Durable;
     let name = if durable {
-        agent_id!("Networking", "monthly-p2-multi-poll")
+        agent_key!("Networking", "monthly-p2-multi-poll")
     } else {
-        agent_id!("EphemeralNetworking", "monthly-p2-multi-poll")
+        agent_key!("EphemeralNetworking", "monthly-p2-multi-poll")
     };
     let key = IdempotencyKey::fresh();
-    let physical = if durable {
-        name.clone()
-    } else {
-        name.clone()
-            .with_ephemeral_invocation_phantom(&key)
-            .unwrap()
-    };
-    let id = AgentId::from_agent_id(component.id, &physical).unwrap();
+    let id = invocation_agent_id(
+        &executor,
+        component.environment_id,
+        &name,
+        durable,
+        &key,
+        "tcp_inputs_poll_p2",
+    );
     let owned = OwnedAgentId::new(context.default_environment_id, &id);
-    let worker = Worker::get_or_create_suspended(
+    let worker = Worker::get_or_create_suspended_with_freshness(
         seed.all(),
         &owned,
         None,
@@ -148,13 +158,25 @@ async fn pending_multi_poll(
         None,
         None,
         &InvocationContextStack::fresh(),
-        Principal::anonymous(),
+        callers::anonymous(),
+        golem_common::model::agent::InvocationFreshnessDisposition::MayExist,
+        invocation_create_intent(
+            &executor,
+            component.id,
+            &name,
+            durable,
+            &key,
+            "tcp_inputs_poll_p2",
+        ),
     )
     .await?;
+    let stored_key = executor
+        .external_invocation_key(&id, &key, "tcp_inputs_poll_p2")
+        .await?;
     let listeners = listeners().await?;
     let first_port = listeners[0].local_addr()?.port();
     let second_port = listeners[1].local_addr()?.port();
-    let mut cleanup = vec![(id.clone(), worker.clone())];
+    let mut cleanup = vec![(owned.clone(), worker.clone())];
     let mut invocation = tokio::spawn({
         let executor = executor.clone();
         let component = component.clone();
@@ -175,11 +197,11 @@ async fn pending_multi_poll(
     let result = async {
         let mut effects = PeerEffects::default();
         let mut peers = accept_pair(&listeners, &mut effects).await?;
-        wait_for_input_poll(&executor, &id, &key, 2).await?;
+        wait_for_input_poll(&executor, &id, &stored_key, 2).await?;
         executor.commit_oplog(&id).await?;
-        let entries = executor.get_oplog(&id, OplogIndex::INITIAL).await?;
-        let poll_start = input_poll(&entries, &key, 2, None)?;
-        assert_invocation(&entries, &key, 0)?;
+        let entries = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
+        let poll_start = input_poll(&entries, &stored_key, 2, None)?;
+        assert_invocation(&entries, &stored_key, 0)?;
         ensure!(count_agent_invocation_pair_since(&entries, OplogIndex::INITIAL) == (2, 1));
         let initial = worker
             .owner_runtime_resources()
@@ -254,9 +276,9 @@ async fn pending_multi_poll(
         if resource == Resource::Storage {
             assert_storage_deleted(&owned)?;
         }
-        let stopped = executor.get_oplog(&id, OplogIndex::INITIAL).await?;
-        ensure!(input_poll(&stopped, &key, 2, None)? == poll_start);
-        assert_invocation(&stopped, &key, 0)?;
+        let stopped = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
+        ensure!(input_poll(&stopped, &stored_key, 2, None)? == poll_start);
+        assert_invocation(&stopped, &stored_key, 0)?;
         let entries = worker
             .oplog()
             .read_exact(
@@ -346,34 +368,45 @@ async fn pending_multi_poll(
             .await?
             .await?;
         if durable {
-            executor.resume(&id, false).await?;
+            executor.resume(&owned, false).await?;
+            // The repaired poll finds both lost inputs ready, the read reports the loss, and
+            // the fixture reconnects both.
             let mut resumed_peers = accept_pair(&listeners, &mut effects).await?;
-            executor.commit_oplog(&id).await?;
+            // The multi-poll of the new connections follows their connects.
+            let reconnected = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    executor.commit_oplog(&id).await?;
+                    let entries = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
+                    if poll_starts(&entries).len() == 6 {
+                        return Ok::<_, anyhow::Error>(entries);
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .context("multi-poll of the reconnected inputs")??;
             ensure!(
-                input_poll(
-                    &executor.get_oplog(&id, OplogIndex::INITIAL).await?,
-                    &key,
-                    2,
-                    None
-                )? == poll_start
+                input_poll(&reconnected, &stored_key, 2, Some(&[0, 1]))? == poll_start,
+                "the repaired poll of the lost inputs is ready at once"
             );
             release_second(&mut resumed_peers, &mut effects).await?;
             let resumed = tokio::time::timeout(Duration::from_secs(10), &mut invocation)
                 .await
                 .context("retained multi-poll continuation")???
-                .into_typed::<Result<Vec<u32>, String>>()?;
+                .into_typed::<Result<(u32, Vec<u32>), String>>()?;
             ensure!(
-                resumed == Ok(vec![1]),
-                "only peer B was made ready: {resumed:?}"
+                resumed == Ok((1, vec![1])),
+                "only peer B was made ready after the reconnect: {resumed:?}"
             );
             closed_pair(&mut resumed_peers, &mut effects).await?;
             ensure!(
                 effects.accepts == [2, 2] && effects.closed == [2, 2] && effects.sent == [0, 1]
             );
-            let recovered = executor.get_oplog(&id, OplogIndex::INITIAL).await?;
-            ensure!(input_poll(&recovered, &key, 2, Some(&[1]))? == poll_start);
-            ensure!(poll_starts(&recovered) == poll_starts(&stopped));
-            assert_invocation(&recovered, &key, 1)?;
+            let recovered = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
+            ensure!(input_poll(&recovered, &stored_key, 2, Some(&[0, 1]))? == poll_start);
+            let polls = poll_starts(&recovered);
+            ensure!(polls.len() == 6 && polls[..3] == poll_starts(&stopped)[..]);
+            assert_invocation(&recovered, &stored_key, 1)?;
             settled_history(&recovered)?;
             ensure!(count_agent_invocation_pair_since(&recovered, OplogIndex::INITIAL) == (2, 2));
             let cached = executor
@@ -385,19 +418,22 @@ async fn pending_multi_poll(
                     data_value!(first_port, second_port),
                 )
                 .await?
-                .into_typed::<Result<Vec<u32>, String>>()?;
-            ensure!(cached == Ok(vec![1]));
+                .into_typed::<Result<(u32, Vec<u32>), String>>()?;
+            ensure!(cached == Ok((1, vec![1])));
             no_connections(&listeners).await?;
             ensure!(
-                poll_starts(&executor.get_oplog(&id, OplogIndex::INITIAL).await?)
+                poll_starts(&executor.get_oplog(&owned, OplogIndex::INITIAL).await?)
                     == poll_starts(&recovered)
             );
             assert_invocation(
-                &executor.get_oplog(&id, OplogIndex::INITIAL).await?,
-                &key,
+                &executor.get_oplog(&owned, OplogIndex::INITIAL).await?,
+                &stored_key,
                 1,
             )?;
             let fresh_key = IdempotencyKey::fresh();
+            let stored_fresh_key = executor
+                .external_invocation_key(&id, &fresh_key, "tcp_inputs_poll_p2")
+                .await?;
             let fresh = executor.invoke_and_await_agent_with_key(
                 &component,
                 &name,
@@ -415,15 +451,15 @@ async fn pending_multi_poll(
                 tokio::try_join!(fresh, fresh_peers)
             })
             .await??;
-            ensure!(fresh.into_typed::<Result<Vec<u32>, String>>()? == Ok(vec![1]));
+            ensure!(fresh.into_typed::<Result<(u32, Vec<u32>), String>>()? == Ok((0, vec![1])));
             ensure!(
                 effects.accepts == [3, 3] && effects.closed == [3, 3] && effects.sent == [0, 2]
             );
-            let history = executor.get_oplog(&id, OplogIndex::INITIAL).await?;
-            ensure!(input_poll(&history, &key, 2, Some(&[1]))? == poll_start);
-            input_poll(&history, &fresh_key, 2, Some(&[1]))?;
-            assert_invocation(&history, &key, 1)?;
-            assert_invocation(&history, &fresh_key, 1)?;
+            let history = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
+            ensure!(input_poll(&history, &stored_key, 2, Some(&[0, 1]))? == poll_start);
+            input_poll(&history, &stored_fresh_key, 2, Some(&[1]))?;
+            assert_invocation(&history, &stored_key, 1)?;
+            assert_invocation(&history, &stored_fresh_key, 1)?;
             ensure!(count_agent_invocation_pair_since(&history, OplogIndex::INITIAL) == (3, 3));
             settled_history(&history)?;
         } else {
@@ -440,9 +476,9 @@ async fn pending_multi_poll(
                     .is_err()
             );
             ensure!(!worker.is_loaded().await);
-            let unchanged = executor.get_oplog(&id, OplogIndex::INITIAL).await?;
-            ensure!(input_poll(&unchanged, &key, 2, None)? == poll_start);
-            assert_invocation(&unchanged, &key, 0)?;
+            let unchanged = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
+            ensure!(input_poll(&unchanged, &stored_key, 2, None)? == poll_start);
+            assert_invocation(&unchanged, &stored_key, 0)?;
             // Public tracing attributes are rendered from maps in arbitrary order.
             let raw_after = worker
                 .oplog()
@@ -460,24 +496,40 @@ async fn pending_multi_poll(
             );
             no_connections(&listeners).await?;
             let fresh_key = IdempotencyKey::fresh();
-            let fresh_physical = name
-                .clone()
-                .with_ephemeral_invocation_phantom(&fresh_key)
-                .unwrap();
-            let fresh_id = AgentId::from_agent_id(component.id, &fresh_physical).unwrap();
+            let fresh_id = invocation_agent_id(
+                &executor,
+                component.environment_id,
+                &name,
+                false,
+                &fresh_key,
+                "tcp_inputs_poll_p2",
+            );
+            let fresh_owned = OwnedAgentId::new(context.default_environment_id, &fresh_id);
             ensure!(fresh_id != id);
-            let fresh_worker = Worker::get_or_create_suspended(
+            let fresh_worker = Worker::get_or_create_suspended_with_freshness(
                 seed.all(),
-                &OwnedAgentId::new(context.default_environment_id, &fresh_id),
+                &fresh_owned,
                 None,
                 vec![],
                 None,
                 None,
                 &InvocationContextStack::fresh(),
-                Principal::anonymous(),
+                callers::anonymous(),
+                golem_common::model::agent::InvocationFreshnessDisposition::MayExist,
+                invocation_create_intent(
+                    &executor,
+                    component.id,
+                    &name,
+                    false,
+                    &fresh_key,
+                    "tcp_inputs_poll_p2",
+                ),
             )
             .await?;
-            cleanup.push((fresh_id.clone(), fresh_worker.clone()));
+            cleanup.push((fresh_owned.clone(), fresh_worker.clone()));
+            let stored_fresh_key = executor
+                .external_invocation_key(&fresh_id, &fresh_key, "tcp_inputs_poll_p2")
+                .await?;
             let fresh = executor.invoke_and_await_agent_with_key(
                 &component,
                 &name,
@@ -495,10 +547,12 @@ async fn pending_multi_poll(
                 tokio::try_join!(fresh, fresh_peers)
             })
             .await??;
-            ensure!(fresh.into_typed::<Result<Vec<u32>, String>>()? == Ok(vec![1]));
-            let history = executor.get_oplog(&fresh_id, OplogIndex::INITIAL).await?;
-            input_poll(&history, &fresh_key, 2, Some(&[1]))?;
-            assert_invocation(&history, &fresh_key, 1)?;
+            ensure!(fresh.into_typed::<Result<(u32, Vec<u32>), String>>()? == Ok((0, vec![1])));
+            let history = executor
+                .get_oplog(&fresh_owned, OplogIndex::INITIAL)
+                .await?;
+            input_poll(&history, &stored_fresh_key, 2, Some(&[1]))?;
+            assert_invocation(&history, &stored_fresh_key, 1)?;
             settled_history(&history)?;
             ensure!(
                 effects.accepts == [2, 2] && effects.closed == [2, 2] && effects.sent == [0, 1]

@@ -72,9 +72,12 @@ use grants::parse_grants;
 use grants::parse_pattern_grant;
 use grants::permission_error_from_algebra;
 use grants::permission_error_from_parse;
+use grants::wallet_permission_error_from_algebra;
 use handles::handle_card_id;
 use handles::permission_card_scope_card;
+use handles::permission_card_scope_lineage_of_child;
 use handles::permission_card_snapshot;
+use handles::refuse_cut_off_scope_card;
 pub(crate) use handles::resolve_invocation_scope_card;
 use handles::resolve_permission_card;
 use handles::resolve_permission_card_handle;
@@ -104,11 +107,10 @@ use crate::services::card::{CardRevokeResult, CardState, RuntimeCardCreation};
 use crate::services::oplog::{CommitLevel, OplogOps};
 use crate::workerctx::WorkerCtx;
 use anyhow::anyhow;
-use chrono::{DateTime, TimeDelta, Utc};
+
 use desert_rust::{BinaryCodec, BinaryDeserializer, BinarySerializer};
 use golem_common::base_model::oplog::QueuedCardEventTransfer;
 use golem_common::model::account::AccountEmail;
-use golem_common::model::agent::ParsedAgentId;
 use golem_common::model::card::owner::AccountOwnerPattern;
 use golem_common::model::card::recipient::{RecipientOwnerContext, RecipientPattern};
 use golem_common::model::card::{
@@ -143,8 +145,8 @@ use golem_common::model::oplog::{
     HostResponsePermissionWallet, HostResponsePermissionWalletVersion, OplogEntry, OplogIndex,
     QueuedCardEvent,
 };
-use golem_common::model::{AgentId, IdempotencyKey, OwnedAgentId, PendingCardEventRef, Timestamp};
-use golem_common::serialization::{deserialize, serialize};
+use golem_common::model::{AgentId, OwnedAgentId, PendingCardEventRef, Timestamp};
+use golem_common::serialization::serialize;
 use golem_schema::schema::schema_value::PermissionCardValuePayload;
 use golem_schema::schema::wit::wire::{HostPermissionCard, HostPermissionCardWithStore};
 use golem_schema::schema::wit::{PermissionCardHandleRep, PermissionCardResolver};
@@ -164,7 +166,10 @@ enum PermissionCardEntry {
         /// The invocation that minted the card, or `None` once its scope ended. A retired entry
         /// stays in the table until the guest drops its handle, so the handle never names another
         /// entry, but it can no longer be attached or used as a parent.
-        invocation_key: Option<IdempotencyKey>,
+        invocation_key: Option<golem_common::model::InvocationId>,
+        /// The scope cards that the card was derived from, directly or through other scope
+        /// cards of the invocation.
+        lineage: BTreeSet<CardId>,
     },
 }
 
@@ -197,7 +202,7 @@ struct DerivedGrantSets<P = PolymorphicPermissionPattern> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ScopeDerivationParent {
     root_card_ids: Vec<CardId>,
-    expires_at: Option<DateTime<Utc>>,
+    expires_at: Option<jiff::Timestamp>,
     delegation: DelegationCard,
 }
 
@@ -215,14 +220,14 @@ enum DecidedScopeParent {
 
 async fn durable_now<Ctx: WorkerCtx>(
     ctx: &mut DurableWorkerCtx<Ctx>,
-) -> anyhow::Result<DateTime<Utc>> {
+) -> anyhow::Result<jiff::Timestamp> {
     let now =
         <DurableWorkerCtx<Ctx> as wasmtime_wasi::p2::bindings::clocks::wall_clock::Host>::now(ctx)
             .await?;
     let seconds = i64::try_from(now.seconds)
         .map_err(|_| anyhow!("durable wall-clock timestamp is out of range"))?;
-    DateTime::from_timestamp(seconds, now.nanoseconds)
-        .ok_or_else(|| anyhow!("durable wall-clock timestamp is invalid"))
+    jiff::Timestamp::new(seconds, (now.nanoseconds) as i32)
+        .map_err(|_| anyhow!("durable wall-clock timestamp is invalid"))
 }
 
 #[derive(Clone, Copy)]
@@ -238,7 +243,7 @@ fn ensure_card_permission<Ctx: WorkerCtx>(
     resource: CardResourcePattern,
 ) -> Result<(), permissions_types::PermissionError> {
     ensure_card_permission_in_surface(
-        &ctx.state.agent_effective_surface,
+        ctx.state.authority().effective_surface(),
         &ctx.state.created_by_email,
         verb,
         resource,

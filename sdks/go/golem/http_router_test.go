@@ -16,6 +16,7 @@ package golem
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"github.com/golemcloud/golem/sdks/go/golem/internal/engine"
 	"io"
@@ -86,11 +87,9 @@ func TestARouterPublishesTheRouterKind(t *testing.T) {
 		t.Fatalf("handler endpoint = %+v", handle.HttpEndpoint)
 	}
 	params := handle.InputSchema.Parameters()
-	// The host accepts exactly one user-supplied parameter, request; the
-	// principal rides beside it, filled by the host.
-	if len(params) != 2 || params[0].Name != "request" || params[0].Source.Tag() != common.FieldSourceUserSupplied ||
-		params[1].Name != "principal" || params[1].Source.Tag() != common.FieldSourceAutoInjected {
-		t.Fatalf("the handler takes request plus the host-filled principal, got %+v", params)
+	// The host accepts exactly one user-supplied parameter, request.
+	if len(params) != 1 || params[0].Name != "request" || params[0].Source.Tag() != common.FieldSourceUserSupplied {
+		t.Fatalf("the handler takes only request, got %+v", params)
 	}
 	if provider := methods[routerOpenAPIMethod]; len(provider.HttpEndpoint) != 0 || len(provider.InputSchema.Parameters()) != 0 {
 		t.Fatalf("the OpenAPI provider takes nothing and has no route: %+v", provider)
@@ -198,7 +197,11 @@ func request(method, path string, query Option[string], headers []HTTPHeader, ch
 func bodyOf(t *testing.T, resp HTTPResponse) string {
 	t.Helper()
 	var b strings.Builder
-	for _, c := range resp.Body.Collect() {
+	chunks, err := resp.Body.Collect()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range chunks {
 		b.Write(c)
 	}
 	return b.String()
@@ -295,20 +298,23 @@ func TestAPanicBeforeTheHeadFailsTheRequest(t *testing.T) {
 	serveHTTP(context.Background(), h, request("GET", "/p", None[string](), nil))
 }
 
-// A stream has no failure end state, so a panic once the head is out can only
-// end the body where the handler stopped.
+// A handler panic after sending the head follows the partial body as a failure.
 func TestAPanicAfterTheHeadFailsTheRequest(t *testing.T) {
-	failed := observeFailedProduction(t)
 	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, "partial")
 		panic("boom")
 	})
 	resp := serveHTTP(context.Background(), h, request("GET", "/p", None[string](), nil))
-	if chunk, ok := resp.Body.Next(); !ok || string(chunk) != "partial" {
-		t.Fatalf("first chunk %q, %v", chunk, ok)
+	if chunk, err := resp.Body.Next(); err != nil || string(chunk) != "partial" {
+		t.Fatalf("first chunk %q, %v", chunk, err)
 	}
-	if err := <-failed; !strings.Contains(err.Error(), "panicked after sending the response head: boom") {
-		t.Fatalf("the production failed with %v", err)
+	_, err := resp.Body.Next()
+	var failure *StreamError
+	if !errors.As(err, &failure) || failure.Kind != StreamFailed {
+		t.Fatalf("outcome: %v", err)
+	}
+	if message, err := DecodeTypedValue[string](failure.Value); err != nil || !strings.Contains(message, "panicked after sending the response head: boom") {
+		t.Fatalf("producer error %q: %v", message, err)
 	}
 }
 

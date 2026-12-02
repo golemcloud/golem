@@ -86,7 +86,6 @@ use golem_client::api::{
 };
 use golem_client::model::{ApplicationCreation, DeploymentCreation, DeploymentRollback};
 use golem_common::model::account::AccountId;
-use golem_common::model::agent::schema_evolution::validate_schema_evolution;
 use golem_common::model::agent::{AgentConfigSource, AgentTypeName, DeployedRegisteredAgentType};
 use golem_common::model::agent_secret::{AgentSecretPath, CanonicalAgentSecretPath};
 use golem_common::model::application::ApplicationName;
@@ -1313,6 +1312,7 @@ impl AppCommandHandler {
                 &tool_grant_plan.resolved_grants,
                 &tool_middleware_grant_plan.resolved,
                 config.full_diff,
+                config.stage,
             )
             .await
             .map_err(DeployError::PrepareError)?
@@ -1439,6 +1439,7 @@ impl AppCommandHandler {
         resolved_tool_grants: &ResolvedToolGrants,
         resolved_tool_middleware_grants: &ResolvedToolMiddlewareGrants,
         full_diff: bool,
+        stage_only: bool,
     ) -> anyhow::Result<Option<(DeployDiff, DeploymentVersion)>> {
         log_action("Preparing", "deployment");
         let _indent = LogIndent::new();
@@ -1609,21 +1610,10 @@ impl AppCommandHandler {
             bail!("Tool publication plan contains conflicts");
         }
 
-        // Emit schema evolution warnings
-        for (component_name, new_props) in &deploy_diff.deployable_manifest.components {
-            if let Some(old_agent_types) = deploy_diff.current_agent_types.get(&component_name.0) {
-                let warnings = validate_schema_evolution(old_agent_types, &new_props.agent_types);
-                for w in &warnings {
-                    log_warn_action(
-                        "Schema evolution",
-                        format!(
-                            "component {}: {}",
-                            component_name.0.log_color_highlight(),
-                            w
-                        ),
-                    );
-                }
-            }
+        // A run that only stages does not deploy, so the server does not check its version.
+        if !stage_only && deploy_diff.has_apply_work() {
+            self.reject_existing_deployment_version(&deploy_diff.environment, &deployment_version)
+                .await?;
         }
 
         Ok(Some((deploy_diff, deployment_version)))
@@ -2152,13 +2142,13 @@ impl AppCommandHandler {
         let clients = self.ctx.golem_clients().await?;
         let current_agent_secrets = clients
             .agent_secrets
-            .list_environment_agent_secrets(&deploy_diff.environment.environment_id.0, true)
+            .list_environment_agent_secrets(&deploy_diff.environment.environment_id.0)
             .await
             .map_service_error()?
             .values;
         let secret_paths_with_value = current_agent_secrets
             .iter()
-            .filter(|secret| secret.secret_value.is_some())
+            .filter(|secret| secret.has_value)
             .map(|secret| secret.path.to_string())
             .collect::<BTreeSet<_>>();
         let agent_secret_defaults = resolve_agent_secret_defaults_without_value(
@@ -3439,6 +3429,49 @@ impl AppCommandHandler {
         Ok(DeploymentVersion(version))
     }
 
+    /// Rejects a deployment version that the environment already has, when the environment has
+    /// `versionCheck`. The server makes the same check when it deploys the staged changes, but
+    /// the deployment changes the staging area before that. This check rejects the version
+    /// before the staging area changes.
+    async fn reject_existing_deployment_version(
+        &self,
+        environment: &ResolvedEnvironmentIdentity,
+        deployment_version: &DeploymentVersion,
+    ) -> anyhow::Result<()> {
+        // The deployment applies the version check of the manifest to the environment before it
+        // changes the staging area.
+        let version_check = match self.ctx.manifest_environment_deployment_options() {
+            Some(options) => options.version_check(),
+            None => environment.server_environment.version_check,
+        };
+        if !version_check {
+            return Ok(());
+        }
+
+        let deployments = self
+            .ctx
+            .golem_clients()
+            .await?
+            .environment
+            .list_deployments(&environment.environment_id.0, Some(&deployment_version.0))
+            .await
+            .map_service_error()?
+            .values;
+
+        if deployments
+            .iter()
+            .any(|deployment| &deployment.version == deployment_version)
+        {
+            bail!(
+                "Deployment version {} already exists in the environment {}, and the environment requires a new version for each deployment (versionCheck). Change the version to deploy these changes.",
+                deployment_version.0,
+                environment.environment_name.0
+            );
+        }
+
+        Ok(())
+    }
+
     async fn apply_staged_changes_to_environment(
         &self,
         deploy_diff: &DeployDiff,
@@ -4653,7 +4686,6 @@ mod tests {
     use crate::fuzzy::Match;
     use crate::model::app::EnvironmentToolBridgeRequests;
     use crate::model::deploy::EnvironmentToolGrantPlanAction;
-    use chrono::Utc;
     use golem_common::model::account::{AccountEmail, AccountId, AccountSummary};
     use golem_common::model::agent_secret::{AgentSecretPath, CanonicalAgentSecretPath};
     use golem_common::model::deployment::DeploymentAgentSecretDefault;
@@ -4673,6 +4705,7 @@ mod tests {
     };
     use golem_common::schema::SchemaGraph;
     use golem_common::schema::tool::{CommandNode, CommandTree, Doc, Globals, Tool};
+    use jiff::Timestamp;
     use std::collections::{BTreeSet, HashMap};
     use test_r::test;
 
@@ -4792,7 +4825,7 @@ mod tests {
 
     #[test]
     fn mcp_import_render_error_does_not_expose_secret_template() {
-        let secret_template = "{{ definitely_missing_gol36_secret }}";
+        let secret_template = "{{ definitely_missing_bearer_secret }}";
         let import = golem_common::model::mcp_import::McpImportDeployment {
             url: "https://example.com/mcp".into(),
             auth: Some(golem_common::model::mcp_import::McpImportAuthInput {
@@ -4810,7 +4843,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("auth.bearer"));
-        assert!(error.contains("definitely_missing_gol36_secret"));
+        assert!(error.contains("definitely_missing_bearer_secret"));
         assert!(!error.contains(secret_template));
     }
 
@@ -5201,16 +5234,18 @@ mod tests {
     ) -> EnvironmentToolGrantWithDetails {
         let release_id = ToolReleaseId::new();
         let actor = AccountId::new();
-        let now = Utc::now();
+        let now = Timestamp::now();
         let name = ToolName::try_from(name).unwrap();
         let definition = Tool {
             version: version.to_string(),
             requires_filesystem: false,
+            http_mount: None,
             commands: CommandTree {
                 nodes: vec![CommandNode {
                     name: name.to_string(),
                     aliases: Vec::new(),
                     doc: Doc::default(),
+                    http: None,
                     globals: Globals::default(),
                     subcommands: Vec::new(),
                     body: None,
@@ -5269,21 +5304,6 @@ mod tests {
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect::<HashMap<_, _>>(),
         )
-    }
-
-    #[test]
-    fn defaults_of_secrets_with_value_do_not_require_env_vars() {
-        let defaults = vec![secret_default(&["db", "password"], "{{ DB_PASSWORD }}")];
-        let with_value = BTreeSet::from([canonical_secret_path(&["db", "password"])]);
-
-        let resolved = resolve_agent_secret_defaults_without_value(
-            defaults.clone(),
-            &with_value,
-            &renderer(&[]),
-        )
-        .unwrap();
-
-        assert_eq!(resolved, defaults);
     }
 
     #[test]

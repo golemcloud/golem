@@ -19,12 +19,12 @@ use super::{
     OwnerPhase, OwnerToolOperation, OwnerToolOperationContext, OwnerToolOperations,
     OwnerToolOperationsState, ProvisionalOwnerToolOperation, RegisteredOperation,
     ToolLiveAdmissionState, ToolOperationMetadata, ToolOperationSetMetadata, ToolOperationWinner,
-    WorkerExecutorError, drain_lane_ownerships, watch,
+    WorkerExecutorError, watch,
 };
 
 impl OwnerToolOperations {
     /// Store tasks settle terminal selections. Keep driving them even if a different abandoned
-    /// task returns an error, without dropping the in-progress owner election or lane drain.
+    /// task returns an error, without dropping the in-progress owner election.
     pub async fn fence_for_jump<T: Send + 'static>(
         self: &Arc<Self>,
         store: &mut wasmtime::StoreContextMut<'_, T>,
@@ -36,7 +36,7 @@ impl OwnerToolOperations {
             operations
                 .select_owner_failure(OwnerFailureWinner::Lifecycle(InterruptKind::Jump))
                 .await;
-            operations.drain_owner_failure_lanes().await;
+            operations.remove_owner_failure_operations();
         }
         .boxed()
         .shared();
@@ -264,21 +264,13 @@ impl OwnerToolOperations {
         }
     }
 
-    pub(crate) async fn drain_owner_failure_lanes(&self) {
-        let lanes = {
+    /// Removes the operations that the selected owner failure fenced and that no handle keeps.
+    pub(crate) fn remove_owner_failure_operations(&self) {
+        let _removed = {
             let mut state = self.state.lock().unwrap();
             if state.phase.is_open() {
                 return;
             }
-            state
-                .operations
-                .values_mut()
-                .map(|operation| operation.state.take_lane_for_drain())
-                .collect()
-        };
-        drain_lane_ownerships(lanes).await;
-        let _removed = {
-            let mut state = self.state.lock().unwrap();
             let previous_count = state.operations.len();
             state.operations.retain(|_, operation| {
                 !matches!(
@@ -392,7 +384,7 @@ impl OwnerToolOperations {
             .operations
             .iter()
             .map(|(operation_id, operation)| {
-                let (admission, lane, winner) = operation.state.metadata();
+                let (admission, winner) = operation.state.metadata();
                 ToolOperationMetadata {
                     operation_id: *operation_id,
                     start_index: operation
@@ -402,7 +394,6 @@ impl OwnerToolOperations {
                     call_mode: operation.context.call_mode,
                     filesystem: operation.context.activation.filesystem(),
                     admission,
-                    lane,
                     winner,
                     attachment_count: usize::from(operation.stdin.is_some())
                         + usize::from(operation.stdout.is_some())

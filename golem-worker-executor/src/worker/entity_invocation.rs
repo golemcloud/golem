@@ -16,9 +16,10 @@ use super::entity_slot::EntitySlot;
 use super::entity_slot::EntitySlotRegistration;
 use super::instance::{ClosureEntityInvocationBody, EntityInvocationBody, InstanceHost};
 use super::owner_lane::{
-    EntityCallMode, OwnerInvocationId, OwnerInvocationPermit, OwnerInvocationTicket, OwnerLane,
-    OwnerLaneError, OwnerLaneWait,
+    EntityCallMode, OwnerInvocationId, OwnerInvocationRegistration, OwnerLane, OwnerLaneAwait,
+    OwnerLaneError,
 };
+use crate::durable_host::durability::DurabilityHost;
 use crate::workerctx::WorkerCtx;
 use golem_common::model::entity::{EntityInvocationScope, InvocationExecutionMode};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
@@ -32,16 +33,30 @@ use wasmtime::component::Instance;
 
 /// Once a guest result is observed, local abort must not discard its settlement or cleanup.
 #[derive(Clone, Default)]
-pub(crate) struct EntityBodyFinalization(Arc<std::sync::atomic::AtomicBool>);
+pub(crate) struct EntityBodyFinalization {
+    begun: Arc<std::sync::atomic::AtomicBool>,
+    guest_returned: Arc<std::sync::atomic::AtomicBool>,
+}
 
 impl EntityBodyFinalization {
     pub(crate) fn begin(&self) {
-        self.0.store(true, std::sync::atomic::Ordering::Release);
+        self.begun.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn begin_guest_return(&self) {
+        self.guest_returned
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.begin();
+    }
+
+    pub(crate) fn guest_returned(&self) -> bool {
+        self.guest_returned
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub(crate) async fn abortable(&self, abort: &tokio_util::sync::CancellationToken) {
         abort.cancelled().await;
-        if self.0.load(std::sync::atomic::Ordering::Acquire) {
+        if self.begun.load(std::sync::atomic::Ordering::Acquire) {
             std::future::pending::<()>().await;
         }
     }
@@ -136,8 +151,8 @@ pub(crate) struct EntityInvocationCompletion<R> {
 
 pub(crate) struct EntityInvocationResources {
     retained: Option<RetainedEntityControl>,
-    permit: Option<OwnerInvocationPermit>,
-    lane_wait: Option<OwnerLaneWait>,
+    graph_registration: Option<OwnerInvocationRegistration>,
+    lane_await: Option<OwnerLaneAwait>,
 }
 
 enum RetainedEntityCommand {
@@ -153,7 +168,7 @@ struct RetainedEntityControl {
     disposal: tokio_util::sync::CancellationToken,
     task: Option<JoinHandle<Option<()>>>,
     suspension: Arc<super::suspension::OwnerSuspension>,
-    deferred_permit: Arc<std::sync::Mutex<Option<OwnerInvocationPermit>>>,
+    deferred_registration: Arc<std::sync::Mutex<Option<OwnerInvocationRegistration>>>,
 }
 
 impl Drop for RetainedEntityControl {
@@ -167,7 +182,7 @@ impl Drop for RetainedEntityControl {
 struct RetainedEntityOwner {
     hosted: Option<Box<dyn RetainedEntityStore>>,
     _registration: EntitySlotRegistration,
-    _deferred_permit: Arc<std::sync::Mutex<Option<OwnerInvocationPermit>>>,
+    deferred_registration: Arc<std::sync::Mutex<Option<OwnerInvocationRegistration>>>,
 }
 
 impl RetainedEntityControl {
@@ -179,11 +194,11 @@ impl RetainedEntityControl {
     ) -> Self {
         let cancellation = registration.cancellation();
         let filesystem = hosted.filesystem_invocation();
-        let deferred_permit = Arc::new(std::sync::Mutex::new(None));
+        let deferred_registration = Arc::new(std::sync::Mutex::new(None));
         let owner = RetainedEntityOwner {
             hosted: Some(hosted),
             _registration: registration,
-            _deferred_permit: deferred_permit.clone(),
+            deferred_registration: deferred_registration.clone(),
         };
         let disposal = tokio_util::sync::CancellationToken::new();
         let dispose = disposal.clone();
@@ -225,7 +240,7 @@ impl RetainedEntityControl {
             if let Some(filesystem) = filesystem {
                 filesystem.close_and_drain().await;
             }
-            owner._deferred_permit.lock().unwrap().take();
+            owner.deferred_registration.lock().unwrap().take();
             drop(owner);
         });
         Self {
@@ -233,7 +248,7 @@ impl RetainedEntityControl {
             disposal,
             task: Some(task),
             suspension,
-            deferred_permit,
+            deferred_registration,
         }
     }
 
@@ -309,7 +324,7 @@ pub(crate) async fn await_component_entity_body<R>(
                     None => std::future::pending().await,
                 }
             } => (Err(WorkerExecutorError::Interrupted {
-                kind: golem_service_base::error::worker_executor::InterruptKind::Interrupt(
+                kind: golem_common::model::InterruptKind::Interrupt(
                     golem_common::model::Timestamp::now_utc(),
                 ),
             }), None),
@@ -391,12 +406,17 @@ where
                             .invoke_scoped_registered_retained(scope, registration, self.body)
                             .await;
                         body_finalization.begin();
-                        if matches!(&result, Ok(EntityBodyOutcome::Cancelled))
+                        if body_finalization.guest_returned()
+                            || matches!(&result, Ok(EntityBodyOutcome::Cancelled))
                             || matches!(&result, Ok(EntityBodyOutcome::Completed(response)) if is_trapped_tool_response(response)) {
+                            let trapped = matches!(&result, Ok(EntityBodyOutcome::Cancelled))
+                                || matches!(&result, Ok(EntityBodyOutcome::Completed(response)) if is_trapped_tool_response(response));
                             let mut retained = RetainedDisposedContext {
-                                context: retained.into_cleanup_context(),
+                                context: if trapped { retained.into_cleanup_context() } else { retained.into_returned_context() },
                                 execution,
                                 invocation,
+                                drain_schema_outputs: !body_finalization.guest_returned()
+                                    && matches!(&result, Ok(EntityBodyOutcome::Completed(_))),
                                 prepared: false,
                             };
                             // Cleanup host calls belong to the reconstructed body too. Join them
@@ -478,6 +498,7 @@ struct RetainedDisposedContext<Ctx: WorkerCtx> {
     context: super::ObservedPrimaryStore<Ctx>,
     execution: Arc<super::instance::OwnerExecution>,
     invocation: OwnerInvocationId,
+    drain_schema_outputs: bool,
     prepared: bool,
 }
 
@@ -513,11 +534,13 @@ impl<Ctx: WorkerCtx> RetainedEntityStore for RetainedDisposedContext<Ctx> {
             if self.prepared {
                 return Ok(());
             }
-            crate::durable_host::tool::prepare_tool_parent_end_owned(
-                &self.execution,
-                self.invocation.clone(),
-            )
-            .await?;
+            if !self.drain_schema_outputs {
+                self.context.durable_ctx().begin_stream_runtime_teardown();
+            }
+            if let Some(initiations) = &self.context.durable_ctx().host_initiations {
+                initiations.close();
+                initiations.wait_closed().await;
+            }
             if let Err(error) = crate::durable_host::rdbms::cleanup_trapped_transactions(
                 self.context.durable_ctx_mut(),
             )
@@ -543,9 +566,15 @@ impl<Ctx: WorkerCtx> RetainedEntityStore for RetainedDisposedContext<Ctx> {
                 self.context.durable_ctx_mut(),
             )
             .await?;
-            self.context
-                .durable_ctx_mut()
-                .set_invocation_principal(None);
+            if self.drain_schema_outputs {
+                let interrupt = self.context.durable_ctx().create_interrupt_signal();
+                self.context
+                    .durable_ctx_mut()
+                    .schema_output_drain_monitor()?
+                    .drain_interruptibly(interrupt)
+                    .await?;
+            }
+            self.context.durable_ctx_mut().set_invocation_caller(None);
             self.context.set_entity_invocation_scope(None)?;
             self.prepared = true;
             Ok(())
@@ -601,18 +630,6 @@ impl<Ctx: WorkerCtx> RetainedNativeContext<Ctx> {
             return Ok(());
         }
         let monitor = self.reconstruction_tasks.monitor();
-        {
-            tokio::select! {
-                biased;
-                error = monitor.wait_for_failure() => return Err(error),
-                error = monitor.wait_for_body_failure() => return Err(error),
-                result = crate::durable_host::tool::prepare_tool_parent_end_owned(
-                    &self.execution,
-                    self.invocation.clone(),
-                ) => result?,
-            }
-        }
-
         tokio::select! {
             biased;
             result = self.reconstruction_tasks.seal_and_drain() => result?,
@@ -631,7 +648,7 @@ impl<Ctx: WorkerCtx> RetainedNativeContext<Ctx> {
         crate::durable_host::tool::durability::finish_producer_disposals(&mut self.context.shared)
             .await?;
         self.context.shared.with_worker_ctx(|ctx| {
-            ctx.durable_ctx_mut().set_invocation_principal(None);
+            ctx.durable_ctx_mut().set_invocation_caller(None);
             ctx.set_entity_invocation_scope(None)
         })?;
         self.parent_end_prepared = true;
@@ -674,11 +691,7 @@ impl<Ctx: WorkerCtx> RetainedEntityStore for RetainedHostedInstance<Ctx> {
     fn prepare_parent_end(
         &mut self,
     ) -> Pin<Box<dyn Future<Output = Result<(), WorkerExecutorError>> + Send + '_>> {
-        Box::pin(async {
-            self.hosted
-                .prepare_tool_parent_end(self.invocation.clone())
-                .await
-        })
+        Box::pin(async { self.hosted.prepare_tool_parent_end().await })
     }
 
     fn settle(
@@ -705,9 +718,9 @@ impl<R> EntityInvocationCompletion<R> {
 impl Drop for EntityInvocationResources {
     fn drop(&mut self) {
         if let Some(retained) = self.retained.as_ref()
-            && let Some(permit) = self.permit.take()
+            && let Some(graph_registration) = self.graph_registration.take()
         {
-            *retained.deferred_permit.lock().unwrap() = Some(permit);
+            *retained.deferred_registration.lock().unwrap() = Some(graph_registration);
         }
     }
 }
@@ -716,7 +729,7 @@ impl EntityInvocationResources {
     fn from_finished_body(
         hosted: Option<Box<dyn RetainedEntityStore>>,
         registration: EntitySlotRegistration,
-        permit: Option<OwnerInvocationPermit>,
+        graph_registration: Option<OwnerInvocationRegistration>,
         suspension: Arc<super::suspension::OwnerSuspension>,
         executor_tasks: crate::services::active_agents::InvocationLoops,
     ) -> Self {
@@ -724,8 +737,8 @@ impl EntityInvocationResources {
             retained: hosted.map(|hosted| {
                 RetainedEntityControl::spawn(hosted, registration, suspension, &executor_tasks)
             }),
-            permit,
-            lane_wait: None,
+            graph_registration,
+            lane_await: None,
         }
     }
 
@@ -754,16 +767,12 @@ impl EntityInvocationResources {
             retained.join().await?;
         }
         self.retained.take();
-        if let Some(permit) = self.permit.take() {
-            permit.complete();
-        }
+        self.graph_registration.take();
         Ok(())
     }
 
     pub(crate) async fn settle_after_parent_end(mut self) -> Result<(), WorkerExecutorError> {
-        if let Some(permit) = self.permit.take() {
-            permit.complete();
-        }
+        self.graph_registration.take();
         let settlement = match self.retained.as_mut() {
             Some(retained) => {
                 let (reply, result) = tokio::sync::oneshot::channel();
@@ -790,9 +799,7 @@ impl EntityInvocationResources {
             }
             None => Ok(()),
         };
-        if let Some(lane_wait) = self.lane_wait.take() {
-            lane_wait.wait().await;
-        }
+        self.lane_await.take();
         settlement?;
         Ok(())
     }
@@ -822,7 +829,7 @@ impl<R: Send + 'static> EntityInvocationHandle<R> {
         self.task.as_ref().is_none_or(JoinHandle::is_finished)
     }
 
-    /// Waits for a result and makes a deferred capable body causally eligible at this await point.
+    /// Waits for a result, with the caller blocked on the body in the owner's call graph.
     pub async fn await_result(self, caller: &OwnerInvocationId) -> Result<R, WorkerExecutorError> {
         let completion = self.await_completion(caller).await?;
         let (result, resources) = completion.into_parts();
@@ -834,16 +841,16 @@ impl<R: Send + 'static> EntityInvocationHandle<R> {
         self,
         caller: &OwnerInvocationId,
     ) -> Result<EntityInvocationCompletion<R>, WorkerExecutorError> {
-        let lane_wait = if self.mode != EntityCallMode::Synchronous && self.lane_await_required {
+        let lane_await = if self.mode != EntityCallMode::Synchronous && self.lane_await_required {
             match self
                 .lane
                 .await_invocations(caller, [self.invocation.clone()])
             {
-                Ok(wait) => Some(wait),
+                Ok(lane_await) => Some(lane_await),
                 Err(OwnerLaneError::InactiveInvocation(invocation))
                     if invocation == self.invocation =>
                 {
-                    // The body completed off-lane before the caller observed its result.
+                    // The body ended before the caller observed its result.
                     None
                 }
                 Err(error) => return Err(WorkerExecutorError::runtime(error.to_string())),
@@ -852,11 +859,11 @@ impl<R: Send + 'static> EntityInvocationHandle<R> {
             None
         };
         let mut completion = self.join_completion().await?;
-        completion.resources.lane_wait = lane_wait;
+        completion.resources.lane_await = lane_await;
         Ok(completion)
     }
 
-    /// Joins after eligibility was established by a batched poll through [`OwnerLane`].
+    /// Joins a body whose await the caller registered with [`OwnerLane`] itself, as a batched poll does.
     pub async fn join(self) -> Result<R, WorkerExecutorError> {
         let completion = self.join_completion().await?;
         let (result, resources) = completion.into_parts();
@@ -910,13 +917,8 @@ where
         FnOnce(Result<EntityBodyOutcome<R>, WorkerExecutorError>) -> Finalized + Send + 'static,
     Finalized: Future<Output = Result<EntityBodyOutcome<R>, WorkerExecutorError>> + Send + 'static,
 {
-    let ticket = lane
-        .register_entity(
-            parent,
-            scope.invocation_id().clone(),
-            mode,
-            scope.activation().filesystem(),
-        )
+    let graph_registration = lane
+        .register_entity(parent, scope.invocation_id().clone(), mode)
         .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
     let run = ComponentEntityRunner {
         host,
@@ -929,7 +931,7 @@ where
         executor_tasks,
         scope,
         mode,
-        Some(ticket),
+        Some(graph_registration),
         run,
         finalize,
     )
@@ -943,7 +945,7 @@ pub(crate) fn start_registered_entity_invocation<Ctx, R, F, Finalize, Finalized>
     executor_tasks: crate::services::active_agents::InvocationLoops,
     scope: EntityInvocationScope,
     mode: EntityCallMode,
-    ticket: OwnerInvocationTicket,
+    graph_registration: OwnerInvocationRegistration,
     invoke: F,
     finalize: Finalize,
 ) -> Result<EntityInvocationHandle<R>, WorkerExecutorError>
@@ -963,105 +965,12 @@ where
         executor_tasks,
         scope,
         mode,
-        Some(ticket),
+        Some(graph_registration),
         run,
         finalize,
     )?;
     handle.lane_await_required = false;
     Ok(handle)
-}
-
-/// Starts a body whose caller already owns the registered and granted lane node. This is used by
-/// staged tool operations, which keep the permit under operation/owner terminal arbitration until
-/// durable completion rather than transferring it into the sidecar task.
-pub(crate) fn start_pre_acquired_entity_invocation<Ctx, R, F, Finalize, Finalized>(
-    host: InstanceHost<Ctx>,
-    slot: Arc<EntitySlot>,
-    lane: OwnerLane,
-    suspension: Arc<super::suspension::OwnerSuspension>,
-    executor_tasks: crate::services::active_agents::InvocationLoops,
-    scope: EntityInvocationScope,
-    mode: EntityCallMode,
-    invoke: F,
-    finalize: Finalize,
-) -> Result<EntityInvocationHandle<R>, WorkerExecutorError>
-where
-    Ctx: WorkerCtx,
-    R: Send + 'static,
-    F: EntityInvocationBody<Ctx, R>,
-    Finalize:
-        FnOnce(Result<EntityBodyOutcome<R>, WorkerExecutorError>) -> Finalized + Send + 'static,
-    Finalized: Future<Output = Result<EntityBodyOutcome<R>, WorkerExecutorError>> + Send + 'static,
-{
-    let run = ComponentEntityRunner { host, body: invoke };
-    start_entity_invocation_inner(
-        slot,
-        lane,
-        suspension,
-        executor_tasks,
-        scope,
-        mode,
-        None,
-        run,
-        finalize,
-    )
-}
-
-pub(crate) fn start_native_entity_invocation<R, Run, Finalize, Finalized>(
-    slot: Arc<EntitySlot>,
-    lane: OwnerLane,
-    suspension: Arc<super::suspension::OwnerSuspension>,
-    executor_tasks: crate::services::active_agents::InvocationLoops,
-    parent: Option<OwnerInvocationId>,
-    scope: EntityInvocationScope,
-    mode: EntityCallMode,
-    run: Run,
-    finalize: Finalize,
-) -> Result<EntityInvocationHandle<R>, WorkerExecutorError>
-where
-    R: Send + 'static,
-    Run: Send + 'static,
-    Run: for<'a> FnOnce(
-        EntityInvocationScope,
-        &'a EntitySlotRegistration,
-        tokio_util::sync::CancellationToken,
-    ) -> Pin<
-        Box<
-            dyn Future<
-                    Output = (
-                        Result<EntityBodyOutcome<R>, WorkerExecutorError>,
-                        Option<Box<dyn RetainedEntityStore>>,
-                    ),
-                > + Send
-                + 'a,
-        >,
-    >,
-    Finalize:
-        FnOnce(Result<EntityBodyOutcome<R>, WorkerExecutorError>) -> Finalized + Send + 'static,
-    Finalized: Future<Output = Result<EntityBodyOutcome<R>, WorkerExecutorError>> + Send + 'static,
-{
-    let ticket = parent
-        .map(|parent| {
-            lane.register_entity(
-                parent,
-                scope.invocation_id().clone(),
-                mode,
-                scope.activation().filesystem(),
-            )
-        })
-        .transpose()
-        .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
-    start_entity_invocation_inner(
-        slot,
-        lane,
-        suspension,
-        executor_tasks,
-        scope,
-        mode,
-        ticket,
-        ClosureEntityRunner(run),
-        finalize,
-    )
 }
 
 pub(crate) fn start_registered_native_entity_invocation<R, Run, Finalize, Finalized>(
@@ -1071,7 +980,7 @@ pub(crate) fn start_registered_native_entity_invocation<R, Run, Finalize, Finali
     executor_tasks: crate::services::active_agents::InvocationLoops,
     scope: EntityInvocationScope,
     mode: EntityCallMode,
-    ticket: OwnerInvocationTicket,
+    graph_registration: OwnerInvocationRegistration,
     run: Run,
     finalize: Finalize,
 ) -> Result<EntityInvocationHandle<R>, WorkerExecutorError>
@@ -1104,7 +1013,7 @@ where
         executor_tasks,
         scope,
         mode,
-        Some(ticket),
+        Some(graph_registration),
         ClosureEntityRunner(run),
         finalize,
     )?;
@@ -1119,7 +1028,7 @@ fn start_entity_invocation_inner<R, Run, Finalize, Finalized>(
     executor_tasks: crate::services::active_agents::InvocationLoops,
     scope: EntityInvocationScope,
     mode: EntityCallMode,
-    ticket: Option<OwnerInvocationTicket>,
+    graph_registration: Option<OwnerInvocationRegistration>,
     run: Run,
     finalize: Finalize,
 ) -> Result<EntityInvocationHandle<R>, WorkerExecutorError>
@@ -1136,7 +1045,7 @@ where
     let participant = suspension.register_entity(scope.invocation_id().clone());
     let invocation_id = scope.invocation_id().clone();
     let invocation = OwnerInvocationId::Entity(invocation_id.clone());
-    let lane_await_required = ticket.is_some();
+    let lane_await_required = graph_registration.is_some();
     let (start_tx, start_rx) = tokio::sync::oneshot::channel();
     let entity = scope.invocation_id().entity();
     let executable = scope.activation().executable_opt();
@@ -1159,53 +1068,20 @@ where
             let _participant = participant;
             let mut metrics = EntityInvocationMetricsGuard::new(&scope);
             debug!("Entity invocation started");
-            let mut permit = None;
             let mut hosted = None;
             let result = if start_rx.await.is_err() {
                 Err(WorkerExecutorError::runtime(
                     "Entity invocation was fenced before its body started",
                 ))
+            } else if lifecycle_cancellation.is_cancelled() {
+                Err(WorkerExecutorError::Interrupted {
+                    kind: golem_common::model::InterruptKind::Interrupt(
+                        golem_common::model::Timestamp::now_utc(),
+                    ),
+                })
+            } else if cancellation.is_cancelled() {
+                Ok(EntityBodyOutcome::Cancelled)
             } else {
-                permit = match ticket {
-                    Some(ticket) => match tokio::select! {
-                        biased;
-                        _ = lifecycle_cancellation.cancelled() => Err(WorkerExecutorError::Interrupted {
-                            kind: golem_service_base::error::worker_executor::InterruptKind::Interrupt(
-                                golem_common::model::Timestamp::now_utc(),
-                            ),
-                        }),
-                        _ = cancellation.cancelled() => {
-                            let result = finalize(Ok(EntityBodyOutcome::Cancelled)).await;
-                            metrics.finish(&result);
-                            return EntityInvocationCompletion {
-                                result,
-                                resources: EntityInvocationResources::from_finished_body(
-                                    hosted, registration, permit, suspension.clone(), task_executor,
-                                ),
-                            };
-                        },
-                        acquired = ticket.acquire() => acquired.map_err(|error| {
-                            WorkerExecutorError::runtime(error.to_string())
-                        }),
-                    } {
-                        Ok(permit) => Some(permit),
-                        Err(error) => {
-                            let result = finalize(Err(error)).await;
-                            metrics.finish(&result);
-                            return EntityInvocationCompletion {
-                                result,
-                                resources: EntityInvocationResources::from_finished_body(
-                                    hosted,
-                                    registration,
-                                    permit,
-                                    suspension.clone(),
-                                    task_executor,
-                                ),
-                            };
-                        }
-                    },
-                    None => None,
-                };
                 let (result, retained) = run.run(scope, &registration, cancellation).await;
                 hosted = retained;
                 result
@@ -1218,7 +1094,7 @@ where
                 resources: EntityInvocationResources::from_finished_body(
                     hosted,
                     registration,
-                    permit,
+                    graph_registration,
                     suspension,
                     task_executor,
                 ),
@@ -1248,11 +1124,13 @@ where
 mod tests {
     use super::*;
     use golem_common::model::AgentId;
+    use golem_common::model::InvocationId;
     use golem_common::model::component::ComponentId;
     use golem_common::model::environment::EnvironmentId;
     use golem_common::model::oplog::OplogIndex;
     use std::sync::Mutex;
     use test_r::test;
+    use uuid::Uuid;
 
     fn cleanup_operation() -> (
         Arc<crate::durable_host::tool::operation::OwnerToolOperations>,
@@ -1333,6 +1211,7 @@ mod tests {
                     error,
                     retry_from,
                     semantic_trap_retry_override,
+                    ..
                 })) = owner.selected_owner_failure()
                 else {
                     panic!("cleanup must elect its typed trap before transport conversion");
@@ -1358,8 +1237,8 @@ mod tests {
     async fn retained_cleanup_failure_preserves_lifecycle_and_existing_winner() {
         use crate::durable_host::tool::operation::OwnerFailureWinner;
         use crate::model::TrapType;
+        use golem_common::model::InterruptKind;
         use golem_common::model::agent::AgentMode;
-        use golem_service_base::error::worker_executor::InterruptKind;
 
         for kind in [InterruptKind::Jump, InterruptKind::ShardLost] {
             let (owner, operation) = cleanup_operation();
@@ -1420,10 +1299,7 @@ mod tests {
 
         let (owner, operation) = cleanup_operation();
         let fence = crate::services::oplog::OplogFence {
-            agent_id: AgentId {
-                component_id: ComponentId::new(),
-                agent_id: "cleanup-fenced".to_string(),
-            },
+            agent_id: AgentId::from_parts(7, 1),
             expected_epoch: golem_common::model::ShardEpoch(7),
             actual_epoch: Some(golem_common::model::ShardEpoch(8)),
         };
@@ -1459,7 +1335,7 @@ mod tests {
             let response = HostResponseEntityInvocation {
                 result: Ok(SerializableToolOperationTerminal {
                     body_execution: execution,
-                    result: Err(SerializableToolRpcError::Denied("denied".into())),
+                    result: Err(SerializableToolRpcError::Denied("denied".into())).into(),
                     admission_refusal: None,
                 }
                 .into_typed_schema_value()
@@ -1592,11 +1468,10 @@ mod tests {
 
     #[test]
     #[test_r::timeout("5s")]
-    async fn cancelled_active_body_drains_its_write_and_close_before_releasing_the_lane() {
+    async fn cancelled_active_body_drains_its_write_and_close_before_returning() {
         use crate::filesystem::sandbox::{SandboxHandle, SandboxWriteAttempt};
 
         use crate::services::agent_filesystem as fs;
-        use futures::FutureExt;
 
         let (filesystem, control) = fs::resident_for_unload_test().await;
         let generation = fs::resident_generation_handle(&filesystem);
@@ -1621,28 +1496,10 @@ mod tests {
         control.push_close(Ok(()));
         let write = control.block("write");
         let close = control.block("close");
-        let lane = OwnerLane::new(golem_common::model::OwnedAgentId::new(
-            EnvironmentId::new(),
-            &AgentId {
-                component_id: ComponentId::new(),
-                agent_id: "active-cleanup".into(),
-            },
-        ));
-        let permit = lane
-            .enter_primary(OplogIndex::from_u64(1))
-            .unwrap()
-            .acquire()
-            .await
-            .unwrap();
-        let next = lane
-            .enter_primary(OplogIndex::from_u64(2))
-            .unwrap()
-            .acquire();
-        tokio::pin!(next);
         let abort = tokio_util::sync::CancellationToken::new();
         let cancelled = abort.clone();
         let task = tokio::spawn(async move {
-            let result = await_component_entity_body::<()>(
+            await_component_entity_body::<()>(
                 cancelled,
                 None,
                 Some(drain),
@@ -1660,22 +1517,21 @@ mod tests {
                     std::future::pending().await
                 },
             )
-            .await;
-            permit.complete();
-            result
+            .await
         });
         write.wait_started().await;
         abort.cancel();
         close.wait_started().await;
-        assert!(next.as_mut().now_or_never().is_none());
+        tokio::task::yield_now().await;
+        assert!(!task.is_finished());
         write.release();
         write.wait_completed().await;
-        assert!(next.as_mut().now_or_never().is_none());
+        tokio::task::yield_now().await;
+        assert!(!task.is_finished());
         close.release();
         let (result, retained) = task.await.unwrap();
         assert_eq!(result.unwrap(), EntityBodyOutcome::Cancelled);
         assert!(retained.is_none());
-        next.await.unwrap().complete();
 
         control.push_delete_and_verify(Ok(()));
         fs::delete(fs::seal(filesystem)).await.unwrap();
@@ -1693,8 +1549,8 @@ mod tests {
                 result: Ok(EntityBodyOutcome::Completed("completed")),
                 resources: EntityInvocationResources {
                     retained: None,
-                    permit: None,
-                    lane_wait: None,
+                    graph_registration: None,
+                    lane_await: None,
                 },
             }
         });
@@ -1709,20 +1565,17 @@ mod tests {
     }
 
     #[test]
-    async fn pre_acquired_body_does_not_repeat_lane_await_after_parent_end() {
+    async fn registered_body_does_not_repeat_lane_await_after_parent_end() {
         let lane = OwnerLane::new(golem_common::model::OwnedAgentId::new(
             EnvironmentId::new(),
-            &AgentId {
-                component_id: ComponentId::new(),
-                agent_id: "owner".to_string(),
-            },
+            &AgentId::from_parts(7, 3),
         ));
         let inactive_parent = OwnerInvocationId::Agent(OplogIndex::from_u64(1));
 
         let completion = completed_handle(lane.clone(), false)
             .await_completion(&inactive_parent)
             .await
-            .expect("pre-acquired body only joins its completion");
+            .expect("registered body only joins its completion");
         assert_eq!(
             completion.result.unwrap(),
             EntityBodyOutcome::Completed("completed")
@@ -1782,10 +1635,7 @@ mod tests {
         use golem_common::model::tool::{SecretKeyScope, ToolFilesystemAccess};
         let owner = golem_common::model::OwnedAgentId::new(
             EnvironmentId::new(),
-            &AgentId {
-                component_id: ComponentId::new(),
-                agent_id: "owner".into(),
-            },
+            &AgentId::from_parts(7, 4),
         );
         let activation = Arc::new(
             EntityActivation::new(
@@ -1812,15 +1662,11 @@ mod tests {
             EntityInvocationId::new(entity, OplogIndex::from_u64(2)).unwrap(),
             OplogIndex::from_u64(1),
             activation,
-            golem_common::model::agent::Principal::Agent(
-                golem_common::model::agent::AgentPrincipal {
-                    agent_id: owner.agent_id,
-                },
-            ),
+            crate::test_callers::agent_principal(owner.agent_id),
             InvocationExecutionMode::Live,
-            golem_common::model::IdempotencyKey::fresh(),
+            InvocationId(Uuid::new_v4()),
             false,
-            golem_common::model::IdempotencyKey::fresh(),
+            InvocationId(Uuid::new_v4()),
         )
         .unwrap();
         let registration = slot.register(&scope, Default::default()).unwrap();
@@ -1926,7 +1772,8 @@ mod tests {
 
     #[test]
     #[test_r::timeout("5s")]
-    async fn abandoned_failure_release_holds_lane_until_filesystem_close_finishes() {
+    async fn abandoned_failure_release_keeps_the_graph_registration_until_filesystem_close_finishes()
+     {
         use crate::filesystem::sandbox::SandboxHandle;
         use crate::services::agent_filesystem as fs;
         use futures::FutureExt;
@@ -1951,31 +1798,36 @@ mod tests {
         drop(file);
         close_gate.wait_started().await;
 
-        let lane = OwnerLane::new(golem_common::model::OwnedAgentId::new(
+        let owner_id = golem_common::model::OwnedAgentId::new(
             EnvironmentId::new(),
-            &AgentId {
-                component_id: ComponentId::new(),
-                agent_id: "cleanup".into(),
+            &AgentId::from_parts(7, 4),
+        );
+        let lane = OwnerLane::new(owner_id.clone());
+        let primary = lane.enter_primary(OplogIndex::from_u64(1)).unwrap();
+        let entity_invocation = golem_common::model::entity::EntityInvocationId::new(
+            golem_common::model::entity::OwnedAgentEntityId {
+                owner: owner_id,
+                entity: golem_common::model::entity::AgentEntity::ToolMiddleware(
+                    "retained".try_into().unwrap(),
+                ),
             },
-        ));
-        let permit = lane
-            .enter_primary(OplogIndex::from_u64(1))
-            .unwrap()
-            .acquire()
-            .await
+            OplogIndex::from_u64(2),
+        )
+        .unwrap();
+        let graph_registration = lane
+            .register_entity(
+                primary.invocation().clone(),
+                entity_invocation,
+                EntityCallMode::Asynchronous,
+            )
             .unwrap();
-        let next = lane
-            .enter_primary(OplogIndex::from_u64(2))
-            .unwrap()
-            .acquire();
-        tokio::pin!(next);
         let mut resources = recording_resources(
             Some(Arc::new(Mutex::new(Vec::new()))),
             Some(invocation),
             super::super::suspension::OwnerSuspension::new(),
             crate::services::active_agents::InvocationLoops::new(Default::default()),
         );
-        resources.permit = Some(permit);
+        resources.graph_registration = Some(graph_registration);
         assert!(
             resources
                 .release_for_owner_failure()
@@ -1983,9 +1835,13 @@ mod tests {
                 .is_none()
         );
         drop(resources);
-        assert!(next.as_mut().now_or_never().is_none());
+        tokio::task::yield_now().await;
+        assert_eq!(lane.metadata().active_invocation_count, 2);
         close_gate.release();
-        next.await.unwrap().complete();
+        while lane.metadata().active_invocation_count != 1 {
+            tokio::task::yield_now().await;
+        }
+        drop(primary);
 
         control.push_delete_and_verify(Ok(()));
         fs::delete(fs::seal(filesystem)).await.unwrap();

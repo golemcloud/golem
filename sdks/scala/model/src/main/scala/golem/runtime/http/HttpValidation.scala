@@ -42,14 +42,15 @@ object HttpValidation {
 
   /**
    * Validates an HTTP endpoint at the trait level (method params are known),
-   * including rejection of Principal-typed parameters from HTTP bindings.
+   * including rejection of InvocationContext-typed parameters from HTTP
+   * bindings.
    */
   def validateEndpointVars(
     agentName: String,
     methodName: String,
     endpoint: HttpEndpointDetails,
     methodParamNames: Set[String],
-    principalParamNames: Set[String],
+    contextParamNames: Set[String],
     hasMount: Boolean
   ): Either[String, Unit] =
     if (!hasMount)
@@ -59,33 +60,33 @@ object HttpValidation {
       )
     else
       for {
-        _ <- validateEndpointVarsAreNotPrincipal(methodName, endpoint, principalParamNames)
+        _ <- validateEndpointVarsAreNotInvocationContext(methodName, endpoint, contextParamNames)
         _ <- validatePathVars(methodName, endpoint.pathSuffix, methodParamNames)
         _ <- validateHeaderVars(methodName, endpoint.headerVars, methodParamNames)
         _ <- validateQueryVars(methodName, endpoint.queryVars, methodParamNames)
       } yield ()
 
-  private def validateEndpointVarsAreNotPrincipal(
+  private def validateEndpointVarsAreNotInvocationContext(
     methodName: String,
     endpoint: HttpEndpointDetails,
-    principalParamNames: Set[String]
+    contextParamNames: Set[String]
   ): Either[String, Unit] =
-    if (principalParamNames.isEmpty) Right(())
+    if (contextParamNames.isEmpty) Right(())
     else {
-      val pathPrincipal = endpoint.pathSuffix.collectFirst {
-        case PathSegment.PathVariable(v) if principalParamNames.contains(v)          => v
-        case PathSegment.RemainingPathVariable(v) if principalParamNames.contains(v) => v
+      val pathContext = endpoint.pathSuffix.collectFirst {
+        case PathSegment.PathVariable(v) if contextParamNames.contains(v)          => v
+        case PathSegment.RemainingPathVariable(v) if contextParamNames.contains(v) => v
       }
-      val headerPrincipal = endpoint.headerVars.collectFirst {
-        case hv if principalParamNames.contains(hv.variableName) => hv.variableName
+      val headerContext = endpoint.headerVars.collectFirst {
+        case hv if contextParamNames.contains(hv.variableName) => hv.variableName
       }
-      val queryPrincipal = endpoint.queryVars.collectFirst {
-        case qv if principalParamNames.contains(qv.variableName) => qv.variableName
+      val queryContext = endpoint.queryVars.collectFirst {
+        case qv if contextParamNames.contains(qv.variableName) => qv.variableName
       }
-      pathPrincipal.orElse(headerPrincipal).orElse(queryPrincipal) match {
+      pathContext.orElse(headerContext).orElse(queryContext) match {
         case Some(varName) =>
           Left(
-            s"HTTP endpoint variable '$varName' in method '$methodName' cannot reference a Principal-typed parameter."
+            s"HTTP endpoint variable '$varName' in method '$methodName' cannot reference a InvocationContext-typed parameter."
           )
         case None => Right(())
       }
@@ -157,8 +158,8 @@ object HttpValidation {
     val missing = mount.pathPrefix.zipWithIndex.collect {
       case (PathSegment.PathVariable(varName), idx)
           if !constructorParamNames.contains(varName) &&
-            !mount.phantomIdBinding.exists {
-              case PhantomIdBinding.Path(name, _) => name == varName; case _ => false
+            !mount.agentIdBinding.exists {
+              case AgentIdBinding.Path(name) => name == varName; case _ => false
             } =>
         (varName, idx)
     }
@@ -189,22 +190,22 @@ object HttpValidation {
   }
 
   /**
-   * Validates that mount path variables do not reference Principal-typed
-   * constructor parameters.
+   * Validates that mount path variables do not reference
+   * InvocationContext-typed constructor parameters.
    */
-  def validateMountVarsAreNotPrincipal(
+  def validateMountVarsAreNotInvocationContext(
     agentName: String,
     mount: HttpMountDetails,
-    principalParamNames: Set[String]
+    contextParamNames: Set[String]
   ): Either[String, Unit] =
-    if (principalParamNames.isEmpty) Right(())
+    if (contextParamNames.isEmpty) Right(())
     else
       mount.pathPrefix.collectFirst {
-        case PathSegment.PathVariable(v) if principalParamNames.contains(v) => v
+        case PathSegment.PathVariable(v) if contextParamNames.contains(v) => v
       } match {
         case Some(varName) =>
           Left(
-            s"HTTP mount path variable '$varName' for agent '$agentName' cannot reference a Principal-typed constructor parameter."
+            s"HTTP mount path variable '$varName' for agent '$agentName' cannot reference a InvocationContext-typed constructor parameter."
           )
         case None => Right(())
       }
@@ -220,27 +221,42 @@ object HttpValidation {
     validateHttpMount(agentName, mount, constructorParamNames, Set.empty)
 
   /**
-   * Runs all mount-level validations including Principal rejection.
+   * Runs all mount-level validations including InvocationContext rejection.
    */
   def validateHttpMount(
     agentName: String,
     mount: HttpMountDetails,
     constructorParamNames: Set[String],
-    principalParamNames: Set[String]
+    contextParamNames: Set[String]
   ): Either[String, Unit] =
     for {
-      _ <- mount.phantomIdBinding match {
-             case Some(binding) if binding.name.isEmpty => Left("Phantom selector name must not be empty")
-             case Some(PhantomIdBinding.Path(name, _))
-                 if (constructorParamNames ++ principalParamNames).contains(name) ||
-                   mount.pathPrefix.count { case PathSegment.PathVariable(n) => n == name; case _ => false } != 1 =>
-               Left("Phantom path selector must name exactly one mount capture, not a constructor parameter")
+      _ <- mount.agentIdBinding match {
+             case Some(binding) if binding.name.isEmpty => Left("Agent ID binding name must not be empty")
+             case Some(_) if mount.phantomAgent         => Left("Agent ID binding cannot be combined with phantomAgent")
+             case Some(AgentIdBinding.Path(name))
+                 if mount.pathPrefix.collect { case PathSegment.PathVariable(n) => n } != List(name) =>
+               Left("Agent ID path binding must name exactly one mount capture without constructor bindings")
+             case Some(AgentIdBinding.Query(_)) if mount.pathPrefix.exists(_.isInstanceOf[PathSegment.PathVariable]) =>
+               Left("Agent ID query binding cannot be combined with constructor captures")
+             case _ => Right(())
+           }
+      _ <- mount.createRoute match {
+             case Some(_) if mount.agentIdBinding.isEmpty => Left("Create route requires an agent ID binding")
+             case Some(path) if !path.forall {
+                   case PathSegment.Literal(_) | PathSegment.SystemVariable(_) => true
+                   case _                                                      => false
+                 } =>
+               Left("Create route allows only literal and system segments")
              case _ => Right(())
            }
       _ <- validateNoCatchAllInMount(agentName, mount)
-      _ <- validateMountVarsAreNotPrincipal(agentName, mount, principalParamNames)
-      _ <- validateMountVarsExistInConstructor(mount, constructorParamNames)
-      _ <- validateConstructorVarsSatisfied(mount, constructorParamNames)
+      _ <- if (mount.agentIdBinding.nonEmpty) Right(())
+           else
+             for {
+               _ <- validateMountVarsAreNotInvocationContext(agentName, mount, contextParamNames)
+               _ <- validateMountVarsExistInConstructor(mount, constructorParamNames)
+               _ <- validateConstructorVarsSatisfied(mount, constructorParamNames)
+             } yield ()
     } yield ()
 
   /**

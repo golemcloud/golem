@@ -30,7 +30,7 @@ mod terminals;
 #[cfg(test)]
 pub(crate) mod tests;
 
-pub use catch_up::DurableCatchUpReader;
+pub use catch_up::{DurableCatchUpReader, SourceWaitWake};
 pub use items::StreamHead;
 pub use metadata::{
     ProducerMetadataKey, ProducerMetadataRow, ProducerSessionMetadata, ProducerStreamMetadata,
@@ -72,27 +72,26 @@ use golem_common::base_model::durable_stream::{
     STREAM_ATTACHMENT_LEASE_TTL_MILLIS, SessionStreamRole, StreamAttachmentActivatedRecord,
     StreamAttachmentControlOperation, StreamAttachmentControlRequest,
     StreamAttachmentFinalizationReason, StreamAttachmentFinalizedRecord, StreamAttachmentKey,
-    StreamAttachmentPreparedRecord, StreamBindingRecord, StreamCancelReason, StreamCancelRecord,
-    StreamCancelRole, StreamCascadeDependentResult, StreamCascadeOutboxRecord, StreamEndRecord,
-    StreamEndResult, StreamExternalProducerStateRecord, StreamId, StreamInvocationId,
-    StreamItemsPayload, StreamItemsRecord, StreamOffset, StreamProducerDeletingRecord,
-    StreamRecordReference, StreamRegisteredRecord, StreamRegistrationCoordinate,
-    StreamRegistrationInvocation, StreamRegistrationRecordCoordinate, StreamSessionAttachedRecord,
+    StreamAttachmentPreparedRecord, StreamBindingRecord, StreamCancellationRequest,
+    StreamCascadeDependentResult, StreamCascadeOutboxRecord, StreamEndpointSide, StreamError,
+    StreamExternalProducerStateRecord, StreamId, StreamInvocationId, StreamItemsPayload,
+    StreamItemsRecord, StreamOffset, StreamProducerDeletingRecord, StreamRecordReference,
+    StreamRegisteredRecord, StreamRegistrationCoordinate, StreamRegistrationInvocation,
+    StreamRegistrationRecordCoordinate, StreamSessionAttachedRecord,
     StreamSessionExpiryRefreshedRecord, StreamSessionFinishedRecord,
     StreamSessionInputHighWaterRecord, StreamSessionKey, StreamSessionMapping,
     StreamSessionMappingRecord, StreamSessionPreparedRecord, StreamSessionRecord, StreamSourceKind,
-    StreamSourceUnavailableRecord, StreamTerminalAuthor, StreamTopologyPreparedRecord,
+    StreamSourceUnavailableRecord, StreamTerminal, StreamTerminalAuthor, StreamTerminalOrigin,
+    StreamTerminalRecord, StreamTopologyPreparedRecord,
 };
 use golem_common::base_model::environment::EnvironmentId;
 use golem_common::base_model::oplog::OplogEntry;
 use golem_common::base_model::{AgentFingerprint, AgentId, OplogIndex};
 use golem_common::model::OwnedAgentId;
 use golem_common::model::ShardEpoch;
-use golem_common::model::agent::{AgentError, AgentMode};
+use golem_common::model::agent::AgentMode;
 use golem_common::model::oplog::{DurableStreamEventSummary, payload::OplogPayload};
-use golem_schema::schema::{
-    SchemaFingerprintV1, SchemaGraph, SchemaType, SchemaValue, TypedSchemaValue,
-};
+use golem_schema::schema::SchemaFingerprintV1;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::auth::AuthCtx;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -124,14 +123,34 @@ pub struct RegisteredStream {
     pub session_mapping: Option<StreamSessionMapping>,
 }
 
+/// Reads a payload of the stream history entry at `index` in the oplog of `agent_id`. A payload
+/// that does not read makes that oplog unreadable at `index`, with its read class.
+async fn download_history_record<
+    T: desert_rust::BinaryCodec + std::fmt::Debug + Clone + PartialEq + Send + Sync + 'static,
+>(
+    oplog: &dyn Oplog,
+    agent_id: &AgentId,
+    index: OplogIndex,
+    payload: OplogPayload<T>,
+) -> Result<T, UnreadableOplog> {
+    oplog
+        .download_payload_classified(payload)
+        .await
+        .map_err(|error| UnreadableOplog::of_payload(agent_id, "stream history", index, error))
+}
+
 fn qualify_local_stream(
     local_id: LocalStreamId,
     environment_id: EnvironmentId,
     producer: &AgentId,
     producer_fingerprint: AgentFingerprint,
 ) -> Result<StreamId, StreamStoreError> {
-    StreamId::derive(environment_id, producer, producer_fingerprint, local_id.0)
-        .map_err(|error| StreamStoreError::CorruptHistory(error.to_string()))
+    Ok(StreamId::derive(
+        environment_id,
+        producer,
+        producer_fingerprint,
+        local_id.0,
+    ))
 }
 
 fn materialize_stream_reference(
@@ -159,9 +178,9 @@ impl RegisteredStream {
         let source_invocation = match &record.source_invocation {
             StreamRegistrationInvocation::Local(idempotency_key) => StreamInvocationId {
                 callee_environment_id: environment_id,
-                callee: producer.clone(),
+                callee: *producer,
                 callee_fingerprint: producer_fingerprint,
-                idempotency_key: idempotency_key.clone(),
+                idempotency_key: *idempotency_key,
             },
             StreamRegistrationInvocation::Remote(invocation) => invocation.clone(),
         };
@@ -185,13 +204,12 @@ impl RegisteredStream {
             producer,
             producer_fingerprint,
             registration_oplog_index,
-        )
-        .map_err(|error| StreamStoreError::CorruptHistory(error.to_string()))?;
+        );
         let handle = DurableStreamHandle {
             format_version: DURABLE_STREAM_FORMAT_VERSION,
             stream_id,
             producer_environment_id: environment_id,
-            producer: producer.clone(),
+            producer: *producer,
             expected_producer_fingerprint: producer_fingerprint,
             producer_generation: OplogIndex::NONE,
             source_invocation,
@@ -207,9 +225,9 @@ impl RegisteredStream {
                 let invocation_id = match invocation {
                     StreamRegistrationInvocation::Local(key) => StreamInvocationId {
                         callee_environment_id: environment_id,
-                        callee: producer.clone(),
+                        callee: *producer,
                         callee_fingerprint: producer_fingerprint,
-                        idempotency_key: key.clone(),
+                        idempotency_key: *key,
                     },
                     StreamRegistrationInvocation::Remote(invocation) => invocation.clone(),
                 };
@@ -300,27 +318,20 @@ pub struct ProducerOutputRegistration {
 pub(crate) struct PendingCommittedCancellation {
     stream_id: StreamId,
     sequence: u64,
-    role: StreamCancelRole,
-    reason: StreamCancelReason,
     publication: PublicationReceipt,
     event: CommittedProducerStreamEvent,
     outcome: Result<ProducerWriteOutcome<StreamOffset>, StreamStoreError>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, desert_rust::BinaryCodec)]
+#[derive(Clone, Debug, PartialEq, desert_rust::BinaryCodec)]
 /// Guest-visible payload reconstructed from a committed producer stream record.
 pub enum CommittedProducerStreamEventPayload {
     Value(Vec<u8>),
     PackedU8(u8),
-    End(StreamEndResult),
-    Cancel {
-        role: StreamCancelRole,
-        reason: StreamCancelReason,
-        details: Option<String>,
-    },
+    Terminal(StreamTerminal),
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, desert_rust::BinaryCodec)]
+#[derive(Clone, Debug, PartialEq, desert_rust::BinaryCodec)]
 /// A committed producer event, identified by stream sequence and durable oplog offset.
 pub struct CommittedProducerStreamEvent {
     pub stream_id: StreamId,
@@ -328,6 +339,7 @@ pub struct CommittedProducerStreamEvent {
     pub offset: StreamOffset,
     pub packed_u8_batch_end: Option<StreamOffset>,
     pub terminal_author: Option<StreamTerminalAuthor>,
+    pub terminal_origin: Option<StreamTerminalOrigin>,
     pub nested_handles: Vec<DurableStreamHandle>,
     pub nested_references: Vec<StreamRecordReference>,
     pub payload: CommittedProducerStreamEventPayload,
@@ -338,8 +350,7 @@ impl CommittedProducerStreamEvent {
     pub fn is_terminal(&self) -> bool {
         matches!(
             self.payload,
-            CommittedProducerStreamEventPayload::End(_)
-                | CommittedProducerStreamEventPayload::Cancel { .. }
+            CommittedProducerStreamEventPayload::Terminal(_)
         )
     }
 }
@@ -351,7 +362,7 @@ pub struct ProducerWriteOutcome<T> {
     pub replayed: bool,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, desert_rust::BinaryCodec)]
+#[derive(Clone, Debug, PartialEq, desert_rust::BinaryCodec)]
 /// A bounded durable read plus the cursor and terminal state needed to continue it.
 pub struct StreamHandleReadResult {
     pub events: Vec<CommittedProducerStreamEvent>,
@@ -394,7 +405,7 @@ pub(crate) struct ExportForkStreamSnapshot {
     pub(crate) terminal: Option<StreamOffset>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 /// Contract and persistence failures detected by the durable stream store.
 pub enum StreamStoreError {
     UnsupportedVersion(u8),
@@ -402,7 +413,7 @@ pub enum StreamStoreError {
     RegistrationDivergence,
     UnknownStream(StreamId),
     AlreadyTerminal(StreamId),
-    FencedByTerminal(CommittedProducerStreamEventPayload),
+    FencedByTerminal(Box<CommittedProducerStreamEvent>),
     ClosedByOtherProducer,
     EventConflict,
     SequenceGap {
@@ -465,14 +476,14 @@ impl std::fmt::Display for StreamStoreError {
 
 impl std::error::Error for StreamStoreError {}
 
-/// Why a durable stream session operation failed. A refused oplog write keeps its type as
-/// `Fenced`, so whoever acts on it reroutes to the shard's new owner; every other failure is the
-/// text the session has always reported.
+/// Why a durable stream session operation failed. Storage failures retain their type, and
+/// an output that stopped before its terminal requires reconstruction rather than success.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SessionError {
     Fenced(OplogFence),
     /// The oplog of the agent does not read. It keeps its type, so the agent fails with it.
     Unreadable(UnreadableOplog),
+    IncompleteOutput(StreamId),
     Failed(String),
 }
 
@@ -487,8 +498,7 @@ impl SessionError {
         matches!(self, Self::Failed(text) if text.contains(needle))
     }
 
-    /// Converts at a boundary that reports `WorkerExecutorError`: a fence keeps its type, and every
-    /// other failure is rendered through `otherwise`, which says how that boundary classifies it.
+    /// Retains storage and reconstruction failures; `otherwise` classifies ordinary failures.
     pub(crate) fn into_worker_executor_error(
         self,
         otherwise: impl FnOnce(String) -> WorkerExecutorError,
@@ -496,12 +506,14 @@ impl SessionError {
         match self {
             Self::Fenced(fence) => WorkerExecutorError::from(OplogError::Fenced(fence)),
             Self::Unreadable(unreadable) => WorkerExecutorError::from(unreadable),
+            error @ Self::IncompleteOutput(_) => {
+                WorkerExecutorError::recovery_required(error.to_string())
+            }
             Self::Failed(text) => otherwise(text),
         }
     }
 
-    /// Converts for a host function: a fence traps as the lost shard it is, an unreadable oplog
-    /// as the failure of the agent it is, and every other failure traps with its text.
+    /// Converts for a host function, retaining storage and reconstruction failures as typed traps.
     pub(crate) fn into_trap(self) -> anyhow::Error {
         match self {
             Self::Fenced(fence) => {
@@ -509,6 +521,9 @@ impl SessionError {
             }
             Self::Unreadable(unreadable) => {
                 anyhow::Error::from(WorkerExecutorError::from(unreadable))
+            }
+            error @ Self::IncompleteOutput(_) => {
+                anyhow::Error::from(WorkerExecutorError::recovery_required(error.to_string()))
             }
             Self::Failed(text) => anyhow::Error::msg(text),
         }
@@ -532,6 +547,7 @@ impl From<SessionError> for StreamStoreError {
         match error {
             SessionError::Fenced(fence) => Self::Fenced(fence),
             SessionError::Unreadable(unreadable) => Self::Unreadable(unreadable),
+            error @ SessionError::IncompleteOutput(_) => Self::Oplog(error.to_string()),
             SessionError::Failed(text) => Self::Oplog(text),
         }
     }
@@ -593,6 +609,10 @@ impl std::fmt::Display for SessionError {
         match self {
             Self::Fenced(fence) => write!(formatter, "{}", OplogError::Fenced(fence.clone())),
             Self::Unreadable(unreadable) => write!(formatter, "{unreadable}"),
+            Self::IncompleteOutput(stream_id) => write!(
+                formatter,
+                "schema output {stream_id} stopped before its terminal became durable"
+            ),
             Self::Failed(text) => formatter.write_str(text),
         }
     }
@@ -649,7 +669,7 @@ impl From<DurableLiveStreamBusError> for StreamStoreError {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct ProducerStreamIndex {
     fork_lineage: StreamForkLineage,
     applied_fork_cuts: BTreeMap<OplogIndex, Arc<HashSet<StreamId>>>,
@@ -687,6 +707,9 @@ struct ProducerStreamIndex {
     open_streams: usize,
     deleting: bool,
     consumer_deleting: bool,
+    /// The producer and the retention of the oplog that the index folds. A record at or after
+    /// the retained start can reference a registration below it, which the fold does not see.
+    retained: (AgentId, crate::services::oplog::retention::OplogRetention),
 }
 
 #[derive(Clone, Default, desert_rust::BinaryCodec)]
@@ -694,6 +717,8 @@ struct ProducerStreamIndex {
 pub struct IndexedConsumerJournal {
     next_read_ordinal: u64,
     terminal: bool,
+    terminal_outcome: Option<(StreamTerminalAuthor, StreamTerminal)>,
+    outcome_observed: bool,
     last_source_offset: Option<StreamOffset>,
     source_unavailable: Option<StreamOffset>,
 }
@@ -800,6 +825,8 @@ pub(crate) type DurableStreamCommit = Arc<
 /// Returns the oplog index through which the owner's entries are committed and folded into its
 /// published status, or `None` when no such index is known.
 pub(crate) type DurableStreamPublishedHorizon = Arc<dyn Fn() -> Option<OplogIndex> + Send + Sync>;
+/// Wakes the owner when external input is appended, so a suspended consumer resumes to read it.
+pub type DurableStreamInputWake = Arc<dyn Fn() + Send + Sync>;
 
 /// Owns one agent's persisted stream journal, indexes, and disposable live publication state.
 /// Session-specific transport and consumer behavior belongs to `StreamSession` instead.
@@ -810,6 +837,7 @@ pub struct DurableStreamStore {
     applied_fork_cuts: BTreeMap<OplogIndex, Arc<HashSet<StreamId>>>,
     commit: DurableStreamCommit,
     published_horizon: std::sync::OnceLock<DurableStreamPublishedHorizon>,
+    input_wake: std::sync::OnceLock<DurableStreamInputWake>,
     worker_tasks: std::sync::OnceLock<crate::worker::tasks::WorkerTasks>,
     control_metadata_provider:
         std::sync::OnceLock<(Arc<dyn WorkerService>, AgentMode, AgentFingerprint)>,
@@ -884,6 +912,17 @@ impl DurableStreamStore {
     /// earlier commit already made durable and published.
     pub(crate) fn set_published_horizon(&self, horizon: DurableStreamPublishedHorizon) {
         assert!(self.published_horizon.set(horizon).is_ok());
+    }
+
+    /// Installs the owner's wake for appended external input.
+    pub fn set_input_wake(&self, wake: DurableStreamInputWake) {
+        assert!(self.input_wake.set(wake).is_ok());
+    }
+
+    fn wake_for_input(&self) {
+        if let Some(wake) = self.input_wake.get() {
+            wake();
+        }
     }
 
     pub(crate) fn tasks(&self) -> &crate::worker::tasks::WorkerTasks {
@@ -965,28 +1004,60 @@ impl DurableStreamStore {
         let lineage =
             StreamForkLineage::load_at_horizon(oplog, &owner, producer_fingerprint, current_index)
                 .await
-                .map_err(StreamStoreError::CorruptHistory)?;
-        let mut index = ProducerStreamIndex::default();
+                .map_err(StreamStoreError::from)?;
+        let retention = oplog.retention();
+        let mut index = ProducerStreamIndex::retained_by(*producer, retention);
         let mut pending_nested_registrations = Vec::new();
         let mut covered = OplogIndex::NONE;
-        while covered < current_index {
-            let count = (current_index.as_u64() - covered.as_u64()).min(1024);
-            let entries = oplog.read_exact(covered.next(), count).await?;
+        while let Some(chunk) = retention.chunk(covered.next(), current_index, 1024) {
+            let entries = oplog.read_exact(chunk.start, chunk.count).await?;
             for (oplog_index, entry) in entries {
                 covered = oplog_index;
                 if lineage.deleted_regions().is_in_deleted_region(oplog_index) {
                     continue;
                 }
                 match entry {
+                    OplogEntry::AgentInvocationReturned {
+                        invocation_id,
+                        result,
+                        ..
+                    } => {
+                        let result =
+                            oplog
+                                .download_payload_classified(result)
+                                .await
+                                .map_err(|error| {
+                                    UnreadableOplog::of_payload(
+                                        producer,
+                                        "invocation result",
+                                        oplog_index,
+                                        error,
+                                    )
+                                })?;
+                        let session = StreamRegistrationInvocation::Local(invocation_id).qualify(
+                            environment_id,
+                            producer,
+                            producer_fingerprint,
+                        );
+                        index.apply_session_attribution(&session, None)?;
+                        if index
+                            .invocation_results
+                            .insert(session.clone(), oplog_index)
+                            .is_some()
+                        {
+                            return Err(StreamStoreError::CorruptHistory(
+                                "invocation returned more than once".into(),
+                            ));
+                        }
+                        index.apply_returned_bindings(&session, &result.stream_bindings)?;
+                    }
                     OplogEntry::StreamRegistered {
                         entity_parent_start_index,
                         record,
                         ..
                     } => {
-                        let record = oplog
-                            .download_payload(record)
-                            .await
-                            .map_err(StreamStoreError::Oplog)?;
+                        let record =
+                            download_history_record(oplog, producer, oplog_index, record).await?;
                         if matches!(
                             &record.coordinate,
                             StreamRegistrationRecordCoordinate::Nested { .. }
@@ -1018,10 +1089,8 @@ impl DurableStreamStore {
                         record,
                         ..
                     } => {
-                        let record = oplog
-                            .download_payload(record)
-                            .await
-                            .map_err(StreamStoreError::Oplog)?;
+                        let record =
+                            download_history_record(oplog, producer, oplog_index, record).await?;
                         index.apply_item_batch(
                             oplog_index,
                             entity_parent_start_index,
@@ -1038,7 +1107,7 @@ impl DurableStreamStore {
                                 .unwrap_or(OplogIndex::NONE),
                         )?;
                     }
-                    OplogEntry::StreamEnd {
+                    OplogEntry::StreamTerminal {
                         entity_parent_start_index,
                         record,
                         ..
@@ -1049,33 +1118,9 @@ impl DurableStreamStore {
                                     .to_string(),
                             ));
                         }
-                        let record = oplog
-                            .download_payload(record)
-                            .await
-                            .map_err(StreamStoreError::Oplog)?;
-                        index.apply_end(
-                            oplog_index,
-                            entity_parent_start_index,
-                            record,
-                            producer_fingerprint,
-                        )?;
-                    }
-                    OplogEntry::StreamCancel {
-                        entity_parent_start_index,
-                        record,
-                        ..
-                    } => {
-                        if !pending_nested_registrations.is_empty() {
-                            return Err(StreamStoreError::CorruptHistory(
-                                "nested registration batch is missing its enclosing item"
-                                    .to_string(),
-                            ));
-                        }
-                        let record = oplog
-                            .download_payload(record)
-                            .await
-                            .map_err(StreamStoreError::Oplog)?;
-                        index.apply_cancel(
+                        let record =
+                            download_history_record(oplog, producer, oplog_index, record).await?;
+                        index.apply_terminal(
                             oplog_index,
                             entity_parent_start_index,
                             record,
@@ -1093,11 +1138,15 @@ impl DurableStreamStore {
                                     .to_string(),
                             ));
                         }
-                        let record = oplog
-                            .download_payload(record)
-                            .await
-                            .map_err(StreamStoreError::Oplog)?;
-                        Self::validate_consumer_reobservation(oplog, oplog_index, &record).await?;
+                        let record =
+                            download_history_record(oplog, producer, oplog_index, record).await?;
+                        Self::validate_consumer_reobservation(
+                            producer,
+                            oplog,
+                            oplog_index,
+                            &record,
+                        )
+                        .await?;
                         if lineage.resets_control(oplog_index, &record) {
                             continue;
                         }
@@ -1236,6 +1285,7 @@ impl DurableStreamStore {
             applied_fork_cuts,
             commit,
             published_horizon: std::sync::OnceLock::new(),
+            input_wake: std::sync::OnceLock::new(),
             worker_tasks: std::sync::OnceLock::new(),
             control_metadata_provider: std::sync::OnceLock::new(),
             environment_id,

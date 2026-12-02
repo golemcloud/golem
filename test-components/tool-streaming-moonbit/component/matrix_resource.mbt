@@ -255,7 +255,7 @@ struct MatrixPermissionIssuer {}
 ///|
 #derive.command
 pub fn MatrixPermissionIssuer::issue(
-  _principal : @tool.Principal,
+  _context : @tool.InvocationContext,
 ) -> PermissionIssue {
   abort("matrix-permission-issuer is a definition-only MoonBit tool")
 }
@@ -305,24 +305,20 @@ pub fn MatrixResource::typed() -> Unit {
 struct MatrixResourceTyped {}
 
 ///|
-fn matrix_resource_principal(principal : @tool.Principal) -> String {
-  match principal {
-    Anonymous => "anonymous"
-    Oidc(oidc) => "oidc:" + oidc.sub
-    Agent(_) => "agent"
-    GolemUser(_) => "golem-user"
-  }
+fn matrix_resource_principal(context : @tool.InvocationContext) -> String {
+  let caller = context.caller()
+  caller.original.to_string() + "|" + caller.immediate.to_string()
 }
 
 ///|
 pub fn MatrixResourceSecret::exchange(
   secret : MatrixSecret,
-  principal : @tool.Principal,
+  context : @tool.InvocationContext,
 ) -> SecretExchange {
   {
     provider: "moonbit",
-    principal: matrix_resource_principal(principal),
-    ownerAgentId: @api.get_self_metadata().agent_id.agent_id,
+    principal: matrix_resource_principal(context),
+    ownerAgentId: self_agent_id_text(),
     revealed: secret.reveals_expected(),
     secret,
   }
@@ -331,12 +327,12 @@ pub fn MatrixResourceSecret::exchange(
 ///|
 pub fn MatrixResourceQuota::exchange(
   token : MatrixQuotaToken,
-  principal : @tool.Principal,
+  context : @tool.InvocationContext,
 ) -> QuotaExchange {
   {
     provider: "moonbit",
-    principal: matrix_resource_principal(principal),
-    ownerAgentId: @api.get_self_metadata().agent_id.agent_id,
+    principal: matrix_resource_principal(context),
+    ownerAgentId: self_agent_id_text(),
     reserved: token.reserve_and_commit_one(),
     token,
   }
@@ -345,24 +341,28 @@ pub fn MatrixResourceQuota::exchange(
 ///|
 pub fn MatrixResourcePermissions::exchange(
   card : @permissions.PermissionCard,
-  principal : @tool.Principal,
+  context : @tool.InvocationContext,
 ) -> PermissionExchange {
   {
     provider: "moonbit",
-    principal: matrix_resource_principal(principal),
-    ownerAgentId: @api.get_self_metadata().agent_id.agent_id,
+    principal: matrix_resource_principal(context),
+    ownerAgentId: self_agent_id_text(),
     card,
   }
 }
 
 ///|
 pub fn MatrixResourceTyped::transform(
-  input : @schema.AgentStream[UInt],
-) -> @schema.AgentStream[UInt] {
+  input : @schema.AgentStream[UInt32],
+) -> @schema.AgentStream[UInt32] {
   @schema.AgentStream::produce(
     async fn(writer) {
       defer input.drop()
       while input.read() is Some(value) {
+        let value = match value {
+          Ok(value) => value
+          Err(error) => raise error
+        }
         if writer.write_one(value * 3U + 1U) is PeerDropped {
           return
         }
@@ -414,7 +414,7 @@ struct MatrixResourceObservation {
   permissionOriginalConsumed : Bool
   permissionPrincipal : String
   permissionOwnerAgentId : String
-  typedValues : Array[UInt]
+  typedValues : Array[UInt32]
 }
 
 ///|
@@ -513,7 +513,7 @@ pub async fn MoonBitResourceToolStreamingCaller::matrix_permission_observation(
     abort("matrix permission issuer was not Rust")
   }
   guard issued.principal != "" &&
-    issued.ownerAgentId == @api.get_self_metadata().agent_id.agent_id else {
+    issued.ownerAgentId == self_agent_id_text() else {
     issued.card.drop()
     abort("matrix permission issuer returned invalid identity evidence")
   }
@@ -556,7 +556,7 @@ pub async fn MoonBitResourceToolStreamingCaller::matrix_typed_stream_observation
   let client = MatrixResourceClient::new()
   let typed_client = client.typed()
   defer typed_client.drop()
-  let input : @schema.AgentStream[UInt] = @schema.AgentStream::produce(async fn(
+  let input : @schema.AgentStream[UInt32] = @schema.AgentStream::produce(async fn(
     writer,
   ) {
     guard writer.write_all([2U, 5U, 9U]) is Accepted else {
@@ -568,9 +568,14 @@ pub async fn MoonBitResourceToolStreamingCaller::matrix_typed_stream_observation
     Err(_) => abort("matrix typed transform failed")
   }
   defer output.drop()
-  let typed_values : Array[UInt] = []
+  let typed_values : Array[UInt32] = []
   while output.read() is Some(value) {
-    typed_values.push(value)
+    typed_values.push(
+      match value {
+        Ok(value) => value
+        Err(error) => raise error
+      },
+    )
   }
   { ..empty_matrix_resource_observation(), typedValues: typed_values, }
 }

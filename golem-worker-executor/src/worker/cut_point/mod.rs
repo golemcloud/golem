@@ -21,11 +21,12 @@
 //! Outcomes beyond the cut do not constrain these calls. Remote transactions still require a
 //! cut that preserves their committed/rolled-back outcome.
 
+use crate::services::oplog::retention::OplogRetention;
 use crate::worker::status::update_queue::UpdateQueue;
 use golem_common::base_model::OplogIndex;
 use golem_common::model::PendingUpdateKind;
-use golem_common::model::oplog::{OplogEntry, OplogIndexRange};
-use golem_common::model::regions::DeletedRegions;
+use golem_common::model::oplog::{OplogEntry, OplogIndexRange, UpdateDescription};
+use golem_common::model::regions::{DeletedRegions, OplogRegion};
 use std::collections::BTreeMap;
 use std::fmt::{Display, Formatter};
 use std::future::Future;
@@ -35,6 +36,10 @@ pub enum RevertUpdateBoundaryError {
     SplitSnapshotUpdate {
         pending_index: OplogIndex,
         outcome_index: OplogIndex,
+    },
+    DroppedBootstrapRange {
+        restore_point_index: OplogIndex,
+        bootstrap: OplogRegion,
     },
 }
 
@@ -48,8 +53,59 @@ impl Display for RevertUpdateBoundaryError {
                 f,
                 "the cut point retains a snapshot-based PendingUpdate at oplog index {pending_index} but removes its outcome at oplog index {outcome_index}"
             ),
+            RevertUpdateBoundaryError::DroppedBootstrapRange {
+                restore_point_index,
+                bootstrap,
+            } => write!(
+                f,
+                "the cut point retains a restore point at oplog index {restore_point_index} but not its bootstrap range {bootstrap}"
+            ),
         }
     }
+}
+
+/// The bootstrap range that `entry` names, when it is a restore point: a `Snapshot`, a
+/// `SuccessfulUpdate`, or the strategy entry of a snapshot-assisted update, which names the
+/// range of its selected record.
+pub fn bootstrap_range_named_by(entry: &OplogEntry) -> Option<&OplogRegion> {
+    match entry {
+        OplogEntry::Snapshot { bootstrap, .. } | OplogEntry::SuccessfulUpdate { bootstrap, .. } => {
+            bootstrap.as_ref()
+        }
+        OplogEntry::PendingUpdate {
+            description:
+                UpdateDescription::SnapshotAssistedAutomatic {
+                    snapshot_bootstrap, ..
+                },
+            ..
+        } => snapshot_bootstrap.as_ref(),
+        _ => None,
+    }
+}
+
+/// Validates the bootstrap ranges of the restore points that a cut retains: the restore points
+/// at or before `cut_point` outside `deleted_regions`. Recovery from such a restore point replays
+/// its range, so the cut must retain the whole range.
+///
+/// A range may contain deleted regions: a revert inside the bootstrap block of an earlier
+/// attempt, written before the restore point, leaves the block around the deleted region, and
+/// the bootstrap cursor skips it. The executor writes every range before the restore point that
+/// names it, so a prefix cut that retains the restore point retains its range.
+pub fn validate_restore_point_ranges<'a>(
+    restore_points: impl IntoIterator<Item = (OplogIndex, &'a OplogRegion)>,
+    cut_point: OplogIndex,
+    deleted_regions: &DeletedRegions,
+) -> Result<(), RevertUpdateBoundaryError> {
+    restore_points
+        .into_iter()
+        .filter(|(index, _)| *index <= cut_point && !deleted_regions.is_in_deleted_region(*index))
+        .find(|(_, range)| range.end > cut_point)
+        .map_or(Ok(()), |(index, range)| {
+            Err(RevertUpdateBoundaryError::DroppedBootstrapRange {
+                restore_point_index: index,
+                bootstrap: range.clone(),
+            })
+        })
 }
 
 /// Validates snapshot-update boundaries. Update outcomes are paired with pending updates by the
@@ -63,7 +119,7 @@ pub fn validate_snapshot_update_boundaries(
     deleted_regions: &DeletedRegions,
 ) -> Result<(), RevertUpdateBoundaryError> {
     // A manual update invocation changes only the manual admissions, and no queue element ends
-    // through one, so the check does not decode the invocation payloads.
+    // through one, so the check leaves the invocation entries out.
     entries
         .iter()
         .filter(|(_, entry)| !matches!(entry, OplogEntry::PendingAgentInvocation { .. }))
@@ -109,6 +165,46 @@ impl Display for SpanningConstruct {
                 "an open remote transaction (begun at oplog index {begin_index}, referenced at {reference_index})"
             ),
         }
+    }
+}
+
+/// The cut point that drops the last `number_of_invocations` invocations of an oplog whose last
+/// entry is at `last_index`: the index just before the `number_of_invocations`-th
+/// `AgentInvocationStarted`, counted back from `last_index`. Invocations in the region that a
+/// `Revert` entry dropped are not counted: the walk continues before that region. The walk reads
+/// only the entries that `retention` keeps: `None` when the retained oplog holds fewer
+/// invocations. A failed `read` ends the walk with its error.
+pub async fn cut_before_last_invocations<Read, ReadFut, E>(
+    read: Read,
+    retention: OplogRetention,
+    last_index: OplogIndex,
+    number_of_invocations: u64,
+) -> Result<Option<OplogIndex>, E>
+where
+    Read: Fn(OplogIndex) -> ReadFut,
+    ReadFut: Future<Output = Result<OplogEntry, E>>,
+{
+    if !retention.retains(last_index) {
+        return Ok(None);
+    }
+    let mut current = last_index;
+    let mut found = 0;
+    loop {
+        let continue_before = match read(current).await? {
+            OplogEntry::AgentInvocationStarted { .. } => {
+                found += 1;
+                if found == number_of_invocations {
+                    return Ok(Some(current.previous()));
+                }
+                current
+            }
+            OplogEntry::Revert { dropped_region, .. } => dropped_region.start.min(current),
+            _ => current,
+        };
+        if !retention.retains(continue_before.previous()) {
+            return Ok(None);
+        }
+        current = continue_before.previous();
     }
 }
 
@@ -164,12 +260,15 @@ where
             | OplogEntry::Cancelled { .. }
             | OplogEntry::CompletionDiscarded { .. }
             | OplogEntry::CompletionDelivered { .. }
+            | OplogEntry::FilesystemOrderingPoint { .. }
             | OplogEntry::AgentInvocationStarted { .. }
+            | OplogEntry::AgentInvocationReturned { .. }
             | OplogEntry::AgentInvocationFinished { .. }
+            | OplogEntry::AgentInvocationSettled { .. }
+            | OplogEntry::AgentInvocationFailed { .. }
             | OplogEntry::Suspend { .. }
             | OplogEntry::Error { .. }
             | OplogEntry::RecoverySucceeded { .. }
-            | OplogEntry::Jump { .. }
             | OplogEntry::Interrupted { .. }
             | OplogEntry::Exited { .. }
             | OplogEntry::PendingAgentInvocation { .. }
@@ -177,6 +276,7 @@ where
             | OplogEntry::SuccessfulUpdate { .. }
             | OplogEntry::FailedUpdate { .. }
             | OplogEntry::GrowMemory { .. }
+            | OplogEntry::MemorySizeReconciled { .. }
             | OplogEntry::CreateResource { .. }
             | OplogEntry::DropResource { .. }
             | OplogEntry::Log { .. }
@@ -189,6 +289,7 @@ where
             | OplogEntry::Snapshot { .. }
             | OplogEntry::SnapshotConfirmed { .. }
             | OplogEntry::SpanClosed { .. }
+            | OplogEntry::SecretStandInCreated { .. }
             | OplogEntry::OplogProcessorCheckpoint { .. }
             | OplogEntry::SetRetryPolicy { .. }
             | OplogEntry::RemoveRetryPolicy { .. }
@@ -207,8 +308,7 @@ where
             | OplogEntry::ToolAttachmentRead { .. }
             | OplogEntry::StreamRegistered { .. }
             | OplogEntry::StreamItems { .. }
-            | OplogEntry::StreamEnd { .. }
-            | OplogEntry::StreamCancel { .. }
+            | OplogEntry::StreamTerminal { .. }
             | OplogEntry::StreamSession { .. } => None,
         };
 
@@ -261,13 +361,15 @@ pub(crate) async fn streaming_acceptance_spans_cut(
         (
             OplogEntry::StreamSession { record, .. },
             OplogEntry::PendingAgentInvocation {
-                idempotency_key, ..
+                invocation_id: idempotency_key,
+                ..
             },
         ) => Ok(matches!(oplog.download_payload(record).await?,
                 StreamSessionRecord::Prepared(prepared) if prepared.attempt.session_key.idempotency_key == idempotency_key)),
         (
             OplogEntry::PendingAgentInvocation {
-                idempotency_key, ..
+                invocation_id: idempotency_key,
+                ..
             },
             OplogEntry::StreamSession { record, .. },
         ) => Ok(matches!(oplog.download_payload(record).await?,
@@ -312,8 +414,7 @@ where
             read(idx).await,
             OplogEntry::StreamRegistered { .. }
                 | OplogEntry::StreamItems { .. }
-                | OplogEntry::StreamEnd { .. }
-                | OplogEntry::StreamCancel { .. }
+                | OplogEntry::StreamTerminal { .. }
                 | OplogEntry::StreamSession { .. }
         ) {
             return Some(idx);

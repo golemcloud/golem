@@ -1,5 +1,4 @@
 use crate::app::{Output, TestContext, cmd, flag};
-use crate::workspace_path;
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::IntoResponse;
 use golem_cli::{fs, versions};
@@ -9,6 +8,71 @@ use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use test_r::{test, timeout};
+
+#[test]
+#[timeout("5 minutes")]
+async fn standalone_host_result_is_readable_on_tag_zero() {
+    let mut ctx = TestContext::new();
+    ctx.enable_native_conformance_tool();
+    ctx.start_server().await;
+    let wasm = crate::workspace_path()
+        .join("test-components/golem_it_tool_streaming_rust_caller_release.wasm");
+    fs::write_str(
+        ctx.cwd_path_join("golem.yaml"),
+        formatdoc! {r#"
+        manifestVersion: {version}
+        app: tag-zero-results
+        environments:
+          local:
+            server: local
+            tools:
+              defaults: []
+        components:
+          tag-zero-results:owner:
+            componentWasm: {wasm}
+            tools:
+              native-conformance: {{}}
+        "#, version = versions::sdk::MANIFEST, wasm = wasm.display()},
+    )
+    .unwrap();
+    assert!(ctx.cli([flag::YES, cmd::DEPLOY]).await.success_or_dump());
+    let output = ctx
+        .cli_with_input(
+            [
+                flag::YES,
+                "--format",
+                "json",
+                "tool",
+                "invoke",
+                "--component",
+                "tag-zero-results:owner",
+                "--idempotency-key",
+                "tag-zero-read-control",
+                "native-conformance",
+                "--",
+                "structured",
+                "host-asymmetric",
+                "17",
+            ],
+            &[],
+        )
+        .await;
+    assert!(output.success(), "{}", output.stderr_text());
+    let document: Value = serde_json::from_slice(output.stdout()).unwrap();
+    let receipt = &document["response"];
+    let owner: golem_common::model::AgentId =
+        serde_json::from_value(receipt["agentId"].clone()).unwrap();
+    assert!(owner.type_id().is_none(), "{receipt}");
+    let id = format!("{owner}.{}", receipt["idempotencyKey"].as_str().unwrap());
+    let found = ctx
+        .cli(["--format", "json", "invocation", "get", &id])
+        .await;
+    assert!(found.success_or_dump());
+    let found = found.stdout_json::<Value>().pop().unwrap();
+    assert_eq!(found["summary"]["invocationId"], id);
+    assert_eq!(found["result"]["result"], receipt["result"]);
+    assert!(found.to_string().contains("host-asymmetric"), "{found}");
+}
 
 #[test]
 #[timeout("5 minutes")]
@@ -74,7 +138,7 @@ async fn mcp_import_selectors_target_the_matching_deployment() {
     assert!(refresh.success_or_dump());
     assert!(refresh.stdout_contains("first-lookup"));
     assert_eq!(*listings.lock().unwrap(), ["/first"]);
-    let unresolved = "- url: '{{ GOL_875_MISSING_REVIEW_URL }}'";
+    let unresolved = "- url: '{{ DEFINITELY_MISSING_REVIEW_URL }}'";
     for imports in [
         format!("{unresolved}\n      {second}\n      {first}"),
         format!("{first}\n      {second}\n      {unresolved}"),
@@ -205,14 +269,6 @@ async fn mcp_import_parse_errors_do_not_log_url_secrets() {
 #[test]
 #[timeout("20 minutes")]
 async fn exported_native_tool_roundtrips_through_import_middleware_and_replays_offline() {
-    let contract: Value = serde_json::from_str(
-        &std::fs::read_to_string(workspace_path().join("test-data/gol-40/mcp-projection-v1.json"))
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(contract["contract"], "GOL-40-CONTRACT-2");
-    let mut contract_failures = Vec::new();
-
     let effects = Arc::new(Mutex::new(Vec::<String>::new()));
     let effect_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let effect_port = effect_listener.local_addr().unwrap().port();
@@ -248,7 +304,7 @@ async fn exported_native_tool_roundtrips_through_import_middleware_and_replays_o
                 let result = match body["method"].as_str() {
                     Some("tools/list") => projected_tools.lock().unwrap().clone().unwrap(),
                     Some("tools/call") => {
-                        let item_id = body["params"]["arguments"]["item-id"]
+                        let item_id = body["params"]["arguments"]["item_id"]
                             .as_str()
                             .unwrap()
                             .to_string();
@@ -259,7 +315,7 @@ async fn exported_native_tool_roundtrips_through_import_middleware_and_replays_o
                         if item_id == "reject" {
                             json!({
                                 "isError":true,
-                                "content":[{"type":"text","text":"{\"name\":\"rejected\",\"payload\":\"reject\"}"}]
+                                "content":[{"type":"text","text":"{\"error\":\"rejected\",\"payload\":\"reject\"}"}]
                             })
                         } else {
                             json!({
@@ -340,23 +396,22 @@ async fn exported_native_tool_roundtrips_through_import_middleware_and_replays_o
         .find(|tool| tool["name"] == "artifact_render")
         .unwrap();
     assert_eq!(
-        render["inputSchema"]["properties"]["item-id"]["type"],
+        render["inputSchema"]["properties"]["item_id"]["type"],
         "string"
     );
+    assert!(render["inputSchema"]["properties"].get("item-id").is_none());
     assert_eq!(
         render["inputSchema"]["properties"]["_stdin"]["type"],
         "string"
     );
     assert!(render["inputSchema"]["properties"]["_stdin"]["contentEncoding"].is_null());
     assert_eq!(render["outputSchema"]["type"], "object");
-    if !render["outputSchema"]["properties"]["id"].is_object()
-        || !render["outputSchema"]["properties"]["value"].is_null()
-    {
-        contract_failures.push(format!(
-            "CONTRACT-2 record results must expose fields directly without a value wrapper: {}",
-            render["outputSchema"]
-        ));
-    }
+    assert!(
+        render["outputSchema"]["properties"]["id"].is_object()
+            && render["outputSchema"]["properties"]["value"].is_null(),
+        "record results must expose fields directly without a value wrapper: {}",
+        render["outputSchema"]
+    );
     assert!(
         render["description"]
             .as_str()
@@ -368,29 +423,22 @@ async fn exported_native_tool_roundtrips_through_import_middleware_and_replays_o
         &client,
         &mcp_url,
         "tools/call",
-        json!({"name":"artifact_render","arguments":{"item-id":"direct","_stdin":"AAEC/w=="}}),
+        json!({"name":"artifact_render","arguments":{"item_id":"direct","_stdin":"AAEC/w=="}}),
     )
     .await;
     assert_exported_result(&direct, "direct", "AAEC/w==");
-    if !direct["structuredContent"]["id"].is_string()
-        || !direct["structuredContent"]["value"].is_null()
-    {
-        contract_failures.push(format!(
-            "CONTRACT-2 record results must expose fields directly in structuredContent: {}",
-            direct["structuredContent"]
-        ));
-    }
     let rejected = mcp_request(
         &client,
         &mcp_url,
         "tools/call",
-        json!({"name":"artifact_render","arguments":{"item-id":"reject","_stdin":""}}),
+        json!({"name":"artifact_render","arguments":{"item_id":"reject","_stdin":""}}),
     )
     .await;
     assert_eq!(rejected["isError"], true);
     let mapped: Value =
         serde_json::from_str(rejected["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(mapped["name"], "rejected");
+    assert_eq!(mapped["error"], "rejected");
+    assert!(mapped.get("name").is_none(), "{mapped}");
     assert_eq!(mapped["payload"], "reject");
 
     for (command, expected_fragments) in [
@@ -418,11 +466,10 @@ async fn exported_native_tool_roundtrips_through_import_middleware_and_replays_o
             format!("{}\n{}", deployed.stdout_text(), deployed.stderr_text())
         };
         for fragment in expected_fragments {
-            if !diagnostic.contains(fragment) {
-                contract_failures.push(format!(
-                    "unsupported {command} export did not report {fragment:?}: {diagnostic}"
-                ));
-            }
+            assert!(
+                diagnostic.contains(fragment),
+                "unsupported {command} export did not report {fragment:?}: {diagnostic}"
+            );
         }
     }
 
@@ -481,10 +528,10 @@ async fn exported_native_tool_roundtrips_through_import_middleware_and_replays_o
     assert_eq!(
         observed_effects
             .iter()
-            .filter(|path| path.as_str() == "/middleware/artifact-touch/golem-user")
+            .filter(|path| path.as_str() == "/middleware/artifact-touch/agent")
             .count(),
         2,
-        "the authenticated importing identity is visible to middleware before the MCP boundary: {:?}",
+        "the importing agent is the immediate caller that middleware sees before the MCP boundary: {:?}",
         observed_effects
     );
     assert_eq!(
@@ -548,13 +595,92 @@ async fn exported_native_tool_roundtrips_through_import_middleware_and_replays_o
         6,
         "a failed fresh invocation must not manufacture provider or middleware effects"
     );
-    assert!(
-        contract_failures.is_empty(),
-        "CONTRACT-2 failures:\n{}",
-        contract_failures.join("\n")
-    );
-
     effect_server.shutdown().await;
+}
+
+#[test]
+#[timeout("10 minutes")]
+async fn deploy_fails_for_an_exported_command_with_an_idempotency_key_option() {
+    let mut ctx = TestContext::new();
+    ctx.start_server().await;
+    let mcp_port = ctx.mcp_port();
+    fs::create_dir_all(ctx.cwd_path_join("mcp-roundtrip")).unwrap();
+    ctx.cd("mcp-roundtrip");
+    let new_component = |component: &'static str| {
+        ctx.cli([
+            flag::YES,
+            cmd::NEW,
+            ".",
+            flag::TEMPLATE,
+            "rust",
+            flag::COMPONENT_NAME,
+            component,
+        ])
+    };
+    assert!(
+        new_component("mcp-roundtrip:provider")
+            .await
+            .success_or_dump()
+    );
+    assert!(
+        new_component("mcp-roundtrip:export-owner")
+            .await
+            .success_or_dump()
+    );
+    write_roundtrip_manifest(&ctx, mcp_port, 0, true, false);
+    fs::write_str(
+        ctx.cwd_path_join("provider/src/counter_agent.rs"),
+        indoc! {r#"
+            use golem_rust::{tool_definition, tool_implementation};
+
+            #[tool_definition(version = "1.0.0")]
+            pub trait Artifact {
+                /// Render one artifact.
+                #[arg(idempotency_key = "option", required = true)]
+                fn render(&self, idempotency_key: String) -> String;
+
+                /// Touch one artifact.
+                fn touch(&self) -> String;
+            }
+
+            struct ArtifactImpl;
+
+            #[tool_implementation]
+            impl Artifact for ArtifactImpl {
+                fn render(&self, idempotency_key: String) -> String {
+                    idempotency_key
+                }
+
+                fn touch(&self) -> String {
+                    "touched".into()
+                }
+            }
+        "#},
+    )
+    .unwrap();
+
+    let built = ctx
+        .cli([flag::YES, "--environment", "export", cmd::BUILD])
+        .await;
+    assert!(built.success_or_dump());
+    let deployed = ctx
+        .cli([flag::YES, "--environment", "export", cmd::DEPLOY])
+        .await;
+    assert!(!deployed.success());
+    [
+        "`artifact render`",
+        "`idempotency-key`",
+        "`idempotency_key`",
+    ]
+    .into_iter()
+    .for_each(|fragment| {
+        assert!(
+            says(&deployed, fragment),
+            "deploy output does not name {fragment}: {}\n{}",
+            deployed.stdout_text(),
+            deployed.stderr_text()
+        )
+    });
 }
 
 // What the MCP server of a test does after its first tool lists.
@@ -799,18 +925,20 @@ async fn typescript_mcp_client_projects_contract_and_runs_imported_middleware() 
                             "type":"object",
                             "properties":{
                                 "item-id":{"type":"string","minLength":3},
-                                "includeHistory":{"type":"boolean","default":false}
+                                "includeHistory":{"type":"boolean","default":false},
+                                "payload":{}
                             },
-                            "required":["item-id"],
+                            "required":["item-id","payload"],
                             "additionalProperties":false
                         },
                         "outputSchema":{
                             "type":"object",
                             "properties":{
                                 "id":{"type":"string"},
-                                "revision":{"type":"integer","minimum":0}
+                                "revision":{"type":"integer","minimum":0},
+                                "payload":{}
                             },
-                            "required":["id","revision"],
+                            "required":["id","revision","payload"],
                             "additionalProperties":false
                         }
                     }]}),
@@ -827,6 +955,7 @@ async fn typescript_mcp_client_projects_contract_and_runs_imported_middleware() 
                         let Some(item_id) = arguments["item-id"].as_str().map(str::to_owned) else {
                             return StatusCode::BAD_REQUEST.into_response();
                         };
+                        let payload = arguments["payload"].clone();
                         calls.lock().unwrap().push(arguments);
                         if item_id == "error" {
                             json!({
@@ -851,7 +980,7 @@ async fn typescript_mcp_client_projects_contract_and_runs_imported_middleware() 
                                 _ => json!([{"type":"text","text":format!("stdout:{item_id}")}]),
                             };
                             json!({
-                                "structuredContent":{"id":item_id,"revision":7},
+                                "structuredContent":{"id":item_id,"revision":7,"payload":payload},
                                 "content":content
                             })
                         }
@@ -953,7 +1082,7 @@ async fn typescript_mcp_client_projects_contract_and_runs_imported_middleware() 
           methods: {
             async call({ itemId, includeHistory }) {
               try {
-                const invocation = CatalogLookupClient.newClient().catalog_lookup(includeHistory, itemId);
+                const invocation = CatalogLookupClient.newClient().catalog_lookup(includeHistory, itemId, { b: [1, null, { x: 'y' }], a: 1.5 });
                 const collected = await invocation.collect();
                 if (collected.result.status === 'rejected') throw collected.result.reason;
                 if (collected.stdout.status === 'rejected') throw collected.stdout.reason;
@@ -1020,7 +1149,8 @@ async fn typescript_mcp_client_projects_contract_and_runs_imported_middleware() 
             "text",
             false,
             vec![
-                "\"structured\":{\"id\":\"text\",\"revision\":\"7\"}",
+                "\"id\":\"text\"",
+                "\"revision\":\"7\"",
                 "\"tag\":\"streamed\"",
                 "stdout:text",
             ],
@@ -1028,10 +1158,7 @@ async fn typescript_mcp_client_projects_contract_and_runs_imported_middleware() 
         (
             "none",
             false,
-            vec![
-                "\"structured\":{\"id\":\"none\",\"revision\":\"7\"}",
-                "\"tag\":\"none\"",
-            ],
+            vec!["\"id\":\"none\"", "\"revision\":\"7\"", "\"tag\":\"none\""],
         ),
         ("blocks", true, vec!["\"tag\":\"blocks\"", "left", "right"]),
         (
@@ -1049,7 +1176,7 @@ async fn typescript_mcp_client_projects_contract_and_runs_imported_middleware() 
                 flag::YES,
                 cmd::AGENT,
                 cmd::INVOKE,
-                "TypeScriptMcpConsumer(\"contract-2\")",
+                "TypeScriptMcpConsumer(\"projection\")",
                 "call",
                 &serde_json::to_string(item_id).unwrap(),
                 if include_history { "true" } else { "false" },
@@ -1074,16 +1201,23 @@ async fn typescript_mcp_client_projects_contract_and_runs_imported_middleware() 
                 "missing {fragment} for {item_id}: {observed}"
             );
         }
+        if item_id != "error" {
+            let projected: Value = serde_json::from_str(observed.lines().next().unwrap()).unwrap();
+            assert_eq!(
+                projected["structured"],
+                json!({"id":item_id,"revision":"7","payload":{"b":[1,null,{"x":"y"}],"a":1.5}})
+            );
+        }
     }
     assert_eq!(
         *calls.lock().unwrap(),
         vec![
-            json!({"item-id":"text","includeHistory":false}),
-            json!({"item-id":"none","includeHistory":false}),
-            json!({"item-id":"blocks","includeHistory":true}),
-            json!({"item-id":"resource","includeHistory":false}),
-            json!({"item-id":"error","includeHistory":false}),
-            json!({"item-id":"middleware","includeHistory":true}),
+            json!({"item-id":"text","includeHistory":false,"payload":{"b":[1,null,{"x":"y"}],"a":1.5}}),
+            json!({"item-id":"none","includeHistory":false,"payload":{"b":[1,null,{"x":"y"}],"a":1.5}}),
+            json!({"item-id":"blocks","includeHistory":true,"payload":{"b":[1,null,{"x":"y"}],"a":1.5}}),
+            json!({"item-id":"resource","includeHistory":false,"payload":{"b":[1,null,{"x":"y"}],"a":1.5}}),
+            json!({"item-id":"error","includeHistory":false,"payload":{"b":[1,null,{"x":"y"}],"a":1.5}}),
+            json!({"item-id":"middleware","includeHistory":true,"payload":{"b":[1,null,{"x":"y"}],"a":1.5}}),
         ]
     );
     upstream.shutdown().await;
@@ -1218,6 +1352,11 @@ async fn rust_mcp_clients_use_registry_credentials_and_replay_offline() {
         .unwrap();
     });
     let mut ctx = TestContext::new();
+    // Keep periodic discovery outside the explicit refresh request count.
+    ctx.add_env_var(
+        "GOLEM_ADVANCED__REGISTRY_SERVICE__MCP_IMPORT__REFRESH_INTERVAL",
+        "1h",
+    );
     ctx.start_server().await;
     let output = ctx
         .cli([
@@ -1728,7 +1867,7 @@ fn write_roundtrip_provider(ctx: &TestContext, effect_port: u16) {
                     stdin: InputStream,
                     stdout: OutputStream,
                     diagnostics: OutputStream,
-                    principal: golem_rust::tool::Principal,
+                    ctx: golem_rust::tool::InvocationContext,
                 ) -> Result<Rendered, RenderError>;
 
                 /// Record one projectable non-streaming effect.
@@ -1736,7 +1875,7 @@ fn write_roundtrip_provider(ctx: &TestContext, effect_port: u16) {
                 async fn touch(
                     &self,
                     item_id: String,
-                    principal: golem_rust::tool::Principal,
+                    ctx: golem_rust::tool::InvocationContext,
                 ) -> Result<Rendered, RenderError>;
 
                 /// This command is intentionally not projectable to MCP.
@@ -1756,9 +1895,9 @@ fn write_roundtrip_provider(ctx: &TestContext, effect_port: u16) {
                     mut stdin: InputStream,
                     mut stdout: OutputStream,
                     mut diagnostics: OutputStream,
-                    principal: golem_rust::tool::Principal,
+                    ctx: golem_rust::tool::InvocationContext,
                 ) -> Result<Rendered, RenderError> {{
-                    record_effect(&format!("/provider/{{item_id}}/{{}}", principal_class(&principal))).await;
+                    record_effect(&format!("/provider/{{item_id}}/{{}}", principal_class(ctx.caller().immediate()))).await;
                     let mut bytes = Vec::new();
                     while let Some(chunk) = stdin.next().await {{
                         bytes.extend(chunk.expect("MCP stdin is readable"));
@@ -1776,7 +1915,7 @@ fn write_roundtrip_provider(ctx: &TestContext, effect_port: u16) {
                         Ok(Rendered {{
                             id: item_id,
                             revision: 23,
-                            principal: principal_class(&principal).to_string(),
+                            principal: principal_class(ctx.caller().immediate()).to_string(),
                         }})
                     }}
                 }}
@@ -1784,16 +1923,16 @@ fn write_roundtrip_provider(ctx: &TestContext, effect_port: u16) {
                 async fn touch(
                     &self,
                     item_id: String,
-                    principal: golem_rust::tool::Principal,
+                    ctx: golem_rust::tool::InvocationContext,
                 ) -> Result<Rendered, RenderError> {{
-                    record_effect(&format!("/provider/{{item_id}}/{{}}", principal_class(&principal))).await;
+                    record_effect(&format!("/provider/{{item_id}}/{{}}", principal_class(ctx.caller().immediate()))).await;
                     if item_id == "reject" {{
                         Err(RenderError::Rejected {{ item_id }})
                     }} else {{
                         Ok(Rendered {{
                             id: item_id,
                             revision: 23,
-                            principal: principal_class(&principal).to_string(),
+                            principal: principal_class(ctx.caller().immediate()).to_string(),
                         }})
                     }}
                 }}
@@ -1808,12 +1947,7 @@ fn write_roundtrip_provider(ctx: &TestContext, effect_port: u16) {
             }}
 
             fn principal_class(principal: &golem_rust::tool::Principal) -> &'static str {{
-                match principal {{
-                    golem_rust::tool::Principal::Anonymous => "anonymous",
-                    golem_rust::tool::Principal::Oidc(_) => "oidc",
-                    golem_rust::tool::Principal::Agent(_) => "agent",
-                    golem_rust::tool::Principal::GolemUser(_) => "golem-user",
-                }}
+                principal.kind().as_str()
             }}
 
             async fn record_effect(path: &str) {{
@@ -1848,7 +1982,7 @@ fn write_roundtrip_middleware(ctx: &TestContext, effect_port: u16) {
         ctx.cwd_path_join("middleware/src/counter_agent.rs"),
         formatdoc! {r#"
             use futures_concurrency::prelude::*;
-            use golem_rust::tool::{{InputStream, InvocationResult, OutputStream, Principal, RawCustomToolError, Tool, ToolInvokeError, UnderlyingTool}};
+            use golem_rust::tool::{{InputStream, InvocationResult, InvocationContext, OutputStream, RawCustomToolError, Tool, ToolInvokeError, UnderlyingTool}};
             use golem_rust::{{TypedSchemaValue, universal_tool_middleware}};
 
             #[universal_tool_middleware(name = "roundtrip-audit")]
@@ -1860,20 +1994,15 @@ fn write_roundtrip_middleware(ctx: &TestContext, effect_port: u16) {
                 stdin: Option<InputStream>,
                 stdout: Option<OutputStream>,
                 stderr: Option<OutputStream>,
-                principal: Principal,
+                ctx: InvocationContext,
                 underlying: UnderlyingTool,
             ) -> Result<InvocationResult, ToolInvokeError<RawCustomToolError>> {{
-                record_effect(&format!("/middleware/{{tool_name}}/{{}}", principal_class(&principal))).await;
+                record_effect(&format!("/middleware/{{tool_name}}/{{}}", principal_class(ctx.caller().immediate()))).await;
                 underlying.invoke_forwarding_outputs(command_path, input, stdin, stdout, stderr).await
             }}
 
-            fn principal_class(principal: &Principal) -> &'static str {{
-                match principal {{
-                    Principal::Anonymous => "anonymous",
-                    Principal::Oidc(_) => "oidc",
-                    Principal::Agent(_) => "agent",
-                    Principal::GolemUser(_) => "golem-user",
-                }}
+            fn principal_class(principal: &golem_rust::tool::Principal) -> &'static str {{
+                principal.kind().as_str()
             }}
 
             async fn record_effect(path: &str) {{
@@ -2003,28 +2132,13 @@ async fn mcp_response(client: &reqwest::Client, url: &str, method: &str, params:
         .send()
         .await
         .unwrap();
-    let session = initialize
-        .headers()
-        .get("mcp-session-id")
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .to_string();
     assert!(initialize.status().is_success());
+    assert!(!initialize.headers().contains_key("mcp-session-id"));
     parse_mcp_sse(&initialize.text().await.unwrap());
-    let initialized = client
-        .post(url)
-        .header("Accept", "application/json, text/event-stream")
-        .header("mcp-session-id", &session)
-        .json(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
-        .send()
-        .await
-        .unwrap();
-    assert!(initialized.status().is_success());
     let response = client
         .post(url)
         .header("Accept", "application/json, text/event-stream")
-        .header("mcp-session-id", session)
+        .header("MCP-Protocol-Version", "2025-03-26")
         .json(&json!({"jsonrpc":"2.0","id":2,"method":method,"params":params}))
         .send()
         .await
@@ -2035,11 +2149,11 @@ async fn mcp_response(client: &reqwest::Client, url: &str, method: &str, params:
 
 fn assert_exported_result(result: &Value, item_id: &str, stdout: &str) {
     assert_eq!(result["isError"], false);
-    let structured = if result["structuredContent"]["value"].is_object() {
-        &result["structuredContent"]["value"]
-    } else {
-        &result["structuredContent"]
-    };
+    let structured = &result["structuredContent"];
+    assert!(
+        structured["value"].is_null(),
+        "record results must expose fields directly in structuredContent: {structured}"
+    );
     assert_eq!(structured["id"], item_id);
     assert_eq!(structured["revision"], "23");
     assert_eq!(structured["principal"], "anonymous");
@@ -2059,34 +2173,6 @@ fn assert_exported_result(result: &Value, item_id: &str, stdout: &str) {
         result["content"][2]["_meta"]["golem.cloud/tool-channel"],
         "stderr"
     );
-}
-
-#[test]
-fn exported_result_assertion_accepts_contract_2_record_shape() {
-    let structured = json!({
-        "id": "direct",
-        "revision": "23",
-        "principal": "anonymous"
-    });
-    let result = json!({
-        "isError": false,
-        "structuredContent": structured,
-        "content": [
-            {"type": "text", "text": structured.to_string()},
-            {
-                "type": "text",
-                "text": "AAEC/w==",
-                "_meta": {"golem.cloud/tool-channel": "stdout"}
-            },
-            {
-                "type": "text",
-                "text": "warning:direct",
-                "_meta": {"golem.cloud/tool-channel": "stderr"}
-            }
-        ]
-    });
-
-    assert_exported_result(&result, "direct", "AAEC/w==");
 }
 
 fn generated_source_text(root: &std::path::Path) -> String {

@@ -4,24 +4,27 @@ use super::{
     SnapshotAssistedUpdateMetadata, SuccessfulUpdate, TypedAgentConfigEntry, UpdateRecord,
 };
 use super::{
-    AgentConfigSource, AgentHttpAuthDetails, AgentInvocationMode, AgentMode, AgentPrincipal,
-    CachePolicy, CachePolicyTtl, CorsOptions, CustomHttpMethod, DurableStreamInputSlotSource,
-    DurableStreamOutputSlotSource, DurableStreamRouteLoadOptions, DurableStreamRouteOptions,
-    DurableStreamSlotOptions, DurableStreamSlotSource, FileResponseHeader, GolemUserPrincipal,
-    HeaderVariable, HttpEndpointDetails, HttpMethod, HttpMountDetails, LiteralSegment,
-    OidcPrincipal, PathSegment, PathVariable, PhantomIdBinding, PhantomIdBindingDetails, Principal,
-    QueryVariable, ReadOnlyConfig, RegisteredAgentType, RegisteredAgentTypeImplementer,
-    Snapshotting, SnapshottingConfig, SnapshottingEveryNInvocation, SnapshottingPeriodic,
-    SystemVariable, SystemVariableSegment,
+    AgentConfigSource, AgentHttpAuthDetails, AgentIdBinding, AgentIdBindingDetails,
+    AgentInvocationMode, AgentMode, CachePolicy, CachePolicyTtl, CorsOptions, HttpEndpointDetails,
+    HttpMethod, HttpMountDetails, PathSegment, ReadOnlyConfig, RegisteredAgentType,
+    RegisteredAgentTypeImplementer, Snapshotting, SnapshottingConfig, SnapshottingEveryNInvocation,
+    SnapshottingPeriodic, SystemVariable, SystemVariableSegment,
 };
 use super::{AgentUpdateMode, RevertLastInvocations, RevertToOplogIndex, RevertWorkerTarget};
 use crate::base_model::AgentFingerprint;
-use crate::base_model::agent::{ExactFileMapping, FileMapping, SubtreeFileMapping};
-use crate::base_model::environment_plugin_grant::EnvironmentPluginGrantId;
-use crate::model::Empty;
-use crate::model::oplog::{AgentResourceId, OplogErrorKind};
+use crate::base_model::agent::AgentTypeName;
+use crate::base_model::caller::{
+    AccountAuthentication, AccountPrincipal, AgentPrincipal, Caller, ClaimVisibility, Claims, Pair,
+    Principal, PrincipalRef, PublicAccountPrincipal, PublicAgentPrincipal, PublicCaller,
+    PublicClaims, PublicPrincipal, PublicTokenProvenance, PublicToolPrincipal, PublicUserPrincipal,
+    TokenProvenance, ToolPrincipal, UserPrincipal,
+};
+use crate::base_model::component::PluginInstallationId;
+use crate::base_model::tool::ToolName;
+use crate::model::oplog::{AgentResourceId, OplogErrorKind, ReplayDivergence};
 use crate::model::regions::OplogRegion;
 use crate::model::{AgentResourceDescription, OplogIndex};
+use golem_schema::Empty;
 use std::collections::HashSet;
 
 impl From<golem_api_grpc::proto::golem::component::AgentMode> for AgentMode {
@@ -85,7 +88,6 @@ impl TryFrom<golem_api_grpc::proto::golem::component::ReadOnlyConfig> for ReadOn
                 .cache_policy
                 .ok_or_else(|| "Missing field: cache_policy".to_string())?
                 .try_into()?,
-            uses_principal: value.uses_principal,
         })
     }
 }
@@ -94,7 +96,6 @@ impl From<ReadOnlyConfig> for golem_api_grpc::proto::golem::component::ReadOnlyC
     fn from(value: ReadOnlyConfig) -> Self {
         golem_api_grpc::proto::golem::component::ReadOnlyConfig {
             cache_policy: Some(value.cache_policy.into()),
-            uses_principal: value.uses_principal,
         }
     }
 }
@@ -220,9 +221,16 @@ impl TryFrom<golem_api_grpc::proto::golem::component::HttpMountDetails> for Http
                 .collect::<Result<_, _>>()?,
             auth_details: value.auth_details.map(TryInto::try_into).transpose()?,
             phantom_agent: value.phantom_agent,
-            phantom_id_binding: value
-                .phantom_id_binding
-                .map(TryInto::try_into)
+            agent_id_binding: value.agent_id_binding.map(TryInto::try_into).transpose()?,
+            create_route: value
+                .create_route
+                .map(|route| {
+                    route
+                        .path
+                        .into_iter()
+                        .map(TryInto::try_into)
+                        .collect::<Result<Vec<_>, _>>()
+                })
                 .transpose()?,
             cors_options: value
                 .cors_options
@@ -259,7 +267,12 @@ impl From<HttpMountDetails> for golem_api_grpc::proto::golem::component::HttpMou
             path_prefix: value.path_prefix.into_iter().map(Into::into).collect(),
             auth_details: value.auth_details.map(Into::into),
             phantom_agent: value.phantom_agent,
-            phantom_id_binding: value.phantom_id_binding.map(Into::into),
+            agent_id_binding: value.agent_id_binding.map(Into::into),
+            create_route: value.create_route.map(|path| {
+                golem_api_grpc::proto::golem::component::HttpCreateRoute {
+                    path: path.into_iter().map(Into::into).collect(),
+                }
+            }),
             cors_options: Some(value.cors_options.into()),
             webhook_suffix: value.webhook_suffix.into_iter().map(Into::into).collect(),
             static_bindings: value.static_bindings.into_iter().map(Into::into).collect(),
@@ -278,97 +291,33 @@ impl From<HttpMountDetails> for golem_api_grpc::proto::golem::component::HttpMou
     }
 }
 
-impl TryFrom<golem_api_grpc::proto::golem::component::PhantomIdBinding> for PhantomIdBinding {
+impl TryFrom<golem_api_grpc::proto::golem::component::AgentIdBinding> for AgentIdBinding {
     type Error = String;
 
     fn try_from(
-        value: golem_api_grpc::proto::golem::component::PhantomIdBinding,
+        value: golem_api_grpc::proto::golem::component::AgentIdBinding,
     ) -> Result<Self, Self::Error> {
-        use golem_api_grpc::proto::golem::component::phantom_id_binding::Source;
-        match value.source.ok_or("Missing PhantomIdBinding.source")? {
-            Source::Path(value) => Ok(Self::Path(PhantomIdBindingDetails {
-                name: value.name,
-                optional: value.optional,
-            })),
-            Source::Query(value) => Ok(Self::Query(PhantomIdBindingDetails {
-                name: value.name,
-                optional: value.optional,
-            })),
+        use golem_api_grpc::proto::golem::component::agent_id_binding::Source;
+        match value.source.ok_or("Missing AgentIdBinding.source")? {
+            Source::Path(value) => Ok(Self::Path(AgentIdBindingDetails { name: value.name })),
+            Source::Query(value) => Ok(Self::Query(AgentIdBindingDetails { name: value.name })),
         }
     }
 }
 
-impl From<PhantomIdBinding> for golem_api_grpc::proto::golem::component::PhantomIdBinding {
-    fn from(value: PhantomIdBinding) -> Self {
+impl From<AgentIdBinding> for golem_api_grpc::proto::golem::component::AgentIdBinding {
+    fn from(value: AgentIdBinding) -> Self {
         use golem_api_grpc::proto::golem::component::{
-            PhantomIdBindingDetails, phantom_id_binding::Source,
+            AgentIdBindingDetails, agent_id_binding::Source,
         };
         Self {
             source: Some(match value {
-                PhantomIdBinding::Path(value) => Source::Path(PhantomIdBindingDetails {
-                    name: value.name,
-                    optional: value.optional,
-                }),
-                PhantomIdBinding::Query(value) => Source::Query(PhantomIdBindingDetails {
-                    name: value.name,
-                    optional: value.optional,
-                }),
-            }),
-        }
-    }
-}
-
-impl From<golem_api_grpc::proto::golem::component::FileResponseHeader> for FileResponseHeader {
-    fn from(value: golem_api_grpc::proto::golem::component::FileResponseHeader) -> Self {
-        Self {
-            name: value.name,
-            value: value.value,
-        }
-    }
-}
-
-impl From<FileResponseHeader> for golem_api_grpc::proto::golem::component::FileResponseHeader {
-    fn from(value: FileResponseHeader) -> Self {
-        Self {
-            name: value.name,
-            value: value.value,
-        }
-    }
-}
-
-impl TryFrom<golem_api_grpc::proto::golem::component::FileMapping> for FileMapping {
-    type Error = String;
-
-    fn try_from(
-        value: golem_api_grpc::proto::golem::component::FileMapping,
-    ) -> Result<Self, Self::Error> {
-        use golem_api_grpc::proto::golem::component::file_mapping::Value;
-        match value.value.ok_or("Missing FileMapping.value")? {
-            Value::Exact(mapping) => Ok(Self::Exact(ExactFileMapping {
-                public_path: mapping.public_path,
-                file_path: mapping.file_path,
-            })),
-            Value::Subtree(mapping) => Ok(Self::Subtree(SubtreeFileMapping {
-                public_prefix: mapping.public_prefix,
-                filesystem_root: mapping.filesystem_root,
-            })),
-        }
-    }
-}
-
-impl From<FileMapping> for golem_api_grpc::proto::golem::component::FileMapping {
-    fn from(value: FileMapping) -> Self {
-        use golem_api_grpc::proto::golem::component::{self as proto, file_mapping::Value};
-        Self {
-            value: Some(match value {
-                FileMapping::Exact(mapping) => Value::Exact(proto::ExactFileMapping {
-                    public_path: mapping.public_path,
-                    file_path: mapping.file_path,
-                }),
-                FileMapping::Subtree(mapping) => Value::Subtree(proto::SubtreeFileMapping {
-                    public_prefix: mapping.public_prefix,
-                    filesystem_root: mapping.filesystem_root,
-                }),
+                AgentIdBinding::Path(value) => {
+                    Source::Path(AgentIdBindingDetails { name: value.name })
+                }
+                AgentIdBinding::Query(value) => {
+                    Source::Query(AgentIdBindingDetails { name: value.name })
+                }
             }),
         }
     }
@@ -390,22 +339,15 @@ impl TryFrom<golem_api_grpc::proto::golem::component::HttpEndpointDetails> for H
                 .into_iter()
                 .map(TryInto::try_into)
                 .collect::<Result<_, _>>()?,
-            header_vars: value
-                .header_vars
-                .into_iter()
-                .map(TryInto::try_into)
-                .collect::<Result<_, _>>()?,
-            query_vars: value
-                .query_vars
-                .into_iter()
-                .map(TryInto::try_into)
-                .collect::<Result<_, _>>()?,
+            header_vars: value.header_vars.into_iter().map(Into::into).collect(),
+            query_vars: value.query_vars.into_iter().map(Into::into).collect(),
             auth_details: value.auth_details.map(TryInto::try_into).transpose()?,
             cors_options: value
                 .cors_options
                 .ok_or_else(|| "Missing field: cors_options".to_string())?
                 .try_into()?,
             durable_streams: value.durable_streams.map(TryInto::try_into).transpose()?,
+            mode: value.mode.map(TryInto::try_into).transpose()?,
         })
     }
 }
@@ -420,132 +362,9 @@ impl From<HttpEndpointDetails> for golem_api_grpc::proto::golem::component::Http
             auth_details: value.auth_details.map(Into::into),
             cors_options: Some(value.cors_options.into()),
             durable_streams: value.durable_streams.map(Into::into),
-        }
-    }
-}
-
-impl TryFrom<golem_api_grpc::proto::golem::component::DurableStreamRouteOptions>
-    for DurableStreamRouteOptions
-{
-    type Error = String;
-
-    fn try_from(
-        value: golem_api_grpc::proto::golem::component::DurableStreamRouteOptions,
-    ) -> Result<Self, Self::Error> {
-        Ok(Self {
-            slots: value
-                .slots
-                .into_iter()
-                .map(TryInto::try_into)
-                .collect::<Result<_, _>>()?,
-            allow_external_writes: value.allow_external_writes,
-            allow_stream_delete: value.allow_stream_delete,
-            allow_invocation_delete: value.allow_invocation_delete,
-            load: value.load.map(Into::into),
-        })
-    }
-}
-
-impl From<DurableStreamRouteOptions>
-    for golem_api_grpc::proto::golem::component::DurableStreamRouteOptions
-{
-    fn from(value: DurableStreamRouteOptions) -> Self {
-        Self {
-            slots: value.slots.into_iter().map(Into::into).collect(),
-            allow_external_writes: value.allow_external_writes,
-            allow_stream_delete: value.allow_stream_delete,
-            allow_invocation_delete: value.allow_invocation_delete,
-            load: value.load.map(Into::into),
-        }
-    }
-}
-
-impl TryFrom<golem_api_grpc::proto::golem::component::DurableStreamSlotOptions>
-    for DurableStreamSlotOptions
-{
-    type Error = String;
-
-    fn try_from(
-        value: golem_api_grpc::proto::golem::component::DurableStreamSlotOptions,
-    ) -> Result<Self, Self::Error> {
-        Ok(Self {
-            source: value
-                .source
-                .ok_or_else(|| "Missing field: durable_stream_slot_options.source".to_string())?
-                .try_into()?,
-            name: value.name,
-            content_type: value.content_type,
-        })
-    }
-}
-
-impl From<DurableStreamSlotOptions>
-    for golem_api_grpc::proto::golem::component::DurableStreamSlotOptions
-{
-    fn from(value: DurableStreamSlotOptions) -> Self {
-        Self {
-            source: Some(value.source.into()),
-            name: value.name,
-            content_type: value.content_type,
-        }
-    }
-}
-
-impl TryFrom<golem_api_grpc::proto::golem::component::DurableStreamSlotSource>
-    for DurableStreamSlotSource
-{
-    type Error = String;
-
-    fn try_from(
-        value: golem_api_grpc::proto::golem::component::DurableStreamSlotSource,
-    ) -> Result<Self, Self::Error> {
-        use golem_api_grpc::proto::golem::component::durable_stream_slot_source::Value;
-
-        match value
-            .value
-            .ok_or_else(|| "Missing oneof: durable_stream_slot_source.value".to_string())?
-        {
-            Value::Input(name) => Ok(Self::Input(DurableStreamInputSlotSource { name })),
-            Value::Output(name) => Ok(Self::Output(DurableStreamOutputSlotSource { name })),
-        }
-    }
-}
-
-impl From<DurableStreamSlotSource>
-    for golem_api_grpc::proto::golem::component::DurableStreamSlotSource
-{
-    fn from(value: DurableStreamSlotSource) -> Self {
-        use golem_api_grpc::proto::golem::component::durable_stream_slot_source::Value;
-
-        Self {
-            value: Some(match value {
-                DurableStreamSlotSource::Input(source) => Value::Input(source.name),
-                DurableStreamSlotSource::Output(source) => Value::Output(source.name),
-            }),
-        }
-    }
-}
-
-impl From<golem_api_grpc::proto::golem::component::DurableStreamRouteLoadOptions>
-    for DurableStreamRouteLoadOptions
-{
-    fn from(value: golem_api_grpc::proto::golem::component::DurableStreamRouteLoadOptions) -> Self {
-        Self {
-            max_concurrent_readers_per_stream: value.max_concurrent_readers_per_stream,
-            max_append_requests_per_second_per_stream: value
-                .max_append_requests_per_second_per_stream,
-        }
-    }
-}
-
-impl From<DurableStreamRouteLoadOptions>
-    for golem_api_grpc::proto::golem::component::DurableStreamRouteLoadOptions
-{
-    fn from(value: DurableStreamRouteLoadOptions) -> Self {
-        Self {
-            max_concurrent_readers_per_stream: value.max_concurrent_readers_per_stream,
-            max_append_requests_per_second_per_stream: value
-                .max_append_requests_per_second_per_stream,
+            mode: value
+                .mode
+                .map(|mode| golem_schema::proto::golem::http::HttpRouteMode::from(mode) as i32),
         }
     }
 }
@@ -556,33 +375,13 @@ impl TryFrom<golem_api_grpc::proto::golem::component::HttpMethod> for HttpMethod
     fn try_from(
         value: golem_api_grpc::proto::golem::component::HttpMethod,
     ) -> Result<Self, Self::Error> {
-        use golem_api_grpc::proto::golem::component::StandardHttpMethod;
         use golem_api_grpc::proto::golem::component::http_method::Value;
 
         match value
             .value
             .ok_or_else(|| "Missing oneof: value".to_string())?
         {
-            Value::Standard(inner) => {
-                let typed =
-                    golem_api_grpc::proto::golem::component::StandardHttpMethod::try_from(inner)
-                        .unwrap_or_default();
-                match typed {
-                    StandardHttpMethod::Get => Ok(Self::Get(Empty {})),
-                    StandardHttpMethod::Head => Ok(Self::Head(Empty {})),
-                    StandardHttpMethod::Post => Ok(Self::Post(Empty {})),
-                    StandardHttpMethod::Put => Ok(Self::Put(Empty {})),
-                    StandardHttpMethod::Delete => Ok(Self::Delete(Empty {})),
-                    StandardHttpMethod::Connect => Ok(Self::Connect(Empty {})),
-                    StandardHttpMethod::Options => Ok(Self::Options(Empty {})),
-                    StandardHttpMethod::Trace => Ok(Self::Trace(Empty {})),
-                    StandardHttpMethod::Patch => Ok(Self::Patch(Empty {})),
-                    StandardHttpMethod::Unspecified => {
-                        Err("Unknown http method variant".to_string())
-                    }
-                }
-            }
-            Value::Custom(c) => Ok(HttpMethod::Custom(CustomHttpMethod { value: c })),
+            Value::Method(method) => Ok(Self::Method(method.try_into()?)),
             Value::Any(_) => Ok(HttpMethod::Any(Empty {})),
         }
     }
@@ -590,21 +389,11 @@ impl TryFrom<golem_api_grpc::proto::golem::component::HttpMethod> for HttpMethod
 
 impl From<HttpMethod> for golem_api_grpc::proto::golem::component::HttpMethod {
     fn from(value: HttpMethod) -> Self {
-        use golem_api_grpc::proto::golem::component::StandardHttpMethod;
         use golem_api_grpc::proto::golem::component::http_method::Value;
 
         Self {
             value: Some(match value {
-                HttpMethod::Get(_) => Value::Standard(StandardHttpMethod::Get.into()),
-                HttpMethod::Head(_) => Value::Standard(StandardHttpMethod::Head.into()),
-                HttpMethod::Post(_) => Value::Standard(StandardHttpMethod::Post.into()),
-                HttpMethod::Put(_) => Value::Standard(StandardHttpMethod::Put.into()),
-                HttpMethod::Delete(_) => Value::Standard(StandardHttpMethod::Delete.into()),
-                HttpMethod::Connect(_) => Value::Standard(StandardHttpMethod::Connect.into()),
-                HttpMethod::Options(_) => Value::Standard(StandardHttpMethod::Options.into()),
-                HttpMethod::Trace(_) => Value::Standard(StandardHttpMethod::Trace.into()),
-                HttpMethod::Patch(_) => Value::Standard(StandardHttpMethod::Patch.into()),
-                HttpMethod::Custom(c) => Value::Custom(c.value),
+                HttpMethod::Method(method) => Value::Method(method.into()),
                 HttpMethod::Any(_) => Value::Any(golem_schema::proto::golem::common::Empty {}),
             }),
         }
@@ -643,10 +432,8 @@ impl TryFrom<golem_api_grpc::proto::golem::component::PathSegment> for PathSegme
             .value
             .ok_or_else(|| "Missing field: value".to_string())?
         {
-            Value::Literal(v) => Ok(Self::Literal(v.try_into()?)),
+            Value::Segment(v) => Ok(Self::Segment(v.try_into()?)),
             Value::SystemVariable(v) => Ok(Self::SystemVariable(v.try_into()?)),
-            Value::PathVariable(v) => Ok(Self::PathVariable(v.try_into()?)),
-            Value::RemainingPathVariable(v) => Ok(Self::RemainingPathVariable(v.try_into()?)),
         }
     }
 }
@@ -657,28 +444,10 @@ impl From<PathSegment> for golem_api_grpc::proto::golem::component::PathSegment 
 
         Self {
             value: Some(match value {
-                PathSegment::Literal(v) => Value::Literal(v.into()),
+                PathSegment::Segment(v) => Value::Segment(v.into()),
                 PathSegment::SystemVariable(v) => Value::SystemVariable(v.into()),
-                PathSegment::PathVariable(v) => Value::PathVariable(v.into()),
-                PathSegment::RemainingPathVariable(v) => Value::RemainingPathVariable(v.into()),
             }),
         }
-    }
-}
-
-impl TryFrom<golem_api_grpc::proto::golem::component::LiteralSegment> for LiteralSegment {
-    type Error = String;
-
-    fn try_from(
-        value: golem_api_grpc::proto::golem::component::LiteralSegment,
-    ) -> Result<Self, Self::Error> {
-        Ok(Self { value: value.value })
-    }
-}
-
-impl From<LiteralSegment> for golem_api_grpc::proto::golem::component::LiteralSegment {
-    fn from(value: LiteralSegment) -> Self {
-        Self { value: value.value }
     }
 }
 
@@ -736,70 +505,6 @@ impl From<SystemVariable> for golem_api_grpc::proto::golem::component::SystemVar
     }
 }
 
-impl TryFrom<golem_api_grpc::proto::golem::component::PathVariable> for PathVariable {
-    type Error = String;
-
-    fn try_from(
-        value: golem_api_grpc::proto::golem::component::PathVariable,
-    ) -> Result<Self, Self::Error> {
-        Ok(Self {
-            variable_name: value.variable_name,
-        })
-    }
-}
-
-impl From<PathVariable> for golem_api_grpc::proto::golem::component::PathVariable {
-    fn from(value: PathVariable) -> Self {
-        Self {
-            variable_name: value.variable_name,
-        }
-    }
-}
-
-impl TryFrom<golem_api_grpc::proto::golem::component::HeaderVariable> for HeaderVariable {
-    type Error = String;
-
-    fn try_from(
-        value: golem_api_grpc::proto::golem::component::HeaderVariable,
-    ) -> Result<Self, Self::Error> {
-        Ok(Self {
-            header_name: value.header_name,
-            variable_name: value.variable_name,
-        })
-    }
-}
-
-impl From<HeaderVariable> for golem_api_grpc::proto::golem::component::HeaderVariable {
-    fn from(value: HeaderVariable) -> Self {
-        Self {
-            header_name: value.header_name,
-            variable_name: value.variable_name,
-        }
-    }
-}
-
-impl TryFrom<golem_api_grpc::proto::golem::component::QueryVariable> for QueryVariable {
-    type Error = String;
-
-    fn try_from(
-        value: golem_api_grpc::proto::golem::component::QueryVariable,
-    ) -> Result<Self, Self::Error> {
-        Ok(Self {
-            query_param_name: value.query_param_name,
-            variable_name: value.variable_name,
-        })
-    }
-}
-
-impl From<QueryVariable> for golem_api_grpc::proto::golem::component::QueryVariable {
-    fn from(value: QueryVariable) -> Self {
-        Self {
-            query_param_name: value.query_param_name,
-            variable_name: value.variable_name,
-        }
-    }
-}
-
 impl TryFrom<golem_api_grpc::proto::golem::component::AgentHttpAuthDetails>
     for AgentHttpAuthDetails
 {
@@ -822,6 +527,25 @@ impl From<AgentHttpAuthDetails> for golem_api_grpc::proto::golem::component::Age
     }
 }
 
+fn missing(field: &str) -> String {
+    format!("Missing field: {field}")
+}
+
+impl From<Pair> for golem_api_grpc::proto::golem::component::Pair {
+    fn from(value: Pair) -> Self {
+        Self {
+            issuer: value.issuer,
+            subject: value.subject,
+        }
+    }
+}
+
+impl From<golem_api_grpc::proto::golem::component::Pair> for Pair {
+    fn from(value: golem_api_grpc::proto::golem::component::Pair) -> Self {
+        Pair::new(value.issuer, value.subject)
+    }
+}
+
 impl TryFrom<golem_api_grpc::proto::golem::component::Principal> for Principal {
     type Error = String;
 
@@ -830,14 +554,12 @@ impl TryFrom<golem_api_grpc::proto::golem::component::Principal> for Principal {
     ) -> Result<Self, Self::Error> {
         use golem_api_grpc::proto::golem::component::principal::Value;
 
-        match value
-            .value
-            .ok_or_else(|| "Missing field: value".to_string())?
-        {
-            Value::Oidc(v) => Ok(Self::Oidc(v.try_into()?)),
+        match value.value.ok_or_else(|| missing("value"))? {
+            Value::User(v) => Ok(Self::User(v.try_into()?)),
+            Value::Account(v) => Ok(Self::Account(v.try_into()?)),
             Value::Agent(v) => Ok(Self::Agent(v.try_into()?)),
-            Value::GolemUser(v) => Ok(Self::GolemUser(v.try_into()?)),
-            Value::Anonymous(_) => Ok(Self::Anonymous(Empty {})),
+            Value::Tool(v) => Ok(Self::Tool(v.try_into()?)),
+            Value::Anonymous(_) => Ok(Self::Anonymous),
         }
     }
 }
@@ -848,10 +570,11 @@ impl From<Principal> for golem_api_grpc::proto::golem::component::Principal {
 
         Self {
             value: Some(match value {
-                Principal::Oidc(v) => Value::Oidc(v.into()),
+                Principal::User(v) => Value::User(v.into()),
+                Principal::Account(v) => Value::Account(v.into()),
                 Principal::Agent(v) => Value::Agent(v.into()),
-                Principal::GolemUser(v) => Value::GolemUser(v.into()),
-                Principal::Anonymous(_) => {
+                Principal::Tool(v) => Value::Tool(v.into()),
+                Principal::Anonymous => {
                     Value::Anonymous(golem_schema::proto::golem::common::Empty {})
                 }
             }),
@@ -859,40 +582,121 @@ impl From<Principal> for golem_api_grpc::proto::golem::component::Principal {
     }
 }
 
-impl TryFrom<golem_api_grpc::proto::golem::component::OidcPrincipal> for OidcPrincipal {
+impl TryFrom<golem_api_grpc::proto::golem::component::UserPrincipal> for UserPrincipal {
     type Error = String;
 
     fn try_from(
-        value: golem_api_grpc::proto::golem::component::OidcPrincipal,
+        value: golem_api_grpc::proto::golem::component::UserPrincipal,
     ) -> Result<Self, Self::Error> {
         Ok(Self {
-            sub: value.sub,
-            issuer: value.issuer,
-            email: value.email,
-            name: value.name,
-            email_verified: value.email_verified,
-            given_name: value.given_name,
-            family_name: value.family_name,
-            picture: value.picture,
-            preferred_username: value.preferred_username,
-            claims: value.claims,
+            pair: value.pair.ok_or_else(|| missing("pair"))?.into(),
+            claims: Claims::from_json(value.claims)
+                .map_err(|error| format!("Invalid field: claims: {error}"))?,
+            authenticated_at: authenticated_at_from_protobuf(
+                value
+                    .authenticated_at
+                    .ok_or_else(|| missing("authenticated_at"))?,
+            )?,
         })
     }
 }
 
-impl From<OidcPrincipal> for golem_api_grpc::proto::golem::component::OidcPrincipal {
-    fn from(value: OidcPrincipal) -> Self {
+/// The last millisecond of year 9999: the latest instant that a `Timestamp` can add to the epoch
+/// without overflowing the date.
+const LAST_REPRESENTABLE_MILLISECOND: u64 = 253_402_300_799_999;
+
+/// A checked, millisecond-precision conversion of the time a user authenticated at. A value out
+/// of range is refused instead of panicking, and sub-millisecond precision is dropped, because the
+/// oplog keeps whole milliseconds and the decoded caller must be the record that is recorded.
+fn authenticated_at_from_protobuf(
+    value: prost_types::Timestamp,
+) -> Result<crate::base_model::Timestamp, String> {
+    let invalid = || "Invalid field: authenticated_at".to_string();
+    let seconds = u64::try_from(value.seconds).map_err(|_| invalid())?;
+    let nanos = u32::try_from(value.nanos).map_err(|_| invalid())?;
+    if nanos >= 1_000_000_000 {
+        return Err(invalid());
+    }
+    let millis = seconds
+        .checked_mul(1000)
+        .and_then(|millis| millis.checked_add(u64::from(nanos / 1_000_000)))
+        .filter(|millis| *millis <= LAST_REPRESENTABLE_MILLISECOND)
+        .ok_or_else(invalid)?;
+    Ok(crate::base_model::Timestamp::from(millis))
+}
+
+impl From<UserPrincipal> for golem_api_grpc::proto::golem::component::UserPrincipal {
+    fn from(value: UserPrincipal) -> Self {
         Self {
-            sub: value.sub,
+            pair: Some(value.pair.into()),
+            claims: value.claims.as_json().to_string(),
+            authenticated_at: Some(value.authenticated_at.into()),
+        }
+    }
+}
+
+impl TryFrom<golem_api_grpc::proto::golem::component::AccountAuthentication>
+    for AccountAuthentication
+{
+    type Error = String;
+
+    fn try_from(
+        value: golem_api_grpc::proto::golem::component::AccountAuthentication,
+    ) -> Result<Self, Self::Error> {
+        use golem_api_grpc::proto::golem::component::AccountAuthentication as Proto;
+
+        match value {
+            Proto::Unspecified => Err("Unspecified field: authentication".to_string()),
+            Proto::ApiToken => Ok(Self::ApiToken),
+            Proto::BootstrapToken => Ok(Self::BootstrapToken),
+            Proto::SignIn => Ok(Self::SignIn),
+        }
+    }
+}
+
+impl From<AccountAuthentication>
+    for golem_api_grpc::proto::golem::component::AccountAuthentication
+{
+    fn from(value: AccountAuthentication) -> Self {
+        match value {
+            AccountAuthentication::ApiToken => Self::ApiToken,
+            AccountAuthentication::BootstrapToken => Self::BootstrapToken,
+            AccountAuthentication::SignIn => Self::SignIn,
+        }
+    }
+}
+
+impl TryFrom<golem_api_grpc::proto::golem::component::AccountPrincipal> for AccountPrincipal {
+    type Error = String;
+
+    fn try_from(
+        value: golem_api_grpc::proto::golem::component::AccountPrincipal,
+    ) -> Result<Self, Self::Error> {
+        let authentication =
+            golem_api_grpc::proto::golem::component::AccountAuthentication::try_from(
+                value.authentication,
+            )
+            .map_err(|_| "Invalid field: authentication".to_string())?
+            .try_into()?;
+        Ok(Self {
             issuer: value.issuer,
-            email: value.email,
-            name: value.name,
-            email_verified: value.email_verified,
-            given_name: value.given_name,
-            family_name: value.family_name,
-            picture: value.picture,
-            preferred_username: value.preferred_username,
-            claims: value.claims,
+            account_id: value
+                .account_id
+                .ok_or_else(|| missing("account_id"))?
+                .try_into()?,
+            authentication,
+        })
+    }
+}
+
+impl From<AccountPrincipal> for golem_api_grpc::proto::golem::component::AccountPrincipal {
+    fn from(value: AccountPrincipal) -> Self {
+        Self {
+            issuer: value.issuer,
+            account_id: Some(value.account_id.into()),
+            authentication: golem_api_grpc::proto::golem::component::AccountAuthentication::from(
+                value.authentication,
+            ) as i32,
         }
     }
 }
@@ -903,42 +707,393 @@ impl TryFrom<golem_api_grpc::proto::golem::component::AgentPrincipal> for AgentP
     fn try_from(
         value: golem_api_grpc::proto::golem::component::AgentPrincipal,
     ) -> Result<Self, Self::Error> {
-        Ok(Self {
-            agent_id: value
+        Ok(AgentPrincipal::of_agent(
+            value.issuer,
+            value
                 .agent_id
-                .ok_or_else(|| "Missing field: agent_id".to_string())?
+                .ok_or_else(|| missing("agent_id"))?
                 .try_into()?,
-        })
+            AgentFingerprint(
+                value
+                    .fingerprint
+                    .ok_or_else(|| missing("fingerprint"))?
+                    .into(),
+            ),
+            AgentTypeName(value.agent_type),
+            value
+                .environment_id
+                .ok_or_else(|| missing("environment_id"))?
+                .try_into()?,
+        ))
     }
 }
 
 impl From<AgentPrincipal> for golem_api_grpc::proto::golem::component::AgentPrincipal {
     fn from(value: AgentPrincipal) -> Self {
         Self {
-            agent_id: Some(value.agent_id.into()),
+            issuer: value.issuer,
+            agent_id: Some(value.address.into()),
+            fingerprint: Some(value.fingerprint.0.into()),
+            agent_type: value.agent_type.0,
+            environment_id: Some(value.environment_id.into()),
         }
     }
 }
 
-impl TryFrom<golem_api_grpc::proto::golem::component::GolemUserPrincipal> for GolemUserPrincipal {
+impl TryFrom<golem_api_grpc::proto::golem::component::ToolPrincipal> for ToolPrincipal {
     type Error = String;
 
     fn try_from(
-        value: golem_api_grpc::proto::golem::component::GolemUserPrincipal,
+        value: golem_api_grpc::proto::golem::component::ToolPrincipal,
     ) -> Result<Self, Self::Error> {
         Ok(Self {
+            issuer: value.issuer,
+            environment_id: value
+                .environment_id
+                .ok_or_else(|| missing("environment_id"))?
+                .try_into()?,
+            tool_name: ToolName::try_from(value.tool_name)?,
+        })
+    }
+}
+
+impl From<ToolPrincipal> for golem_api_grpc::proto::golem::component::ToolPrincipal {
+    fn from(value: ToolPrincipal) -> Self {
+        Self {
+            issuer: value.issuer,
+            environment_id: Some(value.environment_id.into()),
+            tool_name: value.tool_name.to_string(),
+        }
+    }
+}
+
+impl TryFrom<golem_api_grpc::proto::golem::component::TokenProvenance> for TokenProvenance {
+    type Error = String;
+
+    fn try_from(
+        value: golem_api_grpc::proto::golem::component::TokenProvenance,
+    ) -> Result<Self, Self::Error> {
+        Ok(Self {
+            id: value.id.ok_or_else(|| missing("token id"))?.into(),
+            maker: value.maker.map(|pair| PrincipalRef::new(pair.into())),
+        })
+    }
+}
+
+impl From<TokenProvenance> for golem_api_grpc::proto::golem::component::TokenProvenance {
+    fn from(value: TokenProvenance) -> Self {
+        Self {
+            id: Some(value.id.into()),
+            maker: value.maker.map(|maker| maker.into_pair().into()),
+        }
+    }
+}
+
+impl TryFrom<golem_api_grpc::proto::golem::component::Caller> for Caller {
+    type Error = String;
+
+    fn try_from(
+        value: golem_api_grpc::proto::golem::component::Caller,
+    ) -> Result<Self, Self::Error> {
+        let original: Principal = value
+            .original
+            .ok_or_else(|| missing("original"))?
+            .try_into()?;
+        Ok(Self {
+            // An absent immediate principal is the same as the original one.
+            immediate: match value.immediate {
+                Some(immediate) => immediate.try_into()?,
+                None => original.clone(),
+            },
+            original,
+            tokens: value
+                .tokens
+                .into_iter()
+                .map(TokenProvenance::try_from)
+                .collect::<Result<_, _>>()?,
+        })
+    }
+}
+
+impl From<Caller> for golem_api_grpc::proto::golem::component::Caller {
+    fn from(value: Caller) -> Self {
+        Self {
+            // The immediate principal is left out when it is the same as the original one.
+            immediate: (!value.original.same_record(&value.immediate))
+                .then(|| value.immediate.into()),
+            original: Some(value.original.into()),
+            tokens: value.tokens.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+impl TryFrom<golem_api_grpc::proto::golem::component::PublicCaller> for PublicCaller {
+    type Error = String;
+
+    fn try_from(
+        value: golem_api_grpc::proto::golem::component::PublicCaller,
+    ) -> Result<Self, Self::Error> {
+        let original: PublicPrincipal = value
+            .original
+            .ok_or_else(|| missing("original"))?
+            .try_into()?;
+        Ok(Self {
+            // An absent immediate principal is the same as the original one.
+            immediate: match value.immediate {
+                Some(immediate) => immediate.try_into()?,
+                None => original.clone(),
+            },
+            original,
+            tokens: value
+                .tokens
+                .into_iter()
+                .map(PublicTokenProvenance::try_from)
+                .collect::<Result<_, _>>()?,
+        })
+    }
+}
+
+impl From<PublicCaller> for golem_api_grpc::proto::golem::component::PublicCaller {
+    fn from(value: PublicCaller) -> Self {
+        Self {
+            // The immediate principal is left out when it is the same as the original one, so
+            // that shown claims cross the wire once.
+            immediate: (value.original != value.immediate).then(|| value.immediate.into()),
+            original: Some(value.original.into()),
+            tokens: value.tokens.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+impl TryFrom<golem_api_grpc::proto::golem::component::PublicPrincipal> for PublicPrincipal {
+    type Error = String;
+
+    fn try_from(
+        value: golem_api_grpc::proto::golem::component::PublicPrincipal,
+    ) -> Result<Self, Self::Error> {
+        use golem_api_grpc::proto::golem::component::public_principal::Value;
+
+        match value.value.ok_or_else(|| missing("value"))? {
+            Value::User(v) => Ok(Self::User(v.try_into()?)),
+            Value::Account(v) => Ok(Self::Account(v.try_into()?)),
+            Value::Agent(v) => Ok(Self::Agent(v.try_into()?)),
+            Value::Tool(v) => Ok(Self::Tool(v.try_into()?)),
+            Value::Anonymous(_) => Ok(Self::Anonymous(Empty {})),
+        }
+    }
+}
+
+impl From<PublicPrincipal> for golem_api_grpc::proto::golem::component::PublicPrincipal {
+    fn from(value: PublicPrincipal) -> Self {
+        use golem_api_grpc::proto::golem::component::public_principal::Value;
+
+        Self {
+            value: Some(match value {
+                PublicPrincipal::User(v) => Value::User(v.into()),
+                PublicPrincipal::Account(v) => Value::Account(v.into()),
+                PublicPrincipal::Agent(v) => Value::Agent(v.into()),
+                PublicPrincipal::Tool(v) => Value::Tool(v.into()),
+                PublicPrincipal::Anonymous(_) => {
+                    Value::Anonymous(golem_schema::proto::golem::common::Empty {})
+                }
+            }),
+        }
+    }
+}
+
+impl From<ClaimVisibility> for golem_api_grpc::proto::golem::workerexecutor::v1::ClaimVisibility {
+    fn from(value: ClaimVisibility) -> Self {
+        match value {
+            ClaimVisibility::Hidden => Self::Hidden,
+            ClaimVisibility::Shown => Self::Shown,
+        }
+    }
+}
+
+impl From<golem_api_grpc::proto::golem::workerexecutor::v1::ClaimVisibility> for ClaimVisibility {
+    fn from(value: golem_api_grpc::proto::golem::workerexecutor::v1::ClaimVisibility) -> Self {
+        use golem_api_grpc::proto::golem::workerexecutor::v1::ClaimVisibility as Proto;
+        match value {
+            Proto::Hidden => Self::Hidden,
+            Proto::Shown => Self::Shown,
+        }
+    }
+}
+
+impl ClaimVisibility {
+    /// The value of the `claims` field of the executor's oplog read requests.
+    pub fn to_protobuf(self) -> i32 {
+        golem_api_grpc::proto::golem::workerexecutor::v1::ClaimVisibility::from(self).into()
+    }
+
+    /// Reads the `claims` field of an oplog read request. An unknown value is refused, so a
+    /// request never gets a visibility that its sender did not ask for.
+    pub fn from_protobuf(value: i32) -> Result<Self, String> {
+        golem_api_grpc::proto::golem::workerexecutor::v1::ClaimVisibility::try_from(value)
+            .map(Self::from)
+            .map_err(|_| format!("Invalid field: claims: unknown value {value}"))
+    }
+}
+
+impl TryFrom<golem_api_grpc::proto::golem::component::PublicUserPrincipal> for PublicUserPrincipal {
+    type Error = String;
+
+    fn try_from(
+        value: golem_api_grpc::proto::golem::component::PublicUserPrincipal,
+    ) -> Result<Self, Self::Error> {
+        let claims = value
+            .claims
+            .map(|text| {
+                // The text must be one valid claim set. The check does not parse numbers.
+                Claims::from_json(text)
+                    .map(|claims| PublicClaims::from(&claims))
+                    .map_err(|error| format!("Invalid field: claims: {error}"))
+            })
+            .transpose()?;
+        Ok(Self {
+            pair: value.pair.ok_or_else(|| missing("pair"))?.into(),
+            authenticated_at: authenticated_at_from_protobuf(
+                value
+                    .authenticated_at
+                    .ok_or_else(|| missing("authenticated_at"))?,
+            )?,
+            claims,
+        })
+    }
+}
+
+impl From<PublicUserPrincipal> for golem_api_grpc::proto::golem::component::PublicUserPrincipal {
+    fn from(value: PublicUserPrincipal) -> Self {
+        Self {
+            pair: Some(value.pair.into()),
+            authenticated_at: Some(value.authenticated_at.into()),
+            claims: value.claims.map(|claims| claims.as_json().to_string()),
+        }
+    }
+}
+
+impl TryFrom<golem_api_grpc::proto::golem::component::PublicAccountPrincipal>
+    for PublicAccountPrincipal
+{
+    type Error = String;
+
+    fn try_from(
+        value: golem_api_grpc::proto::golem::component::PublicAccountPrincipal,
+    ) -> Result<Self, Self::Error> {
+        let authentication =
+            golem_api_grpc::proto::golem::component::AccountAuthentication::try_from(
+                value.authentication,
+            )
+            .map_err(|_| "Invalid field: authentication".to_string())?
+            .try_into()?;
+        Ok(Self {
+            pair: value.pair.ok_or_else(|| missing("pair"))?.into(),
             account_id: value
                 .account_id
-                .ok_or_else(|| "Missing field: account_id".to_string())?
+                .ok_or_else(|| missing("account_id"))?
+                .try_into()?,
+            authentication,
+        })
+    }
+}
+
+impl From<PublicAccountPrincipal>
+    for golem_api_grpc::proto::golem::component::PublicAccountPrincipal
+{
+    fn from(value: PublicAccountPrincipal) -> Self {
+        Self {
+            pair: Some(value.pair.into()),
+            account_id: Some(value.account_id.into()),
+            authentication: golem_api_grpc::proto::golem::component::AccountAuthentication::from(
+                value.authentication,
+            ) as i32,
+        }
+    }
+}
+
+impl TryFrom<golem_api_grpc::proto::golem::component::PublicAgentPrincipal>
+    for PublicAgentPrincipal
+{
+    type Error = String;
+
+    fn try_from(
+        value: golem_api_grpc::proto::golem::component::PublicAgentPrincipal,
+    ) -> Result<Self, Self::Error> {
+        Ok(Self {
+            pair: value.pair.ok_or_else(|| missing("pair"))?.into(),
+            agent_id: value
+                .agent_id
+                .ok_or_else(|| missing("agent_id"))?
+                .try_into()?,
+            agent_type: value.agent_type,
+            environment_id: value
+                .environment_id
+                .ok_or_else(|| missing("environment_id"))?
                 .try_into()?,
         })
     }
 }
 
-impl From<GolemUserPrincipal> for golem_api_grpc::proto::golem::component::GolemUserPrincipal {
-    fn from(value: GolemUserPrincipal) -> Self {
+impl From<PublicAgentPrincipal> for golem_api_grpc::proto::golem::component::PublicAgentPrincipal {
+    fn from(value: PublicAgentPrincipal) -> Self {
         Self {
-            account_id: Some(value.account_id.into()),
+            pair: Some(value.pair.into()),
+            agent_id: Some(value.agent_id.into()),
+            agent_type: value.agent_type,
+            environment_id: Some(value.environment_id.into()),
+        }
+    }
+}
+
+impl TryFrom<golem_api_grpc::proto::golem::component::PublicToolPrincipal> for PublicToolPrincipal {
+    type Error = String;
+
+    fn try_from(
+        value: golem_api_grpc::proto::golem::component::PublicToolPrincipal,
+    ) -> Result<Self, Self::Error> {
+        Ok(Self {
+            pair: value.pair.ok_or_else(|| missing("pair"))?.into(),
+            environment_id: value
+                .environment_id
+                .ok_or_else(|| missing("environment_id"))?
+                .try_into()?,
+            tool_name: value.tool_name,
+        })
+    }
+}
+
+impl From<PublicToolPrincipal> for golem_api_grpc::proto::golem::component::PublicToolPrincipal {
+    fn from(value: PublicToolPrincipal) -> Self {
+        Self {
+            pair: Some(value.pair.into()),
+            environment_id: Some(value.environment_id.into()),
+            tool_name: value.tool_name,
+        }
+    }
+}
+
+impl TryFrom<golem_api_grpc::proto::golem::component::PublicTokenProvenance>
+    for PublicTokenProvenance
+{
+    type Error = String;
+
+    fn try_from(
+        value: golem_api_grpc::proto::golem::component::PublicTokenProvenance,
+    ) -> Result<Self, Self::Error> {
+        Ok(Self {
+            id: value.id.ok_or_else(|| missing("token id"))?.into(),
+            maker: value.maker.map(Into::into),
+        })
+    }
+}
+
+impl From<PublicTokenProvenance>
+    for golem_api_grpc::proto::golem::component::PublicTokenProvenance
+{
+    fn from(value: PublicTokenProvenance) -> Self {
+        Self {
+            id: Some(value.id.into()),
+            maker: value.maker.map(Into::into),
         }
     }
 }
@@ -1065,6 +1220,12 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::AgentMetadata> for AgentMetad
         Ok(Self {
             agent_id: value.agent_id.ok_or("Missing agent_id")?.try_into()?,
             owner_kind: crate::model::agent::OwnerKind::try_from(value.owner_kind)?,
+            agent_type_name: value
+                .agent_type_name
+                .map(crate::model::agent::AgentTypeName),
+            canonical_key: value.canonical_key,
+            origin: crate::base_model::agent::AgentOrigin::try_from(value.origin)?,
+            constructor_parameters: value.constructor_parameters,
             environment_id: value
                 .environment_id
                 .ok_or("Missing environment_id")?
@@ -1077,6 +1238,10 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::AgentMetadata> for AgentMetad
                 .map(TryInto::try_into)
                 .collect::<Result<Vec<_>, _>>()?,
             status: value.status.try_into()?,
+            underlying_status: value
+                .underlying_status
+                .map(crate::model::AgentStatus::try_from)
+                .transpose()?,
             component_revision: value.component_revision.try_into()?,
             retry_count: value.retry_count,
             pending_invocation_count: value.pending_invocation_count,
@@ -1108,7 +1273,7 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::AgentMetadata> for AgentMetad
             active_plugins: value
                 .active_plugins
                 .into_iter()
-                .map(EnvironmentPluginGrantId::try_from)
+                .map(PluginInstallationId::try_from)
                 .collect::<Result<HashSet<_, _>, _>>()?,
             skipped_regions: value
                 .skipped_regions
@@ -1146,6 +1311,11 @@ impl TryFrom<AgentMetadataDto> for golem_api_grpc::proto::golem::worker::AgentMe
         Ok(Self {
             agent_id: Some(value.agent_id.into()),
             owner_kind: value.owner_kind.into(),
+            agent_type_name: value.agent_type_name.map(|name| name.0),
+            canonical_key: value.canonical_key,
+            origin: value.origin.into(),
+            constructor_parameters: value.constructor_parameters,
+            component_id: None,
             environment_id: Some(value.environment_id.into()),
             created_by: Some(value.created_by.into()),
             env: value.env,
@@ -1155,6 +1325,7 @@ impl TryFrom<AgentMetadataDto> for golem_api_grpc::proto::golem::worker::AgentMe
                 .map(TryInto::try_into)
                 .collect::<Result<_, _>>()?,
             status: value.status.into(),
+            underlying_status: value.underlying_status.map(Into::into),
             component_revision: value.component_revision.into(),
             retry_count: value.retry_count,
             pending_invocation_count: value.pending_invocation_count,
@@ -1188,6 +1359,7 @@ impl TryFrom<AgentMetadataDto> for golem_api_grpc::proto::golem::worker::AgentMe
                 .map(|region| region.into())
                 .collect(),
             oplog_idx: u64::from(value.last_oplog_index),
+            state_oplog_idx: 0,
             fingerprint: Some(value.fingerprint.0.into()),
         })
     }
@@ -1212,10 +1384,17 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::UpdateRecord> for UpdateRecor
                 Ok(Self::FailedUpdate(FailedUpdate {
                     timestamp,
                     target_revision,
-                    details: { failed.details },
+                    details: failed.details,
                     pending_update_index,
                     mode,
                     snapshot_assisted_details,
+                    failure_class: crate::model::oplog::UpdateFailureClass::from_proto_number(
+                        failed.failure_class,
+                    )?,
+                    divergence: failed
+                        .divergence
+                        .map(|divergence| ReplayDivergence::try_from(divergence).map(Box::new))
+                        .transpose()?,
                 }))
             }
             golem_api_grpc::proto::golem::worker::update_record::Update::Pending(_) => {
@@ -1250,12 +1429,19 @@ impl From<UpdateRecord> for golem_api_grpc::proto::golem::worker::UpdateRecord {
                 pending_update_index,
                 mode,
                 snapshot_assisted_details,
+                failure_class,
+                divergence,
             }) => Self {
                 timestamp: Some(timestamp.into()),
                 target_revision: target_revision.into(),
                 update: Some(
                     golem_api_grpc::proto::golem::worker::update_record::Update::Failed(
-                        golem_api_grpc::proto::golem::worker::FailedUpdate { details },
+                        golem_api_grpc::proto::golem::worker::FailedUpdate {
+                            details,
+                            failure_class: failure_class.proto_number(),
+                            divergence: divergence
+                                .map(|divergence| (*divergence).into_proto_keeping_structure()),
+                        },
                     ),
                 ),
                 pending_update_index: pending_update_index.map(Into::into),
@@ -1468,6 +1654,88 @@ impl TryFrom<TypedAgentConfigEntry>
         Ok(Self {
             path: value.path,
             value: Some(value.value.try_into()?),
+        })
+    }
+}
+
+impl TryFrom<golem_api_grpc::proto::golem::worker::AgentKey> for super::ParsedAgentKey {
+    type Error = String;
+
+    fn try_from(
+        value: golem_api_grpc::proto::golem::worker::AgentKey,
+    ) -> Result<Self, Self::Error> {
+        let parameters = value
+            .parameters
+            .ok_or_else(|| "Missing field: AgentKey.parameters".to_string())?
+            .try_into()?;
+        Self::try_new(super::AgentTypeName(value.agent_type_name), parameters)
+    }
+}
+
+impl TryFrom<golem_api_grpc::proto::golem::worker::AgentKey> for super::AgentKey {
+    type Error = String;
+
+    fn try_from(
+        value: golem_api_grpc::proto::golem::worker::AgentKey,
+    ) -> Result<Self, Self::Error> {
+        let constructor = super::ParsedAgentKey::try_from(value)?;
+        Self::new(constructor.agent_type, constructor.parameters).map_err(|err| err.to_string())
+    }
+}
+
+impl TryFrom<super::ParsedAgentKey> for golem_api_grpc::proto::golem::worker::AgentKey {
+    type Error = String;
+
+    fn try_from(value: super::ParsedAgentKey) -> Result<Self, Self::Error> {
+        Ok(Self {
+            agent_type_name: value.agent_type.0,
+            parameters: Some(value.parameters.try_into()?),
+        })
+    }
+}
+
+impl TryFrom<super::AgentKey> for golem_api_grpc::proto::golem::worker::AgentKey {
+    type Error = String;
+
+    fn try_from(value: super::AgentKey) -> Result<Self, Self::Error> {
+        let (agent_type, parameters) = value.into_parts();
+        Ok(Self {
+            agent_type_name: agent_type.0,
+            parameters: Some(parameters.try_into()?),
+        })
+    }
+}
+
+impl TryFrom<golem_api_grpc::proto::golem::worker::AgentTarget> for super::AgentTarget {
+    type Error = String;
+
+    fn try_from(
+        value: golem_api_grpc::proto::golem::worker::AgentTarget,
+    ) -> Result<Self, Self::Error> {
+        use golem_api_grpc::proto::golem::worker::agent_target::Target;
+
+        match value
+            .target
+            .ok_or_else(|| "Missing field: AgentTarget.target".to_string())?
+        {
+            Target::Key(key) => Ok(Self::Key(key.try_into()?)),
+            Target::Id(id) => Ok(Self::Id(id.try_into()?)),
+        }
+    }
+}
+
+impl TryFrom<super::AgentTarget> for golem_api_grpc::proto::golem::worker::AgentTarget {
+    type Error = String;
+
+    fn try_from(value: super::AgentTarget) -> Result<Self, Self::Error> {
+        use golem_api_grpc::proto::golem::worker::agent_target::Target;
+
+        let target = match value {
+            super::AgentTarget::Key(key) => Target::Key(key.try_into()?),
+            super::AgentTarget::Id(id) => Target::Id(id.into()),
+        };
+        Ok(Self {
+            target: Some(target),
         })
     }
 }

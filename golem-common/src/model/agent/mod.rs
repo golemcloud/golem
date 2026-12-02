@@ -12,17 +12,27 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod agent_uuid;
 mod config;
 pub mod extraction;
 mod invocation;
+mod key;
+mod method_input;
 mod normalisation;
 mod protobuf;
+mod resolved_names;
 mod status;
+
+pub use key::AgentKey;
+pub use method_input::{AgentMethodInput, JsonMethodInput, NativeMethodInput, PublicMethodInput};
+pub use resolved_names::{
+    FollowedLookups, MAX_RESOLVED_NAME_LINKS, OpenLookup, ResolvedNameIndex, ResolvedNames,
+};
 
 pub use invocation::{
     AgentInvocation, AgentInvocationKind, AgentInvocationOutput, AgentInvocationPayload,
-    AgentInvocationResult, PendingInvocationRef, RedactedAgentInvocationResult,
-    TimestampedAgentInvocation,
+    AgentInvocationResult, BackgroundFailure, InvocationRequestOperation, PendingInvocationRef,
+    RedactedAgentInvocationResult, StoredAgentInvocationPayload, TimestampedAgentInvocation,
 };
 pub use status::{
     AgentMetadata, AgentStatusRecord, AssistedSelection, AuthoritativeSnapshot,
@@ -30,9 +40,12 @@ pub use status::{
     DEFAULT_INVOCATION_RESULT_BLOOM_HASHES, DEFAULT_RECENT_INVOCATION_RESULTS_CAPACITY,
     DURABLE_STREAM_SESSION_RECENT_CAPACITY, DurableStreamPublicBinding, DurableStreamSessionIndex,
     DurableStreamSessionStatus, EntityReplayBoundary, EntityReplayProgress, ExportForkAdmissions,
-    ExportForkReservation, FailedUpdateRecord, InvocationResultBloom, InvocationResultMembership,
-    OpenEntityReplayScope, OplogProcessorCheckpointState, PendingCardEventRef, PendingUpdateKind,
-    PendingUpdateRef, SnapshotFiles, SuccessfulUpdateRecord, UsableAutomaticSnapshot,
+    ExportForkReservation, FailedUpdateRecord, InvocationEnd, InvocationOperation,
+    InvocationRequestRef, InvocationResultBloom, InvocationResultMembership,
+    InvocationResultPosition, MAX_INVOCATION_OPERATION_BYTES, OpenEntityReplayScope,
+    OplogProcessorCheckpointState, PendingCardEventRef, PendingUpdateKind, PendingUpdateRef,
+    RunningInvocation, RunningInvocations, RunningPhase, SnapshotFiles, SuccessfulUpdateRecord,
+    UsableAutomaticSnapshot,
 };
 
 #[cfg(test)]
@@ -52,55 +65,60 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::base_model::IdempotencyKey;
+use crate::base_model::InvocationId;
 pub use crate::base_model::agent::*;
 pub use crate::base_model::worker::*;
 use crate::model::account::AccountId;
-use crate::model::component::ComponentId;
-use crate::model::component_metadata::{self, ComponentMetadata};
+use crate::model::component_metadata::ComponentMetadata;
 use crate::model::environment::EnvironmentId;
 use crate::model::oplog::OplogIndex;
 use crate::model::{AgentFingerprint, AgentId, PromiseId, Timestamp};
 use crate::schema::AgentTypeSchema;
-pub use crate::schema::agent::ParsedAgentId;
+pub use crate::schema::agent::ParsedAgentKey;
 use crate::schema::graph::TypedSchemaValue;
 use crate::schema::render::cli_text::value_to_cli_text;
 use crate::schema::schema_type::SchemaType;
 use crate::schema::schema_value::SchemaValue;
 
 /// An invocation or creation address before it resolves to a concrete owner.
-/// `Current` retains today's structural addressing and creation semantics.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum AgentTarget {
-    Current(AgentId),
+    /// The keyed agent that the key selects: its ID derives from the key.
+    Key(AgentKey),
+    /// The agent that has this ID.
+    Id(AgentId),
 }
 
 /// Resolved execution-owner context. Consumers must branch on this value
 /// instead of treating failure to parse an agent id as component-wide access.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ResolvedOwnerContext {
-    Agent(Box<ParsedAgentId>),
-    /// An ephemeral external-tool owner using component-level policy without constructing an agent.
+    Agent(Box<ParsedAgentKey>),
+    /// An external-tool owner using component-level policy without constructing an agent.
     ComponentBaseline,
     OplogProcessor,
 }
 
 impl ResolvedOwnerContext {
+    /// `agent` is the type and constructor parameters of a component agent, from its
+    /// creation request or its Create entry. Other owner kinds have none.
     pub fn from_authoritative_kind(
         kind: OwnerKind,
-        raw_agent_id: &str,
+        agent_id: &AgentId,
+        agent: Option<ParsedAgentKey>,
         metadata: &ComponentMetadata,
     ) -> Result<Self, String> {
-        kind.validate_instance_name(raw_agent_id)?;
+        kind.validate_agent_id(agent_id)?;
         match kind {
-            OwnerKind::ComponentAgent if metadata.is_agent() => {
-                ParsedAgentId::parse(raw_agent_id, metadata)
-                    .map(Box::new)
-                    .map(Self::Agent)
-                    .map_err(|error| error.to_string())
-            }
+            OwnerKind::ComponentAgent if metadata.is_agent() => agent
+                .map(Box::new)
+                .map(Self::Agent)
+                .ok_or_else(|| "A component agent has no agent type".to_string()),
             OwnerKind::ComponentAgent => Err("Component declares no agent types".to_string()),
-            OwnerKind::EphemeralExternalTool => Ok(Self::ComponentBaseline),
+            OwnerKind::EphemeralExternalTool | OwnerKind::StandaloneTool => {
+                Ok(Self::ComponentBaseline)
+            }
             OwnerKind::OplogProcessor if metadata.has_oplog_processor() => Ok(Self::OplogProcessor),
             OwnerKind::OplogProcessor => {
                 Err("Component declares no oplog processor export".to_string())
@@ -108,7 +126,7 @@ impl ResolvedOwnerContext {
         }
     }
 
-    pub fn agent(&self) -> Option<&ParsedAgentId> {
+    pub fn agent(&self) -> Option<&ParsedAgentKey> {
         match self {
             Self::Agent(agent) => Some(agent),
             Self::ComponentBaseline | Self::OplogProcessor => None,
@@ -116,21 +134,11 @@ impl ResolvedOwnerContext {
     }
 }
 
-const EPHEMERAL_INVOCATION_PHANTOM_NAMESPACE_V1: Uuid =
-    uuid::uuid!("b6414d8d-acfb-4f13-9c5d-64a79af394e5");
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum InvocationFreshnessDisposition {
     #[default]
     MayExist,
     KnownFresh,
-}
-
-pub fn ephemeral_invocation_phantom_id(idempotency_key: &IdempotencyKey) -> Uuid {
-    Uuid::new_v5(
-        &EPHEMERAL_INVOCATION_PHANTOM_NAMESPACE_V1,
-        idempotency_key.value.as_bytes(),
-    )
 }
 
 impl TryFrom<i32> for AgentMode {
@@ -206,26 +214,24 @@ impl Display for BinarySource {
     }
 }
 
-static AGENT_ID_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^([^(]+)\((.*)\)(?:\[([^\]]+)\])?$").expect("Invalid agent ID regex")
-});
+static AGENT_KEY_REGEX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^([^(]+)\((.*)\)$").expect("Invalid agent key regex"));
 
-/// Parses the outer structure of an agent ID string into its components:
-/// (agent_type_name, param_list, optional_phantom_uuid_str)
-pub(crate) fn parse_agent_id_parts(s: &str) -> Result<(&str, &str, Option<&str>), String> {
-    let captures = AGENT_ID_REGEX.captures(s.trim()).ok_or_else(|| {
-        format!("Unexpected agent-id format - must be 'agent-type(...)' or 'agent-type(...)[uuid]', got: {s}")
+/// Parses the outer structure of agent key text, `Type(params)`, into the agent type
+/// name and the parameter list.
+pub(crate) fn parse_agent_key_parts(s: &str) -> Result<(&str, &str), String> {
+    let captures = AGENT_KEY_REGEX.captures(s.trim()).ok_or_else(|| {
+        format!("Unexpected agent key format - must be 'agent-type(...)', got: {s}")
     })?;
 
     let agent_type_name = captures.get(1).unwrap().as_str().trim();
     let param_list = captures.get(2).unwrap().as_str();
-    let phantom_id_str = captures.get(3).map(|m| m.as_str().trim());
 
     if agent_type_name.is_empty() {
         return Err("Agent type name cannot be empty".to_string());
     }
 
-    Ok((agent_type_name, param_list, phantom_id_str))
+    Ok((agent_type_name, param_list))
 }
 
 impl Display for Url {
@@ -264,29 +270,15 @@ impl AgentTypeSchemaResolver for &AgentTypeSchema {
     }
 }
 
-impl ParsedAgentId {
+impl ParsedAgentKey {
+    /// Fails when the parameters have no canonical text.
     pub fn try_new(
         agent_type: AgentTypeName,
         parameters: TypedSchemaValue,
-        phantom_id: Option<Uuid>,
     ) -> Result<Self, String> {
-        let parsed = Self::new(agent_type, parameters, phantom_id);
-        AgentId::validate_length(&parsed.to_string())?;
-        Ok(parsed)
-    }
-
-    pub fn new_auto_phantom(
-        agent_type: AgentTypeName,
-        parameters: TypedSchemaValue,
-        phantom_id: Option<Uuid>,
-        mode: AgentMode,
-    ) -> Result<Self, String> {
-        let phantom_id = match (mode, phantom_id) {
-            (_, Some(id)) => Some(id),
-            (AgentMode::Ephemeral, None) => Some(Uuid::new_v4()),
-            (AgentMode::Durable, None) => None,
-        };
-        Self::try_new(agent_type, parameters, phantom_id)
+        let constructor = Self::new(agent_type, parameters);
+        constructor.canonical_parameters()?;
+        Ok(constructor)
     }
 
     pub fn parse(
@@ -300,80 +292,98 @@ impl ParsedAgentId {
         s: impl AsRef<str>,
         resolver: impl AgentTypeSchemaResolver,
     ) -> Result<(Self, AgentTypeSchema), String> {
-        use crate::model::agent::structural_format::{
-            normalize_structural, parse_structural_typed,
-        };
-        use crate::schema::schema_type::NamedFieldType;
+        let (key, agent_type) = AgentKey::parse(s.as_ref(), resolver)?;
+        Ok((key.into(), agent_type))
+    }
 
-        let s = s.as_ref();
-        let (agent_type_name, param_list, phantom_id_str) = parse_agent_id_parts(s)?;
-        let agent_type_name = AgentTypeName(agent_type_name.to_string());
-        let phantom_id = phantom_id_str
-            .map(Uuid::parse_str)
-            .transpose()
-            .map_err(|e| format!("Invalid UUID in phantom ID: {e}"))?;
-        let agent_type = resolver.resolve_agent_type_schema_by_name(&agent_type_name)?;
-        let root = SchemaType::record(
-            agent_type
-                .constructor
-                .input_schema
-                .fields()
-                .iter()
-                .filter(|field| {
-                    matches!(
-                        field.source,
-                        crate::schema::agent::FieldSource::UserSupplied
-                    )
-                })
-                .map(|field| NamedFieldType {
-                    name: field.name.clone(),
-                    body: field.schema.clone(),
-                    metadata: field.metadata.clone(),
-                })
-                .collect(),
-        );
+    /// Parses the constructor parameter text of an agent of the named type, as the
+    /// Create entry records it.
+    pub fn parse_parameters(
+        agent_type_name: &AgentTypeName,
+        parameters: &str,
+        resolver: impl AgentTypeSchemaResolver,
+    ) -> Result<Self, String> {
+        use structural_format::{normalize_structural, parse_structural_typed};
+        let agent_type = resolver.resolve_agent_type_schema_by_name(agent_type_name)?;
+        let root = constructor_parameter_record(&agent_type);
         let value =
-            parse_structural_typed(&normalize_structural(param_list), &agent_type.schema, &root)
-                .map_err(|e| e.to_string())?;
-        let parameters = typed_constructor_parameters(&agent_type, value);
-        let agent_id = Self::try_new(agent_type_name, parameters, phantom_id)?;
-        Ok((agent_id, agent_type))
+            parse_structural_typed(&normalize_structural(parameters), &agent_type.schema, &root)
+                .map_err(|err| err.to_string())?;
+        Self::try_new(
+            agent_type_name.clone(),
+            typed_constructor_parameters(&agent_type, value),
+        )
     }
 
     pub fn parse_agent_type_name(s: &str) -> Result<AgentTypeName, String> {
-        let (agent_type_name, _, _) = parse_agent_id_parts(s)?;
+        let (agent_type_name, _) = parse_agent_key_parts(s)?;
         Ok(AgentTypeName(agent_type_name.to_string()))
     }
 
     pub fn normalize_text(s: &str) -> Result<String, String> {
-        normalisation::normalize_agent_id_text(s)
+        normalisation::normalize_agent_key_text(s)
     }
 
-    pub fn with_phantom_id(&self, phantom_id: Option<Uuid>) -> Result<Self, String> {
-        Self::try_new(self.agent_type.clone(), self.parameters.clone(), phantom_id)
+    /// Checks the constructor parameters against the restrictions of their schema. Only the
+    /// creation of an agent checks them, because an existing agent parses its key again.
+    pub fn validate_restrictions(&self) -> Result<(), String> {
+        crate::schema::validation::validate_value(
+            self.parameters.graph(),
+            self.parameters.root_type(),
+            self.parameters.value(),
+        )
+        .map_err(|errors| {
+            format!(
+                "invalid constructor parameters: {}",
+                errors
+                    .iter()
+                    .map(crate::schema::validation::ValueError::diagnostic)
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            )
+        })
     }
 
-    pub fn with_ephemeral_invocation_phantom(
+    /// The canonical constructor parameter text, without the agent type name.
+    pub fn canonical_parameters(&self) -> Result<String, String> {
+        crate::model::agent::structural_format::format_structural_typed(&self.parameters)
+            .map_err(|err| err.to_string())
+    }
+
+    /// Validates constructor parameters against the implementing component's schema,
+    /// without imposing the length limit of a key.
+    pub fn canonical_constructor(
         &self,
-        idempotency_key: &IdempotencyKey,
+        resolver: impl AgentTypeSchemaResolver,
     ) -> Result<Self, String> {
-        if self.phantom_id.is_some() {
-            return Err("Cannot derive an ephemeral invocation identity from an agent ID that already has a phantom ID".to_string());
-        }
+        Self::parse_parameters(&self.agent_type, &self.canonical_parameters()?, resolver)
+    }
 
-        self.with_phantom_id(Some(ephemeral_invocation_phantom_id(idempotency_key)))
+    /// The key of this constructor, read back from its canonical parameter text against the
+    /// constructor schema that `resolver` gives, so its parameters carry the implementing
+    /// component's graph instead of the caller's. Each service that derives a keyed agent ID
+    /// derives it from this key, so all of them reach the same ID.
+    pub fn canonical_key(
+        &self,
+        resolver: impl AgentTypeSchemaResolver,
+    ) -> Result<AgentKey, String> {
+        let constructor = self.canonical_constructor(resolver)?;
+        AgentKey::new(constructor.agent_type, constructor.parameters).map_err(|err| err.to_string())
     }
 }
 
-impl Display for ParsedAgentId {
+impl From<AgentKey> for ParsedAgentKey {
+    fn from(key: AgentKey) -> Self {
+        let (agent_type, parameters) = key.into_parts();
+        Self::new(agent_type, parameters)
+    }
+}
+
+impl Display for ParsedAgentKey {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         use crate::model::agent::structural_format::format_structural_typed;
         let rendered = format_structural_typed(&self.parameters).map_err(|_| std::fmt::Error)?;
-        write!(f, "{}({rendered})", self.agent_type)?;
-        if let Some(phantom_id) = self.phantom_id {
-            write!(f, "[{phantom_id}]")?;
-        }
-        Ok(())
+        write!(f, "{}({rendered})", self.agent_type)
     }
 }
 
@@ -381,32 +391,33 @@ pub fn typed_constructor_parameters(
     agent_type: &AgentTypeSchema,
     value: SchemaValue,
 ) -> TypedSchemaValue {
+    let root = constructor_parameter_record(agent_type);
+    // The result is a single-root carrier, so project the agent graph's defs to
+    // exactly those reachable from this constructor record instead of cloning
+    // the whole multi-root registry.
+    crate::schema::agent::typed_schema_value_with_projected_defs(&agent_type.schema, root, value)
+}
+
+/// The record of a constructor's user-supplied parameters: the type of an agent key's
+/// parameters. Agent config fields are not part of it.
+pub fn constructor_parameter_record(agent_type: &AgentTypeSchema) -> SchemaType {
     use crate::schema::schema_type::NamedFieldType;
 
-    let root = SchemaType::record(
+    SchemaType::record(
         agent_type
             .constructor
             .input_schema
             .fields()
             .iter()
-            .filter(|field| {
-                matches!(
-                    field.source,
-                    crate::schema::agent::FieldSource::UserSupplied
-                )
-            })
             .map(|field| NamedFieldType {
                 name: field.name.clone(),
                 body: field.schema.clone(),
                 metadata: field.metadata.clone(),
             })
             .collect(),
-    );
-    // The result is a single-root carrier, so project the agent graph's defs to
-    // exactly those reachable from this constructor record instead of cloning
-    // the whole multi-root registry.
-    crate::schema::agent::typed_schema_value_with_projected_defs(&agent_type.schema, root, value)
+    )
 }
+
 /// Status of an idempotency key lookup on a worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, poem_openapi::Enum)]
 #[serde(rename_all = "camelCase")]
@@ -418,121 +429,11 @@ pub enum InvocationStatus {
     Pending,
     /// The invocation has completed (successfully or with an error).
     Complete,
+    /// The invocation was cancelled before it started.
+    Cancelled,
 }
 
-impl AgentId {
-    const AGENT_ID_MAX_LENGTH: usize = 512;
-
-    pub fn validate_length(id: &str) -> Result<(), String> {
-        if id.len() > Self::AGENT_ID_MAX_LENGTH {
-            Err(format!(
-                "Agent id is too long: {}, max length: {}, agent id: {}",
-                id.len(),
-                Self::AGENT_ID_MAX_LENGTH,
-                id,
-            ))
-        } else {
-            Ok(())
-        }
-    }
-
-    pub fn from_agent_id(
-        component_id: ComponentId,
-        agent_id: &ParsedAgentId,
-    ) -> Result<AgentId, String> {
-        let agent_id = agent_id.to_string();
-        Self::validate_length(&agent_id)?;
-        Ok(Self {
-            component_id,
-            agent_id,
-        })
-    }
-
-    pub fn from_agent_id_literal<S: AsRef<str>>(
-        component_id: ComponentId,
-        agent_id: S,
-        resolver: impl AgentTypeSchemaResolver,
-    ) -> Result<AgentId, String> {
-        Self::from_agent_id(component_id, &ParsedAgentId::parse(agent_id, resolver)?)
-    }
-
-    pub fn from_component_metadata_and_agent_id<S: AsRef<str>>(
-        component_id: ComponentId,
-        component_metadata: &component_metadata::ComponentMetadata,
-        id: S,
-    ) -> Result<AgentId, String> {
-        if component_metadata.is_agent() {
-            Self::from_agent_id_literal(component_id, id, component_metadata)
-        } else {
-            let id = id.as_ref();
-            if id.len() > Self::AGENT_ID_MAX_LENGTH {
-                return Err(format!(
-                    "Legacy worker id is too long: {}, max length: {}, worker id: {}",
-                    id.len(),
-                    Self::AGENT_ID_MAX_LENGTH,
-                    id,
-                ));
-            }
-            if id.contains('/') {
-                return Err(format!(
-                    "Legacy worker id cannot contain '/', worker id: {}",
-                    id,
-                ));
-            }
-
-            Ok(AgentId {
-                component_id,
-                agent_id: id.to_string(),
-            })
-        }
-    }
-
-    pub fn from_agent_name_string<S: AsRef<str>>(
-        component_id: ComponentId,
-        id: S,
-    ) -> Result<AgentId, String> {
-        let id = id.as_ref();
-
-        match ParsedAgentId::normalize_text(id) {
-            Ok(normalized) => {
-                if normalized.len() > Self::AGENT_ID_MAX_LENGTH {
-                    return Err(format!(
-                        "Agent id is too long: {}, max length: {}, agent id: {}",
-                        normalized.len(),
-                        Self::AGENT_ID_MAX_LENGTH,
-                        normalized,
-                    ));
-                }
-                Ok(AgentId {
-                    component_id,
-                    agent_id: normalized,
-                })
-            }
-            Err(_) => {
-                if id.len() > Self::AGENT_ID_MAX_LENGTH {
-                    return Err(format!(
-                        "Legacy worker id is too long: {}, max length: {}, worker id: {}",
-                        id.len(),
-                        Self::AGENT_ID_MAX_LENGTH,
-                        id,
-                    ));
-                }
-                if id.contains('/') {
-                    return Err(format!(
-                        "Legacy worker id cannot contain '/', worker id: {}",
-                        id,
-                    ));
-                }
-                Ok(AgentId {
-                    component_id,
-                    agent_id: id.to_string(),
-                })
-            }
-        }
-    }
-}
-
-/// Associates an agent-id with its owner project
+/// An agent ID with the environment that owns it
 #[derive(
     Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize, BinaryCodec,
 )]
@@ -547,24 +448,42 @@ impl OwnedAgentId {
     pub fn new(environment_id: EnvironmentId, agent_id: &AgentId) -> Self {
         Self {
             environment_id,
-            agent_id: agent_id.clone(),
+            agent_id: *agent_id,
         }
     }
 
     pub fn agent_id(&self) -> AgentId {
-        self.agent_id.clone()
+        self.agent_id
     }
 
     pub fn environment_id(&self) -> EnvironmentId {
         self.environment_id
     }
 
-    pub fn component_id(&self) -> ComponentId {
-        self.agent_id.component_id
+    /// The text key of the agent in every storage layer: `{env-uuid}/{agent-uuid}`.
+    pub fn storage_key(&self) -> String {
+        format!("{}/{}", self.environment_id, self.agent_id)
     }
 
-    pub fn agent_name(&self) -> String {
-        self.agent_id.agent_id.clone()
+    /// Reads a key that [`Self::storage_key`] wrote. Any other text, such as an upper-case or
+    /// braced UUID, gives `None`.
+    pub fn from_storage_key(key: &str) -> Option<Self> {
+        let (environment_id, agent_id) = key.split_once('/')?;
+        let owned_agent_id = Self {
+            environment_id: environment_id.parse().ok()?,
+            agent_id: agent_id.parse().ok()?,
+        };
+        (owned_agent_id.storage_key() == key).then_some(owned_agent_id)
+    }
+
+    /// The prefix that the storage keys of the agents of one type in the environment share, and
+    /// no other key has: the environment, then the type tag, which is the first 8 hex digits of
+    /// the agent ID.
+    pub fn type_storage_key_prefix(
+        environment_id: EnvironmentId,
+        type_id: crate::model::type_id::TypeId,
+    ) -> String {
+        format!("{environment_id}/{:08x}-", type_id.get())
     }
 
     pub fn owner_id(&self) -> &OwnedAgentId {
@@ -574,7 +493,7 @@ impl OwnedAgentId {
 
 impl Display for OwnedAgentId {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}/{}", self.environment_id(), self.agent_id)
+        f.write_str(&self.storage_key())
     }
 }
 
@@ -611,7 +530,7 @@ pub enum ScheduledAction {
     /// A missing agent or a fingerprint mismatch drops the action without creating an agent.
     WakeInvocation {
         owned_agent_id: OwnedAgentId,
-        idempotency_key: IdempotencyKey,
+        idempotency_key: InvocationId,
         target_worker_fingerprint: AgentFingerprint,
     },
     /// Resume the agent
@@ -624,8 +543,13 @@ pub enum ScheduledAction {
         owned_agent_id: OwnedAgentId,
         target_agent_fingerprint: AgentFingerprint,
         public_session_id: String,
-        session_key: IdempotencyKey,
+        session_key: InvocationId,
         expected_deadline_millis: u64,
+    },
+    /// Deletes a finished standalone invocation after its retention lifetime.
+    DeleteFinishedInvocation {
+        owned_agent_id: OwnedAgentId,
+        fingerprint: AgentFingerprint,
     },
 }
 
@@ -639,6 +563,7 @@ impl ScheduledAction {
             } => OwnedAgentId::new(*environment_id, &promise_id.agent_id),
             ScheduledAction::ArchiveOplog { owned_agent_id, .. } => owned_agent_id.clone(),
             ScheduledAction::WakeInvocation { owned_agent_id, .. }
+            | ScheduledAction::DeleteFinishedInvocation { owned_agent_id, .. }
             | ScheduledAction::ExpireDurableStreamSession { owned_agent_id, .. } => {
                 owned_agent_id.clone()
             }
@@ -668,6 +593,9 @@ impl Display for ScheduledAction {
                 "expire-stream-session[{owned_agent_id}/{public_session_id}]"
             ),
             ScheduledAction::Resume { owned_agent_id, .. } => write!(f, "resume[{owned_agent_id}]"),
+            ScheduledAction::DeleteFinishedInvocation { owned_agent_id, .. } => {
+                write!(f, "delete-finished-invocation[{owned_agent_id}]")
+            }
         }
     }
 }
@@ -683,9 +611,18 @@ impl ScheduleId {
         Self { id: Uuid::now_v7() }
     }
 
-    pub fn for_invocation(fingerprint: AgentFingerprint, key: &IdempotencyKey) -> Self {
+    pub fn for_invocation(fingerprint: AgentFingerprint, key: &InvocationId) -> Self {
         Self {
-            id: Uuid::new_v5(&fingerprint.0, key.value.as_bytes()),
+            id: Uuid::new_v5(&fingerprint.0, key.to_string().as_bytes()),
+        }
+    }
+
+    pub fn for_finished_invocation(owned_agent_id: &OwnedAgentId) -> Self {
+        Self {
+            id: Uuid::new_v5(
+                &Uuid::NAMESPACE_OID,
+                format!("golem:delete-finished-invocation:v1:{owned_agent_id}").as_bytes(),
+            ),
         }
     }
 }
@@ -723,29 +660,34 @@ impl Display for LogLevel {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AgentEvent {
+    /// `invocation_id` is the unique part of the invocation that wrote the output, or none when
+    /// no invocation runs, such as during initialization or a snapshot.
     StdOut {
         timestamp: Timestamp,
         bytes: Vec<u8>,
+        invocation_id: Option<InvocationId>,
     },
     StdErr {
         timestamp: Timestamp,
         bytes: Vec<u8>,
+        invocation_id: Option<InvocationId>,
     },
     Log {
         timestamp: Timestamp,
         level: LogLevel,
         context: String,
         message: String,
+        invocation_id: Option<InvocationId>,
     },
     InvocationStart {
         timestamp: Timestamp,
         function: String,
-        idempotency_key: IdempotencyKey,
+        invocation_id: InvocationId,
     },
     InvocationFinished {
         timestamp: Timestamp,
         function: String,
-        idempotency_key: IdempotencyKey,
+        invocation_id: InvocationId,
     },
     PluginError {
         timestamp: Timestamp,
@@ -793,17 +735,17 @@ impl Display for AgentEvent {
             }
             AgentEvent::InvocationStart {
                 function,
-                idempotency_key,
+                invocation_id,
                 ..
             } => {
-                write!(f, "<invocation-start> {function} {idempotency_key}")
+                write!(f, "<invocation-start> {function} {invocation_id}")
             }
             AgentEvent::InvocationFinished {
                 function,
-                idempotency_key,
+                invocation_id,
                 ..
             } => {
-                write!(f, "<invocation-finished> {function} {idempotency_key}")
+                write!(f, "<invocation-finished> {function} {invocation_id}")
             }
             AgentEvent::PluginError {
                 plugin_name,

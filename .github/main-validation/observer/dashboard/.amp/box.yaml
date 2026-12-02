@@ -1,0 +1,12 @@
+include:
+  - ../..
+build: npm ci --prefix ../.. && bun build ./server.ts --target bun --outfile ./server.js && cp "$(command -v bun)" ./bun
+source: false
+artifacts:
+  - index.html
+  - brand.png
+  - server.js
+  - bun
+services:
+  web:
+    command: ./bun server.js

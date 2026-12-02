@@ -15,17 +15,18 @@
 use super::{AdditionalTestDeps, TestOplog};
 use async_trait::async_trait;
 use golem_common::model::agent::AgentMode;
-use golem_common::model::component::ComponentId;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::oplog::{OplogEntry, OplogIndex, PayloadId, RawOplogPayload};
+use golem_common::model::type_id::TypeId;
 use golem_common::model::{
     AgentId, AgentMetadata, AgentStatusRecord, OwnedAgentId, ScanCursor, ShardEpoch,
 };
 use golem_common::read_only_lock;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_worker_executor::model::ExecutionStatus;
+use golem_worker_executor::services::oplog::retention::OplogRetention;
 use golem_worker_executor::services::oplog::{
-    Oplog, OplogError, OplogLifecycleGuard, OplogService, RawOplogPayloadDownloadError,
+    Oplog, OplogError, OplogLifecycleGuard, OplogService, RawOplogPayloadDownloadError, ScanPage,
     StagePublication, UnreadableOplog,
 };
 use golem_worker_executor::services::stream_session_index::StreamSessionIndexService;
@@ -201,8 +202,16 @@ impl OplogService for OplogFixtureService {
         &self,
         id: &OwnedAgentId,
         mode: AgentMode,
-    ) -> Result<OplogIndex, String> {
+    ) -> Result<OplogIndex, UnreadableOplog> {
         self.inner.try_get_last_index(id, mode).await
+    }
+
+    async fn retention(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        agent_mode: AgentMode,
+    ) -> Result<OplogRetention, UnreadableOplog> {
+        self.inner.retention(owned_agent_id, agent_mode).await
     }
 
     async fn delete(
@@ -241,6 +250,7 @@ impl OplogService for OplogFixtureService {
         index: OplogIndex,
         count: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
+        self.deps.record_oplog_call(id, "service_read_exact");
         self.inner.read_exact(id, mode, index, count).await
     }
 
@@ -264,16 +274,16 @@ impl OplogService for OplogFixtureService {
         self.inner.try_exists(id, mode).await
     }
 
-    async fn scan_for_component(
+    async fn scan_for_type(
         &self,
         environment: &EnvironmentId,
-        component: &ComponentId,
+        type_id: TypeId,
         mode: Option<AgentMode>,
         cursor: ScanCursor,
         count: u64,
-    ) -> Result<(ScanCursor, Vec<OwnedAgentId>), WorkerExecutorError> {
+    ) -> Result<ScanPage, WorkerExecutorError> {
         self.inner
-            .scan_for_component(environment, component, mode, cursor, count)
+            .scan_for_type(environment, type_id, mode, cursor, count)
             .await
     }
 

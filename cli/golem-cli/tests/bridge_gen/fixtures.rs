@@ -14,14 +14,16 @@
 
 use crate::workspace_path;
 use golem_cli::model::language::GuestLanguage;
-use golem_common::model::Empty;
 use golem_common::model::agent::{AgentConfigSource, AgentMode, AgentTypeName, Snapshotting};
 use golem_common::schema::agent::AgentConfigDeclarationSchema;
+use golem_common::schema::multimodal::{standard_multimodal_schema_type, task_update_schema_type};
+use golem_common::schema::schema_type::ResultSpec;
 use golem_common::schema::{
     AgentConstructorSchema, AgentMethodSchema, AgentTypeSchema, InputSchema, MetadataEnvelope,
     NamedField, NamedFieldType, OutputSchema, Role, SchemaGraph, SchemaType, SchemaTypeDef, TypeId,
     VariantCaseType,
 };
+use golem_schema::Empty;
 use test_r::test;
 
 pub fn field(name: impl Into<String>, schema: SchemaType) -> NamedField {
@@ -105,9 +107,11 @@ pub fn agent(
         methods,
         dependencies: vec![],
         mode,
+        serial: true,
         http_mount: None,
         snapshotting: Snapshotting::Disabled(Empty {}),
         config: Vec::new(),
+        a2a: None,
     }
 }
 
@@ -322,6 +326,69 @@ pub fn code_first_snippets_agent_types(language: GuestLanguage) -> Vec<AgentType
             goldenfile.display()
         )
     })
+}
+
+pub fn json_agent(language: &str) -> AgentTypeSchema {
+    agent(
+        "JsonAgent",
+        language,
+        vec![field("initial", SchemaType::json())],
+        vec![
+            method(
+                "echo",
+                vec![field("value", SchemaType::json())],
+                Some(SchemaType::json()),
+            ),
+            method(
+                "nested",
+                vec![field("value", ref_to("json-holder"))],
+                Some(ref_to("json-holder")),
+            ),
+        ],
+        vec![def(
+            "json-holder",
+            SchemaType::record(vec![
+                named_field("payload", SchemaType::json()),
+                named_field("maybe", SchemaType::option(SchemaType::json())),
+                named_field("items", SchemaType::list(SchemaType::json())),
+            ]),
+        )],
+        AgentMode::Durable,
+    )
+}
+
+/// An agent with an A2A handler shape: `on-message` takes the standard
+/// multimodal value and returns it or a `rejected` error, and `updates`
+/// streams task updates.
+pub fn a2a_handler_agent(language: &str) -> AgentTypeSchema {
+    agent(
+        "A2aHandlerAgent",
+        language,
+        vec![],
+        vec![
+            method(
+                "on-message",
+                vec![field("message", standard_multimodal_schema_type())],
+                Some(SchemaType::result(ResultSpec {
+                    ok: Some(Box::new(standard_multimodal_schema_type())),
+                    err: Some(Box::new(ref_to("handler-error"))),
+                })),
+            ),
+            method(
+                "updates",
+                vec![field("count", SchemaType::u32())],
+                Some(SchemaType::stream(Some(task_update_schema_type()))),
+            ),
+        ],
+        vec![def(
+            "handler-error",
+            SchemaType::variant(vec![
+                variant_case("rejected", Some(SchemaType::string())),
+                variant_case("unavailable", Some(SchemaType::string())),
+            ]),
+        )],
+        AgentMode::Durable,
+    )
 }
 
 pub fn code_first_snippets_agent_type(

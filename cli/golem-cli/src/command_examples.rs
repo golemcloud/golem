@@ -175,6 +175,13 @@ pub const EXEC: &str = "Examples:
   golem-cli exec test
   golem-cli exec lint";
 
+pub const MCP_SERVE: &str = "Examples:
+  # Serve the management tools in the environment that the application manifest selects
+  golem-cli mcp serve
+
+  # Serve the management tools in the prod environment of the app application
+  golem-cli -E app/prod mcp serve";
+
 pub const OUTPUT_SCHEMA: &str = "Examples:
   # Print the full structured output JSON Schema
   golem-cli output-schema
@@ -205,21 +212,31 @@ pub const COMPLETION: &str = "Examples:
 
 // Agent commands -----------------------------------------------------------------------------------
 
-pub const AGENT_NEW: &str = "Examples:
-  # Create an instance of an agent with no parameters
-  golem-cli agent new 'MyAgent()'
+pub const AGENT_CREATE: &str = "Examples:
+  # Create a new agent without a key; prints its agent ID and fingerprint
+  golem-cli agent create 'MyAgent()'
 
-  # Create an instance with a string parameter (note the shell quoting)
-  golem-cli agent new 'ChatRoom(\"general\")'
+  # Create the keyed agent of a string parameter (note the shell quoting); fails when it exists
+  golem-cli agent create --keyed 'ChatRoom(\"general\")'
+
+  # Retry a create safely: the same idempotency key returns the same agent
+  golem-cli agent create -i create-42 'MyAgent()'
 
   # Provide environment variables visible to the agent
-  golem-cli agent new 'MyAgent(\"u-123\")' --env API_URL=https://api.example.com --env LOG_LEVEL=debug
+  golem-cli agent create 'MyAgent(\"u-123\")' --env API_URL=https://api.example.com --env LOG_LEVEL=debug
 
   # Provide configuration values declared by the agent
-  golem-cli agent new 'MyAgent()' --config max_retries=5 --config timeout_seconds=30
+  golem-cli agent create 'MyAgent()' --config max_retries=5 --config timeout_seconds=30
 
-  # Address an agent in a specific environment
-  golem-cli agent new 'staging/MyAgent(\"u-123\")'";
+  # Create the agent in a specific environment
+  golem-cli agent create 'staging/MyAgent(\"u-123\")'";
+
+pub const AGENT_UPSERT: &str = "Examples:
+  # Get the keyed agent of the parameters, and create it when it does not exist
+  golem-cli agent upsert 'ChatRoom(\"general\")'
+
+  # In a specific environment
+  golem-cli agent upsert 'staging/ChatRoom(\"general\")'";
 
 pub const AGENT_INVOKE: &str = "Examples:
   # Invoke a function with no arguments
@@ -276,7 +293,7 @@ pub const AGENT_LIST: &str = "Examples:
   golem-cli agent list --component-name my-component
 
   # Filter on metadata; multiple --filter flags are AND-combined
-  golem-cli agent list --filter 'status == Running' --filter 'name like %counter%'
+  golem-cli agent list --filter 'status == Running' --filter 'key like counter'
   golem-cli agent list --filter 'env.region == us-east'
 
   # Include ephemeral agents (or only ephemeral ones)
@@ -285,7 +302,11 @@ pub const AGENT_LIST: &str = "Examples:
 
   # Pagination
   golem-cli agent list --max-count 10
-  golem-cli agent list --max-count 10 --scan-cursor '<cursor-from-previous-output>'
+  golem-cli agent list CounterAgent --max-count 10 --scan-cursor '<cursor-from-previous-output>'
+
+  # One page across all selected components; pass the page's `cursor` back for the next one
+  golem-cli --format json agent list --page --max-count 10
+  golem-cli --format json agent list --page --max-count 10 --scan-cursor '<cursor-of-previous-page>'
 
   # Force fresh status for each agent
   golem-cli agent list --precise
@@ -354,11 +375,21 @@ pub const AGENT_OPLOG: &str = "Examples:
   # In structured formats, each oplog entry is emitted as a separate document
   golem-cli --format json agent oplog 'CounterAgent(\"my-counter\")'
 
+  # Read one page as one `agent.oplog-page` document; pass its `cursor` back for the next one
+  golem-cli --format json agent oplog 'CounterAgent(\"my-counter\")' --query 'error' --page
+  golem-cli --format json agent oplog 'CounterAgent(\"my-counter\")' --query 'error' --page --cursor '<cursor-of-previous-page>'
+
   # Explore the oplog in an interactive viewer served locally (loads pages on demand, opens the browser)
   golem-cli agent oplog 'CounterAgent(\"my-counter\")' --serve
 
   # Write a self-contained HTML viewer of the oplog and open it in the browser
-  golem-cli agent oplog 'CounterAgent(\"my-counter\")' --html oplog.html --open";
+  golem-cli agent oplog 'CounterAgent(\"my-counter\")' --html oplog.html --open
+
+  # Export an obfuscated report for a bug report: a header, one document per entry and a coverage document
+  golem-cli --format json agent oplog 'CounterAgent(\"my-counter\")' --obfuscate
+
+  # Write the obfuscated report into an HTML viewer and open it
+  golem-cli agent oplog 'CounterAgent(\"my-counter\")' --obfuscate --html report.html --open";
 
 pub const AGENT_REVERT: &str = "Examples:
   # Undo the agent's last N invocations
@@ -369,12 +400,38 @@ pub const AGENT_REVERT: &str = "Examples:
 
   # The two flags are mutually exclusive";
 
-pub const AGENT_CANCEL_INVOCATION: &str = "Examples:
-  # Cancel a still-enqueued invocation by its idempotency key
-  golem-cli agent cancel-invocation 'CounterAgent(\"my-counter\")' my-key-123
+pub const INVOCATION_GET: &str = "Examples:
+  # Show an invocation by the idempotency key it was made with
+  golem-cli invocation get --agent 'CounterAgent(\"my-counter\")' --idempotency-key my-key-123
+
+  # Show an invocation by its ID, as printed by `invocation list`
+  golem-cli invocation get '<AGENT ID>.<UUID>'
+
+  # The same key used for two methods: choose one
+  golem-cli invocation get --agent 'CounterAgent(\"my-counter\")' --idempotency-key my-key-123 --method increment";
+
+pub const INVOCATION_LIST: &str = "Examples:
+  # List the invocations of an agent, newest change first
+  golem-cli invocation list --agent 'CounterAgent(\"my-counter\")'
+
+  # Only pending and scheduled invocations of one method
+  golem-cli invocation list --agent 'CounterAgent(\"my-counter\")' --operation increment --status pending --status scheduled
+
+  # Invocations that changed in a time range, 20 per page
+  golem-cli invocation list --agent 'CounterAgent(\"my-counter\")' --since 2026-01-01T00:00:00Z --until 2026-01-02T00:00:00Z --page-size 20
+
+  # The next page, with the cursor printed by the previous one
+  golem-cli invocation list --agent 'CounterAgent(\"my-counter\")' --cursor <CURSOR>";
+
+pub const INVOCATION_CANCEL: &str = "Examples:
+  # Cancel a still-pending invocation by its idempotency key
+  golem-cli invocation cancel --agent 'CounterAgent(\"my-counter\")' --idempotency-key my-key-123
 
   # Address an agent in a non-default environment
-  golem-cli agent cancel-invocation 'staging/CounterAgent(\"my-counter\")' my-key-123";
+  golem-cli invocation cancel --agent 'staging/CounterAgent(\"my-counter\")' --idempotency-key my-key-123
+
+  # Cancel by invocation ID
+  golem-cli invocation cancel '<component UUID>/CounterAgent(\"my-counter\").<UUID>'";
 
 pub const AGENT_FILES: &str = "Examples:
   # List the agent's root filesystem
@@ -475,7 +532,10 @@ pub const COMPONENT_MANIFEST_TRACE: &str = "Examples:
   # Show component manifest properties together with which manifest file/line
   # each value originates from (useful for debugging multi-file manifests)
   golem-cli component manifest-trace
-  golem-cli component manifest-trace my-component";
+  golem-cli component manifest-trace my-component
+
+  # Build the component first, so that the trace includes its agent types
+  golem-cli component manifest-trace my-component --build";
 
 // Environment commands -----------------------------------------------------------------------------
 
@@ -846,8 +906,14 @@ pub const SECRET_CREATE: &str = "Examples:
   # Create the secret without a value
   golem-cli secret create apiKey --type String --no-value
 
+  # Create a secret with allowed destinations
+  golem-cli secret create apiKey --type String --value 'sk-abc123' --destination https://api.example.com --destination 'https://*.example.org'
+
   # Create the secret, or update its value if it already exists
   golem-cli secret create apiKey --type String --value 'sk-abc123' --update-existing
+
+  # Also replace the existing destinations
+  golem-cli secret create apiKey --type String --value 'sk-abc123' --update-existing --destination https://api.example.com
 
   # Also replace an existing secret that has a different type (asks for confirmation)
   golem-cli secret create retries --type u32 --value 3 --update-existing --replace-on-type-change
@@ -857,10 +923,10 @@ pub const SECRET_CREATE: &str = "Examples:
   #   --type string   for TypeScript";
 
 pub const SECRET_GET: &str = "Examples:
-  # Get a secret by path
+  # Get secret metadata by path (values are never returned)
   golem-cli secret get apiKey
 
-  # Get a secret by ID
+  # Get secret metadata by ID
   golem-cli secret get --id sec-12345";
 
 pub const SECRET_UPDATE: &str = "Examples:
@@ -874,8 +940,17 @@ pub const SECRET_UPDATE: &str = "Examples:
   # Read the new value from STDIN
   printenv API_KEY | golem-cli secret update apiKey --value-stdin
 
+  # Replace destinations without reading or changing the value
+  golem-cli secret update apiKey --destination https://api.example.com --destination 'https://*.example.org'
+
+  # Update the value and destinations together
+  golem-cli secret update apiKey --value 'new-value' --destination https://api.example.com
+
   # Remove the value of a secret
-  golem-cli secret update apiKey --unset";
+  golem-cli secret update apiKey --unset
+
+  # Remove the value and replace destinations together
+  golem-cli secret update apiKey --unset --destination https://api.example.com";
 
 pub const SECRET_DELETE: &str = "Examples:
   # Delete a secret by path or by ID (asks for confirmation)

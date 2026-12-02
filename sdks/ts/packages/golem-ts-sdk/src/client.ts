@@ -12,33 +12,28 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Wasm-RPC clients attached to agent definitions. `def.client.get(id)` returns a
+// Wasm-RPC clients attached to agent definitions. `def.client.upsert(id)` returns a
 // typed proxy that calls a remote agent declared with the same definition. The wire encoding
 // is built from the LOCAL def's `SchemaCodec`s — the same codecs the exported
 // component uses to decode (see runtime.ts `invoke`) — so the two sides are
 // symmetric by construction. Reuses the host `WasmRpc` resource (no decorator
 // `Type.Type`/metadata).
 
-import type {
-  Datetime,
-  CancellationToken,
-  InvocationMetadata,
-  CancelableScheduledInvocationReceipt,
-} from 'golem:agent/host@2.0.0';
+import { getAgentTypeByAgentId, type Datetime } from 'golem:agent/host@2.0.0';
+import type { InvocationMetadata } from './invocationId';
 import {
   encodeChild,
+  schemaContainsStream,
   v,
   withIsolatedCapabilityAdoptionTransaction,
   schemaValueFromWit,
 } from './internal/schema-model';
-import type { SchemaGraph, SchemaType, SchemaValue } from './internal/schema-model';
+import type { SchemaValue } from './internal/schema-model';
 import { compileConfig, ConfigDeclaration } from './config';
-import { Uuid } from './uuid';
-import { ParsedAgentId, bindAgentClient } from './agentId';
+import { AgentId } from './agentId';
 import { compileSchema } from './schema/adapter';
 import { SchemaCodec, SchemaValueWriter, SchemaValueReader } from './schema/codec';
 import type { SchemaValueTree } from 'golem:core/types@2.0.0';
-import { SchemaRef } from './schema/ref';
 import type { MarkerKindOf } from './schema/markers';
 import type { ScopeCard } from './host/permissions';
 import { StandardSchemaV1 } from './schema/standardSchema';
@@ -46,18 +41,27 @@ import type {
   FullAgentClientShape,
   MethodOnlyAgentClientDefinition,
   FullAgentClientDefinition,
-  CallerInput,
   ConfigSpec,
   IdRecord,
   MethodsRecord,
 } from './defineAgent';
 import { MethodSpec } from './method';
 import {
-  resolveRemoteAgent,
-  resolveRemoteAgentFallibly,
+  upsertRemoteAgent,
+  createRemoteAgent,
+  getRemoteAgentById,
+  bindSelfRemoteAgent,
   wireRemoteAgent,
+  decodeRemoteOutput,
+  mapInvocation,
+  remoteOutputCodec,
+  streamingMethodNotAwaitedError,
+  RemoteCallError,
   RemoteOutputError,
   type AgentConfigEntry,
+  type Invocation,
+  type RemoteAgentHandle,
+  type RemoteOutputCodec,
 } from './bridge/agent';
 export type { AgentConfigEntry } from './bridge/agent';
 
@@ -76,23 +80,24 @@ type InferRecord<R extends Record<string, StandardSchemaV1>> = {
 /** The async remote signature for a durable method spec (no-arg when caller input is empty). */
 type DurableRemoteMethodFor<M> =
   M extends MethodSpec<infer Input, infer Output, boolean>
-    ? keyof CallerInput<Input> extends never
+    ? keyof Input extends never
       ? {
           (options?: RemoteCallOptions): Promise<Output>;
-          /** Fire-and-forget; no result is awaited. */
-          trigger(): void;
-          /** Enqueue at `at`, returning a token to cancel it before it runs. */
-          schedule(at: Datetime): CancellationToken;
+          /** Starts the invocation without awaiting its result, and resolves to its handle. */
+          trigger(): Promise<Invocation<Output>>;
+          /** Enqueues the invocation at `at`, and resolves to its handle. */
+          schedule(at: Datetime): Promise<Invocation<Output>>;
         }
       : {
-          (input: InferRecord<CallerInput<Input>>, options?: RemoteCallOptions): Promise<Output>;
-          trigger(input: InferRecord<CallerInput<Input>>): void;
-          /** Enqueue at `at`, returning a token to cancel it before it runs. */
-          schedule(at: Datetime, input: InferRecord<CallerInput<Input>>): CancellationToken;
+          (input: InferRecord<Input>, options?: RemoteCallOptions): Promise<Output>;
+          /** Starts the invocation without awaiting its result, and resolves to its handle. */
+          trigger(input: InferRecord<Input>): Promise<Invocation<Output>>;
+          /** Enqueues the invocation at `at`, and resolves to its handle. */
+          schedule(at: Datetime, input: InferRecord<Input>): Promise<Invocation<Output>>;
         }
     : never;
 
-/** Result of invoking an ephemeral agent, including its per-invocation identity. */
+/** Result of an awaited call of an ephemeral agent, including its per-invocation identity. */
 export interface EphemeralInvocationResult<T> {
   metadata: InvocationMetadata;
   value: T;
@@ -101,27 +106,29 @@ export interface EphemeralInvocationResult<T> {
 /** The async remote signature for an ephemeral method spec. */
 type EphemeralRemoteMethodFor<M> =
   M extends MethodSpec<infer Input, infer Output, boolean>
-    ? keyof CallerInput<Input> extends never
+    ? keyof Input extends never
       ? {
           (options?: RemoteCallOptions): Promise<EphemeralInvocationResult<Output>>;
-          trigger(): InvocationMetadata;
-          schedule(at: Datetime): CancelableScheduledInvocationReceipt;
+          trigger(): Promise<Invocation<Output>>;
+          schedule(at: Datetime): Promise<Invocation<Output>>;
         }
       : {
           (
-            input: InferRecord<CallerInput<Input>>,
+            input: InferRecord<Input>,
             options?: RemoteCallOptions,
           ): Promise<EphemeralInvocationResult<Output>>;
-          trigger(input: InferRecord<CallerInput<Input>>): InvocationMetadata;
-          schedule(
-            at: Datetime,
-            input: InferRecord<CallerInput<Input>>,
-          ): CancelableScheduledInvocationReceipt;
+          trigger(input: InferRecord<Input>): Promise<Invocation<Output>>;
+          schedule(at: Datetime, input: InferRecord<Input>): Promise<Invocation<Output>>;
         }
     : never;
 
 /** Options for an awaited remote call. */
 export interface RemoteCallOptions {
+  /**
+   * Stops the call when the signal aborts: the returned promise rejects with the signal's reason.
+   * A signal that is already aborted starts no invocation. An abort after the call started drops
+   * the call, which withdraws the invocation on a best-effort basis while it has not started.
+   */
   signal?: AbortSignal;
   /**
    * A scope card for this call. It replaces the client's default scope card;
@@ -143,7 +150,20 @@ export interface RemoteClientOptions {
   scopeCard?: ScopeCard;
 }
 
-/** A typed remote client: one async method per declared method on the def. */
+/** The ID accessor of a durable remote client. */
+export interface RemoteAgentIdAccessor {
+  /**
+   * The ID of the agent the client connects to. On a client of `upsert` it creates the agent
+   * when it is missing, without invoking a method. Host failures reject with a
+   * {@link RemoteCallError}.
+   */
+  agentId(): Promise<AgentId>;
+}
+
+/**
+ * A typed remote client: one async method per declared method on the def. A durable client also
+ * has `agentId()`, so a durable agent type cannot declare a method named `agentId`.
+ */
 export type RemoteClient<
   Methods extends MethodsRecord,
   Mode extends 'durable' | 'ephemeral' = 'durable',
@@ -151,16 +171,8 @@ export type RemoteClient<
   [K in keyof Methods]: Mode extends 'ephemeral'
     ? EphemeralRemoteMethodFor<Methods[K]>
     : DurableRemoteMethodFor<Methods[K]>;
-};
+} & (Mode extends 'ephemeral' ? unknown : RemoteAgentIdAccessor);
 
-/** A newly generated phantom client together with its reusable phantom id. */
-export interface PhantomClientDetails<Methods extends MethodsRecord> {
-  readonly client: RemoteClient<Methods>;
-  readonly agentId: ParsedAgentId;
-  readonly phantomId: Uuid;
-}
-
-/** Address existing agents or create a fresh phantom agent client. */
 type ConfigObjectShapeOf<S> = S extends { readonly shape: infer Shape }
   ? Shape
   : S extends { readonly entries: infer Shape }
@@ -178,56 +190,70 @@ type ConfigOverrideField<S> =
         : never
       : ConfigOverrides<Extract<ConfigObjectShapeOf<S>, ConfigSpec>>;
 
-/** Typed, partial non-secret values used when an RPC caller creates a worker. Existing workers retain their initial configuration. */
+/** Typed, partial non-secret configuration values that `create` sets on the new agent. */
 export type ConfigOverrides<Config extends ConfigSpec> = {
   readonly [K in keyof Config]?: ConfigOverrideField<Config[K]>;
 };
+
+/** Options of `create`. */
+export interface RemoteCreateOptions<Config extends ConfigSpec = {}> extends RemoteClientOptions {
+  /**
+   * Creates the keyed agent of the constructor parameters, and rejects with a `conflict`
+   * {@link RemoteCallError} when it already exists. Otherwise the new agent has no key and a
+   * new ID.
+   */
+  readonly keyed?: boolean;
+  /** Overrides of the agent type's local configuration values. */
+  readonly config?: ConfigOverrides<Config>;
+  /** Environment variables added to the ones the manifest defines. */
+  readonly env?: Readonly<Record<string, string>>;
+}
 
 export interface RemoteClientFactory<
   Id extends IdRecord,
   Methods extends MethodsRecord,
   Config extends ConfigSpec = {},
 > {
-  /** Address the durable agent with this constructor identity. */
-  get(
-    id: InferRecord<CallerInput<Id>>,
-    config?: ConfigOverrides<Config>,
-    options?: RemoteClientOptions,
-  ): RemoteClient<Methods>;
-  /** Address a known phantom instance. */
-  getPhantom(
-    id: InferRecord<CallerInput<Id>>,
-    phantomId: Uuid,
-    config?: ConfigOverrides<Config>,
-    options?: RemoteClientOptions,
-  ): RemoteClient<Methods>;
-  /** Create a client with a newly generated phantom id. */
-  newPhantom(
-    id: InferRecord<CallerInput<Id>>,
-    config?: ConfigOverrides<Config>,
-    options?: RemoteClientOptions,
-  ): PhantomClientDetails<Methods>;
+  /**
+   * Bind the current durable incarnation without creating it or waiting for initialization.
+   *
+   * Use this to schedule work on self from inside the constructor. Normal `upsert` reuses
+   * an initialized agent without rerunning its constructor, but waits for an unfinished
+   * constructor. Calling `upsert` on self from that constructor would therefore deadlock.
+   *
+   * Scheduled work runs after construction finishes. This does not make awaited
+   * self-calls reentrant or bypass method permissions. A different client type throws
+   * an error. Replay preserves the recorded incarnation.
+   */
+  bindSelf(options?: RemoteClientOptions): RemoteClient<Methods>;
+  /**
+   * Address the keyed agent of these constructor parameters, and create it when it is missing.
+   * Host failures throw a {@link RemoteCallError}.
+   */
+  upsert(id: InferRecord<Id>, options?: RemoteClientOptions): RemoteClient<Methods>;
+  /**
+   * Create an agent, and resolve after its initialization. With `keyed`, it is the keyed agent of
+   * these constructor parameters, and an existing one rejects with a `conflict`
+   * {@link RemoteCallError}. Without `keyed`, each call creates a new agent with a new ID.
+   */
+  create(
+    id: InferRecord<Id>,
+    options?: RemoteCreateOptions<Config>,
+  ): Promise<RemoteClient<Methods>>;
+  /**
+   * Address the existing agent with this ID. Never creates the agent: an unknown ID, or the ID of
+   * an agent of another type, throws a `not-found` {@link RemoteCallError}.
+   */
+  getById(agentId: AgentId, options?: RemoteClientOptions): RemoteClient<Methods>;
 }
 
 /** Creates logical ephemeral clients whose final identity is allocated per invocation. */
-export interface EphemeralRemoteClientFactory<
-  Id extends IdRecord,
-  Methods extends MethodsRecord,
-  Config extends ConfigSpec = {},
-> {
-  /** Address a known ephemeral phantom instance. */
-  getPhantom(
-    id: InferRecord<CallerInput<Id>>,
-    phantomId: Uuid,
-    config?: ConfigOverrides<Config>,
-    options?: RemoteClientOptions,
-  ): RemoteClient<Methods, 'ephemeral'>;
-  /** Create a logical client whose final identity is returned by each invocation. */
-  newPhantom(
-    id: InferRecord<CallerInput<Id>>,
-    config?: ConfigOverrides<Config>,
-    options?: RemoteClientOptions,
-  ): RemoteClient<Methods, 'ephemeral'>;
+export interface EphemeralRemoteClientFactory<Id extends IdRecord, Methods extends MethodsRecord> {
+  /**
+   * Create a logical client; each invocation runs on a new one-shot instance whose identity the
+   * invocation returns. Host failures throw a {@link RemoteCallError}.
+   */
+  upsert(id: InferRecord<Id>, options?: RemoteClientOptions): RemoteClient<Methods, 'ephemeral'>;
 }
 
 export type FullAgentClientFactory<
@@ -236,7 +262,7 @@ export type FullAgentClientFactory<
   Config extends ConfigSpec,
   Mode extends 'durable' | 'ephemeral',
 > = Mode extends 'ephemeral'
-  ? EphemeralRemoteClientFactory<Id, Methods, Config>
+  ? EphemeralRemoteClientFactory<Id, Methods>
   : RemoteClientFactory<Id, Methods, Config>;
 
 export type FullAgentClientSpec<
@@ -310,7 +336,7 @@ function defineAgentClientImpl(spec: {
         config: spec.config,
         mode: spec.mode ?? 'durable',
       };
-    return Object.freeze({ ...full, ...buildAgentClientSurface(full, true) });
+    return Object.freeze({ ...full, ...buildAgentClientSurface(full) });
   }
   if (
     spec.name !== undefined ||
@@ -322,10 +348,30 @@ function defineAgentClientImpl(spec: {
       'A method-only client may define only methods; name, id, config, and mode require a fully defined client',
     );
   }
-  const binding = buildAgentIdBinding(spec, true);
+  const methodCodecs = compileRemoteMethods(spec.methods);
   return Object.freeze({
     methods: spec.methods,
-    ...binding,
+    getById: (agentId: AgentId, options?: RemoteClientOptions) => {
+      const registered = getAgentTypeByAgentId(AgentId.toWit(agentId));
+      if (registered === undefined) {
+        throw new RemoteCallError(`Failed to connect to remote agent ${agentId.toString()}`, {
+          tag: 'not-found',
+          details: `no deployed agent type has the type tag of agent ${agentId.toString()}`,
+        });
+      }
+      if (registered.agentType.mode === 'ephemeral') {
+        throw new RemoteCallError(`Failed to connect to remote agent ${agentId.toString()}`, {
+          tag: 'not-found',
+          details: `agent ${agentId.toString()} has the ephemeral agent type '${registered.agentType.typeName}', which cannot be addressed by ID`,
+        });
+      }
+      return createRemoteClient<MethodsRecord, 'durable'>(
+        methodCodecs,
+        'durable',
+        getRemoteAgentById(registered.agentType.typeName, agentId),
+        options,
+      );
+    },
   });
 }
 
@@ -336,7 +382,8 @@ interface NamedCodec {
 interface CompiledRemoteMethod {
   name: string;
   inputCodecs: NamedCodec[];
-  output: { tag: 'unit' } | { tag: 'single'; codec: SchemaCodec };
+  output: RemoteOutputCodec;
+  streaming: boolean;
 }
 
 /** Encode a method/constructor input record (positional, declaration order). */
@@ -344,22 +391,6 @@ function encodeRecord(codecs: NamedCodec[], input: Record<string, unknown>) {
   return withIsolatedCapabilityAdoptionTransaction(() =>
     v.record(codecs.map((c) => encodeChild(c.codec, input[c.name]))),
   );
-}
-
-function assertValueMatchesType(value: SchemaValue, type: SchemaType, graph: SchemaGraph): void {
-  let body = type.body;
-  const seenRefs = new Set<string>();
-  while (body.tag === 'ref') {
-    if (seenRefs.has(body.id)) throw new Error(`Cyclic schema reference ${body.id}`);
-    seenRefs.add(body.id);
-    const def = graph.defs.get(body.id);
-    if (!def) throw new Error(`Missing schema definition ${body.id}`);
-    body = def.body.body;
-  }
-
-  if (value.tag !== body.tag) {
-    throw new Error(`Expected schema value ${body.tag}, got ${value.tag}`);
-  }
 }
 
 /** Walk a nested object by path; `present` is false if any segment is missing. */
@@ -436,16 +467,18 @@ function encodeConfigOverrides(
 
 function compileRemoteMethods(methods: MethodsRecord): CompiledRemoteMethod[] {
   return Object.entries(methods).map(([name, spec]) => {
-    const inputCodecs: NamedCodec[] = Object.keys(spec.input)
-      .map((key) => ({ name: key, codec: compileSchema(spec.input[key]) }))
-      .filter((entry) => entry.codec.autoInjected !== 'principal');
-    const returnCodec = compileSchema(spec.returns);
+    const inputCodecs: NamedCodec[] = Object.keys(spec.input).map((key) => ({
+      name: key,
+      codec: compileSchema(spec.input[key]),
+    }));
+    const output = remoteOutputCodec(compileSchema(spec.returns));
     return {
       name,
       inputCodecs,
-      output: returnCodec.isUnit
-        ? ({ tag: 'unit' } as const)
-        : ({ tag: 'single', codec: returnCodec } as const),
+      output,
+      streaming:
+        inputCodecs.some((entry) => schemaContainsStream(entry.codec.graph)) ||
+        (output.tag === 'single' && schemaContainsStream(output.codec.graph)),
     };
   });
 }
@@ -453,36 +486,17 @@ function compileRemoteMethods(methods: MethodsRecord): CompiledRemoteMethod[] {
 function createRemoteClient<Methods extends MethodsRecord, Mode extends 'durable' | 'ephemeral'>(
   methodCodecs: CompiledRemoteMethod[],
   mode: Mode,
-  remote: ReturnType<typeof resolveRemoteAgentFallibly>,
+  remote: RemoteAgentHandle,
   clientOptions: RemoteClientOptions = {},
 ): RemoteClient<Methods, Mode> {
   const wire = wireRemoteAgent(remote);
   const defaultScopeCard = clientOptions.scopeCard;
-  const decodeOutput = (method: CompiledRemoteMethod, value: unknown): unknown => {
-    if (method.output.tag === 'unit') {
-      if (value !== undefined) {
-        throw new RemoteOutputError(
-          `Remote agent ${remote.agentId}.${method.name} returned a value for a unit output`,
-        );
-      }
-      return undefined;
-    }
-    if (value === undefined) {
-      throw new RemoteOutputError(
-        `Remote agent ${remote.agentId}.${method.name} returned no value for a non-unit output`,
-      );
-    }
-    try {
-      const decoded = value as SchemaValue;
-      assertValueMatchesType(decoded, method.output.codec.graph.root, method.output.codec.graph);
-      return method.output.codec.fromValue(decoded);
-    } catch (error) {
-      throw new RemoteOutputError(
-        `Remote agent ${remote.agentId}.${method.name} returned an invalid output: ${error instanceof Error ? error.message : String(error)}`,
-        { cause: error },
-      );
-    }
-  };
+  const decodeOutput = (method: CompiledRemoteMethod, value: unknown): unknown =>
+    decodeRemoteOutput(
+      `Remote agent ${remote.target}.${method.name}`,
+      method.output,
+      value as SchemaValue | undefined,
+    );
 
   const client: Record<string, unknown> = {};
   for (const method of methodCodecs) {
@@ -520,7 +534,7 @@ function createRemoteClient<Methods extends MethodsRecord, Mode extends 'durable
         );
       } catch (error) {
         throw new RemoteOutputError(
-          `Remote agent ${remote.agentId}.${method.name} returned an invalid output: ${error instanceof Error ? error.message : String(error)}`,
+          `Remote agent ${remote.target}.${method.name} returned an invalid output: ${error instanceof Error ? error.message : String(error)}`,
           { cause: error },
         );
       }
@@ -552,108 +566,44 @@ function createRemoteClient<Methods extends MethodsRecord, Mode extends 'durable
       method.inputCodecs.length === 0
         ? (options?: RemoteCallOptions) => invoke({}, options)
         : (input: Record<string, unknown>, options?: RemoteCallOptions) => invoke(input, options);
+    const rejectStreaming = () => {
+      if (method.streaming) {
+        throw streamingMethodNotAwaitedError(`Remote agent ${remote.target}.${method.name}`);
+      }
+    };
     client[method.name] = Object.assign(methodFn, {
-      trigger: (input: Record<string, unknown> = {}) => {
-        const metadata = direct
-          ? wire!.invokeWithMetadata(method.name, encodeWire(input))
-          : remote.invokeWithMetadata(method.name, encodeRecord(method.inputCodecs, input));
-        return mode === 'ephemeral' ? metadata : undefined;
-      },
-      schedule: (at: Datetime, input: Record<string, unknown> = {}) => {
-        const receipt = direct
-          ? wire!.scheduleCancelableWithMetadata(at, method.name, encodeWire(input))
-          : remote.scheduleCancelableWithMetadata(
-              at,
-              method.name,
-              encodeRecord(method.inputCodecs, input),
+      trigger: async (input: Record<string, unknown> = {}) => {
+        rejectStreaming();
+        return direct
+          ? mapInvocation(await wire!.trigger(method.name, encodeWire(input)), decodeWire)
+          : mapInvocation(
+              await remote.trigger(method.name, encodeRecord(method.inputCodecs, input)),
+              (value) => decodeOutput(method, value),
             );
-        return mode === 'ephemeral' ? receipt : receipt.cancellationToken;
+      },
+      schedule: async (at: Datetime, input: Record<string, unknown> = {}) => {
+        rejectStreaming();
+        return direct
+          ? mapInvocation(await wire!.schedule(at, method.name, encodeWire(input)), decodeWire)
+          : mapInvocation(
+              await remote.schedule(at, method.name, encodeRecord(method.inputCodecs, input)),
+              (value) => decodeOutput(method, value),
+            );
       },
     });
+  }
+  if (mode !== 'ephemeral') {
+    if (Object.prototype.hasOwnProperty.call(client, 'agentId')) {
+      throw new TypeError(
+        "A durable agent client cannot have a method named 'agentId'; the client's agentId() returns the agent ID",
+      );
+    }
+    client.agentId = () => remote.agentId();
   }
   return client as RemoteClient<Methods, Mode>;
 }
 
-function buildAgentIdBinding<Methods extends MethodsRecord>(
-  def: { readonly methods: Methods },
-  fallible: boolean,
-): {
-  [bindAgentClient](
-    agentId: ParsedAgentId,
-    config?: readonly AgentConfigEntry[],
-    options?: RemoteClientOptions,
-  ): RemoteClient<Methods>;
-} {
-  const methodCodecs = compileRemoteMethods(def.methods);
-  return {
-    [bindAgentClient](agentId, config, options) {
-      return bindExistingAgent(
-        undefined,
-        undefined,
-        methodCodecs,
-        fallible,
-        agentId,
-        'durable',
-        config ?? [],
-        options,
-      );
-    },
-  };
-}
-
-function bindExistingAgent<Methods extends MethodsRecord, Mode extends 'durable' | 'ephemeral'>(
-  declaredName: string | undefined,
-  idCodecs: NamedCodec[] | undefined,
-  methodCodecs: CompiledRemoteMethod[],
-  fallible: boolean,
-  agentId: ParsedAgentId,
-  mode: Mode,
-  config: readonly AgentConfigEntry[],
-  options?: RemoteClientOptions,
-): RemoteClient<Methods, Mode> {
-  const parts = agentId.parts();
-  if (declaredName !== undefined && declaredName !== parts.typeName) {
-    throw new TypeError(
-      `Full agent client '${declaredName}' cannot bind agent type '${parts.typeName}'`,
-    );
-  }
-  if (mode === 'ephemeral') {
-    throw new TypeError(
-      `Cannot bind existing ParsedAgentId '${agentId.value}' to ephemeral agent type '${parts.typeName}'; use its client.newPhantom(...) factory`,
-    );
-  }
-  if (idCodecs !== undefined) {
-    const constructorValue = parts.constructorValue;
-    if (
-      constructorValue.tag !== 'record' ||
-      constructorValue.fields.length !== idCodecs.length ||
-      !idCodecs.every((entry, index) => {
-        if (constructorValue.tag !== 'record') return false;
-        const field = constructorValue.fields[index];
-        return (
-          field !== undefined &&
-          SchemaRef.fromImmutableGraph(entry.codec.graph, entry.codec.graph.root).validateValue(
-            field,
-          ).success
-        );
-      })
-    ) {
-      throw new TypeError(
-        `Full agent client '${declaredName}' cannot bind ParsedAgentId '${agentId.value}': constructor value does not conform to the client ID schema`,
-      );
-    }
-  }
-  const remote = (fallible ? resolveRemoteAgentFallibly : resolveRemoteAgent)(
-    parts.typeName,
-    parts.constructorValue,
-    parts.phantomId,
-    config,
-    mode,
-  );
-  return createRemoteClient<Methods, Mode>(methodCodecs, mode, remote, options);
-}
-
-/** @internal Build the identity and typed-client surface attached to a definition. */
+/** @internal Build the typed-client surface attached to a definition. */
 export function buildAgentClientSurface<
   Id extends IdRecord,
   Methods extends MethodsRecord,
@@ -664,108 +614,51 @@ export function buildAgentClientSurface<
     readonly name: string;
     readonly id: Id;
   },
-  fallible: boolean,
 ): {
-  client: Mode extends 'ephemeral'
-    ? EphemeralRemoteClientFactory<Id, Methods, Config>
-    : RemoteClientFactory<Id, Methods, Config>;
-  agentId: Mode extends 'ephemeral'
-    ? (id: InferRecord<CallerInput<Id>>, phantomId: Uuid) => ParsedAgentId
-    : (id: InferRecord<CallerInput<Id>>, phantomId?: Uuid) => ParsedAgentId;
-  [bindAgentClient](
-    agentId: ParsedAgentId,
-    config?: ConfigOverrides<Config>,
-    options?: RemoteClientOptions,
-  ): RemoteClient<Methods, Mode>;
+  client: FullAgentClientFactory<Id, Methods, Config, Mode>;
 } {
   // Compile the def's id + method codecs once (cached in this closure).
-  const idCodecs: NamedCodec[] = Object.keys(def.id)
-    .map((k) => ({ name: k, codec: compileSchema((def.id as Id)[k]) }))
-    .filter((nc) => nc.codec.autoInjected !== 'principal');
+  const idCodecs: NamedCodec[] = Object.keys(def.id).map((k) => ({
+    name: k,
+    codec: compileSchema((def.id as Id)[k]),
+  }));
   const methodCodecs = compileRemoteMethods(def.methods);
 
   const configDecls: ConfigDeclaration[] = compileConfig(def.config);
 
-  const createAgentId = (id: InferRecord<CallerInput<Id>>, phantomId?: Uuid): ParsedAgentId =>
-    ParsedAgentId.create({
-      typeName: def.name,
-      constructorValue: encodeRecord(idCodecs, id as Record<string, unknown>),
-      phantomId,
-    });
+  const encodeId = (id: InferRecord<Id>) => encodeRecord(idCodecs, id as Record<string, unknown>);
 
-  const createClient = (
-    id: InferRecord<CallerInput<Id>>,
-    phantomId?: Uuid,
-    config?: ConfigOverrides<Config>,
-    options?: RemoteClientOptions,
-  ): RemoteClient<Methods, Mode> => {
-    const agentConfig = config
-      ? encodeConfigOverrides(configDecls, config as Record<string, unknown>)
-      : [];
-    const remote = (fallible ? resolveRemoteAgentFallibly : resolveRemoteAgent)(
-      def.name,
-      encodeRecord(idCodecs, id as Record<string, unknown>),
-      phantomId,
-      agentConfig,
+  const upsert = (id: InferRecord<Id>, options?: RemoteClientOptions) =>
+    createRemoteClient<Methods, Mode>(
+      methodCodecs,
       def.mode,
+      upsertRemoteAgent(def.name, encodeId(id)),
+      options,
     );
-    return createRemoteClient<Methods, Mode>(methodCodecs, def.mode, remote, options);
-  };
-
-  const newPhantom = (
-    id: InferRecord<CallerInput<Id>>,
-    config?: ConfigOverrides<Config>,
-    options?: RemoteClientOptions,
-  ): PhantomClientDetails<Methods> | RemoteClient<Methods, 'ephemeral'> => {
-    if (def.mode === 'ephemeral') {
-      return createClient(id, undefined, config, options) as RemoteClient<Methods, 'ephemeral'>;
-    }
-    const phantomId = Uuid.generate();
-    return {
-      client: createClient(id, phantomId, config, options) as RemoteClient<Methods>,
-      agentId: createAgentId(id, phantomId),
-      phantomId,
-    };
-  };
 
   let client;
   if (def.mode === 'ephemeral') {
-    client = {
-      getPhantom: (id, phantomId, config, options) =>
-        createClient(id, phantomId, config, options) as RemoteClient<Methods, 'ephemeral'>,
-      newPhantom,
-    } as EphemeralRemoteClientFactory<Id, Methods, Config>;
+    client = { upsert } as EphemeralRemoteClientFactory<Id, Methods>;
   } else {
+    const durableClient = (remote: RemoteAgentHandle, options?: RemoteClientOptions) =>
+      createRemoteClient<Methods, 'durable'>(methodCodecs, 'durable', remote, options);
     client = {
-      get: (id, config, options) =>
-        createClient(id, undefined, config, options) as RemoteClient<Methods>,
-      getPhantom: (id, phantomId, config, options) =>
-        createClient(id, phantomId, config, options) as RemoteClient<Methods>,
-      newPhantom,
+      bindSelf: (options) => durableClient(bindSelfRemoteAgent(def.name), options),
+      upsert: (id, options) => upsert(id, options) as RemoteClient<Methods>,
+      create: async (id, options = {}) => {
+        const config = options.config
+          ? encodeConfigOverrides(configDecls, options.config as Record<string, unknown>)
+          : [];
+        const remote = await createRemoteAgent(def.name, encodeId(id), {
+          keyed: options.keyed ?? false,
+          config,
+          env: Object.entries(options.env ?? {}),
+        });
+        return durableClient(remote, options);
+      },
+      getById: (agentId, options) => durableClient(getRemoteAgentById(def.name, agentId), options),
     } as RemoteClientFactory<Id, Methods, Config>;
   }
 
-  return {
-    client: client as Mode extends 'ephemeral'
-      ? EphemeralRemoteClientFactory<Id, Methods, Config>
-      : RemoteClientFactory<Id, Methods, Config>,
-    agentId: createAgentId as Mode extends 'ephemeral'
-      ? (id: InferRecord<CallerInput<Id>>, phantomId: Uuid) => ParsedAgentId
-      : (id: InferRecord<CallerInput<Id>>, phantomId?: Uuid) => ParsedAgentId,
-    [bindAgentClient](agentId, config, options) {
-      const entries = config
-        ? encodeConfigOverrides(configDecls, config as Record<string, unknown>)
-        : [];
-      return bindExistingAgent(
-        def.name,
-        idCodecs,
-        methodCodecs,
-        fallible,
-        agentId,
-        def.mode,
-        entries,
-        options,
-      );
-    },
-  };
+  return { client: client as FullAgentClientFactory<Id, Methods, Config, Mode> };
 }

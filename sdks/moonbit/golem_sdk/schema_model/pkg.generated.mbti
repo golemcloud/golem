@@ -11,6 +11,8 @@ import {
 // Values
 pub fn canonical_schema_bytes_v1(SchemaGraph, SchemaType?) -> FixedArray[Byte] raise SchemaFingerprintError
 
+pub fn check_role_shape(SchemaGraph, SchemaType) -> String?
+
 pub fn empty_metadata() -> @types.MetadataEnvelope
 
 pub fn encode_merged_agent_graph(MergedAgentGraph) -> EncodedAgentGraph raise SchemaModelError
@@ -42,6 +44,12 @@ pub fn schema_value_from_wit(@types.SchemaValueTree, SchemaValueResourceDrops) -
 pub fn schema_value_to_wit(SchemaValue) -> @types.SchemaValueTree raise SchemaModelError
 
 pub async fn schema_value_to_wit_async(SchemaValue) -> @types.SchemaValueTree
+
+pub fn standard_multimodal_type() -> SchemaType
+
+pub fn standard_part_type() -> SchemaType
+
+pub fn task_update_type() -> SchemaType
 
 pub fn typed_schema_value_from_wit(@types.TypedSchemaValue, SchemaValueResourceDrops) -> TypedSchemaValue raise SchemaModelError
 
@@ -77,6 +85,8 @@ pub suberror SchemaError {
   UnionUnsatisfiableFieldAbsent(tag~ : String, field_name~ : String)
   UnionAmbiguousDiscriminators(tag_a~ : String, tag_b~ : String, reason~ : String)
   InvalidRegex(tag~ : String, regex~ : String, message~ : String)
+  RoleShapeMismatch(role~ : String, reason~ : String)
+  MisplacedRole(String)
   TextLengthRangeInverted
   BinaryByteRangeInverted
   NullableNesting(inner~ : String)
@@ -148,7 +158,7 @@ pub fn[R] GuestQuotaTokenHandle::with_handle(Self, (@types.QuotaToken) -> R) -> 
 pub(all) struct GuestSchemaValueStreamHandle {
   // private fields
 }
-pub fn GuestSchemaValueStreamHandle::from_native(@async-core.Stream[@types.SchemaValueTree]) -> Self
+pub fn GuestSchemaValueStreamHandle::from_native(@async-core.Stream[@types.SchemaValueTree], outcome~ : @async-core.Future[Result[Unit, @types.StreamError]]) -> Self
 pub fn GuestSchemaValueStreamHandle::from_wrapped(@types.SchemaValueStream) -> Self
 pub fn GuestSchemaValueStreamHandle::is_present(Self) -> Bool
 pub async fn GuestSchemaValueStreamHandle::prepare_outgoing(Self) -> Unit
@@ -242,6 +252,7 @@ pub(all) enum SchemaTypeBody {
   F64(@types.NumericRestrictions?)
   Char
   String
+  Json
   Record(Array[NamedFieldType])
   Variant(Array[VariantCaseType])
   Enum(Array[String])
@@ -294,6 +305,7 @@ pub(all) enum SchemaValue {
   F64(Double)
   Char(Char)
   String(String)
+  Json(String)
   Record(Array[SchemaValue])
   Variant(UInt32, SchemaValue?)
   Enum(UInt32)

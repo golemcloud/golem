@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::durable_host::durable_stream::SessionError;
 use crate::metrics::oplog::record_oplog_epoch_fence;
 use crate::model::ExecutionStatus;
 use crate::services::shutdown::join_or_park_at_runtime_shutdown;
@@ -31,10 +32,9 @@ use futures::future::{BoxFuture, Shared};
 use golem_common::cache::{BackgroundEvictionMode, Cache, FullCacheEvictionMode, SimpleCache};
 use golem_common::model::agent::AgentMode;
 use golem_common::model::card::InvocationWalletPin;
-use golem_common::model::component::{ComponentId, ComponentRevision};
+use golem_common::model::component::ComponentRevision;
 use golem_common::model::durable_stream::{
-    StreamCancelRecord, StreamEndRecord, StreamItemsRecord, StreamRegisteredRecord,
-    StreamSessionRecord,
+    StreamItemsRecord, StreamRegisteredRecord, StreamSessionRecord, StreamTerminalRecord,
 };
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::invocation_context::InvocationContextStack;
@@ -45,8 +45,9 @@ use golem_common::model::oplog::{
     UpdateDescription,
 };
 use golem_common::model::{
-    AgentId, AgentInvocation, AgentInvocationResult, AgentMetadata, AgentStatusRecord,
-    DurableStreamSessionStatus, IdempotencyKey, OwnedAgentId, ScanCursor, ShardEpoch, Timestamp,
+    AgentId, AgentInvocation, AgentInvocationPayload, AgentInvocationResult, AgentMetadata,
+    AgentStatusRecord, DurableStreamSessionStatus, InvocationRequestOperation, OwnedAgentId,
+    ScanCursor, ShardEpoch, StoredAgentInvocationPayload, Timestamp,
 };
 use golem_common::read_only_lock;
 use golem_common::retries::get_delay;
@@ -60,6 +61,8 @@ pub use multilayer::{
     OplogArchiveService,
 };
 pub use primary::PrimaryOplogService;
+#[cfg(test)]
+pub(crate) use primary::{add_grow_memory_entries, create_test_oplog, test_oplog_service};
 use std::any::{Any, TypeId};
 use std::collections::BTreeMap;
 use std::fmt::{Debug, Display, Formatter};
@@ -73,12 +76,18 @@ mod blob;
 mod compressed;
 mod ephemeral;
 mod fenced_stream;
+mod invocation_result;
+pub use invocation_result::{
+    InvocationResultReader, read_invocation_returned, resolve_finished_result,
+    unreadable_invocation_result,
+};
 mod multilayer;
 pub mod plugin;
 mod primary;
 pub mod rate_limited;
 mod raw_session;
 mod reader;
+pub mod retention;
 
 mod epoch;
 mod extensions;
@@ -123,6 +132,19 @@ pub mod tests;
 /// publication takes it by value, and it can be neither cloned nor copied. Only the filesystem
 /// snapshot service makes one, so each publication of a fork goes through the decision of that
 /// service about the snapshots of the stage.
+/// One page of `OplogService::scan_for_component`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScanPage {
+    /// The cursor of the next page.
+    pub cursor: ScanCursor,
+    /// The agents of this page.
+    pub agent_ids: Vec<OwnedAgentId>,
+    /// The number of storage keys the scan examined for the page. It also counts the keys of
+    /// agents left out of the page, such as those a lower oplog layer lists, so it is the work
+    /// the page cost.
+    pub examined_keys: u64,
+}
+
 pub struct StagePublication {
     stage_id: uuid::Uuid,
 }
@@ -287,18 +309,22 @@ pub trait OplogService: Debug + Send + Sync {
         agent_mode: AgentMode,
     ) -> Result<OplogIndex, UnreadableOplog>;
 
-    /// The last index for archive maintenance: every storage failure is returned, not only an
-    /// unreadable archive.
+    /// The last index without panicking on a primary storage failure.
     async fn try_get_last_index(
         &self,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
-    ) -> Result<OplogIndex, String> {
-        Ok(self
-            .get_last_index(owned_agent_id, agent_mode)
-            .await
-            .map_err(|error| error.to_string())?)
+    ) -> Result<OplogIndex, UnreadableOplog> {
+        self.get_last_index(owned_agent_id, agent_mode).await
     }
+
+    /// The retention of the oplog of the agent: where its retained entries start; see
+    /// [`Oplog::retention`].
+    async fn retention(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        agent_mode: AgentMode,
+    ) -> Result<retention::OplogRetention, UnreadableOplog>;
 
     /// Deletes the agent's oplog, in every layer. With `expected_epoch` - the epoch the caller's
     /// own handle asserts - only while that is still the epoch recorded for the oplog and this
@@ -374,15 +400,16 @@ pub trait OplogService: Debug + Send + Sync {
     /// active mode is encoded into the returned `ScanCursor` so the caller resumes the same
     /// pagination correctly.
     ///
-    /// Pages can be empty. This operation is slow and is not locking the oplog.
-    async fn scan_for_component(
+    /// Pages can be empty. This operation is slow and is not locking the oplog. `count` is a hint
+    /// to the storage, which can examine more or fewer keys.
+    async fn scan_for_type(
         &self,
         environment_id: &EnvironmentId,
-        component_id: &ComponentId,
+        type_id: golem_common::model::type_id::TypeId,
         modes: Option<AgentMode>,
         cursor: ScanCursor,
         count: u64,
-    ) -> Result<(ScanCursor, Vec<OwnedAgentId>), WorkerExecutorError>;
+    ) -> Result<ScanPage, WorkerExecutorError>;
 
     /// Uploads a big oplog payload and returns a reference to it
     async fn upload_raw_payload(
@@ -487,14 +514,16 @@ impl OplogFence {
 ///
 /// A `Fenced` write is not a storage failure - the storage is healthy and refused the write on
 /// purpose - so it is returned rather than retried or panicked on, and the worker that hit it is
-/// stopped and left to the shard's new owner. Storage failures on execution-critical reads and
-/// writes keep their fail-stop semantics inside the oplog implementation. Fallible archive
-/// maintenance returns `Maintenance`, allowing the fenced cleanup to be retried without stopping
-/// the executor. `Payload` is an entry whose payload the caller-supplied builder could not produce.
+/// stopped and left to the shard's new owner. Storage failures on execution-critical writes keep
+/// their fail-stop semantics inside the oplog implementation. Fallible archive maintenance returns
+/// `Maintenance`, allowing the fenced cleanup to be retried without stopping the executor.
+/// `Payload` is an entry whose payload the caller-supplied builder could not produce.
 /// `ArchiveWrite` is a write to an archive layer that failed after its retries: it is latched, so
-/// the agent stops, and only that agent. `Unreadable` is a commit whose entries were stored, but
-/// whose status could not be rebuilt because the oplog does not read: the agent stops with the
-/// cause, and only that agent.
+/// the agent stops, and only that agent.
+///
+/// `Unreadable` is a read of the oplog that failed. On a write path, the commit stored its
+/// entries, but its report or the status after it does not read. The agent stops with the read
+/// error, and only that agent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OplogError {
     Fenced(OplogFence),
@@ -597,13 +626,13 @@ impl std::error::Error for OplogError {}
 /// A write after which the agent cannot go on. Every other `OplogError` stays fail-stop.
 ///
 /// `Fenced` (the shard has a new owner) and `ArchiveWrite` (an archive layer of an ephemeral oplog
-/// did not store its entries after its retries) are latched on the oplog: every later add and
-/// commit fails the same way, so a path that cannot report the refusal leaves it to the next write
-/// that can.
+/// did not store its entries after its retries) are latched on the oplog: every later add, commit
+/// and flush fails the same way, so a path that cannot report the refusal leaves it to the next
+/// write that can. Neither is a commit, so the commit receipt is refused.
 ///
-/// `Unreadable` is not latched. Only the commit of the status task gives it, after the entries of
-/// that commit were stored, when the status could not be rebuilt because the oplog does not read.
-/// A later write can succeed, so the caller that receives it fails the agent with the cause.
+/// `Unreadable` is not latched. A commit report can fail to read history after storage or ordered
+/// writer handoff succeeds. Status reconstruction can also return it. `ReportOnly` stores no
+/// buffered entries. A later report or rebuild can succeed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OplogRefusal {
     Fenced(OplogFence),
@@ -664,7 +693,7 @@ pub type OplogAddPairReceipt = BoxFuture<'static, Result<(OplogIndex, OplogIndex
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RawDurableStreamSessionStatus {
     pub watermark: OplogIndex,
-    pub status: Result<Option<DurableStreamSessionStatus>, String>,
+    pub status: Result<Option<DurableStreamSessionStatus>, SessionError>,
 }
 
 /// An open oplog providing write access
@@ -774,7 +803,10 @@ pub trait Oplog: Any + Debug + Send + Sync {
         Ok(self.drop_prefix(last_dropped_id).await)
     }
 
-    /// Commits the buffered entries to the oplog
+    /// Commits buffered entries at the requested level and reports the committed entries.
+    /// `Unreadable` tells that report collection failed after the storage or ordered-handoff
+    /// milestone succeeded. For a durable primary oplog, `ReportOnly` reports prior commits without
+    /// storing the buffered tail. For an ephemeral oplog it returns an empty report.
     async fn commit(
         &self,
         level: CommitLevel,
@@ -991,6 +1023,13 @@ pub trait Oplog: Any + Debug + Send + Sync {
     /// and checkpoint.
     fn fence(&self) -> Option<OplogFence> {
         self.inner().and_then(|inner| inner.fence())
+    }
+
+    /// The retention of this oplog: where its retained entries start. A read below the start
+    /// fails as expired, except an empty read and a read of the `Create` entry alone at index 1.
+    fn retention(&self) -> retention::OplogRetention {
+        self.inner()
+            .map_or(retention::OplogRetention::FULL, |inner| inner.retention())
     }
 
     /// Returns the inner oplog wrapped by this implementation, if any.

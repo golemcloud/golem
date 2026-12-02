@@ -18,9 +18,10 @@ use arc_swap::ArcSwap;
 use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
 use golem_common::SafeDisplay;
+use golem_common::model::RetryConfig;
 use golem_common::model::base64::Base64;
-use golem_common::model::{Empty, RetryConfig};
 use golem_common::retries::RetryState;
+use golem_schema::Empty;
 use http::Uri;
 use scc::hash_map::Entry;
 use serde::{Deserialize, Serialize};
@@ -1095,7 +1096,7 @@ where
         // the caller waits for: a call that failed to connect, backed off and
         // succeeded on its third attempt cost them all three. Establishment used
         // to happen inside the RPC, so timing from any point below here drops a
-        // whole `connect_timeout` out of `internal_grpc_success_seconds` on
+        // whole `connect_timeout` out of `golem_internal_grpc_success_seconds` on
         // exactly the reconnecting calls this is about.
         let started = Instant::now();
         loop {

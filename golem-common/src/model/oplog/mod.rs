@@ -14,6 +14,7 @@
 
 pub mod matcher;
 pub mod payload;
+mod processor_batch;
 mod protobuf;
 mod public_types;
 pub(crate) mod raw_types;
@@ -23,7 +24,9 @@ mod tests;
 
 pub use crate::base_model::OplogIndex;
 pub use crate::base_model::oplog::{
-    OplogEntry, PublicOplogEntry, PublicOplogEntryWithIndex, attachment, public_oplog_entry,
+    OplogEntry, PublicOplogEntry, PublicOplogEntryWithIndex, ReplayDivergence, ReplayFullStart,
+    ReplayHostCall, ReplaySnapshotStart, ReplayStart, ReplayStep, ReplayStepDescription,
+    StartIdentityField, UpdateFailureClass, attachment, public_oplog_entry,
 };
 pub use payload::*;
 pub use public_types::*;
@@ -53,6 +56,27 @@ impl EntityAttribution {
 }
 
 impl OplogEntry {
+    /// Checks the invariants between fields that the entry types cannot express.
+    ///
+    /// A recovery `Error` never names an invocation. An invocation `Error` names the invocation
+    /// whose work failed; it names none only when a host call fails while no invocation runs.
+    pub fn check_well_formed(&self) -> Result<(), String> {
+        match self {
+            OplogEntry::Error {
+                kind: OplogErrorKind::Recovery,
+                invocation_id: Some(_),
+                ..
+            } => Err("a recovery error must not name an invocation".to_string()),
+            _ => Ok(()),
+        }
+    }
+
+    pub fn debug_assert_well_formed(&self) {
+        if let Err(error) = self.check_well_formed() {
+            debug_assert!(false, "{error}");
+        }
+    }
+
     pub fn entity_parent_start_index(&self) -> Option<OplogIndex> {
         match self.entity_attribution() {
             EntityAttribution::EntityBody(start) => Some(start),
@@ -67,7 +91,7 @@ impl OplogEntry {
                 entity_parent_start_index,
                 ..
             }
-            | OplogEntry::Jump {
+            | OplogEntry::AgentInvocationFailed {
                 entity_parent_start_index,
                 ..
             }
@@ -135,11 +159,7 @@ impl OplogEntry {
                 entity_parent_start_index,
                 ..
             }
-            | OplogEntry::StreamEnd {
-                entity_parent_start_index,
-                ..
-            }
-            | OplogEntry::StreamCancel {
+            | OplogEntry::StreamTerminal {
                 entity_parent_start_index,
                 ..
             }
@@ -159,14 +179,18 @@ impl OplogEntry {
                 entity_parent_start_index,
                 ..
             } => EntityAttribution::of_store(*entity_parent_start_index),
-            OplogEntry::Create { .. }
+            OplogEntry::SecretStandInCreated { .. }
+            | OplogEntry::Create { .. }
             | OplogEntry::Start { .. }
             | OplogEntry::End { .. }
             | OplogEntry::Cancelled { .. }
             | OplogEntry::CompletionDiscarded { .. }
             | OplogEntry::CompletionDelivered { .. }
+            | OplogEntry::FilesystemOrderingPoint { .. }
             | OplogEntry::AgentInvocationStarted { .. }
+            | OplogEntry::AgentInvocationReturned { .. }
             | OplogEntry::AgentInvocationFinished { .. }
+            | OplogEntry::AgentInvocationSettled { .. }
             | OplogEntry::Suspend { .. }
             | OplogEntry::RecoverySucceeded { .. }
             | OplogEntry::Interrupted { .. }
@@ -177,6 +201,7 @@ impl OplogEntry {
             | OplogEntry::FailedUpdate { .. }
             | OplogEntry::GrowMemory { .. }
             | OplogEntry::Log { .. }
+            | OplogEntry::MemorySizeReconciled { .. }
             | OplogEntry::Restart { .. }
             | OplogEntry::Resumed { .. }
             | OplogEntry::ActivatePlugin { .. }
@@ -241,18 +266,22 @@ impl OplogEntry {
             | OplogEntry::Cancelled { .. }
             | OplogEntry::CompletionDiscarded { .. }
             | OplogEntry::CompletionDelivered { .. }
+            | OplogEntry::FilesystemOrderingPoint { .. }
             | OplogEntry::AgentInvocationStarted { .. }
+            | OplogEntry::AgentInvocationReturned { .. }
             | OplogEntry::AgentInvocationFinished { .. }
+            | OplogEntry::AgentInvocationSettled { .. }
+            | OplogEntry::AgentInvocationFailed { .. }
             | OplogEntry::Suspend { .. }
             | OplogEntry::Error { .. }
             | OplogEntry::RecoverySucceeded { .. }
-            | OplogEntry::Jump { .. }
             | OplogEntry::Interrupted { .. }
             | OplogEntry::Exited { .. }
             | OplogEntry::PendingAgentInvocation { .. }
             | OplogEntry::PendingUpdate { .. }
             | OplogEntry::FailedUpdate { .. }
             | OplogEntry::GrowMemory { .. }
+            | OplogEntry::MemorySizeReconciled { .. }
             | OplogEntry::CreateResource { .. }
             | OplogEntry::DropResource { .. }
             | OplogEntry::Log { .. }
@@ -269,6 +298,7 @@ impl OplogEntry {
             | OplogEntry::RolledBackRemoteTransaction { .. }
             | OplogEntry::Snapshot { .. }
             | OplogEntry::SnapshotConfirmed { .. }
+            | OplogEntry::SecretStandInCreated { .. }
             | OplogEntry::OplogProcessorCheckpoint { .. }
             | OplogEntry::SetRetryPolicy { .. }
             | OplogEntry::RemoveRetryPolicy { .. }
@@ -285,8 +315,7 @@ impl OplogEntry {
             | OplogEntry::HostStreamFrame { .. }
             | OplogEntry::StreamRegistered { .. }
             | OplogEntry::StreamItems { .. }
-            | OplogEntry::StreamEnd { .. }
-            | OplogEntry::StreamCancel { .. }
+            | OplogEntry::StreamTerminal { .. }
             | OplogEntry::StreamSession { .. }
             | OplogEntry::ToolAttachmentControl { .. }
             | OplogEntry::ToolAttachmentRead { .. }
@@ -332,6 +361,7 @@ impl OplogScopeProjection {
             | OplogEntry::CompletionDelivered { start_index, .. } => {
                 self.starts.contains(start_index)
             }
+            OplogEntry::FilesystemOrderingPoint { anchor, .. } => self.starts.contains(anchor),
             OplogEntry::HostStreamFrame {
                 parent_start_index, ..
             }
@@ -339,8 +369,9 @@ impl OplogScopeProjection {
                 parent_start_index: Some(parent_start_index),
                 ..
             } => self.starts.contains(parent_start_index),
+            OplogEntry::SecretStandInCreated { .. } => false,
             OplogEntry::Error { .. }
-            | OplogEntry::Jump { .. }
+            | OplogEntry::AgentInvocationFailed { .. }
             | OplogEntry::CreateResource { .. }
             | OplogEntry::DropResource { .. }
             | OplogEntry::SetRetryPolicy { .. }
@@ -357,8 +388,7 @@ impl OplogScopeProjection {
             | OplogEntry::CardTransferConfirmed { .. }
             | OplogEntry::StreamRegistered { .. }
             | OplogEntry::StreamItems { .. }
-            | OplogEntry::StreamEnd { .. }
-            | OplogEntry::StreamCancel { .. }
+            | OplogEntry::StreamTerminal { .. }
             | OplogEntry::StreamSession { .. }
             | OplogEntry::ToolAttachmentControl { .. }
             | OplogEntry::ToolAttachmentRead { .. }
@@ -379,7 +409,9 @@ impl OplogScopeProjection {
             // how it belongs to a durable invocation scope.
             OplogEntry::Create { .. }
             | OplogEntry::AgentInvocationStarted { .. }
+            | OplogEntry::AgentInvocationReturned { .. }
             | OplogEntry::AgentInvocationFinished { .. }
+            | OplogEntry::AgentInvocationSettled { .. }
             | OplogEntry::Suspend { .. }
             | OplogEntry::RecoverySucceeded { .. }
             | OplogEntry::Interrupted { .. }
@@ -389,6 +421,7 @@ impl OplogScopeProjection {
             | OplogEntry::SuccessfulUpdate { .. }
             | OplogEntry::FailedUpdate { .. }
             | OplogEntry::GrowMemory { .. }
+            | OplogEntry::MemorySizeReconciled { .. }
             | OplogEntry::Log {
                 parent_start_index: None,
                 ..

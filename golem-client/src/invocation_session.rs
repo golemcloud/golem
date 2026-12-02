@@ -17,12 +17,13 @@ use futures_util::{SinkExt, Stream, StreamExt};
 use golem_common::model::invocation_session_public::{
     BinaryMessage, BinaryMessageKind, BinaryMessageMetadata, DecimalU64,
     INVOCATION_SESSION_SUBPROTOCOL, INVOCATION_SESSION_VERSION, InvocationSelector,
-    MAX_LOGICAL_VALUE_SIZE, MAX_PACKED_U8_SIZE, MAX_WEBSOCKET_MESSAGE_SIZE, PublicByteStreamRole,
-    PublicClientCancelReason, PublicClientMessage, PublicConfigEntry, PublicErrorCode,
-    PublicInvocationOutcome, PublicInvocationResult, PublicOutputStreamOutcome,
-    PublicResumeOperation, PublicServerMessage, PublicStreamDirection, PublicStreamMapping,
-    decode_binary_message, decode_server_text, encode_binary_message, encode_text,
+    JsonMethodInput, MAX_LOGICAL_VALUE_SIZE, MAX_PACKED_U8_SIZE, MAX_WEBSOCKET_MESSAGE_SIZE,
+    PublicByteStreamRole, PublicClientMessage, PublicConfigEntry, PublicErrorCode,
+    PublicInvocationOutcome, PublicInvocationResult, PublicResumeOperation, PublicServerMessage,
+    PublicStreamDirection, PublicStreamError, PublicStreamMapping, PublicStreamOutcome,
+    decode_binary_message, decode_server_text, encode_binary_message, encode_client_text,
 };
+use golem_common::model::{AgentId, InvocationId, OwnedInvocationId};
 use golem_common::schema::public_json::{
     PublicSchemaValueError, PublicStreamReference, PublicStreamReferencePolicy,
     decode_public_schema_value, encode_public_schema_value,
@@ -92,8 +93,17 @@ pub enum SessionTransportError {
     Transport(#[source] tungstenite::Error),
     #[error("failed to prepare invocation session request: {0}")]
     RequestProvider(String),
+    /// The request for `endpoint` could not be prepared because a service it needs is
+    /// temporarily unavailable. The session retries it within its reconnect window.
+    #[error("invocation session endpoint {endpoint} is not available: {message}")]
+    EndpointUnavailable { endpoint: String, message: String },
     #[error("invalid invocation session message: {0}")]
     Protocol(String),
+    #[error("native {role} terminated: {outcome:?}")]
+    StreamTerminal {
+        role: &'static str,
+        outcome: Box<PublicStreamOutcome>,
+    },
     #[error("failed to persist invocation session state: {0}")]
     StatePersistence(String),
     #[error("invocation session input/output failed: {0}")]
@@ -127,6 +137,13 @@ pub enum SessionTransportError {
     },
     #[error("the server answered neither the start nor the resume")]
     NotAnswered,
+    /// The server ended an input stream with a failure at an item that the caller sent, for
+    /// example an item that does not satisfy its element schema.
+    #[error("the server ended the input at item {sequence}: {}", stream_error_text(.error))]
+    InputStreamFailed {
+        sequence: u64,
+        error: Box<PublicStreamError>,
+    },
     #[error("invocation session endpoint {endpoint} was unreachable for {window:?}: {last_cause}")]
     Unreachable {
         endpoint: String,
@@ -323,7 +340,7 @@ impl GeneratedDecodeContext {
 enum GeneratedCommand {
     CancelOutput {
         stream_token: String,
-        reason: PublicClientCancelReason,
+        reason: Option<String>,
     },
 }
 
@@ -334,8 +351,22 @@ enum GeneratedInputEvent {
     },
     Failed {
         provisional_ref: uuid::Uuid,
-        message: String,
+        failure: Result<PendingInputFailure, SessionTransportError>,
     },
+}
+
+struct PendingInputFailure {
+    message: String,
+    byte_budget: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl GeneratedInputEvent {
+    fn failed(provisional_ref: uuid::Uuid, buffer: &InputReplayBuffer, message: String) -> Self {
+        Self::Failed {
+            provisional_ref,
+            failure: buffer.admit_failure(message),
+        }
+    }
 }
 
 trait GeneratedInputSource: Send {
@@ -397,7 +428,7 @@ trait GeneratedOutputSink: Send {
     ) -> Result<(), SessionTransportError>;
     async fn finish(
         &mut self,
-        outcome: PublicOutputStreamOutcome,
+        outcome: PublicStreamOutcome,
         frame: Option<ReceivedFrame>,
     ) -> Result<(), SessionTransportError>;
 }
@@ -507,16 +538,13 @@ where
 
     async fn finish(
         &mut self,
-        outcome: PublicOutputStreamOutcome,
+        outcome: PublicStreamOutcome,
         frame: Option<ReceivedFrame>,
     ) -> Result<(), SessionTransportError> {
         let output = match outcome {
-            PublicOutputStreamOutcome::Ok => AgentStreamOutput::End(frame),
-            PublicOutputStreamOutcome::Error { message, .. } => {
-                AgentStreamOutput::Error(AgentStreamError::Producer(message), frame)
-            }
-            PublicOutputStreamOutcome::Cancelled { reason } => {
-                AgentStreamOutput::Error(AgentStreamError::Cancelled(format!("{reason:?}")), frame)
+            PublicStreamOutcome::Finished => AgentStreamOutput::End(frame),
+            outcome => {
+                AgentStreamOutput::Error(AgentStreamError::Terminal(Box::new(outcome)), frame)
             }
         };
         self.sender
@@ -535,6 +563,10 @@ pub enum ReplayableInput {
     Binary(BinaryMessage),
     End {
         sequence: u64,
+    },
+    Failed {
+        sequence: u64,
+        message: String,
     },
 }
 
@@ -575,6 +607,61 @@ impl InputReplayBuffer {
             item_budget: Arc::new(Semaphore::new(max_unacknowledged_items)),
             max_unacknowledged_bytes,
         }
+    }
+
+    fn admit_failure(&self, message: String) -> Result<PendingInputFailure, SessionTransportError> {
+        struct LimitedSize {
+            bytes: usize,
+            limit: usize,
+        }
+        impl std::io::Write for LimitedSize {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if bytes.len() > self.limit.saturating_sub(self.bytes) {
+                    return Err(std::io::Error::other(
+                        "input terminal exceeds replay budget",
+                    ));
+                }
+                self.bytes += bytes.len();
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let exhausted =
+            || SessionTransportError::Protocol("unacknowledged input limit exceeded".into());
+        // A pending failure may not have an attachment yet. Reserve maximum-width identifiers.
+        let overhead = encode_client_text(&PublicClientMessage::StreamEnd {
+            channel: u32::MAX,
+            direction: PublicStreamDirection::Input,
+            sequence: DecimalU64(u64::MAX),
+            outcome: PublicStreamOutcome::Failed {
+                error: PublicStreamError::Interrupted {
+                    message: String::new(),
+                },
+            },
+            version: INVOCATION_SESSION_VERSION,
+        })
+        .map_err(|_| exhausted())?
+        .len()
+            - 2;
+        if overhead > self.max_unacknowledged_bytes {
+            return Err(exhausted());
+        }
+        let mut size = LimitedSize {
+            bytes: 0,
+            limit: self.max_unacknowledged_bytes - overhead,
+        };
+        serde_json::to_writer(&mut size, &message).map_err(|_| exhausted())?;
+        let byte_budget = self
+            .byte_budget
+            .clone()
+            .try_acquire_many_owned(u32::try_from(overhead + size.bytes).map_err(|_| exhausted())?)
+            .map_err(|_| exhausted())?;
+        Ok(PendingInputFailure {
+            message,
+            byte_budget,
+        })
     }
 
     pub async fn admit(
@@ -641,10 +728,24 @@ impl InputReplayBuffer {
             )
         })?;
         input.sent = true;
-        if matches!(input.request, ReplayableInput::End { .. }) {
+        if matches!(
+            input.request,
+            ReplayableInput::End { .. } | ReplayableInput::Failed { .. }
+        ) {
             state.terminal = true;
         }
         Ok(())
+    }
+
+    /// Ends the input because the server ended it. Items that the server did not accept are
+    /// dropped.
+    fn end_by_server(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .expect("input replay buffer mutex poisoned");
+        state.terminal = true;
+        state.queue.clear();
     }
 
     pub fn initialize_high_water(
@@ -719,6 +820,21 @@ impl InputReplayBuffer {
             .expect("input replay buffer mutex poisoned")
             .terminal
     }
+
+    /// The next sequence after the items actually sent on this attachment.
+    pub fn next_sequence(&self) -> Result<u64, SessionTransportError> {
+        let state = self
+            .state
+            .lock()
+            .expect("input replay buffer mutex poisoned");
+        state
+            .queue
+            .iter()
+            .filter(|input| input.sent)
+            .try_fold(state.acknowledged_sequence, |next, input| {
+                Ok(next.max(input.request.end_sequence(state.sequence_offset)?))
+            })
+    }
 }
 
 fn acknowledge_input_state(
@@ -747,7 +863,10 @@ fn acknowledge_input_state(
     while let Some(input) = state.queue.front() {
         let start = input.request.start_sequence(state.sequence_offset)?;
         let end = input.request.end_sequence(state.sequence_offset)?;
-        if matches!(&input.request, ReplayableInput::End { .. }) {
+        if matches!(
+            &input.request,
+            ReplayableInput::End { .. } | ReplayableInput::Failed { .. }
+        ) {
             if terminal && end == highest_contiguous_sequence {
                 state.queue.pop_front();
             }
@@ -772,7 +891,9 @@ fn acknowledge_input_state(
 impl ReplayableInput {
     fn start_sequence(&self, sequence_offset: u64) -> Result<u64, SessionTransportError> {
         let sequence = match self {
-            Self::Value { sequence, .. } | Self::End { sequence } => *sequence,
+            Self::Value { sequence, .. }
+            | Self::End { sequence }
+            | Self::Failed { sequence, .. } => *sequence,
             Self::Binary(message) => message.metadata.sequence.0,
         };
         sequence
@@ -785,7 +906,7 @@ impl ReplayableInput {
         let count = match self {
             Self::Value { .. } => 1,
             Self::Binary(message) => message.metadata.item_count.0,
-            Self::End { .. } => 0,
+            Self::End { .. } | Self::Failed { .. } => 0,
         };
         start
             .checked_add(count)
@@ -794,6 +915,7 @@ impl ReplayableInput {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum ServerFrame {
     Message(PublicServerMessage),
     Binary(BinaryMessage),
@@ -805,6 +927,7 @@ pub struct InvocationSessionStateSnapshot {
     pub stable_stream_bindings: BTreeMap<String, StableStreamIdentity>,
     pub pending_operation: Option<PublicClientMessage>,
     pub session_token: Option<String>,
+    pub accepted_invocation: Option<OwnedInvocationId>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -839,6 +962,7 @@ struct SessionState {
     stable_streams: BTreeMap<String, StableStreamBinding>,
     pending_operation: Option<PublicClientMessage>,
     session_token: Option<String>,
+    accepted_invocation: Option<OwnedInvocationId>,
 }
 
 #[derive(Clone)]
@@ -873,6 +997,7 @@ impl Default for DeliveryTracker {
                 stable_stream_bindings: BTreeMap::new(),
                 pending_operation: None,
                 session_token: None,
+                accepted_invocation: None,
             },
             Arc::new(()),
         )
@@ -925,6 +1050,7 @@ impl DeliveryTracker {
                     stable_streams,
                     pending_operation: initial.pending_operation,
                     session_token: initial.session_token,
+                    accepted_invocation: initial.accepted_invocation,
                 }),
                 observer,
             }),
@@ -1040,6 +1166,7 @@ impl DeliveryTracker {
             &stable_streams,
             &state.pending_operation,
             &state.session_token,
+            &state.accepted_invocation,
         );
         self.shared
             .observer
@@ -1118,7 +1245,8 @@ impl DeliveryTracker {
                 sequence,
                 ..
             }) => Some((*channel, sequence.0, cursor_token.clone())),
-            ServerFrame::Message(PublicServerMessage::OutputStreamEnd {
+            ServerFrame::Message(PublicServerMessage::StreamEnd {
+                direction: PublicStreamDirection::Output,
                 channel,
                 cursor_token: Some(cursor_token),
                 sequence,
@@ -1175,6 +1303,7 @@ impl DeliveryTracker {
         &self,
         pending_operation: Option<PublicClientMessage>,
         session_token: Option<String>,
+        accepted_invocation: Option<OwnedInvocationId>,
     ) -> Result<(), SessionTransportError> {
         let mut state = self
             .shared
@@ -1186,6 +1315,18 @@ impl DeliveryTracker {
         if session_token.is_some() {
             changed.session_token.clone_from(&session_token);
         }
+        if let Some(accepted) = &accepted_invocation {
+            if state
+                .accepted_invocation
+                .as_ref()
+                .is_some_and(|previous| previous != accepted)
+            {
+                return Err(SessionTransportError::Protocol(
+                    "accepted invocation identity changed during resume".to_string(),
+                ));
+            }
+            changed.accepted_invocation = Some(accepted.clone());
+        }
         self.shared
             .observer
             .state_changed(&changed)
@@ -1193,6 +1334,9 @@ impl DeliveryTracker {
         state.pending_operation = pending_operation;
         if session_token.is_some() {
             state.session_token = session_token;
+        }
+        if accepted_invocation.is_some() {
+            state.accepted_invocation = accepted_invocation;
         }
         Ok(())
     }
@@ -1203,6 +1347,7 @@ fn snapshot(state: &SessionState) -> InvocationSessionStateSnapshot {
         &state.stable_streams,
         &state.pending_operation,
         &state.session_token,
+        &state.accepted_invocation,
     )
 }
 
@@ -1210,6 +1355,7 @@ fn snapshot_from_parts(
     stable_streams: &BTreeMap<String, StableStreamBinding>,
     pending_operation: &Option<PublicClientMessage>,
     session_token: &Option<String>,
+    accepted_invocation: &Option<OwnedInvocationId>,
 ) -> InvocationSessionStateSnapshot {
     InvocationSessionStateSnapshot {
         delivered_output_cursors: stable_streams
@@ -1235,6 +1381,7 @@ fn snapshot_from_parts(
             .collect(),
         pending_operation: pending_operation.clone(),
         session_token: session_token.clone(),
+        accepted_invocation: accepted_invocation.clone(),
     }
 }
 
@@ -1360,7 +1507,7 @@ impl InvocationSessionSender {
         &self,
         message: &PublicClientMessage,
     ) -> Result<(), SessionTransportError> {
-        let text = encode_text(message)
+        let text = encode_client_text(message)
             .map_err(|error| SessionTransportError::Protocol(error.to_string()))?;
         let len = text.len();
         self.send_wire(Message::Text(text.into()), len).await
@@ -1386,6 +1533,7 @@ impl InvocationSessionSender {
             .map_err(|_| SessionTransportError::Closed)
     }
 
+    /// Detaches the socket. Send an input terminal explicitly before closing to signal EOF.
     pub async fn close(&self) -> Result<(), SessionTransportError> {
         self.outbound
             .send(OutboundFrame::Close)
@@ -1493,6 +1641,7 @@ impl InvocationSessionTransport {
             .ok_or(SessionTransportError::Closed)?
     }
 
+    /// Detaches the socket without terminating any stream.
     pub async fn close(&self) -> Result<(), SessionTransportError> {
         self.sender.close().await
     }
@@ -1516,6 +1665,8 @@ pub struct InvocationSession {
     deliveries: DeliveryTracker,
     inputs: Vec<RegisteredInput>,
     attachment_state: AttachmentState,
+    execution_ready: bool,
+    accepted_agent_id: Option<AgentId>,
     /// How many times the session has left a connection for a new one.
     reconnects: u64,
     reconnect: ReconnectClock,
@@ -1690,6 +1841,8 @@ impl InvocationSession {
             attachment_state: AttachmentState::Pending {
                 exact_retry: pending_operation_is_retry,
             },
+            execution_ready: false,
+            accepted_agent_id: None,
             reconnects: 0,
             reconnect,
         })
@@ -1790,8 +1943,17 @@ impl InvocationSession {
                     );
                 self.send_binary(&message).await?
             }
-            ReplayableInput::End { sequence } => {
-                self.send_message(&PublicClientMessage::InputStreamEnd {
+            ReplayableInput::End { sequence } | ReplayableInput::Failed { sequence, .. } => {
+                self.send_message(&PublicClientMessage::StreamEnd {
+                    direction: PublicStreamDirection::Input,
+                    outcome: match &request {
+                        ReplayableInput::Failed { message, .. } => PublicStreamOutcome::Failed {
+                            error: PublicStreamError::Interrupted {
+                                message: message.clone(),
+                            },
+                        },
+                        _ => PublicStreamOutcome::Finished,
+                    },
                     channel,
                     sequence: golem_common::model::invocation_session_public::DecimalU64(
                         sequence
@@ -1915,6 +2077,9 @@ impl InvocationSession {
             match message {
                 PublicServerMessage::InvocationAccepted {
                     attempt_id,
+                    agent_id,
+                    idempotency_key,
+                    invocation_id,
                     mappings,
                     session_token,
                     ..
@@ -1930,15 +2095,58 @@ impl InvocationSession {
                     if operation_attempt_id(&pending) != Some(*attempt_id) {
                         return Err(SessionTransportError::UnexpectedAttempt);
                     }
+                    if invocation_id.id() != *idempotency_key
+                        || invocation_id.agent_id().is_some_and(|id| id != agent_id)
+                    {
+                        return Err(SessionTransportError::UnexpectedAttempt);
+                    }
                     self.deliveries.begin_connection(mappings)?;
-                    self.install_input_mappings(mappings, true)?;
-                    self.deliveries
-                        .set_attachment_state(None, Some(session_token.clone()))?;
+                    self.execution_ready = !mappings.is_empty();
+                    self.accepted_agent_id = Some(*agent_id);
+                    self.install_input_mappings(mappings, self.execution_ready)?;
+                    self.deliveries.set_attachment_state(
+                        None,
+                        Some(session_token.clone()),
+                        Some(invocation_id.clone()),
+                    )?;
                     self.reconnect.accepted();
                     self.attachment_state = AttachmentState::Accepted {
                         attempt_id: *attempt_id,
                         replay_revocation_eligible: exact_retry,
                     };
+                }
+                PublicServerMessage::InvocationReady {
+                    attempt_id,
+                    agent_id,
+                    idempotency_key,
+                    mappings,
+                    session_token,
+                    ..
+                } => {
+                    if self.execution_ready
+                        || self.accepted_agent_id.as_ref() != Some(agent_id)
+                        || !matches!(self.attachment_state,
+                        AttachmentState::Accepted { attempt_id: accepted, .. } if accepted == *attempt_id)
+                        || !self
+                            .deliveries
+                            .snapshot()
+                            .accepted_invocation
+                            .as_ref()
+                            .is_some_and(|id| {
+                                id.id() == *idempotency_key
+                                    && id.agent_id().is_none_or(|owner| owner == agent_id)
+                            })
+                    {
+                        return Err(SessionTransportError::UnexpectedAttempt);
+                    }
+                    self.deliveries.begin_connection(mappings)?;
+                    self.install_input_mappings(mappings, true)?;
+                    self.deliveries.set_attachment_state(
+                        None,
+                        Some(session_token.clone()),
+                        None,
+                    )?;
+                    self.execution_ready = true;
                 }
                 PublicServerMessage::InvocationRejected {
                     attempt_id,
@@ -1969,7 +2177,8 @@ impl InvocationSession {
                             {
                                 *attempt_id = uuid::Uuid::new_v4();
                                 *operation = PublicResumeOperation::Takeover;
-                                self.deliveries.set_attachment_state(Some(pending), None)?;
+                                self.deliveries
+                                    .set_attachment_state(Some(pending), None, None)?;
                                 self.reconnect.failed(SessionTransportError::Rejected {
                                     code: *code,
                                     message: message.clone(),
@@ -2006,7 +2215,7 @@ impl InvocationSession {
                         }
                         _ => return Err(SessionTransportError::UnexpectedAttempt),
                     }
-                    self.deliveries.set_attachment_state(None, None)?;
+                    self.deliveries.set_attachment_state(None, None, None)?;
                     self.attachment_state = AttachmentState::Terminal;
                 }
                 PublicServerMessage::AttachmentRevoked { .. }
@@ -2057,6 +2266,7 @@ impl InvocationSession {
         }
     }
 
+    /// Detaches the socket without terminating any stream.
     pub async fn close(&self) -> Result<(), SessionTransportError> {
         self.transport.close().await
     }
@@ -2077,7 +2287,8 @@ impl InvocationSession {
             session_token,
             version: 1,
         };
-        self.deliveries.set_attachment_state(Some(request), None)
+        self.deliveries
+            .set_attachment_state(Some(request), None, None)
     }
 
     /// Replaces a rejected pending operation with a new attempt of it: a new attempt ID, and
@@ -2094,7 +2305,7 @@ impl InvocationSession {
             } => {
                 *attempt_id = uuid::Uuid::new_v4();
                 let mut renamed = HashMap::new();
-                renew_provisional_refs(method_parameters, &mut renamed);
+                renew_provisional_refs(method_parameters, &mut renamed)?;
                 for input in &mut self.inputs {
                     if let Some(wire_ref) = renamed.get(&input.wire_ref) {
                         input.wire_ref = *wire_ref;
@@ -2107,7 +2318,8 @@ impl InvocationSession {
             }
             _ => return Err(SessionTransportError::UnexpectedAttempt),
         }
-        self.deliveries.set_attachment_state(Some(pending), None)
+        self.deliveries
+            .set_attachment_state(Some(pending), None, None)
     }
 
     /// Reconnects after the transport detached with `cause`. Losing a stable connection restarts
@@ -2135,6 +2347,7 @@ impl InvocationSession {
 
     async fn connect_pending(&mut self, exact_retry: bool) -> Result<(), SessionTransportError> {
         self.attachment_state = AttachmentState::Pending { exact_retry };
+        self.execution_ready = false;
         self.deliveries.begin_connection(&[])?;
         for input in &mut self.inputs {
             input.channel = None;
@@ -2163,6 +2376,7 @@ impl InvocationSession {
             && input_mappings.len() == 1
             && self.inputs[0].stream_token.is_none();
         let mut installed = vec![false; self.inputs.len()];
+        let mut server_failure = None;
         for mapping in &input_mappings {
             let matches = self
                 .inputs
@@ -2200,6 +2414,17 @@ impl InvocationSession {
                 .input_high_water
                 .as_ref()
                 .ok_or(SessionTransportError::InvalidMapping)?;
+            if let Some(outcome) = &high_water.outcome {
+                // The server ended the input, so the items it did not accept are dropped.
+                if !high_water.terminal {
+                    return Err(SessionTransportError::InvalidMapping);
+                }
+                input.buffer.end_by_server();
+                if server_failure.is_none() {
+                    server_failure = input_terminal_failure(outcome, high_water.sequence);
+                }
+                continue;
+            }
             input
                 .buffer
                 .initialize_high_water(high_water.sequence.0, high_water.terminal)?;
@@ -2209,7 +2434,10 @@ impl InvocationSession {
                 "invocation acceptance omitted a registered input stream mapping".to_string(),
             ));
         }
-        Ok(())
+        match server_failure {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 }
 
@@ -2250,13 +2478,16 @@ where
         stderr,
         cancelled,
         std::future::pending::<()>(),
+        |_| {},
     )
     .await
 }
 
 /// Drives a native tool session until completion. `stop_input` cancels only the tool's stdin
 /// and the session then still waits for the result; `cancelled` cancels every open stream and
-/// returns at once.
+/// returns at once. `on_accepted` receives the accepted invocation key each time the server
+/// accepts the call, before the call runs: it is the key that cancels or looks up the call.
+#[allow(clippy::too_many_arguments)]
 pub async fn drive_native_tool_session_with_stop<R, W, E, C, S>(
     mut session: InvocationSession,
     input: Option<R>,
@@ -2264,6 +2495,7 @@ pub async fn drive_native_tool_session_with_stop<R, W, E, C, S>(
     stderr: &mut E,
     cancelled: C,
     stop_input: S,
+    mut on_accepted: impl FnMut(&InvocationId),
 ) -> Result<PublicInvocationResult, SessionTransportError>
 where
     R: tokio::io::AsyncRead + Unpin,
@@ -2367,8 +2599,6 @@ where
         let mut stderr_failure = None;
         let mut stdout_admission = (None, false);
         let mut stderr_admission = (None, false);
-        let mut stdout_cancellation = None;
-        let mut stderr_cancellation = None;
         let mut admitted_frames = 0usize;
         let mut pending_output = None;
         let mut pending_recovery = None;
@@ -2377,7 +2607,7 @@ where
         let mut completion_failure = None;
         // `stop_input` completed; it is never polled again.
         let mut stop_requested = false;
-        // The connection the cancel for stdin was sent on. One sent on a connection that is then
+        // The connection the terminal for stdin was sent on. One sent on a connection that is then
         // lost may not have arrived, so it counts for that connection only.
         let mut input_stopped_on = None;
         let mut input_cancelled_by_server = false;
@@ -2396,10 +2626,10 @@ where
             {
                 if !matches!(result, Some(PublicInvocationResult::ToolFailure { .. })) {
                     if let Some(outcome) = stdout_failure {
-                        return Err(SessionTransportError::Protocol(format!("native stdout failed: {outcome:?}")));
+                        return Err(SessionTransportError::StreamTerminal { role: "stdout", outcome: Box::new(outcome) });
                     }
                     if let Some(outcome) = stderr_failure {
-                        return Err(SessionTransportError::Protocol(format!("native stderr failed: {outcome:?}")));
+                        return Err(SessionTransportError::StreamTerminal { role: "stderr", outcome: Box::new(outcome) });
                     }
                 }
                 return result.ok_or_else(|| SessionTransportError::Protocol("native invocation finished without a tool result".to_string()));
@@ -2422,17 +2652,15 @@ where
             let unsent = buffer.next_unsent();
             let sender = session.sender();
             let binding = session.input_binding(&buffer);
-            // A stop has nothing to do on this connection once its cancel was sent on it, or when
-            // the input is closed: it ended, or the server cancelled it. The service rejects a
-            // cancel for an input that is already cancelled or closed.
+            // A stop has nothing to do once its terminal was sent on this connection, or when
+            // stdin has ended or its consumer has cancelled it.
             let stop_done = input_stopped_on == Some(session.reconnects)
                 || buffer.is_terminal()
                 || input_cancelled_by_server;
-            // Without a stop, giving up cancels stdin as it did before there was one.
             let input_channel_to_cancel = binding
                 .as_ref()
                 .map(|binding| binding.0)
-                .filter(|_| !(stop_requested && stop_done));
+                .filter(|_| !stop_done);
             tokio::select! {
                 result = &mut producer, if !producer_done => {
                     producer_done = true;
@@ -2444,7 +2672,7 @@ where
                                 stdout_channel.filter(|_| !stdout_terminal),
                                 stderr_channel.filter(|_| !stderr_terminal),
                             ],
-                            PublicClientCancelReason::SourceUnavailable,
+                            error.to_string(),
                         ).await;
                         return Err(error);
                     }
@@ -2458,7 +2686,7 @@ where
                             stdout_channel.filter(|_| !stdout_terminal),
                             stderr_channel.filter(|_| !stderr_terminal),
                         ],
-                        PublicClientCancelReason::Cancelled,
+                        "native tool invocation cancelled".to_string(),
                     ).await;
                     return Err(SessionTransportError::Io(std::io::Error::new(
                         std::io::ErrorKind::Interrupted,
@@ -2470,9 +2698,13 @@ where
                 }
                 // A tool that has returned its result has nothing left to stop.
                 stopped = async {
-                    sender.send_message(&PublicClientMessage::StreamCancel {
+                    sender.send_message(&PublicClientMessage::StreamEnd {
                         channel: binding.as_ref().unwrap().0,
-                        reason: PublicClientCancelReason::Cancelled,
+                        direction: PublicStreamDirection::Input,
+                        sequence: DecimalU64(buffer.next_sequence()?),
+                        outcome: PublicStreamOutcome::Failed {
+                            error: PublicStreamError::Interrupted { message: "native tool stdin stopped".to_string() },
+                        },
                         version: INVOCATION_SESSION_VERSION,
                     }).await
                 }, if stop_requested && !stop_done && result.is_none() && !finished && pending_recovery.is_none() && binding.is_some() => {
@@ -2482,7 +2714,7 @@ where
                             input_open = false;
                             input_stopped_on = Some(session.reconnects);
                         }
-                        // As the send arm does: recover, then the cancel is sent again.
+                        // As the send arm does: recover, then the terminal is sent again.
                         Err(error) if is_transport_detach(&error) => {
                             pending_recovery = Some(error);
                         }
@@ -2511,7 +2743,7 @@ where
                 pumped = &mut stdout_pump, if has_stdout && !stdout_terminal => {
                     match pumped {
                         Ok(outcome) => {
-                            if !matches!(outcome, PublicOutputStreamOutcome::Ok) {
+                            if !matches!(outcome, PublicStreamOutcome::Finished) {
                                 stdout_failure = Some(outcome);
                             }
                             stdout_terminal = true;
@@ -2522,7 +2754,7 @@ where
                                 &session,
                                 input_channel_to_cancel,
                                 [stdout_channel, stderr_channel.filter(|_| !stderr_terminal)],
-                                PublicClientCancelReason::ConsumerDrop,
+                                error.to_string(),
                             ).await;
                             return Err(error);
                         }
@@ -2531,7 +2763,7 @@ where
                 pumped = &mut stderr_pump, if has_stderr && !stderr_terminal => {
                     match pumped {
                         Ok(outcome) => {
-                            if !matches!(outcome, PublicOutputStreamOutcome::Ok) {
+                            if !matches!(outcome, PublicStreamOutcome::Finished) {
                                 stderr_failure = Some(outcome);
                             }
                             stderr_terminal = true;
@@ -2542,7 +2774,7 @@ where
                                 &session,
                                 input_channel_to_cancel,
                                 [stdout_channel.filter(|_| !stdout_terminal), stderr_channel],
-                                PublicClientCancelReason::ConsumerDrop,
+                                error.to_string(),
                             ).await;
                             return Err(error);
                         }
@@ -2574,7 +2806,8 @@ where
                         Err(error) => return Err(error),
                     };
                     match received.frame() {
-                        ServerFrame::Message(PublicServerMessage::InvocationAccepted { mappings, .. }) => {
+                        ServerFrame::Message(PublicServerMessage::InvocationAccepted { idempotency_key, mappings, .. }) => {
+                            on_accepted(idempotency_key);
                             stdout_channel = None;
                             stderr_channel = None;
                             for mapping in mappings {
@@ -2622,7 +2855,7 @@ where
                             }
                             continue;
                         }
-                        ServerFrame::Message(PublicServerMessage::OutputStreamEnd { channel, sequence, .. }) if Some(*channel) == stdout_channel || Some(*channel) == stderr_channel => {
+                        ServerFrame::Message(PublicServerMessage::StreamEnd { direction: PublicStreamDirection::Output, channel, sequence, .. }) if Some(*channel) == stdout_channel || Some(*channel) == stderr_channel => {
                             let (stdout, admission) = if Some(*channel) == stdout_channel {
                                 (true, &mut stdout_admission)
                             } else {
@@ -2639,29 +2872,23 @@ where
                             result = Some((**value).clone());
                         }
                         ServerFrame::Message(PublicServerMessage::InputStreamAck { .. }) => {},
-                        ServerFrame::Message(PublicServerMessage::StreamCancel { channel, reason, .. }) if Some(*channel) == stdout_channel || Some(*channel) == stderr_channel => {
-                            let (stdout, admission, cancellation) = if Some(*channel) == stdout_channel {
-                                (true, &mut stdout_admission, &mut stdout_cancellation)
-                            } else {
-                                (false, &mut stderr_admission, &mut stderr_cancellation)
-                            };
-                            if admission.1 {
-                                if cancellation.as_ref() == Some(reason) {
-                                    continue;
-                                }
-                                return Err(SessionTransportError::Protocol(
-                                    "native output was cancelled after its terminal".to_string(),
-                                ));
-                            }
-                            admission.1 = true;
-                            *cancellation = Some(*reason);
-                            pending_output = Some((received, stdout));
-                            continue;
-                        }
-                        ServerFrame::Message(PublicServerMessage::StreamCancel { channel, .. }) if binding.as_ref().is_some_and(|binding| binding.0 == *channel) => {
+                        ServerFrame::Message(PublicServerMessage::StreamEnd { direction: PublicStreamDirection::Input, channel, outcome, sequence, .. }) if binding.as_ref().is_some_and(|binding| binding.0 == *channel) => {
                             input_open = false;
                             let _ = cancel_input.send(true);
                             input_cancelled_by_server = true;
+                            if let Some(error) = input_terminal_failure(outcome, *sequence) {
+                                let _ = cancel_output.send(true);
+                                cancel_native_streams(
+                                    &session,
+                                    None,
+                                    [
+                                        stdout_channel.filter(|_| !stdout_terminal),
+                                        stderr_channel.filter(|_| !stderr_terminal),
+                                    ],
+                                    error.to_string(),
+                                ).await;
+                                return Err(error);
+                            }
                         }
                         ServerFrame::Message(PublicServerMessage::InvocationFinished { outcome, .. }) => {
                             match outcome {
@@ -2677,9 +2904,9 @@ where
                                         ));
                                     }
                                 }
-                                PublicInvocationOutcome::Failure { code, message } => {
+                                PublicInvocationOutcome::Failure { code, message, stderr } => {
                                     completion_failure =
-                                        Some(format!("{}: {message}", code.as_str()));
+                                        Some(failure_text(*code, message, stderr.as_deref()));
                                 }
                             }
                             finished = true;
@@ -2697,6 +2924,40 @@ where
     let _ = cancel_input.send(true);
     let _ = cancel_output.send(true);
     result
+}
+
+/// The text of a failed or rejected invocation, followed by what the agent wrote to stderr.
+fn stream_error_text(error: &PublicStreamError) -> String {
+    match error {
+        PublicStreamError::Trapped { message }
+        | PublicStreamError::Interrupted { message }
+        | PublicStreamError::ResourceExhausted { message } => message.clone(),
+        PublicStreamError::Failed { .. } => "the producer failed".to_string(),
+        PublicStreamError::Cancelled => "cancelled".to_string(),
+        PublicStreamError::Abandoned => "abandoned".to_string(),
+    }
+}
+
+/// The error of a server input terminal that fails the call. A failed input terminal is at an
+/// item that the caller sent; a consumer cancellation only stops the input.
+fn input_terminal_failure(
+    outcome: &PublicStreamOutcome,
+    sequence: DecimalU64,
+) -> Option<SessionTransportError> {
+    match outcome {
+        PublicStreamOutcome::Failed { error } => Some(SessionTransportError::InputStreamFailed {
+            sequence: sequence.0,
+            error: Box::new(error.clone()),
+        }),
+        PublicStreamOutcome::Finished | PublicStreamOutcome::ConsumerCancelled { .. } => None,
+    }
+}
+
+fn failure_text(code: PublicErrorCode, message: &str, stderr: Option<&str>) -> String {
+    match stderr {
+        Some(stderr) => format!("{}: {message}\n{stderr}", code.as_str()),
+        None => format!("{}: {message}", code.as_str()),
+    }
 }
 
 fn admit_native_output_frame(
@@ -2731,7 +2992,7 @@ async fn pump_native_output<W>(
     output: &mut W,
     mut cancelled: tokio::sync::watch::Receiver<bool>,
     delivered: mpsc::UnboundedSender<()>,
-) -> Result<PublicOutputStreamOutcome, SessionTransportError>
+) -> Result<PublicStreamOutcome, SessionTransportError>
 where
     W: tokio::io::AsyncWrite + Unpin,
 {
@@ -2751,13 +3012,11 @@ where
                     })?;
                 (Some(vec![byte]), None)
             }
-            ServerFrame::Message(PublicServerMessage::OutputStreamEnd { outcome, .. }) => {
-                (None, Some(outcome.clone()))
-            }
-            ServerFrame::Message(PublicServerMessage::StreamCancel { reason, .. }) => (
-                None,
-                Some(PublicOutputStreamOutcome::Cancelled { reason: *reason }),
-            ),
+            ServerFrame::Message(PublicServerMessage::StreamEnd {
+                direction: PublicStreamDirection::Output,
+                outcome,
+                ..
+            }) => (None, Some(outcome.clone())),
             _ => {
                 return Err(SessionTransportError::Protocol(
                     "native output pump received a non-output frame".to_string(),
@@ -2799,18 +3058,40 @@ async fn cancel_native_streams(
     session: &InvocationSession,
     input_channel: Option<u32>,
     output_channels: [Option<u32>; 2],
-    reason: PublicClientCancelReason,
+    message: String,
 ) {
     let sender = session.sender();
     let _ = tokio::time::timeout(Duration::from_secs(3), async {
-        for channel in std::iter::once(input_channel)
-            .chain(output_channels)
-            .flatten()
-        {
+        if let Some(channel) = input_channel {
+            let buffer = &session
+                .inputs
+                .iter()
+                .find(|input| input.channel == Some(channel))
+                .ok_or(SessionTransportError::InvalidMapping)?
+                .buffer;
             sender
-                .send_message(&PublicClientMessage::StreamCancel {
+                .send_message(&PublicClientMessage::StreamEnd {
                     channel,
-                    reason,
+                    direction: PublicStreamDirection::Input,
+                    sequence: DecimalU64(buffer.next_sequence()?),
+                    outcome: PublicStreamOutcome::Failed {
+                        error: PublicStreamError::Interrupted {
+                            message: message.clone(),
+                        },
+                    },
+                    version: INVOCATION_SESSION_VERSION,
+                })
+                .await?;
+        }
+        for channel in output_channels.into_iter().flatten() {
+            sender
+                .send_message(&PublicClientMessage::StreamEnd {
+                    channel,
+                    direction: PublicStreamDirection::Output,
+                    sequence: DecimalU64(0),
+                    outcome: PublicStreamOutcome::ConsumerCancelled {
+                        details: Some(message.clone()),
+                    },
                     version: INVOCATION_SESSION_VERSION,
                 })
                 .await?;
@@ -2854,9 +3135,18 @@ pub async fn send_replayable_input(
             );
             sender.send_binary(&message).await
         }
-        ReplayableInput::End { sequence } => {
+        ReplayableInput::End { sequence } | ReplayableInput::Failed { sequence, .. } => {
             sender
-                .send_message(&PublicClientMessage::InputStreamEnd {
+                .send_message(&PublicClientMessage::StreamEnd {
+                    direction: PublicStreamDirection::Input,
+                    outcome: match request {
+                        ReplayableInput::Failed { message, .. } => PublicStreamOutcome::Failed {
+                            error: PublicStreamError::Interrupted {
+                                message: message.clone(),
+                            },
+                        },
+                        _ => PublicStreamOutcome::Finished,
+                    },
                     channel,
                     sequence: golem_common::model::invocation_session_public::DecimalU64(
                         sequence
@@ -2883,7 +3173,30 @@ async fn connect_for_pending_operation(
     })?;
     loop {
         let attempt_timeout = reconnect.next_attempt().await?;
-        let request = request_provider.request().await?;
+        let request = match tokio::time::timeout(attempt_timeout, request_provider.request()).await
+        {
+            Ok(Ok(request)) => request,
+            Ok(Err(SessionTransportError::EndpointUnavailable { endpoint, message })) => {
+                reconnect.endpoint = endpoint.clone();
+                reconnect.failed(SessionTransportError::EndpointUnavailable { endpoint, message });
+                continue;
+            }
+            Ok(Err(error)) => return Err(error),
+            // A request cut short by the end of the window keeps the earlier cause.
+            Err(_)
+                if attempt_timeout < CONNECT_ATTEMPT_TIMEOUT && reconnect.last_cause.is_some() =>
+            {
+                reconnect.failed_again();
+                continue;
+            }
+            Err(_) => {
+                reconnect.failed(SessionTransportError::EndpointUnavailable {
+                    endpoint: reconnect.endpoint.clone(),
+                    message: format!("no request within {attempt_timeout:?}"),
+                });
+                continue;
+            }
+        };
         reconnect.endpoint = request.uri().to_string();
         let cause = match tokio::time::timeout(
             attempt_timeout,
@@ -2921,33 +3234,60 @@ async fn connect_for_pending_operation(
 /// Gives every provisional stream reference in a start's method parameters a new UUID, and
 /// records the old and new reference.
 fn renew_provisional_refs(
-    value: &mut serde_json::Value,
+    value: &mut JsonMethodInput,
     renamed: &mut HashMap<uuid::Uuid, uuid::Uuid>,
-) {
-    match value {
-        serde_json::Value::Object(object) => {
-            if object.get("kind").and_then(|kind| kind.as_str()) == Some("stream")
-                && let Some(serde_json::Value::Object(reference)) = object.get_mut("value")
-                && let Some(provisional) = reference.get_mut("provisionalRef")
-                && let Some(old) = provisional
-                    .as_str()
-                    .and_then(|old| uuid::Uuid::parse_str(old).ok())
-            {
-                let new = *renamed.entry(old).or_insert_with(uuid::Uuid::new_v4);
-                *provisional = serde_json::Value::String(new.to_string());
-                return;
+) -> Result<(), SessionTransportError> {
+    fn renew(
+        value: &serde_json::value::RawValue,
+        renamed: &mut HashMap<uuid::Uuid, uuid::Uuid>,
+    ) -> Result<Box<serde_json::value::RawValue>, serde_json::Error> {
+        let encoded = match value.get().as_bytes().first() {
+            Some(b'{') => {
+                let mut object: BTreeMap<String, Box<serde_json::value::RawValue>> =
+                    serde_json::from_str(value.get())?;
+                if object.get("kind").is_some_and(|kind| {
+                    serde_json::from_str::<String>(kind.get()).is_ok_and(|kind| kind == "stream")
+                }) && let Some(mut reference) = object.get("value").and_then(|value| {
+                    serde_json::from_str::<BTreeMap<String, Box<serde_json::value::RawValue>>>(
+                        value.get(),
+                    )
+                    .ok()
+                }) && let Some(old) = reference
+                    .get("provisionalRef")
+                    .and_then(|value| serde_json::from_str::<uuid::Uuid>(value.get()).ok())
+                {
+                    let new = *renamed.entry(old).or_insert_with(uuid::Uuid::new_v4);
+                    reference.insert(
+                        "provisionalRef".into(),
+                        serde_json::value::to_raw_value(&new)?,
+                    );
+                    object.insert("value".into(), serde_json::value::to_raw_value(&reference)?);
+                } else {
+                    for nested in object.values_mut() {
+                        *nested = renew(nested, renamed)?;
+                    }
+                }
+                serde_json::to_string(&object)?
             }
-            for nested in object.values_mut() {
-                renew_provisional_refs(nested, renamed);
+            Some(b'[') => {
+                let mut items: Vec<Box<serde_json::value::RawValue>> =
+                    serde_json::from_str(value.get())?;
+                for item in &mut items {
+                    *item = renew(item, renamed)?;
+                }
+                serde_json::to_string(&items)?
             }
-        }
-        serde_json::Value::Array(items) => {
-            for item in items {
-                renew_provisional_refs(item, renamed);
-            }
-        }
-        _ => {}
+            _ => value.get().to_string(),
+        };
+        serde_json::value::RawValue::from_string(encoded)
     }
+
+    let raw = serde_json::from_str(value.as_str())
+        .and_then(|raw: &serde_json::value::RawValue| renew(raw, renamed))
+        .map_err(|error| SessionTransportError::Protocol(error.to_string()))?;
+    *value = JsonMethodInput::capture(raw.get().as_bytes())
+        .map_err(|error| SessionTransportError::Protocol(error.to_string()))?;
+    Ok(())
 }
 
 fn operation_attempt_id(operation: &PublicClientMessage) -> Option<uuid::Uuid> {
@@ -2962,6 +3302,7 @@ fn operation_attempt_id(operation: &PublicClientMessage) -> Option<uuid::Uuid> {
 fn server_mappings(message: &PublicServerMessage) -> &[PublicStreamMapping] {
     match message {
         PublicServerMessage::InvocationAccepted { mappings, .. }
+        | PublicServerMessage::InvocationReady { mappings, .. }
         | PublicServerMessage::InvocationResult { mappings, .. }
         | PublicServerMessage::OutputStreamItem { mappings, .. }
         | PublicServerMessage::InputStreamAck { mappings, .. } => mappings,
@@ -3067,9 +3408,14 @@ async fn run_socket(
     }
 }
 
+/// Opens generated streaming invocations on the session endpoint of the selector's environment.
+/// The environment ID is resolved on each attempt, so an unreachable server is retried within
+/// the reconnect window and an unknown environment fails at once.
 struct GeneratedSessionRequestProvider {
     base_url: reqwest::Url,
     security: crate::Security,
+    application: String,
+    environment: String,
 }
 
 #[async_trait]
@@ -3090,7 +3436,27 @@ impl InvocationSessionRequestProvider for GeneratedSessionRequestProvider {
                 "failed to derive WebSocket service URL".to_string(),
             )
         })?;
-        url.set_path("/v1/agents/invoke-agent-session");
+        let environment_id = crate::bridge::environment_id(
+            &self.base_url,
+            &self.security,
+            &self.application,
+            &self.environment,
+        )
+        .await
+        .map_err(|error| match error {
+            crate::bridge::EnvironmentLookupError::Unavailable(message) => {
+                SessionTransportError::EndpointUnavailable {
+                    endpoint: self.base_url.to_string(),
+                    message,
+                }
+            }
+            crate::bridge::EnvironmentLookupError::Failed(message) => {
+                SessionTransportError::RequestProvider(message)
+            }
+        })?;
+        url.set_path(&format!(
+            "/v1/runtime/envs/{environment_id}/invoke-agent-session"
+        ));
         url.set_query(None);
         url.set_fragment(None);
         let mut request = url
@@ -3137,6 +3503,10 @@ where
     let method_parameters = encode_context
         .encode_value(&request.input_graph.root, &method_parameters)
         .map_err(|error| SessionTransportError::Protocol(error.to_string()))?;
+    let method_parameters = JsonMethodInput::try_from(method_parameters)
+        .map_err(|error| SessionTransportError::Protocol(error.to_string()))?;
+    let application = request.selector.application.clone();
+    let environment = request.selector.environment.clone();
     let start = PublicClientMessage::InvocationStart {
         attempt_id: uuid::Uuid::new_v4(),
         config: request.config,
@@ -3150,12 +3520,15 @@ where
         Arc::new(GeneratedSessionRequestProvider {
             base_url: request.base_url,
             security: request.security,
+            application,
+            environment,
         });
     let initial = InvocationSessionStateSnapshot {
         delivered_output_cursors: BTreeMap::new(),
         stable_stream_bindings: BTreeMap::new(),
         pending_operation: Some(start),
         session_token: None,
+        accepted_invocation: None,
     };
     let session =
         InvocationSession::open(provider, None, reconnect, initial, false, Arc::new(())).await?;
@@ -3218,8 +3591,8 @@ async fn run_generated_invocation<T>(
     let mut result_tx = Some(result_tx);
     let mut inputs = HashMap::<uuid::Uuid, InputReplayBuffer>::new();
     let mut input_tasks = HashMap::<uuid::Uuid, GeneratedTaskAbortGuard>::new();
-    let mut failed_inputs = HashMap::<uuid::Uuid, String>::new();
-    let mut pending_output_cancellations = HashMap::<String, PublicClientCancelReason>::new();
+    let mut failed_inputs = HashMap::<uuid::Uuid, PendingInputFailure>::new();
+    let mut pending_output_cancellations = HashMap::<String, Option<String>>::new();
     let mut cancelled_outputs = HashSet::<String>::new();
 
     if let Err(error) = install_generated_inputs(
@@ -3234,7 +3607,7 @@ async fn run_generated_invocation<T>(
     }
 
     loop {
-        drain_generated_events(
+        if let Err(error) = drain_generated_events(
             &mut commands_rx,
             &mut input_rx,
             output_context.as_ref(),
@@ -3242,7 +3615,13 @@ async fn run_generated_invocation<T>(
             &mut pending_output_cancellations,
             &mut cancelled_outputs,
             &mut failed_inputs,
-        );
+        ) {
+            let message = error.to_string();
+            send_generated_result(&mut result_tx, Err(error));
+            fail_generated_outputs(output_context.as_ref(), &message).await;
+            return;
+        }
+        failed_inputs.retain(|reference, _| inputs.contains_key(reference));
         if let Err(error) = install_generated_inputs(
             &mut session,
             &encode_context,
@@ -3278,7 +3657,8 @@ async fn run_generated_invocation<T>(
             output_context.as_ref(),
             &pending_output_cancellations,
             &failed_inputs,
-        ) {
+        ) && inputs.values().all(|buffer| buffer.next_unsent().is_none())
+        {
             return;
         }
 
@@ -3293,7 +3673,12 @@ async fn run_generated_invocation<T>(
                 );
             }
             Some(event) = input_rx.recv() => {
-                admit_generated_input_event(event, &inputs, &mut failed_inputs);
+                if let Err(error) = admit_generated_input_event(event, &inputs, &mut failed_inputs) {
+                    let message = error.to_string();
+                    send_generated_result(&mut result_tx, Err(error));
+                    fail_generated_outputs(output_context.as_ref(), &message).await;
+                    return;
+                }
             }
             frame = session.receive() => {
                 let frame = match frame {
@@ -3338,10 +3723,10 @@ fn drain_generated_events(
     input_events: &mut mpsc::UnboundedReceiver<GeneratedInputEvent>,
     output_context: Option<&GeneratedDecodeContext>,
     inputs: &HashMap<uuid::Uuid, InputReplayBuffer>,
-    pending_output_cancellations: &mut HashMap<String, PublicClientCancelReason>,
+    pending_output_cancellations: &mut HashMap<String, Option<String>>,
     cancelled_outputs: &mut HashSet<String>,
-    failed_inputs: &mut HashMap<uuid::Uuid, String>,
-) {
+    failed_inputs: &mut HashMap<uuid::Uuid, PendingInputFailure>,
+) -> Result<(), SessionTransportError> {
     while let Ok(command) = commands.try_recv() {
         admit_generated_command(
             command,
@@ -3351,14 +3736,15 @@ fn drain_generated_events(
         );
     }
     while let Ok(event) = input_events.try_recv() {
-        admit_generated_input_event(event, inputs, failed_inputs);
+        admit_generated_input_event(event, inputs, failed_inputs)?;
     }
+    Ok(())
 }
 
 fn admit_generated_command(
     command: GeneratedCommand,
     output_context: Option<&GeneratedDecodeContext>,
-    pending_output_cancellations: &mut HashMap<String, PublicClientCancelReason>,
+    pending_output_cancellations: &mut HashMap<String, Option<String>>,
     cancelled_outputs: &mut HashSet<String>,
 ) {
     let GeneratedCommand::CancelOutput {
@@ -3382,8 +3768,8 @@ fn admit_generated_command(
 fn admit_generated_input_event(
     event: GeneratedInputEvent,
     inputs: &HashMap<uuid::Uuid, InputReplayBuffer>,
-    failed_inputs: &mut HashMap<uuid::Uuid, String>,
-) {
+    failed_inputs: &mut HashMap<uuid::Uuid, PendingInputFailure>,
+) -> Result<(), SessionTransportError> {
     match event {
         GeneratedInputEvent::Input {
             provisional_ref,
@@ -3395,20 +3781,21 @@ fn admit_generated_input_event(
         }
         GeneratedInputEvent::Failed {
             provisional_ref,
-            message,
+            failure,
         } => {
             if inputs.contains_key(&provisional_ref) {
-                failed_inputs.insert(provisional_ref, message);
+                failed_inputs.insert(provisional_ref, failure?);
             }
         }
     }
+    Ok(())
 }
 
 fn generated_invocation_is_complete<T>(
     result: &Option<tokio::sync::oneshot::Sender<Result<T, SessionTransportError>>>,
     output: Option<&GeneratedDecodeContext>,
-    pending_output_cancellations: &HashMap<String, PublicClientCancelReason>,
-    failed_inputs: &HashMap<uuid::Uuid, String>,
+    pending_output_cancellations: &HashMap<String, Option<String>>,
+    failed_inputs: &HashMap<uuid::Uuid, PendingInputFailure>,
 ) -> bool {
     result.is_none()
         && pending_output_cancellations.is_empty()
@@ -3424,7 +3811,7 @@ fn generated_invocation_is_complete<T>(
 
 async fn cancel_pending_outputs(
     session: &mut InvocationSession,
-    pending: &mut HashMap<String, PublicClientCancelReason>,
+    pending: &mut HashMap<String, Option<String>>,
 ) -> Result<(), SessionTransportError> {
     let ready = pending
         .iter()
@@ -3432,14 +3819,16 @@ async fn cancel_pending_outputs(
             session
                 .delivery_tracker()
                 .channel_for_stream(stream_token)
-                .map(|channel| (stream_token.clone(), *reason, channel))
+                .map(|channel| (stream_token.clone(), reason.clone(), channel))
         })
         .collect::<Vec<_>>();
     for (stream_token, reason, channel) in ready {
         let outcome = session
-            .send_message(&PublicClientMessage::StreamCancel {
+            .send_message(&PublicClientMessage::StreamEnd {
                 channel,
-                reason,
+                direction: PublicStreamDirection::Output,
+                sequence: DecimalU64(0),
+                outcome: PublicStreamOutcome::ConsumerCancelled { details: reason },
                 version: INVOCATION_SESSION_VERSION,
             })
             .await?;
@@ -3491,30 +3880,47 @@ async fn flush_generated_inputs(
 async fn cancel_failed_inputs(
     session: &mut InvocationSession,
     inputs: &HashMap<uuid::Uuid, InputReplayBuffer>,
-    failed: &mut HashMap<uuid::Uuid, String>,
+    failed: &mut HashMap<uuid::Uuid, PendingInputFailure>,
 ) -> Result<(), SessionTransportError> {
     let ready = failed
         .keys()
         .filter_map(|reference| {
             let buffer = inputs.get(reference)?;
-            session
-                .input_binding(buffer)
-                .map(|(channel, _)| (*reference, channel))
+            session.input_binding(buffer).map(|_| *reference)
         })
         .collect::<Vec<_>>();
-    for (reference, channel) in ready {
-        let outcome = session
-            .send_message(&PublicClientMessage::StreamCancel {
-                channel,
-                reason: PublicClientCancelReason::SourceUnavailable,
-                version: INVOCATION_SESSION_VERSION,
-            })
-            .await?;
-        match outcome {
-            SessionSendOutcome::Sent => {
-                failed.remove(&reference);
+    for reference in ready {
+        let buffer = &inputs[&reference];
+        while let Some(sent) = session.send_next_input(buffer).await? {
+            if sent == SessionSendOutcome::Reconnected {
+                return Ok(());
             }
-            SessionSendOutcome::Reconnected => break,
+        }
+        let sequence = buffer.next_sequence()?;
+        let offset = buffer
+            .state
+            .lock()
+            .expect("input replay buffer mutex poisoned")
+            .sequence_offset;
+        // The pending diagnostic already owns byte credit. Do not wait for item ACKs here.
+        let Ok(item_budget) = buffer.item_budget.clone().try_acquire_owned() else {
+            continue;
+        };
+        let failure = failed.remove(&reference).unwrap();
+        let terminal = AdmittedInput {
+            request: ReplayableInput::Failed {
+                sequence: sequence
+                    .checked_sub(offset)
+                    .ok_or(SessionTransportError::SequenceOverflow)?,
+                message: failure.message,
+            },
+            sent: false,
+            _byte_budget: failure.byte_budget,
+            _item_budget: item_budget,
+        };
+        buffer.push(terminal);
+        if session.send_next_input(buffer).await? == Some(SessionSendOutcome::Reconnected) {
+            break;
         }
     }
     Ok(())
@@ -3559,7 +3965,7 @@ async fn handle_generated_frame<T>(
     result_tx: &mut Option<tokio::sync::oneshot::Sender<Result<T, SessionTransportError>>>,
     inputs: &mut HashMap<uuid::Uuid, InputReplayBuffer>,
     input_tasks: &mut HashMap<uuid::Uuid, GeneratedTaskAbortGuard>,
-    pending_output_cancellations: &mut HashMap<String, PublicClientCancelReason>,
+    pending_output_cancellations: &mut HashMap<String, Option<String>>,
     cancelled_outputs: &mut HashSet<String>,
 ) -> Result<bool, SessionTransportError>
 where
@@ -3567,13 +3973,20 @@ where
 {
     match frame.frame() {
         ServerFrame::Message(PublicServerMessage::InvocationAccepted { .. })
+        | ServerFrame::Message(PublicServerMessage::InvocationReady { .. })
         | ServerFrame::Message(PublicServerMessage::InputStreamAck { .. }) => Ok(false),
-        ServerFrame::Message(PublicServerMessage::InvocationRejected { code, message, .. }) => {
+        ServerFrame::Message(PublicServerMessage::InvocationRejected {
+            code,
+            message,
+            stderr,
+            ..
+        }) => {
             send_generated_result(
                 result_tx,
-                Err(SessionTransportError::Protocol(format!(
-                    "{}: {message}",
-                    code.as_str()
+                Err(SessionTransportError::Protocol(failure_text(
+                    *code,
+                    message,
+                    stderr.as_deref(),
                 ))),
             );
             Ok(true)
@@ -3646,7 +4059,7 @@ where
                 if matches!(error, SessionTransportError::Closed) {
                     cancelled_outputs.insert(stream_token.clone());
                     pending_output_cancellations
-                        .insert(stream_token, PublicClientCancelReason::ConsumerDrop);
+                        .insert(stream_token, Some("output consumer dropped".to_string()));
                     return Ok(false);
                 }
                 return Err(error);
@@ -3687,7 +4100,7 @@ where
                 if matches!(error, SessionTransportError::Closed) {
                     cancelled_outputs.insert(stream_token.clone());
                     pending_output_cancellations
-                        .insert(stream_token, PublicClientCancelReason::ConsumerDrop);
+                        .insert(stream_token, Some("output consumer dropped".to_string()));
                     return Ok(false);
                 }
                 return Err(error);
@@ -3699,8 +4112,11 @@ where
                 .insert(stream_token, sink);
             Ok(false)
         }
-        ServerFrame::Message(PublicServerMessage::OutputStreamEnd {
-            channel, outcome, ..
+        ServerFrame::Message(PublicServerMessage::StreamEnd {
+            direction: PublicStreamDirection::Output,
+            channel,
+            outcome,
+            ..
         }) => {
             let context = output_context.ok_or_else(|| {
                 SessionTransportError::Protocol(
@@ -3731,41 +4147,14 @@ where
             }
             Ok(false)
         }
-        ServerFrame::Message(PublicServerMessage::StreamCancel {
-            channel, reason, ..
+        ServerFrame::Message(PublicServerMessage::StreamEnd {
+            direction: PublicStreamDirection::Input,
+            channel,
+            outcome,
+            sequence,
+            ..
         }) => {
             match session.delivery_tracker().direction_for_channel(*channel) {
-                Some(PublicStreamDirection::Output) => {
-                    let context = output_context.ok_or_else(|| {
-                        SessionTransportError::Protocol(
-                            "server cancelled an output for a unit method".to_string(),
-                        )
-                    })?;
-                    let stream_token = session
-                        .delivery_tracker()
-                        .stream_for_channel(*channel)
-                        .ok_or_else(|| {
-                            SessionTransportError::Protocol("unknown output channel".to_string())
-                        })?;
-                    let sink = context
-                        .outputs
-                        .lock()
-                        .expect("generated output registry mutex poisoned")
-                        .remove(&stream_token);
-                    if let Some(mut sink) = sink {
-                        let result = sink
-                            .finish(
-                                PublicOutputStreamOutcome::Cancelled { reason: *reason },
-                                None,
-                            )
-                            .await;
-                        if let Err(error) = result
-                            && !matches!(error, SessionTransportError::Closed)
-                        {
-                            return Err(error);
-                        }
-                    }
-                }
                 Some(PublicStreamDirection::Input) => {
                     let token = session
                         .delivery_tracker()
@@ -3787,13 +4176,16 @@ where
                         session.unregister_input(reference);
                     }
                 }
-                None => {
+                _ => {
                     return Err(SessionTransportError::Protocol(
                         "unknown cancelled channel".to_string(),
                     ));
                 }
             }
-            Ok(false)
+            match input_terminal_failure(outcome, *sequence) {
+                Some(error) => Err(error),
+                None => Ok(false),
+            }
         }
         ServerFrame::Message(PublicServerMessage::AttachmentRevoked { .. }) => {
             Err(SessionTransportError::AttachmentTerminated)
@@ -3806,9 +4198,11 @@ where
             inputs.clear();
             let failure = match outcome {
                 PublicInvocationOutcome::Success => None,
-                PublicInvocationOutcome::Failure { code, message } => {
-                    Some(format!("{}: {message}", code.as_str()))
-                }
+                PublicInvocationOutcome::Failure {
+                    code,
+                    message,
+                    stderr,
+                } => Some(failure_text(*code, message, stderr.as_deref())),
             };
             if let Some(message) = failure {
                 send_generated_result(
@@ -3842,9 +4236,10 @@ async fn fail_generated_outputs(context: Option<&GeneratedDecodeContext>, messag
     for (_, mut output) in outputs {
         let _ = output
             .finish(
-                PublicOutputStreamOutcome::Error {
-                    code: golem_common::model::invocation_session_public::PublicErrorCode::InvocationFailed,
-                    message: message.to_string(),
+                PublicStreamOutcome::Failed {
+                    error: PublicStreamError::Interrupted {
+                        message: message.to_string(),
+                    },
                 },
                 None,
             )
@@ -3866,10 +4261,11 @@ async fn run_generated_input_source<T>(
         let item = match source.stream.next().await {
             Some(Ok(item)) => item,
             Some(Err(error)) => {
-                let _ = events.send(GeneratedInputEvent::Failed {
+                let _ = events.send(GeneratedInputEvent::failed(
                     provisional_ref,
-                    message: error.to_string(),
-                });
+                    &buffer,
+                    error.to_string(),
+                ));
                 return;
             }
             None => {
@@ -3886,20 +4282,22 @@ async fn run_generated_input_source<T>(
         let value = match (source.encode)(item, &context) {
             Ok(value) => value,
             Err(message) => {
-                let _ = events.send(GeneratedInputEvent::Failed {
+                let _ = events.send(GeneratedInputEvent::failed(
                     provisional_ref,
+                    &buffer,
                     message,
-                });
+                ));
                 return;
             }
         };
         if source.lane != StreamLane::Json
             && let Err(errors) = validate_value(&context.graph, &source.item_type, &value)
         {
-            let _ = events.send(GeneratedInputEvent::Failed {
+            let _ = events.send(GeneratedInputEvent::failed(
                 provisional_ref,
-                message: format!("binary input failed schema validation: {errors:?}"),
-            });
+                &buffer,
+                format!("binary input failed schema validation: {errors:?}"),
+            ));
             return;
         }
         let mut after_batch: Option<Result<(), String>> = None;
@@ -3908,10 +4306,11 @@ async fn run_generated_input_source<T>(
                 let value = match context.encode_value(&source.item_type, &value) {
                     Ok(value) => value,
                     Err(error) => {
-                        let _ = events.send(GeneratedInputEvent::Failed {
+                        let _ = events.send(GeneratedInputEvent::failed(
                             provisional_ref,
-                            message: error.to_string(),
-                        });
+                            &buffer,
+                            error.to_string(),
+                        ));
                         return;
                     }
                 };
@@ -3924,10 +4323,11 @@ async fn run_generated_input_source<T>(
             }
             StreamLane::Binary => {
                 let SchemaValue::Binary(binary) = value else {
-                    let _ = events.send(GeneratedInputEvent::Failed {
+                    let _ = events.send(GeneratedInputEvent::failed(
                         provisional_ref,
-                        message: "binary stream encoder returned a non-binary value".to_string(),
-                    });
+                        &buffer,
+                        "binary stream encoder returned a non-binary value".to_string(),
+                    ));
                     return;
                 };
                 let request = ReplayableInput::Binary(BinaryMessage {
@@ -3950,10 +4350,11 @@ async fn run_generated_input_source<T>(
             }
             StreamLane::U8 => {
                 let SchemaValue::U8(first) = value else {
-                    let _ = events.send(GeneratedInputEvent::Failed {
+                    let _ = events.send(GeneratedInputEvent::failed(
                         provisional_ref,
-                        message: "u8 stream encoder returned a non-u8 value".to_string(),
-                    });
+                        &buffer,
+                        "u8 stream encoder returned a non-u8 value".to_string(),
+                    ));
                     return;
                 };
                 let mut payload = Vec::with_capacity(4096);
@@ -4020,14 +4421,41 @@ async fn run_generated_input_source<T>(
         let byte_charge = match &request {
             ReplayableInput::Value { value, .. } => value.to_string().len(),
             ReplayableInput::Binary(message) => message.payload.len(),
-            ReplayableInput::End { .. } => 1,
+            ReplayableInput::End { .. } | ReplayableInput::Failed { .. } => 1,
         };
+        let after_batch = match after_batch {
+            Some(Err(message)) => match buffer.admit_failure(message) {
+                Ok(failure) => Some(Err(failure)),
+                Err(error) => {
+                    let _ = events.send(GeneratedInputEvent::Failed {
+                        provisional_ref,
+                        failure: Err(error),
+                    });
+                    return;
+                }
+            },
+            Some(Ok(())) => Some(Ok(())),
+            None => None,
+        };
+        // Earlier batches can release credit through ACKs, but this prefix and its
+        // already-retained terminal must fit together or admission can never finish.
+        if let Some(Err(failure)) = &after_batch
+            && byte_charge > buffer.max_unacknowledged_bytes - failure.byte_budget.num_permits()
+        {
+            let _ = events.send(GeneratedInputEvent::Failed {
+                provisional_ref,
+                failure: Err(SessionTransportError::Protocol(
+                    "unacknowledged input limit exceeded".into(),
+                )),
+            });
+            return;
+        }
         let input = match buffer.admit(request, byte_charge).await {
             Ok(input) => input,
             Err(error) => {
                 let _ = events.send(GeneratedInputEvent::Failed {
                     provisional_ref,
-                    message: error.to_string(),
+                    failure: Err(error),
                 });
                 return;
             }
@@ -4052,10 +4480,10 @@ async fn run_generated_input_source<T>(
                         });
                     }
                 }
-                Err(message) => {
+                Err(failure) => {
                     let _ = events.send(GeneratedInputEvent::Failed {
                         provisional_ref,
-                        message,
+                        failure: Ok(failure),
                     });
                 }
             }
@@ -4088,8 +4516,8 @@ fn stream_lane(graph: &SchemaGraph, ty: &SchemaType) -> Result<StreamLane, Strin
 pub enum AgentStreamError {
     #[error("stream producer failed: {0}")]
     Producer(String),
-    #[error("stream was cancelled: {0}")]
-    Cancelled(String),
+    #[error("stream terminated: {0:?}")]
+    Terminal(Box<PublicStreamOutcome>),
     #[error(transparent)]
     Transport(#[from] SessionTransportError),
 }
@@ -4122,7 +4550,7 @@ pub enum AgentStreamOutput<T> {
 /// and output cursor state advances only when `poll_next` yields an item.
 pub struct AgentStream<T> {
     inner: BoxAgentStream<T>,
-    cancel: Option<Box<dyn FnOnce(PublicClientCancelReason) + Send>>,
+    cancel: Option<Box<dyn FnOnce(Option<String>) + Send>>,
     terminal: bool,
 }
 
@@ -4163,7 +4591,7 @@ where
     #[doc(hidden)]
     pub fn output(
         receiver: mpsc::Receiver<AgentStreamOutput<T>>,
-        cancel: impl FnOnce(PublicClientCancelReason) + Send + 'static,
+        cancel: impl FnOnce(Option<String>) + Send + 'static,
     ) -> Self {
         Self {
             inner: Box::pin(futures_util::stream::unfold(
@@ -4197,7 +4625,7 @@ where
         if !self.terminal {
             self.terminal = true;
             if let Some(cancel) = self.cancel.take() {
-                cancel(PublicClientCancelReason::Cancelled);
+                cancel(Some("output consumer cancelled".to_string()));
             }
         }
     }
@@ -4268,7 +4696,7 @@ impl<T> Drop for AgentStream<T> {
         if !self.terminal
             && let Some(cancel) = self.cancel.take()
         {
-            cancel(PublicClientCancelReason::ConsumerDrop);
+            cancel(Some("output consumer dropped".to_string()));
         }
     }
 }
@@ -4277,8 +4705,137 @@ impl<T> Drop for AgentStream<T> {
 mod tests {
     use super::*;
     use base64::Engine;
-    use golem_common::model::invocation_session_public::PublicServerCancelReason;
+    use golem_common::model::invocation_session_public::encode_text;
     use serde::Deserialize;
+
+    fn accepted_agent_id() -> golem_common::model::AgentId {
+        golem_common::model::AgentId::from_parts(0, 4)
+    }
+
+    fn generated_provider(base_url: &str) -> GeneratedSessionRequestProvider {
+        GeneratedSessionRequestProvider {
+            base_url: reqwest::Url::parse(base_url).unwrap(),
+            security: crate::Security::Bearer("token".to_string()),
+            application: "app".to_string(),
+            environment: "env".to_string(),
+        }
+    }
+
+    /// Answers every HTTP request on a fresh port with `status` and an empty body.
+    async fn serve_status(status: &'static str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buffer = [0u8; 4096];
+                    let _ = socket.read(&mut buffer).await;
+                    let _ = socket
+                        .write_all(
+                            format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                                .as_bytes(),
+                        )
+                        .await;
+                });
+            }
+        });
+        format!("http://{address}/")
+    }
+
+    #[test]
+    async fn generated_session_environment_lookup_is_retried_while_the_server_is_unavailable() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed = format!("http://{}/", listener.local_addr().unwrap());
+        drop(listener);
+        for base_url in [closed, serve_status("503 Service Unavailable").await] {
+            let error = generated_provider(&base_url).request().await.unwrap_err();
+            let SessionTransportError::EndpointUnavailable { endpoint, .. } = error else {
+                panic!("expected a retryable unavailable endpoint for {base_url}, got {error}");
+            };
+            assert_eq!(endpoint, base_url);
+        }
+    }
+
+    /// A server that accepts the environment lookup but never answers it must not hold the
+    /// session past its reconnect window: the session gives up as it does for an upgrade that
+    /// never completes (`an_upgrade_that_never_completes_is_abandoned_within_the_window`).
+    #[test]
+    async fn an_unanswered_environment_lookup_is_abandoned_within_the_window() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                let (socket, _) = listener.accept().await.unwrap();
+                held.push(socket);
+            }
+        });
+        let provider: Arc<dyn InvocationSessionRequestProvider> =
+            Arc::new(GeneratedSessionRequestProvider {
+                base_url: reqwest::Url::parse(&format!("http://{address}/")).unwrap(),
+                security: crate::Security::Bearer("hang-token".to_string()),
+                application: "app".to_string(),
+                environment: "env".to_string(),
+            });
+        let start = PublicClientMessage::InvocationStart {
+            attempt_id: uuid::Uuid::new_v4(),
+            config: Vec::new(),
+            idempotency_key: "invocation-key".to_string(),
+            method_parameters: serde_json::json!({}).try_into().unwrap(),
+            selector: Box::new(InvocationSelector {
+                agent_type: "agent".to_string(),
+                application: "app".to_string(),
+                target: golem_common::model::invocation_session_public::PublicAgentTarget::Key {
+                    constructor_parameters: serde_json::json!({}),
+                },
+                environment: "env".to_string(),
+                method: "run".to_string(),
+            }),
+            version: 1,
+        };
+        let initial = InvocationSessionStateSnapshot {
+            delivered_output_cursors: BTreeMap::new(),
+            stable_stream_bindings: BTreeMap::new(),
+            pending_operation: Some(start),
+            session_token: None,
+            accepted_invocation: None,
+        };
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(15),
+            InvocationSession::open(
+                provider,
+                None,
+                ReconnectPolicy::Within(Duration::from_millis(400)),
+                initial,
+                false,
+                Arc::new(()),
+            ),
+        )
+        .await;
+        server.abort();
+        match outcome {
+            Err(_) => panic!(
+                "the session was still waiting for the environment lookup 15s after a 400ms reconnect window"
+            ),
+            Ok(Ok(_)) => panic!("connected without an environment ID"),
+            Ok(Err(error)) => assert!(
+                matches!(error, SessionTransportError::Unreachable { .. }),
+                "expected an unreachable error, got {error}"
+            ),
+        }
+    }
+
+    #[test]
+    async fn generated_session_environment_lookup_fails_at_once_on_a_server_answer() {
+        let base_url = serve_status("403 Forbidden").await;
+        let error = generated_provider(&base_url).request().await.unwrap_err();
+        assert!(
+            matches!(error, SessionTransportError::RequestProvider(_)),
+            "expected a final request error, got {error}"
+        );
+    }
 
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -4311,6 +4868,41 @@ mod tests {
                 "{}",
                 vector.name
             );
+        }
+        let json: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/stream-session-v1/json-messages.json"
+        ))
+        .unwrap();
+        for vector in json["vectors"].as_array().unwrap() {
+            let canonical = vector["canonical"].as_str().unwrap();
+            let encoded = match vector["direction"].as_str().unwrap() {
+                "client" => {
+                    encode_client_text(&decode_client_text(canonical.as_bytes()).unwrap()).unwrap()
+                }
+                "server" => {
+                    encode_text(&decode_server_text(canonical.as_bytes()).unwrap()).unwrap()
+                }
+                direction => panic!("unknown fixture direction: {direction}"),
+            };
+            assert_eq!(encoded, canonical, "{}", vector["name"]);
+        }
+        for outcome in [
+            serde_json::json!({"kind":"unknown"}),
+            serde_json::json!({"kind":"failed","error":{"kind":"unknown"}}),
+        ] {
+            for (direction, sender) in [("input", "client"), ("output", "server")] {
+                let message = serde_json::json!({
+                    "type":"stream-end", "channel":1, "direction":direction,
+                    "sequence":"0", "outcome":outcome, "version":1,
+                })
+                .to_string();
+                let rejected = if sender == "client" {
+                    decode_client_text(message.as_bytes()).is_err()
+                } else {
+                    decode_server_text(message.as_bytes()).is_err()
+                };
+                assert!(rejected, "unknown terminal decoded: {message}");
+            }
         }
     }
 
@@ -4351,7 +4943,7 @@ mod tests {
     use golem_common::model::invocation_session_public::{
         DecimalU64, InvocationSelector, PublicAttachmentRevokedReason, PublicByteStreamRole,
         PublicErrorCode, PublicInputHighWater, PublicInvocationOutcome, PublicInvocationResult,
-        PublicNativeToolTarget, PublicOutputStreamOutcome, PublicTypedValue, decode_client_text,
+        PublicNativeToolTarget, PublicTypedValue, decode_client_text,
     };
     use std::collections::BTreeSet;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -4377,14 +4969,15 @@ mod tests {
             attempt_id,
             config: Vec::new(),
             idempotency_key: "invocation-key".to_string(),
-            method_parameters: serde_json::json!({}),
+            method_parameters: serde_json::json!({}).try_into().unwrap(),
             selector: Box::new(InvocationSelector {
                 agent_type: "agent".to_string(),
                 application: "app".to_string(),
-                constructor_parameters: serde_json::json!({}),
+                target: golem_common::model::invocation_session_public::PublicAgentTarget::Key {
+                    constructor_parameters: serde_json::json!({}),
+                },
                 environment: "env".to_string(),
                 method: "run".to_string(),
-                phantom_id: None,
             }),
             version: 1,
         }
@@ -4472,10 +5065,11 @@ mod tests {
     ) {
         socket
             .send(Message::Text(
-                encode_text(&PublicServerMessage::OutputStreamEnd {
+                encode_text(&PublicServerMessage::StreamEnd {
+                    direction: PublicStreamDirection::Output,
                     channel,
                     cursor_token: Some(token.to_string()),
-                    outcome: PublicOutputStreamOutcome::Ok,
+                    outcome: PublicStreamOutcome::Finished,
                     sequence: DecimalU64(sequence),
                     version: 1,
                 })
@@ -4489,13 +5083,18 @@ mod tests {
     async fn send_native_cancel(
         socket: &mut tokio_tungstenite::WebSocketStream<TcpStream>,
         channel: u32,
-        reason: PublicServerCancelReason,
+        direction: PublicStreamDirection,
+        sequence: u64,
+        outcome: PublicStreamOutcome,
     ) {
         socket
             .send(Message::Text(
-                encode_text(&PublicServerMessage::StreamCancel {
+                encode_text(&PublicServerMessage::StreamEnd {
                     channel,
-                    reason,
+                    direction,
+                    sequence: DecimalU64(sequence),
+                    outcome,
+                    cursor_token: None,
                     version: 1,
                 })
                 .unwrap()
@@ -4544,7 +5143,7 @@ mod tests {
     ) -> (String, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!(
-            "wss://localhost:{}/v1/agents/invoke-agent-session",
+            "wss://localhost:{}/v1/runtime/envs/00000000-0000-0000-0000-000000000001/invoke-agent-session",
             listener.local_addr().unwrap().port()
         );
         let acceptor = tokio_rustls::TlsAcceptor::from(server_config);
@@ -4641,7 +5240,12 @@ mod tests {
                 .send(Message::Text(
                     encode_text(&PublicServerMessage::InvocationAccepted {
                         attempt_id,
-                        idempotency_key: "tool-invocation-key".to_string(),
+                        agent_id: accepted_agent_id(),
+                        invocation_id: OwnedInvocationId::new(
+                            accepted_agent_id(),
+                            InvocationId(uuid::Uuid::from_u128(2)),
+                        ),
+                        idempotency_key: InvocationId(uuid::Uuid::from_u128(2)),
                         mappings: vec![
                             PublicStreamMapping {
                                 channel: 11,
@@ -4650,6 +5254,7 @@ mod tests {
                                 input_high_water: Some(PublicInputHighWater {
                                     sequence: DecimalU64(0),
                                     terminal: false,
+                                    outcome: None,
                                 }),
                                 provisional_ref: None,
                                 stream_token: "native-stdin".to_string(),
@@ -4727,7 +5332,9 @@ mod tests {
             assert_eq!(input.payload, PAYLOAD);
             assert!(matches!(
                 receive_client_message(&mut socket).await,
-                PublicClientMessage::InputStreamEnd {
+                PublicClientMessage::StreamEnd {
+                    direction: PublicStreamDirection::Input,
+                    outcome: PublicStreamOutcome::Finished,
                     channel: 11,
                     sequence: DecimalU64(5),
                     ..
@@ -4765,15 +5372,17 @@ mod tests {
                 .unwrap();
             socket
                 .send(Message::Text(
-                    encode_text(&PublicServerMessage::OutputStreamEnd {
+                    encode_text(&PublicServerMessage::StreamEnd {
+                        direction: PublicStreamDirection::Output,
                         channel: 12,
                         cursor_token: Some("stdout-end".to_string()),
                         outcome: if result_before_stdout_end {
-                            PublicOutputStreamOutcome::Ok
+                            PublicStreamOutcome::Finished
                         } else {
-                            PublicOutputStreamOutcome::Error {
-                                code: golem_common::model::invocation_session_public::PublicErrorCode::ProtocolError,
-                                message: "tool invocation rejected".to_string(),
+                            PublicStreamOutcome::Failed {
+                                error: PublicStreamError::Trapped {
+                                    message: "tool invocation rejected".to_string(),
+                                },
                             }
                         },
                         sequence: DecimalU64((MARKER.len() + PAYLOAD.len()) as u64),
@@ -4786,10 +5395,11 @@ mod tests {
                 .unwrap();
             socket
                 .send(Message::Text(
-                    encode_text(&PublicServerMessage::OutputStreamEnd {
+                    encode_text(&PublicServerMessage::StreamEnd {
+                        direction: PublicStreamDirection::Output,
                         channel: 13,
                         cursor_token: Some("stderr-end".to_string()),
-                        outcome: PublicOutputStreamOutcome::Ok,
+                        outcome: PublicStreamOutcome::Finished,
                         sequence: DecimalU64(STDERR_MARKER.len() as u64),
                         version: 1,
                     })
@@ -4826,6 +5436,7 @@ mod tests {
                 stable_stream_bindings: BTreeMap::new(),
                 pending_operation: Some(initial),
                 session_token: None,
+                accepted_invocation: None,
             },
             false,
             Arc::new(()),
@@ -4850,6 +5461,7 @@ mod tests {
             output
         });
 
+        let bindings = session.delivery_tracker();
         let actual_result = tokio::time::timeout(
             Duration::from_secs(5),
             drive_native_tool_session(
@@ -4869,6 +5481,13 @@ mod tests {
         assert_eq!(output, [MARKER, PAYLOAD].concat());
         assert_eq!(stderr, STDERR_MARKER);
         assert_eq!(actual_result, structured_result);
+        assert_eq!(
+            bindings.snapshot().accepted_invocation,
+            Some(OwnedInvocationId::new(
+                accepted_agent_id(),
+                InvocationId(uuid::Uuid::from_u128(2)),
+            ))
+        );
         server.await.unwrap();
     }
 
@@ -4915,7 +5534,12 @@ mod tests {
                 .send(Message::Text(
                     encode_text(&PublicServerMessage::InvocationAccepted {
                         attempt_id,
-                        idempotency_key: "tool-invocation-key".to_string(),
+                        agent_id: accepted_agent_id(),
+                        invocation_id: OwnedInvocationId::new(
+                            accepted_agent_id(),
+                            InvocationId(uuid::Uuid::from_u128(2)),
+                        ),
+                        idempotency_key: InvocationId(uuid::Uuid::from_u128(2)),
                         mappings: vec![native_output_mapping(12, role, "native-output")],
                         session_token: "native-session".to_string(),
                         version: 1,
@@ -4944,6 +5568,7 @@ mod tests {
                             PublicInvocationOutcome::Failure {
                                 code: golem_common::model::invocation_session_public::PublicErrorCode::InternalError,
                                 message: "worker failed".to_string(),
+                                stderr: None,
                             }
                         } else {
                             PublicInvocationOutcome::Success
@@ -4966,6 +5591,7 @@ mod tests {
                 stable_stream_bindings: BTreeMap::new(),
                 pending_operation: Some(initial),
                 session_token: None,
+                accepted_invocation: None,
             },
             false,
             Arc::new(()),
@@ -5047,7 +5673,12 @@ mod tests {
                 .send(Message::Text(
                     encode_text(&PublicServerMessage::InvocationAccepted {
                         attempt_id,
-                        idempotency_key: "tool-invocation-key".to_string(),
+                        agent_id: accepted_agent_id(),
+                        invocation_id: OwnedInvocationId::new(
+                            accepted_agent_id(),
+                            InvocationId(uuid::Uuid::from_u128(2)),
+                        ),
+                        idempotency_key: InvocationId(uuid::Uuid::from_u128(2)),
                         mappings: vec![
                             PublicStreamMapping {
                                 channel: 11,
@@ -5056,6 +5687,7 @@ mod tests {
                                 input_high_water: Some(PublicInputHighWater {
                                     sequence: DecimalU64(0),
                                     terminal: false,
+                                    outcome: None,
                                 }),
                                 provisional_ref: None,
                                 stream_token: "native-stdin".to_string(),
@@ -5101,20 +5733,35 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(20)).await;
                 cancel_tx.send(()).unwrap();
             }
-            let reason = if output_failure {
-                PublicClientCancelReason::ConsumerDrop
-            } else {
-                PublicClientCancelReason::Cancelled
-            };
             for channel in [11, 12] {
-                assert!(matches!(
-                    receive_client_message(&mut socket).await,
-                    PublicClientMessage::StreamCancel {
+                match receive_client_message(&mut socket).await {
+                    PublicClientMessage::StreamEnd {
                         channel: actual,
-                        reason: actual_reason,
+                        direction,
+                        outcome,
+                        sequence,
                         ..
-                    } if actual == channel && actual_reason == reason
-                ));
+                    } => {
+                        assert_eq!(actual, channel);
+                        assert_eq!(sequence, DecimalU64(0));
+                        if channel == 11 {
+                            assert_eq!(direction, PublicStreamDirection::Input);
+                            assert!(matches!(
+                                outcome,
+                                PublicStreamOutcome::Failed {
+                                    error: PublicStreamError::Interrupted { .. }
+                                }
+                            ));
+                        } else {
+                            assert_eq!(direction, PublicStreamDirection::Output);
+                            assert!(matches!(
+                                outcome,
+                                PublicStreamOutcome::ConsumerCancelled { .. }
+                            ));
+                        }
+                    }
+                    message => panic!("expected stream terminal, got {message:?}"),
+                }
             }
         });
 
@@ -5127,6 +5774,7 @@ mod tests {
                 stable_stream_bindings: BTreeMap::new(),
                 pending_operation: Some(initial),
                 session_token: None,
+                accepted_invocation: None,
             },
             false,
             Arc::new(()),
@@ -5225,7 +5873,12 @@ mod tests {
             .send(Message::Text(
                 encode_text(&PublicServerMessage::InvocationAccepted {
                     attempt_id,
-                    idempotency_key: "tool-invocation-key".to_string(),
+                    agent_id: accepted_agent_id(),
+                    invocation_id: OwnedInvocationId::new(
+                        accepted_agent_id(),
+                        InvocationId(uuid::Uuid::from_u128(3)),
+                    ),
+                    idempotency_key: InvocationId(uuid::Uuid::from_u128(3)),
                     mappings: vec![
                         PublicStreamMapping {
                             channel: stdin_channel,
@@ -5234,6 +5887,7 @@ mod tests {
                             input_high_water: Some(PublicInputHighWater {
                                 sequence: DecimalU64(0),
                                 terminal: stdin_terminal,
+                                outcome: None,
                             }),
                             provisional_ref: None,
                             stream_token: "native-stdin".to_string(),
@@ -5370,9 +6024,13 @@ mod tests {
     ) {
         assert!(matches!(
             receive_client_message(socket).await,
-            PublicClientMessage::StreamCancel {
+            PublicClientMessage::StreamEnd {
                 channel: 11,
-                reason: PublicClientCancelReason::Cancelled,
+                direction: PublicStreamDirection::Input,
+                outcome: PublicStreamOutcome::Failed {
+                    error: PublicStreamError::Interrupted { .. },
+                },
+                sequence: DecimalU64(0),
                 ..
             }
         ));
@@ -5386,6 +6044,7 @@ mod tests {
     /// Opens a tool session and drives it with the two signals.
     async fn open_and_drive_native_tool_session<R, W, C, S>(
         address: std::net::SocketAddr,
+        on_accepted: impl FnMut(&InvocationId),
         initial: PublicClientMessage,
         input: R,
         stdout: &mut W,
@@ -5407,6 +6066,7 @@ mod tests {
                 stable_stream_bindings: BTreeMap::new(),
                 pending_operation: Some(initial),
                 session_token: None,
+                accepted_invocation: None,
             },
             false,
             Arc::new(()),
@@ -5423,6 +6083,7 @@ mod tests {
                 &mut stderr,
                 cancelled,
                 stop_input,
+                on_accepted,
             ),
         )
         .await
@@ -5452,8 +6113,10 @@ mod tests {
 
         // The writer stays alive, so the input stays open and carries no data.
         let (input, _input_writer) = tokio::io::duplex(1);
+        let mut accepted = Vec::new();
         let result = open_and_drive_native_tool_session(
             address,
+            |key| accepted.push(key.to_string()),
             initial,
             input,
             &mut tokio::io::sink(),
@@ -5466,6 +6129,11 @@ mod tests {
         assert_eq!(
             result.unwrap(),
             PublicInvocationResult::ToolSuccess { result: None }
+        );
+        // The server's invocation key, not the one the client sent.
+        assert_eq!(
+            accepted,
+            vec![InvocationId(uuid::Uuid::from_u128(3)).to_string()]
         );
         server.await.unwrap();
     }
@@ -5491,6 +6159,7 @@ mod tests {
         let (input, _input_writer) = tokio::io::duplex(1);
         let result = open_and_drive_native_tool_session(
             address,
+            |_| {},
             initial,
             input,
             &mut tokio::io::sink(),
@@ -5530,6 +6199,7 @@ mod tests {
         let (input, _input_writer) = tokio::io::duplex(1);
         let result = open_and_drive_native_tool_session(
             address,
+            |_| {},
             initial,
             input,
             &mut tokio::io::sink(),
@@ -5564,18 +6234,25 @@ mod tests {
             stop_tx.send(()).unwrap();
             assert!(matches!(
                 receive_client_message(&mut socket).await,
-                PublicClientMessage::StreamCancel {
+                PublicClientMessage::StreamEnd {
                     channel: 11,
-                    reason: PublicClientCancelReason::Cancelled,
+                    direction: PublicStreamDirection::Input,
+                    outcome: PublicStreamOutcome::Failed {
+                        error: PublicStreamError::Interrupted { .. },
+                    },
                     ..
                 }
             ));
             cancel_tx.send(()).unwrap();
             assert_eq!(
                 receive_client_messages_until_close(&mut socket).await,
-                vec![PublicClientMessage::StreamCancel {
+                vec![PublicClientMessage::StreamEnd {
                     channel: 12,
-                    reason: PublicClientCancelReason::Cancelled,
+                    direction: PublicStreamDirection::Output,
+                    sequence: DecimalU64(0),
+                    outcome: PublicStreamOutcome::ConsumerCancelled {
+                        details: Some("native tool invocation cancelled".to_string())
+                    },
                     version: INVOCATION_SESSION_VERSION,
                 }]
             );
@@ -5584,6 +6261,7 @@ mod tests {
         let (input, _input_writer) = tokio::io::duplex(1);
         let error = open_and_drive_native_tool_session(
             address,
+            |_| {},
             initial,
             input,
             &mut tokio::io::sink(),
@@ -5620,7 +6298,9 @@ mod tests {
             .await;
             assert!(matches!(
                 receive_client_message(&mut socket).await,
-                PublicClientMessage::InputStreamEnd {
+                PublicClientMessage::StreamEnd {
+                    direction: PublicStreamDirection::Input,
+                    outcome: PublicStreamOutcome::Finished,
                     channel: 11,
                     sequence: DecimalU64(0),
                     ..
@@ -5638,6 +6318,7 @@ mod tests {
 
         let result = open_and_drive_native_tool_session(
             address,
+            |_| {},
             initial,
             tokio::io::empty(),
             &mut tokio::io::sink(),
@@ -5671,7 +6352,14 @@ mod tests {
                 Duration::ZERO,
             )
             .await;
-            send_native_cancel(&mut socket, 11, PublicServerCancelReason::ConsumerDrop).await;
+            send_native_cancel(
+                &mut socket,
+                11,
+                PublicStreamDirection::Input,
+                0,
+                PublicStreamOutcome::ConsumerCancelled { details: None },
+            )
+            .await;
             send_native_binary(&mut socket, 12, 0, "stdout-marker", b"A").await;
             // Leaves the client time to act on the stop before the result ends the session.
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -5691,6 +6379,7 @@ mod tests {
         let (input, _input_writer) = tokio::io::duplex(1);
         let result = open_and_drive_native_tool_session(
             address,
+            |_| {},
             initial,
             input,
             &mut stdout_writer,
@@ -5727,6 +6416,7 @@ mod tests {
                         code: PublicErrorCode::Unauthorized,
                         message: "invocation is not authorized".to_string(),
                         retryable: false,
+                        stderr: None,
                         version: 1,
                     })
                     .unwrap()
@@ -5739,6 +6429,7 @@ mod tests {
         let (input, _input_writer) = tokio::io::duplex(1);
         let error = open_and_drive_native_tool_session(
             address,
+            |_| {},
             initial,
             input,
             &mut tokio::io::sink(),
@@ -5801,6 +6492,7 @@ mod tests {
         let (input, _input_writer) = tokio::io::duplex(1);
         let result = open_and_drive_native_tool_session(
             address,
+            |_| {},
             initial,
             input,
             &mut stdout_writer,
@@ -5833,9 +6525,12 @@ mod tests {
             .await;
             assert!(matches!(
                 receive_client_message(&mut socket).await,
-                PublicClientMessage::StreamCancel {
+                PublicClientMessage::StreamEnd {
                     channel: 11,
-                    reason: PublicClientCancelReason::Cancelled,
+                    direction: PublicStreamDirection::Input,
+                    outcome: PublicStreamOutcome::Failed {
+                        error: PublicStreamError::Interrupted { .. },
+                    },
                     ..
                 }
             ));
@@ -5848,9 +6543,12 @@ mod tests {
             } else {
                 assert!(matches!(
                     receive_client_message(&mut socket).await,
-                    PublicClientMessage::StreamCancel {
+                    PublicClientMessage::StreamEnd {
                         channel: 21,
-                        reason: PublicClientCancelReason::Cancelled,
+                        direction: PublicStreamDirection::Input,
+                        outcome: PublicStreamOutcome::Failed {
+                            error: PublicStreamError::Interrupted { .. },
+                        },
                         ..
                     }
                 ));
@@ -5865,6 +6563,7 @@ mod tests {
         let (input, _input_writer) = tokio::io::duplex(1);
         let result = open_and_drive_native_tool_session(
             address,
+            |_| {},
             initial,
             input,
             &mut tokio::io::sink(),
@@ -5947,6 +6646,7 @@ mod tests {
 
         let error = open_and_drive_native_tool_session(
             address,
+            |_| {},
             initial,
             input,
             &mut stdout,
@@ -5992,7 +6692,12 @@ mod tests {
                 .send(Message::Text(
                     encode_text(&PublicServerMessage::InvocationAccepted {
                         attempt_id,
-                        idempotency_key: "tool-invocation-key".to_string(),
+                        agent_id: accepted_agent_id(),
+                        invocation_id: OwnedInvocationId::new(
+                            accepted_agent_id(),
+                            InvocationId(uuid::Uuid::from_u128(2)),
+                        ),
+                        idempotency_key: InvocationId(uuid::Uuid::from_u128(2)),
                         mappings: vec![
                             PublicStreamMapping {
                                 channel: 12,
@@ -6043,9 +6748,10 @@ mod tests {
             for channel in [12, 13] {
                 assert!(matches!(
                     receive_client_message(&mut socket).await,
-                    PublicClientMessage::StreamCancel {
+                    PublicClientMessage::StreamEnd {
                         channel: actual,
-                        reason: PublicClientCancelReason::Cancelled,
+                        direction: PublicStreamDirection::Output,
+                        outcome: PublicStreamOutcome::ConsumerCancelled { .. },
                         ..
                     } if actual == channel
                 ));
@@ -6061,6 +6767,7 @@ mod tests {
                 stable_stream_bindings: BTreeMap::new(),
                 pending_operation: Some(initial),
                 session_token: None,
+                accepted_invocation: None,
             },
             false,
             Arc::new(()),
@@ -6128,7 +6835,12 @@ mod tests {
                 .send(Message::Text(
                     encode_text(&PublicServerMessage::InvocationAccepted {
                         attempt_id,
-                        idempotency_key: "tool-invocation-key".to_string(),
+                        agent_id: accepted_agent_id(),
+                        invocation_id: OwnedInvocationId::new(
+                            accepted_agent_id(),
+                            InvocationId(uuid::Uuid::from_u128(2)),
+                        ),
+                        idempotency_key: InvocationId(uuid::Uuid::from_u128(2)),
                         mappings: vec![
                             native_output_mapping(
                                 12,
@@ -6166,6 +6878,7 @@ mod tests {
                         outcome: PublicInvocationOutcome::Failure {
                             code: golem_common::model::invocation_session_public::PublicErrorCode::InternalError,
                             message: "worker failed".to_string(),
+                            stderr: None,
                         },
                         version: 1,
                     })
@@ -6185,6 +6898,7 @@ mod tests {
                 stable_stream_bindings: BTreeMap::new(),
                 pending_operation: Some(initial),
                 session_token: None,
+                accepted_invocation: None,
             },
             false,
             Arc::new(()),
@@ -6255,7 +6969,12 @@ mod tests {
                 .send(Message::Text(
                     encode_text(&PublicServerMessage::InvocationAccepted {
                         attempt_id,
-                        idempotency_key: "tool-invocation-key".to_string(),
+                        agent_id: accepted_agent_id(),
+                        invocation_id: OwnedInvocationId::new(
+                            accepted_agent_id(),
+                            InvocationId(uuid::Uuid::from_u128(2)),
+                        ),
+                        idempotency_key: InvocationId(uuid::Uuid::from_u128(2)),
                         mappings: vec![
                             native_output_mapping(
                                 12,
@@ -6278,7 +6997,18 @@ mod tests {
                 .unwrap();
             send_native_binary(&mut socket, 12, 0, "stdout-a", b"A").await;
             send_native_binary(&mut socket, 13, 0, "stderr-x", b"X").await;
-            send_native_cancel(&mut socket, 13, PublicServerCancelReason::InvocationFailed).await;
+            send_native_cancel(
+                &mut socket,
+                13,
+                PublicStreamDirection::Output,
+                1,
+                PublicStreamOutcome::Failed {
+                    error: PublicStreamError::Trapped {
+                        message: "worker failed".to_string(),
+                    },
+                },
+            )
+            .await;
             tokio::time::sleep(Duration::from_millis(100)).await;
             drop(socket);
 
@@ -6309,7 +7039,12 @@ mod tests {
                 .send(Message::Text(
                     encode_text(&PublicServerMessage::InvocationAccepted {
                         attempt_id: resumed_attempt,
-                        idempotency_key: "tool-invocation-key".to_string(),
+                        agent_id: accepted_agent_id(),
+                        invocation_id: OwnedInvocationId::new(
+                            accepted_agent_id(),
+                            InvocationId(uuid::Uuid::from_u128(2)),
+                        ),
+                        idempotency_key: InvocationId(uuid::Uuid::from_u128(2)),
                         mappings: vec![
                             native_output_mapping(
                                 22,
@@ -6334,7 +7069,18 @@ mod tests {
             // the checkpoint, while fresh frames continue at each role's own offset.
             send_native_binary(&mut socket, 22, 0, "stdout-a", b"A").await;
             send_native_binary(&mut socket, 23, 0, "stderr-x", b"X").await;
-            send_native_cancel(&mut socket, 23, PublicServerCancelReason::InvocationFailed).await;
+            send_native_cancel(
+                &mut socket,
+                23,
+                PublicStreamDirection::Output,
+                1,
+                PublicStreamOutcome::Failed {
+                    error: PublicStreamError::Trapped {
+                        message: "worker failed".to_string(),
+                    },
+                },
+            )
+            .await;
             send_native_binary(&mut socket, 22, 1, "stdout-b", b"B").await;
             send_native_end(&mut socket, 22, 2, "stdout-end").await;
             socket
@@ -6355,6 +7101,7 @@ mod tests {
                         outcome: PublicInvocationOutcome::Failure {
                             code: golem_common::model::invocation_session_public::PublicErrorCode::InternalError,
                             message: "worker failed".to_string(),
+                            stderr: None,
                         },
                         version: 1,
                     })
@@ -6374,6 +7121,7 @@ mod tests {
                 stable_stream_bindings: BTreeMap::new(),
                 pending_operation: Some(initial),
                 session_token: None,
+                accepted_invocation: None,
             },
             false,
             Arc::new(()),
@@ -6425,10 +7173,11 @@ mod tests {
                 stream_token: "stream-seven".to_string(),
             }])
             .unwrap();
-        let frame = ServerFrame::Message(PublicServerMessage::OutputStreamEnd {
+        let frame = ServerFrame::Message(PublicServerMessage::StreamEnd {
+            direction: PublicStreamDirection::Output,
             channel: 7,
             cursor_token: Some(token.to_string()),
-            outcome: PublicOutputStreamOutcome::Ok,
+            outcome: PublicStreamOutcome::Finished,
             sequence: DecimalU64(sequence),
             version: 1,
         });
@@ -6473,6 +7222,7 @@ mod tests {
                 stable_stream_bindings: BTreeMap::new(),
                 pending_operation: None,
                 session_token: None,
+                accepted_invocation: None,
             },
             Arc::new(FailOnceObserver {
                 calls: AtomicUsize::new(0),
@@ -6521,6 +7271,7 @@ mod tests {
                 stable_stream_bindings: BTreeMap::new(),
                 pending_operation: None,
                 session_token: None,
+                accepted_invocation: None,
             },
             Arc::new(FailOnceObserver {
                 calls: AtomicUsize::new(0),
@@ -6531,14 +7282,67 @@ mod tests {
         let pending = start_request(uuid::Uuid::new_v4());
 
         assert!(matches!(
-            tracker.set_attachment_state(Some(pending.clone()), None),
+            tracker.set_attachment_state(Some(pending.clone()), None, None),
             Err(SessionTransportError::StatePersistence(_))
         ));
         assert_eq!(tracker.snapshot().pending_operation, None);
         tracker
-            .set_attachment_state(Some(pending.clone()), None)
+            .set_attachment_state(Some(pending.clone()), None, None)
             .unwrap();
         assert_eq!(tracker.snapshot().pending_operation, Some(pending));
+    }
+
+    #[test]
+    fn accepted_owner_and_uuid_persist_atomically_and_survive_resume() {
+        let tracker = DeliveryTracker::new(
+            empty_snapshot(start_request(uuid::Uuid::new_v4())),
+            Arc::new(FailOnceObserver {
+                calls: AtomicUsize::new(0),
+                fail_at: 0,
+            }),
+        )
+        .unwrap();
+        let accepted =
+            OwnedInvocationId::new(accepted_agent_id(), InvocationId(uuid::Uuid::from_u128(9)));
+        assert!(matches!(
+            tracker.set_attachment_state(None, Some("token".to_string()), Some(accepted.clone())),
+            Err(SessionTransportError::StatePersistence(_))
+        ));
+        assert!(tracker.snapshot().accepted_invocation.is_none());
+        assert!(tracker.snapshot().session_token.is_none());
+        assert!(tracker.snapshot().pending_operation.is_some());
+        tracker
+            .set_attachment_state(None, Some("token".to_string()), Some(accepted.clone()))
+            .unwrap();
+        let restored = DeliveryTracker::new(tracker.snapshot(), Arc::new(())).unwrap();
+        restored
+            .set_attachment_state(Some(start_request(uuid::Uuid::new_v4())), None, None)
+            .unwrap();
+        assert_eq!(
+            restored.snapshot().accepted_invocation,
+            Some(accepted.clone())
+        );
+        restored
+            .set_attachment_state(
+                None,
+                Some("rotated-token".to_string()),
+                Some(accepted.clone()),
+            )
+            .unwrap();
+        let before = restored.snapshot();
+        let different_owner = OwnedInvocationId::new(
+            golem_common::model::AgentId::from_parts(0, 5),
+            accepted.id(),
+        );
+        assert!(matches!(
+            restored.set_attachment_state(
+                None,
+                Some("wrong-token".to_string()),
+                Some(different_owner)
+            ),
+            Err(SessionTransportError::Protocol(_))
+        ));
+        assert_eq!(restored.snapshot(), before);
     }
 
     #[test]
@@ -6563,6 +7367,7 @@ mod tests {
                     golem_common::model::invocation_session_public::PublicInputHighWater {
                         sequence: DecimalU64(0),
                         terminal: false,
+                        outcome: None,
                     },
                 ),
                 provisional_ref: None,
@@ -6637,24 +7442,53 @@ mod tests {
 
     #[test]
     async fn affine_output_marks_failed_terminal_delivery() {
-        let tracker = DeliveryTracker::default();
-        let (tx, rx) = mpsc::channel::<AgentStreamOutput<u32>>(1);
-        tx.send(AgentStreamOutput::Error(
-            AgentStreamError::Producer("failed".to_string()),
-            Some(output_frame(&tracker, 5, "failed-terminal-cursor")),
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/stream-session-v1/json-messages.json"
         ))
-        .await
         .unwrap();
-        let mut stream = AgentStream::output(rx, |_| panic!("failed stream was cancelled"));
-
-        assert!(matches!(
-            stream.next().await,
-            Some(Err(AgentStreamError::Producer(message))) if message == "failed"
-        ));
-        assert_eq!(
-            tracker.delivered_cursor_tokens(),
-            vec!["failed-terminal-cursor"]
-        );
+        for vector in fixture["vectors"].as_array().unwrap() {
+            if vector["direction"] != "server" {
+                continue;
+            }
+            let message =
+                decode_server_text(vector["canonical"].as_str().unwrap().as_bytes()).unwrap();
+            let PublicServerMessage::StreamEnd {
+                direction: PublicStreamDirection::Output,
+                outcome,
+                ..
+            } = message
+            else {
+                continue;
+            };
+            if outcome == PublicStreamOutcome::Finished {
+                continue;
+            }
+            let tracker = DeliveryTracker::default();
+            let (tx, rx) = mpsc::channel::<AgentStreamOutput<u32>>(1);
+            let mut sink = TypedGeneratedOutputSink {
+                sender: tx,
+                item_type: SchemaType::u32(),
+                lane: StreamLane::Json,
+                decode: Arc::new(|_, _| unreachable!()),
+            };
+            sink.finish(
+                outcome.clone(),
+                Some(output_frame(&tracker, 5, "failed-terminal-cursor")),
+            )
+            .await
+            .unwrap();
+            let mut stream = AgentStream::output(rx, |_| panic!("failed stream was cancelled"));
+            assert!(
+                matches!(stream.next().await, Some(Err(AgentStreamError::Terminal(actual))) if *actual == outcome),
+                "{}",
+                vector["name"]
+            );
+            assert!(stream.next().await.is_none());
+            assert_eq!(
+                tracker.delivered_cursor_tokens(),
+                vec!["failed-terminal-cursor"]
+            );
+        }
     }
 
     #[test]
@@ -6662,7 +7496,9 @@ mod tests {
         let tracker = DeliveryTracker::default();
         let (tx, rx) = mpsc::channel::<AgentStreamOutput<u32>>(1);
         tx.send(AgentStreamOutput::Error(
-            AgentStreamError::Cancelled("consumer-drop".to_string()),
+            AgentStreamError::Terminal(Box::new(PublicStreamOutcome::ConsumerCancelled {
+                details: Some("consumer-drop".to_string()),
+            })),
             Some(output_frame(&tracker, 6, "cancelled-terminal-cursor")),
         ))
         .await
@@ -6672,7 +7508,7 @@ mod tests {
 
         assert!(matches!(
             stream.next().await,
-            Some(Err(AgentStreamError::Cancelled(reason))) if reason == "consumer-drop"
+            Some(Err(AgentStreamError::Terminal(outcome))) if matches!(*outcome, PublicStreamOutcome::ConsumerCancelled { details: Some(ref reason) } if reason == "consumer-drop")
         ));
         assert_eq!(
             tracker.delivered_cursor_tokens(),
@@ -6708,10 +7544,11 @@ mod tests {
         let mut first = tracker.delivery(&frame).unwrap().unwrap();
         first.mark().unwrap();
 
-        let older = ServerFrame::Message(PublicServerMessage::OutputStreamEnd {
+        let older = ServerFrame::Message(PublicServerMessage::StreamEnd {
+            direction: PublicStreamDirection::Output,
             channel: 3,
             cursor_token: Some("older".to_string()),
-            outcome: PublicOutputStreamOutcome::Ok,
+            outcome: PublicStreamOutcome::Finished,
             sequence: DecimalU64(10),
             version: 1,
         });
@@ -6818,8 +7655,8 @@ mod tests {
             commands_rx.try_recv(),
             Ok(GeneratedCommand::CancelOutput {
                 stream_token,
-                reason: PublicClientCancelReason::ConsumerDrop,
-            }) if stream_token == "same-stream"
+                reason: Some(reason),
+            }) if stream_token == "same-stream" && reason == "output consumer dropped"
         ));
     }
 
@@ -6846,10 +7683,11 @@ mod tests {
         )]);
         let (input_tx, mut input_rx) = mpsc::unbounded_channel();
         input_tx
-            .send(GeneratedInputEvent::Failed {
+            .send(GeneratedInputEvent::failed(
                 provisional_ref,
-                message: "source failed".to_string(),
-            })
+                &inputs[&provisional_ref],
+                "source failed".to_string(),
+            ))
             .unwrap();
         let mut pending_output_cancellations = HashMap::new();
         let mut cancelled_outputs = HashSet::new();
@@ -6863,16 +7701,19 @@ mod tests {
             &mut pending_output_cancellations,
             &mut cancelled_outputs,
             &mut failed_inputs,
-        );
+        )
+        .unwrap();
 
         assert_eq!(
             pending_output_cancellations.get("output-stream"),
-            Some(&PublicClientCancelReason::ConsumerDrop)
+            Some(&Some("output consumer dropped".to_string()))
         );
         assert!(cancelled_outputs.contains("output-stream"));
         assert_eq!(
-            failed_inputs.get(&provisional_ref),
-            Some(&"source failed".to_string())
+            failed_inputs
+                .get(&provisional_ref)
+                .map(|failure| failure.message.as_str()),
+            Some("source failed")
         );
         assert!(!generated_invocation_is_complete::<()>(
             &None,
@@ -6880,6 +7721,261 @@ mod tests {
             &pending_output_cancellations,
             &failed_inputs,
         ));
+    }
+
+    #[test]
+    async fn generated_call_fails_when_the_server_ends_an_input_with_a_failure() {
+        for (outcome, fails) in [
+            (
+                PublicStreamOutcome::Failed {
+                    error: PublicStreamError::Interrupted {
+                        message: "input item 2 does not satisfy the element schema".to_string(),
+                    },
+                },
+                true,
+            ),
+            (
+                PublicStreamOutcome::ConsumerCancelled {
+                    details: Some("consumer-drop".to_string()),
+                },
+                false,
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let attempt_id = uuid::Uuid::new_v4();
+            let provisional_ref = uuid::Uuid::new_v4();
+            let initial = start_request(attempt_id);
+            let server_initial = initial.clone();
+            let server = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket =
+                    accept_hdr_async(socket, |request: &Request, response: Response| {
+                        Ok(select_session_subprotocol(request, response))
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(receive_client_message(&mut socket).await, server_initial);
+                socket
+                    .send(Message::Text(
+                        encode_text(&PublicServerMessage::InvocationAccepted {
+                            attempt_id,
+                            agent_id: accepted_agent_id(),
+                            invocation_id: OwnedInvocationId::new(
+                                accepted_agent_id(),
+                                InvocationId(uuid::Uuid::from_u128(1)),
+                            ),
+                            idempotency_key: InvocationId(uuid::Uuid::from_u128(1)),
+                            mappings: vec![PublicStreamMapping {
+                                channel: 4,
+                                direction: PublicStreamDirection::Input,
+                                byte_role: None,
+                                input_high_water: Some(PublicInputHighWater {
+                                    sequence: DecimalU64(0),
+                                    terminal: false,
+                                    outcome: None,
+                                }),
+                                provisional_ref: Some(provisional_ref),
+                                stream_token: "input-stream".to_string(),
+                            }],
+                            session_token: "session-token".to_string(),
+                            version: 1,
+                        })
+                        .unwrap()
+                        .into(),
+                    ))
+                    .await
+                    .unwrap();
+                while let Some(frame) = socket.next().await {
+                    if matches!(frame.unwrap(), Message::Close(_)) {
+                        break;
+                    }
+                }
+            });
+
+            let mut session = InvocationSession::open(
+                Arc::new(StaticRequestProvider(format!("ws://{address}"))),
+                None,
+                ReconnectPolicy::Unlimited,
+                InvocationSessionStateSnapshot {
+                    delivered_output_cursors: BTreeMap::new(),
+                    stable_stream_bindings: BTreeMap::new(),
+                    pending_operation: Some(initial),
+                    session_token: None,
+                    accepted_invocation: None,
+                },
+                false,
+                Arc::new(()),
+            )
+            .await
+            .unwrap();
+            let buffer = InputReplayBuffer::new(GENERATED_INPUT_BYTES, GENERATED_INPUT_ITEMS);
+            session
+                .register_input(provisional_ref, None, buffer.clone())
+                .unwrap();
+            session.receive().await.unwrap();
+
+            let server_frame = ServerFrame::Message(PublicServerMessage::StreamEnd {
+                channel: 4,
+                direction: PublicStreamDirection::Input,
+                cursor_token: None,
+                outcome: outcome.clone(),
+                sequence: DecimalU64(2),
+                version: 1,
+            });
+            let frame = ReceivedFrame {
+                delivery: session.delivery_tracker().delivery(&server_frame).unwrap(),
+                frame: server_frame,
+                _admission: permit(),
+            };
+            let mut decode: Option<Box<GeneratedResultDecoder<()>>> = None;
+            let mut result_tx = None;
+            let mut inputs = HashMap::from([(provisional_ref, buffer)]);
+            let mut input_tasks = HashMap::new();
+            let result = handle_generated_frame(
+                frame,
+                &mut session,
+                None,
+                None,
+                &mut decode,
+                &mut result_tx,
+                &mut inputs,
+                &mut input_tasks,
+                &mut HashMap::new(),
+                &mut HashSet::new(),
+            )
+            .await;
+            if fails {
+                let Err(SessionTransportError::InputStreamFailed { sequence, error }) = &result
+                else {
+                    panic!("expected the failed input error, got {result:?}")
+                };
+                assert_eq!(*sequence, 2);
+                assert!(matches!(**error, PublicStreamError::Interrupted { .. }));
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("item 2: input item 2 does not satisfy the element schema")
+                );
+            } else {
+                assert!(!result.unwrap(), "a consumer cancellation failed the call");
+            }
+            session.close().await.unwrap();
+            server.await.unwrap();
+        }
+    }
+
+    #[test]
+    async fn accepted_input_mapping_carries_the_outcome_that_the_server_selected() {
+        for (outcome, fails) in [
+            (
+                PublicStreamOutcome::Failed {
+                    error: PublicStreamError::Interrupted {
+                        message: "input item 2 does not satisfy the element schema".to_string(),
+                    },
+                },
+                true,
+            ),
+            (
+                PublicStreamOutcome::ConsumerCancelled {
+                    details: Some("consumer-drop".to_string()),
+                },
+                false,
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let attempt_id = uuid::Uuid::new_v4();
+            let provisional_ref = uuid::Uuid::new_v4();
+            let initial = start_request(attempt_id);
+            let server_initial = initial.clone();
+            let server_outcome = outcome.clone();
+            let server = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket =
+                    accept_hdr_async(socket, |request: &Request, response: Response| {
+                        Ok(select_session_subprotocol(request, response))
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(receive_client_message(&mut socket).await, server_initial);
+                socket
+                    .send(Message::Text(
+                        encode_text(&PublicServerMessage::InvocationAccepted {
+                            attempt_id,
+                            agent_id: accepted_agent_id(),
+                            invocation_id: OwnedInvocationId::new(
+                                accepted_agent_id(),
+                                InvocationId(uuid::Uuid::from_u128(1)),
+                            ),
+                            idempotency_key: InvocationId(uuid::Uuid::from_u128(1)),
+                            mappings: vec![PublicStreamMapping {
+                                channel: 4,
+                                direction: PublicStreamDirection::Input,
+                                byte_role: None,
+                                input_high_water: Some(PublicInputHighWater {
+                                    sequence: DecimalU64(1),
+                                    terminal: true,
+                                    outcome: Some(server_outcome),
+                                }),
+                                provisional_ref: Some(provisional_ref),
+                                stream_token: "input-stream".to_string(),
+                            }],
+                            session_token: "session-token".to_string(),
+                            version: 1,
+                        })
+                        .unwrap()
+                        .into(),
+                    ))
+                    .await
+                    .unwrap();
+                while let Some(frame) = socket.next().await {
+                    if matches!(frame, Err(_) | Ok(Message::Close(_))) {
+                        break;
+                    }
+                }
+            });
+
+            let mut session = InvocationSession::open(
+                Arc::new(StaticRequestProvider(format!("ws://{address}"))),
+                None,
+                ReconnectPolicy::Unlimited,
+                InvocationSessionStateSnapshot {
+                    delivered_output_cursors: BTreeMap::new(),
+                    stable_stream_bindings: BTreeMap::new(),
+                    pending_operation: Some(initial),
+                    session_token: None,
+                    accepted_invocation: None,
+                },
+                false,
+                Arc::new(()),
+            )
+            .await
+            .unwrap();
+            let buffer = InputReplayBuffer::new(GENERATED_INPUT_BYTES, GENERATED_INPUT_ITEMS);
+            session
+                .register_input(provisional_ref, None, buffer.clone())
+                .unwrap();
+            let result = session.receive().await;
+            if fails {
+                let Err(SessionTransportError::InputStreamFailed { sequence, error }) = &result
+                else {
+                    panic!(
+                        "expected the failed input error, got {:?}",
+                        result.as_ref().err()
+                    )
+                };
+                assert_eq!(*sequence, 1);
+                assert!(matches!(**error, PublicStreamError::Interrupted { .. }));
+            } else {
+                result.unwrap();
+            }
+            assert!(buffer.is_terminal(), "the server-ended input stays open");
+            assert!(buffer.is_empty());
+            session.close().await.ok();
+            server.await.unwrap();
+        }
     }
 
     #[test]
@@ -6901,7 +7997,12 @@ mod tests {
                 .send(Message::Text(
                     encode_text(&PublicServerMessage::InvocationAccepted {
                         attempt_id,
-                        idempotency_key: "invocation-key".to_string(),
+                        agent_id: accepted_agent_id(),
+                        invocation_id: OwnedInvocationId::new(
+                            accepted_agent_id(),
+                            InvocationId(uuid::Uuid::from_u128(1)),
+                        ),
+                        idempotency_key: InvocationId(uuid::Uuid::from_u128(1)),
                         mappings: vec![PublicStreamMapping {
                             channel: 3,
                             direction: PublicStreamDirection::Output,
@@ -6934,6 +8035,7 @@ mod tests {
                 stable_stream_bindings: BTreeMap::new(),
                 pending_operation: Some(initial),
                 session_token: None,
+                accepted_invocation: None,
             },
             false,
             Arc::new(()),
@@ -6995,7 +8097,7 @@ mod tests {
         );
         assert_eq!(
             pending_output_cancellations.get("output-stream"),
-            Some(&PublicClientCancelReason::ConsumerDrop)
+            Some(&Some("output consumer dropped".to_string()))
         );
         assert!(cancelled_outputs.contains("output-stream"));
 
@@ -7008,11 +8110,197 @@ mod tests {
         );
         assert_eq!(
             pending_output_cancellations.get("output-stream"),
-            Some(&PublicClientCancelReason::ConsumerDrop)
+            Some(&Some("output consumer dropped".to_string()))
         );
 
         session.close().await.unwrap();
         server.await.unwrap();
+    }
+
+    #[test]
+    #[test_r::timeout("10s")]
+    async fn generated_input_failures_share_the_retained_prefix_budget() {
+        for (message, rejected) in [
+            ("source failed".to_string(), false),
+            ("\0".repeat(80), true),
+            ("x".repeat(1025), true),
+        ] {
+            for packed in [false, true] {
+                let item_type = if packed {
+                    SchemaType::u8()
+                } else {
+                    SchemaType::u32()
+                };
+                let graph = SchemaGraph::anonymous(SchemaType::stream(Some(item_type.clone())));
+                let context = GeneratedEncodeContext::new(graph.clone());
+                let stream = AgentStream::input(futures_util::stream::iter([
+                    Ok(7_u8),
+                    Err(message.clone()),
+                ]));
+                let value = context
+                    .register_input(stream, item_type, move |byte, _| {
+                        Ok(if packed {
+                            SchemaValue::U8(byte)
+                        } else {
+                            SchemaValue::U32(byte.into())
+                        })
+                    })
+                    .unwrap();
+                context.encode_value(&graph.root, &value).unwrap();
+                let pending = context.take_pending().pop().unwrap();
+                let buffer = InputReplayBuffer::new(1024, 4);
+                buffer.push(
+                    buffer
+                        .admit(
+                            ReplayableInput::Value {
+                                sequence: 0,
+                                value: serde_json::json!("retained prefix"),
+                            },
+                            600,
+                        )
+                        .await
+                        .unwrap(),
+                );
+                let (events, mut events_rx) = mpsc::unbounded_channel();
+                pending
+                    .source
+                    .spawn(pending.provisional_ref, buffer.clone(), context, events);
+                if !packed || !rejected {
+                    let GeneratedInputEvent::Input { input, .. } = events_rx.recv().await.unwrap()
+                    else {
+                        panic!("expected the source prefix");
+                    };
+                    buffer.push(input);
+                }
+                let GeneratedInputEvent::Failed { failure, .. } = events_rx.recv().await.unwrap()
+                else {
+                    panic!("expected the source failure");
+                };
+                match failure {
+                    Ok(failure) => {
+                        assert!(!rejected, "oversized diagnostic was retained");
+                        assert_eq!(
+                            failure.message,
+                            format!("stream producer failed: {message}")
+                        );
+                        // The queued diagnostic must own credit even before the driver sees it.
+                        assert!(
+                            tokio::time::timeout(
+                                Duration::from_millis(20),
+                                buffer.admit(ReplayableInput::End { sequence: 1 }, 400,)
+                            )
+                            .await
+                            .is_err()
+                        );
+                        drop(failure);
+                    }
+                    Err(error) => {
+                        assert!(rejected);
+                        assert!(matches!(error, SessionTransportError::Protocol(message)
+                            if message == "unacknowledged input limit exceeded"));
+                    }
+                }
+                // Dropping/rejecting the diagnostic releases its credit; prefix credit remains.
+                assert!(
+                    tokio::time::timeout(
+                        Duration::from_secs(1),
+                        buffer.admit(ReplayableInput::End { sequence: 1 }, 400,)
+                    )
+                    .await
+                    .unwrap()
+                    .is_ok()
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[test_r::timeout("10s")]
+    async fn packed_failure_preserves_prefix_across_item_backpressure() {
+        let graph = SchemaGraph::anonymous(SchemaType::stream(Some(SchemaType::u8())));
+        let context = GeneratedEncodeContext::new(graph.clone());
+        let source = futures_util::stream::iter(
+            std::iter::repeat_n(Ok(7_u8), MAX_PACKED_U8_SIZE + 1)
+                .chain(std::iter::once(Err("original source failure".to_string()))),
+        );
+        let value = context
+            .register_input(AgentStream::input(source), SchemaType::u8(), |byte, _| {
+                Ok(SchemaValue::U8(byte))
+            })
+            .unwrap();
+        context.encode_value(&graph.root, &value).unwrap();
+        let pending = context.take_pending().pop().unwrap();
+        let buffer = InputReplayBuffer::new(MAX_PACKED_U8_SIZE + 1024, 1);
+        let (events, mut events_rx) = mpsc::unbounded_channel();
+        let task = pending
+            .source
+            .spawn(pending.provisional_ref, buffer.clone(), context, events);
+        let GeneratedInputEvent::Input { input, .. } = events_rx.recv().await.unwrap() else {
+            panic!("expected first full packed batch");
+        };
+        buffer.push(input);
+        buffer.mark_sent(0).unwrap();
+        let early = tokio::time::timeout(Duration::from_millis(20), events_rx.recv()).await;
+        if let Ok(Some(GeneratedInputEvent::Failed { failure, .. })) = early {
+            panic!(
+                "discarded final packed byte before ACK: {}",
+                match failure {
+                    Ok(failure) => failure.message,
+                    Err(error) => error.to_string(),
+                }
+            );
+        }
+        assert!(early.is_err(), "source must wait for the first batch ACK");
+        buffer
+            .acknowledge(MAX_PACKED_U8_SIZE as u64, false)
+            .unwrap();
+        let GeneratedInputEvent::Input { input, .. } = events_rx.recv().await.unwrap() else {
+            panic!("expected final packed byte after ACK");
+        };
+        assert!(matches!(&input.request, ReplayableInput::Binary(message)
+            if message.payload == vec![7]));
+        let GeneratedInputEvent::Failed { failure, .. } = events_rx.recv().await.unwrap() else {
+            panic!("expected original source failure after final byte");
+        };
+        assert_eq!(
+            failure.unwrap().message,
+            "stream producer failed: original source failure"
+        );
+        task.abort();
+    }
+
+    #[test]
+    #[test_r::timeout("10s")]
+    async fn packed_prefix_budget_rejection_is_not_a_stream_failure() {
+        let graph = SchemaGraph::anonymous(SchemaType::stream(Some(SchemaType::u8())));
+        let context = GeneratedEncodeContext::new(graph.clone());
+        let source = futures_util::stream::iter(
+            std::iter::repeat_n(Ok(7_u8), 900)
+                .chain(std::iter::once(Err("original source failure".to_string()))),
+        );
+        let value = context
+            .register_input(AgentStream::input(source), SchemaType::u8(), |byte, _| {
+                Ok(SchemaValue::U8(byte))
+            })
+            .unwrap();
+        context.encode_value(&graph.root, &value).unwrap();
+        let pending = context.take_pending().pop().unwrap();
+        let buffer = InputReplayBuffer::new(1024, 4);
+        let reference = pending.provisional_ref;
+        let (events, mut events_rx) = mpsc::unbounded_channel();
+        let task = pending
+            .source
+            .spawn(reference, buffer.clone(), context, events);
+        let event = events_rx.recv().await.unwrap();
+        let inputs = HashMap::from([(reference, buffer)]);
+        let mut failed = HashMap::new();
+        let result = admit_generated_input_event(event, &inputs, &mut failed);
+        assert!(
+            result.is_err(),
+            "size limit was downgraded to a recoverable stream terminal after discarding 900 bytes: {:?}",
+            failed.get(&reference).map(|failure| &failure.message)
+        );
+        task.abort();
     }
 
     #[test]
@@ -7085,7 +8373,12 @@ mod tests {
                 .send(Message::Text(
                     encode_text(&PublicServerMessage::InvocationAccepted {
                         attempt_id,
-                        idempotency_key: "invocation-key".to_string(),
+                        agent_id: accepted_agent_id(),
+                        invocation_id: OwnedInvocationId::new(
+                            accepted_agent_id(),
+                            InvocationId(uuid::Uuid::from_u128(1)),
+                        ),
+                        idempotency_key: InvocationId(uuid::Uuid::from_u128(1)),
                         mappings: Vec::new(),
                         session_token: "session-token".to_string(),
                         version: 1,
@@ -7106,6 +8399,7 @@ mod tests {
                 stable_stream_bindings: BTreeMap::new(),
                 pending_operation: Some(expected),
                 session_token: None,
+                accepted_invocation: None,
             },
             false,
             Arc::new(()),
@@ -7182,6 +8476,7 @@ mod tests {
                                     code: PublicErrorCode::InvalidAttachmentState,
                                     message: "old attachment remains".to_string(),
                                     retryable: second_rejection.unwrap_or(false),
+                                    stderr: None,
                                     version: 1,
                                 })
                                 .unwrap()
@@ -7206,7 +8501,12 @@ mod tests {
                             .send(Message::Text(
                                 encode_text(&PublicServerMessage::InvocationAccepted {
                                     attempt_id,
-                                    idempotency_key: "invocation-key".to_string(),
+                                    agent_id: accepted_agent_id(),
+                                    invocation_id: OwnedInvocationId::new(
+                                        accepted_agent_id(),
+                                        InvocationId(uuid::Uuid::from_u128(1)),
+                                    ),
+                                    idempotency_key: InvocationId(uuid::Uuid::from_u128(1)),
                                     mappings: vec![PublicStreamMapping {
                                         channel,
                                         direction: PublicStreamDirection::Output,
@@ -7262,6 +8562,7 @@ mod tests {
                     stable_stream_bindings: BTreeMap::new(),
                     pending_operation: Some(initial),
                     session_token: None,
+                    accepted_invocation: None,
                 },
                 false,
                 Arc::new(()),
@@ -7319,7 +8620,12 @@ mod tests {
                 .send(Message::Text(
                     encode_text(&PublicServerMessage::InvocationAccepted {
                         attempt_id,
-                        idempotency_key: "invocation-key".to_string(),
+                        agent_id: accepted_agent_id(),
+                        invocation_id: OwnedInvocationId::new(
+                            accepted_agent_id(),
+                            InvocationId(uuid::Uuid::from_u128(1)),
+                        ),
+                        idempotency_key: InvocationId(uuid::Uuid::from_u128(1)),
                         mappings: Vec::new(),
                         session_token: "session-token".to_string(),
                         version: 1,
@@ -7355,7 +8661,12 @@ mod tests {
                 .send(Message::Text(
                     encode_text(&PublicServerMessage::InvocationAccepted {
                         attempt_id,
-                        idempotency_key: "invocation-key".to_string(),
+                        agent_id: accepted_agent_id(),
+                        invocation_id: OwnedInvocationId::new(
+                            accepted_agent_id(),
+                            InvocationId(uuid::Uuid::from_u128(1)),
+                        ),
+                        idempotency_key: InvocationId(uuid::Uuid::from_u128(1)),
                         mappings: Vec::new(),
                         session_token: "session-token-2".to_string(),
                         version: 1,
@@ -7376,6 +8687,7 @@ mod tests {
                 stable_stream_bindings: BTreeMap::new(),
                 pending_operation: Some(initial),
                 session_token: None,
+                accepted_invocation: None,
             },
             false,
             Arc::new(()),
@@ -7387,9 +8699,11 @@ mod tests {
         let sender = session.sender();
         let error = loop {
             match sender
-                .send_message(&PublicClientMessage::StreamCancel {
+                .send_message(&PublicClientMessage::StreamEnd {
                     channel: 1,
-                    reason: golem_common::model::invocation_session_public::PublicClientCancelReason::Cancelled,
+                    direction: PublicStreamDirection::Output,
+                    sequence: DecimalU64(0),
+                    outcome: PublicStreamOutcome::ConsumerCancelled { details: None },
                     version: 1,
                 })
                 .await
@@ -7439,7 +8753,12 @@ mod tests {
                 .send(Message::Text(
                     encode_text(&PublicServerMessage::InvocationAccepted {
                         attempt_id,
-                        idempotency_key: "invocation-key".to_string(),
+                        agent_id: accepted_agent_id(),
+                        invocation_id: OwnedInvocationId::new(
+                            accepted_agent_id(),
+                            InvocationId(uuid::Uuid::from_u128(1)),
+                        ),
+                        idempotency_key: InvocationId(uuid::Uuid::from_u128(1)),
                         mappings: vec![PublicStreamMapping {
                             channel: 3,
                             direction: PublicStreamDirection::Output,
@@ -7483,7 +8802,12 @@ mod tests {
                 .send(Message::Text(
                     encode_text(&PublicServerMessage::InvocationAccepted {
                         attempt_id,
-                        idempotency_key: "invocation-key".to_string(),
+                        agent_id: accepted_agent_id(),
+                        invocation_id: OwnedInvocationId::new(
+                            accepted_agent_id(),
+                            InvocationId(uuid::Uuid::from_u128(1)),
+                        ),
+                        idempotency_key: InvocationId(uuid::Uuid::from_u128(1)),
                         mappings: vec![PublicStreamMapping {
                             channel: 9,
                             direction: PublicStreamDirection::Output,
@@ -7502,9 +8826,10 @@ mod tests {
                 .unwrap();
             assert!(matches!(
                 receive_client_message(&mut socket).await,
-                PublicClientMessage::StreamCancel {
+                PublicClientMessage::StreamEnd {
                     channel: 9,
-                    reason: PublicClientCancelReason::ConsumerDrop,
+                    direction: PublicStreamDirection::Output,
+                    outcome: PublicStreamOutcome::ConsumerCancelled { .. },
                     ..
                 }
             ));
@@ -7519,6 +8844,7 @@ mod tests {
                 stable_stream_bindings: BTreeMap::new(),
                 pending_operation: Some(initial),
                 session_token: None,
+                accepted_invocation: None,
             },
             false,
             Arc::new(()),
@@ -7532,7 +8858,7 @@ mod tests {
 
         let mut pending = HashMap::from([(
             "output-stream".to_string(),
-            PublicClientCancelReason::ConsumerDrop,
+            Some("output consumer dropped".to_string()),
         )]);
         cancel_pending_outputs(&mut session, &mut pending)
             .await
@@ -7546,6 +8872,126 @@ mod tests {
             .await
             .unwrap();
         assert!(pending.is_empty());
+        server.await.unwrap();
+    }
+
+    #[test]
+    #[test_r::timeout("10s")]
+    async fn generated_input_failure_waits_for_item_ack_without_blocking_the_driver() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let provisional_ref = uuid::Uuid::new_v4();
+        let server = tokio::spawn(async move {
+            let mut socket = accept_session(&listener).await;
+            let start = receive_client_message(&mut socket).await;
+            send_server(
+                &mut socket,
+                accepted(
+                    operation_attempt_id(&start).unwrap(),
+                    vec![PublicStreamMapping {
+                        channel: 4,
+                        direction: PublicStreamDirection::Input,
+                        byte_role: None,
+                        input_high_water: Some(PublicInputHighWater {
+                            sequence: DecimalU64(0),
+                            terminal: false,
+                            outcome: None,
+                        }),
+                        provisional_ref: Some(provisional_ref),
+                        stream_token: "input".to_string(),
+                    }],
+                ),
+            )
+            .await;
+            assert!(matches!(
+                receive_client_message(&mut socket).await,
+                PublicClientMessage::InputStreamItem {
+                    channel: 4,
+                    sequence: DecimalU64(0),
+                    ..
+                }
+            ));
+            for terminal in [false, true] {
+                if terminal {
+                    assert!(matches!(receive_client_message(&mut socket).await,
+                        PublicClientMessage::StreamEnd {
+                            channel: 4, sequence: DecimalU64(1),
+                            outcome: PublicStreamOutcome::Failed {
+                                error: PublicStreamError::Interrupted { message }
+                            }, ..
+                        } if message == "source failed"));
+                }
+                send_server(
+                    &mut socket,
+                    PublicServerMessage::InputStreamAck {
+                        channel: 4,
+                        highest_contiguous_sequence: DecimalU64(1),
+                        mappings: Vec::new(),
+                        terminal,
+                        version: 1,
+                    },
+                )
+                .await;
+            }
+        });
+        let mut session = open_within(
+            address,
+            ReconnectPolicy::Unlimited,
+            start_request(uuid::Uuid::new_v4()),
+        )
+        .await
+        .unwrap();
+        let buffer = InputReplayBuffer::new(1024, 1);
+        session
+            .register_input(provisional_ref, None, buffer.clone())
+            .unwrap();
+        session.receive().await.unwrap();
+        buffer.push(
+            buffer
+                .admit(
+                    ReplayableInput::Value {
+                        sequence: 0,
+                        value: serde_json::json!(7),
+                    },
+                    600,
+                )
+                .await
+                .unwrap(),
+        );
+        let mut failed = HashMap::from([(
+            provisional_ref,
+            buffer.admit_failure("source failed".to_string()).unwrap(),
+        )]);
+        let inputs = HashMap::from([(provisional_ref, buffer.clone())]);
+        cancel_failed_inputs(&mut session, &inputs, &mut failed)
+            .await
+            .unwrap();
+        assert!(!failed.is_empty());
+        session.receive().await.unwrap();
+        cancel_failed_inputs(&mut session, &inputs, &mut failed)
+            .await
+            .unwrap();
+        assert!(failed.is_empty());
+        // Byte credit transfers to replay and stays there until the terminal ACK.
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(20),
+                buffer.admit(ReplayableInput::End { sequence: 1 }, 1024)
+            )
+            .await
+            .is_err()
+        );
+        session.receive().await.unwrap();
+        assert!(buffer.is_empty());
+        assert!(
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                buffer.admit(ReplayableInput::End { sequence: 1 }, 1024)
+            )
+            .await
+            .unwrap()
+            .is_ok()
+        );
         server.await.unwrap();
     }
 
@@ -7570,7 +9016,12 @@ mod tests {
                 .send(Message::Text(
                     encode_text(&PublicServerMessage::InvocationAccepted {
                         attempt_id,
-                        idempotency_key: "invocation-key".to_string(),
+                        agent_id: accepted_agent_id(),
+                        invocation_id: OwnedInvocationId::new(
+                            accepted_agent_id(),
+                            InvocationId(uuid::Uuid::from_u128(1)),
+                        ),
+                        idempotency_key: InvocationId(uuid::Uuid::from_u128(1)),
                         mappings: vec![PublicStreamMapping {
                             channel: 4,
                             direction: PublicStreamDirection::Input,
@@ -7578,6 +9029,7 @@ mod tests {
                             input_high_water: Some(PublicInputHighWater {
                                 sequence: DecimalU64(0),
                                 terminal: false,
+                                outcome: None,
                             }),
                             provisional_ref: Some(provisional_ref),
                             stream_token: "input-stream".to_string(),
@@ -7617,7 +9069,12 @@ mod tests {
                 .send(Message::Text(
                     encode_text(&PublicServerMessage::InvocationAccepted {
                         attempt_id,
-                        idempotency_key: "invocation-key".to_string(),
+                        agent_id: accepted_agent_id(),
+                        invocation_id: OwnedInvocationId::new(
+                            accepted_agent_id(),
+                            InvocationId(uuid::Uuid::from_u128(1)),
+                        ),
+                        idempotency_key: InvocationId(uuid::Uuid::from_u128(1)),
                         mappings: vec![PublicStreamMapping {
                             channel: 10,
                             direction: PublicStreamDirection::Input,
@@ -7625,6 +9082,7 @@ mod tests {
                             input_high_water: Some(PublicInputHighWater {
                                 sequence: DecimalU64(0),
                                 terminal: false,
+                                outcome: None,
                             }),
                             provisional_ref: Some(provisional_ref),
                             stream_token: "input-stream".to_string(),
@@ -7639,9 +9097,13 @@ mod tests {
                 .unwrap();
             assert!(matches!(
                 receive_client_message(&mut socket).await,
-                PublicClientMessage::StreamCancel {
+                PublicClientMessage::StreamEnd {
                     channel: 10,
-                    reason: PublicClientCancelReason::SourceUnavailable,
+                    direction: PublicStreamDirection::Input,
+                    sequence: DecimalU64(0),
+                    outcome: PublicStreamOutcome::Failed {
+                        error: PublicStreamError::Interrupted { .. }
+                    },
                     ..
                 }
             ));
@@ -7656,6 +9118,7 @@ mod tests {
                 stable_stream_bindings: BTreeMap::new(),
                 pending_operation: Some(initial),
                 session_token: None,
+                accepted_invocation: None,
             },
             false,
             Arc::new(()),
@@ -7672,18 +9135,25 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(20)).await;
 
         let inputs = HashMap::from([(provisional_ref, buffer)]);
-        let mut failed = HashMap::from([(provisional_ref, "source failed".to_string())]);
+        let mut failed = HashMap::from([(
+            provisional_ref,
+            inputs[&provisional_ref]
+                .admit_failure("source failed".to_string())
+                .unwrap(),
+        )]);
         cancel_failed_inputs(&mut session, &inputs, &mut failed)
             .await
             .unwrap();
-        assert!(failed.contains_key(&provisional_ref));
+        assert!(failed.is_empty());
+        assert!(matches!(
+            inputs[&provisional_ref].next_unsent(),
+            Some((_, ReplayableInput::Failed { sequence: 0, .. }, _))
+        ));
         assert!(matches!(
             session.receive().await.unwrap().frame(),
             ServerFrame::Message(PublicServerMessage::InvocationAccepted { .. })
         ));
-        cancel_failed_inputs(&mut session, &inputs, &mut failed)
-            .await
-            .unwrap();
+        flush_generated_inputs(&mut session, &inputs).await.unwrap();
         assert!(failed.is_empty());
         server.await.unwrap();
     }
@@ -7710,6 +9180,7 @@ mod tests {
                         code: PublicErrorCode::ValidationError,
                         message: "rejected".to_string(),
                         retryable: false,
+                        stderr: None,
                         version: 1,
                     })
                     .unwrap()
@@ -7729,6 +9200,7 @@ mod tests {
                 stable_stream_bindings: BTreeMap::new(),
                 pending_operation: Some(initial),
                 session_token: None,
+                accepted_invocation: None,
             },
             false,
             Arc::new(()),
@@ -7765,7 +9237,12 @@ mod tests {
                 .send(Message::Text(
                     encode_text(&PublicServerMessage::InvocationAccepted {
                         attempt_id,
-                        idempotency_key: "invocation-key".to_string(),
+                        agent_id: accepted_agent_id(),
+                        invocation_id: OwnedInvocationId::new(
+                            accepted_agent_id(),
+                            InvocationId(uuid::Uuid::from_u128(1)),
+                        ),
+                        idempotency_key: InvocationId(uuid::Uuid::from_u128(1)),
                         mappings: Vec::new(),
                         session_token: "session-token".to_string(),
                         version: 1,
@@ -7782,6 +9259,7 @@ mod tests {
                         code: PublicErrorCode::InputConflict,
                         message: "input conflict".to_string(),
                         retryable: false,
+                        stderr: None,
                         version: 1,
                     })
                     .unwrap()
@@ -7801,6 +9279,7 @@ mod tests {
                 stable_stream_bindings: BTreeMap::new(),
                 pending_operation: Some(initial),
                 session_token: None,
+                accepted_invocation: None,
             },
             false,
             Arc::new(()),
@@ -7839,7 +9318,12 @@ mod tests {
                 .send(Message::Text(
                     encode_text(&PublicServerMessage::InvocationAccepted {
                         attempt_id,
-                        idempotency_key: "invocation-key".to_string(),
+                        agent_id: accepted_agent_id(),
+                        invocation_id: OwnedInvocationId::new(
+                            accepted_agent_id(),
+                            InvocationId(uuid::Uuid::from_u128(1)),
+                        ),
+                        idempotency_key: InvocationId(uuid::Uuid::from_u128(1)),
                         mappings: Vec::new(),
                         session_token: "session-token".to_string(),
                         version: 1,
@@ -7884,7 +9368,12 @@ mod tests {
                 .send(Message::Text(
                     encode_text(&PublicServerMessage::InvocationAccepted {
                         attempt_id: resume_attempt_id,
-                        idempotency_key: "invocation-key".to_string(),
+                        agent_id: accepted_agent_id(),
+                        invocation_id: OwnedInvocationId::new(
+                            accepted_agent_id(),
+                            InvocationId(uuid::Uuid::from_u128(1)),
+                        ),
+                        idempotency_key: InvocationId(uuid::Uuid::from_u128(1)),
                         mappings: Vec::new(),
                         session_token: "session-token-2".to_string(),
                         version: 1,
@@ -7905,6 +9394,7 @@ mod tests {
                 stable_stream_bindings: BTreeMap::new(),
                 pending_operation: Some(initial),
                 session_token: None,
+                accepted_invocation: None,
             },
             true,
             Arc::new(()),
@@ -7955,7 +9445,12 @@ mod tests {
             for message in [
                 PublicServerMessage::InvocationAccepted {
                     attempt_id,
-                    idempotency_key: "invocation-key".to_string(),
+                    agent_id: accepted_agent_id(),
+                    invocation_id: OwnedInvocationId::new(
+                        accepted_agent_id(),
+                        InvocationId(uuid::Uuid::from_u128(1)),
+                    ),
+                    idempotency_key: InvocationId(uuid::Uuid::from_u128(1)),
                     mappings: Vec::new(),
                     session_token: "session-token".to_string(),
                     version: 1,
@@ -7986,6 +9481,7 @@ mod tests {
                 stable_stream_bindings: BTreeMap::new(),
                 pending_operation: Some(initial),
                 session_token: None,
+                accepted_invocation: None,
             },
             true,
             Arc::new(()),
@@ -8031,7 +9527,12 @@ mod tests {
                 .send(Message::Text(
                     encode_text(&PublicServerMessage::InvocationAccepted {
                         attempt_id,
-                        idempotency_key: "invocation-key".to_string(),
+                        agent_id: accepted_agent_id(),
+                        invocation_id: OwnedInvocationId::new(
+                            accepted_agent_id(),
+                            InvocationId(uuid::Uuid::from_u128(1)),
+                        ),
+                        idempotency_key: InvocationId(uuid::Uuid::from_u128(1)),
                         mappings: vec![PublicStreamMapping {
                             channel: 9,
                             direction: PublicStreamDirection::Input,
@@ -8039,6 +9540,7 @@ mod tests {
                             input_high_water: Some(PublicInputHighWater {
                                 sequence: DecimalU64(3),
                                 terminal: false,
+                                outcome: None,
                             }),
                             provisional_ref: None,
                             stream_token: "replacement-input".to_string(),
@@ -8062,6 +9564,7 @@ mod tests {
                 stable_stream_bindings: BTreeMap::new(),
                 pending_operation: Some(initial),
                 session_token: None,
+                accepted_invocation: None,
             },
             false,
             Arc::new(()),
@@ -8101,7 +9604,12 @@ mod tests {
                 .send(Message::Text(
                     encode_text(&PublicServerMessage::InvocationAccepted {
                         attempt_id,
-                        idempotency_key: "invocation-key".to_string(),
+                        agent_id: accepted_agent_id(),
+                        invocation_id: OwnedInvocationId::new(
+                            accepted_agent_id(),
+                            InvocationId(uuid::Uuid::from_u128(1)),
+                        ),
+                        idempotency_key: InvocationId(uuid::Uuid::from_u128(1)),
                         mappings: vec![PublicStreamMapping {
                             channel: 9,
                             direction: PublicStreamDirection::Input,
@@ -8109,6 +9617,7 @@ mod tests {
                             input_high_water: Some(PublicInputHighWater {
                                 sequence: DecimalU64(3),
                                 terminal: false,
+                                outcome: None,
                             }),
                             provisional_ref: None,
                             stream_token: "stable-input".to_string(),
@@ -8133,6 +9642,7 @@ mod tests {
                 stable_stream_bindings: BTreeMap::new(),
                 pending_operation: Some(initial),
                 session_token: None,
+                accepted_invocation: None,
             },
             false,
             Arc::new(()),
@@ -8222,6 +9732,7 @@ mod tests {
             stable_stream_bindings: BTreeMap::new(),
             pending_operation: Some(pending),
             session_token: None,
+            accepted_invocation: None,
         }
     }
 
@@ -8286,7 +9797,12 @@ mod tests {
     fn accepted(attempt_id: uuid::Uuid, mappings: Vec<PublicStreamMapping>) -> PublicServerMessage {
         PublicServerMessage::InvocationAccepted {
             attempt_id,
-            idempotency_key: "invocation-key".to_string(),
+            agent_id: accepted_agent_id(),
+            invocation_id: OwnedInvocationId::new(
+                accepted_agent_id(),
+                InvocationId(uuid::Uuid::from_u128(1)),
+            ),
+            idempotency_key: InvocationId(uuid::Uuid::from_u128(1)),
             mappings,
             session_token: "session-token".to_string(),
             version: 1,
@@ -8299,6 +9815,7 @@ mod tests {
             code: PublicErrorCode::RoutingMiss,
             message: "moving".to_string(),
             retryable: true,
+            stderr: None,
             version: 1,
         }
     }
@@ -8495,9 +10012,9 @@ mod tests {
             attempt_id,
             config,
             idempotency_key,
-            method_parameters: serde_json::json!({"kind":"record","value":{"fields":[
-                {"kind":"stream","value":{"provisionalRef":provisional_ref}}
-            ]}}),
+            method_parameters: JsonMethodInput::capture(format!(
+                r#"{{"kind":"record","value":{{"fields":[{{"kind":"stream","value":{{"provisionalRef":"{provisional_ref}"}}}},{{"kind":"f64","value":1e400}}]}}}}"#
+            ).as_bytes()).unwrap(),
             selector,
             version,
         };
@@ -8521,10 +10038,16 @@ mod tests {
             };
             assert_ne!(*retry_attempt, attempt_id);
             assert_eq!(idempotency_key, "invocation-key");
-            let retry_ref: uuid::Uuid = serde_json::from_value(
-                method_parameters["value"]["fields"][0]["value"]["provisionalRef"].clone(),
-            )
-            .unwrap();
+            assert!(method_parameters.as_str().contains(r#""value":1e400"#));
+            let parameters: BTreeMap<String, &serde_json::value::RawValue> =
+                serde_json::from_str(method_parameters.as_str()).unwrap();
+            let value: BTreeMap<String, &serde_json::value::RawValue> =
+                serde_json::from_str(parameters["value"].get()).unwrap();
+            let fields: Vec<&serde_json::value::RawValue> =
+                serde_json::from_str(value["fields"].get()).unwrap();
+            let reference: serde_json::Value = serde_json::from_str(fields[0].get()).unwrap();
+            let retry_ref: uuid::Uuid =
+                serde_json::from_value(reference["value"]["provisionalRef"].clone()).unwrap();
             assert_ne!(retry_ref, provisional_ref);
             send_server(
                 &mut socket,
@@ -8537,6 +10060,7 @@ mod tests {
                         input_high_water: Some(PublicInputHighWater {
                             sequence: DecimalU64(0),
                             terminal: false,
+                            outcome: None,
                         }),
                         provisional_ref: Some(retry_ref),
                         stream_token: "input".to_string(),
@@ -8732,12 +10256,38 @@ mod tests {
     async fn a_retryable_rejection_after_acceptance_resumes() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let initial = start_request(uuid::Uuid::new_v4());
+        let initial = tool_start_request(uuid::Uuid::new_v4());
+        let public_id = OwnedInvocationId::new(
+            golem_common::model::InvocationOwner::Tool("native".try_into().unwrap()),
+            InvocationId(uuid::Uuid::from_u128(1)),
+        );
+        let server_id = public_id.clone();
         let server = tokio::spawn(async move {
+            let acceptance = |attempt_id| {
+                let mut message = accepted(attempt_id, Vec::new());
+                let PublicServerMessage::InvocationAccepted { invocation_id, .. } = &mut message
+                else {
+                    unreachable!()
+                };
+                *invocation_id = server_id.clone();
+                message
+            };
             let mut socket = accept_session(&listener).await;
             let start = receive_client_message(&mut socket).await;
             let attempt_id = operation_attempt_id(&start).unwrap();
-            send_server(&mut socket, accepted(attempt_id, Vec::new())).await;
+            send_server(&mut socket, acceptance(attempt_id)).await;
+            send_server(
+                &mut socket,
+                PublicServerMessage::InvocationReady {
+                    attempt_id,
+                    agent_id: accepted_agent_id(),
+                    idempotency_key: server_id.id(),
+                    mappings: Vec::new(),
+                    session_token: "ready-token".into(),
+                    version: 1,
+                },
+            )
+            .await;
             send_server(&mut socket, retryable_rejection(attempt_id)).await;
             socket.close(None).await.unwrap();
 
@@ -8752,7 +10302,7 @@ mod tests {
             ));
             send_server(
                 &mut socket,
-                accepted(operation_attempt_id(&resume).unwrap(), Vec::new()),
+                acceptance(operation_attempt_id(&resume).unwrap()),
             )
             .await;
             socket.close(None).await.unwrap();
@@ -8767,8 +10317,20 @@ mod tests {
         session.receive().await.unwrap();
         assert!(matches!(
             session.receive().await.unwrap().frame(),
+            ServerFrame::Message(PublicServerMessage::InvocationReady { .. })
+        ));
+        assert_eq!(
+            session.delivery_tracker().snapshot().accepted_invocation,
+            Some(public_id.clone())
+        );
+        assert!(matches!(
+            session.receive().await.unwrap().frame(),
             ServerFrame::Message(PublicServerMessage::InvocationAccepted { .. })
         ));
+        assert_eq!(
+            session.delivery_tracker().snapshot().accepted_invocation,
+            Some(public_id)
+        );
         server.await.unwrap();
     }
 

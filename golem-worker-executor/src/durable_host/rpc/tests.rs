@@ -12,28 +12,28 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::durable_host::durability::ClassifiedHostError;
-use crate::durable_host::durability::HostFailureKind;
 use crate::durable_host::durable_session::StreamSession;
 use crate::durable_host::durable_stream::SessionError;
 use crate::services::oplog::CommitLevel;
 use crate::services::rpc::Rpc;
 use crate::services::rpc::RpcDemand;
+use crate::worker::target::ResolvedTarget;
 use golem_common::model::AgentId;
 use golem_common::model::IdempotencyKey;
+use golem_common::model::InvocationRequestKey;
 use golem_common::model::OwnedAgentId;
 use golem_common::model::account::AccountId;
 use golem_common::model::agent::AgentConfigEntryDto;
-use golem_common::model::agent::AgentTarget;
 use golem_common::model::agent::InvocationFreshnessDisposition;
-use golem_common::model::agent::ParsedAgentId;
+use golem_common::model::agent::ParsedAgentKey;
+use golem_common::model::caller::Caller;
 use golem_common::model::card::ScopeCard;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::invocation_context::InvocationContextStack;
 use golem_common::model::invocation_context::SpanId;
 use golem_common::model::oplog::DurableFunctionType;
 use golem_common::model::oplog::HostPayloadPair;
-use golem_common::model::oplog::host_functions::GolemRpcWasmRpcNew;
+use golem_common::model::oplog::host_functions::GolemRpcWasmRpcUpsert;
 use golem_common::schema::schema_value::SchemaValue;
 use golem_schema::schema::wit::PermissionCardHandleDropper;
 use golem_schema::schema::wit::PermissionCardHandleRep;
@@ -44,7 +44,6 @@ use std::sync::Arc;
 use std::time::Duration;
 use wasmtime::component::Resource;
 
-use super::schedule::validate_cancellation_token_owner;
 use super::*;
 use crate::services::rpc::RpcError as ServiceRpcError;
 use async_trait::async_trait;
@@ -107,7 +106,7 @@ async fn an_unreadable_oplog_while_cancelling_unbound_inputs_traps_for_recovery(
     let producer = DurableStreamStore::load_with_commit(
         oplog.clone(),
         identity.environment_id,
-        identity.agent_id.clone(),
+        identity.agent_id,
         identity.fingerprint,
         None,
         commit,
@@ -142,7 +141,7 @@ async fn an_unreadable_oplog_while_cancelling_unbound_inputs_traps_for_recovery(
     let streams = StreamSession::open(
         producer.clone(),
         oplog.clone(),
-        StreamRegistrationInvocation::Local(identity.invocation.idempotency_key.clone()),
+        StreamRegistrationInvocation::Local(identity.invocation.idempotency_key),
         vec![binding],
     )
     .await
@@ -235,8 +234,9 @@ fn logical_ephemeral_rpc_connection_creation_is_local_durability() {
                 is_live: false,
                 snapshotting_mode: false,
                 max_in_function_retry_delay: Duration::ZERO,
+                durable_wait: false,
             },
-            GolemRpcWasmRpcNew::FQFN,
+            GolemRpcWasmRpcUpsert::FQFN,
         );
         assert!(retry.can_reexecute_on_incomplete_replay());
     }
@@ -288,18 +288,15 @@ impl RpcDemand for FixedDemand {
     }
 }
 
-struct FingerprintMismatchRpc {
+struct ActivatingRpc {
     live_fingerprint: AgentFingerprint,
+    create_called: AtomicBool,
     invoke_called: AtomicBool,
+    dispatched_fingerprint: Mutex<Option<AgentFingerprint>>,
 }
 
-struct ActivationFailureRpc {
-    invoke_called: AtomicBool,
-}
-
-struct RecordingEnvRpc {
+struct RecordingScopeCardRpc {
     fingerprint: AgentFingerprint,
-    activation_env: Mutex<Option<Vec<(String, String)>>>,
     dispatched_scope_card: Mutex<Option<ScopeCard>>,
 }
 
@@ -326,28 +323,50 @@ impl PermissionCardHandleDropper for TableCapabilityDropper {
 }
 
 #[async_trait]
-impl Rpc for FingerprintMismatchRpc {
-    async fn cancel_scheduled_invocation(
+#[golem_async_trait::region_simple]
+impl Rpc for ActivatingRpc {
+    async fn invocation_handle(
         &self,
-        _target: &OwnedAgentId,
-        _key: IdempotencyKey,
-        _receipt: golem_common::model::ScheduleId,
-        _owner: &AgentId,
+        _invocation_id: &golem_common::model::OwnedInvocationId,
+        _caller: &golem_common::model::caller::Caller,
+        _operation: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation,
         _auth: &AuthCtx,
-    ) -> Result<bool, ServiceRpcError> {
-        Err(ServiceRpcError::ProtocolError {
-            details: "schedule cancellation is not supported by this test RPC".to_string(),
-        })
+    ) -> Result<
+        golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleSuccess,
+        WorkerExecutorError,
+    > {
+        unreachable!("test only exercises invoke-and-await dispatch")
+    }
+
+    async fn create_and_initialize(
+        &self,
+        _target: ResolvedTarget,
+        _exclusive: bool,
+        _self_created_by: AccountId,
+        _self_agent_id: &AgentId,
+        _self_env: &[(String, String)],
+        _self_stack: InvocationContextStack,
+        _caller: &Caller,
+        _config: Vec<AgentConfigEntryDto>,
+        _auth_ctx: &AuthCtx,
+        _idempotency_key: IdempotencyKey,
+    ) -> Result<Box<dyn RpcDemand>, WorkerExecutorError> {
+        self.create_called.store(true, Ordering::SeqCst);
+        Ok(Box::new(FixedDemand {
+            fingerprint: self.live_fingerprint,
+        }))
     }
 
     async fn schedule_invocation(
         &self,
         _owned_agent_id: &OwnedAgentId,
         _expected_fingerprint: AgentFingerprint,
+        _request_key: InvocationRequestKey,
         _invocation: golem_common::model::AgentInvocation,
-        _scheduled_at: chrono::DateTime<chrono::Utc>,
+        _scheduled_at: jiff::Timestamp,
+        _self_agent_id: &golem_common::model::AgentId,
         _auth_ctx: &AuthCtx,
-    ) -> Result<golem_common::model::ScheduleId, ServiceRpcError> {
+    ) -> Result<(), ServiceRpcError> {
         Err(ServiceRpcError::ProtocolError {
             details: "scheduling is not supported by this test RPC".to_string(),
         })
@@ -355,18 +374,20 @@ impl Rpc for FingerprintMismatchRpc {
 
     async fn create_demand(
         &self,
-        _target: AgentTarget,
-        _environment_id: EnvironmentId,
+        _target: ResolvedTarget,
         _method_name: &str,
+        _invocation: Option<golem_api_grpc::proto::golem::worker::InvocationStart>,
         _self_created_by: AccountId,
         _self_agent_id: &AgentId,
         _self_env: &[(String, String)],
         _self_stack: InvocationContextStack,
+        _caller: &Caller,
         _config: Vec<AgentConfigEntryDto>,
         _auth_ctx: &AuthCtx,
         _idempotency_key: Option<IdempotencyKey>,
         _freshness_disposition: golem_common::model::agent::InvocationFreshnessDisposition,
     ) -> Result<Box<dyn RpcDemand>, ServiceRpcError> {
+        self.create_called.store(true, Ordering::SeqCst);
         Ok(Box::new(FixedDemand {
             fingerprint: self.live_fingerprint,
         }))
@@ -374,36 +395,39 @@ impl Rpc for FingerprintMismatchRpc {
 
     async fn invoke_and_await(
         &self,
-        _target: AgentTarget,
-        _environment_id: EnvironmentId,
+        _target: ResolvedTarget,
         _idempotency_key: Option<IdempotencyKey>,
         _freshness_disposition: golem_common::model::agent::InvocationFreshnessDisposition,
+        expected_callee_fingerprint: Option<golem_common::model::AgentFingerprint>,
         _method_name: String,
         _method_parameters: SchemaValue,
         _self_created_by: AccountId,
         _self_agent_id: &AgentId,
         _self_env: &[(String, String)],
         _self_stack: InvocationContextStack,
+        _caller: &Caller,
         _config: Vec<AgentConfigEntryDto>,
         _auth_ctx: &AuthCtx,
         _scope_card: Option<ScopeCard>,
     ) -> Result<SchemaValue, ServiceRpcError> {
+        *self.dispatched_fingerprint.lock().unwrap() = expected_callee_fingerprint;
         self.invoke_called.store(true, Ordering::SeqCst);
         Ok(SchemaValue::Tuple { elements: vec![] })
     }
 
     async fn invoke(
         &self,
-        _target: AgentTarget,
-        _environment_id: EnvironmentId,
+        _target: ResolvedTarget,
         _idempotency_key: Option<IdempotencyKey>,
         _freshness_disposition: golem_common::model::agent::InvocationFreshnessDisposition,
+        _expected_callee_fingerprint: Option<golem_common::model::AgentFingerprint>,
         _method_name: String,
         _method_parameters: SchemaValue,
         _self_created_by: AccountId,
         _self_agent_id: &AgentId,
         _self_env: &[(String, String)],
         _self_stack: InvocationContextStack,
+        _caller: &Caller,
         _config: Vec<AgentConfigEntryDto>,
         _auth_ctx: &AuthCtx,
     ) -> Result<(), ServiceRpcError> {
@@ -412,114 +436,49 @@ impl Rpc for FingerprintMismatchRpc {
 }
 
 #[async_trait]
-impl Rpc for ActivationFailureRpc {
-    async fn cancel_scheduled_invocation(
+#[golem_async_trait::region_simple]
+impl Rpc for RecordingScopeCardRpc {
+    async fn invocation_handle(
         &self,
-        _target: &OwnedAgentId,
-        _key: IdempotencyKey,
-        _receipt: golem_common::model::ScheduleId,
-        _owner: &AgentId,
+        _invocation_id: &golem_common::model::OwnedInvocationId,
+        _caller: &golem_common::model::caller::Caller,
+        _operation: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation,
         _auth: &AuthCtx,
-    ) -> Result<bool, ServiceRpcError> {
-        Err(ServiceRpcError::ProtocolError {
-            details: "schedule cancellation is not supported by this test RPC".to_string(),
-        })
-    }
-
-    async fn schedule_invocation(
-        &self,
-        _owned_agent_id: &OwnedAgentId,
-        _expected_fingerprint: AgentFingerprint,
-        _invocation: golem_common::model::AgentInvocation,
-        _scheduled_at: chrono::DateTime<chrono::Utc>,
-        _auth_ctx: &AuthCtx,
-    ) -> Result<golem_common::model::ScheduleId, ServiceRpcError> {
-        Err(ServiceRpcError::ProtocolError {
-            details: "scheduling is not supported by this test RPC".to_string(),
-        })
-    }
-
-    async fn create_demand(
-        &self,
-        _target: AgentTarget,
-        _environment_id: EnvironmentId,
-        _method_name: &str,
-        _self_created_by: AccountId,
-        _self_agent_id: &AgentId,
-        _self_env: &[(String, String)],
-        _self_stack: InvocationContextStack,
-        _config: Vec<AgentConfigEntryDto>,
-        _auth_ctx: &AuthCtx,
-        _idempotency_key: Option<IdempotencyKey>,
-        _freshness_disposition: golem_common::model::agent::InvocationFreshnessDisposition,
-    ) -> Result<Box<dyn RpcDemand>, ServiceRpcError> {
-        Err(ServiceRpcError::Denied {
-            details: "activation denied".to_string(),
-        })
-    }
-
-    async fn invoke_and_await(
-        &self,
-        _target: AgentTarget,
-        _environment_id: EnvironmentId,
-        _idempotency_key: Option<IdempotencyKey>,
-        _freshness_disposition: golem_common::model::agent::InvocationFreshnessDisposition,
-        _method_name: String,
-        _method_parameters: SchemaValue,
-        _self_created_by: AccountId,
-        _self_agent_id: &AgentId,
-        _self_env: &[(String, String)],
-        _self_stack: InvocationContextStack,
-        _config: Vec<AgentConfigEntryDto>,
-        _auth_ctx: &AuthCtx,
-        _scope_card: Option<ScopeCard>,
-    ) -> Result<SchemaValue, ServiceRpcError> {
-        self.invoke_called.store(true, Ordering::SeqCst);
-        Ok(SchemaValue::Tuple { elements: vec![] })
-    }
-
-    async fn invoke(
-        &self,
-        _target: AgentTarget,
-        _environment_id: EnvironmentId,
-        _idempotency_key: Option<IdempotencyKey>,
-        _freshness_disposition: golem_common::model::agent::InvocationFreshnessDisposition,
-        _method_name: String,
-        _method_parameters: SchemaValue,
-        _self_created_by: AccountId,
-        _self_agent_id: &AgentId,
-        _self_env: &[(String, String)],
-        _self_stack: InvocationContextStack,
-        _config: Vec<AgentConfigEntryDto>,
-        _auth_ctx: &AuthCtx,
-    ) -> Result<(), ServiceRpcError> {
+    ) -> Result<
+        golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleSuccess,
+        WorkerExecutorError,
+    > {
         unreachable!("test only exercises invoke-and-await dispatch")
     }
-}
 
-#[async_trait]
-impl Rpc for RecordingEnvRpc {
-    async fn cancel_scheduled_invocation(
+    async fn create_and_initialize(
         &self,
-        _target: &OwnedAgentId,
-        _key: IdempotencyKey,
-        _receipt: golem_common::model::ScheduleId,
-        _owner: &AgentId,
-        _auth: &AuthCtx,
-    ) -> Result<bool, ServiceRpcError> {
-        Err(ServiceRpcError::ProtocolError {
-            details: "schedule cancellation is not supported by this test RPC".to_string(),
-        })
+        _target: ResolvedTarget,
+        _exclusive: bool,
+        _self_created_by: AccountId,
+        _self_agent_id: &AgentId,
+        _self_env: &[(String, String)],
+        _self_stack: InvocationContextStack,
+        _caller: &Caller,
+        _config: Vec<AgentConfigEntryDto>,
+        _auth_ctx: &AuthCtx,
+        _idempotency_key: IdempotencyKey,
+    ) -> Result<Box<dyn RpcDemand>, WorkerExecutorError> {
+        Ok(Box::new(FixedDemand {
+            fingerprint: self.fingerprint,
+        }))
     }
 
     async fn schedule_invocation(
         &self,
         _owned_agent_id: &OwnedAgentId,
         _expected_fingerprint: AgentFingerprint,
+        _request_key: InvocationRequestKey,
         _invocation: golem_common::model::AgentInvocation,
-        _scheduled_at: chrono::DateTime<chrono::Utc>,
+        _scheduled_at: jiff::Timestamp,
+        _self_agent_id: &golem_common::model::AgentId,
         _auth_ctx: &AuthCtx,
-    ) -> Result<golem_common::model::ScheduleId, ServiceRpcError> {
+    ) -> Result<(), ServiceRpcError> {
         Err(ServiceRpcError::ProtocolError {
             details: "scheduling is not supported by this test RPC".to_string(),
         })
@@ -527,19 +486,19 @@ impl Rpc for RecordingEnvRpc {
 
     async fn create_demand(
         &self,
-        _target: AgentTarget,
-        _environment_id: EnvironmentId,
+        _target: ResolvedTarget,
         _method_name: &str,
+        _invocation: Option<golem_api_grpc::proto::golem::worker::InvocationStart>,
         _self_created_by: AccountId,
         _self_agent_id: &AgentId,
-        self_env: &[(String, String)],
+        _self_env: &[(String, String)],
         _self_stack: InvocationContextStack,
+        _caller: &Caller,
         _config: Vec<AgentConfigEntryDto>,
         _auth_ctx: &AuthCtx,
         _idempotency_key: Option<IdempotencyKey>,
         _freshness_disposition: golem_common::model::agent::InvocationFreshnessDisposition,
     ) -> Result<Box<dyn RpcDemand>, ServiceRpcError> {
-        *self.activation_env.lock().unwrap() = Some(self_env.to_vec());
         Ok(Box::new(FixedDemand {
             fingerprint: self.fingerprint,
         }))
@@ -547,16 +506,17 @@ impl Rpc for RecordingEnvRpc {
 
     async fn invoke_and_await(
         &self,
-        _target: AgentTarget,
-        _environment_id: EnvironmentId,
+        _target: ResolvedTarget,
         _idempotency_key: Option<IdempotencyKey>,
         _freshness_disposition: golem_common::model::agent::InvocationFreshnessDisposition,
+        _expected_callee_fingerprint: Option<golem_common::model::AgentFingerprint>,
         _method_name: String,
         _method_parameters: SchemaValue,
         _self_created_by: AccountId,
         _self_agent_id: &AgentId,
         _self_env: &[(String, String)],
         _self_stack: InvocationContextStack,
+        _caller: &Caller,
         _config: Vec<AgentConfigEntryDto>,
         _auth_ctx: &AuthCtx,
         scope_card: Option<ScopeCard>,
@@ -567,16 +527,17 @@ impl Rpc for RecordingEnvRpc {
 
     async fn invoke(
         &self,
-        _target: AgentTarget,
-        _environment_id: EnvironmentId,
+        _target: ResolvedTarget,
         _idempotency_key: Option<IdempotencyKey>,
         _freshness_disposition: golem_common::model::agent::InvocationFreshnessDisposition,
+        _expected_callee_fingerprint: Option<golem_common::model::AgentFingerprint>,
         _method_name: String,
         _method_parameters: SchemaValue,
         _self_created_by: AccountId,
         _self_agent_id: &AgentId,
         _self_env: &[(String, String)],
         _self_stack: InvocationContextStack,
+        _caller: &Caller,
         _config: Vec<AgentConfigEntryDto>,
         _auth_ctx: &AuthCtx,
     ) -> Result<(), ServiceRpcError> {
@@ -584,252 +545,56 @@ impl Rpc for RecordingEnvRpc {
     }
 }
 
-fn agent_id(name: &str) -> AgentId {
-    AgentId {
-        component_id: ComponentId(Uuid::from_u128(1)),
-        agent_id: name.to_string(),
-    }
-}
-
-fn cancellation_token(owner: OwnedAgentId, recipient: OwnedAgentId) -> CancellationTokenEntry {
-    CancellationTokenEntry {
-        schedule_id: vec![],
-        metadata: invocation_metadata(
-            &recipient,
-            &IdempotencyKey::new("scheduled-invocation".to_string()),
-        ),
-        owner,
-        recipient,
-    }
+fn agent_id(h: u128) -> AgentId {
+    AgentId::from_parts(7, h)
 }
 
 #[test]
-fn scheduled_invocation_owner_can_cancel_its_token() {
-    let owner = OwnedAgentId::new(EnvironmentId::new(), &agent_id("owner"));
-    let recipient = OwnedAgentId::new(EnvironmentId::new(), &agent_id("recipient"));
-    let token = cancellation_token(owner.clone(), recipient);
-
-    assert_eq!(validate_cancellation_token_owner(&token, &owner), Ok(()));
-}
-
-#[test]
-fn scheduled_invocation_non_owner_cannot_cancel_token() {
-    let owner = OwnedAgentId::new(EnvironmentId::new(), &agent_id("owner"));
-    let recipient = OwnedAgentId::new(EnvironmentId::new(), &agent_id("recipient"));
-    let non_owner = OwnedAgentId::new(EnvironmentId::new(), &agent_id("non-owner"));
-    let token = cancellation_token(owner, recipient);
-
-    assert!(matches!(
-        validate_cancellation_token_owner(&token, &non_owner),
-        Err(WorkerExecutorError::PermissionDenied { .. })
-    ));
-}
-
-#[test]
-async fn deferred_activation_fingerprint_mismatch_is_a_host_failure_not_rpc_result() {
+async fn replay_pending_activation_makes_no_create_request() {
     let persisted_fingerprint = AgentFingerprint(Uuid::from_u128(10));
-    let live_fingerprint = AgentFingerprint(Uuid::from_u128(11));
-    let rpc = Arc::new(FingerprintMismatchRpc {
-        live_fingerprint,
-        invoke_called: AtomicBool::new(false),
-    });
-
-    let result = spawn_rpc_task_with_retry::<crate::workerctx::default::Context>(
-        None,
-        rpc.clone(),
-        OwnedAgentId::new(EnvironmentId::new(), &agent_id("target")),
-        IdempotencyKey::new("deferred-activation-mismatch".to_string()),
-        "run".to_string(),
-        SchemaValue::Tuple { elements: vec![] },
-        AccountId::new(),
-        agent_id("caller"),
-        vec![],
-        vec![],
-        InvocationContextStack::fresh(),
-        None,
-        AuthCtx::system(),
-        Some(RpcTargetActivation {
-            target_fingerprint: Some(persisted_fingerprint),
-            env: vec![],
-            config: vec![],
-        }),
-        InvocationFreshnessDisposition::MayExist,
-        None,
-    )
-    .await;
-
-    assert!(
-        !rpc.invoke_called.load(Ordering::SeqCst),
-        "fingerprint mismatch must stop before dispatching the RPC method"
-    );
-    assert!(
-        result.is_err(),
-        "fingerprint mismatch is a replay/activation violation and must be an outer host failure, not a completed RPC result: {result:?}"
-    );
-}
-
-#[test]
-async fn first_authorized_call_activates_a_new_durable_target_without_a_prior_fingerprint() {
-    let rpc = Arc::new(FingerprintMismatchRpc {
+    let rpc = Arc::new(ActivatingRpc {
         live_fingerprint: AgentFingerprint(Uuid::from_u128(11)),
+        create_called: AtomicBool::new(false),
         invoke_called: AtomicBool::new(false),
+        dispatched_fingerprint: Mutex::new(None),
     });
 
     let result = spawn_rpc_task_with_retry::<crate::workerctx::default::Context>(
         None,
         rpc.clone(),
-        OwnedAgentId::new(EnvironmentId::new(), &agent_id("target")),
-        IdempotencyKey::new("first-authorized-activation".to_string()),
+        ResolvedTarget::existing(OwnedAgentId::new(EnvironmentId::new(), &agent_id(4))),
+        IdempotencyKey::new("replay-pending-activation".to_string()),
         "run".to_string(),
         SchemaValue::Tuple { elements: vec![] },
         AccountId::new(),
-        agent_id("caller"),
+        agent_id(5),
+        crate::test_callers::agent_caller(agent_id(5)),
         vec![],
         vec![],
         InvocationContextStack::fresh(),
         None,
         AuthCtx::system(),
         Some(RpcTargetActivation {
-            target_fingerprint: None,
+            target_fingerprint: persisted_fingerprint,
             env: vec![],
             config: vec![],
         }),
+        None,
         InvocationFreshnessDisposition::MayExist,
         None,
     )
     .await;
 
     result.unwrap().unwrap();
+    assert!(
+        !rpc.create_called.load(Ordering::SeqCst),
+        "a recorded activation must not create its target again"
+    );
     assert!(rpc.invoke_called.load(Ordering::SeqCst));
-}
-
-#[test]
-async fn deferred_activation_create_demand_failure_is_a_host_failure_not_rpc_result() {
-    let rpc = Arc::new(ActivationFailureRpc {
-        invoke_called: AtomicBool::new(false),
-    });
-
-    let result = spawn_rpc_task_with_retry::<crate::workerctx::default::Context>(
-        None,
-        rpc.clone(),
-        OwnedAgentId::new(EnvironmentId::new(), &agent_id("target")),
-        IdempotencyKey::new("deferred-activation-failure".to_string()),
-        "run".to_string(),
-        SchemaValue::Tuple { elements: vec![] },
-        AccountId::new(),
-        agent_id("caller"),
-        vec![],
-        vec![],
-        InvocationContextStack::fresh(),
-        None,
-        AuthCtx::system(),
-        Some(RpcTargetActivation {
-            target_fingerprint: Some(AgentFingerprint(Uuid::from_u128(10))),
-            env: vec![],
-            config: vec![],
-        }),
-        InvocationFreshnessDisposition::MayExist,
-        None,
-    )
-    .await;
-
-    assert!(
-        !rpc.invoke_called.load(Ordering::SeqCst),
-        "activation failure must stop before dispatching the RPC method"
-    );
-    assert!(
-        result.is_err(),
-        "activation failure happened before the RPC method call and must be an outer host failure, not a completed RPC result: {result:?}"
-    );
-}
-
-#[test]
-async fn deferred_activation_fingerprint_mismatch_is_permanent_host_failure() {
-    let persisted_fingerprint = AgentFingerprint(Uuid::from_u128(10));
-    let live_fingerprint = AgentFingerprint(Uuid::from_u128(11));
-    let rpc = Arc::new(FingerprintMismatchRpc {
-        live_fingerprint,
-        invoke_called: AtomicBool::new(false),
-    });
-
-    let result = spawn_rpc_task_with_retry::<crate::workerctx::default::Context>(
-        None,
-        rpc.clone(),
-        OwnedAgentId::new(EnvironmentId::new(), &agent_id("target")),
-        IdempotencyKey::new("deferred-activation-mismatch-classification".to_string()),
-        "run".to_string(),
-        SchemaValue::Tuple { elements: vec![] },
-        AccountId::new(),
-        agent_id("caller"),
-        vec![],
-        vec![],
-        InvocationContextStack::fresh(),
-        None,
-        AuthCtx::system(),
-        Some(RpcTargetActivation {
-            target_fingerprint: Some(persisted_fingerprint),
-            env: vec![],
-            config: vec![],
-        }),
-        InvocationFreshnessDisposition::MayExist,
-        None,
-    )
-    .await;
-
-    assert!(
-        !rpc.invoke_called.load(Ordering::SeqCst),
-        "fingerprint mismatch must stop before dispatching the RPC method"
-    );
-    let err = result.expect_err("fingerprint mismatch must be an outer host failure");
-    let classified = err.downcast_ref::<ClassifiedHostError>().expect(
-        "fingerprint mismatch must be classified so future get does not retry it as transient",
-    );
-    assert_eq!(classified.kind, HostFailureKind::Permanent);
-}
-
-#[test]
-async fn deferred_replay_activation_uses_new_env_not_async_invocation_env() {
-    let persisted_fingerprint = AgentFingerprint(Uuid::from_u128(10));
-    let env_from_wasm_rpc_new = vec![("SOURCE".to_string(), "wasm-rpc-new".to_string())];
-    let env_from_async_invocation = vec![("SOURCE".to_string(), "async-invoke".to_string())];
-    let rpc = Arc::new(RecordingEnvRpc {
-        fingerprint: persisted_fingerprint,
-        activation_env: Mutex::new(None),
-        dispatched_scope_card: Mutex::new(None),
-    });
-    let replay_pending = WasmRpcTargetActivation::ReplayPending {
-        target_fingerprint: persisted_fingerprint,
-        env: env_from_wasm_rpc_new.clone(),
-        config: vec![],
-    };
-
-    let result = spawn_rpc_task_with_retry::<crate::workerctx::default::Context>(
-        None,
-        rpc.clone(),
-        OwnedAgentId::new(EnvironmentId::new(), &agent_id("target")),
-        IdempotencyKey::new("deferred-activation-env".to_string()),
-        "run".to_string(),
-        SchemaValue::Tuple { elements: vec![] },
-        AccountId::new(),
-        agent_id("caller"),
-        env_from_async_invocation,
-        vec![],
-        InvocationContextStack::fresh(),
-        None,
-        AuthCtx::system(),
-        replay_pending.deferred_activation(),
-        InvocationFreshnessDisposition::MayExist,
-        None,
-    )
-    .await;
-
-    result
-        .expect("activation should succeed")
-        .expect("RPC invocation should succeed");
     assert_eq!(
-        *rpc.activation_env.lock().unwrap(),
-        Some(env_from_wasm_rpc_new),
-        "deferred replay activation must use the environment captured by wasm-rpc::new, not the later async invocation environment"
+        *rpc.dispatched_fingerprint.lock().unwrap(),
+        Some(persisted_fingerprint),
+        "the call must be pinned to the recorded incarnation"
     );
 }
 
@@ -844,26 +609,27 @@ async fn await_dispatch_forwards_the_resolved_scope_card_to_the_rpc_layer() {
         upper_negative: vec![],
         expires_at: None,
     };
-    let rpc = Arc::new(RecordingEnvRpc {
+    let rpc = Arc::new(RecordingScopeCardRpc {
         fingerprint: AgentFingerprint(Uuid::from_u128(30)),
-        activation_env: Mutex::new(None),
         dispatched_scope_card: Mutex::new(None),
     });
 
     let result = spawn_rpc_task_with_retry::<crate::workerctx::default::Context>(
         None,
         rpc.clone(),
-        OwnedAgentId::new(EnvironmentId::new(), &agent_id("target")),
+        ResolvedTarget::existing(OwnedAgentId::new(EnvironmentId::new(), &agent_id(4))),
         IdempotencyKey::new("scope-card-dispatch".to_string()),
         "run".to_string(),
         SchemaValue::Tuple { elements: vec![] },
         AccountId::new(),
-        agent_id("caller"),
+        agent_id(5),
+        crate::test_callers::agent_caller(agent_id(5)),
         vec![],
         vec![],
         InvocationContextStack::fresh(),
         None,
         AuthCtx::system(),
+        None,
         None,
         InvocationFreshnessDisposition::MayExist,
         Some(scope_card.clone()),
@@ -874,85 +640,6 @@ async fn await_dispatch_forwards_the_resolved_scope_card_to_the_rpc_layer() {
         .expect("dispatch should not fail at the host layer")
         .expect("RPC invocation should succeed");
     assert_eq!(*rpc.dispatched_scope_card.lock().unwrap(), Some(scope_card));
-}
-
-#[test]
-fn non_await_variants_reject_any_scope_card_argument() {
-    let scope_card = Some(Resource::<PermissionCardHandleRep>::new_borrow(1));
-
-    for operation in [
-        "invoke",
-        "schedule-invocation",
-        "schedule-cancelable-invocation",
-    ] {
-        let mut dropper = TableCapabilityDropper {
-            table: ResourceTable::new(),
-        };
-        let input = || core_wire::SchemaValueTree {
-            value_nodes: vec![core_wire::SchemaValueNode::BoolValue(false)],
-            root: 0,
-        };
-        assert!(
-            reject_non_await_scope_card(&scope_card, input(), operation, &mut dropper).is_err()
-        );
-        assert!(reject_non_await_scope_card(&None, input(), operation, &mut dropper).is_ok());
-    }
-}
-
-#[test]
-fn rejected_scope_card_call_consumes_owned_capabilities_from_rpc_input() {
-    let mut dropper = TableCapabilityDropper {
-        table: ResourceTable::new(),
-    };
-    let input_quota = dropper
-        .table
-        .push(QuotaTokenHandleRep::new(()))
-        .expect("input quota token should be inserted");
-    let input_secret = dropper
-        .table
-        .push(SecretHandleRep::new(()))
-        .expect("input secret should be inserted");
-    let input_card = dropper
-        .table
-        .push(PermissionCardHandleRep::new(()))
-        .expect("input card should be inserted");
-    let input_quota_rep = input_quota.rep();
-    let input_secret_rep = input_secret.rep();
-    let input_card_rep = input_card.rep();
-    let input = core_wire::SchemaValueTree {
-        value_nodes: vec![
-            core_wire::SchemaValueNode::QuotaTokenHandle(input_quota),
-            core_wire::SchemaValueNode::SecretValue(input_secret),
-            core_wire::SchemaValueNode::PermissionCardHandle(input_card),
-            core_wire::SchemaValueNode::TupleValue(vec![0, 1, 2]),
-        ],
-        root: 3,
-    };
-    let scope_card = Some(Resource::<PermissionCardHandleRep>::new_borrow(1));
-
-    assert!(reject_non_await_scope_card(&scope_card, input, "invoke", &mut dropper).is_err());
-    assert!(
-        dropper
-            .table
-            .get(&Resource::<QuotaTokenHandleRep>::new_borrow(
-                input_quota_rep
-            ))
-            .is_err()
-    );
-    assert!(
-        dropper
-            .table
-            .get(&Resource::<SecretHandleRep>::new_borrow(input_secret_rep))
-            .is_err()
-    );
-    assert!(
-        dropper
-            .table
-            .get(&Resource::<PermissionCardHandleRep>::new_borrow(
-                input_card_rep
-            ))
-            .is_err()
-    );
 }
 
 #[test]
@@ -1011,39 +698,116 @@ fn rejected_rpc_creation_drains_every_config_handle() {
 fn ephemeral_invocation_target_is_derived_from_the_host_call_key() {
     let environment_id = EnvironmentId::new();
     let component_id = ComponentId(Uuid::from_u128(1));
-    let logical_agent_id = ParsedAgentId::try_new(
+    let type_id = golem_common::model::type_id::TypeId::try_from(7u32).unwrap();
+    let constructor = ParsedAgentKey::try_new(
         golem_common::model::agent::AgentTypeName("ephemeral-target".to_string()),
         data_value!("constructor"),
-        None,
     )
     .unwrap();
-    let logical_agent = AgentId::from_agent_id(component_id, &logical_agent_id).unwrap();
-    let logical_owned_agent = OwnedAgentId::new(environment_id, &logical_agent);
+    let ephemeral = EphemeralRpcTarget {
+        type_id,
+        component_id,
+        constructor,
+    };
+    let logical_owned_agent = OwnedAgentId::new(environment_id, &agent_id(6));
     let first_key = IdempotencyKey::new("first-call".to_string());
 
     let first =
-        invocation_target_agent_id(&logical_owned_agent, Some(&logical_agent_id), &first_key)
+        invocation_target_agent_id(&logical_owned_agent, Some(&ephemeral), &first_key, "run")
             .unwrap();
     let first_retry = invocation_target_agent_id(
         &logical_owned_agent,
-        Some(&logical_agent_id),
+        Some(&ephemeral),
         &IdempotencyKey::new("first-call".to_string()),
+        "run",
     )
     .unwrap();
     let second = invocation_target_agent_id(
         &logical_owned_agent,
-        Some(&logical_agent_id),
+        Some(&ephemeral),
         &IdempotencyKey::new("second-call".to_string()),
+        "run",
     )
     .unwrap();
 
     assert_eq!(first, first_retry);
     assert_ne!(first, second);
     assert_eq!(first.environment_id, environment_id);
-    assert_eq!(first.component_id(), component_id);
-    let metadata = invocation_metadata(&first, &first_key);
-    assert_eq!(metadata.agent_id, first.agent_id.agent_id);
-    assert_eq!(metadata.idempotency_key, first_key.value);
+    assert_eq!(first.agent_id().type_id(), Some(type_id));
+    assert_eq!(
+        first.agent_id(),
+        AgentId::ephemeral_invocation(
+            environment_id,
+            type_id,
+            &InvocationRequestKey::Internal(first_key.clone()).owner_key("run"),
+        )
+    );
+    assert_ne!(
+        first,
+        invocation_target_agent_id(&logical_owned_agent, Some(&ephemeral), &first_key, "other")
+            .unwrap()
+    );
+    let invocation_id = InvocationRequestKey::Internal(first_key.clone()).finalize(
+        first.agent_id(),
+        AgentFingerprint(Uuid::from_u128(42)),
+        "run",
+    );
+    let metadata = invocation_metadata(&invocation_id).unwrap();
+    assert_eq!(AgentId::from(metadata.agent_id), first.agent_id());
+    let golem_schema::schema::wit::wire::InvocationOwner::Agent(owner) =
+        metadata.invocation_id.owner
+    else {
+        panic!("RPC invocation metadata must name the target agent as the owner");
+    };
+    assert_eq!(AgentId::from(owner), first.agent_id());
+    let id = Uuid::from(metadata.invocation_id.id);
+    assert_eq!(id, invocation_id.uuid());
+    assert_ne!(id.to_string(), first_key.value);
+}
+
+#[test]
+fn final_rpc_metadata_uses_recorded_preparation_and_accepted_invocation() {
+    use golem_common::model::oplog::{
+        HostResponseGolemRpcInvocationAccepted, HostResponseGolemRpcPrepareInvocation,
+    };
+
+    let target = agent_id(6);
+    let key = InvocationRequestKey::Internal(IdempotencyKey::from("child"));
+    let preparation = HostResponseGolemRpcPrepareInvocation {
+        result: Ok(AgentFingerprint(Uuid::from_u128(42))),
+    };
+    let bytes = desert_rust::serialize_to_byte_vec(&preparation).unwrap();
+    let replayed: HostResponseGolemRpcPrepareInvocation = desert_rust::deserialize(&bytes).unwrap();
+    let final_id = key.finalize(target, preparation.result.unwrap(), "run");
+    let replayed_id = key.finalize(target, replayed.result.unwrap(), "run");
+    assert_eq!(
+        Uuid::from(invocation_metadata(&final_id).unwrap().invocation_id.id),
+        Uuid::from(invocation_metadata(&replayed_id).unwrap().invocation_id.id)
+    );
+    assert_ne!(
+        final_id,
+        key.finalize(target, AgentFingerprint(Uuid::from_u128(43)), "run")
+    );
+
+    let accepted = HostResponseGolemRpcInvocationAccepted {
+        result: Ok(final_id.clone()),
+    };
+    let bytes = desert_rust::serialize_to_byte_vec(&accepted).unwrap();
+    let replayed: HostResponseGolemRpcInvocationAccepted =
+        desert_rust::deserialize(&bytes).unwrap();
+    let replayed_id = replayed.result.unwrap();
+    assert_eq!(replayed_id, final_id);
+    assert_eq!(
+        Uuid::from(super::invocation::wire_invocation_id(&replayed_id).id),
+        final_id.uuid()
+    );
+    let tool_target = OwnedInvocationId::new(
+        golem_common::model::InvocationOwner::Tool(
+            golem_common::model::tool::ToolName::try_from("streaming").unwrap(),
+        ),
+        final_id.id(),
+    );
+    assert!(invocation_metadata(&tool_target).is_err());
 }
 
 #[test]
@@ -1078,32 +842,6 @@ fn deferred_ephemeral_target_never_requests_replay_activation() {
     assert!(target.deferred_activation().is_none());
     assert_eq!(
         target.target_creation_data().0,
-        vec![("KEY".to_string(), "value".to_string())]
-    );
-}
-
-#[test]
-fn pinned_ephemeral_identity_skips_durable_activation() {
-    let target = initial_target_activation(vec![], vec![], true);
-
-    assert!(matches!(
-        target,
-        WasmRpcTargetActivation::DeferredEphemeral { .. }
-    ));
-    assert!(target.deferred_activation().is_none());
-}
-
-#[test]
-fn deferred_durable_target_activates_without_a_replay_fingerprint() {
-    let target = WasmRpcTargetActivation::DeferredDurable {
-        env: vec![("KEY".to_string(), "value".to_string())],
-        config: vec![],
-    };
-
-    let activation = target.deferred_activation().unwrap();
-    assert_eq!(activation.target_fingerprint, None);
-    assert_eq!(
-        activation.env,
         vec![("KEY".to_string(), "value".to_string())]
     );
 }

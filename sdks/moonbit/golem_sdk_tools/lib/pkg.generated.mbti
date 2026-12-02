@@ -16,6 +16,8 @@ pub fn component_target_dir(String, String) -> String
 
 pub fn config_has_overridable_fields(ConfigTypeInfo, Map[String, ConfigTypeInfo]) -> Bool
 
+pub fn contains_live_value_type(ParamType) -> Bool
+
 pub fn decode_qualified(String) -> (String, String)?
 
 pub fn discover_and_scan(String) -> Array[PackageScanResult] raise
@@ -30,7 +32,7 @@ pub fn error_message(Error) -> String
 
 pub fn find_config_param(Array[(String, ParamType)]) -> (String, String, Int32)?
 
-pub fn find_principal_index(Array[(String, ParamType)]) -> Int32?
+pub fn find_invocation_context_index(Array[(String, ParamType)]) -> Int32?
 
 pub fn generate_agent_registration(Array[AgentInfo]) -> @list.List[@syntax.Impl]
 
@@ -62,11 +64,13 @@ pub fn has_middleware_annotations(Array[(String, String)]) -> Bool raise Compone
 
 pub fn is_config_type(ParamType) -> Bool
 
+pub fn is_invocation_context_type(ParamType) -> Bool
+
 pub fn is_multimodal_type(ParamType) -> Bool
 
-pub fn is_principal_type(ParamType) -> Bool
-
 pub fn is_secret_type(ParamType) -> Bool
+
+pub let live_value_message : String
 
 pub fn moonbit_name_to_kebab_case(String) -> String
 
@@ -118,7 +122,7 @@ pub fn update_pkg_link(String, Array[String]) -> String
 
 pub fn validate_config_types(Array[AgentInfo], Array[ConfigTypeInfo], agent_package? : String) -> Unit raise AgentParseError
 
-pub fn validate_http_routes(Array[AgentInfo]) -> Unit raise AgentParseError
+pub fn validate_http_routes(Array[AgentInfo], value_types? : Map[String, ValueTypeInfo]) -> Unit raise AgentParseError
 
 pub fn visible_params(Array[(String, ParamType)]) -> Array[(String, ParamType)]
 
@@ -154,6 +158,26 @@ pub suberror ToolParseError {
 } derive(@debug.Debug)
 
 // Types and methods
+pub(all) struct A2aInfo {
+  handler : String
+  accepts : Array[String]
+  produces : Array[String]
+  skills : Array[A2aSkillInfo]
+} derive(Eq, @debug.Debug)
+
+pub(all) struct A2aSkillInfo {
+  id : String
+  name : String
+  description : String?
+  tags : Array[String]
+  examples : Array[String]
+} derive(Eq, @debug.Debug)
+
+pub(all) enum AgentIdBindingInfo {
+  Path(String)
+  Query(String)
+} derive(Eq, @debug.Debug)
+
 pub(all) struct AgentInfo {
   name : String
   description : String
@@ -170,6 +194,7 @@ pub(all) struct AgentInfo {
   fields : Array[(String, Bool)]
   http_mount : HttpMountInfo?
   config_type : String?
+  a2a : A2aInfo?
 } derive(@debug.Debug)
 pub fn AgentInfo::is_http_router(Self) -> Bool
 
@@ -198,9 +223,6 @@ pub(all) struct ConfigTypeInfo {
 
 pub(all) struct DurableStreamRouteInfo {
   slots : Array[DurableStreamSlotInfo]
-  allow_external_writes : Bool?
-  allow_stream_delete : Bool?
-  allow_invocation_delete : Bool?
   max_concurrent_readers_per_stream : UInt32?
   max_append_requests_per_second_per_stream : UInt32?
 } derive(Eq, @debug.Debug)
@@ -230,6 +252,7 @@ pub(all) struct HttpEndpointInfo {
   auth : Bool?
   cors : Array[String]
   durable_streams : DurableStreamRouteInfo?
+  mode : String?
 } derive(Eq, @debug.Debug)
 
 pub(all) enum HttpFileMapping {
@@ -246,7 +269,8 @@ pub(all) struct HttpMountInfo {
   path : String
   auth : Bool?
   phantom : Bool
-  phantom_id_binding : PhantomIdBindingInfo?
+  agent_id_binding : AgentIdBindingInfo?
+  create_route : String?
   cors : Array[String]
   webhook_suffix : String?
   router : Bool
@@ -307,11 +331,6 @@ pub(all) enum PathSegmentKind {
   PathVariable(String)
   RemainingPathVariable(String)
   SystemVariable(SystemVariableKind)
-} derive(Eq, @debug.Debug)
-
-pub(all) enum PhantomIdBindingInfo {
-  Path(String, Bool)
-  Query(String, Bool)
 } derive(Eq, @debug.Debug)
 
 pub(all) struct QueryVarInfo {
@@ -394,6 +413,7 @@ pub(all) struct ToolCommandInfo {
   examples : Array[ToolExample]
   description : String
   is_root : Bool
+  http : ToolHttpInfo?
 } derive(Eq, @debug.Debug)
 
 pub(all) struct ToolConstraintInfo {
@@ -425,10 +445,15 @@ pub(all) struct ToolExample {
 } derive(Eq, @debug.Debug)
 
 pub(all) enum ToolHiddenType {
-  Principal
+  InvocationContext
   InputStream
   OutputStream
   ErrorStream
+} derive(Eq, @debug.Debug)
+
+pub(all) enum ToolHttpInfo {
+  Prefix(String)
+  Endpoint(HttpEndpointInfo, String?, Array[(String, String)])
 } derive(Eq, @debug.Debug)
 
 pub(all) struct ToolInfo {
@@ -437,6 +462,7 @@ pub(all) struct ToolInfo {
   aliases : Array[String]
   version : String?
   requires_filesystem : Bool
+  http_mount : String?
   description : String
   examples : Array[ToolExample]
   commands : Array[ToolCommandInfo]
@@ -469,7 +495,7 @@ pub(all) struct ToolMiddlewareInfo {
 pub(all) enum ToolMiddlewareParamSource {
   CanonicalInput(String)
   Stdin
-  Principal
+  InvocationContext
 } derive(Eq, @debug.Debug)
 
 pub(all) enum ToolMiddlewareScopeInfo {

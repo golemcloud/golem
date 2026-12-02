@@ -23,6 +23,26 @@ const exceptionTag = new WebAssembly.Tag({ parameters: [] })
 let instance
 let componentContext = 0
 let nextWaitableSet = 1
+// Fake `golem:agent/host` RPC client functions. `rpcHost.error` is the
+// `rpc-error` case that the next call returns (-1: success), and
+// `rpcHost.calls` describes every call so a test can check what reached the
+// host.
+const rpcHost = {
+  error: -1,
+  selfType: "Counter",
+  drops: 0,
+  calls: [],
+}
+const RPC_HOST_HANDLE = 800
+const RPC_HOST_AGENT_ID = [42n, 17n]
+const RPC_HOST_ERROR_MESSAGES = [
+  "protocol failure",
+  "denied by the host",
+  "no agent of the type has the ID",
+  "remote failure",
+  null,
+  "the key is current",
+]
 let schemaValueStreamHostMode = 0
 let toolHostMode = 0
 let toolPendingGet = false
@@ -35,6 +55,7 @@ let nextDurableStreamHandle = 400
 const durableStreamResources = new Map()
 const durableStreamReplies = []
 const durableStreamConstructors = { reader: 0, writer: 0 }
+const websocketHost = { policies: [], errorCase: -1 }
 // Fake `golem:permissions` host for SDK unit tests. Strings and lists returned
 // to the guest are written into buffers that the test allocates with the
 // guest allocator and hands over with `push-permission-host-buffer`, because
@@ -301,7 +322,7 @@ const permissionHostImports = {
       )
       memory.setBigUint64(retPtr + 8, 9n, true)
     },
-    "install-card"(handle, holderTag, high, low, agentPtr, agentLen, retPtr) {
+    "install-card"(handle, holderTag, high, low, retPtr) {
       permissionHost.installCalls++
       permissionHost.lastInstalled = handle
       permissionHostErr(retPtr, "install-recipient-mismatch", "card does not cover the recipient")
@@ -328,6 +349,41 @@ const permissionHostImports = {
       }
     },
   },
+}
+
+function rpcHostUuid(high, low) {
+  const hex = BigInt.asUintN(64, BigInt(high)).toString(16).padStart(16, "0") +
+    BigInt.asUintN(64, BigInt(low)).toString(16).padStart(16, "0")
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
+}
+
+function rpcHostWriteAgentId(at) {
+  const memory = new DataView(instance.exports.memory.buffer)
+  memory.setBigUint64(at, RPC_HOST_AGENT_ID[0], true)
+  memory.setBigUint64(at + 8, RPC_HOST_AGENT_ID[1], true)
+}
+
+// Writes the configured `rpc-error` as the error case of a `result` whose
+// tag is at `retPtr` and whose payload is at `retPtr + payload`. Returns
+// false when the call succeeds.
+function rpcHostWriteError(retPtr, payload) {
+  if (rpcHost.error < 0) return false
+  const memory = new DataView(instance.exports.memory.buffer)
+  const message = RPC_HOST_ERROR_MESSAGES[rpcHost.error]
+  if (message === undefined || message === null) {
+    throw new Error(`unsupported rpc-error case in SDK unit-test host: ${rpcHost.error}`)
+  }
+  memory.setUint8(retPtr, 1)
+  memory.setUint8(retPtr + payload, rpcHost.error)
+  permissionHostWriteString(memory, retPtr + payload + 4, message)
+  return true
+}
+
+function rpcHostWriteClientResult(retPtr, payload) {
+  new Uint8Array(instance.exports.memory.buffer, retPtr, 44).fill(0)
+  if (!rpcHostWriteError(retPtr, payload)) {
+    new DataView(instance.exports.memory.buffer).setInt32(retPtr + payload, RPC_HOST_HANDLE, true)
+  }
 }
 
 const resourceDrops = {
@@ -372,7 +428,20 @@ const rootImports = new Proxy(
   },
 )
 
+let pendingHighSurrogate = ""
 const importObject = {
+  spectest: {
+    print_char(value) {
+      const character = String.fromCodePoint(value)
+      if (value >= 0xd800 && value <= 0xdbff) {
+        process.stdout.write(pendingHighSurrogate)
+        pendingHighSurrogate = character
+      } else {
+        process.stdout.write(pendingHighSurrogate + character)
+        pendingHighSurrogate = ""
+      }
+    },
+  },
   exception: {
     tag: exceptionTag,
     throw() {
@@ -417,7 +486,7 @@ const importObject = {
   "wasi:cli/environment@0.3.0": {
     "get-environment"(resultPtr) {
       const memory = new DataView(instance.exports.memory.buffer)
-      memory.setUint32(resultPtr, 0, true)
+      memory.setUint32(resultPtr, permissionHostAllocate(0), true)
       memory.setUint32(resultPtr + 4, 0, true)
     },
   },
@@ -428,14 +497,75 @@ const importObject = {
     },
   },
   "golem:agent/host@2.0.0": {
-    "parse-agent-id"() {
-      throw new Error("parse-agent-id is not supplied by the SDK unit-test host")
+    "[static]wasm-rpc.upsert"(namePtr, nameLen, _nodesPtr, nodesLen, root, retPtr) {
+      rpcHost.calls.push(
+        `upsert ${permissionHostReadString(namePtr, nameLen)} nodes=${nodesLen} root=${root}`,
+      )
+      rpcHostWriteClientResult(retPtr, 4)
     },
-    "make-agent-id"() {
-      throw new Error("unexpected identity creation in SDK unit-test host")
+    "[static]wasm-rpc.get-by-id"(namePtr, nameLen, high, low, retPtr) {
+      rpcHost.calls.push(
+        `get-by-id ${permissionHostReadString(namePtr, nameLen)} ${rpcHostUuid(high, low)}`,
+      )
+      rpcHostWriteClientResult(retPtr, 4)
     },
-    "[static]wasm-rpc.create"() {
-      throw new Error("unexpected RPC connection in SDK unit-test host")
+    "[async-lower][static]wasm-rpc.create"(lowerPtr, resultPtr) {
+      const memory = new DataView(instance.exports.memory.buffer)
+      const string = at =>
+        permissionHostReadString(memory.getInt32(at, true), memory.getInt32(at + 4, true))
+      const list = (at, size, read) =>
+        Array.from({ length: memory.getInt32(at + 4, true) }, (_, index) =>
+          read(memory.getInt32(at, true) + index * size),
+        )
+      const config = list(lowerPtr + 24, 40, at =>
+        list(at, 8, string).join("."),
+      )
+      const env = list(lowerPtr + 32, 16, at => `${string(at)}=${string(at + 8)}`)
+      rpcHost.calls.push(
+        `create ${string(lowerPtr)} nodes=${memory.getInt32(lowerPtr + 12, true)} ` +
+          `keyed=${memory.getUint8(lowerPtr + 20) !== 0} ` +
+          `config=[${config.join(",")}] env=[${env.join(",")}]`,
+      )
+      new Uint8Array(instance.exports.memory.buffer, resultPtr, 48).fill(0)
+      if (!rpcHostWriteError(resultPtr, 8)) {
+        memory.setInt32(resultPtr + 8, RPC_HOST_HANDLE, true)
+        rpcHostWriteAgentId(resultPtr + 16)
+      }
+      return 2
+    },
+    "[async-lower][method]wasm-rpc.agent-id"(handle, resultPtr) {
+      if (handle !== RPC_HOST_HANDLE) throw new Error("agent-id on a different RPC resource")
+      rpcHost.calls.push("agent-id")
+      new Uint8Array(instance.exports.memory.buffer, resultPtr, 48).fill(0)
+      if (!rpcHostWriteError(resultPtr, 8)) rpcHostWriteAgentId(resultPtr + 8)
+      return 2
+    },
+    "[static]wasm-rpc.bind-self"(retPtr) {
+      rpcHost.calls.push("bind-self")
+      new Uint8Array(instance.exports.memory.buffer, retPtr, 48).fill(0)
+      if (!rpcHostWriteError(retPtr, 8)) {
+        rpcHostWriteAgentId(retPtr + 8)
+        new DataView(instance.exports.memory.buffer).setInt32(retPtr + 24, RPC_HOST_HANDLE, true)
+      }
+    },
+    "get-agent-type-by-agent-id"(high, low, retPtr) {
+      rpcHost.calls.push(`get-agent-type-by-agent-id ${rpcHostUuid(high, low)}`)
+      const memory = new DataView(instance.exports.memory.buffer)
+      new Uint8Array(instance.exports.memory.buffer, retPtr, 248).fill(0)
+      if (rpcHost.selfType === null) return
+      memory.setUint8(retPtr, 1)
+      // Only the type name matters to the SDK. Every string and list of the
+      // agent type still needs a guest allocation, because the generated
+      // lifter takes ownership of it.
+      const agentType = retPtr + 8
+      permissionHostWriteString(memory, agentType, rpcHost.selfType)
+      for (const offset of [12, 20, 60]) permissionHostWriteString(memory, agentType + offset, "")
+      for (const offset of [28, 36, 84, 92, 100, 232])
+        memory.setInt32(agentType + offset, permissionHostAllocate(1), true)
+    },
+    "[resource-drop]wasm-rpc"(handle) {
+      if (handle !== RPC_HOST_HANDLE) throw new Error("dropped a different RPC resource")
+      rpcHost.drops++
     },
   },
   "wasi:logging/logging": {
@@ -446,6 +576,29 @@ const importObject = {
   "$root": rootImports,
   "[export]$root": rootImports,
   "golem:test": {
+    "reset-rpc-host"() {
+      rpcHost.error = -1
+      rpcHost.selfType = "Counter"
+      rpcHost.drops = 0
+      rpcHost.calls = []
+      resetPermissionHost()
+    },
+    "set-rpc-host-error"(tag) {
+      rpcHost.error = tag
+    },
+    "set-rpc-host-unknown-self-type"() {
+      rpcHost.selfType = null
+    },
+    "rpc-host-drops"() {
+      return rpcHost.drops
+    },
+    "rpc-host-calls"(retPtr) {
+      permissionHostWriteString(
+        new DataView(instance.exports.memory.buffer),
+        retPtr,
+        rpcHost.calls.join("\n"),
+      )
+    },
     "reset-resource-drop-counts"() {
       for (const kind of Object.keys(resourceDrops)) {
         resourceDrops[kind] = 0
@@ -532,6 +685,12 @@ const importObject = {
       toolPendingGet = false
       return 901
     },
+    "set-websocket-host-error"(errorCase) {
+      websocketHost.errorCase = errorCase
+    },
+    "websocket-connect-policy"(index) {
+      return websocketHost.policies.at(index) ?? -2
+    },
     "set-durable-stream-host-mode"(mode) {
       durableStreamHostMode = mode
     },
@@ -551,6 +710,18 @@ const importObject = {
 }
 
 for (const imported of WebAssembly.Module.imports(module)) {
+  if (imported.kind === "function" &&
+      imported.module === "golem:agent/invocation-context@2.0.0" &&
+      imported.name === "caller") {
+    importObject[imported.module] ??= {}
+    importObject[imported.module][imported.name] = result => {
+      // caller { original: anonymous, immediate: anonymous }.
+      const memory = new DataView(instance.exports.memory.buffer)
+      memory.setUint8(result, 3)
+      memory.setUint8(result + 112, 3)
+    }
+    continue
+  }
   if (imported.kind === "function" && imported.module === "golem:agent/durable-streams@2.0.0") {
     importObject[imported.module] ??= {}
     importObject[imported.module][imported.name] = (...args) => {
@@ -810,11 +981,12 @@ for (const imported of WebAssembly.Module.imports(module)) {
     importObject[imported.module] ??= {}
     switch (imported.name) {
       case "[stream-new-0][static]schema-value-stream.wrap":
+      case "[future-new-1][static]schema-value-stream.wrap":
         importObject[imported.module][imported.name] = () =>
           (12n << 32n) | 11n
         break
       case "[async-lower][static]schema-value-stream.wrap":
-        importObject[imported.module][imported.name] = (_reader, resultPtr) => {
+        importObject[imported.module][imported.name] = (_reader, _outcome, resultPtr) => {
           if (schemaValueStreamHostMode === 3) {
             return (1 << 4) | 0
           }
@@ -839,8 +1011,23 @@ for (const imported of WebAssembly.Module.imports(module)) {
             701,
             true,
           )
+          new DataView(instance.exports.memory.buffer).setInt32(
+            resultPtr + 4,
+            702,
+            true,
+          )
           return 2
         }
+        break
+      case "[async-lower][future-read-1][static]schema-value-stream.unwrap":
+        importObject[imported.module][imported.name] = (_future, resultPtr) => {
+          new DataView(instance.exports.memory.buffer).setUint8(resultPtr, 0)
+          return 0
+        }
+        break
+      case "[async-lower][future-write-1][static]schema-value-stream.wrap":
+        importObject[imported.module][imported.name] = () =>
+          schemaValueStreamHostMode === 3 ? 1 : 0
         break
       case "[async-lower][stream-read-0][static]schema-value-stream.unwrap":
         importObject[imported.module][imported.name] = () =>
@@ -849,6 +1036,40 @@ for (const imported of WebAssembly.Module.imports(module)) {
       default:
         importObject[imported.module][imported.name] = () => 0
         break
+    }
+    continue
+  }
+  if (
+    imported.kind === "function" &&
+    imported.module === "golem:websocket/client@1.5.0"
+  ) {
+    importObject[imported.module] ??= {}
+    importObject[imported.module][imported.name] = (...args) => {
+      const memory = new DataView(instance.exports.memory.buffer)
+      const result = args[args.length - 1]
+      // result<_, error>: an error case without payload, or none of `closed`.
+      const reply = () => {
+        new Uint8Array(instance.exports.memory.buffer, result, 24).fill(0)
+        if (websocketHost.errorCase >= 0) {
+          memory.setUint8(result, 1)
+          memory.setUint8(result + 4, websocketHost.errorCase)
+        }
+      }
+      switch (imported.name) {
+        case "[static]websocket-connection.connect":
+          websocketHost.policies.push(args[5] ? args[6] : -1)
+          new Uint8Array(instance.exports.memory.buffer, result, 24).fill(0)
+          memory.setInt32(result + 4, 500, true)
+          return
+        case "[method]websocket-connection.send":
+        case "[method]websocket-connection.close":
+          reply()
+          return
+        case "[resource-drop]websocket-connection":
+          return
+        default:
+          throw new Error(`unexpected live import in SDK state test: ${imported.name}`)
+      }
     }
     continue
   }
@@ -919,3 +1140,4 @@ if (requestedTests) {
 }
 
 instance.exports.moonbit_test_driver_finish()
+process.stdout.write(pendingHighSurrogate)

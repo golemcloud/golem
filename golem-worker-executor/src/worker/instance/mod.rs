@@ -13,16 +13,17 @@
 // limitations under the License.
 
 use super::entity_slot::{EntitySlot, EntitySlotRegistration};
+use super::file_locks::OwnerFileLocks;
 use super::invocation::{interrupt_kind_in, resource_capacity_error};
 use super::owner_lane::OwnerLane;
 use super::owner_wallet::{OwnerWallet, WalletBaseline};
 use super::state_actor::OwnerCommitController;
 use super::tasks::RuntimeAppendTasks;
 use super::{ObservedPrimaryStore, Worker};
-use crate::durable_host::durability::CustomInvocationContext;
-use crate::durable_host::replay_state::ReplayState;
-use crate::durable_host::tool::operation::{DeferredAdmissionTable, OwnerToolOperations};
-use crate::model::ExecutionStatus;
+use crate::durable_host::durability::GuestTaskContext;
+use crate::durable_host::replay_state::{ReplayOverlap, ReplayState};
+use crate::durable_host::tool::operation::OwnerToolOperations;
+use crate::model::{ExecutionStatus, FailureProvenance};
 use crate::services::active_agents::WorkerComponentCharge;
 use crate::services::agent_filesystem::FilesystemGenerationHandle;
 use crate::services::oplog::{CommitLevel, Oplog, OplogRefusal};
@@ -32,16 +33,16 @@ use crate::services::resource_limits::{
 use crate::services::{HasActiveAgents, HasComponentService, HasWasmtimeEngine};
 use crate::workerctx::WorkerCtx;
 use futures::FutureExt;
+#[cfg(any(test, feature = "test-utils"))]
+use golem_common::model::InterruptKind;
 use golem_common::model::OwnedAgentId;
 use golem_common::model::entity::{
     EntityActivation, EntityInvocationScope, ExecutableTarget, FilesystemCapability,
     InvocationExecutionMode, OwnerRuntime,
 };
-use golem_common::model::oplog::{OplogEntry, OplogIndex};
+use golem_common::model::oplog::OplogIndex;
 use golem_common::model::regions::DeletedRegions;
-#[cfg(any(test, feature = "test-utils"))]
-use golem_service_base::error::worker_executor::InterruptKind;
-use golem_service_base::error::worker_executor::WorkerExecutorError;
+use golem_service_base::error::worker_executor::{GolemSpecificWasmTrap, WorkerExecutorError};
 use golem_service_base::model::component::Component as ComponentMetadata;
 use std::future::Future;
 use std::ops::{Deref, DerefMut};
@@ -50,7 +51,7 @@ use std::pin::Pin;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, Weak};
-use tracing::warn;
+use tracing::{error, warn};
 use wasmtime::component::{Component, Instance};
 use wasmtime::{AsContext, AsContextMut, CallHook, Store, StoreMemory, UpdateDeadline};
 
@@ -64,24 +65,96 @@ fn resource_capacity_trap(
     }
 }
 
+/// The stage of an instance creation that failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InstanceCreationStage {
+    /// The component did not link against the imports of the executor.
+    Link,
+    /// The executor did not set up the Store or the memory accounting of the instance.
+    Storage,
+    /// The instantiation failed while the core initializer of the component ran, or the
+    /// initializer did not finish its recorded durable calls.
+    Initializer,
+}
+
+/// A failed instance creation: its stage, where the failure came from, and its error.
+#[derive(Debug)]
+pub(crate) struct InstanceCreationFailure {
+    pub stage: InstanceCreationStage,
+    pub provenance: FailureProvenance,
+    pub error: WorkerExecutorError,
+}
+
+impl InstanceCreationFailure {
+    /// A failure of the executor at `stage`.
+    pub(crate) fn host(stage: InstanceCreationStage, error: WorkerExecutorError) -> Self {
+        Self {
+            stage,
+            provenance: FailureProvenance::Host,
+            error,
+        }
+    }
+}
+
+impl From<InstanceCreationFailure> for WorkerExecutorError {
+    fn from(failure: InstanceCreationFailure) -> Self {
+        failure.error
+    }
+}
+
+/// The error that a failed instantiation of a Store of `runtime` reports as it is, or `None`
+/// when it is a creation failure.
+///
+/// An interrupt passes through, so the worker is suspended instead of failed. For the primary
+/// Store, a divergence of the core initializer from its recorded durable calls passes through
+/// for the start to classify as a replay divergence. So does the agent error of an ephemeral
+/// agent that a resource limit stops, or that sleeps too long, while its core initializer
+/// runs: the start records it as it does after instantiation. Every other agent error, such
+/// as an unavailable monthly policy, stays a creation failure, which the start retries.
+fn instantiation_failure(
+    runtime: &OwnerRuntime,
+    error: &wasmtime::Error,
+) -> Option<WorkerExecutorError> {
+    use golem_common::model::oplog::AgentError;
+
+    if let Some(kind) = interrupt_kind_in(error) {
+        return Some(WorkerExecutorError::Interrupted { kind });
+    }
+    match error.root_cause().downcast_ref::<WorkerExecutorError>() {
+        Some(
+            failed @ (WorkerExecutorError::UnexpectedOplogEntry { .. }
+            | WorkerExecutorError::InvocationFailed {
+                error:
+                    AgentError::EphemeralCannotSuspend(_)
+                    | AgentError::EphemeralFuelExhausted(_)
+                    | AgentError::EphemeralSleepTooLong(_),
+                ..
+            }),
+        ) if *runtime == OwnerRuntime::Agent => Some(failed.clone()),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum LinearMemoryEnumerationError {
     Shared,
     Overflow,
 }
 
-pub(super) fn allocated_linear_memory_bytes<T>(
+/// Sums the unshared linear memories and the GC heap of the store. Golem accounts both the same
+/// way, so this is the total that the memory tracker reconciles to.
+pub(super) fn allocated_memory_bytes<T>(
     store: &Store<T>,
 ) -> Result<u64, LinearMemoryEnumerationError> {
-    store
-        .linear_memories()
-        .iter()
-        .try_fold(0u64, |allocated_bytes, memory| match memory {
+    store.linear_memories().iter().try_fold(
+        store.gc_heap_capacity() as u64,
+        |allocated_bytes, memory| match memory {
             StoreMemory::Unshared(memory) => allocated_bytes
                 .checked_add(memory.data_size(store) as u64)
                 .ok_or(LinearMemoryEnumerationError::Overflow),
             StoreMemory::Shared(_) => Err(LinearMemoryEnumerationError::Shared),
-        })
+        },
+    )
 }
 
 struct StoreFuelGuard<Ctx: crate::workerctx::FuelManagement + 'static> {
@@ -131,6 +204,86 @@ impl<Ctx: crate::workerctx::FuelManagement + 'static> Drop for StoreFuelGuard<Ct
     }
 }
 
+/// A primary runtime keeps its original host context after disposing a trapped Store.
+pub(super) struct PrimaryStore<Ctx: 'static> {
+    state: Option<PrimaryStoreState<Ctx>>,
+}
+
+enum PrimaryStoreState<Ctx: 'static> {
+    Resident(Store<Ctx>),
+    Disposed(Ctx),
+}
+
+impl<Ctx: 'static> PrimaryStore<Ctx> {
+    pub(super) fn new(store: Store<Ctx>) -> Self {
+        Self {
+            state: Some(PrimaryStoreState::Resident(store)),
+        }
+    }
+
+    pub(super) fn data(&self) -> &Ctx {
+        match self.state.as_ref().unwrap() {
+            PrimaryStoreState::Resident(store) => store.data(),
+            PrimaryStoreState::Disposed(context) => context,
+        }
+    }
+
+    pub(super) fn data_mut(&mut self) -> &mut Ctx {
+        match self.state.as_mut().unwrap() {
+            PrimaryStoreState::Resident(store) => store.data_mut(),
+            PrimaryStoreState::Disposed(context) => context,
+        }
+    }
+}
+
+impl<Ctx: crate::workerctx::FuelManagement + 'static> PrimaryStore<Ctx> {
+    pub(super) fn dispose(&mut self) {
+        self.state = self.state.take().map(|state| match state {
+            PrimaryStoreState::Resident(mut store) => {
+                if let Ok(current_fuel_level) = store.get_fuel() {
+                    store.data_mut().settle_fuel(current_fuel_level);
+                }
+                PrimaryStoreState::Disposed(store.into_data())
+            }
+            state @ PrimaryStoreState::Disposed(_) => state,
+        });
+    }
+}
+
+impl<Ctx: 'static> Deref for PrimaryStore<Ctx> {
+    type Target = Store<Ctx>;
+
+    fn deref(&self) -> &Self::Target {
+        match self.state.as_ref().unwrap() {
+            PrimaryStoreState::Resident(store) => store,
+            PrimaryStoreState::Disposed(_) => panic!("guest execution after Store disposal"),
+        }
+    }
+}
+
+impl<Ctx: 'static> DerefMut for PrimaryStore<Ctx> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self.state.as_mut().unwrap() {
+            PrimaryStoreState::Resident(store) => store,
+            PrimaryStoreState::Disposed(_) => panic!("guest execution after Store disposal"),
+        }
+    }
+}
+
+impl<Ctx: 'static> AsContext for PrimaryStore<Ctx> {
+    type Data = Ctx;
+
+    fn as_context(&self) -> wasmtime::StoreContext<'_, Ctx> {
+        self.deref().as_context()
+    }
+}
+
+impl<Ctx: 'static> AsContextMut for PrimaryStore<Ctx> {
+    fn as_context_mut(&mut self) -> wasmtime::StoreContextMut<'_, Ctx> {
+        self.deref_mut().as_context_mut()
+    }
+}
+
 /// The durable execution stream shared by every Store belonging to one owner.
 ///
 /// A replay generation owns its cursor and live wallet together. Stores attach to the installed
@@ -145,9 +298,9 @@ pub struct OwnerExecution {
     append_tasks: Arc<Mutex<Arc<RuntimeAppendTasks>>>,
     commit: Arc<OwnerCommitController>,
     lane: OwnerLane,
+    file_locks: OwnerFileLocks,
     primary_tail_work: crate::durable_host::tail_work::TailWorkTracker,
     tool_operations: Arc<OwnerToolOperations>,
-    deferred_tool_admission: Arc<DeferredAdmissionTable>,
     #[cfg(any(test, feature = "test-utils"))]
     monotonic_clock_start_gate: Mutex<Option<Arc<ClockNowGate>>>,
 }
@@ -216,9 +369,9 @@ impl OwnerExecution {
             append_tasks,
             commit,
             lane,
+            file_locks: OwnerFileLocks::default(),
             tool_operations: OwnerToolOperations::new(),
             primary_tail_work,
-            deferred_tool_admission: Arc::new(DeferredAdmissionTable::default()),
             #[cfg(any(test, feature = "test-utils"))]
             monotonic_clock_start_gate: Mutex::new(None),
         }
@@ -240,6 +393,10 @@ impl OwnerExecution {
         self.lane.clone()
     }
 
+    pub fn file_locks(&self) -> &OwnerFileLocks {
+        &self.file_locks
+    }
+
     pub fn tool_operation_metadata(&self) -> crate::durable_host::tool::ToolOperationSetMetadata {
         self.tool_operations.metadata()
     }
@@ -252,10 +409,6 @@ impl OwnerExecution {
         &self,
     ) -> crate::durable_host::tail_work::TailWorkTracker {
         self.primary_tail_work.clone()
-    }
-
-    pub(crate) fn deferred_tool_admission(&self) -> Arc<DeferredAdmissionTable> {
-        self.deferred_tool_admission.clone()
     }
 
     /// Installs a fresh owner replay cursor. Lifecycle recovery uses the returned cursor through
@@ -277,12 +430,21 @@ impl OwnerExecution {
             .reselect(self.oplog.as_ref(), initial_snapshot_skip_end)
             .await?;
         let horizon = self.oplog.current_oplog_index().await;
+        let overlap = self
+            .generation
+            .read()
+            .await
+            .as_ref()
+            .map_or(ReplayOverlap::SERIAL, |generation| {
+                generation.replay.overlap()
+            });
         self.install_replay_generation_locked(
             deleted_regions,
             initial_snapshot_skip_end,
             baseline,
             horizon,
             self.wallet().await?.tasks.clone(),
+            overlap,
             &boundary,
         )
         .await
@@ -295,6 +457,7 @@ impl OwnerExecution {
         baseline: WalletBaseline,
         horizon: OplogIndex,
         tasks: super::tasks::WorkerTasks,
+        overlap: ReplayOverlap,
         _boundary: &tokio::sync::OwnedMutexGuard<()>,
     ) -> Result<(), WorkerExecutorError> {
         if let Some(generation) = self.generation.read().await.as_ref() {
@@ -311,7 +474,6 @@ impl OwnerExecution {
         .await?;
         self.tool_operations.join_owner_failure_cleanup().await?;
         self.tool_operations.begin_generation()?;
-        self.deferred_tool_admission.begin_generation()?;
         let status = self.commit.repaired_status().await?;
         let mut generation = self.generation.write().await;
         wallet.activate_interest().await;
@@ -326,6 +488,7 @@ impl OwnerExecution {
             self.tool_operations.clone(),
             horizon,
             Some(wallet.clone()),
+            overlap,
         )
         .await
         .inspect_err(|_| wallet.retire())?;
@@ -335,6 +498,8 @@ impl OwnerExecution {
             .inspect_err(|_| wallet.retire())?;
         *generation = Some(OwnerReplayGeneration { replay, wallet });
         *self.append_tasks.lock().unwrap() = append_tasks;
+        // The reconstructed Store runs no invocation until its loop begins one.
+        self.primary_tail_work.end_invocation();
         // Observation state follows the existing replay generation. Old Store callbacks retain
         // the old coordinator and cannot alter eligibility of the reconstructed generation.
         *self.suspension.lock().unwrap() = super::suspension::OwnerSuspension::new();
@@ -386,6 +551,47 @@ impl OwnerExecution {
             .await?;
         drop(reconstruction);
         Ok(())
+    }
+
+    /// The wallet pin an invocation admitted now records: the current wallet's identity,
+    /// generation and cards.
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub async fn test_current_wallet_pin(
+        &self,
+    ) -> Result<golem_common::model::card::InvocationWalletPin, WorkerExecutorError> {
+        use golem_common::model::card::{InvocationWalletPin, WalletVersionToken};
+        let wallet = self.wallet().await?.snapshot();
+        Ok(InvocationWalletPin {
+            wallet_token: WalletVersionToken {
+                wallet_id_hash: wallet.wallet_id_hash,
+                generation: wallet.generation,
+            },
+            pinned_card_ids: wallet.cards.keys().copied().collect(),
+            scope_card_id: None,
+        })
+    }
+
+    /// Replays the `AgentInvocationStarted` at `anchor` through the production reader, as the
+    /// primary Store does before it replays the invocation.
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub async fn test_replay_invocation_started(
+        &self,
+        anchor: OplogIndex,
+    ) -> Result<(), WorkerExecutorError> {
+        match self
+            .replay()
+            .await?
+            .get_oplog_entry_agent_invocation_started()
+            .await?
+        {
+            Some(started) if started.oplog_index == anchor => Ok(()),
+            other => Err(WorkerExecutorError::runtime(format!(
+                "expected to replay the AgentInvocationStarted at {anchor}, got {:?}",
+                other.map(|started| started.oplog_index)
+            ))),
+        }
     }
 
     #[cfg(any(test, feature = "test-utils"))]
@@ -779,26 +985,44 @@ impl<Ctx: WorkerCtx> InstanceHost<Ctx> {
         let engine = owner.engine();
         let mut store = ObservedPrimaryStore::new(&engine, context, self.release_scope.as_ref());
         let guest_imports = store.data().durable_ctx().guest_imports.clone();
+        let attribution = store.data().durable_ctx().attribution.clone();
         let runtime = super::suspension::RuntimeStore::with_guest_imports(
             self.owner_execution.suspension(),
             guest_imports.clone(),
+            attribution.clone(),
         );
         store.data_mut().durable_ctx_mut().runtime_suspension = Some(runtime.clone());
         store
             .as_context_mut()
             .set_runtime_observer(runtime)
             .map_err(anyhow::Error::from)?;
+        store.as_context_mut().task_group_hook(attribution.hook());
         let fuel_metering = store.data().fuel_metering_enabled();
         store.call_hook(move |mut store, boundary| {
             // Wasmtime reports the import's runtime activity right after `CallingHost`, before
             // the import's host code runs; see `GuestImportNumbering`.
             match boundary {
                 CallHook::CallingHost => {
+                    let invocation = attribution.resolve();
+                    if invocation.is_none() {
+                        error!(
+                            agent_id = %store.data().agent_id(),
+                            "A guest host call has no attributed invocation"
+                        );
+                    }
+                    // The export's return, which the export future's waker signals inside
+                    // `task.return`, cuts off the invocation's scope card at its next host call.
+                    // A call made before keeps the authority it was made with.
+                    let before_cut_off = store
+                        .data_mut()
+                        .durable_ctx_mut()
+                        .host_call_made_before_cut_off(invocation);
+                    attribution.mark_next_import_before_cut_off(before_cut_off);
                     let custom_invocation_scope = store
                         .as_context()
-                        .guest_task_context::<CustomInvocationContext>()?
+                        .guest_task_context::<GuestTaskContext>()?
                         .as_deref()
-                        .and_then(CustomInvocationContext::current);
+                        .and_then(GuestTaskContext::current);
                     guest_imports.number_next_import(
                         store
                             .data()
@@ -848,26 +1072,70 @@ impl<Ctx: WorkerCtx> InstanceHost<Ctx> {
         &self,
         context: Ctx,
         component: &Component,
-    ) -> Result<HostedInstance<Ctx>, WorkerExecutorError> {
-        let owner = self.owner()?;
-        let mut store = StoreFuelGuard::new(self.create_store(context)?);
+    ) -> Result<HostedInstance<Ctx>, InstanceCreationFailure> {
+        use InstanceCreationStage as Stage;
+
+        let owner = self
+            .owner()
+            .map_err(|error| InstanceCreationFailure::host(Stage::Storage, error))?;
+        let mut store = StoreFuelGuard::new(
+            self.create_store(context)
+                .map_err(|error| InstanceCreationFailure::host(Stage::Storage, error))?,
+        );
 
         let linker = (*owner.linker()).clone();
-        let instance_pre = linker
-            .instantiate_pre(component)
-            .map_err(|error| self.creation_error(error.into()))?;
-        let instance = instance_pre
-            .instantiate_async(&mut *store)
+        let instance_pre = linker.instantiate_pre(component).map_err(|error| {
+            InstanceCreationFailure::host(Stage::Link, self.creation_error(error.into()))
+        })?;
+        // Instantiation runs the core initializer under the invocation the Store is created for:
+        // the entity invocation of an entity Store, and no invocation for a fresh primary Store.
+        let attribution = store.data().durable_ctx().attribution.clone();
+        let invocation_key = store.data().durable_ctx().invocation_key();
+        let instance = attribution
+            .instantiating(invocation_key, instance_pre.instantiate_async(&mut *store))
             .await
-            .map_err(|error| match interrupt_kind_in(&error) {
-                Some(kind) => WorkerExecutorError::Interrupted { kind },
-                None => self.creation_error(error.into()),
+            .map_err(|error| {
+                let provenance = crate::worker::invocation::failure_provenance(&error);
+                let error = match instantiation_failure(&self.runtime, &error) {
+                    Some(failure) => failure,
+                    None if error.root_cause().is::<wasmtime::GcHeapOutOfMemory<()>>()
+                        || matches!(
+                            error.root_cause().downcast_ref::<GolemSpecificWasmTrap>(),
+                            Some(
+                                GolemSpecificWasmTrap::WorkerExceededMemoryLimit
+                                    | GolemSpecificWasmTrap::WorkerOutOfMemory
+                            )
+                        ) =>
+                    {
+                        let error = store
+                            .data()
+                            .durable_ctx()
+                            .linear_memory_tracker()
+                            .annotate_gc_heap_error(error);
+                        crate::model::TrapType::from_error::<Ctx>(
+                            &error.into(),
+                            OplogIndex::INITIAL,
+                            store.data().agent_mode(),
+                        )
+                        .as_golem_error("")
+                        .expect("memory exhaustion must classify as a memory failure")
+                    }
+                    None => self.creation_error(error.into()),
+                };
+                InstanceCreationFailure {
+                    stage: Stage::Initializer,
+                    provenance,
+                    error,
+                }
             })?;
 
         let current_level = store.get_fuel().unwrap_or(0);
         let agent_mode = store.data().agent_mode();
         if let Err(error) = store.data_mut().ensure_fuel(current_level) {
-            return Err(resource_capacity_error(agent_mode, error));
+            return Err(InstanceCreationFailure::host(
+                Stage::Initializer,
+                resource_capacity_error(agent_mode, error),
+            ));
         }
 
         Ok(HostedInstance {
@@ -891,7 +1159,7 @@ impl<Ctx: WorkerCtx> InstanceHost<Ctx> {
         let tracker = durable.linear_memory_tracker();
         let limit = durable.max_linear_memory_size();
         let allocated_bytes =
-            allocated_linear_memory_bytes(&hosted.store).map_err(|error| match error {
+            allocated_memory_bytes(&hosted.store).map_err(|error| match error {
                 LinearMemoryEnumerationError::Shared => super::shared_linear_memory_error(&owner),
                 LinearMemoryEnumerationError::Overflow => {
                     WorkerExecutorError::runtime("linear-memory allocation total overflowed")
@@ -909,22 +1177,14 @@ impl<Ctx: WorkerCtx> InstanceHost<Ctx> {
         }
 
         let retained_grant = tracker.retained_growth_grant();
-        let (grant_is_tracked, granted_bytes) = {
-            let grant = retained_grant.lock().unwrap();
-            (grant.is_tracked(), grant.bytes())
-        };
+        let grant_is_tracked = retained_grant.lock().unwrap().is_tracked();
+        let granted_bytes = tracker.reserved_bytes();
         if grant_is_tracked && required_grant_bytes > granted_bytes {
             let additional_grant = owner
                 .active_agents()
                 .acquire_memory(required_grant_bytes - granted_bytes)
                 .await;
             retained_grant.lock().unwrap().merge(additional_grant);
-        }
-        if grant_is_tracked {
-            retained_grant
-                .lock()
-                .unwrap()
-                .shrink_to(required_grant_bytes);
         }
 
         if self.runtime == OwnerRuntime::Agent {
@@ -933,19 +1193,24 @@ impl<Ctx: WorkerCtx> InstanceHost<Ctx> {
                 .store(false, Ordering::Release);
         }
 
-        let live_instantiation_growth =
-            tracker.reconcile(allocated_bytes, std::time::Instant::now());
-        crate::metrics::wasm::record_worker_allocated_linear_memory(allocated_bytes);
-        if self.runtime == OwnerRuntime::Agent && live_instantiation_growth > 0 {
-            // Commit the growth oplog entry before publishing the primary instance. Otherwise a
-            // process crash can replay and persist the same instantiation growth again.
+        if self.runtime == OwnerRuntime::Agent {
+            // Join any earlier baseline and commit the residual before exposing the instance.
             owner
-                .add_and_commit_oplog(OplogEntry::grow_memory(live_instantiation_growth))
+                .finalize_instantiation_memory(&tracker, allocated_bytes)
                 .await?;
-            owner
-                .startup_linear_memory_bytes
-                .store(allocated_bytes, Ordering::Release);
+        } else {
+            tracker.reconcile(allocated_bytes, std::time::Instant::now());
         }
+        // Preparation keeps the replay reservation floor and shrinks after reconciliation's
+        // quota callbacks and grant merge. Preserve the pre-merge tracked decision: merging
+        // can adopt a controller, while shrinking an inert grant changes its historical bytes.
+        if grant_is_tracked {
+            retained_grant
+                .lock()
+                .unwrap()
+                .shrink_to(required_grant_bytes);
+        }
+        crate::metrics::wasm::record_worker_allocated_linear_memory(allocated_bytes);
 
         Ok(())
     }
@@ -1154,19 +1419,22 @@ impl<Ctx: WorkerCtx> HostedInstance<Ctx> {
         self.store.into_data()
     }
 
+    pub(crate) fn into_returned_context(self) -> ObservedPrimaryStore<Ctx> {
+        self.store
+            .data()
+            .durable_ctx()
+            .begin_stream_runtime_teardown();
+        self.store.into_data()
+    }
+
     pub(crate) fn into_parts(self) -> (Instance, ObservedPrimaryStore<Store<Ctx>>) {
         (self.instance, self.store.into_inner())
     }
 
-    pub(crate) async fn prepare_tool_parent_end(
-        &mut self,
-        parent: crate::worker::owner_lane::OwnerInvocationId,
-    ) -> Result<(), WorkerExecutorError> {
-        let errors = crate::durable_host::tool::prepare_tool_parent_end(
-            &mut self.store.as_context_mut(),
-            parent,
-        )
-        .await;
+    pub(crate) async fn prepare_tool_parent_end(&mut self) -> Result<(), WorkerExecutorError> {
+        let errors =
+            crate::durable_host::tool::prepare_tool_parent_end(&mut self.store.as_context_mut())
+                .await;
         self.classify_finalization_errors(errors).await
     }
 
@@ -1354,11 +1622,21 @@ impl<Ctx: WorkerCtx> HostedInstance<Ctx> {
         {
             hook.mutate_completed_reconstruction_response(response);
         }
-        // A trapped or cancelled body keeps its scope through original-context host-only cleanup.
-        let retained_cleanup = matches!(
-            &result,
-            Ok(Ok(super::entity_invocation::EntityBodyOutcome::Cancelled))
-        ) || matches!(&result, Ok(Ok(super::entity_invocation::EntityBodyOutcome::Completed(response))) if super::entity_invocation::is_trapped_tool_response(response));
+        // A returned export cannot re-enter the Store, even when later materialization
+        // fails. Keep its scope through original-context cleanup after Store destruction.
+        let retained_cleanup = self
+            .store
+            .data()
+            .durable_ctx()
+            .entity_body_finalization
+            .guest_returned()
+            || matches!(
+                &result,
+                Ok(Ok(super::entity_invocation::EntityBodyOutcome::Cancelled
+                    | super::entity_invocation::EntityBodyOutcome::Completed(
+                        _
+                    )))
+            );
         let cleanup = if retained_cleanup {
             Ok(())
         } else {
@@ -1394,7 +1672,10 @@ mod monthly_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::{ObservedPrimaryStore, StoreFuelGuard, interrupt_kind_in, resource_capacity_trap};
+    use super::{
+        FailureProvenance, ObservedPrimaryStore, PrimaryStore, StoreFuelGuard,
+        instantiation_failure, interrupt_kind_in, resource_capacity_trap,
+    };
     use crate::metrics::resource_release::{Cause, tests::TestMetrics};
     use crate::workerctx::FuelManagement;
     use futures::FutureExt;
@@ -1435,11 +1716,12 @@ mod tests {
 
     #[test]
     fn epoch_capacity_trap_retains_raw_suspend_only_for_resource_exhaustion() {
+        use golem_common::model::InterruptKind;
         use golem_common::model::agent::AgentMode;
         use golem_common::model::oplog::{
             EphemeralCannotSuspendError, EphemeralFuelExhaustedError,
         };
-        use golem_service_base::error::worker_executor::{InterruptKind, WorkerExecutorError};
+        use golem_service_base::error::worker_executor::WorkerExecutorError;
 
         for exhaustion in [
             AgentError::EphemeralCannotSuspend(EphemeralCannotSuspendError {
@@ -1464,12 +1746,18 @@ mod tests {
     /// Rust component's `_initialize`) fails with `WorkerExecutorError::Interrupted` when the
     /// worker is interrupted during replay. Instantiation must report that as an interruption,
     /// not as a creation failure, so the worker is suspended instead of marked as failed.
+    /// An ephemeral agent error passes through only for the primary Store, and an unavailable
+    /// monthly policy stays a creation failure, so the start retries it.
     #[test]
     #[timeout("10s")]
     async fn instantiation_error_classification_recognises_host_call_interruption()
     -> anyhow::Result<()> {
+        use golem_common::model::InterruptKind;
         use golem_common::model::Timestamp;
-        use golem_service_base::error::worker_executor::{InterruptKind, WorkerExecutorError};
+        use golem_common::model::entity::{AgentEntity, OwnerRuntime};
+        use golem_common::model::oplog::EphemeralCannotSuspendError;
+        use golem_common::model::tool::ToolName;
+        use golem_service_base::error::worker_executor::WorkerExecutorError;
 
         let engine =
             Engine::new(&golem_common::wasmtime_config::create_wasmtime_config_without_fs_cache())?;
@@ -1487,14 +1775,38 @@ mod tests {
         )?;
 
         let suspended_at = Timestamp::now_utc();
-        for (failure, expected) in [
-            (
-                WorkerExecutorError::Interrupted {
-                    kind: InterruptKind::Suspend(suspended_at),
-                },
-                Some(InterruptKind::Suspend(suspended_at)),
+        let interrupted = WorkerExecutorError::Interrupted {
+            kind: InterruptKind::Suspend(suspended_at),
+        };
+        let cannot_suspend = WorkerExecutorError::InvocationFailed {
+            error: AgentError::EphemeralCannotSuspend(EphemeralCannotSuspendError {
+                reason: "monthly memory exhausted".to_string(),
+            }),
+            stderr: String::new(),
+        };
+        let unavailable = WorkerExecutorError::InvocationFailed {
+            error: AgentError::Unknown(
+                crate::services::resource_limits::MonthlyResourceCapacityError::UNAVAILABLE_REASON
+                    .to_string(),
             ),
-            (WorkerExecutorError::runtime("registry unavailable"), None),
+            stderr: String::new(),
+        };
+        let entity = OwnerRuntime::Entity(AgentEntity::Tool(ToolName::try_from("lookup").unwrap()));
+        for (failure, expected, for_agent, for_entity) in [
+            (
+                interrupted.clone(),
+                Some(InterruptKind::Suspend(suspended_at)),
+                Some(interrupted.clone()),
+                Some(interrupted),
+            ),
+            (cannot_suspend.clone(), None, Some(cannot_suspend), None),
+            (unavailable, None, None, None),
+            (
+                WorkerExecutorError::runtime("registry unavailable"),
+                None,
+                None,
+                None,
+            ),
         ] {
             let mut linker = Linker::<()>::new(&engine);
             let host_failure = failure.clone();
@@ -1517,7 +1829,63 @@ mod tests {
                 "the reproducer must exercise Wasmtime's attached backtrace context"
             );
             assert_eq!(interrupt_kind_in(&error), expected, "{failure}");
+            assert_eq!(
+                instantiation_failure(&OwnerRuntime::Agent, &error),
+                for_agent,
+                "{failure}"
+            );
+            assert_eq!(
+                instantiation_failure(&entity, &error),
+                for_entity,
+                "{failure}"
+            );
+            let provenance = match failure {
+                WorkerExecutorError::Interrupted { .. } => FailureProvenance::Lifecycle,
+                _ => FailureProvenance::Host,
+            };
+            assert_eq!(
+                crate::worker::invocation::failure_provenance(&error),
+                provenance,
+                "{failure}"
+            );
         }
+        Ok(())
+    }
+
+    /// A Wasm instruction trap in the start function of the core initializer is a failure of the
+    /// target code, with a Wasm backtrace or without.
+    #[test]
+    #[timeout("10s")]
+    async fn an_unreachable_start_function_is_a_target_instruction_failure() -> anyhow::Result<()> {
+        let engine =
+            Engine::new(&golem_common::wasmtime_config::create_wasmtime_config_without_fs_cache())?;
+        let component = Component::new(
+            &engine,
+            r#"(component
+                (core module $m
+                    (func $init unreachable)
+                    (start $init))
+                (core instance (instantiate $m)))"#,
+        )?;
+        let linker = Linker::<()>::new(&engine);
+        let mut store = wasmtime::Store::new(&engine, ());
+        store.set_fuel(u64::MAX)?;
+        store.set_epoch_deadline(1);
+        let error = linker
+            .instantiate_pre(&component)?
+            .instantiate_async(&mut store)
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            crate::worker::invocation::failure_provenance(&error),
+            FailureProvenance::TargetInstruction,
+            "{error:#}"
+        );
+        assert_eq!(
+            instantiation_failure(&golem_common::model::entity::OwnerRuntime::Agent, &error),
+            None
+        );
         Ok(())
     }
 
@@ -1582,6 +1950,40 @@ mod tests {
         drop(StoreFuelGuard::new(store));
 
         assert_eq!(returned_at.load(Ordering::Acquire), 123);
+        assert!(dropped.load(Ordering::Acquire));
+        Ok(())
+    }
+
+    #[test]
+    fn primary_disposal_retains_context_after_releasing_the_physical_runtime() -> anyhow::Result<()>
+    {
+        let engine =
+            Engine::new(&golem_common::wasmtime_config::create_wasmtime_config_without_fs_cache())?;
+        let returned_at = Arc::new(AtomicU64::new(u64::MAX));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let runtime = super::super::suspension::RuntimeStore::new(
+            super::super::suspension::OwnerSuspension::new(),
+        );
+        let observer = Arc::downgrade(&runtime);
+        let mut store = wasmtime::Store::new(
+            &engine,
+            FuelTestContext {
+                borrowed: true,
+                returned_at: returned_at.clone(),
+                dropped: dropped.clone(),
+            },
+        );
+        store.as_context_mut().set_runtime_observer(runtime)?;
+        store.set_fuel(137)?;
+        let mut store = PrimaryStore::new(store);
+        store.dispose();
+        assert!(observer.upgrade().is_none());
+        assert!(!dropped.load(Ordering::Acquire));
+        assert!(Arc::ptr_eq(&store.data().returned_at, &returned_at));
+        assert_eq!(returned_at.load(Ordering::Acquire), 137);
+        store.data_mut().borrowed = false;
+        store.dispose();
+        drop(store);
         assert!(dropped.load(Ordering::Acquire));
         Ok(())
     }

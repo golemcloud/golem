@@ -23,7 +23,7 @@ use crate::workerctx::ReplayAdmissionStage;
 use futures::future::BoxFuture;
 use golem_common::SafeDisplay;
 use golem_common::model::card::PermissionTarget;
-use golem_common::model::entity::{AgentEntity, InvocationExecutionMode, OwnerRuntime};
+use golem_common::model::entity::{AgentEntity, OwnerRuntime};
 use golem_common::model::oplog::DurableInvocationId;
 use golem_common::model::oplog::payload::types::SerializableToolAdmissionRefusal;
 use golem_service_base::model::auth::AuthCtx;
@@ -56,6 +56,7 @@ pub use state::{CallRecording, ResolvingReplay, SessionState};
 #[cfg(test)]
 use terminal::encode_response;
 pub(crate) use terminal::end_durable_function_access;
+pub(crate) use terminal::end_durable_function_initiation;
 pub(crate) use terminal::finish_span_in_memory;
 pub(crate) use terminal::record_released_resource_span;
 #[cfg(test)]
@@ -185,6 +186,9 @@ pub(super) struct BegunCallExecutionScope {
     /// when it begins, in guest call order, so live execution and replay agree on it. `None`
     /// outside an entity Store with logical key positions, and for accessor calls.
     pub(super) logical_key_position: Option<OplogIndex>,
+    /// The agent invocation that runs when the call begins. The call's retry errors name it, also
+    /// when the call outlives it.
+    pub(super) agent_invocation: Option<golem_common::model::InvocationId>,
 }
 
 impl BegunCallExecutionScope {
@@ -199,6 +203,7 @@ impl BegunCallExecutionScope {
             observational_owner: self.observational_owner,
             invocation_id: self.invocation_id,
             logical_key_position: self.logical_key_position,
+            agent_invocation: self.agent_invocation,
         }
     }
 }
@@ -218,6 +223,8 @@ pub(super) struct CallExecutionScope {
     pub(super) invocation_id: Option<DurableInvocationId>,
     /// See [`BegunCallExecutionScope::logical_key_position`].
     pub(super) logical_key_position: Option<OplogIndex>,
+    /// See [`BegunCallExecutionScope::agent_invocation`].
+    pub(super) agent_invocation: Option<golem_common::model::InvocationId>,
 }
 
 impl CallExecutionScope {
@@ -235,16 +242,48 @@ pub(crate) struct PreparedContextStart<Pair: HostPayloadPair, P: DropPolicy, Ctx
 }
 
 /// The request of an accessor call's `Start`.
-enum AccessRequest<Req, T: 'static, D: HasData + ?Sized + 'static, E = WorkerExecutorError> {
+enum AccessRequest<
+    Req,
+    T: 'static,
+    D: HasData + ?Sized + 'static,
+    Ctx: WorkerCtx,
+    E = WorkerExecutorError,
+> {
     /// A request known when the call is made.
     Ready(Req),
     /// A request built between the durable-scope open and the `Start` write or claim; see
     /// [`DurableCallSession::start_access_with`].
-    Built(AccessRequestBuilder<Req, T, D, E>),
+    Built(AccessRequestBuilder<Req, T, D, Ctx, E>),
+    /// A request derived from the call's own `Start` index; see
+    /// [`DurableCallSession::start_access_with_agent_authority_and_indexed_request`].
+    Indexed(BuildIndexedRequestCallback<Req>),
 }
 
-type AccessRequestBuilder<Req, T, D, E> = Box<
-    dyn for<'a> FnOnce(AccessStartContext, &'a Accessor<T, D>) -> BoxFuture<'a, Result<Req, E>>
+/// The request a live call's `Start` records, resolved after the call's admission.
+enum StartRequest<Req> {
+    Ready(Req),
+    Indexed(BuildIndexedRequestCallback<Req>),
+}
+
+/// Builds a call's request and span metadata from the assigned durable `Start` index during the
+/// oplog's serialized writer step. The flag tells whether the `Start` records a denial, so a
+/// denied call can leave out its input. A replaying call claims its recorded `Start` and never
+/// builds them.
+type BuildIndexedRequestCallback<Req> = Box<
+    dyn FnOnce(
+            OplogIndex,
+            bool,
+        ) -> Result<
+            (Req, Option<golem_common::model::oplog::SpanStarted>),
+            WorkerExecutorError,
+        > + Send,
+>;
+
+type AccessRequestBuilder<Req, T, D, Ctx, E> = Box<
+    dyn for<'a> FnOnce(
+            AccessStartContext,
+            super::initiation_owner::InitiationRequestContext<'a, T, D, Ctx>,
+        ) -> BoxFuture<'a, Result<Req, E>>
         + Send,
 >;
 
@@ -281,7 +320,8 @@ struct OwnedAccessStart<
 > {
     stage: OwnedStartStage<Pair, P, Ctx>,
     get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
-    request: AccessRequest<Pair::Req, T, D, E>,
+    requires_agent_authority: bool,
+    request: AccessRequest<Pair::Req, T, D, Ctx, E>,
     build_span: Option<BuildSpanCallback>,
     span_observer: Option<Arc<dyn CallSpanObserver>>,
     started: oneshot::Sender<Result<DurableCallSession<Pair, P>, E>>,
@@ -311,12 +351,10 @@ pub(crate) struct BegunCall<Pair: HostPayloadPair, P: DropPolicy, Ctx: WorkerCtx
     requires_agent_authority: bool,
     oplog: Arc<dyn Oplog>,
     public_state: PublicDurableWorkerState<Ctx>,
-    primary_runtime: bool,
-    replaying_incomplete_entity: bool,
+    store_replay_state: StoreReplayState,
     tool_entity: bool,
     tool_operation: Option<crate::durable_host::tool::operation::OwnerToolOperation>,
     admission_boundary: Option<SerializableToolAdmissionRefusal>,
-    local_live_tail: Arc<AtomicBool>,
     replay_state: crate::durable_host::replay_state::ReplayState,
     linear_memory: crate::services::linear_memory::LinearMemoryTracker,
     execution_scope: BegunCallExecutionScope,
@@ -353,6 +391,8 @@ pub(crate) struct AccessClaimOptions {
     /// Ownership propagated from a resource created by an earlier observational call. When absent,
     /// initiation captures the current custom-invocation task context.
     pub(crate) observational_owner: Option<OplogIndex>,
+    /// A background observation whose Start is recorded only when its input is ready.
+    pub(crate) deferred_observation: bool,
     pub(crate) scope_replay_recovery: ScopeReplayRecovery,
     /// Set by a durable scope owner that re-executes its effect call-locally (see
     /// [`ScopeReplayRecovery::Reexecute`]) on the children it records inside that scope: a child
@@ -365,6 +405,9 @@ pub(crate) struct AccessClaimOptions {
     /// a `Cancelled` without a partial result, the replay claim drains their records, because a
     /// replayed call parks at that terminal and never makes them again.
     pub(crate) host_internal_calls: bool,
+    /// Opts audited host-internal observations into inert replay when completed tool
+    /// reconstruction parks an outer guest call that has no recorded terminal.
+    pub(crate) abandon_incomplete_host_internal_calls: bool,
     /// The invocation id this call records in its `Start`s and claims them by on replay.
     pub(crate) invocation_id: InvocationIdSource,
     /// The denial a live call records in its `Start` (see [`OplogEntry::Start`]). A call that
@@ -496,13 +539,6 @@ struct AcceptedAccessStart<P: DropPolicy> {
     _policy: PhantomData<P>,
 }
 
-impl<P: DropPolicy> AcceptedAccessStart<P> {
-    fn take(mut self) -> (OplogIndex, PendingUpload) {
-        self.call = None;
-        self.result.take().expect("accepted Start result")
-    }
-}
-
 impl<P: DropPolicy> Drop for AcceptedAccessStart<P> {
     fn drop(&mut self) {
         if let Some(call) = self.call.take() {
@@ -586,30 +622,56 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
     where
         Pair::Req: TryFrom<HostRequest, Error = String>,
     {
-        let entry = ctx.state.oplog.read(self.start_idx).await?;
+        self.load_recorded_request(ctx.state.oplog.clone(), ctx.state.owned_agent_id.agent_id)
+            .await
+    }
+
+    pub(crate) async fn recorded_request_access<T, D, Ctx>(
+        &self,
+        store: &Accessor<T, D>,
+        get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
+    ) -> Result<Pair::Req, WorkerExecutorError>
+    where
+        T: 'static,
+        D: HasData + ?Sized,
+        Ctx: WorkerCtx,
+        Pair::Req: TryFrom<HostRequest, Error = String>,
+    {
+        let (oplog, agent_id) = store.with(|mut access| {
+            let ctx = get_ctx(access.data_mut());
+            (ctx.state.oplog.clone(), ctx.state.owned_agent_id.agent_id)
+        });
+        self.load_recorded_request(oplog, agent_id).await
+    }
+
+    async fn load_recorded_request(
+        &self,
+        oplog: Arc<dyn crate::services::oplog::Oplog>,
+        agent_id: golem_common::model::AgentId,
+    ) -> Result<Pair::Req, WorkerExecutorError>
+    where
+        Pair::Req: TryFrom<HostRequest, Error = String>,
+    {
+        let entry = oplog.read(self.start_idx).await?;
         let OplogEntry::Start {
             request: Some(request),
             ..
         } = entry
         else {
             return Err(WorkerExecutorError::unexpected_oplog_entry(
-                format!("Start with request at {}", self.start_idx),
+                self.start_idx,
                 format!("{entry:?}"),
+                format!("Start with request at {}", self.start_idx),
             ));
         };
-        let request = ctx
-            .state
-            .oplog
-            .download_payload(request)
-            .await
-            .map_err(|error| {
-                WorkerExecutorError::runtime(format!(
-                    "failed to load durable call request at {}: {error}",
-                    self.start_idx
-                ))
-            })?;
+        let request =
+            download_recorded_request(&*oplog, &agent_id, self.start_idx, request).await?;
         Pair::Req::try_from(request).map_err(|actual| {
-            WorkerExecutorError::unexpected_oplog_entry(Pair::FQFN.to_string(), actual)
+            WorkerExecutorError::unexpected_oplog_entry(
+                self.start_idx,
+                Pair::FQFN.to_string(),
+                actual,
+            )
         })
     }
 
@@ -623,8 +685,9 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         match ctx.state.oplog.read(self.start_idx).await? {
             OplogEntry::Start { span_started, .. } => Ok(span_started.map(|span| *span)),
             entry => Err(WorkerExecutorError::unexpected_oplog_entry(
-                format!("Start at {}", self.start_idx),
+                self.start_idx,
                 format!("{entry:?}"),
+                format!("Start at {}", self.start_idx),
             )),
         }
     }
@@ -643,8 +706,32 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         match oplog.read(self.start_idx).await? {
             OplogEntry::Start { span_started, .. } => Ok(span_started.map(|span| *span)),
             entry => Err(WorkerExecutorError::unexpected_oplog_entry(
-                format!("Start at {}", self.start_idx),
+                self.start_idx,
                 format!("{entry:?}"),
+                format!("Start at {}", self.start_idx),
+            )),
+        }
+    }
+
+    /// Whether the claimed `Start` records a denial: the call was refused before it did
+    /// anything.
+    pub async fn recorded_denial_access<T, D, Ctx>(
+        &self,
+        store: &Accessor<T, D>,
+        get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
+    ) -> Result<bool, WorkerExecutorError>
+    where
+        T: 'static,
+        D: HasData + ?Sized,
+        Ctx: WorkerCtx,
+    {
+        let oplog = store.with(|mut access| get_ctx(access.data_mut()).state.oplog.clone());
+        match oplog.read(self.start_idx).await? {
+            OplogEntry::Start { denial, .. } => Ok(denial.is_some()),
+            entry => Err(WorkerExecutorError::unexpected_oplog_entry(
+                self.start_idx,
+                format!("{entry:?}"),
+                format!("Start at {}", self.start_idx),
             )),
         }
     }
@@ -762,6 +849,25 @@ pub(super) enum ReplayedResolution {
 }
 
 type EncodedResponse<Resp> = Box<(Box<Resp>, Vec<u8>)>;
+
+/// Reads the request of the durable call whose `Start` is at `start_idx` in the oplog of
+/// `agent_id`. A request that does not read makes that oplog unreadable at `start_idx`, with its
+/// read class.
+async fn download_recorded_request(
+    oplog: &dyn Oplog,
+    agent_id: &golem_common::model::AgentId,
+    start_idx: OplogIndex,
+    request: OplogPayload<HostRequest>,
+) -> Result<HostRequest, WorkerExecutorError> {
+    use crate::services::oplog::UnreadableOplog;
+
+    oplog
+        .download_payload_classified(request)
+        .await
+        .map_err(|error| {
+            UnreadableOplog::of_payload(agent_id, "durable call request", start_idx, error).into()
+        })
+}
 
 #[cfg(test)]
 mod response_encoding_tests;

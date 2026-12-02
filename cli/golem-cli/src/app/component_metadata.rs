@@ -275,9 +275,9 @@ async fn extract(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use golem_common::model::Empty;
     use golem_common::model::agent::{AgentMode, Snapshotting};
     use golem_common::schema::{AgentConstructorSchema, InputSchema, SchemaGraph};
+    use golem_schema::Empty;
     use test_r::test;
 
     #[test]
@@ -413,9 +413,11 @@ mod tests {
                 methods: vec![],
                 dependencies: vec![],
                 mode: AgentMode::Ephemeral,
+                serial: true,
                 http_mount: None,
                 snapshotting: Snapshotting::Disabled(Empty {}),
                 config: vec![],
+                a2a: None,
             }],
             tools: vec![],
             tool_middlewares: vec![],

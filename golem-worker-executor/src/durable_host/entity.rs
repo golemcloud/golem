@@ -19,6 +19,7 @@
 //! body handle back to [`EntityInvocationDurability::drive_owned`].
 
 use crate::durable_host::DurableWorkerCtx;
+use crate::durable_host::attribution;
 pub(crate) use crate::durable_host::concurrent::EntitySettlementContext;
 use crate::durable_host::concurrent::{
     AccessClaimOptions, DurableCallSession, HistoricalReconstruction, InvocationIdSource,
@@ -26,7 +27,7 @@ use crate::durable_host::concurrent::{
 };
 use crate::durable_host::durable_session::strip_typed_streams;
 use crate::durable_host::replay_state::ReplayState;
-use crate::services::oplog::OplogOps;
+use crate::services::oplog::{OplogOps, OplogReadError, OplogReadSource, UnreadableOplog};
 use crate::services::shutdown::join_or_park_at_runtime_shutdown;
 use crate::worker::entity_invocation::{
     EntityBodyOutcome, EntityInvocationHandle, EntityInvocationResources,
@@ -34,7 +35,7 @@ use crate::worker::entity_invocation::{
 use crate::worker::owner_lane::OwnerInvocationId;
 use crate::workerctx::WorkerCtx;
 use futures::FutureExt;
-use golem_common::model::agent::{AgentPrincipal, Principal};
+use golem_common::model::caller::Caller;
 use golem_common::model::entity::{
     AgentEntity, EntityCallMode, EntityInvocationDescriptor, EntityInvocationId,
     EntityInvocationPlan, EntityInvocationPlanReference, EntityInvocationRequest,
@@ -54,7 +55,7 @@ use golem_common::model::oplog::{
 use golem_common::schema::{IntoTypedSchemaValue, TypedSchemaValue};
 use golem_schema::FromSchema;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use wasmtime::component::{Accessor, HasData};
@@ -122,7 +123,7 @@ enum EntityReconstructionOutcome<R, H> {
 pub struct EntityInvocationDurability {
     handle: DurableCallSession<GolemEntityInvoke, LeaveIncompleteOnDrop>,
     scope: EntityInvocationScope,
-    principal: Principal,
+    caller: Caller,
     parent: OwnerInvocationId,
     call_mode: EntityCallMode,
     operation: EntityInvocationDescriptor,
@@ -135,9 +136,9 @@ pub struct EntityInvocationDurability {
 /// Caller identity captured in guest admission order, before asynchronous dispatch or replay claims.
 #[derive(Clone)]
 pub(crate) struct EntityInvocationKeyContext {
-    caller_key: golem_common::model::IdempotencyKey,
+    caller_key: golem_common::model::InvocationId,
     logical_position: Option<OplogIndex>,
-    stream_session_idempotency_key: golem_common::model::IdempotencyKey,
+    stream_session_idempotency_key: golem_common::model::InvocationId,
 }
 
 impl EntityInvocationKeyContext {
@@ -161,8 +162,8 @@ impl EntityInvocationKeyContext {
         };
         let stream_parent_key = ctx
             .entity_invocation_scope()
-            .map(|scope| scope.stream_session_idempotency_key().clone())
-            .unwrap_or_else(|| caller_key.clone());
+            .map(|scope| *scope.stream_session_idempotency_key())
+            .unwrap_or(caller_key);
         let stream_session_idempotency_key =
             derive_entity_stream_session_key(&stream_parent_key, logical_position, attempt_ordinal);
         Ok(Self {
@@ -174,10 +175,10 @@ impl EntityInvocationKeyContext {
 }
 
 fn derive_entity_stream_session_key(
-    parent: &golem_common::model::IdempotencyKey,
+    parent: &golem_common::model::InvocationId,
     logical_position: Option<OplogIndex>,
     attempt_ordinal: u64,
-) -> golem_common::model::IdempotencyKey {
+) -> golem_common::model::InvocationId {
     let mut stream_name = b"golem:entity-stream-session:v1\0".to_vec();
     match logical_position {
         Some(position) => {
@@ -189,7 +190,7 @@ fn derive_entity_stream_session_key(
             stream_name.extend_from_slice(&attempt_ordinal.to_be_bytes());
         }
     }
-    golem_common::model::IdempotencyKey::derived_from_bytes(parent, &stream_name)
+    uuid::Uuid::new_v5(&parent.0, &stream_name).into()
 }
 
 fn entity_span_started(
@@ -209,7 +210,7 @@ fn entity_span_started(
         parent_span_id: Some(parent_span_id),
         links: Vec::new(),
         started_at: golem_common::model::Timestamp::now_utc(),
-        attributes: AttributeMap(HashMap::from([
+        attributes: AttributeMap(BTreeMap::from([
             (
                 "name".to_string(),
                 AttributeValue::String("entity-invocation".to_string()),
@@ -241,11 +242,21 @@ fn tool_terminal_outcome(
         SerializableToolOperationTerminal::from_value(value.value()).map_err(|error| {
             WorkerExecutorError::runtime(format!("invalid durable tool terminal: {error}"))
         })?;
+    use golem_common::model::oplog::payload::types::RecordedToolResult;
     Ok(match terminal.result {
-        Ok(_) => SpanOutcome::Completed,
-        Err(SerializableToolRpcError::Denied(_)) => SpanOutcome::Denied,
-        Err(SerializableToolRpcError::Cancelled) => SpanOutcome::Cancelled,
-        Err(_) => SpanOutcome::Failed,
+        RecordedToolResult::Inline(Ok(_))
+        | RecordedToolResult::Remote {
+            custom_error: None, ..
+        } => SpanOutcome::Completed,
+        RecordedToolResult::Inline(Err(SerializableToolRpcError::Denied(_))) => SpanOutcome::Denied,
+        RecordedToolResult::Inline(Err(SerializableToolRpcError::Cancelled)) => {
+            SpanOutcome::Cancelled
+        }
+        RecordedToolResult::Inline(Err(_))
+        | RecordedToolResult::Remote {
+            custom_error: Some(_),
+            ..
+        } => SpanOutcome::Failed,
     })
 }
 
@@ -309,7 +320,7 @@ impl EntityInvocationDurability {
         parent: OwnerInvocationId,
         key_context: &EntityInvocationKeyContext,
         entity: AgentEntity,
-        principal: Principal,
+        caller: Caller,
         call_mode: EntityCallMode,
         operation: EntityInvocationDescriptor,
         plan: EntityInvocationPlanReference,
@@ -332,7 +343,7 @@ impl EntityInvocationDurability {
             entity: entity.clone(),
             call_mode,
             operation,
-            principal,
+            caller,
             plan,
             authority_wallet: store
                 .with(|mut access| get_ctx(access.data_mut()).agent_wallet_cards_snapshot()),
@@ -345,15 +356,23 @@ impl EntityInvocationDurability {
         let request = HostRequestEntityInvocation {
             metadata: encoded_metadata,
             input: strip_typed_streams(&input),
-            stream_session_idempotency_key: key_context.stream_session_idempotency_key.clone(),
+            stream_session_idempotency_key: key_context.stream_session_idempotency_key,
         };
         let started_input = request.input.clone();
         let (trace_id, trace_states, parent_span_id) = store.with(|mut access| {
             let ctx = get_ctx(access.data_mut());
             (
-                ctx.state.invocation_context.trace_id.clone(),
-                ctx.state.invocation_context.trace_states.clone(),
-                ctx.state.current_span_id.clone(),
+                ctx.state
+                    .invocation_state()
+                    .invocation_context
+                    .trace_id
+                    .clone(),
+                ctx.state
+                    .invocation_state()
+                    .invocation_context
+                    .trace_states
+                    .clone(),
+                ctx.state.invocation_state().current_span_id.clone(),
             )
         });
         let span_started = entity_span_started(
@@ -382,7 +401,7 @@ impl EntityInvocationDurability {
             get_ctx,
             parent,
             key_context,
-            key_context.stream_session_idempotency_key.clone(),
+            key_context.stream_session_idempotency_key,
             handle,
             metadata,
             started_input,
@@ -445,15 +464,14 @@ impl EntityInvocationDurability {
             // The original incomplete-child repair retained the child after refusing its
             // parent's live admission. Reconstruct and validate that child here as well.
         }
-        match load_recorded_request(store, get_ctx, handle.start_index()).await? {
+        let start_index = handle.start_index();
+        match load_recorded_request(store, get_ctx, start_index).await? {
             HostRequest::EntityInvocation(request) => {
+                let owner = store
+                    .with(|mut access| get_ctx(access.data_mut()).state.owned_agent_id.agent_id);
                 let metadata =
                     desert_rust::deserialize::<EntityInvocationRequest>(&request.metadata)
-                        .map_err(|error| {
-                            WorkerExecutorError::runtime(format!(
-                                "failed to decode recorded entity invocation metadata: {error}"
-                            ))
-                        })?;
+                        .map_err(|_| undecodable_entity_metadata(&owner, start_index))?;
                 Ok(ToolInvocationReplayOutcome::Accepted(Box::new(
                     Self::from_started_request(
                         store,
@@ -486,10 +504,11 @@ impl EntityInvocationDurability {
                 let expected = skipped_tool_terminal(request.error).await?;
                 let response = match handle.replay_reconstruction_access(store, get_ctx).await? {
                     ReconstructionReplayOutcome::Replayed(recorded) => {
-                        validate_recorded_rejection_terminal(recorded, &expected)?
+                        validate_recorded_rejection_terminal(start_index, recorded, &expected)?
                     }
                     ReconstructionReplayOutcome::Cancelled(_) => {
                         return Err(WorkerExecutorError::unexpected_oplog_entry(
+                            start_index,
                             "completed predispatch rejection terminal",
                             "cancelled rejection terminal",
                         ));
@@ -510,8 +529,9 @@ impl EntityInvocationDurability {
                 Ok(ToolInvocationReplayOutcome::Rejected(Box::new(response)))
             }
             actual => Err(WorkerExecutorError::unexpected_oplog_entry(
-                "accepted entity invocation or predispatch tool rejection request",
+                start_index,
                 format!("{actual:?}"),
+                "accepted entity invocation or predispatch tool rejection request",
             )),
         }
     }
@@ -521,7 +541,7 @@ impl EntityInvocationDurability {
         get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
         parent: OwnerInvocationId,
         key_context: &EntityInvocationKeyContext,
-        stream_session_idempotency_key: golem_common::model::IdempotencyKey,
+        stream_session_idempotency_key: golem_common::model::InvocationId,
         mut handle: DurableCallSession<GolemEntityInvoke, LeaveIncompleteOnDrop>,
         metadata: EntityInvocationRequest,
         input: TypedSchemaValue,
@@ -533,14 +553,19 @@ impl EntityInvocationDurability {
         Ctx: WorkerCtx,
     {
         let parent_start_index = parent.start_index();
-        let (owner, invocation_scope_card, interest) = store.with(|mut access| {
-            let ctx = get_ctx(access.data_mut());
-            (
-                ctx.state.owned_agent_id.clone(),
-                ctx.current_invocation_scope_card(),
-                ctx.state.owner_wallet.interest.clone(),
-            )
-        });
+        // The entity inherits the scope card of the call that started it, also when the
+        // invocation's export returned since.
+        let (owner, invocation_scope_card, enclosing_invocation_id, interest, calling_principal) =
+            attribution::with_import_access(store, |mut access| {
+                let ctx = get_ctx(access.data_mut());
+                (
+                    ctx.state.owned_agent_id.clone(),
+                    ctx.current_invocation_scope_card(),
+                    ctx.current_invocation_id(),
+                    ctx.state.owner_wallet.interest.clone(),
+                    ctx.self_principal(),
+                )
+            });
         let invocation_id = EntityInvocationId::new(
             OwnedAgentEntityId {
                 owner: owner.clone(),
@@ -556,13 +581,15 @@ impl EntityInvocationDurability {
                 .map(|scope| scope.root_card_ids.as_slice())
                 .unwrap_or_default(),
         );
-        let calling_principal = Principal::Agent(AgentPrincipal {
-            agent_id: owner.agent_id.clone(),
-        });
-        let idempotency_key = golem_common::model::IdempotencyKey::derived(
-            &key_context.caller_key,
-            key_context.logical_position.unwrap_or(handle.start_index()),
-        );
+        let idempotency_key = uuid::Uuid::new_v5(
+            &key_context.caller_key.0,
+            format!(
+                "oplog-index-{}",
+                key_context.logical_position.unwrap_or(handle.start_index())
+            )
+            .as_bytes(),
+        )
+        .into();
         let operation = metadata.operation;
         let resolved_position = resolve_recorded_plan(
             store,
@@ -581,7 +608,7 @@ impl EntityInvocationDurability {
                     .expect("replayed entity invocation must own a reconstruction claim"),
             )
         };
-        let principal = metadata.principal;
+        let caller = metadata.caller;
         let activation = Arc::new(resolved_position.layer().activation().clone());
         let execution_mode = if handle.is_live() {
             InvocationExecutionMode::Live
@@ -617,11 +644,12 @@ impl EntityInvocationDurability {
         .map_err(WorkerExecutorError::runtime)?
         .with_authority_wallet(metadata.authority_wallet)
         .with_invocation_scope_card(invocation_scope_card)
+        .with_enclosing_invocation_id(enclosing_invocation_id)
         .with_span_started(span_started);
         Ok(Self {
             handle,
             scope,
-            principal,
+            caller,
             parent,
             call_mode: metadata.call_mode,
             operation,
@@ -646,8 +674,8 @@ impl EntityInvocationDurability {
         self.scope_interest.clone()
     }
 
-    pub fn principal(&self) -> &Principal {
-        &self.principal
+    pub fn caller(&self) -> &Caller {
+        &self.caller
     }
 
     pub fn operation(&self) -> &EntityInvocationDescriptor {
@@ -688,7 +716,7 @@ impl EntityInvocationDurability {
         let Self {
             handle,
             scope,
-            principal,
+            caller,
             parent,
             call_mode,
             operation,
@@ -700,17 +728,20 @@ impl EntityInvocationDurability {
         // An empty body has nothing to reconstruct before the caller can replay its later
         // host calls. Those calls must advance the cursor before incomplete repair can finish.
         ready_for_caller_replay();
+        let start_index = handle.start_index();
         let (handle, cancelled) = match handle.replay_entity_owned(context, false).await? {
             ReconstructionReplayOutcome::Incomplete(handle) => (handle, false),
             ReconstructionReplayOutcome::LiveAdmissionCancelled(handle) => (handle, true),
             ReconstructionReplayOutcome::Replayed(_) => {
                 return Err(WorkerExecutorError::unexpected_oplog_entry(
+                    start_index,
                     "incomplete entity invocation Start",
                     "completed entity invocation terminal",
                 ));
             }
             ReconstructionReplayOutcome::Cancelled(_) => {
                 return Err(WorkerExecutorError::unexpected_oplog_entry(
+                    start_index,
                     "incomplete entity invocation Start",
                     "cancelled entity invocation terminal",
                 ));
@@ -726,13 +757,14 @@ impl EntityInvocationDurability {
             scope.activation().clone(),
             scope.calling_principal().clone(),
             InvocationExecutionMode::Live,
-            scope.idempotency_key().clone(),
+            *scope.idempotency_key(),
             scope.logical_key_positions(),
-            scope.stream_session_idempotency_key().clone(),
+            *scope.stream_session_idempotency_key(),
         )
         .map_err(WorkerExecutorError::runtime)?
         .with_authority_wallet(scope.authority_wallet().to_vec())
         .with_invocation_scope_card(scope.invocation_scope_card().cloned())
+        .with_enclosing_invocation_id(scope.enclosing_invocation_id().cloned())
         .with_span_started(
             scope
                 .span_started()
@@ -743,7 +775,7 @@ impl EntityInvocationDurability {
         let durability = Self {
             handle,
             scope,
-            principal,
+            caller,
             parent,
             call_mode,
             operation,
@@ -780,6 +812,7 @@ impl EntityInvocationDurability {
             .await?
             .ok_or_else(|| {
                 WorkerExecutorError::unexpected_oplog_entry(
+                    self.handle.start_index(),
                     format!(
                         "recorded terminal for completed entity invocation {}",
                         self.scope.invocation_id()
@@ -798,8 +831,9 @@ impl EntityInvocationDurability {
             } => (response, true),
             actual => {
                 return Err(WorkerExecutorError::unexpected_oplog_entry(
-                    "entity End response or Cancelled partial response",
+                    self.handle.start_index(),
                     format!("{actual:?}"),
+                    "entity End response or Cancelled partial response",
                 ));
             }
         };
@@ -810,6 +844,7 @@ impl EntityInvocationDurability {
         })?;
         let response: HostResponseEntityInvocation = response.try_into().map_err(|actual| {
             WorkerExecutorError::unexpected_oplog_entry(
+                self.handle.start_index(),
                 "entity invocation terminal response",
                 actual,
             )
@@ -830,6 +865,7 @@ impl EntityInvocationDurability {
         response: HostResponseEntityInvocation,
     ) -> Result<EntityInvocationDurabilityOutcome, WorkerExecutorError> {
         let completed = self.scope.mode() == InvocationExecutionMode::ReplayingCompleted;
+        let start_index = self.handle.start_index();
         let span_id = self
             .scope
             .span_started()
@@ -855,6 +891,7 @@ impl EntityInvocationDurability {
                 ReconstructionReplayOutcome::Replayed(recorded) if recorded == response => recorded,
                 ReconstructionReplayOutcome::Replayed(recorded) => {
                     return Err(WorkerExecutorError::unexpected_oplog_entry(
+                        start_index,
                         "recorded no-body entity terminal",
                         format!("preflight selected {response:?}, replay returned {recorded:?}"),
                     ));
@@ -891,6 +928,7 @@ impl EntityInvocationDurability {
         context: &EntitySettlementContext<Ctx>,
     ) -> Result<EntityInvocationDurabilityOutcome, WorkerExecutorError> {
         let completed = self.scope.mode() == InvocationExecutionMode::ReplayingCompleted;
+        let start_index = self.handle.start_index();
         let Self {
             handle,
             mut historical_reconstruction,
@@ -909,10 +947,11 @@ impl EntityInvocationDurability {
         } else {
             match handle.replay_entity_owned(context, completed).await? {
                 ReconstructionReplayOutcome::Cancelled(recorded) => {
-                    validate_recorded_cancellation_terminal(recorded, &response)?
+                    validate_recorded_cancellation_terminal(start_index, recorded, &response)?
                 }
                 ReconstructionReplayOutcome::Replayed(_) => {
                     return Err(WorkerExecutorError::unexpected_oplog_entry(
+                        start_index,
                         "cancelled entity invocation terminal",
                         "completed entity invocation terminal",
                     ));
@@ -1097,6 +1136,16 @@ impl EntityInvocationDurability {
                         context
                             .replay
                             .await_unconsumed_scope_entry(invocation.start_index(), active_bodies),
+                        BodyRecords {
+                            claimed: context
+                                .replay
+                                .await_body_records_claimed(invocation.start_index()),
+                            left: || {
+                                context
+                                    .replay
+                                    .retained_record_of_body(invocation.start_index())
+                            },
+                        },
                         || abort.abort(),
                         historical_reconstruction,
                         cancellation.as_ref(),
@@ -1204,9 +1253,17 @@ where
     let (trace_id, trace_states, parent_span_id) = store.with(|mut access| {
         let ctx = get_ctx(access.data_mut());
         (
-            ctx.state.invocation_context.trace_id.clone(),
-            ctx.state.invocation_context.trace_states.clone(),
-            ctx.state.current_span_id.clone(),
+            ctx.state
+                .invocation_state()
+                .invocation_context
+                .trace_id
+                .clone(),
+            ctx.state
+                .invocation_state()
+                .invocation_context
+                .trace_states
+                .clone(),
+            ctx.state.invocation_state().current_span_id.clone(),
         )
     });
     let span_started = SpanStarted {
@@ -1216,7 +1273,7 @@ where
         parent_span_id: Some(parent_span_id),
         links: Vec::new(),
         started_at: golem_common::model::Timestamp::now_utc(),
-        attributes: AttributeMap(HashMap::from([
+        attributes: AttributeMap(BTreeMap::from([
             (
                 "name".to_string(),
                 AttributeValue::String("entity-invocation".to_string()),
@@ -1276,7 +1333,7 @@ async fn skipped_tool_terminal(
     encode_tool_terminal(
         SerializableToolOperationTerminal {
             body_execution: SerializableEntityBodyExecution::Skipped,
-            result: Err(error),
+            result: Err(error).into(),
             admission_refusal: None,
         },
         "failed to encode skipped tool terminal",
@@ -1290,7 +1347,7 @@ pub(crate) async fn cancelled_tool_terminal(
     encode_tool_terminal(
         SerializableToolOperationTerminal {
             body_execution,
-            result: Err(SerializableToolRpcError::Cancelled),
+            result: Err(SerializableToolRpcError::Cancelled).into(),
             admission_refusal: None,
         },
         "failed to encode entity cancellation terminal",
@@ -1299,6 +1356,7 @@ pub(crate) async fn cancelled_tool_terminal(
 }
 
 fn validate_recorded_rejection_terminal(
+    start_index: OplogIndex,
     recorded: HostResponseEntityInvocation,
     expected: &HostResponseEntityInvocation,
 ) -> Result<HostResponseEntityInvocation, WorkerExecutorError> {
@@ -1306,6 +1364,7 @@ fn validate_recorded_rejection_terminal(
         Ok(recorded)
     } else {
         Err(WorkerExecutorError::unexpected_oplog_entry(
+            start_index,
             "predispatch rejection terminal matching its recorded Start decision",
             "completed rejection terminal carried a different response",
         ))
@@ -1313,6 +1372,7 @@ fn validate_recorded_rejection_terminal(
 }
 
 fn validate_recorded_cancellation_terminal(
+    start_index: OplogIndex,
     recorded: HostResponseEntityInvocation,
     expected: &HostResponseEntityInvocation,
 ) -> Result<HostResponseEntityInvocation, WorkerExecutorError> {
@@ -1320,6 +1380,7 @@ fn validate_recorded_cancellation_terminal(
         Ok(recorded)
     } else {
         Err(WorkerExecutorError::unexpected_oplog_entry(
+            start_index,
             "recorded skipped-body tool cancellation terminal",
             "cancelled entity terminal carried a different partial response",
         ))
@@ -1346,14 +1407,17 @@ where
             let request = load_recorded_request(store, get_ctx, *root_start_index).await?;
             let HostRequest::EntityInvocation(request) = request else {
                 return Err(WorkerExecutorError::unexpected_oplog_entry(
-                    "root entity invocation request",
+                    *root_start_index,
                     format!("{request:?}"),
+                    "root entity invocation request",
                 ));
             };
             Some(request.metadata)
         }
     };
+    let owner = store.with(|mut access| get_ctx(access.data_mut()).state.owned_agent_id.agent_id);
     resolve_recorded_plan_from_root_payload(
+        &owner,
         current_start_index,
         entity,
         reference,
@@ -1361,7 +1425,24 @@ where
     )
 }
 
+/// The read error of recorded entity invocation metadata that does not decode. A decoder error can
+/// hold stored values, so the error names only the owner and the `Start` that holds the metadata.
+fn undecodable_entity_metadata(
+    owner: &golem_common::model::AgentId,
+    start_index: OplogIndex,
+) -> WorkerExecutorError {
+    UnreadableOplog::new(
+        owner,
+        OplogReadError::corruption(
+            OplogReadSource::Other("entity invocation metadata"),
+            format!("failed to decode the entity invocation metadata at oplog index {start_index}"),
+        ),
+    )
+    .into()
+}
+
 fn resolve_recorded_plan_from_root_payload(
+    owner: &golem_common::model::AgentId,
     current_start_index: OplogIndex,
     entity: &AgentEntity,
     reference: EntityInvocationPlanReference,
@@ -1382,11 +1463,7 @@ fn resolve_recorded_plan_from_root_payload(
                 desert_rust::deserialize::<EntityInvocationRequest>(root_metadata.ok_or_else(
                     || WorkerExecutorError::runtime("missing root entity invocation metadata"),
                 )?)
-                .map_err(|error| {
-                    WorkerExecutorError::runtime(format!(
-                        "failed to decode root entity invocation metadata: {error}"
-                    ))
-                })?;
+                .map_err(|_| undecodable_entity_metadata(owner, root_start_index))?;
             let EntityInvocationPlanReference::Root { plan } = metadata.plan else {
                 return Err(WorkerExecutorError::runtime(
                     "descendant entity invocation does not reference a plan root",
@@ -1427,8 +1504,9 @@ where
     } = entry
     else {
         return Err(WorkerExecutorError::unexpected_oplog_entry(
-            format!("entity invocation Start with request at {start_index}"),
+            start_index,
             format!("{entry:?}"),
+            format!("entity invocation Start with request at {start_index}"),
         ));
     };
     oplog.download_payload(request).await.map_err(|error| {
@@ -1438,36 +1516,35 @@ where
     })
 }
 
-/// Fails a settled entity body that returned without claiming one of its recorded descendant
-/// `Start`s. The cursor retains unclaimed `Start`s instead of parking on them, so this is the
-/// structural divergence a stalled cursor used to surface through
-/// [`ReplayState::await_unconsumed_scope_entry`]. Only outcomes whose body ran to completion are
-/// checked: an aborted or cancelled body legitimately leaves its recorded subtree unclaimed.
+/// Fails a settled entity body that left a retained `Start` whose nearest entity body it is:
+/// the body did not claim a call it recorded. The cursor retains unclaimed `Start`s instead of
+/// parking on them, so this is the structural divergence a stalled cursor used to surface through
+/// [`ReplayState::await_unconsumed_scope_entry`]. A body with a recorded `Cancelled` is aborted
+/// only after it claimed its recorded calls, so it is checked like a completed body. A body that
+/// the live caller cancelled during an incomplete replay is not: the cancellation stops it before
+/// it re-claims its calls.
 async fn ensure_body_claimed_retained_descendants<R, H>(
     replay_state: &ReplayState,
     invocation: &EntityInvocationId,
     reconstruction: &EntityReconstructionOutcome<R, H>,
 ) -> Result<(), WorkerExecutorError> {
-    let body_completed = match reconstruction {
+    let checked = match reconstruction {
         EntityReconstructionOutcome::Replayed(_)
-        | EntityReconstructionOutcome::Incomplete { .. } => true,
-        EntityReconstructionOutcome::Cancelled(_)
-        | EntityReconstructionOutcome::IncompleteCancelled { .. }
+        | EntityReconstructionOutcome::Incomplete { .. }
+        | EntityReconstructionOutcome::Cancelled(_) => true,
+        EntityReconstructionOutcome::IncompleteCancelled { .. }
         | EntityReconstructionOutcome::IncompleteLiveAdmissionCancelled { .. } => false,
     };
-    if !body_completed {
+    if !checked {
         return Ok(());
     }
-    let active_bodies = replay_state
-        .historical_reconstruction_bodies()
-        .borrow()
-        .clone();
     match replay_state
-        .unclaimed_retained_descendant(invocation.start_index(), active_bodies)
+        .retained_record_of_body(invocation.start_index())
         .await?
     {
         None => Ok(()),
         Some(unclaimed) => Err(WorkerExecutorError::unexpected_oplog_entry(
+            unclaimed,
             format!("completed replay body for {invocation}"),
             format!("entity body returned before consuming its recorded descendant at {unclaimed}"),
         )),
@@ -1488,12 +1565,21 @@ impl ReconstructionGuard for HistoricalReconstruction {
     }
 }
 
-async fn coordinate_entity_reconstruction<R, H, B, F, S, A, G>(
+/// The calls an entity body recorded before the cursor's position: `claimed` resolves once the
+/// body claimed all of them, and `left` returns one it did not claim.
+struct BodyRecords<C, L> {
+    claimed: C,
+    left: L,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn coordinate_entity_reconstruction<R, H, B, F, S, C, L, LF, A, G>(
     invocation: &EntityInvocationId,
     execution_mode: InvocationExecutionMode,
     body: B,
     replay: F,
     structural_stall: S,
+    body_records: BodyRecords<C, L>,
     abort: A,
     mut historical_reconstruction: Option<G>,
     cancellation: Option<&tokio_util::sync::CancellationToken>,
@@ -1503,6 +1589,9 @@ where
     B: Future<Output = Result<EntityBodyOutcome<R>, WorkerExecutorError>>,
     F: Future<Output = Result<EntityReconstructionResolution<R, H>, WorkerExecutorError>>,
     S: Future<Output = Result<OplogIndex, WorkerExecutorError>>,
+    C: Future<Output = Result<(), WorkerExecutorError>>,
+    L: FnOnce() -> LF,
+    LF: Future<Output = Result<Option<OplogIndex>, WorkerExecutorError>>,
     A: FnOnce(),
     G: ReconstructionGuard,
 {
@@ -1512,6 +1601,7 @@ where
         body,
         replay,
         structural_stall,
+        body_records,
         abort,
         &mut historical_reconstruction,
         cancellation,
@@ -1519,12 +1609,14 @@ where
     .await
 }
 
-async fn coordinate_entity_reconstruction_inner<R, H, B, F, S, A, G>(
+#[allow(clippy::too_many_arguments)]
+async fn coordinate_entity_reconstruction_inner<R, H, B, F, S, C, L, LF, A, G>(
     invocation: &EntityInvocationId,
     _execution_mode: InvocationExecutionMode,
     body: B,
     replay: F,
     structural_stall: S,
+    body_records: BodyRecords<C, L>,
     abort: A,
     historical_reconstruction: &mut Option<G>,
     _cancellation: Option<&tokio_util::sync::CancellationToken>,
@@ -1534,12 +1626,20 @@ where
     B: Future<Output = Result<EntityBodyOutcome<R>, WorkerExecutorError>>,
     F: Future<Output = Result<EntityReconstructionResolution<R, H>, WorkerExecutorError>>,
     S: Future<Output = Result<OplogIndex, WorkerExecutorError>>,
+    C: Future<Output = Result<(), WorkerExecutorError>>,
+    L: FnOnce() -> LF,
+    LF: Future<Output = Result<Option<OplogIndex>, WorkerExecutorError>>,
     A: FnOnce(),
     G: ReconstructionGuard,
 {
+    let BodyRecords {
+        claimed: records_claimed,
+        left: records_left,
+    } = body_records;
     tokio::pin!(body);
     tokio::pin!(replay);
     tokio::pin!(structural_stall);
+    tokio::pin!(records_claimed);
 
     enum First<B, R> {
         Body(B),
@@ -1563,7 +1663,7 @@ where
                         replay_result = &mut replay => replay_result,
                         stalled_at = &mut structural_stall => {
                             let stalled_at = stalled_at?;
-                            return Err(WorkerExecutorError::unexpected_oplog_entry(
+                            return Err(WorkerExecutorError::unexpected_oplog_entry(stalled_at,
                                 format!("completed replay body for {invocation}"),
                                 format!("entity body returned before consuming its recorded descendant at {stalled_at}"),
                             ));
@@ -1591,6 +1691,43 @@ where
 
     match replay_result {
         EntityReconstructionResolution::Cancelled(recorded) => {
+            // The cursor committed the body's recorded `Cancelled`, and every record of the body
+            // precedes it. The body is aborted only once it claimed those records, so a closed
+            // call returns its recorded result and an unclosed one resolves as incomplete,
+            // exactly as the live run left it.
+            let body_result = match body_result {
+                Some(result) => Some(result),
+                None => tokio::select! {
+                    claimed = &mut records_claimed => {
+                        if let Err(error) = claimed {
+                            abort.take().unwrap()();
+                            let _ = body.await;
+                            if let Some(reconstruction) = historical_reconstruction.as_mut() {
+                                reconstruction.body_settled();
+                            }
+                            return Err(error);
+                        }
+                        None
+                    }
+                    result = &mut body => {
+                        if let Some(reconstruction) = historical_reconstruction.as_mut() {
+                            reconstruction.body_settled();
+                        }
+                        Some(result)
+                    }
+                },
+            };
+            if body_result.is_some()
+                && let Some(unclaimed) = records_left().await?
+            {
+                return Err(WorkerExecutorError::unexpected_oplog_entry(
+                    unclaimed,
+                    format!("cancelled replay body for {invocation}"),
+                    format!(
+                        "entity body returned before consuming its recorded descendant at {unclaimed}"
+                    ),
+                ));
+            }
             abort.take().unwrap()();
             let joined = if let Some(result) = body_result {
                 result
@@ -1617,6 +1754,7 @@ where
             };
             if reconstructed != EntityBodyOutcome::Completed(recorded) {
                 return Err(WorkerExecutorError::unexpected_oplog_entry(
+                    invocation.start_index(),
                     format!("recorded entity invocation result for {invocation}"),
                     format!("reconstructed a different result for {invocation}"),
                 ));
@@ -1673,11 +1811,12 @@ where
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use golem_common::model::AgentId;
     use golem_common::model::account::{AccountEmail, AccountId};
-    use golem_common::model::agent::{AgentPrincipal, AgentTypeName};
+    use golem_common::model::agent::AgentTypeName;
+    use golem_common::model::caller::{AgentPrincipal, Principal};
     use golem_common::model::component::ComponentId;
     use golem_common::model::deployment::DeploymentRevision;
     use golem_common::model::entity::{
@@ -1698,6 +1837,17 @@ mod tests {
     use test_r::test;
     use tokio::sync::oneshot;
 
+    #[allow(clippy::type_complexity)]
+    fn no_body_records() -> BodyRecords<
+        std::future::Ready<Result<(), WorkerExecutorError>>,
+        fn() -> std::future::Ready<Result<Option<OplogIndex>, WorkerExecutorError>>,
+    > {
+        BodyRecords {
+            claimed: std::future::ready(Ok(())),
+            left: || std::future::ready(Ok(None)),
+        }
+    }
+
     fn no_structural_stall() -> impl Future<Output = Result<OplogIndex, WorkerExecutorError>> {
         std::future::pending()
     }
@@ -1705,10 +1855,7 @@ mod tests {
     fn invocation() -> EntityInvocationId {
         let owner = golem_common::model::OwnedAgentId::new(
             EnvironmentId::new(),
-            &AgentId {
-                component_id: ComponentId::new(),
-                agent_id: "owner".to_string(),
-            },
+            &AgentId::from_parts(7, 1),
         );
         EntityInvocationId::new(
             OwnedAgentEntityId {
@@ -1774,7 +1921,7 @@ mod tests {
             HostResponseEntityInvocation {
                 result: Ok(SerializableToolOperationTerminal {
                     body_execution: SerializableEntityBodyExecution::Executed,
-                    result,
+                    result: result.into(),
                     admission_refusal: None,
                 }
                 .into_typed_schema_value()
@@ -1815,6 +1962,7 @@ mod tests {
         Tool {
             version: "1.0.0".to_string(),
             requires_filesystem: false,
+            http_mount: None,
             commands: CommandTree { nodes: Vec::new() },
             schema: SchemaGraph::empty(),
         }
@@ -1868,6 +2016,7 @@ mod tests {
             secret_keys_revealable: SecretKeyScope::All,
             filesystem_access: ToolFilesystemAccess::Unset,
             source,
+            shell: false,
         };
         EntityActivation::new(
             ExecutableTarget::new(component_id, component_revision),
@@ -1901,9 +2050,13 @@ mod tests {
                     errors: Vec::new(),
                 },
             }),
-            principal: Principal::Agent(AgentPrincipal {
-                agent_id: owner.agent_id,
-            }),
+            caller: Caller::entry(Principal::Agent(AgentPrincipal::of_agent(
+                "https://golem.test".to_string(),
+                owner.agent_id,
+                golem_common::model::AgentFingerprint(uuid::Uuid::nil()),
+                AgentTypeName("Test".to_string()),
+                owner.environment_id,
+            ))),
             plan,
             authority_wallet: Vec::new(),
         })
@@ -1941,6 +2094,23 @@ mod tests {
         .unwrap()
     }
 
+    fn test_owner() -> golem_common::model::AgentId {
+        golem_common::model::AgentId::from_parts(0x1628, 0xe1)
+    }
+
+    pub(crate) fn middleware_position() -> ResolvedEntityInvocationPosition {
+        resolve_recorded_plan_from_root_payload(
+            &test_owner(),
+            OplogIndex::from_u64(42),
+            &AgentEntity::ToolMiddleware(ToolMiddlewareName::try_from("audit").unwrap()),
+            EntityInvocationPlanReference::Root {
+                plan: three_layer_plan(),
+            },
+            None,
+        )
+        .unwrap()
+    }
+
     #[test]
     fn resolve_recorded_plan_descendant_retains_root_and_advances_chain() {
         let root = OplogIndex::from_u64(42);
@@ -1948,6 +2118,7 @@ mod tests {
             plan: three_layer_plan(),
         });
         let resolved = resolve_recorded_plan_from_root_payload(
+            &test_owner(),
             OplogIndex::from_u64(61),
             &AgentEntity::ToolMiddleware(ToolMiddlewareName::try_from("audit").unwrap()),
             EntityInvocationPlanReference::Descendant {
@@ -1973,6 +2144,7 @@ mod tests {
         assert_eq!(parameters.value(), &SchemaValue::U64(7));
 
         let leaf = resolve_recorded_plan_from_root_payload(
+            &test_owner(),
             OplogIndex::from_u64(62),
             &AgentEntity::Tool(ToolName::try_from("entity").unwrap()),
             EntityInvocationPlanReference::Descendant {
@@ -1997,6 +2169,7 @@ mod tests {
         for (current, position) in [(42, 1), (41, 1), (61, 0), (61, 3)] {
             assert!(
                 resolve_recorded_plan_from_root_payload(
+                    &test_owner(),
                     OplogIndex::from_u64(current),
                     &middleware,
                     EntityInvocationPlanReference::Descendant {
@@ -2010,6 +2183,7 @@ mod tests {
         }
         assert!(
             resolve_recorded_plan_from_root_payload(
+                &test_owner(),
                 OplogIndex::from_u64(61),
                 &AgentEntity::Tool(ToolName::try_from("entity").unwrap()),
                 EntityInvocationPlanReference::Descendant {
@@ -2026,6 +2200,7 @@ mod tests {
         });
         assert!(
             resolve_recorded_plan_from_root_payload(
+                &test_owner(),
                 OplogIndex::from_u64(61),
                 &middleware,
                 EntityInvocationPlanReference::Descendant {
@@ -2036,17 +2211,27 @@ mod tests {
             )
             .is_err()
         );
-        assert!(
-            resolve_recorded_plan_from_root_payload(
-                OplogIndex::from_u64(61),
-                &middleware,
-                EntityInvocationPlanReference::Descendant {
-                    root_start_index: root,
-                    position: 1,
-                },
-                Some(b"malformed plan"),
-            )
-            .is_err()
+        let unreadable = resolve_recorded_plan_from_root_payload(
+            &test_owner(),
+            OplogIndex::from_u64(61),
+            &middleware,
+            EntityInvocationPlanReference::Descendant {
+                root_start_index: root,
+                position: 1,
+            },
+            Some(b"malformed plan"),
+        )
+        .err()
+        .expect("an undecodable recorded plan is a read error");
+        assert_eq!(
+            unreadable,
+            WorkerExecutorError::from(UnreadableOplog::new(
+                &test_owner(),
+                OplogReadError::corruption(
+                    OplogReadSource::Other("entity invocation metadata"),
+                    "failed to decode the entity invocation metadata at oplog index 42",
+                ),
+            ))
         );
     }
 
@@ -2062,15 +2247,35 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            validate_recorded_cancellation_terminal(cancellation.clone(), &cancellation).unwrap(),
+            validate_recorded_cancellation_terminal(
+                OplogIndex::from_u64(1),
+                cancellation.clone(),
+                &cancellation
+            )
+            .unwrap(),
             cancellation.clone()
         );
-        assert!(validate_recorded_cancellation_terminal(rejection.clone(), &cancellation).is_err());
+        assert!(
+            validate_recorded_cancellation_terminal(
+                OplogIndex::from_u64(1),
+                rejection.clone(),
+                &cancellation
+            )
+            .is_err()
+        );
         assert_eq!(
-            validate_recorded_rejection_terminal(rejection.clone(), &rejection).unwrap(),
+            validate_recorded_rejection_terminal(
+                OplogIndex::from_u64(1),
+                rejection.clone(),
+                &rejection
+            )
+            .unwrap(),
             rejection.clone()
         );
-        assert!(validate_recorded_rejection_terminal(cancellation, &rejection).is_err());
+        assert!(
+            validate_recorded_rejection_terminal(OplogIndex::from_u64(1), cancellation, &rejection)
+                .is_err()
+        );
     }
 
     #[test]
@@ -2090,6 +2295,7 @@ mod tests {
                 Ok(EntityReconstructionResolution::<u64, ()>::Cancelled(9))
             },
             no_structural_stall(),
+            no_body_records(),
             move || abort_flag.store(true, Ordering::Release),
             None::<()>,
             None,
@@ -2115,6 +2321,7 @@ mod tests {
             },
             async { Ok(EntityReconstructionResolution::<u64, ()>::Cancelled(9)) },
             no_structural_stall(),
+            no_body_records(),
             move || {
                 abort_flag.store(true, Ordering::Release);
                 let _ = body_cancelled.send(());
@@ -2127,6 +2334,77 @@ mod tests {
 
         assert!(matches!(result, EntityReconstructionOutcome::Cancelled(9)));
         assert!(aborted.load(Ordering::Acquire));
+    }
+
+    #[test]
+    async fn cancelled_body_is_aborted_only_after_its_recorded_calls_are_claimed() {
+        let (records_claimed, wait_for_claims) = oneshot::channel::<()>();
+        let (body_cancelled, wait_for_cancellation) = oneshot::channel();
+        let aborted = Arc::new(AtomicBool::new(false));
+        let abort_flag = aborted.clone();
+        let invocation = invocation();
+        let coordination = coordinate_entity_reconstruction(
+            &invocation,
+            InvocationExecutionMode::ReplayingCompleted,
+            async move {
+                let _ = wait_for_cancellation.await;
+                Ok::<_, WorkerExecutorError>(EntityBodyOutcome::<u64>::Cancelled)
+            },
+            async { Ok(EntityReconstructionResolution::<u64, ()>::Cancelled(9)) },
+            no_structural_stall(),
+            BodyRecords {
+                claimed: async move {
+                    let _ = wait_for_claims.await;
+                    Ok(())
+                },
+                left: || std::future::ready(Ok(None)),
+            },
+            move || {
+                abort_flag.store(true, Ordering::Release);
+                let _ = body_cancelled.send(());
+            },
+            None::<()>,
+            None,
+        );
+        tokio::pin!(coordination);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut coordination)
+                .await
+                .is_err(),
+            "the body keeps running until it claimed its recorded calls"
+        );
+        assert!(!aborted.load(Ordering::Acquire));
+        records_claimed.send(()).unwrap();
+        let result = coordination.await.unwrap();
+        assert!(matches!(result, EntityReconstructionOutcome::Cancelled(9)));
+        assert!(aborted.load(Ordering::Acquire));
+    }
+
+    #[test]
+    async fn cancelled_body_that_returns_with_unclaimed_records_is_a_divergence() {
+        let error = coordinate_entity_reconstruction(
+            &invocation(),
+            InvocationExecutionMode::ReplayingCompleted,
+            async { Ok::<_, WorkerExecutorError>(EntityBodyOutcome::<u64>::Cancelled) },
+            async {
+                tokio::task::yield_now().await;
+                Ok(EntityReconstructionResolution::<u64, ()>::Cancelled(9))
+            },
+            no_structural_stall(),
+            BodyRecords {
+                claimed: std::future::pending(),
+                left: || std::future::ready(Ok(Some(OplogIndex::from_u64(5)))),
+            },
+            || {},
+            None::<()>,
+            None,
+        )
+        .await
+        .expect_err("a cancelled body that returns with unclaimed records diverges");
+        assert!(
+            error.to_string().contains("recorded descendant at 5"),
+            "unexpected error: {error}"
+        );
     }
 
     struct DropProbe(Arc<AtomicBool>);
@@ -2168,6 +2446,7 @@ mod tests {
                 ))
             },
             no_structural_stall(),
+            no_body_records(),
             move || {
                 abort_flag.store(true, Ordering::Release);
                 let _ = body_cancelled.send(());
@@ -2201,6 +2480,7 @@ mod tests {
                     Ok(EntityReconstructionResolution::<u64, ()>::Incomplete(()))
                 },
                 no_structural_stall(),
+                no_body_records(),
                 || {},
                 Some(BodySettlementProbe(body_settled.clone())),
                 None,
@@ -2235,6 +2515,7 @@ mod tests {
             },
             async { Ok(EntityReconstructionResolution::<u64, ()>::LiveAdmissionCancelled(())) },
             no_structural_stall(),
+            no_body_records(),
             move || {
                 abort_flag.store(true, Ordering::Release);
                 let _ = body_cancelled.send(());
@@ -2261,6 +2542,7 @@ mod tests {
             async { Ok::<_, WorkerExecutorError>(EntityBodyOutcome::Completed(7)) },
             async { Ok(EntityReconstructionResolution::<u64, ()>::Replayed(8)) },
             no_structural_stall(),
+            no_body_records(),
             || {},
             None::<()>,
             None,
@@ -2290,6 +2572,7 @@ mod tests {
                 Ok(EntityReconstructionResolution::<u64, ()>::Replayed(7))
             },
             no_structural_stall(),
+            no_body_records(),
             || {},
             None::<()>,
             None,
@@ -2328,6 +2611,7 @@ mod tests {
                     Ok(EntityReconstructionResolution::<u64, ()>::Replayed(7))
                 },
                 no_structural_stall(),
+                no_body_records(),
                 || {},
                 Some(DropProbe(fence_dropped.clone())),
                 None,
@@ -2356,6 +2640,7 @@ mod tests {
                     Result<EntityReconstructionResolution<u64, ()>, WorkerExecutorError>,
                 >(),
                 no_structural_stall(),
+                no_body_records(),
                 || {},
                 None::<()>,
                 None,
@@ -2380,6 +2665,7 @@ mod tests {
                     Result<EntityReconstructionResolution<u64, ()>, WorkerExecutorError>,
                 >(),
                 async { Ok(OplogIndex::from_u64(3)) },
+                no_body_records(),
                 || {},
                 None::<()>,
                 None,
@@ -2404,6 +2690,7 @@ mod tests {
             },
             async { Ok(EntityReconstructionResolution::<u64, ()>::Incomplete(())) },
             no_structural_stall(),
+            no_body_records(),
             || {},
             None::<()>,
             None,
@@ -2434,6 +2721,7 @@ mod tests {
                 Ok(EntityReconstructionResolution::<u64, ()>::Incomplete(()))
             },
             no_structural_stall(),
+            no_body_records(),
             || {},
             None::<()>,
             Some(&cancellation),
@@ -2465,6 +2753,7 @@ mod tests {
                 async move { Err::<EntityBodyOutcome<u64>, _>(failure) },
                 async { Ok(EntityReconstructionResolution::<u64, ()>::Incomplete(())) },
                 no_structural_stall(),
+                no_body_records(),
                 || {},
                 None::<()>,
                 Some(&cancellation),
@@ -2496,6 +2785,7 @@ mod tests {
             },
             async { Ok(EntityReconstructionResolution::<u64, ()>::LiveAdmissionCancelled(())) },
             no_structural_stall(),
+            no_body_records(),
             move || {
                 let _ = aborted.send(());
             },
@@ -2541,6 +2831,7 @@ mod tests {
                     },
                     async move { Ok(resolution) },
                     no_structural_stall(),
+                    no_body_records(),
                     || {},
                     None::<()>,
                     Some(&cancellation),

@@ -8,8 +8,8 @@
 // NOTE (parameter order): the new schema model preserves the user-supplied
 // declaration order for method parameters (matching the Rust/TS SDKs). The Golem
 // runtime's `build_http_agent_method_parameters` classifies path/query/header vs
-// body but keeps declaration order, and auto-injected `Principal` params keep
-// their declared slot (excluded from the wire record out-of-band). So generated
+// body but keeps declaration order, and `InvocationContext` params keep
+// their declared slot (excluded from the wire record: the SDK injects them). So generated
 // dispatch decodes parameters positionally in declaration order — there is no
 // HTTP-specific reordering.
 
@@ -17,11 +17,12 @@
 /// Renders a single `@common.PathSegment` constructor expression.
 fn path_segment_str(seg : PathSegmentInfo) -> String {
   match seg.kind {
-    Literal(s) => "@common.PathSegment::Literal(\"\{escape_string_lit(s)}\")"
+    Literal(s) =>
+      "@common.PathSegment::Segment(@coreHttp.PathSegment::Literal(\"\{escape_string_lit(s)}\"))"
     PathVariable(name) =>
-      "@common.PathSegment::PathVariable({ variable_name: \"\{escape_string_lit(name)}\" })"
+      "@common.PathSegment::Segment(@coreHttp.PathSegment::PathVariable({ variable_name: \"\{escape_string_lit(name)}\" }))"
     RemainingPathVariable(name) =>
-      "@common.PathSegment::RemainingPathVariable({ variable_name: \"\{escape_string_lit(name)}\" })"
+      "@common.PathSegment::Segment(@coreHttp.PathSegment::RemainingPathVariable({ variable_name: \"\{escape_string_lit(name)}\" }))"
     SystemVariable(kind) => {
       let variant = match kind {
         AgentType => "AGENT_TYPE"
@@ -42,6 +43,11 @@ fn path_segments_str(segments : Array[PathSegmentInfo]) -> String {
 ///|
 /// Renders an `@common.HttpMethod` constructor expression.
 fn http_method_str(http_method : String) -> String {
+  "@common.HttpMethod::Method(\{neutral_http_method_str(http_method)})"
+}
+
+///|
+fn neutral_http_method_str(http_method : String) -> String {
   let lower = string_to_lower(http_method)
   let variant = if lower == "get" {
     Some("Get")
@@ -65,8 +71,9 @@ fn http_method_str(http_method : String) -> String {
     None
   }
   match variant {
-    Some(v) => "@common.HttpMethod::\{v}"
-    None => "@common.HttpMethod::Custom(\"\{escape_string_lit(http_method)}\")"
+    Some(v) => "@coreHttp.HttpMethod::\{v}"
+    None =>
+      "@coreHttp.HttpMethod::Custom(\"\{escape_string_lit(http_method)}\")"
   }
 }
 
@@ -95,19 +102,13 @@ fn durable_streams_str(options : DurableStreamRouteInfo?) -> String {
         .map(slot => {
           let source = match slot.source {
             Input(value) =>
-              "@common.DurableStreamSlotSource::Input(\"\{escape_string_lit(value)}\")"
+              "@coreHttp.DurableStreamSlotSource::Input(\"\{escape_string_lit(value)}\")"
             Output(value) =>
-              "@common.DurableStreamSlotSource::Output(\"\{escape_string_lit(value)}\")"
+              "@coreHttp.DurableStreamSlotSource::Output(\"\{escape_string_lit(value)}\")"
           }
           "{ source: \{source}, name: \{opt_string_lit(slot.name)}, content_type: \{opt_string_lit(slot.content_type)} }"
         })
         .join(", ")
-      let opt_bool = fn(value : Bool?) {
-        match value {
-          Some(v) => "Some(\{v})"
-          None => "None"
-        }
-      }
       let opt_uint = fn(value : UInt32?) {
         match value {
           Some(v) => "Some(\{v})"
@@ -120,7 +121,7 @@ fn durable_streams_str(options : DurableStreamRouteInfo?) -> String {
       } else {
         "Some({ max_concurrent_readers_per_stream: \{opt_uint(options.max_concurrent_readers_per_stream)}, max_append_requests_per_second_per_stream: \{opt_uint(options.max_append_requests_per_second_per_stream)} })"
       }
-      "Some({ slots: [\{slots}], allow_external_writes: \{opt_bool(options.allow_external_writes)}, allow_stream_delete: \{opt_bool(options.allow_stream_delete)}, allow_invocation_delete: \{opt_bool(options.allow_invocation_delete)}, load: \{load} })"
+      "Some({ slots: [\{slots}], load: \{load} })"
     }
   }
 }
@@ -151,7 +152,20 @@ fn http_endpoint_str(endpoint : HttpEndpointInfo?) -> String {
         Any => "@common.HttpMethod::Any"
         Concrete(name) => http_method_str(name)
       }
-      "[{ http_method: \{matcher}, path_suffix: \{path_suffix}, header_vars: \{header_vars}, query_vars: \{query}, auth_details: \{auth_details_str(ep.auth)}, cors_options: \{cors_options_str(ep.cors)}, durable_streams: \{durable_streams_str(ep.durable_streams)} }]"
+      let mode = match ep.mode {
+        None => "None"
+        Some(value) => {
+          let variant = match value {
+            "durableStreams" => "DURABLE_STREAMS"
+            "plain" => "PLAIN"
+            "sse" => "SSE"
+            "webSocket" => "WEB_SOCKET"
+            _ => abort("Invalid HTTP route mode")
+          }
+          "Some(@coreHttp.HttpRouteMode::\{variant})"
+        }
+      }
+      "[{ http_method: \{matcher}, path_suffix: \{path_suffix}, header_vars: \{header_vars}, query_vars: \{query}, auth_details: \{auth_details_str(ep.auth)}, cors_options: \{cors_options_str(ep.cors)}, durable_streams: \{durable_streams_str(ep.durable_streams)}, mode: \{mode} }]"
     }
   }
 }
@@ -185,12 +199,21 @@ fn http_mount_str(mount : HttpMountInfo?) -> String {
           )
       }
       let path_prefix = path_segments_str(segments)
-      let phantom_id_binding = match info.phantom_id_binding {
+      let agent_id_binding = match info.agent_id_binding {
         None => "None"
-        Some(Path(name, optional)) =>
-          "Some(@common.PhantomIdBinding::Path({ name: \"\{escape_string_lit(name)}\", optional: \{optional} }))"
-        Some(Query(name, optional)) =>
-          "Some(@common.PhantomIdBinding::Query({ name: \"\{escape_string_lit(name)}\", optional: \{optional} }))"
+        Some(Path(name)) =>
+          "Some(@common.AgentIdBinding::Path({ name: \"\{escape_string_lit(name)}\" }))"
+        Some(Query(name)) =>
+          "Some(@common.AgentIdBinding::Query({ name: \"\{escape_string_lit(name)}\" }))"
+      }
+      let create_route = match info.create_route {
+        None => "None"
+        Some(path) => {
+          let segments = parse_path_only(path) catch {
+            e => abort("Invalid create path: \{@debug.to_string(e)}")
+          }
+          "Some(\{path_segments_str(segments)})"
+        }
       }
       let webhook_suffix = match info.webhook_suffix {
         None => "[]"
@@ -204,7 +227,7 @@ fn http_mount_str(mount : HttpMountInfo?) -> String {
           path_segments_str(s)
         }
       }
-      "Some({ path_prefix: \{path_prefix}, auth_details: \{auth_details_str(info.auth)}, phantom_agent: \{info.phantom}, cors_options: \{cors_options_str(info.cors)}, webhook_suffix: \{webhook_suffix}, static_bindings: \{file_mappings_str(info.static_bindings)}, filesystem_bindings: \{file_mappings_str(info.filesystem_bindings)}, file_response_headers: \{file_response_headers_str(info.file_response_headers)}, openapi_provider_method: \{opt_string_lit(info.openapi_provider_method)}, phantom_id_binding: \{phantom_id_binding} })"
+      "Some({ path_prefix: \{path_prefix}, auth_details: \{auth_details_str(info.auth)}, phantom_agent: \{info.phantom}, cors_options: \{cors_options_str(info.cors)}, webhook_suffix: \{webhook_suffix}, static_bindings: \{file_mappings_str(info.static_bindings)}, filesystem_bindings: \{file_mappings_str(info.filesystem_bindings)}, file_response_headers: \{file_response_headers_str(info.file_response_headers)}, openapi_provider_method: \{opt_string_lit(info.openapi_provider_method)}, agent_id_binding: \{agent_id_binding}, create_route: \{create_route} })"
     }
   }
 }
@@ -234,9 +257,9 @@ fn file_mappings_str(mappings : Array[HttpFileMapping]) -> String {
     let target = "\"\{escape_string_lit(target)}\""
     match m {
       Exact(_, _) =>
-        "@common.FileMapping::Exact({ public_path: \{paths}, file_path: \{target} })"
+        "@coreHttp.FileMapping::Exact({ public_path: \{paths}, file_path: \{target} })"
       Subtree(_, _) =>
-        "@common.FileMapping::Subtree({ public_prefix: \{paths}, filesystem_root: \{target} })"
+        "@coreHttp.FileMapping::Subtree({ public_prefix: \{paths}, filesystem_root: \{target} })"
     }
   })
   .join(", ") +

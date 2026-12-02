@@ -23,7 +23,6 @@ import "golem/worker/log_event.proto";
 import "golem/worker/oplog_cursor.proto";
 import "golem/worker/promise_id.proto";
 import "golem/worker/public_oplog.proto";
-import "golem/worker/scheduled_invocation_cancellation.proto";
 import "golem/worker/raw_oplog.proto";
 import "golem/worker/scope_card.proto";
 import "golem/worker/update_mode.proto";
@@ -34,6 +33,7 @@ import "golem/worker/worker_metadata.proto";
 import "golem/worker/worker_status.proto";
 import "golem/schema/schema.proto";
 import "google/protobuf/duration.proto";
+import "google/protobuf/timestamp.proto";
 
 service WorkerExecutor {
   rpc CreateWorker(CreateWorkerRequest) returns (CreateWorkerResponse);
@@ -48,6 +48,8 @@ service WorkerExecutor {
   rpc RevokeShards(RevokeShardsRequest) returns (RevokeShardsResponse);
   rpc AssignShards(AssignShardsRequest) returns (AssignShardsResponse);
   rpc GetAgentMetadata(GetAgentMetadataRequest) returns (GetAgentMetadataResponse);
+  // Resolves a key to the keyed agent it selects. It never creates an agent.
+  rpc LookupAgent(LookupAgentRequest) returns (LookupAgentResponse);
   rpc ResumeWorker(ResumeWorkerRequest) returns (ResumeWorkerResponse);
   rpc GetRunningWorkersMetadata(GetRunningWorkersMetadataRequest) returns (GetRunningWorkersMetadataResponse);
   rpc GetWorkersMetadata(GetWorkersMetadataRequest) returns (GetWorkersMetadataResponse);
@@ -59,6 +61,12 @@ service WorkerExecutor {
   rpc ResolveRevertLastInvocations(ResolveRevertLastInvocationsRequest) returns (ResolveRevertLastInvocationsResponse);
   rpc RevertWorker(RevertWorkerRequest) returns (RevertWorkerResponse);
   rpc CancelInvocation(CancelInvocationRequest) returns (CancelInvocationResponse);
+  rpc GetInvocation(GetInvocationRequest) returns (GetInvocationResponse);
+  rpc ListInvocations(ListInvocationsRequest) returns (ListInvocationsResponse);
+  rpc LookupInvocations(LookupInvocationsRequest) returns (LookupInvocationsResponse);
+  // Internal host-authored observation/control of an existing accepted invocation. The target
+  // authorizes its recorded starter or the applicable management permission; this never admits work.
+  rpc InvocationHandle(InvocationHandleRequest) returns (InvocationHandleResponse);
 
   rpc GetFileSystemNode(GetFileSystemNodeRequest) returns (GetFileSystemNodeResponse);
   rpc GetAgentWallet(GetAgentWalletRequest) returns (GetAgentWalletResponse);
@@ -86,8 +94,11 @@ message ForkWorkerRequest {
   uint64 oplog_index_cutoff = 4;
   golem.common.EnvironmentId environment_id = 5;
   golem.auth.AuthCtx auth_ctx = 6;
-  optional golem.component.Principal principal = 7;
+  reserved 7;
+  reserved "principal";
+  golem.component.Caller caller = 10;
   string component_owner_account_email = 8;
+  optional golem.common.UUID expected_fingerprint = 9;
 }
 
 message ForkWorkerResponse {
@@ -101,7 +112,10 @@ message DeleteWorkerRequest {
   golem.worker.AgentId agent_id = 1;
   golem.common.EnvironmentId environment_id = 2;
   golem.auth.AuthCtx auth_ctx = 3;
-  optional golem.component.Principal principal = 4;
+  reserved 4;
+  reserved "principal";
+  golem.component.Caller caller = 6;
+  golem.common.UUID expected_fingerprint = 5;
 }
 
 message DeleteWorkerResponse {
@@ -137,7 +151,13 @@ message InterruptWorkerResponse {
 }
 
 message CreateWorkerRequest {
-  golem.worker.AgentId agent_id = 1;
+  // The type and constructor parameters of the agent to create.
+  golem.worker.AgentKey constructor = 1;
+  // Unset: the keyed agent of `constructor`. Set: an agent without a key at this
+  // pre-allocated ID, so a repeated request reaches the agent the first one created.
+  optional golem.worker.AgentId unkeyed_id = 12;
+  // The component that implements the agent type.
+  golem.component.ComponentId component_id = 13;
   map<string, string> env = 2;
   repeated golem.worker.AgentConfigEntryDto config = 3;
   // Account the component belongs to
@@ -146,14 +166,22 @@ message CreateWorkerRequest {
   golem.common.EnvironmentId environment_id = 5;
   bool ignore_already_existing = 6;
   golem.auth.AuthCtx auth_ctx = 7;
-  optional golem.component.Principal principal = 8;
+  reserved 8;
+  reserved "principal";
+  golem.component.Caller caller = 14;
   optional golem.worker.InvocationContext invocation_context = 9;
+  // Owner key of the invocation that demands the agent; a KnownFresh ephemeral instance is
+  // checked against it.
   optional golem.worker.IdempotencyKey idempotency_key = 10;
   golem.worker.InvocationFreshnessDisposition freshness_disposition = 11;
+  // For invocation-driven creation, validate this request against the creation component before
+  // writing Create. Existing owners still validate when execution selects their component.
+  optional golem.worker.InvocationStart invocation = 15;
 }
 
 message CreateWorkerSuccessResponse {
   golem.common.UUID instance_id = 1;
+  golem.worker.AgentId agent_id = 2;
 }
 
 message CreateWorkerResponse {
@@ -171,7 +199,9 @@ message ConnectWorkerRequest {
   // Component's owner project
   golem.common.EnvironmentId environment_id = 3;
   golem.auth.AuthCtx auth_ctx = 4;
-  optional golem.component.Principal principal = 5;
+  reserved 5;
+  reserved "principal";
+  golem.component.Caller caller = 6;
 }
 
 message InterruptWorkerRequest {
@@ -179,7 +209,10 @@ message InterruptWorkerRequest {
   bool recover_immediately = 2;
   golem.common.EnvironmentId environment_id = 3;
   golem.auth.AuthCtx auth_ctx = 4;
-  optional golem.component.Principal principal = 5;
+  reserved 5;
+  reserved "principal";
+  golem.component.Caller caller = 7;
+  golem.common.UUID expected_fingerprint = 6;
 }
 
 message RevokeShardsRequest {
@@ -189,6 +222,8 @@ message RevokeShardsRequest {
   uint64 revision = 2;
   // See golem.shardmanager.v1.RegisterSuccess.incarnation_id.
   string incarnation_id = 3;
+  // See golem.shardmanager.v1.RegisterSuccess.executor_count.
+  uint32 executor_count = 4;
 }
 
 message RevokeShardsResponse {
@@ -214,6 +249,8 @@ message AssignShardsRequest {
   uint64 revision = 4;
   // See golem.shardmanager.v1.RegisterSuccess.incarnation_id.
   string incarnation_id = 5;
+  // See golem.shardmanager.v1.RegisterSuccess.executor_count.
+  uint32 executor_count = 6;
 }
 
 message AssignShardsResponse {
@@ -227,11 +264,39 @@ message GetAgentMetadataRequest {
   golem.worker.AgentId agent_id = 1;
   golem.common.EnvironmentId environment_id = 2;
   golem.auth.AuthCtx auth_ctx = 3;
+  bool include_retained_start = 4;
 }
 
 message GetAgentMetadataResponse {
   oneof result {
     golem.worker.AgentMetadata success = 1;
+    golem.worker.v1.WorkerExecutionError failure = 2;
+  }
+  // Present only on success when requested.
+  optional uint64 retained_start = 3;
+}
+
+message LookupAgentRequest {
+  golem.worker.AgentKey key = 1;
+  // The component that implements the agent type.
+  golem.component.ComponentId component_id = 2;
+  golem.common.EnvironmentId environment_id = 3;
+  golem.auth.AuthCtx auth_ctx = 4;
+}
+
+message LookupAgentSuccessResponse {
+  // Absent when no current agent has the key.
+  optional LookedUpAgent agent = 1;
+}
+
+message LookedUpAgent {
+  golem.worker.AgentId agent_id = 1;
+  golem.common.UUID agent_fingerprint = 2;
+}
+
+message LookupAgentResponse {
+  oneof result {
+    LookupAgentSuccessResponse success = 1;
     golem.worker.v1.WorkerExecutionError failure = 2;
   }
 }
@@ -241,7 +306,10 @@ message ResumeWorkerRequest {
   optional bool force = 2;
   golem.common.EnvironmentId environment_id = 3;
   golem.auth.AuthCtx auth_ctx = 4;
-  optional golem.component.Principal principal = 5;
+  reserved 5;
+  reserved "principal";
+  golem.component.Caller caller = 7;
+  golem.common.UUID expected_fingerprint = 6;
 }
 
 message ResumeWorkerResponse {
@@ -252,9 +320,11 @@ message ResumeWorkerResponse {
 }
 
 message GetRunningWorkersMetadataRequest {
-  golem.component.ComponentId component_id = 1;
+  // The type ID of the agent type to list.
+  uint32 type_id = 1;
   golem.worker.AgentFilter filter = 2;
   golem.auth.AuthCtx auth_ctx = 3;
+  golem.common.EnvironmentId environment_id = 4;
 }
 
 
@@ -270,13 +340,34 @@ message GetRunningWorkersMetadataSuccessResponse {
 }
 
 message GetWorkersMetadataRequest {
-  golem.component.ComponentId component_id = 1;
+  // The type ID of the agent type to list.
+  uint32 type_id = 1;
   golem.worker.AgentFilter filter = 2;
   golem.worker.Cursor cursor = 3;
   uint64 count = 4;
   bool precise = 5;
   golem.common.EnvironmentId environment_id = 6;
   golem.auth.AuthCtx auth_ctx = 7;
+  // Present on a call of a listing page. The executor scans at most the smaller of these and of
+  // its own page share and scan time.
+  optional PageScanRequest page_scan = 8;
+}
+
+// The key share and the time that a call of a listing page asks for.
+message PageScanRequest {
+  uint64 keys = 1;
+  uint64 millis = 2;
+}
+
+// What the executor granted a call of a listing page. It holds only configured values and the
+// request clamped to them, never a measurement of the scan.
+message PageScanGrant {
+  // The most scanning calls that one page makes.
+  uint64 calls = 1;
+  // The most keys that this call scans, apart from the last storage batch.
+  uint64 keys = 2;
+  // The time that this call may scan.
+  uint64 millis = 3;
 }
 
 message GetWorkersMetadataResponse {
@@ -289,6 +380,8 @@ message GetWorkersMetadataResponse {
 message GetWorkersMetadataSuccessResponse {
   repeated golem.worker.AgentMetadata workers = 1;
   optional golem.worker.Cursor cursor = 2;
+  // Present only when the request had `page_scan`.
+  optional PageScanGrant page_scan = 3;
 }
 
 message UpdateWorkerRequest {
@@ -298,7 +391,11 @@ message UpdateWorkerRequest {
   golem.common.EnvironmentId environment_id = 4;
   golem.auth.AuthCtx auth_ctx = 5;
   bool disable_wakeup = 6;
-  optional golem.component.Principal principal = 7;
+  reserved 7;
+  reserved "principal";
+  // The caller of the request. The executor records it as the requester of the update.
+  golem.component.Caller caller = 9;
+  golem.common.UUID expected_fingerprint = 8;
 }
 
 message UpdateWorkerResponse {
@@ -308,13 +405,29 @@ message UpdateWorkerResponse {
   }
 }
 
+// Whether the public oplog of a read holds the users' verified claims. The worker service asks
+// for SHOWN only for a reader that asked for the claims and passed the oplog read check.
+enum ClaimVisibility {
+  CLAIM_VISIBILITY_HIDDEN = 0;
+  CLAIM_VISIBILITY_SHOWN = 1;
+}
+
 message GetOplogRequest {
   golem.worker.AgentId agent_id = 1;
-  uint64 from_oplog_index = 3;
+  // Without a value, the read starts at the retained start of the oplog.
+  optional uint64 from_oplog_index = 3;
   optional golem.worker.OplogCursor cursor = 4;
   uint64 count = 5;
   golem.common.EnvironmentId environment_id = 6;
   golem.auth.AuthCtx auth_ctx = 7;
+  // The last oplog index of a range read, inclusive. A range read reads no entry after it, and
+  // the response accounts its scan.
+  optional uint64 to_oplog_index = 8;
+  // The scan allowance that a range read may still spend. Without it, the read gets the
+  // configured allowance of the executor. The executor clamps it to its configured allowance.
+  optional golem.worker.OplogScanAllowance scan_allowance = 9;
+  // Whether the callers in the entries hold the users' verified claims.
+  ClaimVisibility claims = 10;
 }
 
 message GetOplogResponse {
@@ -329,6 +442,8 @@ message GetOplogSuccessResponse {
   optional golem.worker.OplogCursor next = 2;
   uint64 first_index_in_chunk = 3;
   uint64 last_index = 5;
+  // The scan accounting of a range read; absent for other reads.
+  optional golem.worker.OplogScan scan = 6;
 }
 
 // Reads one oplog entry in full. The executor encodes the entry as a
@@ -342,6 +457,8 @@ message GetOplogEntryRequest {
   // The component revision to decode the entry with. Without it, the executor scans the oplog
   // up to the entry to find it.
   optional uint64 component_revision = 5;
+  // Whether the callers in the entries hold the users' verified claims.
+  ClaimVisibility claims = 6;
 }
 
 message GetOplogEntryResponse {
@@ -353,13 +470,15 @@ message GetOplogEntryResponse {
 
 message SearchOplogRequest {
   golem.worker.AgentId agent_id = 1;
-  optional string text = 2;
+  string query = 2;
   optional golem.worker.OplogCursor cursor = 3;
   uint64 count = 4;
   golem.common.EnvironmentId environment_id = 5;
   golem.auth.AuthCtx auth_ctx = 6;
-  optional uint64 from_timestamp_millis = 7;
-  optional uint64 to_timestamp_millis = 8;
+  // Whether the callers in the entries hold the users' verified claims.
+  ClaimVisibility claims = 7;
+  optional uint64 from_timestamp_millis = 8;
+  optional uint64 to_timestamp_millis = 9;
 }
 
 message SearchOplogResponse {
@@ -385,7 +504,9 @@ message GetFileSystemNodeRequest {
   golem.common.EnvironmentId environment_id = 3;
   string path = 4;
   golem.auth.AuthCtx auth_ctx = 5;
-  optional golem.component.Principal principal = 6;
+  reserved 6;
+  reserved "principal";
+  golem.component.Caller caller = 7;
 }
 
 message GetFileSystemNodeResponse {
@@ -412,7 +533,9 @@ message GetAgentWalletRequest {
   // Component's owner project
   golem.common.EnvironmentId environment_id = 3;
   golem.auth.AuthCtx auth_ctx = 4;
-  optional golem.component.Principal principal = 5;
+  reserved 5;
+  reserved "principal";
+  golem.component.Caller caller = 6;
 }
 
 message GetAgentWalletResponse {
@@ -427,15 +550,18 @@ message GetAgentWalletSuccess {
 }
 
 message GetFileContentsRequest {
-  golem.worker.AgentId agent_id = 1;
+  golem.worker.AgentTarget target = 1;
   // Account the component belongs to
   golem.common.AccountId component_owner_account_id = 2;
   // Component's owner project
   golem.common.EnvironmentId environment_id = 3;
   string file_path = 4;
   golem.auth.AuthCtx auth_ctx = 5;
-  optional golem.component.Principal principal = 6;
+  reserved 6;
+  reserved "principal";
+  golem.component.Caller caller = 9;
   golem.worker.FileByteSelection selection = 7;
+  optional golem.component.ComponentId component_id = 8;
 }
 
 message GetFileContentsResponse {
@@ -453,7 +579,10 @@ message ActivatePluginRequest {
   int32 plugin_priority = 2;
   golem.common.EnvironmentId environment_id = 3;
   golem.auth.AuthCtx auth_ctx = 4;
-  optional golem.component.Principal principal = 5;
+  reserved 5;
+  reserved "principal";
+  golem.component.Caller caller = 7;
+  golem.common.UUID expected_fingerprint = 6;
 }
 
 message ActivatePluginResponse {
@@ -468,7 +597,10 @@ message DeactivatePluginRequest {
   int32 plugin_priority = 2;
   golem.common.EnvironmentId environment_id = 3;
   golem.auth.AuthCtx auth_ctx = 4;
-  optional golem.component.Principal principal = 5;
+  reserved 5;
+  reserved "principal";
+  golem.component.Caller caller = 7;
+  golem.common.UUID expected_fingerprint = 6;
 }
 
 message DeactivatePluginResponse {
@@ -483,8 +615,11 @@ message RevertWorkerRequest {
   golem.common.RevertWorkerTarget target = 2;
   golem.common.EnvironmentId environment_id = 3;
   golem.auth.AuthCtx auth_ctx = 4;
-  optional golem.component.Principal principal = 5;
+  reserved 5;
+  reserved "principal";
+  golem.component.Caller caller = 8;
   optional golem.common.ResolvedRevert resolved_revert = 6;
+  golem.common.UUID expected_fingerprint = 7;
 }
 
 message ResolveRevertLastInvocationsRequest {
@@ -510,16 +645,165 @@ message RevertWorkerResponse {
 
 message CancelInvocationRequest {
   golem.worker.AgentId agent_id = 1;
-  golem.worker.IdempotencyKey idempotency_key = 2;
+  golem.common.UUID idempotency_key = 2;
   golem.common.EnvironmentId environment_id = 3;
   golem.auth.AuthCtx auth_ctx = 4;
-  optional golem.component.Principal principal = 5;
-  optional golem.worker.ScheduledInvocationCancellation scheduled = 6;
+  reserved 5;
+  reserved "principal";
+  golem.component.Caller caller = 8;
+  reserved 6;
+  reserved "scheduled";
+  golem.common.UUID expected_fingerprint = 7;
 }
 
 message CancelInvocationResponse {
   oneof result {
     bool success = 1;
+    golem.worker.v1.WorkerExecutionError failure = 2;
+  }
+}
+
+enum InvocationLifecycleState {
+  INVOCATION_LIFECYCLE_STATE_UNSPECIFIED = 0;
+  INVOCATION_LIFECYCLE_STATE_PENDING = 1;
+  INVOCATION_LIFECYCLE_STATE_SCHEDULED = 2;
+  INVOCATION_LIFECYCLE_STATE_RUNNING = 3;
+  INVOCATION_LIFECYCLE_STATE_WAITING = 4;
+  INVOCATION_LIFECYCLE_STATE_RETRYING = 5;
+  INVOCATION_LIFECYCLE_STATE_INTERRUPTED = 6;
+  INVOCATION_LIFECYCLE_STATE_COMPLETED = 7;
+  INVOCATION_LIFECYCLE_STATE_FAILED = 8;
+  INVOCATION_LIFECYCLE_STATE_CANCELLED = 9;
+  // The invocation recorded its result, then the agent gave up during its background work.
+  INVOCATION_LIFECYCLE_STATE_BACKGROUND_FAILED = 10;
+}
+
+enum InvocationKind {
+  INVOCATION_KIND_UNSPECIFIED = 0;
+  INVOCATION_KIND_METHOD = 1;
+  INVOCATION_KIND_CONSTRUCTOR = 2;
+  INVOCATION_KIND_TOOL = 3;
+}
+
+// One invocation of an agent. `kind` is unspecified, and `operation` absent, when the
+// invocation's request is not known.
+message InvocationSummary {
+  golem.common.UUID invocation_id = 1;
+  InvocationLifecycleState state = 2;
+  InvocationKind kind = 3;
+  // The method name, or `tool:<tool>/<command path>`. Absent for the constructor run.
+  optional string operation = 4;
+  optional google.protobuf.Timestamp accepted_at = 5;
+  google.protobuf.Timestamp changed_at = 6;
+}
+
+message GetInvocationRequest {
+  golem.worker.AgentId agent_id = 1;
+  golem.common.EnvironmentId environment_id = 2;
+  golem.auth.AuthCtx auth_ctx = 3;
+  golem.common.UUID invocation_id = 4;
+}
+
+enum InvocationHandleOperation {
+  INVOCATION_HANDLE_OPERATION_UNSPECIFIED = 0;
+  INVOCATION_HANDLE_OPERATION_STATUS = 1;
+  INVOCATION_HANDLE_OPERATION_AWAIT = 2;
+  INVOCATION_HANDLE_OPERATION_CANCEL = 3;
+}
+
+message InvocationHandleRequest {
+  golem.worker.AgentId agent_id = 1;
+  golem.common.EnvironmentId environment_id = 2;
+  golem.common.UUID invocation_id = 3;
+  // The calling code as the authenticated calling executor derives it, never guest input: the
+  // caller that a call made by the calling code would get. Its immediate principal belongs to
+  // environment_id. Possession of invocation_id alone grants no authority.
+  golem.component.Caller caller = 4;
+  golem.auth.AuthCtx auth_ctx = 5;
+  InvocationHandleOperation operation = 6;
+}
+
+message InvocationHandleSuccess {
+  oneof result {
+    InvocationLifecycleState status = 1;
+    golem.worker.InvocationSessionResult output = 2;
+    bool cancelled = 3;
+    golem.common.Empty not_found = 4;
+    // An outcome read from the invocation's committed terminal, not an observation failure.
+    golem.worker.v1.WorkerExecutionError invocation_failure = 5;
+  }
+}
+
+message InvocationHandleResponse {
+  oneof result {
+    InvocationHandleSuccess success = 1;
+    golem.worker.v1.WorkerExecutionError failure = 2;
+  }
+}
+
+// No `invocation` when the agent has no invocation with this ID.
+message GetInvocationSuccess {
+  optional InvocationSummary invocation = 1;
+}
+
+message GetInvocationResponse {
+  oneof result {
+    GetInvocationSuccess success = 1;
+    golem.worker.v1.WorkerExecutionError failure = 2;
+  }
+}
+
+message ListInvocationsRequest {
+  golem.worker.AgentId agent_id = 1;
+  golem.common.EnvironmentId environment_id = 2;
+  golem.auth.AuthCtx auth_ctx = 3;
+  optional string operation = 4;
+  // Any of these states; all states when empty.
+  repeated InvocationLifecycleState states = 5;
+  optional InvocationKind kind = 6;
+  // Inclusive bounds on the last change of the invocation.
+  optional google.protobuf.Timestamp since = 7;
+  optional google.protobuf.Timestamp until = 8;
+  // 0 gives the default page size; larger values are capped.
+  uint32 page_size = 9;
+  // The opaque cursor of the previous page.
+  optional golem.worker.Cursor cursor = 10;
+}
+
+message ListInvocationsSuccess {
+  repeated InvocationSummary invocations = 1;
+  // Present when more invocations may follow.
+  optional golem.worker.Cursor next_cursor = 2;
+}
+
+message ListInvocationsResponse {
+  oneof result {
+    ListInvocationsSuccess success = 1;
+    golem.worker.v1.WorkerExecutionError failure = 2;
+  }
+}
+
+// Finds the invocations of an agent that the caller started with an idempotency key, in the
+// caller's idempotency scope. A caller without a scope finds none.
+message LookupInvocationsRequest {
+  golem.worker.AgentId agent_id = 1;
+  golem.common.EnvironmentId environment_id = 2;
+  golem.auth.AuthCtx auth_ctx = 3;
+  golem.worker.IdempotencyKey idempotency_key = 4;
+  // Only the invocation of this operation.
+  optional string operation = 5;
+  // The caller scope of the key, which the worker service builds from the verified authority
+  // of the request. A request without a scope finds no invocation.
+  golem.worker.CallerIdempotencyScope scope = 6;
+}
+
+message LookupInvocationsSuccess {
+  repeated InvocationSummary invocations = 1;
+}
+
+message LookupInvocationsResponse {
+  oneof result {
+    LookupInvocationsSuccess success = 1;
     golem.worker.v1.WorkerExecutionError failure = 2;
   }
 }
@@ -542,6 +826,7 @@ message ExportStreamControl {
   // Absent cancels session streams; present soft-deletes one canonical slot.
   optional string slot = 2;
   string expected_method = 3;
+  string route_scope = 4;
 }
 
 enum ExportStreamControlResult {
@@ -595,13 +880,15 @@ message CreateStreamSessionRequest {
   StreamSessionExpiryPolicy expiry_policy = 2;
   StreamSessionCreationIntent creation_intent = 3;
   golem.worker.InvocationStart invocation = 4;
+  // Required canonical (environment_id, deployment_revision, route_id) tuple.
+  string route_scope = 5;
 }
 
 message CreateStreamSessionSuccess {
   string session = 1;
   bool replayed = 2;
-  uint64 component_revision = 3;
-  golem.worker.IdempotencyKey invocation_key = 4;
+  optional uint64 component_revision = 3;
+  golem.common.UUID invocation_key = 4;
   StreamSessionExpiryPolicy expiry_policy = 5;
   optional uint64 expiry_deadline_millis = 6;
 }
@@ -630,7 +917,8 @@ message ReadStreamSlotRequest {
   // Restricts the session to the method authorized by the HTTP route.
   string expected_method = 10;
   StreamSlotReadAdmission admission = 11;
-  optional golem.worker.IdempotencyKey invocation_key = 12;
+  optional golem.common.UUID invocation_key = 12;
+  string route_scope = 13;
 }
 
 enum StreamSlotReadAdmission {
@@ -638,6 +926,7 @@ enum StreamSlotReadAdmission {
   STREAM_SLOT_READ_ADMISSION_TOUCHING_ORIGIN_GET = 1;
   STREAM_SLOT_READ_ADMISSION_HEAD = 2;
   STREAM_SLOT_READ_ADMISSION_CONTINUATION = 3;
+  STREAM_SLOT_READ_ADMISSION_WAIT_READY = 4;
 }
 
 message StreamSlotItem {
@@ -670,9 +959,10 @@ message ReadStreamSlotSuccess {
   bool writable = 12;
   // Creation provenance for an exported fork, independent of subsequent progress.
   ForkStreamSlotSuccess fork = 13;
-  golem.worker.IdempotencyKey invocation_key = 14;
+  golem.common.UUID invocation_key = 14;
   StreamSessionExpiryPolicy expiry_policy = 15;
   optional uint64 expiry_deadline_millis = 16;
+  bool queued = 17;
 }
 
 message ReadStreamSlotResponse {
@@ -704,6 +994,11 @@ message ForkStreamSlotRequest {
   bytes initial_content = 15;
   bool closed = 16;
   StreamSessionExpiryPolicy expiry_policy = 17;
+  // The caller that forks the slot: the caller of the fork target's create request.
+  reserved 18;
+  reserved "principal";
+  golem.component.Caller caller = 20;
+  string route_scope = 19;
 }
 
 message ForkStreamSlotSuccess {
@@ -712,7 +1007,7 @@ message ForkStreamSlotSuccess {
   bytes fork_offset = 3;
   uint64 sub_offset = 4;
   uint64 oplog_index = 5;
-  golem.worker.IdempotencyKey invocation_key = 6;
+  golem.common.UUID invocation_key = 6;
 }
 
 message ForkStreamSlotRejection {
@@ -758,6 +1053,7 @@ message AppendToStreamSlotRequest {
   bool close = 8;
   optional ExternalStreamProducer producer = 9;
   string expected_method = 10;
+  string route_scope = 11;
 }
 
 message TypedStreamSlotItems {
@@ -785,7 +1081,7 @@ message AppendToStreamSlotResponse {
     golem.common.Empty gone = 8;
     golem.common.Empty read_only = 9;
   }
-  golem.worker.IdempotencyKey invocation_key = 10;
+  golem.common.UUID invocation_key = 10;
   StreamSessionExpiryPolicy expiry_policy = 11;
   optional uint64 expiry_deadline_millis = 12;
   bytes stream_head_offset = 13;
@@ -796,13 +1092,16 @@ message ProcessOplogEntriesRequest {
   golem.worker.AgentId agent_id = 1;
   golem.common.EnvironmentId environment_id = 2;
   uint64 component_revision = 3;
-  golem.worker.IdempotencyKey idempotency_key = 4;
+  golem.common.UUID idempotency_key = 4;
   golem.common.AccountId account_id = 5;
   map<string, string> config = 6;
   golem.worker.AgentMetadata metadata = 7;
   uint64 first_entry_index = 8;
   repeated golem.worker.RawOplogEntry entries = 9;
   golem.auth.AuthCtx auth_ctx = 10;
+  // The component of the oplog processor. It creates the processor when it is missing.
+  golem.component.ComponentId component_id = 11;
+  golem.component.Caller caller = 12;
 }
 
 message ProcessOplogEntriesResponse {

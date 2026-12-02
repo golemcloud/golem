@@ -275,9 +275,10 @@ fn bench_capability_traversal(c: &mut Criterion) {
         };
         elements.push(SchemaValue::Secret(SecretValuePayload {
             secret_id: uuid::Uuid::nil(),
+            environment_id: uuid::Uuid::nil().into(),
+            owner: golem_schema::schema::schema_value::SecretOwner::Environment,
             config_key: None,
-            version: 0,
-            resolved_at: chrono::DateTime::UNIX_EPOCH,
+            resolved_at: jiff::Timestamp::UNIX_EPOCH,
             category: None,
         }));
         group.bench_function(format!("no_match/{size}"), |b| {

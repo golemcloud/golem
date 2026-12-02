@@ -17,6 +17,7 @@ use super::rebuild::P3HttpSendRebuild;
 use super::serialization::{serialize_error_code, serialize_request, serialize_response_headers};
 use super::*;
 use crate::durable_host::authorization::targets::http_target;
+use crate::durable_host::concurrent::initiation::InitiationAccess;
 use crate::durable_host::concurrent::{
     AccessClaimOptions, AccessPermissionCheck, CallSpanObserver, Cancellable,
     DeferredCallReplayOutcome, DropPolicy, DurableCallSession, access_invocation_id,
@@ -25,7 +26,7 @@ use crate::durable_host::concurrent::{
 use crate::durable_host::durability::{
     AsyncRetryDecision, ClassifiedHostError, DurabilityHost, HostFailureKind, InFunctionRetryHost,
     InFunctionRetryState, TaskRetryContext, semantic_trap_retry_override_error,
-    try_trigger_host_trap_retry,
+    try_trigger_host_trap_retry, wait_retry_backoff,
 };
 use crate::durable_host::http::policy::{
     apply_managed_http_headers, classify_serializable_http_error_code, golem_managed_http_headers,
@@ -50,10 +51,10 @@ use golem_common::model::oplog::{
 };
 use golem_common::model::{NamedRetryPolicy, OwnedAgentId, RetryContext, RetryProperties};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
+use golem_service_base::headers::TraceContextHeaders;
 use http::HeaderMap;
 use http_body_util::BodyExt as _;
 use http_body_util::combinators::UnsyncBoxBody;
-use std::collections::HashMap;
 use std::future::Future;
 use std::marker::PhantomData;
 use std::num::NonZeroU64;
@@ -124,6 +125,14 @@ where
         let ctx = durable_worker_ctx::<Ctx, U>(access.data_mut());
         ctx.state.p3_http_transmissions.requests.remove(&req.rep())
     });
+    // Install contents then trailers before the first await and before the native send
+    // constructs GuestBody or pipes its trailers. Pending writes take their identity here;
+    // later writes take it at issue, before consumer polling can reorder them.
+    if let Some(pending) = &mut pending_transmission {
+        store
+            .with(|mut access| pending.install_write_interceptors(access.as_context_mut()))
+            .map_err(HttpError::trap)?;
+    }
 
     // The request head is serialized (and recorded) exactly as the guest built
     // it. The send's `outgoing-http-request` invocation-context span is
@@ -134,17 +143,31 @@ where
     //
     // The Golem-managed headers (`traceparent`/`tracestate` and the derived
     // `idempotency-key`) are injected into the request *resource* only, after
-    // the host-call `Start` is written/claimed: like on P2 they are not part of
+    // the host-call `Start` is written/claimed. They are not part of
     // the recorded head, because they are deterministic functions of recorded
     // state — the trace context of the send span (same derived/recorded span
-    // id) and the idempotency key derived from the call's own `Start` index,
-    // which is stable across live execution and replay.
+    // id) and the idempotency key derived from the call's own `Start` index
+    // or the entity Store's logical key position.
     let serialized_request =
         serialize_request::<Ctx, U>(store, borrow_resource(&req)).map_err(|err| {
             HttpError::trap(WorkerExecutorError::runtime(format!(
                 "failed to serialize outgoing p3 HTTP request: {err}"
             )))
         })?;
+    // Reserve before the first await, in guest import order. Admission, completion and
+    // cancellation can finish in another order on replay. A denied send reserves too,
+    // but a guest key or disabled injection consumes no logical position.
+    let key_position = store.with(|mut access| {
+        let ctx = durable_worker_ctx::<Ctx, U>(access.data_mut());
+        let logical = if ctx.state.set_outgoing_http_idempotency_key
+            && !serialized_request.headers.contains_key("idempotency-key")
+        {
+            ctx.state.take_logical_key_position()
+        } else {
+            None
+        };
+        ctx.idempotency_key_position(logical)
+    });
     // Concurrent sends are told apart by their invocation id.
     let host_request = HostRequestP3HttpClientSend {
         request: serialized_request.clone(),
@@ -166,9 +189,17 @@ where
         let ctx = durable_worker_ctx::<Ctx, U>(access.data_mut());
         (
             ctx.state.owned_agent_id.clone(),
-            ctx.state.invocation_context.trace_id.clone(),
-            ctx.state.invocation_context.trace_states.clone(),
-            ctx.state.current_span_id.clone(),
+            ctx.state
+                .invocation_state()
+                .invocation_context
+                .trace_id
+                .clone(),
+            ctx.state
+                .invocation_state()
+                .invocation_context
+                .trace_states
+                .clone(),
+            ctx.state.invocation_state().current_span_id.clone(),
         )
     });
     let span_request = serialized_request.clone();
@@ -200,17 +231,18 @@ where
             durable_worker_ctx::<Ctx, U>,
             function_type.clone(),
             claim_options,
-            move |start, store| {
+            move |start, mut access| {
                 Box::pin(async move {
                     if start.is_live && !start.is_denied {
-                        store.with(|mut access| {
-                            let ctx = durable_worker_ctx::<Ctx, U>(access.data_mut());
-                            ctx.state
-                                .check_and_increment_http_call_count()
-                                .map_err(wasmtime::Error::from)?;
-                            ctx.record_monthly_http_call()
-                                .map_err(wasmtime::Error::from_anyhow)
-                        })?;
+                        access
+                            .window(|ctx| {
+                                ctx.state
+                                    .check_and_increment_http_call_count()
+                                    .map_err(wasmtime::Error::from)?;
+                                ctx.record_monthly_http_call()
+                                    .map_err(wasmtime::Error::from_anyhow)
+                            })
+                            .await??;
                     }
                     Ok(quota_request)
                 })
@@ -259,9 +291,17 @@ where
             let ctx = durable_worker_ctx::<Ctx, U>(access.data_mut());
             (
                 ctx.state.owned_agent_id.clone(),
-                ctx.state.invocation_context.trace_id.clone(),
-                ctx.state.invocation_context.trace_states.clone(),
-                ctx.state.current_span_id.clone(),
+                ctx.state
+                    .invocation_state()
+                    .invocation_context
+                    .trace_id
+                    .clone(),
+                ctx.state
+                    .invocation_state()
+                    .invocation_context
+                    .trace_states
+                    .clone(),
+                ctx.state.invocation_state().current_span_id.clone(),
             )
         });
         SpanStarted {
@@ -298,6 +338,38 @@ where
         .map_err(HttpError::trap)?;
     handle.close_span_on_cancellation(span.span_id.clone());
 
+    let injected_headers = store.with(|mut access| {
+        let ctx = durable_worker_ctx::<Ctx, U>(access.data_mut());
+        let trace_headers = if ctx.state.forward_trace_context_headers {
+            let span_id = &span.span_id;
+            let invocation_context = ctx
+                .state
+                .invocation_state()
+                .invocation_context
+                .get_stack(span_id)
+                .map_err(|err| {
+                    HttpError::trap(WorkerExecutorError::runtime(format!(
+                        "span {span_id} missing from the invocation context while injecting trace context headers: {err}"
+                    )))
+                })?;
+            TraceContextHeaders::from_invocation_context(invocation_context).to_raw_headers_map()
+        } else {
+            Vec::new()
+        };
+        let set_outgoing_http_idempotency_key = ctx.state.set_outgoing_http_idempotency_key;
+        let view = wasi_http_view::<Ctx, U>(access.data_mut());
+        let request = view.table.get(&Resource::<wasmtime_wasi_http::p3::Request>::new_borrow(req.rep()))
+            .map_err(|err| HttpError::trap(WorkerExecutorError::runtime(format!(
+                "failed to get outgoing p3 HTTP request from table: {err}"
+            ))))?;
+        Ok::<_, HttpError>(golem_outgoing_http_headers(
+            request,
+            trace_headers,
+            set_outgoing_http_idempotency_key,
+            send_start_index,
+            &key_position,
+        ))
+    })?;
     let mut restored_body = None;
     let mut restored_transmission = None;
     if !handle.is_live() {
@@ -355,13 +427,6 @@ where
                         // headers are re-derived from recorded state (same span,
                         // same `Start` index), so the re-issued request carries the
                         // same trace context and idempotency key as the original.
-                        let injected_headers = golem_outgoing_http_headers::<Ctx, U>(
-                            store,
-                            &span.span_id,
-                            send_start_index,
-                            &serialized_request.headers,
-                        )
-                        .map_err(HttpError::trap)?;
                         // The span stays open until the response body
                         // completes; hand it to the replayed response so the
                         // consume-body / drop paths finish it at the same
@@ -619,27 +684,21 @@ where
         return replay_send_response::<Ctx, U>(store, response.result);
     }
 
-    // Inject the Golem-managed headers into the request resource before the
-    // live send. This runs both for a fresh live call and for an
-    // incomplete-replay re-execution, and derives identical values in both
-    // cases: the trace context comes from the (recorded, replayed) span and
-    // the idempotency key from the call's own `Start` index, which the replay
-    // claim returns unchanged.
-    let (retry_method, retry_uri, injected_headers) = {
+    // Fresh sends and incomplete-call repair use the same prepared headers.
+    let (retry_method, retry_uri) = {
         let request_head = serialize_request::<Ctx, U>(store, borrow_resource(&req))?;
-        let injected = golem_outgoing_http_headers::<Ctx, U>(
-            store,
-            &span.span_id,
-            handle.start_index(),
-            &request_head.headers,
-        )
-        .map_err(HttpError::trap)?;
-        apply_headers_to_request_resource::<Ctx, U>(store, &req, &injected)
+        store
+            .with(|mut access| {
+                apply_headers_to_request_resource(
+                    wasi_http_view::<Ctx, U>(access.data_mut()),
+                    &req,
+                    &injected_headers,
+                )
+            })
             .map_err(HttpError::trap)?;
         (
             request_head.method.to_string(),
             outgoing_http_request_uri(&request_head),
-            injected,
         )
     };
 
@@ -746,9 +805,15 @@ where
     let mut retry_task_ctx = make_p3_http_retry_task_context::<Ctx, U>(
         store,
         handle.trap_context().retry_from,
+        handle.start_index(),
         RetryContext::http(&retry_method, &retry_uri),
     )
     .await;
+    // A backoff waits durably only while the request body can become resendable
+    // (`may_replay_after_send_failure`); a body that is still streaming is drained to its terminal
+    // before the wait. Otherwise a delay above the threshold keeps the trap fallback, whose
+    // reconstruction rebuilds the body from its recording.
+    let send_waits_durably = retry_task_ctx.durable_wait;
 
     let mut send_semantic_override = None;
     let send_result = loop {
@@ -843,6 +908,8 @@ where
                         &serialized_request.method,
                     );
                     retry_task_ctx.retry_properties = properties.clone();
+                    retry_task_ctx.durable_wait =
+                        send_waits_durably && physical.body.may_replay_after_send_failure();
                     match retry_state
                         .decide_retry_for_named_policy(
                             &mut retry_task_ctx,
@@ -859,7 +926,19 @@ where
                             physical.body.abandon_active_live_view();
                             match physical.body.drain_to_terminal().await {
                                 DurableRequestBodyDrainOutcome::Replayable => {
-                                    tokio::time::sleep(delay).await;
+                                    if let Err(interrupt_kind) = wait_retry_backoff(
+                                        store,
+                                        durable_worker_ctx::<Ctx, U>,
+                                        delay,
+                                    )
+                                    .await
+                                    {
+                                        handle.abandon_for_trap();
+                                        let error: anyhow::Error = interrupt_kind.into();
+                                        return Err(HttpError::trap(wasmtime::Error::from_anyhow(
+                                            error,
+                                        )));
+                                    }
                                     continue;
                                 }
                                 // The body cannot be resent (guest body error
@@ -937,6 +1016,8 @@ where
                     &serialized_request.method,
                 );
                 retry_task_ctx.retry_properties = properties.clone();
+                retry_task_ctx.durable_wait =
+                    send_waits_durably && physical.body.may_replay_after_send_failure();
                 // A transient failure after request-body frames were already
                 // pulled (i.e. the attempt was writing the body to the
                 // network) is charged as a distinct request-body-write retry
@@ -951,14 +1032,30 @@ where
                     .decide_retry_with_properties(&mut retry_task_ctx, retry_label, &properties)
                     .await
                 {
-                    AsyncRetryDecision::RetryAfterDelay(delay)
-                        if physical.body.can_replay_after_send_failure() =>
-                    {
-                        tokio::time::sleep(delay).await;
+                    AsyncRetryDecision::RetryAfterDelay(delay) => {
+                        // A durable wait was allowed for a body that can still become
+                        // replayable: when the attempt failed while the body was streaming,
+                        // drain it to its terminal, as a status-code retry does, instead of
+                        // failing a send that the trap fallback would have repaired.
+                        let replayable = physical.body.can_replay_after_send_failure()
+                            || (retry_task_ctx.durable_wait && {
+                                physical.body.abandon_active_live_view();
+                                matches!(
+                                    physical.body.drain_to_terminal().await,
+                                    DurableRequestBodyDrainOutcome::Replayable
+                                )
+                            });
+                        if !replayable {
+                            break Err(error_code);
+                        }
+                        if let Err(interrupt_kind) =
+                            wait_retry_backoff(store, durable_worker_ctx::<Ctx, U>, delay).await
+                        {
+                            handle.abandon_for_trap();
+                            let error: anyhow::Error = interrupt_kind.into();
+                            return Err(HttpError::trap(wasmtime::Error::from_anyhow(error)));
+                        }
                         continue;
-                    }
-                    AsyncRetryDecision::RetryAfterDelay(_) => {
-                        break Err(error_code);
                     }
                     AsyncRetryDecision::FallBackToTrap(semantic_override) => {
                         send_semantic_override = semantic_override;
@@ -1019,8 +1116,7 @@ where
                 .await
                 .map_err(HttpError::trap)?;
             // The span stays open until the response body completes (the
-            // durable consume-body terminal or an unconsumed drop), mirroring
-            // the P2 `end_http_request` span lifecycle. The resend descriptor
+            // durable consume-body terminal or an unconsumed drop). The resend descriptor
             // lets a failed live body read resume via a ranged re-send; the
             // response body itself is the real network body (no placeholder).
             register_open_response::<Ctx, U>(
@@ -1068,8 +1164,7 @@ where
             let _ = physical.final_transmission_tx.send(Err(error_code.clone()));
             let serialized_error = serialize_error_code(&error_code);
 
-            // Worker-level retry classification, mirroring the P2
-            // outgoing-handler path: a transient transport/protocol failure
+            // Worker-level retry classification: a transient transport/protocol failure
             // raises a retry trap here (the worker goes to `Retrying` per
             // its retry policy and re-executes the send from the abandoned
             // `Start` on replay) instead of surfacing as a guest-visible
@@ -1101,6 +1196,7 @@ where
                     let mut retry_task_ctx = make_p3_http_retry_task_context::<Ctx, U>(
                         store,
                         handle.trap_context().retry_from,
+                        handle.start_index(),
                         properties.clone(),
                     )
                     .await;

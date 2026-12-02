@@ -166,14 +166,14 @@ Use the typed client on an agent spec for same-component RPC:
 
 ```typescript
 const shareCallbackUrl = Effect.gen(function* () {
-  const receiver = yield* CallbackRegistry.client.get({ accountName });
+  const receiver = yield* CallbackRegistry.client.upsert({ accountName });
   yield* receiver.receiveUrl.trigger({ url: handle.url });
   return yield* handle.await;
 });
 ```
 
 Define `receiveUrl` with `method({ input: { url: Schema.String }, ... })`; remote methods and
-`client.get(...)` are Effects. Use the remote method's `.trigger(...)` form when URL handoff is
+`client.upsert(...)` are Effects. Use the remote method's `.trigger(...)` form when URL handoff is
 fire-and-forget and the creator should enter `handle.await` immediately. A normal
 `yield* receiver.receiveUrl(...)` waits for the remote method to finish before reaching the
 webhook wait; use that form only when acknowledgement is required.
@@ -218,6 +218,9 @@ the signed webhook URL and its HTTP routing.
 - Only the creating agent may call `handle.await`, `handle.poll`, or the corresponding raw promise
   read operations. Another agent may complete a shared promise ID.
 - The URL accepts a POST body only and completes one promise once.
+- The URL and `handle.promiseId` carry the fingerprint of the agent incarnation that created the
+  promise. A deleted and re-created agent gets a new fingerprint, so URLs of the deleted
+  incarnation do not complete promises of the new one.
 - Treat the signed URL as a one-shot bearer capability: share it only with the intended caller and
   do not write it to application logs.
 - Let Golem persist the suspension and replay. Do not add polling loops or manual retries around

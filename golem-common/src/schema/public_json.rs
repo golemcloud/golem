@@ -17,7 +17,7 @@ use crate::model::invocation_session_public::{
 };
 use crate::schema::external::{decode_external_schema_value, encode_external_schema_value};
 use crate::schema::stream::SchemaValueStream;
-use crate::schema::validation::value::validate_value;
+use crate::schema::validation::value::{ValueError, validate_value};
 use crate::schema::{
     BinaryValuePayload, DurationValuePayload, ResultValuePayload, SchemaGraph, SchemaType,
     SchemaValue, UnionValuePayload, VariantValuePayload,
@@ -108,8 +108,14 @@ pub fn decode_public_schema_value_with_charge(
         charge: 0,
     };
     let value = decoder.decode(ty, json)?;
-    validate_value(graph, ty, &value).map_err(|_| {
-        PublicSchemaValueError::validation("value does not satisfy the selected schema")
+    validate_value(graph, ty, &value).map_err(|errors| {
+        PublicSchemaValueError::validation(
+            errors
+                .iter()
+                .map(ValueError::diagnostic)
+                .collect::<Vec<_>>()
+                .join("; "),
+        )
     })?;
     Ok((value, decoder.charge as usize))
 }
@@ -137,8 +143,14 @@ pub fn encode_public_schema_value_with_charge(
     ) -> Result<PublicStreamReference, PublicSchemaValueError>,
 ) -> Result<(Value, usize), PublicSchemaValueError> {
     inspect_schema_value(value, 0)?;
-    validate_value(graph, ty, value).map_err(|_| {
-        PublicSchemaValueError::validation("value does not satisfy the selected schema")
+    validate_value(graph, ty, value).map_err(|errors| {
+        PublicSchemaValueError::validation(
+            errors
+                .iter()
+                .map(ValueError::diagnostic)
+                .collect::<Vec<_>>()
+                .join("; "),
+        )
     })?;
     let mut encoder = Encoder {
         graph,
@@ -1095,6 +1107,7 @@ fn inspect_schema_value(
         | SchemaValue::U64(_)
         | SchemaValue::Char(_)
         | SchemaValue::String(_)
+        | SchemaValue::Json(_)
         | SchemaValue::Uuid(_)
         | SchemaValue::Secret(_)
         | SchemaValue::QuotaToken(_)
@@ -1184,7 +1197,7 @@ fn external_value_charge(
         SchemaValue::S32(_) | SchemaValue::U32(_) | SchemaValue::F32(_) => 4,
         SchemaValue::S64(_) | SchemaValue::U64(_) | SchemaValue::F64(_) => 8,
         SchemaValue::Char(value) => value.len_utf8() as u64,
-        SchemaValue::String(value) => value.len() as u64,
+        SchemaValue::String(value) | SchemaValue::Json(value) => value.len() as u64,
         SchemaValue::Uuid(_) => 36,
         SchemaValue::Record { fields } => collection(fields.len())? + sum(fields)?,
         SchemaValue::Variant(value) => {
@@ -1252,7 +1265,7 @@ fn external_value_charge(
         }
         SchemaValue::Path { path } => path.len() as u64,
         SchemaValue::Url { url } => url.len() as u64,
-        SchemaValue::Datetime { value } => value.to_rfc3339().len() as u64,
+        SchemaValue::Datetime { value } => value.to_string().len() as u64,
         SchemaValue::Duration(_) => 8,
         SchemaValue::Quantity(value) => 12 + value.unit.len() as u64,
         SchemaValue::Union(value) => {
@@ -1455,7 +1468,7 @@ fn scalar_payload_charge(value: &SchemaValue, json: &Value) -> Result<u64, Publi
         SchemaValue::S32(_) | SchemaValue::U32(_) | SchemaValue::F32(_) => Ok(4),
         SchemaValue::S64(_) | SchemaValue::U64(_) | SchemaValue::F64(_) => Ok(8),
         SchemaValue::Char(value) => Ok(value.len_utf8() as u64),
-        SchemaValue::String(value) => Ok(value.len() as u64),
+        SchemaValue::String(value) | SchemaValue::Json(value) => Ok(value.len() as u64),
         SchemaValue::Text(value) => Ok(value.text.len() as u64
             + value
                 .language
@@ -1732,6 +1745,64 @@ mod tests {
             "validation-error" => PublicErrorCode::ValidationError,
             "stream-already-consumed" => PublicErrorCode::StreamAlreadyConsumed,
             other => panic!("unknown fixture error code {other}"),
+        }
+    }
+
+    #[test]
+    fn schema_restriction_errors_keep_their_path_and_bound() {
+        use crate::schema::schema_type::{NumericBound, NumericRestrictions};
+
+        let bounded = SchemaType::U8 {
+            restrictions: Some(NumericRestrictions {
+                min: Some(NumericBound::Unsigned(3)),
+                max: Some(NumericBound::Unsigned(10)),
+                unit: None,
+            }),
+            metadata: Default::default(),
+        };
+        let schema = SchemaType::record(vec![NamedFieldType {
+            name: "bounded".to_string(),
+            body: bounded,
+            metadata: Default::default(),
+        }]);
+        let graph = SchemaGraph::anonymous(schema.clone());
+        for (input, detail) in [(2, "below minimum 3"), (11, "above maximum 10")] {
+            let error = decode(
+                &schema,
+                json!({
+                    "kind": "record",
+                    "value": { "fields": [{ "kind": "u8", "value": input }] }
+                }),
+                PublicStreamReferencePolicy::None,
+            )
+            .unwrap_err();
+            assert_eq!(error.code, PublicErrorCode::ValidationError);
+            assert!(error.message.contains(".field(\"bounded\")"), "{error}");
+            assert!(error.message.contains(detail), "{error}");
+
+            let value = SchemaValue::Record {
+                fields: vec![SchemaValue::U8(input)],
+            };
+            let error = encode_public_schema_value(&graph, &schema, &value, |_, _| {
+                panic!("record has no streams")
+            })
+            .unwrap_err();
+            assert_eq!(error.code, PublicErrorCode::ValidationError);
+            assert!(error.message.contains(".field(\"bounded\")"), "{error}");
+            assert!(error.message.contains(detail), "{error}");
+        }
+        for input in [3, 10] {
+            assert!(
+                decode(
+                    &schema,
+                    json!({
+                        "kind": "record",
+                        "value": { "fields": [{ "kind": "u8", "value": input }] }
+                    }),
+                    PublicStreamReferencePolicy::None,
+                )
+                .is_ok()
+            );
         }
     }
 

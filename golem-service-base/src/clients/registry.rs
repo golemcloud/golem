@@ -17,6 +17,7 @@ use crate::grpc::client::{GrpcClient, GrpcClientConfig};
 use crate::mcp::CompiledMcp;
 use crate::model::agent_secret::AgentSecret;
 use crate::model::auth::AuthCtx;
+use crate::model::auth::audit::{AuditRecord, AuditSink, AuditSinkError};
 use crate::model::component::Component;
 use crate::model::environment::EnvironmentState;
 use crate::model::mcp_import::McpImportObservation;
@@ -25,49 +26,64 @@ use async_trait::async_trait;
 use golem_api_grpc::proto::golem::registry::ResourceUsageUpdate as GrpcResourceUsageUpdate;
 use golem_api_grpc::proto::golem::registry::v1::registry_service_client::RegistryServiceClient;
 use golem_api_grpc::proto::golem::registry::v1::{
-    AuthenticateTokenRequest, BatchGetCardsRequest, BatchGetExistingCardsRequest,
-    BatchUpdateResourceUsageRequest, CreateRuntimeCardRequest, DownloadComponentRequest,
-    GetActiveMcpForDomainRequest, GetActiveRoutesForDomainRequest, GetAgentSecretRevisionRequest,
-    GetAgentTypeRequest, GetAllAgentTypesRequest, GetAllDeployedComponentRevisionsRequest,
-    GetComponentMetadataRequest, GetCurrentEnvironmentStateRequest,
+    AuthenticateTokenRequest, AuthorizeEnvironmentRequest, BatchGetCardsRequest,
+    BatchGetExistingCardsRequest, BatchUpdateResourceUsageRequest, CreateRuntimeCardRequest,
+    DownloadComponentRequest, GetActiveMcpForDomainRequest, GetActiveRoutesForDomainRequest,
+    GetAgentSecretRevisionRequest, GetAgentTypeRequest, GetAllAgentTypesRequest,
+    GetAllDeployedComponentRevisionsRequest, GetComponentMetadataRequest,
+    GetCurrentEnvironmentStateRequest, GetDeployedAgentTypeRequest,
     GetDeployedComponentMetadataRequest, GetMcpRuntimeCredentialRequest,
     GetResourceDefinitionByIdRequest, GetResourceDefinitionByNameRequest, GetResourceLimitsRequest,
     GetToolDeploymentStateAtRevisionRequest, GetToolDeploymentStateRequest,
     ReportMcpResourceUnauthorizedRequest, ResolveAgentTypeByNamesRequest, ResolveComponentRequest,
-    ResolveMcpImportRequest, RevokeCardRequest, RuntimeCardData,
-    UpdateWorkerConnectionLimitRequest, authenticate_token_response, batch_get_cards_response,
-    batch_get_existing_cards_response, batch_update_resource_usage_response,
-    create_runtime_card_response, download_component_response, get_active_mcp_for_domain_response,
+    ResolveMcpImportRequest, ResolveTypeIdRequest, RevokeCardRequest, RuntimeCardData,
+    UpdateWorkerConnectionLimitRequest, authenticate_token_response,
+    authorize_environment_response, batch_get_cards_response, batch_get_existing_cards_response,
+    batch_update_resource_usage_response, create_runtime_card_response,
+    download_component_response, get_active_mcp_for_domain_response,
     get_active_routes_for_domain_response, get_agent_secret_revision_response,
     get_agent_type_response, get_all_agent_types_response,
     get_all_deployed_component_revisions_response, get_component_metadata_response,
-    get_current_environment_state_response, get_deployed_component_metadata_response,
-    get_mcp_runtime_credential_response, get_resource_definition_by_id_response,
-    get_resource_definition_by_name_response, get_resource_limits_response,
-    get_tool_deployment_state_response, mcp_runtime_credential,
+    get_current_environment_state_response, get_deployed_agent_type_response,
+    get_deployed_component_metadata_response, get_mcp_runtime_credential_response,
+    get_resource_definition_by_id_response, get_resource_definition_by_name_response,
+    get_resource_limits_response, get_tool_deployment_state_response, mcp_runtime_credential,
     report_mcp_resource_unauthorized_response, resolve_agent_type_by_names_response,
-    resolve_component_response, resolve_mcp_import_response, revoke_card_response,
-    update_worker_connection_limit_response,
+    resolve_component_response, resolve_mcp_import_response, resolve_type_id_response,
+    revoke_card_response, update_worker_connection_limit_response,
 };
+use golem_api_grpc::proto::golem::registry::v1::{
+    GetEnvironmentOwnerRequest, get_environment_owner_response,
+};
+use golem_api_grpc::proto::golem::registry::v1::{
+    GetGolemIssuerRequest, ResolveAgentTypeNameRequest, ResolveToolTypeIdRequest,
+    get_golem_issuer_response, resolve_agent_type_name_response, resolve_tool_type_id_response,
+};
+use golem_api_grpc::proto::golem::registry::v1::{RecordAuditRequest, record_audit_response};
 use golem_common::config::{ConfigExample, HasConfigExamples};
 use golem_common::model::AgentId;
 use golem_common::model::account::AccountId;
 use golem_common::model::agent::{
-    AgentTypeName, RegisteredAgentType, RegistryInvalidationEvent, ResolvedAgentType,
+    AgentTypeName, RegisteredAgentType, RegisteredAgentTypeImplementer, RegistryInvalidationEvent,
+    ResolvedAgentType,
 };
 use golem_common::model::agent_secret::{
-    AgentSecretId, AgentSecretRevision, CanonicalAgentSecretPath,
+    AgentSecretId, AgentSecretOwner, AgentSecretReadMode, AgentSecretRevisionSelector,
+    CanonicalAgentSecretPath,
 };
 use golem_common::model::application::{ApplicationId, ApplicationName};
 use golem_common::model::auth::TokenSecret;
+use golem_common::model::card::owner::EnvironmentOwnerPattern;
 use golem_common::model::card::{CardId, CardManagedByRuntimeDerived, StoredCard};
 use golem_common::model::component::{ComponentId, ComponentRevision};
 use golem_common::model::deployment::{CurrentDeploymentRevision, DeploymentRevision};
 use golem_common::model::domain_registration::Domain;
 use golem_common::model::environment::{EnvironmentId, EnvironmentName};
+use golem_common::model::golem_issuer::GolemIssuer;
 use golem_common::model::mcp_import::{McpImportCredential, McpImportSource};
 use golem_common::model::quota::{ResourceDefinition, ResourceDefinitionId, ResourceName};
-use golem_common::model::tool::ToolDeploymentState;
+use golem_common::model::tool::{ToolDeploymentState, ToolName};
+use golem_common::model::type_id::{TypeId, TypeIdKind};
 use golem_common::{IntoAnyhow, SafeDisplay, grpc_uri};
 use http::Uri;
 use serde::{Deserialize, Serialize};
@@ -132,6 +148,41 @@ pub struct McpRuntimeCredential {
     pub oauth_grant_generation: Option<uuid::Uuid>,
 }
 
+/// What a type ID in an environment names.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedTypeId {
+    pub kind: TypeIdKind,
+    /// The agent type or tool name. A name never changes its type ID.
+    pub name: String,
+    /// The component that implements the agent type in the current deployment. `None`
+    /// when the type is not deployed, and always `None` for a tool.
+    pub implemented_by: Option<RegisteredAgentTypeImplementer>,
+}
+
+impl TryFrom<golem_api_grpc::proto::golem::registry::v1::ResolvedTypeId> for ResolvedTypeId {
+    type Error = RegistryServiceError;
+
+    fn try_from(
+        resolved: golem_api_grpc::proto::golem::registry::v1::ResolvedTypeId,
+    ) -> Result<Self, Self::Error> {
+        let kind = resolved.kind().try_into()?;
+        let implemented_by = resolved
+            .implemented_by
+            .map(RegisteredAgentTypeImplementer::try_from)
+            .transpose()?;
+        if kind == TypeIdKind::Tool && implemented_by.is_some() {
+            return Err(RegistryServiceError::internal_client_error(
+                "a tool type ID has no implementing component",
+            ));
+        }
+        Ok(Self {
+            kind,
+            name: resolved.name,
+            implemented_by,
+        })
+    }
+}
+
 impl Debug for McpRuntimeCredential {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         f.write_str("McpRuntimeCredential { ..redacted.. }")
@@ -146,6 +197,15 @@ pub trait RegistryService: Send + Sync {
         &self,
         token: &TokenSecret,
     ) -> Result<AuthCtx, RegistryServiceError>;
+
+    // installation api
+
+    /// The Golem issuer of the installation, which the registry keeps in its database.
+    async fn get_golem_issuer(&self) -> Result<GolemIssuer, RegistryServiceError> {
+        Err(RegistryServiceError::internal_client_error(
+            "get_golem_issuer is not supported by this registry service",
+        ))
+    }
 
     // limits api
     async fn get_resource_limits(
@@ -301,6 +361,62 @@ pub trait RegistryService: Send + Sync {
         auth_ctx: &AuthCtx,
     ) -> Result<ResolvedAgentType, RegistryServiceError>;
 
+    async fn authorize_environment(
+        &self,
+        _environment_id: EnvironmentId,
+        _auth_ctx: &AuthCtx,
+    ) -> Result<(), RegistryServiceError> {
+        Err(RegistryServiceError::internal_client_error(
+            "authorize_environment is not supported by this registry service",
+        ))
+    }
+
+    /// Resolves the type ID in an agent ID's tag. `None` when the environment never
+    /// assigned it. Also resolves types that are no longer deployed.
+    async fn resolve_type_id(
+        &self,
+        _environment_id: EnvironmentId,
+        _type_id: TypeId,
+    ) -> Result<Option<ResolvedTypeId>, RegistryServiceError> {
+        Err(RegistryServiceError::internal_client_error(
+            "resolve_type_id is not supported by this registry service",
+        ))
+    }
+
+    /// Resolves the retained ID of a tool name, including removed tools.
+    async fn resolve_tool_type_id(
+        &self,
+        _environment_id: EnvironmentId,
+        _tool_name: &ToolName,
+    ) -> Result<Option<TypeId>, RegistryServiceError> {
+        Err(RegistryServiceError::internal_client_error(
+            "resolve_tool_type_id is not supported by this registry service",
+        ))
+    }
+
+    /// Resolves a retained agent type name on every historical implementing component.
+    async fn resolve_agent_type_name(
+        &self,
+        _environment_id: EnvironmentId,
+        _name: &AgentTypeName,
+    ) -> Result<Vec<RegisteredAgentType>, RegistryServiceError> {
+        Err(RegistryServiceError::internal_client_error(
+            "resolve_agent_type_name is not supported by this registry service",
+        ))
+    }
+
+    /// Resolves an agent type of the environment's current deployment by name. `None` when
+    /// the current deployment has no agent type of that name.
+    async fn get_deployed_agent_type(
+        &self,
+        _environment_id: EnvironmentId,
+        _agent_type_name: &AgentTypeName,
+    ) -> Result<Option<RegisteredAgentType>, RegistryServiceError> {
+        Err(RegistryServiceError::internal_client_error(
+            "get_deployed_agent_type is not supported by this registry service",
+        ))
+    }
+
     async fn get_active_routes_for_domain(
         &self,
         domain: &Domain,
@@ -316,12 +432,25 @@ pub trait RegistryService: Send + Sync {
         environment_id: EnvironmentId,
     ) -> Result<EnvironmentState, RegistryServiceError>;
 
+    /// Uncached ownership metadata for subsequent resource-scoped authorization.
+    /// A rename may race the authorization, as with other metadata-based permission targets.
+    async fn get_environment_owner(
+        &self,
+        _environment_id: EnvironmentId,
+    ) -> Result<EnvironmentOwnerPattern, RegistryServiceError> {
+        Err(RegistryServiceError::internal_client_error(
+            "get_environment_owner is not supported by this registry service",
+        ))
+    }
+
     async fn get_agent_secret_revision(
         &self,
         _environment_id: EnvironmentId,
+        _owner: AgentSecretOwner,
         _agent_secret_id: AgentSecretId,
         _path: CanonicalAgentSecretPath,
-        _revision: AgentSecretRevision,
+        _selector: AgentSecretRevisionSelector,
+        _mode: AgentSecretReadMode,
     ) -> Result<Option<AgentSecret>, RegistryServiceError> {
         Err(RegistryServiceError::internal_client_error(
             "get_agent_secret_revision is not supported by this registry service",
@@ -466,6 +595,37 @@ impl GrpcRegistryService {
     }
 }
 
+/// The audit sink of a service without a database: it sends each record to the registry, which
+/// stores it in its staging table. A record sent again after a lost answer is stored once.
+#[async_trait]
+impl AuditSink for GrpcRegistryService {
+    async fn record(&self, record: AuditRecord) -> Result<(), AuditSinkError> {
+        let request = RecordAuditRequest {
+            record: serde_json::to_string(&record)
+                .map_err(|error| AuditSinkError::Unavailable(error.to_string()))?,
+        };
+        let response = self
+            .client
+            .call("record_audit", move |client| {
+                Box::pin(client.record_audit(request.clone()))
+            })
+            .await
+            .map_err(|error| {
+                AuditSinkError::Unavailable(RegistryServiceError::from(error).to_string())
+            })?
+            .into_inner();
+        match response.result {
+            Some(record_audit_response::Result::Success(_)) => Ok(()),
+            Some(record_audit_response::Result::Error(error)) => Err(AuditSinkError::Unavailable(
+                RegistryServiceError::from(error).to_string(),
+            )),
+            None => Err(AuditSinkError::Unavailable(
+                RegistryServiceError::empty_response().to_string(),
+            )),
+        }
+    }
+}
+
 #[async_trait]
 impl RegistryService for GrpcRegistryService {
     async fn run_registry_invalidation_event_subscriber(
@@ -601,6 +761,30 @@ impl RegistryService for GrpcRegistryService {
         }
     }
 
+    async fn get_golem_issuer(&self) -> Result<GolemIssuer, RegistryServiceError> {
+        let response = self
+            .client
+            .call("get_golem_issuer", move |client| {
+                Box::pin(client.get_golem_issuer(GetGolemIssuerRequest {}))
+            })
+            .await?
+            .into_inner();
+
+        match response.result {
+            None => Err(RegistryServiceError::empty_response()),
+            Some(get_golem_issuer_response::Result::Success(payload)) => {
+                payload.golem_issuer.parse().map_err(
+                    |error: golem_common::model::golem_issuer::GolemIssuerError| {
+                        RegistryServiceError::internal_client_error(format!(
+                            "the registry returned an invalid Golem issuer: {error}"
+                        ))
+                    },
+                )
+            }
+            Some(get_golem_issuer_response::Result::Error(error)) => Err(error.into()),
+        }
+    }
+
     async fn get_resource_limits(
         &self,
         account_id: AccountId,
@@ -640,7 +824,7 @@ impl RegistryService for GrpcRegistryService {
             .call("update_worker_connection_limit", move |client| {
                 let request = UpdateWorkerConnectionLimitRequest {
                     account_id: Some(account_id.into()),
-                    agent_id: Some(agent_id.clone().into()),
+                    agent_id: Some((*agent_id).into()),
                     added,
                 };
 
@@ -1352,6 +1536,136 @@ impl RegistryService for GrpcRegistryService {
         }
     }
 
+    async fn authorize_environment(
+        &self,
+        environment_id: EnvironmentId,
+        auth_ctx: &AuthCtx,
+    ) -> Result<(), RegistryServiceError> {
+        let auth_ctx = auth_ctx.clone();
+        let response = self
+            .client
+            .call("authorize_environment", move |client| {
+                Box::pin(client.authorize_environment(AuthorizeEnvironmentRequest {
+                    environment_id: Some(environment_id.into()),
+                    auth_ctx: Some(auth_ctx.clone().into()),
+                }))
+            })
+            .await?
+            .into_inner();
+        match response.result {
+            None => Err(RegistryServiceError::empty_response()),
+            Some(authorize_environment_response::Result::Success(_)) => Ok(()),
+            Some(authorize_environment_response::Result::Error(error)) => Err(error.into()),
+        }
+    }
+
+    async fn resolve_type_id(
+        &self,
+        environment_id: EnvironmentId,
+        type_id: TypeId,
+    ) -> Result<Option<ResolvedTypeId>, RegistryServiceError> {
+        let response = self
+            .client
+            .call("resolve_type_id", move |client| {
+                let request = ResolveTypeIdRequest {
+                    environment_id: Some(environment_id.into()),
+                    type_id: type_id.get(),
+                };
+                Box::pin(client.resolve_type_id(request))
+            })
+            .await?
+            .into_inner();
+
+        match response.result {
+            None => Err(RegistryServiceError::empty_response()),
+            Some(resolve_type_id_response::Result::Success(payload)) => {
+                payload.resolved.map(ResolvedTypeId::try_from).transpose()
+            }
+            Some(resolve_type_id_response::Result::Error(error)) => Err(error.into()),
+        }
+    }
+
+    async fn resolve_tool_type_id(
+        &self,
+        environment_id: EnvironmentId,
+        tool_name: &ToolName,
+    ) -> Result<Option<TypeId>, RegistryServiceError> {
+        let tool_name = tool_name.to_string();
+        let response = self
+            .client
+            .call("resolve_tool_type_id", move |client| {
+                Box::pin(client.resolve_tool_type_id(ResolveToolTypeIdRequest {
+                    environment_id: Some(environment_id.into()),
+                    tool_name: tool_name.clone(),
+                }))
+            })
+            .await?
+            .into_inner();
+        match response.result {
+            None => Err(RegistryServiceError::empty_response()),
+            Some(resolve_tool_type_id_response::Result::Success(payload)) => payload
+                .type_id
+                .map(|id| TypeId::try_from(id).map_err(RegistryServiceError::internal_client_error))
+                .transpose(),
+            Some(resolve_tool_type_id_response::Result::Error(error)) => Err(error.into()),
+        }
+    }
+
+    async fn resolve_agent_type_name(
+        &self,
+        environment_id: EnvironmentId,
+        name: &AgentTypeName,
+    ) -> Result<Vec<RegisteredAgentType>, RegistryServiceError> {
+        let name = name.0.clone();
+        let response = self
+            .client
+            .call("resolve_agent_type_name", move |client| {
+                Box::pin(client.resolve_agent_type_name(ResolveAgentTypeNameRequest {
+                    environment_id: Some(environment_id.into()),
+                    agent_type_name: name.clone(),
+                }))
+            })
+            .await?
+            .into_inner();
+        match response.result {
+            None => Err(RegistryServiceError::empty_response()),
+            Some(resolve_agent_type_name_response::Result::Success(payload)) => payload
+                .agent_types
+                .into_iter()
+                .map(|agent_type| agent_type.try_into().map_err(Into::into))
+                .collect(),
+            Some(resolve_agent_type_name_response::Result::Error(error)) => Err(error.into()),
+        }
+    }
+
+    async fn get_deployed_agent_type(
+        &self,
+        environment_id: EnvironmentId,
+        agent_type_name: &AgentTypeName,
+    ) -> Result<Option<RegisteredAgentType>, RegistryServiceError> {
+        let agent_type_name = agent_type_name.0.clone();
+        let response = self
+            .client
+            .call("get_deployed_agent_type", move |client| {
+                let request = GetDeployedAgentTypeRequest {
+                    environment_id: Some(environment_id.into()),
+                    agent_type_name: agent_type_name.clone(),
+                };
+                Box::pin(client.get_deployed_agent_type(request))
+            })
+            .await?
+            .into_inner();
+
+        match response.result {
+            None => Err(RegistryServiceError::empty_response()),
+            Some(get_deployed_agent_type_response::Result::Success(payload)) => payload
+                .agent_type
+                .map(|agent_type| agent_type.try_into().map_err(RegistryServiceError::from))
+                .transpose(),
+            Some(get_deployed_agent_type_response::Result::Error(error)) => Err(error.into()),
+        }
+    }
+
     async fn get_active_routes_for_domain(
         &self,
         domain: &Domain,
@@ -1436,20 +1750,61 @@ impl RegistryService for GrpcRegistryService {
         }
     }
 
+    async fn get_environment_owner(
+        &self,
+        environment_id: EnvironmentId,
+    ) -> Result<EnvironmentOwnerPattern, RegistryServiceError> {
+        let response = self
+            .client
+            .call("get_environment_owner", move |client| {
+                Box::pin(client.get_environment_owner(GetEnvironmentOwnerRequest {
+                    environment_id: Some(environment_id.into()),
+                }))
+            })
+            .await?
+            .into_inner();
+
+        match response.result {
+            None => Err(RegistryServiceError::empty_response()),
+            Some(get_environment_owner_response::Result::Success(payload)) => {
+                Ok(EnvironmentOwnerPattern::Environment {
+                    account: payload.account.into(),
+                    application: payload.application.try_into()?,
+                    environment: payload.environment.try_into()?,
+                })
+            }
+            Some(get_environment_owner_response::Result::Error(error)) => Err(error.into()),
+        }
+    }
+
     async fn get_agent_secret_revision(
         &self,
         environment_id: EnvironmentId,
+        owner: AgentSecretOwner,
         agent_secret_id: AgentSecretId,
         path: CanonicalAgentSecretPath,
-        revision: AgentSecretRevision,
+        selector: AgentSecretRevisionSelector,
+        mode: AgentSecretReadMode,
     ) -> Result<Option<AgentSecret>, RegistryServiceError> {
+        use golem_api_grpc::proto::golem::registry::AgentSecretReadMode as ProtoReadMode;
+        use golem_api_grpc::proto::golem::registry::v1::get_agent_secret_revision_request::Revision;
         let response = self
             .client
             .call("get_agent_secret_revision", move |client| {
                 let request = GetAgentSecretRevisionRequest {
                     environment_id: Some(environment_id.into()),
+                    owner: Some(owner.clone().into()),
                     path: path.0.clone(),
-                    revision: revision.get(),
+                    revision: Some(match selector {
+                        AgentSecretRevisionSelector::Current => Revision::Current(()),
+                        AgentSecretRevisionSelector::Fixed(revision) => {
+                            Revision::Fixed(revision.get())
+                        }
+                    }),
+                    mode: match mode {
+                        AgentSecretReadMode::Live => ProtoReadMode::Live,
+                        AgentSecretReadMode::Historical => ProtoReadMode::Historical,
+                    } as i32,
                     agent_secret_id: Some(agent_secret_id.0.into()),
                 };
                 Box::pin(client.get_agent_secret_revision(request))
@@ -1459,13 +1814,11 @@ impl RegistryService for GrpcRegistryService {
 
         match response.result {
             None => Err(RegistryServiceError::empty_response()),
-            Some(get_agent_secret_revision_response::Result::Success(payload)) => {
-                let converted: EnvironmentState = payload
-                    .environment_state
-                    .ok_or("missing environment_state field")?
-                    .try_into()?;
-                Ok(converted.agent_secrets.into_values().next())
-            }
+            Some(get_agent_secret_revision_response::Result::Success(payload)) => payload
+                .agent_secret
+                .map(TryInto::try_into)
+                .transpose()
+                .map_err(Into::into),
             Some(get_agent_secret_revision_response::Result::Error(error)) => Err(error.into()),
         }
     }
@@ -1908,5 +2261,69 @@ impl From<String> for RegistryServiceError {
 impl From<&'static str> for RegistryServiceError {
     fn from(value: &'static str) -> Self {
         Self::internal_client_error(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use golem_api_grpc::proto::golem::registry::v1::{
+        ResolvedTypeId as GrpcResolvedTypeId, TypeIdKind as GrpcTypeIdKind,
+    };
+    use golem_common::model::account::AccountEmail;
+    use test_r::test;
+    use uuid::Uuid;
+
+    fn grpc_resolved(
+        kind: GrpcTypeIdKind,
+        implemented_by: Option<RegisteredAgentTypeImplementer>,
+    ) -> GrpcResolvedTypeId {
+        GrpcResolvedTypeId {
+            kind: kind.into(),
+            name: "Cart".to_string(),
+            implemented_by: implemented_by.map(Into::into),
+        }
+    }
+
+    fn implementer() -> RegisteredAgentTypeImplementer {
+        RegisteredAgentTypeImplementer {
+            component_id: ComponentId(Uuid::from_u128(9)),
+            component_revision: ComponentRevision::new(3).unwrap(),
+            component_name: "cart".to_string(),
+            account_id: AccountId(Uuid::from_u128(8)),
+            account_email: AccountEmail::new("owner@golem"),
+        }
+    }
+
+    #[test]
+    fn resolved_type_id_conversion_checks_kind_and_implementer() {
+        assert_eq!(
+            ResolvedTypeId::try_from(grpc_resolved(
+                GrpcTypeIdKind::AgentType,
+                Some(implementer())
+            ))
+            .unwrap(),
+            ResolvedTypeId {
+                kind: TypeIdKind::AgentType,
+                name: "Cart".to_string(),
+                implemented_by: Some(implementer()),
+            }
+        );
+        assert_eq!(
+            ResolvedTypeId::try_from(grpc_resolved(GrpcTypeIdKind::Tool, None))
+                .unwrap()
+                .kind,
+            TypeIdKind::Tool
+        );
+        assert!(
+            ResolvedTypeId::try_from(grpc_resolved(GrpcTypeIdKind::Tool, Some(implementer())))
+                .is_err()
+        );
+        assert!(
+            ResolvedTypeId::try_from(grpc_resolved(GrpcTypeIdKind::Unspecified, None)).is_err()
+        );
+        let mut unknown_kind = grpc_resolved(GrpcTypeIdKind::AgentType, None);
+        unknown_kind.kind = 7;
+        assert!(ResolvedTypeId::try_from(unknown_kind).is_err());
     }
 }

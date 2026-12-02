@@ -19,11 +19,10 @@ use crate::preview2::golem::durability::durability;
 use crate::workerctx::WorkerCtx;
 use anyhow::Error;
 use async_trait::async_trait;
+use golem_common::model::InterruptKind;
 use golem_common::model::oplog::{DurableFunctionType, HostResponse};
 use golem_common::model::{RetryProperties, Timestamp};
-use golem_service_base::error::worker_executor::{
-    GolemSpecificWasmTrap, InterruptKind, WorkerExecutorError,
-};
+use golem_service_base::error::worker_executor::{GolemSpecificWasmTrap, WorkerExecutorError};
 use std::future::Future;
 use std::pin::Pin;
 
@@ -34,8 +33,8 @@ mod invocation_id;
 mod retry;
 
 pub(crate) use custom::{
-    ActiveCustomInvocation, CustomInvocationContext, CustomInvocationScope,
-    OpenCustomInvocationScope,
+    ActiveCustomInvocation, CustomInvocationScope, GuestTaskContext, OpenCustomInvocationScope,
+    RetryPolicyScope,
 };
 pub use custom::{
     CustomBeginLifecycle, CustomInvocationContextSnapshot, LiveCustomDurableInvocation,
@@ -49,7 +48,7 @@ pub use errors::{
 };
 pub(crate) use interrupt::InterruptSources;
 pub(crate) use invocation_id::{
-    GuestImportIdentity, GuestImportNumbering, ImportNumbering, UnidentifiedReason,
+    GuestImportIdentity, GuestImportNumbering, ImportNumbering, ImportOrdinals, UnidentifiedReason,
 };
 pub use retry::{
     AsyncRetryDecision, DurableExecutionState, InFunctionRetryController, InFunctionRetryHost,
@@ -58,7 +57,8 @@ pub use retry::{
 };
 pub(crate) use retry::{
     collect_named_retry_policies, evaluate_named_policy_step_resetting_on_invalid_state,
-    merge_named_retry_policy_tiers, try_trigger_host_trap_retry,
+    merge_named_retry_policy_tiers, retry_backoff_waits_durably, try_trigger_host_trap_retry,
+    wait_recorded_retry_backoff, wait_retry_backoff,
 };
 
 #[derive(Debug)]
@@ -207,6 +207,7 @@ impl<Ctx: WorkerCtx> durability::Host for DurableWorkerCtx<Ctx> {
 }
 
 #[async_trait]
+#[golem_async_trait::region_simple]
 impl<Ctx: WorkerCtx> DurabilityHost for DurableWorkerCtx<Ctx> {
     fn observe_function_call(&self, interface: &str, function: &str) {
         record_host_function_call(interface, function);

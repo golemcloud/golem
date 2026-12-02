@@ -26,7 +26,10 @@ mod rows;
 pub(super) use indexed::read_terminal_event;
 #[allow(unused_imports)]
 pub(crate) use projection::ForkControlProjection;
-pub(crate) use projection::{ProducerMetadataProjection, project_producer_metadata};
+pub(crate) use projection::{
+    ProducerMetadataProjection, ProjectionError, project_producer_metadata, read_projection,
+    unanswered_index_read,
+};
 
 const ATTACHMENT_PAGE_SIZE: u64 = 128;
 const SESSION_PAGE_SIZE: u64 = 128;
@@ -96,7 +99,7 @@ impl ProducerMetadataKey {
         let bindings: &[StreamBindingRecord] = match record {
             StreamSessionRecord::Mapping(record) => std::slice::from_ref(&record.mapping),
             StreamSessionRecord::Prepared(record) => &record.stream_mappings,
-            StreamSessionRecord::InvocationResult(record) => &record.stream_mappings,
+            StreamSessionRecord::RemoteResult(record) => &record.stream_mappings,
             _ => &[],
         };
         keys.extend(bindings.iter().filter_map(|binding| {
@@ -132,7 +135,7 @@ impl ProducerMetadataKey {
                 key.attachment_id,
                 key.stream_id,
                 key.consumer_environment_id,
-                key.consumer.clone(),
+                key.consumer,
             ));
             keys.push(Self::ActiveAttachmentCount(
                 key.session_key.clone(),
@@ -147,7 +150,8 @@ impl ProducerMetadataKey {
                     .qualify(owner_environment_id, owner, owner_fingerprint),
                 record.reader_id,
             )),
-            StreamSessionRecord::ConsumerTerminal(record) => Some((
+            StreamSessionRecord::ConsumerTerminal(record)
+            | StreamSessionRecord::ConsumerOutcome(record) => Some((
                 record
                     .session_key
                     .qualify(owner_environment_id, owner, owner_fingerprint),

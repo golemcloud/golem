@@ -498,6 +498,14 @@ Path|Method|Protected
       "definition": {
         "version": "string",
         "requires_filesystem": true,
+        "http_mount": {
+          "path_prefix": [
+            {
+              "type": "Literal",
+              "value": "string"
+            }
+          ]
+        },
         "commands": {
           "nodes": [
             {
@@ -514,6 +522,56 @@ Path|Method|Protected
                     "body": "string"
                   }
                 ]
+              },
+              "http": {
+                "kind": "endpoint",
+                "value": {
+                  "route_id": "string",
+                  "http_method": {
+                    "type": "Get"
+                  },
+                  "path_suffix": [
+                    {
+                      "type": "Literal",
+                      "value": "string"
+                    }
+                  ],
+                  "query_vars": [
+                    {
+                      "queryParamName": "string",
+                      "variableName": "string"
+                    }
+                  ],
+                  "header_vars": [
+                    {
+                      "headerName": "string",
+                      "variableName": "string"
+                    }
+                  ],
+                  "response_headers": [
+                    {
+                      "name": "string",
+                      "value": "string"
+                    }
+                  ],
+                  "mode": "durableStreams",
+                  "durable_streams": {
+                    "slots": [
+                      {
+                        "source": {
+                          "type": "input",
+                          "name": "string"
+                        },
+                        "name": "string",
+                        "contentType": "string"
+                      }
+                    ],
+                    "load": {
+                      "maxConcurrentReadersPerStream": 0,
+                      "maxAppendRequestsPerSecondPerStream": 0
+                    }
+                  }
+                }
               },
               "globals": {
                 "options": [
@@ -1557,12 +1615,18 @@ Path|Method|Protected
             "http_endpoint": [
               {
                 "httpMethod": {
-                  "type": "Any"
+                  "type": "Method",
+                  "value": {
+                    "type": "Get"
+                  }
                 },
                 "pathSuffix": [
                   {
-                    "type": "Literal",
-                    "value": "string"
+                    "type": "Segment",
+                    "value": {
+                      "type": "Literal",
+                      "value": "string"
+                    }
                   }
                 ],
                 "headerVars": [
@@ -1585,6 +1649,7 @@ Path|Method|Protected
                     "string"
                   ]
                 },
+                "mode": "durableStreams",
                 "durableStreams": {
                   "slots": [
                     {
@@ -1596,9 +1661,6 @@ Path|Method|Protected
                       "contentType": "string"
                     }
                   ],
-                  "allowExternalWrites": true,
-                  "allowStreamDelete": true,
-                  "allowInvocationDelete": true,
                   "load": {
                     "maxConcurrentReadersPerStream": 0,
                     "maxAppendRequestsPerSecondPerStream": 0
@@ -1609,8 +1671,7 @@ Path|Method|Protected
             "read_only": {
               "cachePolicy": {
                 "type": "UntilWrite"
-              },
-              "usesPrincipal": true
+              }
             }
           }
         ],
@@ -1764,12 +1825,18 @@ Path|Method|Protected
                 "http_endpoint": [
                   {
                     "httpMethod": {
-                      "type": "Any"
+                      "type": "Method",
+                      "value": {
+                        "type": "Get"
+                      }
                     },
                     "pathSuffix": [
                       {
-                        "type": "Literal",
-                        "value": "string"
+                        "type": "Segment",
+                        "value": {
+                          "type": "Literal",
+                          "value": "string"
+                        }
                       }
                     ],
                     "headerVars": [
@@ -1792,6 +1859,7 @@ Path|Method|Protected
                         "string"
                       ]
                     },
+                    "mode": "durableStreams",
                     "durableStreams": {
                       "slots": [
                         {
@@ -1803,9 +1871,6 @@ Path|Method|Protected
                           "contentType": "string"
                         }
                       ],
-                      "allowExternalWrites": true,
-                      "allowStreamDelete": true,
-                      "allowInvocationDelete": true,
                       "load": {
                         "maxConcurrentReadersPerStream": 0,
                         "maxAppendRequestsPerSecondPerStream": 0
@@ -1816,30 +1881,41 @@ Path|Method|Protected
                 "read_only": {
                   "cachePolicy": {
                     "type": "UntilWrite"
-                  },
-                  "usesPrincipal": true
+                  }
                 }
               }
             ]
           }
         ],
         "mode": "Durable",
+        "serial": true,
         "http_mount": {
           "pathPrefix": [
             {
-              "type": "Literal",
-              "value": "string"
+              "type": "Segment",
+              "value": {
+                "type": "Literal",
+                "value": "string"
+              }
             }
           ],
           "authDetails": {
             "required": true
           },
           "phantomAgent": true,
-          "phantomIdBinding": {
+          "agentIdBinding": {
             "type": "Path",
-            "name": "string",
-            "optional": true
+            "name": "string"
           },
+          "createRoute": [
+            {
+              "type": "Segment",
+              "value": {
+                "type": "Literal",
+                "value": "string"
+              }
+            }
+          ],
           "corsOptions": {
             "allowedPatterns": [
               "string"
@@ -1847,8 +1923,11 @@ Path|Method|Protected
           },
           "webhookSuffix": [
             {
-              "type": "Literal",
-              "value": "string"
+              "type": "Segment",
+              "value": {
+                "type": "Literal",
+                "value": "string"
+              }
             }
           ],
           "staticBindings": [
@@ -1906,7 +1985,13 @@ Path|Method|Protected
               }
             }
           }
-        ]
+        ],
+        "a2a": {
+          "handler": "string",
+          "accepts": [],
+          "produces": [],
+          "skills": []
+        }
       },
       "implementedBy": {
         "componentId": "616ccd92-d666-4180-8349-8d125b269fac",
@@ -2085,12 +2170,18 @@ Path|Method|Protected
         "http_endpoint": [
           {
             "httpMethod": {
-              "type": "Any"
+              "type": "Method",
+              "value": {
+                "type": "Get"
+              }
             },
             "pathSuffix": [
               {
-                "type": "Literal",
-                "value": "string"
+                "type": "Segment",
+                "value": {
+                  "type": "Literal",
+                  "value": "string"
+                }
               }
             ],
             "headerVars": [
@@ -2113,6 +2204,7 @@ Path|Method|Protected
                 "string"
               ]
             },
+            "mode": "durableStreams",
             "durableStreams": {
               "slots": [
                 {
@@ -2124,9 +2216,6 @@ Path|Method|Protected
                   "contentType": "string"
                 }
               ],
-              "allowExternalWrites": true,
-              "allowStreamDelete": true,
-              "allowInvocationDelete": true,
               "load": {
                 "maxConcurrentReadersPerStream": 0,
                 "maxAppendRequestsPerSecondPerStream": 0
@@ -2137,8 +2226,7 @@ Path|Method|Protected
         "read_only": {
           "cachePolicy": {
             "type": "UntilWrite"
-          },
-          "usesPrincipal": true
+          }
         }
       }
     ],
@@ -2294,12 +2382,18 @@ Path|Method|Protected
             "http_endpoint": [
               {
                 "httpMethod": {
-                  "type": "Any"
+                  "type": "Method",
+                  "value": {
+                    "type": "Get"
+                  }
                 },
                 "pathSuffix": [
                   {
-                    "type": "Literal",
-                    "value": "string"
+                    "type": "Segment",
+                    "value": {
+                      "type": "Literal",
+                      "value": "string"
+                    }
                   }
                 ],
                 "headerVars": [
@@ -2322,6 +2416,7 @@ Path|Method|Protected
                     "string"
                   ]
                 },
+                "mode": "durableStreams",
                 "durableStreams": {
                   "slots": [
                     {
@@ -2333,9 +2428,6 @@ Path|Method|Protected
                       "contentType": "string"
                     }
                   ],
-                  "allowExternalWrites": true,
-                  "allowStreamDelete": true,
-                  "allowInvocationDelete": true,
                   "load": {
                     "maxConcurrentReadersPerStream": 0,
                     "maxAppendRequestsPerSecondPerStream": 0
@@ -2346,30 +2438,41 @@ Path|Method|Protected
             "read_only": {
               "cachePolicy": {
                 "type": "UntilWrite"
-              },
-              "usesPrincipal": true
+              }
             }
           }
         ]
       }
     ],
     "mode": "Durable",
+    "serial": true,
     "http_mount": {
       "pathPrefix": [
         {
-          "type": "Literal",
-          "value": "string"
+          "type": "Segment",
+          "value": {
+            "type": "Literal",
+            "value": "string"
+          }
         }
       ],
       "authDetails": {
         "required": true
       },
       "phantomAgent": true,
-      "phantomIdBinding": {
+      "agentIdBinding": {
         "type": "Path",
-        "name": "string",
-        "optional": true
+        "name": "string"
       },
+      "createRoute": [
+        {
+          "type": "Segment",
+          "value": {
+            "type": "Literal",
+            "value": "string"
+          }
+        }
+      ],
       "corsOptions": {
         "allowedPatterns": [
           "string"
@@ -2377,8 +2480,11 @@ Path|Method|Protected
       },
       "webhookSuffix": [
         {
-          "type": "Literal",
-          "value": "string"
+          "type": "Segment",
+          "value": {
+            "type": "Literal",
+            "value": "string"
+          }
         }
       ],
       "staticBindings": [
@@ -2436,7 +2542,13 @@ Path|Method|Protected
           }
         }
       }
-    ]
+    ],
+    "a2a": {
+      "handler": "string",
+      "accepts": [],
+      "produces": [],
+      "skills": []
+    }
   },
   "implementedBy": {
     "componentId": "616ccd92-d666-4180-8349-8d125b269fac",
@@ -2467,6 +2579,14 @@ Path|Method|Protected
       "definition": {
         "version": "string",
         "requires_filesystem": true,
+        "http_mount": {
+          "path_prefix": [
+            {
+              "type": "Literal",
+              "value": "string"
+            }
+          ]
+        },
         "commands": {
           "nodes": [
             {
@@ -2483,6 +2603,56 @@ Path|Method|Protected
                     "body": "string"
                   }
                 ]
+              },
+              "http": {
+                "kind": "endpoint",
+                "value": {
+                  "route_id": "string",
+                  "http_method": {
+                    "type": "Get"
+                  },
+                  "path_suffix": [
+                    {
+                      "type": "Literal",
+                      "value": "string"
+                    }
+                  ],
+                  "query_vars": [
+                    {
+                      "queryParamName": "string",
+                      "variableName": "string"
+                    }
+                  ],
+                  "header_vars": [
+                    {
+                      "headerName": "string",
+                      "variableName": "string"
+                    }
+                  ],
+                  "response_headers": [
+                    {
+                      "name": "string",
+                      "value": "string"
+                    }
+                  ],
+                  "mode": "durableStreams",
+                  "durable_streams": {
+                    "slots": [
+                      {
+                        "source": {
+                          "type": "input",
+                          "name": "string"
+                        },
+                        "name": "string",
+                        "contentType": "string"
+                      }
+                    ],
+                    "load": {
+                      "maxConcurrentReadersPerStream": 0,
+                      "maxAppendRequestsPerSecondPerStream": 0
+                    }
+                  }
+                }
               },
               "globals": {
                 "options": [
@@ -2945,6 +3115,14 @@ Path|Method|Protected
   "definition": {
     "version": "string",
     "requires_filesystem": true,
+    "http_mount": {
+      "path_prefix": [
+        {
+          "type": "Literal",
+          "value": "string"
+        }
+      ]
+    },
     "commands": {
       "nodes": [
         {
@@ -2961,6 +3139,56 @@ Path|Method|Protected
                 "body": "string"
               }
             ]
+          },
+          "http": {
+            "kind": "endpoint",
+            "value": {
+              "route_id": "string",
+              "http_method": {
+                "type": "Get"
+              },
+              "path_suffix": [
+                {
+                  "type": "Literal",
+                  "value": "string"
+                }
+              ],
+              "query_vars": [
+                {
+                  "queryParamName": "string",
+                  "variableName": "string"
+                }
+              ],
+              "header_vars": [
+                {
+                  "headerName": "string",
+                  "variableName": "string"
+                }
+              ],
+              "response_headers": [
+                {
+                  "name": "string",
+                  "value": "string"
+                }
+              ],
+              "mode": "durableStreams",
+              "durable_streams": {
+                "slots": [
+                  {
+                    "source": {
+                      "type": "input",
+                      "name": "string"
+                    },
+                    "name": "string",
+                    "contentType": "string"
+                  }
+                ],
+                "load": {
+                  "maxConcurrentReadersPerStream": 0,
+                  "maxAppendRequestsPerSecondPerStream": 0
+                }
+              }
+            }
           },
           "globals": {
             "options": [
@@ -3447,6 +3675,14 @@ Path|Method|Protected
             "presented": {
               "version": "string",
               "requires_filesystem": true,
+              "http_mount": {
+                "path_prefix": [
+                  {
+                    "type": "Literal",
+                    "value": "string"
+                  }
+                ]
+              },
               "commands": {
                 "nodes": [
                   {
@@ -3463,6 +3699,49 @@ Path|Method|Protected
                           "body": "string"
                         }
                       ]
+                    },
+                    "http": {
+                      "kind": "endpoint",
+                      "value": {
+                        "route_id": "string",
+                        "http_method": {
+                          "type": "Get"
+                        },
+                        "path_suffix": [
+                          {
+                            "type": "Literal",
+                            "value": "string"
+                          }
+                        ],
+                        "query_vars": [
+                          {
+                            "queryParamName": "string",
+                            "variableName": "string"
+                          }
+                        ],
+                        "header_vars": [
+                          {
+                            "headerName": "string",
+                            "variableName": "string"
+                          }
+                        ],
+                        "response_headers": [
+                          {
+                            "name": "string",
+                            "value": "string"
+                          }
+                        ],
+                        "mode": "durableStreams",
+                        "durable_streams": {
+                          "slots": [
+                            {}
+                          ],
+                          "load": {
+                            "maxConcurrentReadersPerStream": 0,
+                            "maxAppendRequestsPerSecondPerStream": 0
+                          }
+                        }
+                      }
                     },
                     "globals": {
                       "options": [
@@ -3760,6 +4039,14 @@ Path|Method|Protected
             "expected": {
               "version": "string",
               "requires_filesystem": true,
+              "http_mount": {
+                "path_prefix": [
+                  {
+                    "type": "Literal",
+                    "value": "string"
+                  }
+                ]
+              },
               "commands": {
                 "nodes": [
                   {
@@ -3776,6 +4063,49 @@ Path|Method|Protected
                           "body": "string"
                         }
                       ]
+                    },
+                    "http": {
+                      "kind": "endpoint",
+                      "value": {
+                        "route_id": "string",
+                        "http_method": {
+                          "type": "Get"
+                        },
+                        "path_suffix": [
+                          {
+                            "type": "Literal",
+                            "value": "string"
+                          }
+                        ],
+                        "query_vars": [
+                          {
+                            "queryParamName": "string",
+                            "variableName": "string"
+                          }
+                        ],
+                        "header_vars": [
+                          {
+                            "headerName": "string",
+                            "variableName": "string"
+                          }
+                        ],
+                        "response_headers": [
+                          {
+                            "name": "string",
+                            "value": "string"
+                          }
+                        ],
+                        "mode": "durableStreams",
+                        "durable_streams": {
+                          "slots": [
+                            {}
+                          ],
+                          "load": {
+                            "maxConcurrentReadersPerStream": 0,
+                            "maxAppendRequestsPerSecondPerStream": 0
+                          }
+                        }
+                      }
                     },
                     "globals": {
                       "options": [
@@ -4174,6 +4504,14 @@ Path|Method|Protected
         "presented": {
           "version": "string",
           "requires_filesystem": true,
+          "http_mount": {
+            "path_prefix": [
+              {
+                "type": "Literal",
+                "value": "string"
+              }
+            ]
+          },
           "commands": {
             "nodes": [
               {
@@ -4190,6 +4528,56 @@ Path|Method|Protected
                       "body": "string"
                     }
                   ]
+                },
+                "http": {
+                  "kind": "endpoint",
+                  "value": {
+                    "route_id": "string",
+                    "http_method": {
+                      "type": "Get"
+                    },
+                    "path_suffix": [
+                      {
+                        "type": "Literal",
+                        "value": "string"
+                      }
+                    ],
+                    "query_vars": [
+                      {
+                        "queryParamName": "string",
+                        "variableName": "string"
+                      }
+                    ],
+                    "header_vars": [
+                      {
+                        "headerName": "string",
+                        "variableName": "string"
+                      }
+                    ],
+                    "response_headers": [
+                      {
+                        "name": "string",
+                        "value": "string"
+                      }
+                    ],
+                    "mode": "durableStreams",
+                    "durable_streams": {
+                      "slots": [
+                        {
+                          "source": {
+                            "type": "input",
+                            "name": "string"
+                          },
+                          "name": "string",
+                          "contentType": "string"
+                        }
+                      ],
+                      "load": {
+                        "maxConcurrentReadersPerStream": 0,
+                        "maxAppendRequestsPerSecondPerStream": 0
+                      }
+                    }
+                  }
                 },
                 "globals": {
                   "options": [
@@ -4593,6 +4981,14 @@ Path|Method|Protected
         "expected": {
           "version": "string",
           "requires_filesystem": true,
+          "http_mount": {
+            "path_prefix": [
+              {
+                "type": "Literal",
+                "value": "string"
+              }
+            ]
+          },
           "commands": {
             "nodes": [
               {
@@ -4609,6 +5005,56 @@ Path|Method|Protected
                       "body": "string"
                     }
                   ]
+                },
+                "http": {
+                  "kind": "endpoint",
+                  "value": {
+                    "route_id": "string",
+                    "http_method": {
+                      "type": "Get"
+                    },
+                    "path_suffix": [
+                      {
+                        "type": "Literal",
+                        "value": "string"
+                      }
+                    ],
+                    "query_vars": [
+                      {
+                        "queryParamName": "string",
+                        "variableName": "string"
+                      }
+                    ],
+                    "header_vars": [
+                      {
+                        "headerName": "string",
+                        "variableName": "string"
+                      }
+                    ],
+                    "response_headers": [
+                      {
+                        "name": "string",
+                        "value": "string"
+                      }
+                    ],
+                    "mode": "durableStreams",
+                    "durable_streams": {
+                      "slots": [
+                        {
+                          "source": {
+                            "type": "input",
+                            "name": "string"
+                          },
+                          "name": "string",
+                          "contentType": "string"
+                        }
+                      ],
+                      "load": {
+                        "maxConcurrentReadersPerStream": 0,
+                        "maxAppendRequestsPerSecondPerStream": 0
+                      }
+                    }
+                  }
                 },
                 "globals": {
                   "options": [
@@ -5376,6 +5822,14 @@ Path|Method|Protected
       "definition": {
         "version": "string",
         "requires_filesystem": true,
+        "http_mount": {
+          "path_prefix": [
+            {
+              "type": "Literal",
+              "value": "string"
+            }
+          ]
+        },
         "commands": {
           "nodes": [
             {
@@ -5392,6 +5846,56 @@ Path|Method|Protected
                     "body": "string"
                   }
                 ]
+              },
+              "http": {
+                "kind": "endpoint",
+                "value": {
+                  "route_id": "string",
+                  "http_method": {
+                    "type": "Get"
+                  },
+                  "path_suffix": [
+                    {
+                      "type": "Literal",
+                      "value": "string"
+                    }
+                  ],
+                  "query_vars": [
+                    {
+                      "queryParamName": "string",
+                      "variableName": "string"
+                    }
+                  ],
+                  "header_vars": [
+                    {
+                      "headerName": "string",
+                      "variableName": "string"
+                    }
+                  ],
+                  "response_headers": [
+                    {
+                      "name": "string",
+                      "value": "string"
+                    }
+                  ],
+                  "mode": "durableStreams",
+                  "durable_streams": {
+                    "slots": [
+                      {
+                        "source": {
+                          "type": "input",
+                          "name": "string"
+                        },
+                        "name": "string",
+                        "contentType": "string"
+                      }
+                    ],
+                    "load": {
+                      "maxConcurrentReadersPerStream": 0,
+                      "maxAppendRequestsPerSecondPerStream": 0
+                    }
+                  }
+                }
               },
               "globals": {
                 "options": [
@@ -5859,6 +6363,14 @@ Path|Method|Protected
       "definition": {
         "version": "string",
         "requires_filesystem": true,
+        "http_mount": {
+          "path_prefix": [
+            {
+              "type": "Literal",
+              "value": "string"
+            }
+          ]
+        },
         "commands": {
           "nodes": [
             {
@@ -5875,6 +6387,56 @@ Path|Method|Protected
                     "body": "string"
                   }
                 ]
+              },
+              "http": {
+                "kind": "endpoint",
+                "value": {
+                  "route_id": "string",
+                  "http_method": {
+                    "type": "Get"
+                  },
+                  "path_suffix": [
+                    {
+                      "type": "Literal",
+                      "value": "string"
+                    }
+                  ],
+                  "query_vars": [
+                    {
+                      "queryParamName": "string",
+                      "variableName": "string"
+                    }
+                  ],
+                  "header_vars": [
+                    {
+                      "headerName": "string",
+                      "variableName": "string"
+                    }
+                  ],
+                  "response_headers": [
+                    {
+                      "name": "string",
+                      "value": "string"
+                    }
+                  ],
+                  "mode": "durableStreams",
+                  "durable_streams": {
+                    "slots": [
+                      {
+                        "source": {
+                          "type": "input",
+                          "name": "string"
+                        },
+                        "name": "string",
+                        "contentType": "string"
+                      }
+                    ],
+                    "load": {
+                      "maxConcurrentReadersPerStream": 0,
+                      "maxAppendRequestsPerSecondPerStream": 0
+                    }
+                  }
+                }
               },
               "globals": {
                 "options": [
@@ -6340,6 +6902,14 @@ Path|Method|Protected
       "definition": {
         "version": "string",
         "requires_filesystem": true,
+        "http_mount": {
+          "path_prefix": [
+            {
+              "type": "Literal",
+              "value": "string"
+            }
+          ]
+        },
         "commands": {
           "nodes": [
             {
@@ -6356,6 +6926,56 @@ Path|Method|Protected
                     "body": "string"
                   }
                 ]
+              },
+              "http": {
+                "kind": "endpoint",
+                "value": {
+                  "route_id": "string",
+                  "http_method": {
+                    "type": "Get"
+                  },
+                  "path_suffix": [
+                    {
+                      "type": "Literal",
+                      "value": "string"
+                    }
+                  ],
+                  "query_vars": [
+                    {
+                      "queryParamName": "string",
+                      "variableName": "string"
+                    }
+                  ],
+                  "header_vars": [
+                    {
+                      "headerName": "string",
+                      "variableName": "string"
+                    }
+                  ],
+                  "response_headers": [
+                    {
+                      "name": "string",
+                      "value": "string"
+                    }
+                  ],
+                  "mode": "durableStreams",
+                  "durable_streams": {
+                    "slots": [
+                      {
+                        "source": {
+                          "type": "input",
+                          "name": "string"
+                        },
+                        "name": "string",
+                        "contentType": "string"
+                      }
+                    ],
+                    "load": {
+                      "maxConcurrentReadersPerStream": 0,
+                      "maxAppendRequestsPerSecondPerStream": 0
+                    }
+                  }
+                }
               },
               "globals": {
                 "options": [
@@ -6802,8 +7422,9 @@ Status Code|Description|Body
 ---|---|---
 400|Invalid request, returning with a list of issues detected in the request|`{"code":"string","errors":["string"]}`
 401|Unauthorized request|`{"code":"string","error":"string"}`
-403|Forbidden Request|`{"code":"string","error":"string"}`
+403|Forbidden Request|`{"code":"string","error":"string","missingGrant":"string"}`
 404|Entity not found|`{"code":"string","error":"string"}`
 409||`{"code":"string","error":"string"}`
 422|Limits of the plan exceeded|`{"code":"string","error":"string"}`
 500|Internal server error|`{"code":"string","error":"string"}`
+503|The audit record of the operation cannot be written; the operation did not run.|`{"code":"string","error":"string"}`

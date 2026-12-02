@@ -39,6 +39,212 @@ mod tests {
     use std::process::Command;
     use test_r::test;
 
+    #[tool_definition(mount = "/reports?tenant={tenant}")]
+    trait InvalidHttpMount {
+        fn run(&self);
+    }
+
+    #[tool_definition(mount = "/reports")]
+    trait InvalidHttpPrefix {
+        #[endpoint(prefix = "/admin?x={y}")]
+        fn admin(&self);
+    }
+
+    #[tool_definition(mount = "/reports")]
+    trait InvalidHttpEndpoint {
+        #[endpoint(get = "missing-leading-slash")]
+        fn status(&self);
+    }
+
+    #[test]
+    fn invalid_http_declarations_return_build_errors() {
+        let schema = golem_rust::agentic::WireToolSchema::default();
+        for (result, context) in [
+            (
+                __golem_tool_descriptor_for_InvalidHttpMount(&mut ToolBuildCtx::new()).map(|_| ()),
+                "mount",
+            ),
+            (
+                __golem_tool_descriptor_for_InvalidHttpPrefix(&mut ToolBuildCtx::new()).map(|_| ()),
+                "prefix",
+            ),
+            (
+                __golem_tool_descriptor_for_InvalidHttpEndpoint(&mut ToolBuildCtx::new())
+                    .map(|_| ()),
+                "endpoint",
+            ),
+            (
+                __golem_standalone_wire_tool_descriptor_for_InvalidHttpMount(&schema).map(|_| ()),
+                "mount",
+            ),
+            (
+                __golem_standalone_wire_tool_descriptor_for_InvalidHttpPrefix(&schema).map(|_| ()),
+                "prefix",
+            ),
+            (
+                __golem_standalone_wire_tool_descriptor_for_InvalidHttpEndpoint(&schema)
+                    .map(|_| ()),
+                "endpoint",
+            ),
+        ] {
+            assert!(
+                matches!(result, Err(ToolBuildError::InvalidHttpDeclaration { detail, .. }) if detail.contains(context)),
+                "{context}"
+            );
+        }
+    }
+
+    #[tool_definition(mount = "/discarded")]
+    trait ReportAdministration {
+        #[endpoint(prefix = "/own")]
+        fn report_administration(&self);
+
+        #[endpoint(delete = "/purge/{id}")]
+        fn purge(&self, id: String);
+    }
+
+    struct ReportAdministrationSubtree;
+
+    #[tool_definition(mount = "/reports")]
+    trait HttpReport {
+        #[endpoint(post = "/generate")]
+        fn generate(&self);
+
+        #[endpoint(get = "/status/{id}")]
+        fn status(&self, id: String);
+
+        #[command(subtree = ReportAdministration, name = "admin")]
+        #[endpoint(prefix = "/admin")]
+        fn admin(&self) -> ReportAdministrationSubtree;
+    }
+
+    #[tool_definition(mount = "/retained")]
+    trait HttpGraftRetain {
+        #[command(subtree = ReportAdministration, name = "admin")]
+        fn admin(&self) -> ReportAdministrationSubtree;
+    }
+
+    #[test]
+    fn http_graft_retains_child_declaration_without_mutating_child() {
+        let child =
+            __golem_tool_descriptor_for_ReportAdministration(&mut ToolBuildCtx::new()).unwrap();
+        let parent = __golem_tool_descriptor_for_HttpGraftRetain(&mut ToolBuildCtx::new()).unwrap();
+        let child_native = child.try_to_native_tool().unwrap();
+        let parent_native = parent.try_to_native_tool().unwrap();
+        let routes = parent_native.http_endpoints().unwrap();
+        assert_eq!(routes[0].route_id, "admin.purge");
+        assert_eq!(parent.commands[1].http, child.commands[0].http);
+        assert_ne!(parent_native.http_mount, child_native.http_mount);
+        assert_eq!(child_native.http_endpoints().unwrap()[0].route_id, "purge");
+    }
+
+    #[tool_definition(mount = "/options")]
+    trait HttpOptions {
+        #[endpoint(
+            post = "/run?format={format}",
+            headers("X-Token" = "token"),
+            response_headers("X-Result" = "ready"),
+            route_id = "custom",
+            mode = "durableStreams",
+            durable_streams(
+                input("stdin", name = "upload", content_type = "text/plain"),
+                output("stdout", name = "download", content_type = "text/csv"),
+                max_concurrent_readers_per_stream = 7,
+                max_append_requests_per_second_per_stream = 11
+            )
+        )]
+        fn run(&self, format: String, token: String);
+    }
+
+    #[test]
+    fn http_options_survive_authoring_to_wire() {
+        use golem_rust::golem_schema::http::wit::wire::{DurableStreamSlotSource, HttpRouteMode};
+        use golem_rust::schema::tool::wit::wire::CommandHttp;
+        let wire = __golem_tool_descriptor_for_HttpOptions(&mut ToolBuildCtx::new())
+            .unwrap()
+            .try_to_tool()
+            .unwrap();
+        let CommandHttp::Endpoint(endpoint) = wire.commands.nodes[1].http.as_ref().unwrap() else {
+            panic!("expected endpoint")
+        };
+        assert_eq!(endpoint.route_id.as_deref(), Some("custom"));
+        assert_eq!(endpoint.mode, Some(HttpRouteMode::DurableStreams));
+        assert_eq!(endpoint.query_vars[0].query_param_name, "format");
+        assert_eq!(endpoint.query_vars[0].variable_name, "format");
+        assert_eq!(endpoint.header_vars[0].header_name, "X-Token");
+        assert_eq!(endpoint.header_vars[0].variable_name, "token");
+        assert_eq!(endpoint.response_headers[0].name, "X-Result");
+        assert_eq!(endpoint.response_headers[0].value, "ready");
+        let streams = endpoint.durable_streams.as_ref().unwrap();
+        assert!(
+            matches!(&streams.slots[0].source, DurableStreamSlotSource::Input(value) if value == "stdin")
+        );
+        assert!(
+            matches!(&streams.slots[1].source, DurableStreamSlotSource::Output(value) if value == "stdout")
+        );
+        assert_eq!(streams.slots[0].name.as_deref(), Some("upload"));
+        assert_eq!(streams.slots[0].content_type.as_deref(), Some("text/plain"));
+        assert_eq!(streams.slots[1].name.as_deref(), Some("download"));
+        assert_eq!(streams.slots[1].content_type.as_deref(), Some("text/csv"));
+        let load = streams.load.as_ref().unwrap();
+        assert_eq!(load.max_concurrent_readers_per_stream, Some(7));
+        assert_eq!(load.max_append_requests_per_second_per_stream, Some(11));
+    }
+
+    #[test]
+    fn http_report_descriptor_matches_shared_fixture() {
+        use golem_rust::schema::tool::CommandHttp;
+        let tool = __golem_tool_descriptor_for_HttpReport(&mut ToolBuildCtx::new())
+            .expect("report builds");
+        let native = tool.try_to_native_tool().expect("report validates");
+        let path = |segments: &[golem_rust::golem_schema::http::PathSegment]| {
+            use golem_rust::golem_schema::http::PathSegment;
+            segments
+                .iter()
+                .map(|segment| match segment {
+                    PathSegment::Literal(value) => value.value.clone(),
+                    PathSegment::PathVariable(value) => format!("{{{}}}", value.variable_name),
+                    PathSegment::RemainingPathVariable(value) => {
+                        format!("{{+{}}}", value.variable_name)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("/")
+        };
+        let method = |value: &golem_rust::golem_schema::http::HttpMethod| {
+            serde_json::to_value(value).unwrap()["type"]
+                .as_str()
+                .unwrap()
+                .to_uppercase()
+        };
+        let commands = tool.commands.iter().skip(1).map(|node| {
+            let command = if node.name == "purge" { "admin.purge" } else { &node.name };
+            match node.http.as_ref().expect("command has HTTP") {
+                CommandHttp::Prefix(prefix) => serde_json::json!({ "command": command, "prefix": format!("/{}", path(&prefix.path_suffix)) }),
+                CommandHttp::Endpoint(endpoint) => serde_json::json!({ "command": command, "method": method(&endpoint.http_method), "suffix": format!("/{}", path(&endpoint.path_suffix)) }),
+            }
+        }).collect::<Vec<_>>();
+        let expected: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../test-data/tool-http-report.json"))
+                .unwrap();
+        assert_eq!(
+            serde_json::json!({ "mount": format!("/{}", path(&native.http_mount.as_ref().unwrap().path_prefix)), "commands": commands }),
+            expected
+        );
+        let endpoints = native.http_endpoints().unwrap();
+        assert_eq!(
+            endpoints
+                .iter()
+                .map(|ep| format!("{} /{}", method(&ep.endpoint.http_method), path(&ep.path)))
+                .collect::<Vec<_>>(),
+            vec![
+                "POST /reports/generate",
+                "GET /reports/status/{id}",
+                "DELETE /reports/admin/purge/{id}"
+            ]
+        );
+    }
+
     fn encoded_input(
         tool: &ExtendedToolType,
         command_path: &[&str],
@@ -64,8 +270,8 @@ mod tests {
         golem_rust::encode_typed_schema_value(&input).expect("typed schema value encodes")
     }
 
-    fn anonymous_principal() -> golem_rust::agentic::Principal {
-        golem_rust::agentic::Principal::Anonymous
+    fn anonymous_context() -> golem_rust::agentic::InvocationContext {
+        golem_rust::agentic::InvocationContext::anonymous()
     }
 
     #[test]
@@ -444,8 +650,17 @@ mod tests {
 
     #[tool_definition]
     trait RefinedClientChild {
+        #[arg(region = "global", max_length = 2)]
+        fn refined_client_child(&self, region: String);
+
         #[arg(name = "positional", max_length = 4)]
-        fn leaf(&self, name: String) -> String;
+        fn leaf(&self, region: String, name: String) -> String;
+    }
+
+    #[tool_definition]
+    trait RefinedAliasClientChild {
+        #[arg(name = "positional", max_length = 4)]
+        fn leaf(&self, zone: String, name: String) -> String;
     }
 
     struct RefinedClientChildSubtree;
@@ -455,6 +670,26 @@ mod tests {
         #[command(subtree = RefinedClientChild, name = "child")]
         #[arg(region = "global", max_length = 6)]
         fn child(&self, region: String) -> RefinedClientChildSubtree;
+    }
+
+    #[tool_definition]
+    trait RefinedDispatcherParent {
+        #[arg(region = "root-global", aliases = ["area", "zone"], max_length = 6)]
+        fn configure(&self, region: String);
+
+        #[command(subtree = RefinedClientChild, name = "child")]
+        fn child(&self) -> RefinedClientChildSubtree;
+
+        #[command(subtree = RefinedAliasClientChild, name = "alias-child")]
+        fn alias_child(&self, area: String) -> RefinedClientChildSubtree;
+    }
+
+    struct RefinedDispatcherParentSubtree;
+
+    #[tool_definition]
+    trait RefinedDispatcherOuter {
+        #[command(subtree = RefinedDispatcherParent, name = "middle")]
+        fn middle(&self) -> RefinedDispatcherParentSubtree;
     }
 
     fn published_input_schema(
@@ -473,6 +708,89 @@ mod tests {
             .expect("canonical input record schema builds")
     }
 
+    #[test]
+    fn wire_client_projection_matches_native_command_inputs() {
+        use golem_rust::schema::tool::Tool;
+        use golem_rust::schema::validation::subtyping::is_equivalent_cross_graph;
+
+        fn paths(tool: &Tool, node: usize, path: Vec<String>) -> Vec<(usize, Vec<String>)> {
+            let mut result = vec![(node, path.clone())];
+            for child in &tool.commands.nodes[node].subcommands {
+                let child = child.0 as usize;
+                let command = &tool.commands.nodes[child];
+                for name in std::iter::once(&command.name).chain(&command.aliases) {
+                    let mut path = path.clone();
+                    path.push(name.clone());
+                    result.extend(paths(tool, child, path));
+                }
+            }
+            result
+        }
+
+        let descriptors: &[golem_rust::agentic::WireToolDescriptorFn] = &[
+            __golem_standalone_wire_tool_descriptor_for_RefinedClientArgs,
+            __golem_standalone_wire_tool_descriptor_for_RefinedClientParent,
+            __golem_standalone_wire_tool_descriptor_for_RefinedDispatcherParent,
+            __golem_standalone_wire_tool_descriptor_for_RefinedDispatcherOuter,
+            __golem_standalone_wire_tool_descriptor_for_RefinedDispatcherGlobals,
+            __golem_standalone_wire_tool_descriptor_for_Grep,
+            __golem_standalone_wire_tool_descriptor_for_Git,
+            __golem_standalone_wire_tool_descriptor_for_Cli,
+            __golem_standalone_wire_tool_descriptor_for_Outer,
+            __golem_standalone_wire_tool_descriptor_for_RootGlobalRecursiveLeafMatch,
+            __golem_standalone_wire_tool_descriptor_for_AliasedOptionDirectRoundTrip,
+            __golem_standalone_wire_tool_descriptor_for_OptionalCaptureParent,
+            __golem_standalone_wire_tool_descriptor_for_RefinedMiddlewareArgs,
+        ];
+        for descriptor in descriptors {
+            let schema = golem_rust::agentic::WireToolSchema::default();
+            let wire = descriptor(&schema).unwrap();
+            let native_schema = golem_rust::agentic::WireToolSchema::default();
+            let native = descriptor(&native_schema)
+                .unwrap()
+                .into_wire(native_schema)
+                .unwrap();
+            let native = golem_rust::schema::tool::wit::decode_tool(native).unwrap();
+            for (index, path) in paths(&native, 0, Vec::new()) {
+                let actual = wire.canonical_wire_input_model(&schema, &path);
+                if native.commands.nodes[index].body.is_none() {
+                    assert!(actual.is_err(), "namespace {path:?} has no input record");
+                    continue;
+                }
+                let actual = actual.unwrap();
+                let graph = golem_rust::schema::wit::decode_graph(&actual.graph).unwrap();
+                let expected = native
+                    .canonical_input_record_schema_unvalidated(index)
+                    .unwrap();
+                assert!(
+                    is_equivalent_cross_graph(&graph, &graph.root, &expected, &expected.root),
+                    "{path:?}"
+                );
+                let mut actual_defs = graph.defs.iter().map(|def| &def.id).collect::<Vec<_>>();
+                let mut expected_defs = expected.defs.iter().map(|def| &def.id).collect::<Vec<_>>();
+                actual_defs.sort();
+                expected_defs.sort();
+                assert_eq!(
+                    actual_defs, expected_defs,
+                    "only input-reachable definitions at {path:?}"
+                );
+                assert_eq!(
+                    actual.aliases,
+                    native
+                        .canonical_input_fields(index)
+                        .into_iter()
+                        .map(|field| field.aliases)
+                        .collect::<Vec<_>>(),
+                    "{path:?}"
+                );
+            }
+            assert!(
+                wire.canonical_wire_input_model(&schema, &["__missing__".to_string()])
+                    .is_err()
+            );
+        }
+    }
+
     async fn encode_with_descriptor(
         values: &[golem_rust::agentic::DirectInputValue],
         descriptor: golem_rust::agentic::WireToolDescriptorFn,
@@ -485,6 +803,15 @@ mod tests {
             command_path,
         )
         .await?;
+        Ok(golem_rust::schema::wit::decode_typed(&wire).expect("encoded input decodes"))
+    }
+
+    async fn encode_with_schema(
+        values: &[golem_rust::agentic::DirectInputValue],
+        schema: fn() -> Result<std::rc::Rc<golem_rust::agentic::ToolInputModel>, String>,
+    ) -> Result<golem_rust::TypedSchemaValue, String> {
+        let wire =
+            golem_rust::agentic::encode_direct_tool_input_with_schema(values, schema).await?;
         Ok(golem_rust::schema::wit::decode_typed(&wire).expect("encoded input decodes"))
     }
 
@@ -541,7 +868,8 @@ mod tests {
         };
 
         let published = published_input_schema(descriptor, &slug_path);
-        let input = encode_with_descriptor(&slug_values("golem"), descriptor, &slug_path)
+        let slug_schema = __golem_wire_input_schema_for_RefinedClientArgs_slug;
+        let input = encode_with_schema(&slug_values("golem"), slug_schema)
             .await
             .unwrap();
         assert_matches_published(&input, &published);
@@ -562,10 +890,11 @@ mod tests {
         assert_eq!(text_value(label), Some("tiny"));
 
         for invalid in ["toolongslug", "Golem"] {
-            let input = encode_with_descriptor(&slug_values(invalid), descriptor, &slug_path)
+            let input = encode_with_schema(&slug_values(invalid), slug_schema)
                 .await
                 .unwrap();
             assert_matches_published(&input, &published);
+            assert_eq!(text_value(&record_fields(&input)[0]), Some(invalid));
             assert!(
                 !input_is_valid(&input),
                 "`{invalid}` must break the published text refinement"
@@ -574,10 +903,10 @@ mod tests {
 
         let limit_path = vec!["limit".to_string()];
         let published = published_input_schema(descriptor, &limit_path);
-        let refined = encode_with_descriptor(
+        let limit_schema = __golem_wire_input_schema_for_RefinedClientArgs_limit;
+        let refined = encode_with_schema(
             &[DirectInputValue::new("count", vec![], None, 2u32)],
-            descriptor,
-            &limit_path,
+            limit_schema,
         )
         .await
         .unwrap();
@@ -599,34 +928,157 @@ mod tests {
             ),
             "the `u32` field must carry the published `max` restriction"
         );
-        let too_large = encode_with_descriptor(
+        let too_large = encode_with_schema(
             &[DirectInputValue::new("count", vec![], None, 9u32)],
-            descriptor,
-            &limit_path,
+            limit_schema,
         )
         .await
         .unwrap();
         assert!(!input_is_valid(&too_large));
 
-        let missing = encode_with_descriptor(
+        let missing = encode_with_schema(
             &[DirectInputValue::new(
                 "name",
                 vec![],
                 None,
                 "golem".to_string(),
             )],
-            descriptor,
-            &slug_path,
+            slug_schema,
         )
         .await
         .unwrap_err();
         assert!(missing.contains("missing tool input field"), "{missing}");
         let mut unknown = slug_values("golem");
         unknown.push(DirectInputValue::new("other", vec![], None, 1u32));
-        let unknown = encode_with_descriptor(&unknown, descriptor, &slug_path)
-            .await
-            .unwrap_err();
+        let unknown = encode_with_schema(&unknown, slug_schema).await.unwrap_err();
         assert!(unknown.contains("matches no field"), "{unknown}");
+    }
+
+    #[tool_definition]
+    trait RefinedStandaloneGlobals {
+        #[arg(region = "global", aliases = ["area"], max_length = 6)]
+        #[arg(verbose = "global")]
+        fn refined_standalone_globals(&self, region: String, verbose: bool);
+
+        #[arg(area = "positional", max_length = 2)]
+        #[arg(paths = "option", kind = "file", extensions = ["wasm"])]
+        #[arg(label = "option", max_length = 4, default = "tiny")]
+        #[arg(extra = "tail", max = 2, max_length = 3)]
+        fn run(
+            &self,
+            area: String,
+            paths: Vec<std::path::PathBuf>,
+            label: String,
+            extra: Vec<String>,
+            verbose: bool,
+        );
+    }
+
+    #[test]
+    async fn compiled_refined_client_schema_preserves_inherited_globals_and_collections() {
+        use golem_rust::agentic::DirectInputValue;
+        let descriptor = __golem_standalone_wire_tool_descriptor_for_RefinedStandaloneGlobals;
+        let schema = __golem_wire_input_schema_for_RefinedStandaloneGlobals_run;
+        let published = published_input_schema(descriptor, &["run".to_string()]);
+        let input = encode_with_schema(
+            &[
+                DirectInputValue::new("label", vec![], None, "tiny".to_string()),
+                DirectInputValue::new(
+                    "extra",
+                    vec![],
+                    None,
+                    vec!["one".to_string(), "two".to_string()],
+                ),
+                DirectInputValue::new("area", vec![], None, "europe".to_string()),
+                DirectInputValue::new(
+                    "paths",
+                    vec![],
+                    None,
+                    vec![std::path::PathBuf::from("module.wasm")],
+                ),
+                DirectInputValue::new("verbose", vec![], None, true),
+            ],
+            schema,
+        )
+        .await
+        .unwrap();
+        assert_matches_published(&input, &published);
+        assert!(
+            input_is_valid(&input),
+            "the parent region refinement must win over the child's two-character refinement"
+        );
+        let fields = record_fields(&input);
+        assert!(
+            matches!(&fields[0], golem_rust::SchemaValue::Option { inner: Some(region) } if text_value(region) == Some("europe"))
+        );
+        assert_eq!(fields[1], golem_rust::SchemaValue::Bool(true));
+        assert!(
+            matches!(&fields[2], golem_rust::SchemaValue::List { elements } if elements.iter().map(text_value).collect::<Vec<_>>() == vec![Some("one"), Some("two")])
+        );
+    }
+
+    #[tool_definition]
+    trait RefinedDispatcherGlobals {
+        #[arg(region = "root-global", aliases = ["area"], max_length = 6)]
+        #[arg(verbose = "root-global")]
+        #[arg(zone = "root-global", required = true, max_length = 8)]
+        #[arg(label = "root-global", default = "tiny", max_length = 6)]
+        fn first(&self, region: String, verbose: bool, zone: String, label: String);
+
+        #[arg(label = "root-global", max_length = 2)]
+        #[arg(area = "root-global", max_length = 2)]
+        #[arg(zone = "root-global", max_length = 2)]
+        #[arg(verbose = "root-global")]
+        fn second(&self, label: String, area: String, zone: String, verbose: bool);
+
+        fn third(&self, item: String);
+    }
+
+    #[test]
+    async fn compiled_refined_dispatcher_schemas_match_published_globals() {
+        use golem_rust::agentic::DirectInputValue;
+        let descriptor = __golem_standalone_wire_tool_descriptor_for_RefinedDispatcherGlobals;
+        let builders = [
+            (
+                "first",
+                __golem_wire_input_schema_for_RefinedDispatcherGlobals_first as fn() -> _,
+            ),
+            (
+                "second",
+                __golem_wire_input_schema_for_RefinedDispatcherGlobals_second as fn() -> _,
+            ),
+            (
+                "third",
+                __golem_wire_input_schema_for_RefinedDispatcherGlobals_third as fn() -> _,
+            ),
+        ];
+        for (command, schema) in builders {
+            let published = published_input_schema(descriptor, &[command.to_string()]);
+            let mut values = vec![
+                DirectInputValue::new("label", vec![], None, "tiny".to_string()),
+                DirectInputValue::new("area", vec![], None, "europe".to_string()),
+                DirectInputValue::new("verbose", vec![], None, true),
+                DirectInputValue::new("zone", vec![], None, "outside".to_string()),
+            ];
+            if command == "third" {
+                values.push(DirectInputValue::new(
+                    "item",
+                    vec![],
+                    None,
+                    "payload".to_string(),
+                ));
+            }
+            let input = encode_with_schema(&values, schema).await.unwrap();
+            assert_matches_published(&input, &published);
+            assert!(input_is_valid(&input), "{command}");
+            let fields = record_fields(&input);
+            assert!(
+                matches!(&fields[0], golem_rust::SchemaValue::Option { inner: Some(region) } if text_value(region) == Some("europe"))
+            );
+            assert_eq!(text_value(&fields[1]), Some("outside"));
+            assert_eq!(text_value(&fields[2]), Some("tiny"));
+            assert_eq!(fields[3], golem_rust::SchemaValue::Bool(true));
+        }
     }
 
     #[tool_definition]
@@ -655,15 +1107,14 @@ mod tests {
             "schema validation must reject the `[` pattern"
         );
 
-        let input = encode_with_descriptor(
+        let input = encode_with_schema(
             &[DirectInputValue::new(
                 "name",
                 vec![],
                 None,
                 "golem".to_string(),
             )],
-            descriptor,
-            &command_path,
+            __golem_wire_input_schema_for_UncheckedRegexClientArgs_run,
         )
         .await
         .expect("the client encodes against the unvalidated descriptor");
@@ -700,44 +1151,76 @@ mod tests {
         let _: Option<golem_rust::agentic::WireToolDescriptorFn> = wrapper.root_descriptor;
         let _: &[String] = &wrapper.command_path;
         let _: &str = &wrapper.inherited_prefix[0].name;
+        let _invocation = wrapper.leaf("abc".to_string());
+        let dispatcher = RefinedDispatcherParentClient::default().child("europe".to_string());
+        let _invocation = dispatcher.leaf("abc".to_string());
+        let dispatcher = RefinedDispatcherParentClient::default().alias_child("europe".to_string());
+        let _invocation = dispatcher.leaf("abc".to_string());
+        let middle = RefinedDispatcherOuterClient::default().middle();
+        let inherited = middle.child("europe".to_string());
+        let _invocation = inherited.leaf("abc".to_string());
+        let aliased = middle.alias_child("europe".to_string());
+        let _invocation = aliased.leaf("abc".to_string());
     }
 
     #[test]
     async fn refined_subtree_client_input_follows_the_published_input_schema() {
         use golem_rust::agentic::DirectInputValue;
-        let descriptor: golem_rust::agentic::WireToolDescriptorFn =
-            __golem_standalone_wire_tool_descriptor_for_RefinedClientParent;
-        let command_path = vec!["child".to_string(), "leaf".to_string()];
+        let descriptors: &[(golem_rust::agentic::WireToolDescriptorFn, &[&str])] = &[
+            (
+                __golem_standalone_wire_tool_descriptor_for_RefinedClientParent,
+                &["child", "leaf"],
+            ),
+            (
+                __golem_standalone_wire_tool_descriptor_for_RefinedDispatcherParent,
+                &["child", "leaf"],
+            ),
+            (
+                __golem_standalone_wire_tool_descriptor_for_RefinedDispatcherParent,
+                &["alias-child", "leaf"],
+            ),
+            (
+                __golem_standalone_wire_tool_descriptor_for_RefinedDispatcherOuter,
+                &["middle", "child", "leaf"],
+            ),
+            (
+                __golem_standalone_wire_tool_descriptor_for_RefinedDispatcherOuter,
+                &["middle", "alias-child", "leaf"],
+            ),
+        ];
 
-        let encode = |name: &str| {
-            let values = vec![
-                DirectInputValue::new("region", vec![], None, "europe".to_string()),
-                DirectInputValue::new("name", vec![], None, name.to_string()),
-            ];
-            let command_path = command_path.clone();
-            async move { encode_with_descriptor(&values, descriptor, &command_path).await }
-        };
+        for &(descriptor, path) in descriptors {
+            let command_path = path.iter().map(|part| part.to_string()).collect::<Vec<_>>();
+            let encode = |name: &str| {
+                let values = vec![
+                    DirectInputValue::new("region", vec![], None, "europe".to_string()),
+                    DirectInputValue::new("name", vec![], None, name.to_string()),
+                ];
+                let command_path = command_path.clone();
+                async move { encode_with_descriptor(&values, descriptor, &command_path).await }
+            };
 
-        let published = published_input_schema(descriptor, &command_path);
-        let input = encode("abc").await.unwrap();
-        assert_matches_published(&input, &published);
-        assert!(input_is_valid(&input));
-        let fields = record_fields(&input);
-        let golem_rust::SchemaValue::Option {
-            inner: Some(region),
-        } = &fields[0]
-        else {
-            panic!(
-                "the inherited global must be a present option, got {:?}",
-                fields[0]
-            );
-        };
-        assert_eq!(text_value(region), Some("europe"));
-        assert_eq!(text_value(&fields[1]), Some("abc"));
+            let published = published_input_schema(descriptor, &command_path);
+            let input = encode("abc").await.unwrap();
+            assert_matches_published(&input, &published);
+            assert!(input_is_valid(&input));
+            let fields = record_fields(&input);
+            let golem_rust::SchemaValue::Option {
+                inner: Some(region),
+            } = &fields[0]
+            else {
+                panic!(
+                    "the inherited global must be a present option, got {:?}",
+                    fields[0]
+                );
+            };
+            assert_eq!(text_value(region), Some("europe"));
+            assert_eq!(text_value(&fields[1]), Some("abc"));
 
-        let too_long = encode("abcdef").await.unwrap();
-        assert_matches_published(&too_long, &published);
-        assert!(!input_is_valid(&too_long));
+            let too_long = encode("abcdef").await.unwrap();
+            assert_matches_published(&too_long, &published);
+            assert!(!input_is_valid(&too_long));
+        }
     }
 
     #[tool_definition]
@@ -787,7 +1270,7 @@ mod tests {
             None,
             None,
             None,
-            anonymous_principal(),
+            anonymous_context(),
         )
         .await
         .unwrap()
@@ -835,7 +1318,7 @@ mod tests {
             None,
             None,
             None,
-            anonymous_principal(),
+            anonymous_context(),
         )
         .await
         .unwrap()
@@ -897,7 +1380,7 @@ mod tests {
             None,
             None,
             None,
-            anonymous_principal(),
+            anonymous_context(),
         )
         .await
         .expect("optional streams may both be absent");
@@ -959,7 +1442,7 @@ mod tests {
             None,
             None,
             None,
-            anonymous_principal(),
+            anonymous_context(),
         )
         .await
         .expect("optional outputs may both be absent");
@@ -971,8 +1454,8 @@ mod tests {
     }
 
     #[tool_definition]
-    trait PrincipalAutoInjectedRoundTrip {
-        fn whoami(&self, principal: golem_rust::tool::Principal, name: String) -> String;
+    trait ContextRoundTrip {
+        fn whoami(&self, ctx: golem_rust::tool::InvocationContext, name: String) -> String;
     }
 
     #[tool_definition]
@@ -1008,11 +1491,9 @@ mod tests {
     }
 
     #[test]
-    fn tool_descriptor_accepts_auto_injected_principal_parameters() {
-        let tool = __golem_tool_descriptor_for_PrincipalAutoInjectedRoundTrip(
-            &mut ToolBuildCtx::new(),
-        )
-        .expect("Principal is supplied by the guest invocation principal, not by the input record");
+    fn tool_descriptor_omits_invocation_context_parameters() {
+        let tool = __golem_tool_descriptor_for_ContextRoundTrip(&mut ToolBuildCtx::new())
+            .expect("InvocationContext is supplied by the host, not by the input record");
         let command_index = tool
             .command_index_by_path(&["whoami".to_string()])
             .expect("whoami command exists");
@@ -1024,7 +1505,7 @@ mod tests {
                 .map(|field| field.name.as_str())
                 .collect::<Vec<_>>(),
             vec!["name"],
-            "auto-injected Principal parameters must not appear in the tool input schema",
+            "InvocationContext parameters must not appear in the tool input schema",
         );
     }
 
@@ -1131,13 +1612,13 @@ mod tests {
         fn __golem_tool_middleware_annotation() {}
     }
 
-    struct PrincipalMiddlewareShape;
+    struct ContextMiddlewareShape;
 
-    impl PrincipalAutoInjectedRoundTripMiddleware for PrincipalMiddlewareShape {
+    impl ContextRoundTripMiddleware for ContextMiddlewareShape {
         async fn whoami(
             &self,
-            underlying: &PrincipalAutoInjectedRoundTripUnderlying,
-            _principal: golem_rust::tool::Principal,
+            underlying: &ContextRoundTripUnderlying,
+            _ctx: golem_rust::tool::InvocationContext,
             name: String,
         ) -> Result<String, golem_rust::tool::ToolInvokeError<std::convert::Infallible>> {
             underlying.whoami(name).await
@@ -1863,7 +2344,7 @@ impl EchoMiddleware for Policy {
             r#"
 use golem_rust::{universal_tool_middleware, TypedSchemaValue};
 use golem_rust::tool::{
-    InputStream, InvocationResult, OutputStream, Principal, RawCustomToolError, Tool,
+    InputStream, InvocationContext, InvocationResult, OutputStream, RawCustomToolError, Tool,
     ToolInvokeError, UnderlyingTool,
 };
 
@@ -1876,7 +2357,7 @@ async fn audit(
     stdin: Option<InputStream>,
     stdout: Option<OutputStream>,
     stderr: Option<OutputStream>,
-    _principal: Principal,
+    _context: InvocationContext,
     underlying: UnderlyingTool,
 ) -> Result<InvocationResult, ToolInvokeError<RawCustomToolError>> {
     underlying
@@ -1890,6 +2371,124 @@ async fn audit(
             output.status.success(),
             "a valid universal middleware must compile:\n{}",
             String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    const LIVE_VALUE_REFUSAL: &str =
+        "Principal and Caller cannot appear in a method, constructor or tool signature";
+
+    fn assert_build_refuses_live_value(name: &str, source: &str) {
+        let output = cargo_build_tool_crate(name, source);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success(),
+            "a live value in a tool signature must not build:\n{stderr}"
+        );
+        assert!(
+            stderr.contains(LIVE_VALUE_REFUSAL),
+            "the build must fail with the shared message:\n{stderr}"
+        );
+    }
+
+    #[test]
+    fn build_refuses_a_principal_parameter_of_a_tool() {
+        assert_build_refuses_live_value(
+            "live-value-tool-parameter",
+            r#"
+use golem_rust::agentic::Principal;
+use golem_rust::{tool_definition, tool_implementation};
+
+#[tool_definition]
+trait BadTool {
+    fn run(&self, who: Principal) -> String;
+}
+
+struct BadToolImpl;
+
+#[tool_implementation]
+impl BadTool for BadToolImpl {
+    fn run(&self, _who: Principal) -> String {
+        String::new()
+    }
+}
+"#,
+        );
+    }
+
+    #[test]
+    fn build_refuses_a_caller_result_of_a_tool() {
+        assert_build_refuses_live_value(
+            "live-value-tool-result",
+            r#"
+use golem_rust::agentic::Caller;
+use golem_rust::{tool_definition, tool_implementation};
+
+#[tool_definition]
+trait BadTool {
+    fn run(&self, name: String) -> Caller;
+}
+
+struct BadToolImpl;
+
+#[tool_implementation]
+impl BadTool for BadToolImpl {
+    fn run(&self, _name: String) -> Caller {
+        Caller::anonymous()
+    }
+}
+"#,
+        );
+    }
+
+    #[test]
+    fn build_refuses_a_principal_nested_in_a_map_parameter_of_a_tool() {
+        assert_build_refuses_live_value(
+            "live-value-tool-map",
+            r#"
+use golem_rust::agentic::Principal;
+use golem_rust::{tool_definition, tool_implementation};
+use std::collections::HashMap;
+
+#[tool_definition]
+trait BadTool {
+    fn run(&self, who: HashMap<String, Principal>) -> String;
+}
+
+struct BadToolImpl;
+
+#[tool_implementation]
+impl BadTool for BadToolImpl {
+    fn run(&self, _who: HashMap<String, Principal>) -> String {
+        String::new()
+    }
+}
+"#,
+        );
+    }
+
+    #[test]
+    fn build_refuses_a_shared_caller_result_of_a_tool() {
+        assert_build_refuses_live_value(
+            "live-value-tool-arc",
+            r#"
+use golem_rust::agentic::Caller;
+use golem_rust::{tool_definition, tool_implementation};
+use std::sync::Arc;
+
+#[tool_definition]
+trait BadTool {
+    fn run(&self, name: String) -> Arc<Caller>;
+}
+
+struct BadToolImpl;
+
+#[tool_implementation]
+impl BadTool for BadToolImpl {
+    fn run(&self, _name: String) -> Arc<Caller> {
+        Arc::new(Caller::anonymous())
+    }
+}
+"#,
         );
     }
 
@@ -2107,7 +2706,7 @@ async fn audit(
             None,
             None,
             None,
-            anonymous_principal(),
+            anonymous_context(),
         )
         .await
         .expect("guest invocation succeeds");
@@ -2137,7 +2736,7 @@ async fn audit(
             None,
             None,
             None,
-            anonymous_principal(),
+            anonymous_context(),
         )
         .await
         .expect_err("tool error is surfaced as guest ToolError");
@@ -2191,7 +2790,7 @@ async fn audit(
             None,
             None,
             None,
-            anonymous_principal(),
+            anonymous_context(),
         )
         .await
         .expect_err("tool error is surfaced as guest ToolError");
@@ -2247,7 +2846,7 @@ async fn audit(
             None,
             None,
             None,
-            anonymous_principal(),
+            anonymous_context(),
         )
         .await
         .expect_err("tool error is surfaced as guest ToolError");
@@ -2302,7 +2901,7 @@ async fn audit(
             None,
             None,
             None,
-            anonymous_principal(),
+            anonymous_context(),
         )
         .await
         .expect_err("tool error is surfaced as guest ToolError");
@@ -2356,7 +2955,7 @@ async fn audit(
             None,
             None,
             None,
-            anonymous_principal(),
+            anonymous_context(),
         )
         .await
         .expect("guest invocation succeeds for a custom IntoSchema return type");
@@ -2400,7 +2999,7 @@ async fn audit(
             vec![golem_rust::SchemaValue::String("alice".to_string())],
         );
 
-        let result = invoker(vec![], input, None, None, None, anonymous_principal())
+        let result = invoker(vec![], input, None, None, None, anonymous_context())
             .await
             .expect("guest invocation dispatches the trait default method body");
         let result = result.result.expect("plain return is encoded as a result");
@@ -2439,7 +3038,7 @@ async fn audit(
         };
 
         let result = instance
-            .__tool_invoke_on(vec![], input, None, None, None, anonymous_principal())
+            .__tool_invoke_on(vec![], input, None, None, None, anonymous_context())
             .await
             .expect("instance invocation succeeds");
         let result = result.result.expect("plain return is encoded as a result");
@@ -3693,7 +4292,7 @@ fn check_sparse_nested_capture_set() {
             None,
             None,
             None,
-            anonymous_principal(),
+            anonymous_context(),
         )
         .await
         .expect("grafted subtree invocation succeeds");
@@ -3723,7 +4322,7 @@ fn check_sparse_nested_capture_set() {
             None,
             None,
             None,
-            anonymous_principal(),
+            anonymous_context(),
         )
         .await
         .expect("grafted subtree invocation succeeds through command aliases");
@@ -3785,7 +4384,7 @@ fn check_sparse_nested_capture_set() {
             None,
             None,
             None,
-            anonymous_principal(),
+            anonymous_context(),
         )
         .await
         .expect(
@@ -3838,7 +4437,7 @@ fn check_sparse_nested_capture_set() {
             None,
             None,
             None,
-            anonymous_principal(),
+            anonymous_context(),
         )
         .await
         .expect("an alias owned by a different command path must not shadow sibling fields");
@@ -3901,7 +4500,7 @@ fn check_sparse_nested_capture_set() {
             None,
             None,
             None,
-            anonymous_principal(),
+            anonymous_context(),
         )
         .await
         .expect("guest invocation uses alias mapping instead of same-typed absolute position");
@@ -3969,7 +4568,7 @@ fn check_sparse_nested_capture_set() {
             None,
             None,
             None,
-            anonymous_principal(),
+            anonymous_context(),
         )
         .await
         .expect("guest invocation maps a child alias back to the inherited parent global");
@@ -4014,7 +4613,7 @@ fn check_sparse_nested_capture_set() {
             None,
             None,
             None,
-            anonymous_principal(),
+            anonymous_context(),
         )
         .await
         .expect("guest invocation succeeds when impl parameter names differ from the trait");
@@ -4075,7 +4674,7 @@ fn check_sparse_nested_capture_set() {
             None,
             None,
             None,
-            anonymous_principal(),
+            anonymous_context(),
         )
         .await
         .expect("guest invocation maps an inherited global alias back to the method parameter");
@@ -4135,7 +4734,7 @@ fn check_sparse_nested_capture_set() {
             None,
             None,
             None,
-            anonymous_principal(),
+            anonymous_context(),
         )
         .await
         .expect("guest invocation maps a child alias back to the same-trait inherited global");
@@ -4192,7 +4791,7 @@ fn check_sparse_nested_capture_set() {
             None,
             None,
             None,
-            anonymous_principal(),
+            anonymous_context(),
         )
         .await
         .expect("root body aliases are not inherited by sibling commands");
@@ -4790,7 +5389,7 @@ fn check_sparse_nested_capture_set() {
 
     #[tool_definition]
     trait AliasDeprojectedNestedLeaf {
-        #[arg(format = "option")]
+        #[arg(format = "option", aliases = ["legacy"])]
         fn alias_deprojected_nested_leaf(&self, format: String) -> Result<(), RemoteError>;
     }
 
@@ -4814,15 +5413,39 @@ fn check_sparse_nested_capture_set() {
         ) -> Result<(), RemoteError>;
 
         #[command(subtree = AliasDeprojectedNestedMiddle)]
-        #[arg(format = "global", aliases = ["count"])]
+        #[arg(format = "global", aliases = ["count", "legacy"])]
         fn alias_deprojected_nested_middle(
             &self,
             format: u32,
         ) -> AliasDeprojectedNestedMiddleSubtree;
     }
 
+    struct AliasDeprojectedNestedParentSubtree;
+
+    #[tool_definition]
+    trait AliasDeprojectedNestedOuter {
+        #[command(subtree = AliasDeprojectedNestedParent)]
+        fn alias_deprojected_nested_parent(&self) -> AliasDeprojectedNestedParentSubtree;
+    }
+
     #[test]
-    fn deprojected_subtree_global_alias_does_not_shadow_nested_root_body() {
+    async fn deprojected_subtree_global_alias_does_not_shadow_nested_root_body() {
+        use golem_rust::agentic::DirectInputValue;
+
+        fn check_client_signatures(
+            client: AliasDeprojectedNestedParentClient,
+            outer: AliasDeprojectedNestedOuterClient,
+        ) {
+            let middle = client.alias_deprojected_nested_middle(7);
+            let leaf = middle.alias_deprojected_nested_leaf();
+            let _invocation = leaf.alias_deprojected_nested_leaf("independent".to_string());
+            let parent = outer.alias_deprojected_nested_parent();
+            let middle = parent.alias_deprojected_nested_middle(7);
+            let leaf = middle.alias_deprojected_nested_leaf();
+            let _invocation = leaf.alias_deprojected_nested_leaf("independent".to_string());
+        }
+        let _ = check_client_signatures;
+
         let tool = __golem_tool_descriptor_for_AliasDeprojectedNestedParent(&mut ToolBuildCtx::new())
             .expect(
                 "a subtree global de-projected through an alias must not remain effective under nested grafts",
@@ -4852,6 +5475,49 @@ fn check_sparse_nested_capture_set() {
             leaf_body.options.iter().any(|o| o.long == "format"),
             "the nested leaf's local `format` option must remain because no effective inherited global named `format` survives",
         );
+
+        let descriptors: &[(golem_rust::agentic::WireToolDescriptorFn, &[&str])] = &[
+            (
+                __golem_standalone_wire_tool_descriptor_for_AliasDeprojectedNestedParent,
+                &[
+                    "alias-deprojected-nested-middle",
+                    "alias-deprojected-nested-leaf",
+                ],
+            ),
+            (
+                __golem_standalone_wire_tool_descriptor_for_AliasDeprojectedNestedOuter,
+                &[
+                    "alias-deprojected-nested-parent",
+                    "alias-deprojected-nested-middle",
+                    "alias-deprojected-nested-leaf",
+                ],
+            ),
+        ];
+        for &(descriptor, path) in descriptors {
+            let path = path.iter().map(|part| part.to_string()).collect::<Vec<_>>();
+            let values = vec![
+                DirectInputValue::new("count", vec![], None, 7u32).with_option_carrier(true),
+                DirectInputValue::new("legacy", vec![], None, "independent".to_string()),
+            ];
+            let input = encode_with_descriptor(&values, descriptor, &path)
+                .await
+                .unwrap();
+            assert_matches_published(&input, &published_input_schema(descriptor, &path));
+            assert!(input_is_valid(&input));
+            assert_eq!(
+                record_fields(&input),
+                vec![
+                    golem_rust::SchemaValue::Option {
+                        inner: Some(Box::new(golem_rust::SchemaValue::U32(7)))
+                    },
+                    golem_rust::SchemaValue::Option {
+                        inner: Some(Box::new(golem_rust::SchemaValue::String(
+                            "independent".to_string()
+                        )))
+                    },
+                ]
+            );
+        }
     }
 
     #[tool_definition]
@@ -7478,23 +8144,23 @@ impl BadTool for BadToolImpl {
     }
 
     #[test]
-    fn bug_finder_auto_injected_principal_rejects_arg_attributes_that_would_be_ignored() {
+    fn bug_finder_invocation_context_rejects_arg_attributes_that_would_be_ignored() {
         let output = cargo_check_tool_crate(
-            "principal-arg-attr",
+            "context-arg-attr",
             r#"
 use golem_rust::{tool_definition, tool_implementation};
 
 #[tool_definition]
 trait BadTool {
-    #[arg(principal = "option")]
-    fn run(&self, principal: golem_rust::agentic::Principal, name: String) -> String;
+    #[arg(ctx = "option")]
+    fn run(&self, ctx: golem_rust::agentic::InvocationContext, name: String) -> String;
 }
 
 struct BadToolImpl;
 
 #[tool_implementation]
 impl BadTool for BadToolImpl {
-    fn run(&self, _principal: golem_rust::agentic::Principal, name: String) -> String {
+    fn run(&self, _ctx: golem_rust::agentic::InvocationContext, name: String) -> String {
         name
     }
 }
@@ -7503,7 +8169,7 @@ impl BadTool for BadToolImpl {
 
         assert!(
             !output.status.success(),
-            "an auto-injected Principal is projected only from its exact SDK/WIT type and any `#[arg]` field would be silently dropped, so it must be rejected, but cargo check succeeded\nstdout:\n{}\nstderr:\n{}",
+            "an InvocationContext is projected only from its exact SDK type and any `#[arg]` field would be silently dropped, so it must be rejected, but cargo check succeeded\nstdout:\n{}\nstderr:\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
@@ -7889,7 +8555,6 @@ fn call_tool(rpc: &ToolRpc, input: &golem_rust::TypedSchemaValue) {
             r#"
 use golem_rust::agentic::InputStream;
 use golem_rust::golem_agentic::exports::golem::tool::guest::{Guest, InvocationResult, Tool, ToolError, TypedSchemaValue};
-use golem_rust::golem_agentic::golem::agent::common::Principal;
 
 struct Component;
 
@@ -7909,7 +8574,6 @@ impl Guest for Component {
         _stdin: Option<InputStream>,
         _stdout: Option<golem_rust::golem_agentic::golem::tool::streams::ToolOutputWriter>,
         _stderr: Option<golem_rust::golem_agentic::golem::tool::streams::ToolOutputWriter>,
-        _principal: Principal,
     ) -> Result<InvocationResult, ToolError> {
         unimplemented!()
     }
@@ -8421,6 +9085,10 @@ impl BadTool for BadToolImpl {
 
     fn cargo_check_tool_crate(name: &str, source: &str) -> std::process::Output {
         cargo_tool_crate(name, source, "check")
+    }
+
+    fn cargo_build_tool_crate(name: &str, source: &str) -> std::process::Output {
+        cargo_tool_crate(name, source, "build")
     }
 
     fn cargo_test_tool_crate(name: &str, source: &str) -> std::process::Output {

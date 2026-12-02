@@ -27,6 +27,8 @@ pub mod unavailable;
 pub trait ComponentCompilationService: Send + Sync {
     fn grpc_host(&self) -> String;
     fn grpc_port(&self) -> u16;
+    /// The port of the HTTP interface, which serves `/metrics`.
+    fn http_port(&self) -> u16;
 
     async fn kill(&self);
 }
@@ -55,20 +57,57 @@ async fn env_vars(
     otlp: bool,
 ) -> HashMap<String, String> {
     EnvVarBuilder::golem_service(verbosity)
-        .with_str("GOLEM__COMPILED_COMPONENT_SERVICE__TYPE", "Enabled")
-        .with_str("GOLEM__BLOB_STORAGE__TYPE", "LocalFileSystem")
         .with_str(
-            "GOLEM__BLOB_STORAGE__CONFIG__ROOT",
-            "/tmp/ittest-local-object-store/golem",
+            "GOLEM_ADVANCED__COMPONENT_COMPILATION_SERVICE__COMPILED_COMPONENT_SERVICE__TYPE",
+            "Enabled",
         )
-        .with_str("GOLEM__REGISTRY_SERVICE__TYPE", "Dynamic")
-        .with("GOLEM__ENGINE__ENABLE_FS_CACHE", "true".to_string())
+        .with_str("GOLEM__BLOB_STORE", "data_disk")
         .with(
-            "GOLEM__ENGINE__ENABLE_FS_CACHE",
+            "GOLEM__DATA_DISK__BLOB_ROOT",
+            std::env::temp_dir()
+                .join("ittest-local-object-store/golem")
+                .to_string_lossy()
+                .to_string(),
+        )
+        .with_str(
+            "GOLEM_ADVANCED__COMPONENT_COMPILATION_SERVICE__REGISTRY_SERVICE__TYPE",
+            "Dynamic",
+        )
+        .with(
+            "GOLEM_ADVANCED__COMPONENT_COMPILATION_SERVICE__ENGINE__ENABLE_FS_CACHE",
+            "true".to_string(),
+        )
+        .with(
+            "GOLEM_ADVANCED__COMPONENT_COMPILATION_SERVICE__ENGINE__ENABLE_FS_CACHE",
             enable_fs_cache.to_string(),
         )
-        .with("GOLEM__GRPC__PORT", grpc_port.to_string())
-        .with("GOLEM__HTTP_PORT", http_port.to_string())
+        .with(
+            "GOLEM_ADVANCED__COMPONENT_COMPILATION_SERVICE__GRPC__PORT",
+            grpc_port.to_string(),
+        )
+        .with(
+            "GOLEM_ADVANCED__COMPONENT_COMPILATION_SERVICE__HTTP_PORT",
+            http_port.to_string(),
+        )
         .with_optional_otlp("component_compilation_service", otlp)
         .build()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::env_vars;
+    use test_r::test;
+    use tracing::Level;
+
+    #[test]
+    async fn blob_root_uses_process_temp_directory() {
+        let env = env_vars(8083, 9094, Level::INFO, false, false).await;
+        assert_eq!(
+            env["GOLEM__DATA_DISK__BLOB_ROOT"],
+            std::env::temp_dir()
+                .join("ittest-local-object-store/golem")
+                .to_string_lossy()
+        );
+        assert_eq!(env["GOLEM__BLOB_STORE"], "data_disk");
+    }
 }

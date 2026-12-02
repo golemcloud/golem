@@ -28,13 +28,29 @@ use toml_edit::{DocumentMut, value};
 inherit_test_dep!(Tracing);
 
 #[test]
+fn tracing_can_be_initialized_again(_tracing: &Tracing) {
+    Tracing::init();
+}
+
+#[test]
+async fn cli_binary_version_matches_metadata_cache_version(_tracing: &Tracing) {
+    let ctx = TestContext::new();
+    let output = ctx.cli(["--version"]).await;
+    assert!(output.success_or_dump());
+    assert_eq!(
+        output.stdout_text().trim(),
+        format!("golem {}", golem_cli::version())
+    );
+}
+
+#[test]
 #[timeout("2m")]
 async fn local_server_lease_renewals_without_otlp_do_not_warn(_tracing: &Tracing) {
     let mut ctx = TestContext::new();
     let server_log = ctx.cwd_path_join("lease-renewals-server.log");
     ctx.server_log = Some(server_log.clone());
     ctx.add_env_var(
-        "GOLEM_LOG_FILTER",
+        "RUST_LOG",
         "info,golem_shard_manager::sharding::shard_management=debug",
     );
     ctx.start_server().await;
@@ -81,7 +97,7 @@ async fn local_server_exports_tokio_runtime_metrics_once(_tracing: &Tracing) {
     let mut ctx = TestContext::new();
     let server_log = ctx.cwd_path_join("runtime-metrics-server.log");
     ctx.server_log = Some(server_log.clone());
-    ctx.add_env_var("GOLEM_LOG_FILTER", "info");
+    ctx.add_env_var("RUST_LOG", "info");
     ctx.start_server().await;
 
     let metrics_url = format!("http://localhost:{}/metrics", ctx.router_port());
@@ -96,7 +112,7 @@ async fn local_server_exports_tokio_runtime_metrics_once(_tracing: &Tracing) {
             .await
             .unwrap();
         if metrics.lines().any(|line| {
-            line.strip_prefix("tokio_workers_count ")
+            line.strip_prefix("golem_tokio_workers_count ")
                 .and_then(|value| value.parse::<f64>().ok())
                 .is_some_and(|value| value > 0.0)
         }) {
@@ -104,7 +120,7 @@ async fn local_server_exports_tokio_runtime_metrics_once(_tracing: &Tracing) {
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "local server metrics did not contain tokio_workers_count"
+            "local server metrics did not contain golem_tokio_workers_count"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -151,106 +167,109 @@ async fn assert_the_server_keeps_running_without_a_reader(closed: ClosedStream) 
 /// in canonical mode with echo afterwards. When `wait_for` is given, the file is created once
 /// the text has appeared on the terminal.
 #[cfg(unix)]
-async fn assert_terminal_is_usable_after_closed_stdout(
-    ctx: &TestContext,
-    pipeline: String,
-    wait_for: Option<(&'static str, std::path::PathBuf)>,
-) {
-    let working_dir = ctx.working_dir.clone();
-    let (exit, output) = tokio::task::spawn_blocking(move || {
-        let script =
-            format!("stty icanon echo; {pipeline}; echo \"EXIT=${{PIPESTATUS[0]}}\"; stty -a");
-        let mut command = std::process::Command::new("bash");
-        command
-            .current_dir(working_dir)
-            .env("TERM", "xterm-256color")
-            .args(["-c", &script]);
-        use expectrl::Expect;
-        let mut session = expectrl::Session::spawn(command).expect("failed to spawn bash");
-        session.set_expect_timeout(Some(Duration::from_secs(60)));
-        if let Some((text, file)) = wait_for {
-            session
-                .expect(text)
-                .unwrap_or_else(|error| panic!("'{text}' did not appear: {error}"));
-            std::fs::write(file, "").unwrap();
-        }
-        let exit = session
-            .expect(expectrl::Regex("EXIT=[0-9]+"))
-            .expect("the CLI did not end")
-            .as_bytes()
-            .to_vec();
-        let rest = session.expect(expectrl::Eof).expect("no end of output");
-        (
-            String::from_utf8_lossy(&exit).to_string(),
-            String::from_utf8_lossy(rest.as_bytes()).to_string(),
-        )
-    })
-    .await
-    .unwrap();
+mod terminal_tests {
+    use super::*;
+    use test_r::test;
 
-    println!("{exit}\n{output}");
-    assert!(exit.ends_with("EXIT=141"), "{exit}");
-    let flags: Vec<&str> = output.split_whitespace().collect();
-    assert!(
-        flags.contains(&"icanon"),
-        "the terminal is not in canonical mode after the CLI ended"
-    );
-    assert!(
-        flags.contains(&"echo"),
-        "the terminal does not echo after the CLI ended"
-    );
-}
+    async fn assert_terminal_is_usable_after_closed_stdout(
+        ctx: &TestContext,
+        pipeline: String,
+        wait_for: Option<(&'static str, std::path::PathBuf)>,
+    ) {
+        let working_dir = ctx.working_dir.clone();
+        let (exit, output) = tokio::task::spawn_blocking(move || {
+            let script =
+                format!("stty icanon echo; {pipeline}; echo \"EXIT=${{PIPESTATUS[0]}}\"; stty -a");
+            let mut command = std::process::Command::new("bash");
+            command
+                .current_dir(working_dir)
+                .env("TERM", "xterm-256color")
+                .args(["-c", &script]);
+            use expectrl::Expect;
+            let mut session = expectrl::Session::spawn(command).expect("failed to spawn bash");
+            session.set_expect_timeout(Some(Duration::from_secs(60)));
+            if let Some((text, file)) = wait_for {
+                session
+                    .expect(text)
+                    .unwrap_or_else(|error| panic!("'{text}' did not appear: {error}"));
+                std::fs::write(file, "").unwrap();
+            }
+            let exit = session
+                .expect(expectrl::Regex("EXIT=[0-9]+"))
+                .expect("the CLI did not end")
+                .as_bytes()
+                .to_vec();
+            let rest = session.expect(expectrl::Eof).expect("no end of output");
+            (
+                String::from_utf8_lossy(&exit).to_string(),
+                String::from_utf8_lossy(rest.as_bytes()).to_string(),
+            )
+        })
+        .await
+        .unwrap();
 
-/// The CLI waits at an interactive prompt, with the terminal in raw mode, when the reader of its
-/// stdout leaves.
-#[cfg(unix)]
-#[test]
-#[timeout("2m")]
-async fn the_terminal_settings_come_back_when_the_reader_of_stdout_leaves_during_a_prompt(
-    _tracing: &Tracing,
-) {
-    let ctx = TestContext::new();
-    let golem_cli = ctx.golem_cli_path.display();
-    let config_dir = ctx.config_dir.path().display();
-    let leave = ctx.cwd_path_join("reader-leaves");
+        println!("{exit}\n{output}");
+        assert!(exit.ends_with("EXIT=141"), "{exit}");
+        let flags: Vec<&str> = output.split_whitespace().collect();
+        assert!(
+            flags.contains(&"icanon"),
+            "the terminal is not in canonical mode after the CLI ended"
+        );
+        assert!(
+            flags.contains(&"echo"),
+            "the terminal does not echo after the CLI ended"
+        );
+    }
 
-    // The reader of stdout stays until the prompt has appeared.
-    let pipeline = format!(
-        "'{golem_cli}' --config-dir '{config_dir}' profile new \
+    /// The CLI waits at an interactive prompt, with the terminal in raw mode, when the reader of its
+    /// stdout leaves.
+    #[test]
+    #[timeout("2m")]
+    async fn the_terminal_settings_come_back_when_the_reader_of_stdout_leaves_during_a_prompt(
+        _tracing: &Tracing,
+    ) {
+        let ctx = TestContext::new();
+        let golem_cli = ctx.golem_cli_path.display();
+        let config_dir = ctx.config_dir.path().display();
+        let leave = ctx.cwd_path_join("reader-leaves");
+
+        // The reader of stdout stays until the prompt has appeared.
+        let pipeline = format!(
+            "'{golem_cli}' --config-dir '{config_dir}' profile new \
          | {{ while [ ! -e '{leave}' ]; do sleep 0.2; done; }}",
-        leave = leave.display()
-    );
-    assert_terminal_is_usable_after_closed_stdout(
-        &ctx,
-        pipeline,
-        Some(("create a new profile interactively", leave)),
-    )
-    .await;
-}
+            leave = leave.display()
+        );
+        assert_terminal_is_usable_after_closed_stdout(
+            &ctx,
+            pipeline,
+            Some(("create a new profile interactively", leave)),
+        )
+        .await;
+    }
 
-/// The reader of stdout takes the terminal before the CLI starts, as a pager does: it sets raw
-/// mode, and it puts the terminal back before it leaves. The CLI opens no prompt, so the terminal
-/// must stay as the reader left it.
-#[cfg(unix)]
-#[test]
-#[timeout("2m")]
-async fn the_terminal_settings_stay_as_the_reader_of_stdout_left_them(_tracing: &Tracing) {
-    let ctx = TestContext::new();
-    let golem_cli = ctx.golem_cli_path.display();
-    let config_dir = ctx.config_dir.path().display();
-    let raw_mode_set = ctx.cwd_path_join("raw-mode-set");
+    /// The reader of stdout takes the terminal before the CLI starts, as a pager does: it sets raw
+    /// mode, and it puts the terminal back before it leaves. The CLI opens no prompt, so the terminal
+    /// must stay as the reader left it.
+    #[test]
+    #[timeout("2m")]
+    async fn the_terminal_settings_stay_as_the_reader_of_stdout_left_them(_tracing: &Tracing) {
+        let ctx = TestContext::new();
+        let golem_cli = ctx.golem_cli_path.display();
+        let config_dir = ctx.config_dir.path().display();
+        let raw_mode_set = ctx.cwd_path_join("raw-mode-set");
 
-    // The CLI starts once the terminal is in raw mode. The reader takes the first byte of the
-    // output, so the CLI runs when the reader puts the terminal back and leaves. The rest of the
-    // output does not fit into the pipe, so the CLI ends at a failed write.
-    let pipeline = format!(
-        "{{ while [ ! -e '{raw_mode_set}' ]; do sleep 0.1; done; \
+        // The CLI starts once the terminal is in raw mode. The reader takes the first byte of the
+        // output, so the CLI runs when the reader puts the terminal back and leaves. The rest of the
+        // output does not fit into the pipe, so the CLI ends at a failed write.
+        let pipeline = format!(
+            "{{ while [ ! -e '{raw_mode_set}' ]; do sleep 0.1; done; \
             '{golem_cli}' --config-dir '{config_dir}' completion bash; }} \
          | {{ stty raw -echo < /dev/tty; touch '{raw_mode_set}'; head -c 1 > /dev/null; \
               stty sane < /dev/tty; }}",
-        raw_mode_set = raw_mode_set.display()
-    );
-    assert_terminal_is_usable_after_closed_stdout(&ctx, pipeline, None).await;
+            raw_mode_set = raw_mode_set.display()
+        );
+        assert_terminal_is_usable_after_closed_stdout(&ctx, pipeline, None).await;
+    }
 }
 
 #[test]
@@ -1013,102 +1032,6 @@ fn snapshot_dir(root: &Path) -> std::collections::BTreeMap<String, Option<Vec<u8
 }
 
 #[test]
-async fn custom_rust_component_build_waits_for_guest_bridge_sdks(_tracing: &Tracing) {
-    let ctx = TestContext::new();
-    let producer_wasm = placeholder_component_wasm(&ctx);
-    let producer_wasm = producer_wasm.to_str().unwrap();
-    let producer_final_wasm = ctx.cwd_path_join("producer-final.wasm");
-    let consumer_final_wasm = ctx.cwd_path_join("consumer/consumer-final.wasm");
-
-    copy_placeholder_wasm(producer_wasm, &producer_final_wasm);
-
-    let extracted_component_metadata_dir =
-        ctx.cwd_path_join("golem-temp/extracted-component-metadata");
-    fs::create_dir_all(&extracted_component_metadata_dir).unwrap();
-    let producer_final_wasm_hash =
-        extracted_component_metadata_path_hash(&ctx, "app:producer", &producer_final_wasm);
-    let producer_extracted_component_metadata = format!(
-        "golem-temp/extracted-component-metadata/app:producer-{producer_final_wasm_hash}.json"
-    );
-    fs::write_str(
-        ctx.cwd_path_join(&producer_extracted_component_metadata),
-        extracted_metadata_json(
-            &fs::read_to_string(
-                crate::crate_path().join(
-                    "test-data/goldenfiles/extracted-agent-types/code_first_snippets_ts.json",
-                ),
-            )
-            .unwrap(),
-        ),
-    )
-    .unwrap();
-    let consumer_final_wasm_hash =
-        extracted_component_metadata_path_hash(&ctx, "app:consumer", &consumer_final_wasm);
-    let consumer_extracted_component_metadata =
-        format!("app:consumer-{consumer_final_wasm_hash}.json");
-    for component_name in ["app:producer", "app:consumer"] {
-        seed_extraction_marker(&ctx, component_name);
-    }
-
-    fs::create_dir_all(ctx.cwd_path_join("consumer")).unwrap();
-    fs::write_str(
-        ctx.cwd_path_join("empty-metadata.json"),
-        extracted_metadata_json("[]"),
-    )
-    .unwrap();
-    fs::write_str(
-        ctx.cwd_path_join("golem.yaml"),
-        formatdoc! {r#"
-            manifestVersion: {MANIFEST_VERSION}
-
-            app: custom-rust-guest-bridge-order
-
-            environments:
-              local:
-                server: local
-
-            components:
-              app:producer:
-                componentWasm: producer-final.wasm
-
-              app:consumer:
-                templates: rust
-                dir: consumer
-                dependencies:
-                  agents:
-                    - app:producer/BarAgent
-                buildMergeMode: replace
-                componentWasm: consumer-final.wasm
-                build:
-                  - command: test -f ../golem-temp/bridge-sdk/rust/internal/bar-agent-guest-client/Cargo.toml
-                  - command: cp -p {producer_wasm} consumer-final.wasm
-                  - command: touch -t 200001010000 consumer-final.wasm
-                  - command: cp ../empty-metadata.json ../golem-temp/extracted-component-metadata/{consumer_extracted_component_metadata}
-
-            bridge:
-              rust:
-                internal:
-                  agents: BarAgent
-                  outputDir: bridge/rust-guest
-        "#, MANIFEST_VERSION = versions::sdk::MANIFEST},
-    )
-    .unwrap();
-
-    let outputs = ctx
-        .cli([cmd::BUILD, flag::STEP, "build", flag::STEP, "gen-bridge"])
-        .await;
-    assert!(outputs.success_or_dump());
-    assert!(
-        ctx.cwd_path_join("golem-temp/bridge-sdk/rust/internal/bar-agent-guest-client/Cargo.toml")
-            .exists()
-    );
-    assert!(
-        ctx.cwd_path_join("bridge/rust-guest/bar-agent-guest-client/Cargo.toml")
-            .exists()
-    );
-}
-
-#[test]
 async fn moonbit_component_build_waits_for_independently_buildable_agent_provider(
     _tracing: &Tracing,
 ) {
@@ -1246,17 +1169,21 @@ async fn moonbit_component_build_waits_for_independently_buildable_agent_provide
 }
 
 #[cfg(unix)]
-#[test]
-async fn moon_dependency_preparation_is_cached_per_module_root(_tracing: &Tracing) {
-    use std::os::unix::fs::PermissionsExt;
+mod moon_dependency_tests {
+    use super::*;
+    use test_r::test;
 
-    let mut ctx = TestContext::new();
-    let fake_bin = ctx.cwd_path_join("fake-bin");
-    let fake_moon = fake_bin.join("moon");
-    fs::create_dir_all(&fake_bin).unwrap();
-    fs::write_str(
-        &fake_moon,
-        indoc! {r#"
+    #[test]
+    async fn moon_dependency_preparation_is_cached_per_module_root(_tracing: &Tracing) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut ctx = TestContext::new();
+        let fake_bin = ctx.cwd_path_join("fake-bin");
+        let fake_moon = fake_bin.join("moon");
+        fs::create_dir_all(&fake_bin).unwrap();
+        fs::write_str(
+            &fake_moon,
+            indoc! {r#"
             #!/bin/sh
             set -eu
             case "${1:-}" in
@@ -1273,32 +1200,32 @@ async fn moon_dependency_preparation_is_cached_per_module_root(_tracing: &Tracin
                 ;;
             esac
         "#},
-    )
-    .unwrap();
-    std::fs::set_permissions(&fake_moon, std::fs::Permissions::from_mode(0o755)).unwrap();
-    ctx.add_env_var(
-        "PATH",
-        format!(
-            "{}:{}",
-            fake_bin.display(),
-            std::env::var("PATH").unwrap_or_default()
-        ),
-    );
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_moon, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ctx.add_env_var(
+            "PATH",
+            format!(
+                "{}:{}",
+                fake_bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        );
 
-    let moon_mod = indoc! {r#"
+        let moon_mod = indoc! {r#"
         name = "identical-module"
         version = "0.0.1"
         preferred_target = "wasm"
     "#};
-    for module in ["a", "b"] {
-        fs::create_dir_all(ctx.cwd_path_join(module)).unwrap();
-        fs::write_str(ctx.cwd_path_join(format!("{module}/moon.mod")), moon_mod).unwrap();
-    }
-    fs::create_dir_all(ctx.cwd_path_join("b/.mooncakes")).unwrap();
+        for module in ["a", "b"] {
+            fs::create_dir_all(ctx.cwd_path_join(module)).unwrap();
+            fs::write_str(ctx.cwd_path_join(format!("{module}/moon.mod")), moon_mod).unwrap();
+        }
+        fs::create_dir_all(ctx.cwd_path_join("b/.mooncakes")).unwrap();
 
-    fs::write_str(
-        ctx.cwd_path_join("golem.yaml"),
-        formatdoc! {r#"
+        fs::write_str(
+            ctx.cwd_path_join("golem.yaml"),
+            formatdoc! {r#"
             manifestVersion: {MANIFEST_VERSION}
 
             app: moon-dependency-preparation-cache
@@ -1322,27 +1249,26 @@ async fn moon_dependency_preparation_is_cached_per_module_root(_tracing: &Tracin
                   verify-module-preparation:
                     - command: moon build
         "#, MANIFEST_VERSION = versions::sdk::MANIFEST},
-    )
-    .unwrap();
+        )
+        .unwrap();
 
-    let outputs = ctx.cli(["exec", "verify-module-preparation"]).await;
-    assert!(outputs.success_or_dump());
-    assert!(ctx.cwd_path_join("a/.mooncakes/prepared").exists());
-    assert!(ctx.cwd_path_join("b/.mooncakes/prepared").exists());
-}
+        let outputs = ctx.cli(["exec", "verify-module-preparation"]).await;
+        assert!(outputs.success_or_dump());
+        assert!(ctx.cwd_path_join("a/.mooncakes/prepared").exists());
+        assert!(ctx.cwd_path_join("b/.mooncakes/prepared").exists());
+    }
 
-#[cfg(unix)]
-#[test]
-async fn moon_dependency_preparation_uses_physical_ancestor_for_parent_dir(_tracing: &Tracing) {
-    use std::os::unix::fs::PermissionsExt;
+    #[test]
+    async fn moon_dependency_preparation_uses_physical_ancestor_for_parent_dir(_tracing: &Tracing) {
+        use std::os::unix::fs::PermissionsExt;
 
-    let mut ctx = TestContext::new();
-    let fake_bin = ctx.cwd_path_join("fake-bin");
-    let fake_moon = fake_bin.join("moon");
-    fs::create_dir_all(&fake_bin).unwrap();
-    fs::write_str(
-        &fake_moon,
-        indoc! {r#"
+        let mut ctx = TestContext::new();
+        let fake_bin = ctx.cwd_path_join("fake-bin");
+        let fake_moon = fake_bin.join("moon");
+        fs::create_dir_all(&fake_bin).unwrap();
+        fs::write_str(
+            &fake_moon,
+            indoc! {r#"
             #!/bin/sh
             set -eu
             case "${1:-}" in
@@ -1359,29 +1285,29 @@ async fn moon_dependency_preparation_uses_physical_ancestor_for_parent_dir(_trac
                 ;;
             esac
         "#},
-    )
-    .unwrap();
-    std::fs::set_permissions(&fake_moon, std::fs::Permissions::from_mode(0o755)).unwrap();
-    ctx.add_env_var(
-        "PATH",
-        format!(
-            "{}:{}",
-            fake_bin.display(),
-            std::env::var("PATH").unwrap_or_default()
-        ),
-    );
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_moon, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ctx.add_env_var(
+            "PATH",
+            format!(
+                "{}:{}",
+                fake_bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        );
 
-    let moon_mod = indoc! {r#"
+        let moon_mod = indoc! {r#"
         name = "module"
         version = "0.0.1"
         preferred_target = "wasm"
     "#};
-    fs::write_str(ctx.cwd_path_join("moon.mod"), moon_mod).unwrap();
-    fs::create_dir_all(ctx.cwd_path_join("component/nested")).unwrap();
-    fs::write_str(ctx.cwd_path_join("component/nested/moon.mod"), moon_mod).unwrap();
-    fs::write_str(
-        ctx.cwd_path_join("golem.yaml"),
-        formatdoc! {r#"
+        fs::write_str(ctx.cwd_path_join("moon.mod"), moon_mod).unwrap();
+        fs::create_dir_all(ctx.cwd_path_join("component/nested")).unwrap();
+        fs::write_str(ctx.cwd_path_join("component/nested/moon.mod"), moon_mod).unwrap();
+        fs::write_str(
+            ctx.cwd_path_join("golem.yaml"),
+            formatdoc! {r#"
             manifestVersion: {MANIFEST_VERSION}
 
             app: moon-dependency-preparation-parent-dir
@@ -1399,16 +1325,17 @@ async fn moon_dependency_preparation_uses_physical_ancestor_for_parent_dir(_trac
                     - command: moon build
                       dir: nested/..
         "#, MANIFEST_VERSION = versions::sdk::MANIFEST},
-    )
-    .unwrap();
+        )
+        .unwrap();
 
-    let outputs = ctx.cli(["exec", "verify-module-preparation"]).await;
-    assert!(outputs.success_or_dump());
-    assert!(ctx.cwd_path_join(".mooncakes/prepared").exists());
-    assert!(
-        !ctx.cwd_path_join("component/nested/.mooncakes/prepared")
-            .exists()
-    );
+        let outputs = ctx.cli(["exec", "verify-module-preparation"]).await;
+        assert!(outputs.success_or_dump());
+        assert!(ctx.cwd_path_join(".mooncakes/prepared").exists());
+        assert!(
+            !ctx.cwd_path_join("component/nested/.mooncakes/prepared")
+                .exists()
+        );
+    }
 }
 
 #[test]
@@ -1636,11 +1563,13 @@ fn echo_tool() -> Tool {
     Tool {
         version: "1.0.0".to_string(),
         requires_filesystem: false,
+        http_mount: None,
         commands: CommandTree {
             nodes: vec![golem_common::schema::tool::CommandNode {
                 name: "echo".to_string(),
                 aliases: vec![],
                 doc: doc("echo"),
+                http: None,
                 globals: Globals::default(),
                 subcommands: vec![],
                 body: Some(CommandBody {
@@ -2190,6 +2119,9 @@ async fn explicit_guest_component_matcher_with_missing_wasm_is_not_silently_skip
 
     let outputs = ctx.cli([cmd::BUILD, flag::STEP, "gen-bridge"]).await;
     assert!(!outputs.success());
+    assert!(outputs.stdout_contains(
+        "The following agent matchers were not found during Rust guest bridge SDK generation: app:missing"
+    ));
     assert!(
         !ctx.cwd_path_join("bridge/rust-guest/bar-agent-guest-client/Cargo.toml")
             .exists()
@@ -2228,6 +2160,9 @@ async fn explicit_guest_wildcard_matcher_with_missing_wasm_is_not_silently_skipp
 
     let outputs = ctx.cli([cmd::BUILD, flag::STEP, "gen-bridge"]).await;
     assert!(!outputs.success());
+    assert!(outputs.stdout_contains(
+        "The following selected components could not be inspected during Rust guest bridge SDK generation: app:missing"
+    ));
 }
 
 #[test]
@@ -2304,80 +2239,6 @@ async fn dependency_guest_bridge_enabled_for_rust_consumer(_tracing: &Tracing) {
                 componentWasm: consumer-final.wasm
                 build:
                   - command: test -f ../golem-temp/bridge-sdk/rust/internal/bar-agent-guest-client/Cargo.toml
-                  - command: cp -p {producer_wasm} consumer-final.wasm
-        "#, MANIFEST_VERSION = versions::sdk::MANIFEST},
-    )
-    .unwrap();
-
-    let outputs = ctx
-        .cli([cmd::BUILD, flag::STEP, "build", flag::STEP, "gen-bridge"])
-        .await;
-    assert!(outputs.success_or_dump());
-    assert!(
-        ctx.cwd_path_join("golem-temp/bridge-sdk/rust/internal/bar-agent-guest-client/Cargo.toml")
-            .exists()
-    );
-}
-
-#[test]
-async fn dependency_guest_bridge_generates_for_rust_manifest_dependency(_tracing: &Tracing) {
-    let ctx = TestContext::new();
-    seed_empty_component(&ctx, "app:consumer", "consumer/consumer-final.wasm");
-    let producer_wasm = placeholder_component_wasm(&ctx);
-    let producer_wasm = producer_wasm.to_str().unwrap();
-    let producer_final_wasm = ctx.cwd_path_join("producer-final.wasm");
-
-    copy_placeholder_wasm(producer_wasm, &producer_final_wasm);
-
-    let extracted_component_metadata_dir =
-        ctx.cwd_path_join("golem-temp/extracted-component-metadata");
-    fs::create_dir_all(&extracted_component_metadata_dir).unwrap();
-    let extracted_agent_types = fs::read_to_string(
-        crate::crate_path()
-            .join("test-data/goldenfiles/extracted-agent-types/code_first_snippets_ts.json"),
-    )
-    .unwrap();
-    let producer_agent_types = serde_json::to_string(
-        &serde_json::from_str::<Vec<JsonValue>>(&extracted_agent_types)
-            .unwrap()
-            .into_iter()
-            .filter(|agent_type| agent_type["type_name"] == "BarAgent")
-            .collect::<Vec<_>>(),
-    )
-    .unwrap();
-    seed_extracted_metadata(
-        &ctx,
-        "app:producer",
-        &producer_final_wasm,
-        &producer_agent_types,
-    );
-    seed_extraction_marker(&ctx, "app:producer");
-
-    fs::create_dir_all(ctx.cwd_path_join("consumer")).unwrap();
-    fs::write_str(
-        ctx.cwd_path_join("golem.yaml"),
-        formatdoc! {r#"
-            manifestVersion: {MANIFEST_VERSION}
-
-            app: dependency-rust-guest-bridge-mixed-language-without-build-dependency
-
-            environments:
-              local:
-                server: local
-
-            components:
-              app:producer:
-                componentWasm: producer-final.wasm
-
-              app:consumer:
-                templates: rust
-                dir: consumer
-                dependencies:
-                  agents:
-                    - app:producer/BarAgent
-                buildMergeMode: replace
-                componentWasm: consumer-final.wasm
-                build:
                   - command: cp -p {producer_wasm} consumer-final.wasm
         "#, MANIFEST_VERSION = versions::sdk::MANIFEST},
     )
@@ -2514,81 +2375,6 @@ async fn gen_bridge_step_without_dependencies_does_not_extract_component_metadat
     .unwrap();
 
     let outputs = ctx.cli([cmd::BUILD, flag::STEP, "gen-bridge"]).await;
-    assert!(outputs.success_or_dump());
-}
-
-#[test]
-async fn dependency_guest_bridge_generates_for_rust_producer_used_by_rust_consumer(
-    _tracing: &Tracing,
-) {
-    let ctx = TestContext::new();
-    seed_empty_component(&ctx, "app:consumer", "consumer/consumer-final.wasm");
-    let producer_wasm = placeholder_component_wasm(&ctx);
-    let producer_wasm = producer_wasm.to_str().unwrap();
-    let producer_final_wasm = ctx.cwd_path_join("producer-final.wasm");
-
-    copy_placeholder_wasm(producer_wasm, &producer_final_wasm);
-
-    let extracted_component_metadata_dir =
-        ctx.cwd_path_join("golem-temp/extracted-component-metadata");
-    fs::create_dir_all(&extracted_component_metadata_dir).unwrap();
-    let extracted_agent_types = fs::read_to_string(
-        crate::crate_path()
-            .join("test-data/goldenfiles/extracted-agent-types/code_first_snippets_rust.json"),
-    )
-    .unwrap();
-    let producer_agent_types = serde_json::to_string(
-        &serde_json::from_str::<Vec<JsonValue>>(&extracted_agent_types)
-            .unwrap()
-            .into_iter()
-            .filter(|agent_type| agent_type["type_name"] == "BarAgent")
-            .collect::<Vec<_>>(),
-    )
-    .unwrap();
-    seed_extracted_metadata(
-        &ctx,
-        "app:producer",
-        &producer_final_wasm,
-        &producer_agent_types,
-    );
-    seed_extraction_marker(&ctx, "app:producer");
-
-    fs::create_dir_all(ctx.cwd_path_join("consumer")).unwrap();
-    fs::write_str(
-        ctx.cwd_path_join("golem.yaml"),
-        formatdoc! {r#"
-            manifestVersion: {MANIFEST_VERSION}
-
-            app: dependency-rust-guest-bridge-rust-producer
-
-            environments:
-              local:
-                server: local
-
-            components:
-              app:producer:
-                templates: rust
-                buildMergeMode: replace
-                componentWasm: producer-final.wasm
-
-              app:consumer:
-                templates: rust
-                dir: consumer
-                dependencies:
-                  agents:
-                    - app:producer/BarAgent
-                buildMergeMode: replace
-                componentWasm: consumer-final.wasm
-                build:
-                  - command: test -f ../golem-temp/bridge-sdk/rust/internal/bar-agent-guest-client/Cargo.toml
-                  - command: cp -p {producer_wasm} consumer-final.wasm
-        "#, MANIFEST_VERSION = versions::sdk::MANIFEST},
-    )
-    .unwrap();
-
-    let outputs = ctx
-        .cli([cmd::BUILD, flag::STEP, "build", flag::STEP, "gen-bridge"])
-        .await;
     assert!(outputs.success_or_dump());
 }
 
@@ -4917,6 +4703,9 @@ async fn selected_dependency_provider_agent_type_does_not_satisfy_explicit_guest
         ])
         .await;
     assert!(!outputs.success_or_dump());
+    assert!(outputs.stdout_contains(
+        "The following agent matchers were not found during Rust guest bridge SDK generation: FooAgent"
+    ));
 }
 
 #[test]
@@ -5648,158 +5437,6 @@ async fn dependency_guest_bridge_counts_explicit_pre_build_clients_when_scheduli
 }
 
 #[test]
-async fn custom_build_env_guest_bridge_path_waits_for_guest_bridge_sdks(_tracing: &Tracing) {
-    let ctx = TestContext::new();
-    seed_empty_component(&ctx, "app:consumer", "consumer/consumer-final.wasm");
-    let producer_wasm = placeholder_component_wasm(&ctx);
-    let producer_wasm = producer_wasm.to_str().unwrap();
-    let producer_final_wasm = ctx.cwd_path_join("producer-final.wasm");
-
-    copy_placeholder_wasm(producer_wasm, &producer_final_wasm);
-
-    let extracted_component_metadata_dir =
-        ctx.cwd_path_join("golem-temp/extracted-component-metadata");
-    fs::create_dir_all(&extracted_component_metadata_dir).unwrap();
-    let producer_final_wasm_hash =
-        extracted_component_metadata_path_hash(&ctx, "app:producer", &producer_final_wasm);
-    let producer_extracted_component_metadata = format!(
-        "golem-temp/extracted-component-metadata/app:producer-{producer_final_wasm_hash}.json"
-    );
-    write_extracted_agent_types(
-        ctx.cwd_path_join(&producer_extracted_component_metadata),
-        fs::read_to_string(
-            crate::crate_path()
-                .join("test-data/goldenfiles/extracted-agent-types/code_first_snippets_ts.json"),
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    seed_extraction_marker(&ctx, "app:producer");
-
-    fs::create_dir_all(ctx.cwd_path_join("consumer")).unwrap();
-    fs::write_str(
-        ctx.cwd_path_join("golem.yaml"),
-        formatdoc! {r#"
-            manifestVersion: {MANIFEST_VERSION}
-
-            app: custom-env-guest-bridge-order
-
-            environments:
-              local:
-                server: local
-
-            components:
-              app:producer:
-                componentWasm: producer-final.wasm
-
-              app:consumer:
-                templates: rust
-                dir: consumer
-                dependencies:
-                  agents:
-                    - app:producer/BarAgent
-                buildMergeMode: replace
-                componentWasm: consumer-final.wasm
-                build:
-                  - command: sh -c 'test -f "$SDK_PATH"'
-                    env:
-                      SDK_PATH: ../golem-temp/bridge-sdk/rust/internal/bar-agent-guest-client/Cargo.toml
-                  - command: cp -p {producer_wasm} consumer-final.wasm
-
-            bridge:
-              rust:
-                internal:
-                  agents: BarAgent
-                  outputDir: bridge/rust-guest
-        "#, MANIFEST_VERSION = versions::sdk::MANIFEST},
-    )
-    .unwrap();
-
-    let outputs = ctx
-        .cli([cmd::BUILD, flag::STEP, "build", flag::STEP, "gen-bridge"])
-        .await;
-    assert!(outputs.success_or_dump());
-    assert!(
-        ctx.cwd_path_join("bridge/rust-guest/bar-agent-guest-client/Cargo.toml")
-            .exists()
-    );
-}
-
-#[test]
-async fn dependency_guest_bridge_shell_command_literal_guest_bridge_path_waits_for_guest_bridge_sdks(
-    _tracing: &Tracing,
-) {
-    let ctx = TestContext::new();
-    seed_empty_component(&ctx, "app:consumer", "consumer/consumer-final.wasm");
-    let producer_wasm = placeholder_component_wasm(&ctx);
-    let producer_wasm = producer_wasm.to_str().unwrap();
-    let producer_final_wasm = ctx.cwd_path_join("producer-final.wasm");
-
-    copy_placeholder_wasm(producer_wasm, &producer_final_wasm);
-
-    let extracted_component_metadata_dir =
-        ctx.cwd_path_join("golem-temp/extracted-component-metadata");
-    fs::create_dir_all(&extracted_component_metadata_dir).unwrap();
-    seed_extracted_metadata(
-        &ctx,
-        "app:producer",
-        &producer_final_wasm,
-        &fs::read_to_string(
-            crate::crate_path()
-                .join("test-data/goldenfiles/extracted-agent-types/code_first_snippets_ts.json"),
-        )
-        .unwrap(),
-    );
-    seed_extraction_marker(&ctx, "app:producer");
-
-    fs::create_dir_all(ctx.cwd_path_join("consumer")).unwrap();
-    fs::write_str(
-        ctx.cwd_path_join("golem.yaml"),
-        formatdoc! {r#"
-            manifestVersion: {MANIFEST_VERSION}
-
-            app: shell-literal-guest-bridge-order
-
-            environments:
-              local:
-                server: local
-
-            components:
-              app:producer:
-                componentWasm: producer-final.wasm
-
-              app:consumer:
-                templates: rust
-                dir: consumer
-                dependencies:
-                  agents:
-                    - app:producer/BarAgent
-                buildMergeMode: replace
-                componentWasm: consumer-final.wasm
-                build:
-                  - command: sh -c 'test -f ../golem-temp/bridge-sdk/rust/internal/bar-agent-guest-client/Cargo.toml'
-                  - command: cp -p {producer_wasm} consumer-final.wasm
-
-            bridge:
-              rust:
-                internal:
-                  agents: BarAgent
-                  outputDir: bridge/rust-guest
-        "#, MANIFEST_VERSION = versions::sdk::MANIFEST},
-    )
-    .unwrap();
-
-    let outputs = ctx
-        .cli([cmd::BUILD, flag::STEP, "build", flag::STEP, "gen-bridge"])
-        .await;
-    assert!(outputs.success_or_dump());
-    assert!(
-        ctx.cwd_path_join("bridge/rust-guest/bar-agent-guest-client/Cargo.toml")
-            .exists()
-    );
-}
-
-#[test]
 async fn dependency_guest_bridge_build_targets_do_not_make_component_require_guest_bridge(
     _tracing: &Tracing,
 ) {
@@ -5949,198 +5586,14 @@ async fn rust_cargo_path_guest_bridge_dependency_waits_for_guest_bridge_sdks(_tr
         .cli([cmd::BUILD, flag::STEP, "build", flag::STEP, "gen-bridge"])
         .await;
     assert!(outputs.success_or_dump());
-}
-
-#[test]
-async fn rust_manifest_path_cargo_guest_bridge_dependency_waits_for_guest_bridge_sdks(
-    _tracing: &Tracing,
-) {
-    let ctx = TestContext::new();
-    seed_empty_component(&ctx, "app:consumer", "consumer/consumer-final.wasm");
-    let producer_wasm = placeholder_component_wasm(&ctx);
-    let producer_wasm = producer_wasm.to_str().unwrap();
-    let producer_final_wasm = ctx.cwd_path_join("producer-final.wasm");
-
-    copy_placeholder_wasm(producer_wasm, &producer_final_wasm);
-
-    let extracted_component_metadata_dir =
-        ctx.cwd_path_join("golem-temp/extracted-component-metadata");
-    fs::create_dir_all(&extracted_component_metadata_dir).unwrap();
-    seed_extracted_metadata(
-        &ctx,
-        "app:producer",
-        &producer_final_wasm,
-        &fs::read_to_string(
-            crate::crate_path()
-                .join("test-data/goldenfiles/extracted-agent-types/code_first_snippets_ts.json"),
-        )
-        .unwrap(),
+    assert!(
+        ctx.cwd_path_join("golem-temp/bridge-sdk/rust/internal/bar-agent-guest-client/Cargo.toml")
+            .exists()
     );
-    seed_extraction_marker(&ctx, "app:producer");
-
-    fs::create_dir_all(ctx.cwd_path_join("consumer/src")).unwrap();
-    fs::create_dir_all(ctx.cwd_path_join("src")).unwrap();
-    fs::write_str(
-        ctx.cwd_path_join("Cargo.toml"),
-        indoc! {r#"
-            [package]
-            name = "consumer"
-            version = "0.1.0"
-            edition = "2021"
-
-            [dependencies]
-            bar-agent-guest-client = { path = "golem-temp/bridge-sdk/rust/internal/bar-agent-guest-client" }
-        "#},
-    )
-    .unwrap();
-    fs::write_str(ctx.cwd_path_join("src/lib.rs"), "").unwrap();
-    fs::write_str(
-        ctx.cwd_path_join("consumer/Cargo.toml"),
-        indoc! {r#"
-            [package]
-            name = "consumer-component"
-            version = "0.1.0"
-            edition = "2021"
-        "#},
-    )
-    .unwrap();
-    fs::write_str(ctx.cwd_path_join("consumer/src/lib.rs"), "").unwrap();
-
-    fs::write_str(
-        ctx.cwd_path_join("golem.yaml"),
-        formatdoc! {r#"
-            manifestVersion: {MANIFEST_VERSION}
-
-            app: rust-manifest-path-guest-bridge-dependency
-
-            environments:
-              local:
-                server: local
-
-            components:
-              app:producer:
-                componentWasm: producer-final.wasm
-
-              app:consumer:
-                templates: rust
-                dir: consumer
-                dependencies:
-                  agents:
-                    - app:producer/BarAgent
-                buildMergeMode: replace
-                componentWasm: consumer-final.wasm
-                build:
-                  - command: cargo metadata --manifest-path ../Cargo.toml --format-version=1
-                    sources:
-                      - ../Cargo.toml
-                      - src
-                    targets:
-                      - consumer-final.wasm
-                  - command: cp -p {producer_wasm} consumer-final.wasm
-
-            bridge:
-              rust:
-                internal:
-                  agents: BarAgent
-                  outputDir: bridge
-        "#, MANIFEST_VERSION = versions::sdk::MANIFEST},
-    )
-    .unwrap();
-
-    let outputs = ctx
-        .cli([cmd::BUILD, flag::STEP, "build", flag::STEP, "gen-bridge"])
-        .await;
-    assert!(outputs.success_or_dump());
-}
-
-#[test]
-async fn rust_target_specific_cargo_path_guest_bridge_dependency_waits_for_guest_bridge_sdks(
-    _tracing: &Tracing,
-) {
-    let ctx = TestContext::new();
-    seed_empty_component(&ctx, "app:consumer", "consumer/consumer-final.wasm");
-    let producer_wasm = placeholder_component_wasm(&ctx);
-    let producer_wasm = producer_wasm.to_str().unwrap();
-    let producer_final_wasm = ctx.cwd_path_join("producer-final.wasm");
-
-    copy_placeholder_wasm(producer_wasm, &producer_final_wasm);
-
-    let extracted_component_metadata_dir =
-        ctx.cwd_path_join("golem-temp/extracted-component-metadata");
-    fs::create_dir_all(&extracted_component_metadata_dir).unwrap();
-    seed_extracted_metadata(
-        &ctx,
-        "app:producer",
-        &producer_final_wasm,
-        &fs::read_to_string(
-            crate::crate_path()
-                .join("test-data/goldenfiles/extracted-agent-types/code_first_snippets_ts.json"),
-        )
-        .unwrap(),
+    assert!(
+        ctx.cwd_path_join("bridge/bar-agent-guest-client/Cargo.toml")
+            .exists()
     );
-    seed_extraction_marker(&ctx, "app:producer");
-
-    fs::create_dir_all(ctx.cwd_path_join("consumer/src")).unwrap();
-    fs::write_str(
-        ctx.cwd_path_join("consumer/Cargo.toml"),
-        indoc! {r#"
-            [package]
-            name = "consumer"
-            version = "0.1.0"
-            edition = "2021"
-
-            [target.wasm32-wasip2.dependencies]
-            bar-agent-guest-client = { path = "../golem-temp/bridge-sdk/rust/internal/bar-agent-guest-client" }
-        "#},
-    )
-    .unwrap();
-    fs::write_str(ctx.cwd_path_join("consumer/src/lib.rs"), "").unwrap();
-
-    fs::write_str(
-        ctx.cwd_path_join("golem.yaml"),
-        formatdoc! {r#"
-            manifestVersion: {MANIFEST_VERSION}
-
-            app: rust-target-specific-cargo-path-guest-bridge-dependency
-
-            environments:
-              local:
-                server: local
-
-            components:
-              app:producer:
-                componentWasm: producer-final.wasm
-
-              app:consumer:
-                templates: rust
-                dir: consumer
-                dependencies:
-                  agents:
-                    - app:producer/BarAgent
-                buildMergeMode: replace
-                componentWasm: consumer-final.wasm
-                build:
-                  - command: cargo metadata --format-version=1
-                    sources:
-                      - Cargo.toml
-                      - src
-                    targets:
-                      - consumer-final.wasm
-                  - command: cp -p {producer_wasm} consumer-final.wasm
-
-            bridge:
-              rust:
-                internal:
-                  agents: BarAgent
-                  outputDir: bridge
-        "#, MANIFEST_VERSION = versions::sdk::MANIFEST},
-    )
-    .unwrap();
-
-    let outputs = ctx
-        .cli([cmd::BUILD, flag::STEP, "build", flag::STEP, "gen-bridge"])
-        .await;
-    assert!(outputs.success_or_dump());
 }
 
 #[test]
@@ -6235,304 +5688,6 @@ async fn rust_workspace_cargo_path_guest_bridge_dependency_waits_for_guest_bridg
                 internal:
                   agents: BarAgent
                   outputDir: bridge
-        "#, MANIFEST_VERSION = versions::sdk::MANIFEST},
-    )
-    .unwrap();
-
-    let outputs = ctx
-        .cli([cmd::BUILD, flag::STEP, "build", flag::STEP, "gen-bridge"])
-        .await;
-    assert!(outputs.success_or_dump());
-}
-
-#[test]
-async fn rust_workspace_multiline_guest_bridge_dependency_waits_for_guest_bridge_sdks(
-    _tracing: &Tracing,
-) {
-    let ctx = TestContext::new();
-    seed_empty_component(&ctx, "app:consumer", "consumer/consumer-final.wasm");
-    let producer_wasm = placeholder_component_wasm(&ctx);
-    let producer_wasm = producer_wasm.to_str().unwrap();
-    let producer_final_wasm = ctx.cwd_path_join("producer-final.wasm");
-
-    copy_placeholder_wasm(producer_wasm, &producer_final_wasm);
-
-    let extracted_component_metadata_dir =
-        ctx.cwd_path_join("golem-temp/extracted-component-metadata");
-    fs::create_dir_all(&extracted_component_metadata_dir).unwrap();
-    seed_extracted_metadata(
-        &ctx,
-        "app:producer",
-        &producer_final_wasm,
-        &fs::read_to_string(
-            crate::crate_path()
-                .join("test-data/goldenfiles/extracted-agent-types/code_first_snippets_ts.json"),
-        )
-        .unwrap(),
-    );
-    seed_extraction_marker(&ctx, "app:producer");
-
-    fs::write_str(
-        ctx.cwd_path_join("Cargo.toml"),
-        indoc! {r#"
-            [workspace]
-            members = ["consumer"]
-            resolver = "2"
-
-            [workspace.dependencies]
-            bar = {
-                package = "bar-agent-guest-client",
-                path = "golem-temp/bridge-sdk/rust/internal/bar-agent-guest-client",
-            }
-        "#},
-    )
-    .unwrap();
-    fs::create_dir_all(ctx.cwd_path_join("consumer/src")).unwrap();
-    fs::write_str(
-        ctx.cwd_path_join("consumer/Cargo.toml"),
-        indoc! {r#"
-            [package]
-            name = "consumer"
-            version = "0.1.0"
-            edition = "2021"
-
-            [dependencies]
-            bar = { workspace = true }
-        "#},
-    )
-    .unwrap();
-    fs::write_str(ctx.cwd_path_join("consumer/src/lib.rs"), "").unwrap();
-
-    fs::write_str(
-        ctx.cwd_path_join("golem.yaml"),
-        formatdoc! {r#"
-            manifestVersion: {MANIFEST_VERSION}
-
-            app: rust-workspace-multiline-guest-bridge-dependency
-
-            environments:
-              local:
-                server: local
-
-            components:
-              app:producer:
-                componentWasm: producer-final.wasm
-
-              app:consumer:
-                templates: rust
-                dir: consumer
-                dependencies:
-                  agents:
-                    - app:producer/BarAgent
-                buildMergeMode: replace
-                componentWasm: consumer-final.wasm
-                build:
-                  - command: cargo metadata --format-version=1
-                    sources:
-                      - Cargo.toml
-                      - src
-                    targets:
-                      - consumer-final.wasm
-                  - command: cp -p {producer_wasm} consumer-final.wasm
-
-            bridge:
-              rust:
-                internal:
-                  agents: BarAgent
-                  outputDir: bridge
-        "#, MANIFEST_VERSION = versions::sdk::MANIFEST},
-    )
-    .unwrap();
-
-    let outputs = ctx
-        .cli([cmd::BUILD, flag::STEP, "build", flag::STEP, "gen-bridge"])
-        .await;
-    assert!(outputs.success_or_dump());
-}
-
-#[test]
-async fn rust_workspace_multiline_dependency_use_waits_for_guest_bridge_sdks(_tracing: &Tracing) {
-    let ctx = TestContext::new();
-    seed_empty_component(&ctx, "app:consumer", "consumer/consumer-final.wasm");
-    let producer_wasm = placeholder_component_wasm(&ctx);
-    let producer_wasm = producer_wasm.to_str().unwrap();
-    let producer_final_wasm = ctx.cwd_path_join("producer-final.wasm");
-
-    copy_placeholder_wasm(producer_wasm, &producer_final_wasm);
-
-    let extracted_component_metadata_dir =
-        ctx.cwd_path_join("golem-temp/extracted-component-metadata");
-    fs::create_dir_all(&extracted_component_metadata_dir).unwrap();
-    seed_extracted_metadata(
-        &ctx,
-        "app:producer",
-        &producer_final_wasm,
-        &fs::read_to_string(
-            crate::crate_path()
-                .join("test-data/goldenfiles/extracted-agent-types/code_first_snippets_ts.json"),
-        )
-        .unwrap(),
-    );
-    seed_extraction_marker(&ctx, "app:producer");
-
-    fs::write_str(
-        ctx.cwd_path_join("Cargo.toml"),
-        indoc! {r#"
-            [workspace]
-            members = ["consumer"]
-            resolver = "2"
-
-            [workspace.dependencies]
-            bar = { package = "bar-agent-guest-client", path = "golem-temp/bridge-sdk/rust/internal/bar-agent-guest-client" }
-        "#},
-    )
-    .unwrap();
-    fs::create_dir_all(ctx.cwd_path_join("consumer/src")).unwrap();
-    fs::write_str(
-        ctx.cwd_path_join("consumer/Cargo.toml"),
-        indoc! {r#"
-            [package]
-            name = "consumer"
-            version = "0.1.0"
-            edition = "2021"
-
-            [dependencies]
-            bar = {
-                workspace = true,
-            }
-        "#},
-    )
-    .unwrap();
-    fs::write_str(ctx.cwd_path_join("consumer/src/lib.rs"), "").unwrap();
-
-    fs::write_str(
-        ctx.cwd_path_join("golem.yaml"),
-        formatdoc! {r#"
-            manifestVersion: {MANIFEST_VERSION}
-
-            app: rust-workspace-multiline-dependency-use
-
-            environments:
-              local:
-                server: local
-
-            components:
-              app:producer:
-                componentWasm: producer-final.wasm
-
-              app:consumer:
-                templates: rust
-                dir: consumer
-                dependencies:
-                  agents:
-                    - app:producer/BarAgent
-                buildMergeMode: replace
-                componentWasm: consumer-final.wasm
-                build:
-                  - command: cargo metadata --format-version=1
-                    sources:
-                      - Cargo.toml
-                      - src
-                    targets:
-                      - consumer-final.wasm
-                  - command: cp -p {producer_wasm} consumer-final.wasm
-
-            bridge:
-              rust:
-                internal:
-                  agents: BarAgent
-                  outputDir: bridge
-        "#, MANIFEST_VERSION = versions::sdk::MANIFEST},
-    )
-    .unwrap();
-
-    let outputs = ctx
-        .cli([cmd::BUILD, flag::STEP, "build", flag::STEP, "gen-bridge"])
-        .await;
-    assert!(outputs.success_or_dump());
-}
-
-#[test]
-async fn rust_workspace_dependency_name_prefix_does_not_make_guest_bridge_consumer(
-    _tracing: &Tracing,
-) {
-    let ctx = TestContext::new();
-    let producer_wasm = placeholder_component_wasm(&ctx);
-    let producer_wasm = producer_wasm.to_str().unwrap();
-    let producer_final_wasm = ctx.cwd_path_join("producer/producer-final.wasm");
-
-    let extracted_component_metadata_dir =
-        ctx.cwd_path_join("golem-temp/extracted-component-metadata");
-    fs::create_dir_all(&extracted_component_metadata_dir).unwrap();
-    let producer_final_wasm_hash =
-        extracted_component_metadata_path_hash(&ctx, "app:producer", &producer_final_wasm);
-    seed_extracted_metadata(
-        &ctx,
-        "app:producer",
-        &producer_final_wasm,
-        &fs::read_to_string(
-            crate::crate_path()
-                .join("test-data/goldenfiles/extracted-agent-types/code_first_snippets_ts.json"),
-        )
-        .unwrap(),
-    );
-    seed_extraction_marker(&ctx, "app:producer");
-
-    fs::write_str(
-        ctx.cwd_path_join("Cargo.toml"),
-        indoc! {r#"
-            [workspace]
-            members = ["producer"]
-            resolver = "2"
-
-            [workspace.dependencies]
-            bar = { package = "bar-agent-guest-client", path = "golem-temp/bridge-sdk/rust/internal/bar-agent-guest-client" }
-            barista = "0.0.1"
-        "#},
-    )
-    .unwrap();
-    fs::create_dir_all(ctx.cwd_path_join("producer/src")).unwrap();
-    fs::write_str(
-        ctx.cwd_path_join("producer/Cargo.toml"),
-        indoc! {r#"
-            [package]
-            name = "producer"
-            version = "0.1.0"
-            edition = "2021"
-
-            [dependencies]
-            barista = { workspace = true }
-        "#},
-    )
-    .unwrap();
-    fs::write_str(ctx.cwd_path_join("producer/src/lib.rs"), "").unwrap();
-
-    fs::write_str(
-        ctx.cwd_path_join("golem.yaml"),
-        formatdoc! {r#"
-            manifestVersion: {MANIFEST_VERSION}
-
-            app: rust-workspace-dependency-prefix
-
-            environments:
-              local:
-                server: local
-
-            components:
-              app:producer:
-                dir: producer
-                templates: rust
-                buildMergeMode: replace
-                componentWasm: producer-final.wasm
-                build:
-                  - command: cp -p {producer_wasm} producer-final.wasm
-                  - command: touch ../golem-temp/extracted-component-metadata/app:producer-{producer_final_wasm_hash}.json
-
-            bridge:
-              rust:
-                internal:
-                  agents: BarAgent
-                  outputDir: bridge/rust-guest
         "#, MANIFEST_VERSION = versions::sdk::MANIFEST},
     )
     .unwrap();
@@ -6968,239 +6123,210 @@ async fn rust_build_that_does_not_use_guest_bridge_can_generate_own_guest_bridge
 }
 
 #[test]
-async fn rust_dev_dependency_on_guest_bridge_does_not_make_build_a_guest_bridge_consumer(
+async fn guest_bridge_output_dir_overlapping_other_bridge_output_dir_is_rejected_before_generation(
     _tracing: &Tracing,
 ) {
-    let ctx = TestContext::new();
-    let producer_wasm = placeholder_component_wasm(&ctx);
-    let producer_wasm = producer_wasm.to_str().unwrap();
-    let producer_final_wasm = ctx.cwd_path_join("producer-final.wasm");
-
-    let extracted_component_metadata_dir =
-        ctx.cwd_path_join("golem-temp/extracted-component-metadata");
-    fs::create_dir_all(&extracted_component_metadata_dir).unwrap();
-    seed_extracted_metadata(
-        &ctx,
-        "app:producer",
-        &producer_final_wasm,
-        &fs::read_to_string(
-            crate::crate_path()
-                .join("test-data/goldenfiles/extracted-agent-types/code_first_snippets_ts.json"),
-        )
-        .unwrap(),
-    );
-    seed_extraction_marker(&ctx, "app:producer");
-
-    fs::write_str(
-        ctx.cwd_path_join("Cargo.toml"),
-        indoc! {r#"
-            [package]
-            name = "producer"
-            version = "0.1.0"
-            edition = "2021"
-
-            [dev-dependencies]
-            bar-agent-guest-client = { path = "golem-temp/bridge-sdk/rust/internal/bar-agent-guest-client" }
-        "#},
-    )
-    .unwrap();
-
-    fs::write_str(
-        ctx.cwd_path_join("golem.yaml"),
-        formatdoc! {r#"
-            manifestVersion: {MANIFEST_VERSION}
-
-            app: rust-dev-dependency-is-not-build-input
-
-            environments:
-              local:
-                server: local
-
-            components:
-              app:producer:
-                templates: rust
-                buildMergeMode: replace
-                componentWasm: producer-final.wasm
-                build:
-                  - command: cp -p {producer_wasm} producer-final.wasm
-                  - command: touch -t 200001010000 producer-final.wasm
-
-            bridge:
-              rust:
-                internal:
-                  agents: BarAgent
-                  outputDir: bridge
-        "#, MANIFEST_VERSION = versions::sdk::MANIFEST},
-    )
-    .unwrap();
-
-    let outputs = ctx
-        .cli([cmd::BUILD, flag::STEP, "build", flag::STEP, "gen-bridge"])
-        .await;
-    assert!(outputs.success_or_dump());
-}
-
-#[test]
-async fn guest_and_external_bridge_output_dir_overlap_is_rejected(_tracing: &Tracing) {
-    let ctx = TestContext::new();
-    let producer_wasm = placeholder_component_wasm(&ctx);
-    let producer_wasm = producer_wasm.to_str().unwrap();
-    let producer_final_wasm = ctx.cwd_path_join("producer-final.wasm");
-
-    copy_placeholder_wasm(producer_wasm, &producer_final_wasm);
-
-    let extracted_component_metadata_dir =
-        ctx.cwd_path_join("golem-temp/extracted-component-metadata");
-    fs::create_dir_all(&extracted_component_metadata_dir).unwrap();
-    seed_extracted_metadata(
-        &ctx,
-        "app:producer",
-        &producer_final_wasm,
-        &fs::read_to_string(
-            crate::crate_path()
-                .join("test-data/goldenfiles/extracted-agent-types/code_first_snippets_ts.json"),
-        )
-        .unwrap(),
-    );
-    seed_extraction_marker(&ctx, "app:producer");
-
-    fs::write_str(
-        ctx.cwd_path_join("golem.yaml"),
-        formatdoc! {r#"
-            manifestVersion: {MANIFEST_VERSION}
-
-            app: overlapping-bridge-output-dirs
-
-            environments:
-              local:
-                server: local
-
-            components:
-              app:producer:
-                componentWasm: producer-final.wasm
-
-            bridge:
-              rust:
-                external:
-                  agents: BarAgent
-                  outputDir: bridge
-                internal:
-                  agents: BarAgent
-                  outputDir: bridge/bar-agent-client
-        "#, MANIFEST_VERSION = versions::sdk::MANIFEST},
-    )
-    .unwrap();
-
-    let outputs = ctx.cli([cmd::BUILD, flag::STEP, "gen-bridge"]).await;
-    assert!(!outputs.success_or_dump());
-    assert!(
-        !ctx.cwd_path_join("bridge/bar-agent-client/bar-agent-guest-client/Cargo.toml")
-            .exists()
-    );
-}
-
-#[test]
-async fn guest_bridge_output_dir_overlap_with_default_external_dir_is_rejected_before_generation(
-    _tracing: &Tracing,
-) {
-    let ctx = TestContext::new();
-    let producer_wasm = placeholder_component_wasm(&ctx);
-    let producer_wasm = producer_wasm.to_str().unwrap();
-    let producer_final_wasm = ctx.cwd_path_join("producer-final.wasm");
-    let consumer_final_wasm = ctx.cwd_path_join("consumer/consumer-final.wasm");
-
-    copy_placeholder_wasm(producer_wasm, &producer_final_wasm);
-
-    let extracted_component_metadata_dir =
-        ctx.cwd_path_join("golem-temp/extracted-component-metadata");
-    fs::create_dir_all(&extracted_component_metadata_dir).unwrap();
-    let extracted_agent_types = fs::read_to_string(
-        crate::crate_path()
-            .join("test-data/goldenfiles/extracted-agent-types/code_first_snippets_ts.json"),
-    )
-    .unwrap();
-    let producer_agent_types = serde_json::to_string(
-        &serde_json::from_str::<Vec<JsonValue>>(&extracted_agent_types)
-            .unwrap()
-            .into_iter()
-            .filter(|agent_type| agent_type["type_name"] == "BarAgent")
-            .collect::<Vec<_>>(),
-    )
-    .unwrap();
-    seed_extracted_metadata(
-        &ctx,
-        "app:producer",
-        &producer_final_wasm,
-        &producer_agent_types,
-    );
-
-    let consumer_final_wasm_hash =
-        extracted_component_metadata_path_hash(&ctx, "app:consumer", &consumer_final_wasm);
-    let consumer_agent_types = serde_json::to_string(
-        &serde_json::from_str::<Vec<JsonValue>>(&extracted_agent_types)
-            .unwrap()
-            .into_iter()
-            .filter(|agent_type| agent_type["type_name"] == "FooAgent")
-            .collect::<Vec<_>>(),
-    )
-    .unwrap();
-    let consumer_extracted_component_metadata = format!(
-        "golem-temp/extracted-component-metadata/app:consumer-{consumer_final_wasm_hash}.json"
-    );
-    write_extracted_agent_types(
-        ctx.cwd_path_join(&consumer_extracted_component_metadata),
-        &consumer_agent_types,
-    )
-    .unwrap();
-    for component_name in ["app:producer", "app:consumer"] {
-        seed_extraction_marker(&ctx, component_name);
+    struct Case {
+        name: &'static str,
+        external: Option<(&'static str, Option<&'static str>)>,
+        repl: bool,
+        guest_output_dir: &'static str,
+        consumer_is_built: bool,
+        expected_error: &'static str,
     }
+    const EXTERNAL_BAR_AGENT_OVERLAP: &str =
+        "Bridge SDK target output directories overlap: Rust for BarAgent resolves to";
+    const EXTERNAL_FOO_AGENT_OVERLAP: &str =
+        "Bridge SDK target output directories overlap: Rust for FooAgent resolves to";
+    const REPL_OVERLAP: &str = "for BarAgent may overlap unresolved REPL bridge target at";
 
-    fs::create_dir_all(ctx.cwd_path_join("consumer")).unwrap();
-    fs::write_str(
-        ctx.cwd_path_join("golem.yaml"),
-        formatdoc! {r#"
-            manifestVersion: {MANIFEST_VERSION}
+    let cases = [
+        Case {
+            name: "external bridge output dir",
+            external: Some(("BarAgent", Some("bridge"))),
+            repl: false,
+            guest_output_dir: "bridge/bar-agent-client",
+            consumer_is_built: false,
+            expected_error: EXTERNAL_BAR_AGENT_OVERLAP,
+        },
+        Case {
+            name: "default external bridge output dir",
+            external: Some(("BarAgent", None)),
+            repl: false,
+            guest_output_dir: "golem-temp/bridge-sdk/rust/bar-agent-client",
+            consumer_is_built: false,
+            expected_error: EXTERNAL_BAR_AGENT_OVERLAP,
+        },
+        Case {
+            name: "REPL bridge output dir",
+            external: None,
+            repl: true,
+            guest_output_dir: "golem-temp/repl/rust/bridge-sdk/bar-agent-client",
+            consumer_is_built: false,
+            expected_error: REPL_OVERLAP,
+        },
+        Case {
+            name: "REPL bridge output dir of a different agent",
+            external: None,
+            repl: true,
+            guest_output_dir: "golem-temp/repl/rust/bridge-sdk/foo-agent-client",
+            consumer_is_built: false,
+            expected_error: REPL_OVERLAP,
+        },
+        Case {
+            name: "REPL bridge output dir of a different build-produced agent",
+            external: None,
+            repl: true,
+            guest_output_dir: "golem-temp/repl/rust/bridge-sdk/foo-agent-client",
+            consumer_is_built: true,
+            expected_error: REPL_OVERLAP,
+        },
+        Case {
+            name: "external bridge output dir of a Rust consumer",
+            external: Some((
+                "app:consumer",
+                Some("bridge/bar-agent-client/bar-agent-guest-client"),
+            )),
+            repl: false,
+            guest_output_dir: "bridge/bar-agent-client",
+            consumer_is_built: false,
+            expected_error: EXTERNAL_FOO_AGENT_OVERLAP,
+        },
+        Case {
+            name: "external bridge output dir of a build-produced Rust consumer",
+            external: Some((
+                "app:consumer",
+                Some("bridge/bar-agent-client/bar-agent-guest-client"),
+            )),
+            repl: false,
+            guest_output_dir: "bridge/bar-agent-client",
+            consumer_is_built: true,
+            expected_error: EXTERNAL_FOO_AGENT_OVERLAP,
+        },
+    ];
 
-            app: default-external-overlaps-guest-output-dir
+    for case in cases {
+        let ctx = TestContext::new();
+        let producer_wasm = placeholder_component_wasm(&ctx);
+        let producer_wasm = producer_wasm.to_str().unwrap();
+        let producer_final_wasm = ctx.cwd_path_join("producer-final.wasm");
+        let consumer_final_wasm = ctx.cwd_path_join("consumer-final.wasm");
 
-            environments:
-              local:
-                server: local
+        copy_placeholder_wasm(producer_wasm, &producer_final_wasm);
 
-            components:
-              app:producer:
-                componentWasm: producer-final.wasm
-
-              app:consumer:
-                dir: consumer
-                componentWasm: consumer-final.wasm
-                build:
-                  - command: test -f ../golem-temp/bridge-sdk/rust/bar-agent-client/bar-agent-guest-client/Cargo.toml
-                  - command: cp -p {producer_wasm} consumer-final.wasm
-                  - command: touch ../{consumer_extracted_component_metadata}
-
-            bridge:
-              rust:
-                external:
-                  agents: BarAgent
-                internal:
-                  agents: BarAgent
-                  outputDir: golem-temp/bridge-sdk/rust/bar-agent-client
-        "#, MANIFEST_VERSION = versions::sdk::MANIFEST},
-    )
-    .unwrap();
-
-    let outputs = ctx
-        .cli([cmd::BUILD, flag::STEP, "build", flag::STEP, "gen-bridge"])
-        .await;
-    assert!(!outputs.success_or_dump());
-    assert!(
-        !ctx.cwd_path_join(
-            "golem-temp/bridge-sdk/rust/bar-agent-client/bar-agent-guest-client/Cargo.toml"
+        let extracted_component_metadata_dir =
+            ctx.cwd_path_join("golem-temp/extracted-component-metadata");
+        fs::create_dir_all(&extracted_component_metadata_dir).unwrap();
+        let extracted_agent_types = fs::read_to_string(
+            crate::crate_path()
+                .join("test-data/goldenfiles/extracted-agent-types/code_first_snippets_ts.json"),
         )
-        .exists()
-    );
+        .unwrap();
+        let agent_types = |type_name: &str| {
+            serde_json::to_string(
+                &serde_json::from_str::<Vec<JsonValue>>(&extracted_agent_types)
+                    .unwrap()
+                    .into_iter()
+                    .filter(|agent_type| agent_type["type_name"] == type_name)
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap()
+        };
+        seed_extracted_metadata(
+            &ctx,
+            "app:producer",
+            &producer_final_wasm,
+            &agent_types("BarAgent"),
+        );
+
+        let consumer_final_wasm_hash =
+            extracted_component_metadata_path_hash(&ctx, "app:consumer", &consumer_final_wasm);
+        let consumer_extracted_component_metadata = format!(
+            "golem-temp/extracted-component-metadata/app:consumer-{consumer_final_wasm_hash}.json"
+        );
+        let write_consumer_metadata = if case.consumer_is_built {
+            write_extracted_agent_types(
+                ctx.cwd_path_join("consumer-agent-types.json"),
+                agent_types("FooAgent"),
+            )
+            .unwrap();
+            format!("cp consumer-agent-types.json {consumer_extracted_component_metadata}")
+        } else {
+            copy_placeholder_wasm(producer_wasm, &consumer_final_wasm);
+            seed_extracted_metadata(
+                &ctx,
+                "app:consumer",
+                &consumer_final_wasm,
+                &agent_types("FooAgent"),
+            );
+            format!("touch {consumer_extracted_component_metadata}")
+        };
+        for component_name in ["app:producer", "app:consumer"] {
+            seed_extraction_marker(&ctx, component_name);
+        }
+
+        let guest_output_dir = case.guest_output_dir;
+        let external = case
+            .external
+            .map(|(agents, output_dir)| {
+                let output_dir = output_dir
+                    .map(|output_dir| format!("\n      outputDir: {output_dir}"))
+                    .unwrap_or_default();
+                format!("\n    external:\n      agents: {agents}{output_dir}")
+            })
+            .unwrap_or_default();
+        fs::write_str(
+            ctx.cwd_path_join("golem.yaml"),
+            formatdoc! {r#"
+                manifestVersion: {MANIFEST_VERSION}
+
+                app: overlapping-bridge-output-dirs
+
+                environments:
+                  local:
+                    server: local
+
+                components:
+                  app:producer:
+                    componentWasm: producer-final.wasm
+
+                  app:consumer:
+                    templates: rust
+                    buildMergeMode: replace
+                    componentWasm: consumer-final.wasm
+                    build:
+                      - command: cp -p {producer_wasm} consumer-final.wasm
+                      - command: {write_consumer_metadata}
+
+                bridge:
+                  rust:
+                    internal:
+                      agents: BarAgent
+                      outputDir: {guest_output_dir}{external}
+            "#, MANIFEST_VERSION = versions::sdk::MANIFEST},
+        )
+        .unwrap();
+
+        let mut args = vec![cmd::BUILD, flag::STEP, "build", flag::STEP, "gen-bridge"];
+        if case.repl {
+            args.extend(["--repl-bridge-sdk-target", "rust"]);
+        }
+        let outputs = ctx.cli(args).await;
+        assert!(!outputs.success_or_dump(), "{}", case.name);
+        assert!(
+            outputs.stdout_contains(case.expected_error),
+            "{}",
+            case.name
+        );
+        assert!(
+            !ctx.cwd_path_join(format!(
+                "{guest_output_dir}/bar-agent-guest-client/Cargo.toml"
+            ))
+            .exists(),
+            "{}",
+            case.name
+        );
+    }
 }
 
 #[test]
@@ -7441,150 +6567,175 @@ async fn component_matcher_same_output_dir_base_with_guest_consumer_generates_si
 }
 
 #[test]
-async fn post_build_guest_bridge_scan_rejects_duplicate_agent_output_dir(_tracing: &Tracing) {
-    let ctx = TestContext::new();
-    let producer_wasm = placeholder_component_wasm(&ctx);
-    let producer_wasm = producer_wasm.to_str().unwrap();
-    let producer_final_wasm = ctx.cwd_path_join("producer-final.wasm");
-    let consumer_final_wasm = ctx.cwd_path_join("consumer/consumer-final.wasm");
+async fn post_build_guest_bridge_scan_rejects_duplicate_agent(_tracing: &Tracing) {
+    for consumer_metadata_is_built in [false, true] {
+        let ctx = TestContext::new();
+        let producer_wasm = placeholder_component_wasm(&ctx);
+        let producer_wasm = producer_wasm.to_str().unwrap();
+        let producer_final_wasm = ctx.cwd_path_join("producer-final.wasm");
+        let consumer_final_wasm = ctx.cwd_path_join("consumer/consumer-final.wasm");
 
-    copy_placeholder_wasm(producer_wasm, &producer_final_wasm);
+        copy_placeholder_wasm(producer_wasm, &producer_final_wasm);
 
-    let extracted_component_metadata_dir =
-        ctx.cwd_path_join("golem-temp/extracted-component-metadata");
-    fs::create_dir_all(&extracted_component_metadata_dir).unwrap();
-    let extracted_agent_types = fs::read_to_string(
-        crate::crate_path()
-            .join("test-data/goldenfiles/extracted-agent-types/code_first_snippets_ts.json"),
-    )
-    .unwrap();
-    let bar_agent_types = serde_json::to_string(
-        &serde_json::from_str::<Vec<JsonValue>>(&extracted_agent_types)
-            .unwrap()
-            .into_iter()
-            .filter(|agent_type| agent_type["type_name"] == "BarAgent")
-            .collect::<Vec<_>>(),
-    )
-    .unwrap();
-    seed_extracted_metadata(&ctx, "app:producer", &producer_final_wasm, &bar_agent_types);
+        let extracted_component_metadata_dir =
+            ctx.cwd_path_join("golem-temp/extracted-component-metadata");
+        fs::create_dir_all(&extracted_component_metadata_dir).unwrap();
+        let extracted_agent_types = fs::read_to_string(
+            crate::crate_path()
+                .join("test-data/goldenfiles/extracted-agent-types/code_first_snippets_ts.json"),
+        )
+        .unwrap();
+        let bar_agent_types = serde_json::to_string(
+            &serde_json::from_str::<Vec<JsonValue>>(&extracted_agent_types)
+                .unwrap()
+                .into_iter()
+                .filter(|agent_type| agent_type["type_name"] == "BarAgent")
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        seed_extracted_metadata(&ctx, "app:producer", &producer_final_wasm, &bar_agent_types);
 
-    let consumer_final_wasm_hash =
-        extracted_component_metadata_path_hash(&ctx, "app:consumer", &consumer_final_wasm);
-    let consumer_extracted_component_metadata = format!(
-        "golem-temp/extracted-component-metadata/app:consumer-{consumer_final_wasm_hash}.json"
-    );
-    write_extracted_agent_types(
-        ctx.cwd_path_join(&consumer_extracted_component_metadata),
-        &bar_agent_types,
-    )
-    .unwrap();
-    for component_name in ["app:producer", "app:consumer"] {
-        seed_extraction_marker(&ctx, component_name);
+        let consumer_final_wasm_hash =
+            extracted_component_metadata_path_hash(&ctx, "app:consumer", &consumer_final_wasm);
+        let consumer_extracted_component_metadata = format!(
+            "golem-temp/extracted-component-metadata/app:consumer-{consumer_final_wasm_hash}.json"
+        );
+        let write_consumer_metadata = if consumer_metadata_is_built {
+            write_extracted_agent_types(
+                ctx.cwd_path_join("consumer-agent-types.json"),
+                &bar_agent_types,
+            )
+            .unwrap();
+            format!("cp ../consumer-agent-types.json ../{consumer_extracted_component_metadata}")
+        } else {
+            write_extracted_agent_types(
+                ctx.cwd_path_join(&consumer_extracted_component_metadata),
+                &bar_agent_types,
+            )
+            .unwrap();
+            format!("touch ../{consumer_extracted_component_metadata}")
+        };
+        for component_name in ["app:producer", "app:consumer"] {
+            seed_extraction_marker(&ctx, component_name);
+        }
+
+        fs::create_dir_all(ctx.cwd_path_join("consumer")).unwrap();
+        fs::write_str(
+            ctx.cwd_path_join("golem.yaml"),
+            formatdoc! {r#"
+                manifestVersion: {MANIFEST_VERSION}
+
+                app: duplicate-post-build-guest-agent
+                environments:
+                  local:
+                    server: local
+
+                components:
+                  app:producer:
+                    componentWasm: producer-final.wasm
+
+                  app:consumer:
+                    templates: rust
+                    dir: consumer
+                    dependencies:
+                      agents:
+                        - app:producer/BarAgent
+                    buildMergeMode: replace
+                    componentWasm: consumer-final.wasm
+                    build:
+                      - command: test -f ../golem-temp/bridge-sdk/rust/internal/bar-agent-guest-client/Cargo.toml
+                      - command: cp -p {producer_wasm} consumer-final.wasm
+                      - command: {write_consumer_metadata}
+            "#, MANIFEST_VERSION = versions::sdk::MANIFEST},
+        )
+        .unwrap();
+
+        let outputs = ctx
+            .cli([cmd::BUILD, flag::STEP, "build", flag::STEP, "gen-bridge"])
+            .await;
+        assert!(!outputs.success_or_dump());
+        assert!(
+            outputs.stdout_contains(
+                "BarAgent is defined by multiple components: app:consumer, app:producer"
+            ),
+            "consumer metadata is built: {consumer_metadata_is_built}"
+        );
+        assert!(
+            ctx.cwd_path_join(
+                "golem-temp/bridge-sdk/rust/internal/bar-agent-guest-client/Cargo.toml"
+            )
+            .exists()
+        );
     }
-
-    fs::create_dir_all(ctx.cwd_path_join("consumer")).unwrap();
-    fs::write_str(
-        ctx.cwd_path_join("golem.yaml"),
-        formatdoc! {r#"
-            manifestVersion: {MANIFEST_VERSION}
-
-            app: duplicate-post-build-guest-agent
-            environments:
-              local:
-                server: local
-
-            components:
-              app:producer:
-                componentWasm: producer-final.wasm
-
-              app:consumer:
-                dir: consumer
-                componentWasm: consumer-final.wasm
-                build:
-                  - command: test -f ../bridge/bar-agent-guest-client/Cargo.toml
-                  - command: cp -p {producer_wasm} consumer-final.wasm
-                  - command: touch ../{consumer_extracted_component_metadata}
-
-            bridge:
-              rust:
-                internal:
-                  agents: BarAgent
-                  outputDir: bridge
-        "#, MANIFEST_VERSION = versions::sdk::MANIFEST},
-    )
-    .unwrap();
-
-    let outputs = ctx
-        .cli([cmd::BUILD, flag::STEP, "build", flag::STEP, "gen-bridge"])
-        .await;
-    assert!(!outputs.success_or_dump());
 }
 
 #[test]
-async fn post_build_guest_bridge_scan_rejects_newly_built_duplicate_agent_output_dir(
-    _tracing: &Tracing,
-) {
-    let ctx = TestContext::new();
-    let producer_wasm = placeholder_component_wasm(&ctx);
-    let producer_wasm = producer_wasm.to_str().unwrap();
-    let producer_final_wasm = ctx.cwd_path_join("producer-final.wasm");
+async fn agent_name_bridge_matcher_rejects_agent_defined_by_two_components(_tracing: &Tracing) {
+    for bridge_mode in ["external", "internal"] {
+        let ctx = TestContext::new();
+        let placeholder_wasm = placeholder_component_wasm(&ctx);
+        let extracted_agent_types = fs::read_to_string(
+            crate::crate_path()
+                .join("test-data/goldenfiles/extracted-agent-types/code_first_snippets_ts.json"),
+        )
+        .unwrap();
+        let bar_agent_types = serde_json::to_string(
+            &serde_json::from_str::<Vec<JsonValue>>(&extracted_agent_types)
+                .unwrap()
+                .into_iter()
+                .filter(|agent_type| agent_type["type_name"] == "BarAgent")
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        fs::create_dir_all(ctx.cwd_path_join("golem-temp/extracted-component-metadata")).unwrap();
+        for component in ["consumer", "producer"] {
+            let component_name = format!("app:{component}");
+            let final_wasm = ctx.cwd_path_join(format!("{component}-final.wasm"));
+            copy_placeholder_wasm(&placeholder_wasm, &final_wasm);
+            seed_extracted_metadata(&ctx, &component_name, &final_wasm, &bar_agent_types);
+            seed_extraction_marker(&ctx, &component_name);
+        }
 
-    copy_placeholder_wasm(producer_wasm, &producer_final_wasm);
+        fs::write_str(
+            ctx.cwd_path_join("golem.yaml"),
+            formatdoc! {r#"
+                manifestVersion: {MANIFEST_VERSION}
 
-    let extracted_component_metadata_dir =
-        ctx.cwd_path_join("golem-temp/extracted-component-metadata");
-    fs::create_dir_all(&extracted_component_metadata_dir).unwrap();
-    let extracted_agent_types = fs::read_to_string(
-        crate::crate_path()
-            .join("test-data/goldenfiles/extracted-agent-types/code_first_snippets_ts.json"),
-    )
-    .unwrap();
-    let bar_agent_types = serde_json::to_string(
-        &serde_json::from_str::<Vec<JsonValue>>(&extracted_agent_types)
-            .unwrap()
-            .into_iter()
-            .filter(|agent_type| agent_type["type_name"] == "BarAgent")
-            .collect::<Vec<_>>(),
-    )
-    .unwrap();
-    seed_extracted_metadata(&ctx, "app:producer", &producer_final_wasm, &bar_agent_types);
-    seed_extraction_marker(&ctx, "app:producer");
+                app: duplicate-agent-name-matcher
 
-    fs::create_dir_all(ctx.cwd_path_join("consumer")).unwrap();
-    fs::write_str(
-        ctx.cwd_path_join("golem.yaml"),
-        formatdoc! {r#"
-            manifestVersion: {MANIFEST_VERSION}
+                environments:
+                  local:
+                    server: local
 
-            app: newly-built-duplicate-post-build-guest-agent
-            environments:
-              local:
-                server: local
+                components:
+                  app:consumer:
+                    componentWasm: consumer-final.wasm
 
-            components:
-              app:producer:
-                componentWasm: producer-final.wasm
+                  app:producer:
+                    componentWasm: producer-final.wasm
 
-              app:consumer:
-                dir: consumer
-                componentWasm: consumer-final.wasm
-                build:
-                  - command: test -f ../bridge/bar-agent-guest-client/Cargo.toml
-                  - command: cp -p {producer_wasm} consumer-final.wasm
+                bridge:
+                  rust:
+                    {bridge_mode}:
+                      agents: BarAgent
+                      outputDir: bridge
+            "#,
+                MANIFEST_VERSION = versions::sdk::MANIFEST,
+            },
+        )
+        .unwrap();
 
-            bridge:
-              rust:
-                internal:
-                  agents: BarAgent
-                  outputDir: bridge
-        "#, MANIFEST_VERSION = versions::sdk::MANIFEST},
-    )
-    .unwrap();
-
-    let outputs = ctx
-        .cli([cmd::BUILD, flag::STEP, "build", flag::STEP, "gen-bridge"])
-        .await;
-    assert!(!outputs.success_or_dump());
+        let outputs = ctx
+            .cli([cmd::BUILD, flag::STEP, "build", flag::STEP, "gen-bridge"])
+            .await;
+        assert!(!outputs.success_or_dump(), "bridge mode: {bridge_mode}");
+        assert!(
+            outputs.stdout_contains(
+                "BarAgent is defined by multiple components: app:consumer, app:producer"
+            ),
+            "bridge mode: {bridge_mode}"
+        );
+    }
 }
 
 #[test]
@@ -7735,6 +6886,9 @@ async fn external_bridge_missing_agent_matcher_is_rejected_with_guest_build_plan
         .cli([cmd::BUILD, flag::STEP, "build", flag::STEP, "gen-bridge"])
         .await;
     assert!(!outputs.success_or_dump());
+    assert!(outputs.stdout_contains(
+        "The following agent matchers were not found during Rust bridge SDK generation: MissingAgent"
+    ));
 }
 
 #[test]
@@ -7791,495 +6945,22 @@ async fn unselected_guest_component_matcher_does_not_create_selected_build_cycle
 }
 
 #[test]
-async fn guest_and_repl_bridge_output_dir_overlap_is_rejected_before_generation(
-    _tracing: &Tracing,
-) {
+async fn rust_guest_bridge_unknown_agent_matcher_is_rejected(_tracing: &Tracing) {
     let ctx = TestContext::new();
     let producer_wasm = placeholder_component_wasm(&ctx);
-    let producer_wasm = producer_wasm.to_str().unwrap();
     let producer_final_wasm = ctx.cwd_path_join("producer-final.wasm");
-
     copy_placeholder_wasm(producer_wasm, &producer_final_wasm);
-
-    let extracted_component_metadata_dir =
-        ctx.cwd_path_join("golem-temp/extracted-component-metadata");
-    fs::create_dir_all(&extracted_component_metadata_dir).unwrap();
-    let extracted_agent_types = fs::read_to_string(
-        crate::crate_path()
-            .join("test-data/goldenfiles/extracted-agent-types/code_first_snippets_ts.json"),
-    )
-    .unwrap();
-    let producer_agent_types = serde_json::to_string(
-        &serde_json::from_str::<Vec<JsonValue>>(&extracted_agent_types)
-            .unwrap()
-            .into_iter()
-            .filter(|agent_type| agent_type["type_name"] == "BarAgent")
-            .collect::<Vec<_>>(),
-    )
-    .unwrap();
     seed_extracted_metadata(
         &ctx,
         "app:producer",
         &producer_final_wasm,
-        &producer_agent_types,
+        &fs::read_to_string(
+            crate::crate_path()
+                .join("test-data/goldenfiles/extracted-agent-types/code_first_snippets_ts.json"),
+        )
+        .unwrap(),
     );
     seed_extraction_marker(&ctx, "app:producer");
-
-    fs::write_str(
-        ctx.cwd_path_join("golem.yaml"),
-        formatdoc! {r#"
-            manifestVersion: {MANIFEST_VERSION}
-
-            app: overlapping-repl-bridge-output-dirs
-
-            environments:
-              local:
-                server: local
-
-            components:
-              app:producer:
-                componentWasm: producer-final.wasm
-
-            bridge:
-              rust:
-                internal:
-                  agents: BarAgent
-                  outputDir: golem-temp/repl/rust/bridge-sdk/bar-agent-client
-        "#, MANIFEST_VERSION = versions::sdk::MANIFEST},
-    )
-    .unwrap();
-
-    let outputs = ctx
-        .cli([
-            cmd::BUILD,
-            flag::STEP,
-            "gen-bridge",
-            "--repl-bridge-sdk-target",
-            "rust",
-        ])
-        .await;
-    assert!(!outputs.success_or_dump());
-    assert!(
-        !ctx.cwd_path_join(
-            "golem-temp/repl/rust/bridge-sdk/bar-agent-client/bar-agent-guest-client/Cargo.toml"
-        )
-        .exists()
-    );
-}
-
-#[test]
-async fn guest_and_repl_bridge_output_dir_overlap_with_different_agent_is_rejected_before_generation(
-    _tracing: &Tracing,
-) {
-    let ctx = TestContext::new();
-    let producer_wasm = placeholder_component_wasm(&ctx);
-    let producer_wasm = producer_wasm.to_str().unwrap();
-    let producer_final_wasm = ctx.cwd_path_join("producer-final.wasm");
-    let repl_source_final_wasm = ctx.cwd_path_join("repl-source-final.wasm");
-
-    copy_placeholder_wasm(producer_wasm, &producer_final_wasm);
-    copy_placeholder_wasm(producer_wasm, &repl_source_final_wasm);
-
-    let extracted_component_metadata_dir =
-        ctx.cwd_path_join("golem-temp/extracted-component-metadata");
-    fs::create_dir_all(&extracted_component_metadata_dir).unwrap();
-    let extracted_agent_types = fs::read_to_string(
-        crate::crate_path()
-            .join("test-data/goldenfiles/extracted-agent-types/code_first_snippets_ts.json"),
-    )
-    .unwrap();
-    let producer_agent_types = serde_json::to_string(
-        &serde_json::from_str::<Vec<JsonValue>>(&extracted_agent_types)
-            .unwrap()
-            .into_iter()
-            .filter(|agent_type| agent_type["type_name"] == "BarAgent")
-            .collect::<Vec<_>>(),
-    )
-    .unwrap();
-    seed_extracted_metadata(
-        &ctx,
-        "app:producer",
-        &producer_final_wasm,
-        &producer_agent_types,
-    );
-    let repl_source_final_wasm_hash =
-        extracted_component_metadata_path_hash(&ctx, "app:repl-source", &repl_source_final_wasm);
-    let repl_source_agent_types = serde_json::to_string(
-        &serde_json::from_str::<Vec<JsonValue>>(&extracted_agent_types)
-            .unwrap()
-            .into_iter()
-            .filter(|agent_type| agent_type["type_name"] == "FooAgent")
-            .collect::<Vec<_>>(),
-    )
-    .unwrap();
-    write_extracted_agent_types(
-        extracted_component_metadata_dir.join(format!(
-            "app:repl-source-{repl_source_final_wasm_hash}.json"
-        )),
-        &repl_source_agent_types,
-    )
-    .unwrap();
-    for component_name in ["app:producer", "app:repl-source"] {
-        seed_extraction_marker(&ctx, component_name);
-    }
-
-    fs::write_str(
-        ctx.cwd_path_join("golem.yaml"),
-        formatdoc! {r#"
-            manifestVersion: {MANIFEST_VERSION}
-
-            app: overlapping-repl-bridge-output-dirs-different-agent
-
-            environments:
-              local:
-                server: local
-
-            components:
-              app:producer:
-                componentWasm: producer-final.wasm
-
-              app:repl-source:
-                componentWasm: repl-source-final.wasm
-
-            bridge:
-              rust:
-                internal:
-                  agents: BarAgent
-                  outputDir: golem-temp/repl/rust/bridge-sdk/foo-agent-client
-        "#, MANIFEST_VERSION = versions::sdk::MANIFEST},
-    )
-    .unwrap();
-
-    let outputs = ctx
-        .cli([
-            cmd::BUILD,
-            flag::STEP,
-            "gen-bridge",
-            "--repl-bridge-sdk-target",
-            "rust",
-        ])
-        .await;
-    assert!(!outputs.success_or_dump());
-    assert!(
-        !ctx.cwd_path_join(
-            "golem-temp/repl/rust/bridge-sdk/foo-agent-client/bar-agent-guest-client/Cargo.toml"
-        )
-        .exists()
-    );
-}
-
-#[test]
-async fn guest_and_build_produced_repl_bridge_output_dir_overlap_with_different_agent_is_rejected_before_generation(
-    _tracing: &Tracing,
-) {
-    let ctx = TestContext::new();
-    let producer_wasm = placeholder_component_wasm(&ctx);
-    let producer_wasm = producer_wasm.to_str().unwrap();
-    let producer_final_wasm = ctx.cwd_path_join("producer-final.wasm");
-    let consumer_final_wasm = ctx.cwd_path_join("consumer-final.wasm");
-
-    copy_placeholder_wasm(producer_wasm, &producer_final_wasm);
-
-    let extracted_component_metadata_dir =
-        ctx.cwd_path_join("golem-temp/extracted-component-metadata");
-    fs::create_dir_all(&extracted_component_metadata_dir).unwrap();
-    let extracted_agent_types = fs::read_to_string(
-        crate::crate_path()
-            .join("test-data/goldenfiles/extracted-agent-types/code_first_snippets_ts.json"),
-    )
-    .unwrap();
-    let producer_agent_types = serde_json::to_string(
-        &serde_json::from_str::<Vec<JsonValue>>(&extracted_agent_types)
-            .unwrap()
-            .into_iter()
-            .filter(|agent_type| agent_type["type_name"] == "BarAgent")
-            .collect::<Vec<_>>(),
-    )
-    .unwrap();
-    seed_extracted_metadata(
-        &ctx,
-        "app:producer",
-        &producer_final_wasm,
-        &producer_agent_types,
-    );
-    let consumer_final_wasm_hash =
-        extracted_component_metadata_path_hash(&ctx, "app:consumer", &consumer_final_wasm);
-    let consumer_agent_types = serde_json::to_string(
-        &serde_json::from_str::<Vec<JsonValue>>(&extracted_agent_types)
-            .unwrap()
-            .into_iter()
-            .filter(|agent_type| agent_type["type_name"] == "FooAgent")
-            .collect::<Vec<_>>(),
-    )
-    .unwrap();
-    let consumer_extracted_component_metadata = format!(
-        "golem-temp/extracted-component-metadata/app:consumer-{consumer_final_wasm_hash}.json"
-    );
-    write_extracted_agent_types(
-        ctx.cwd_path_join(&consumer_extracted_component_metadata),
-        &consumer_agent_types,
-    )
-    .unwrap();
-    for component_name in ["app:producer", "app:consumer"] {
-        seed_extraction_marker(&ctx, component_name);
-    }
-
-    fs::write_str(
-        ctx.cwd_path_join("golem.yaml"),
-        formatdoc! {r#"
-            manifestVersion: {MANIFEST_VERSION}
-
-            app: overlapping-build-produced-repl-bridge-output-dirs-different-agent
-
-            environments:
-              local:
-                server: local
-
-            components:
-              app:producer:
-                componentWasm: producer-final.wasm
-
-              app:consumer:
-                templates: rust
-                buildMergeMode: replace
-                componentWasm: consumer-final.wasm
-                build:
-                  - command: test -f golem-temp/repl/rust/bridge-sdk/foo-agent-client/bar-agent-guest-client/Cargo.toml
-                  - command: cp -p {producer_wasm} consumer-final.wasm
-                  - command: touch {consumer_extracted_component_metadata}
-
-            bridge:
-              rust:
-                internal:
-                  agents: BarAgent
-                  outputDir: golem-temp/repl/rust/bridge-sdk/foo-agent-client
-        "#, MANIFEST_VERSION = versions::sdk::MANIFEST},
-    )
-    .unwrap();
-
-    let outputs = ctx
-        .cli([
-            cmd::BUILD,
-            flag::STEP,
-            "build",
-            flag::STEP,
-            "gen-bridge",
-            "--repl-bridge-sdk-target",
-            "rust",
-        ])
-        .await;
-    assert!(!outputs.success_or_dump());
-    assert!(
-        !ctx.cwd_path_join(
-            "golem-temp/repl/rust/bridge-sdk/foo-agent-client/bar-agent-guest-client/Cargo.toml"
-        )
-        .exists()
-    );
-}
-
-#[test]
-async fn guest_and_rust_consumer_external_bridge_output_dir_overlap_is_rejected_before_generation(
-    _tracing: &Tracing,
-) {
-    let ctx = TestContext::new();
-    let producer_wasm = placeholder_component_wasm(&ctx);
-    let producer_wasm = producer_wasm.to_str().unwrap();
-    let producer_final_wasm = ctx.cwd_path_join("producer-final.wasm");
-    let consumer_final_wasm = ctx.cwd_path_join("consumer-final.wasm");
-
-    copy_placeholder_wasm(producer_wasm, &producer_final_wasm);
-    copy_placeholder_wasm(producer_wasm, &consumer_final_wasm);
-
-    let extracted_component_metadata_dir =
-        ctx.cwd_path_join("golem-temp/extracted-component-metadata");
-    fs::create_dir_all(&extracted_component_metadata_dir).unwrap();
-    let extracted_agent_types = fs::read_to_string(
-        crate::crate_path()
-            .join("test-data/goldenfiles/extracted-agent-types/code_first_snippets_ts.json"),
-    )
-    .unwrap();
-    let producer_agent_types = serde_json::to_string(
-        &serde_json::from_str::<Vec<JsonValue>>(&extracted_agent_types)
-            .unwrap()
-            .into_iter()
-            .filter(|agent_type| agent_type["type_name"] == "BarAgent")
-            .collect::<Vec<_>>(),
-    )
-    .unwrap();
-    seed_extracted_metadata(
-        &ctx,
-        "app:producer",
-        &producer_final_wasm,
-        &producer_agent_types,
-    );
-    let consumer_agent_types = serde_json::to_string(
-        &serde_json::from_str::<Vec<JsonValue>>(&extracted_agent_types)
-            .unwrap()
-            .into_iter()
-            .filter(|agent_type| agent_type["type_name"] == "FooAgent")
-            .collect::<Vec<_>>(),
-    )
-    .unwrap();
-    seed_extracted_metadata(
-        &ctx,
-        "app:consumer",
-        &consumer_final_wasm,
-        &consumer_agent_types,
-    );
-    seed_extraction_marker(&ctx, "app:producer");
-    seed_extraction_marker(&ctx, "app:consumer");
-
-    fs::write_str(
-        ctx.cwd_path_join("golem.yaml"),
-        formatdoc! {r#"
-            manifestVersion: {MANIFEST_VERSION}
-
-            app: overlapping-bridge-output-dirs-rust-consumer
-
-            environments:
-              local:
-                server: local
-
-            components:
-              app:producer:
-                componentWasm: producer-final.wasm
-
-              app:consumer:
-                templates: rust
-                buildMergeMode: replace
-                componentWasm: consumer-final.wasm
-                build:
-                  - command: test -f bridge/bar-agent-client/bar-agent-guest-client/Cargo.toml
-
-            bridge:
-              rust:
-                external:
-                  agents: app:consumer
-                  outputDir: bridge/bar-agent-client/bar-agent-guest-client
-                internal:
-                  agents: BarAgent
-                  outputDir: bridge/bar-agent-client
-        "#, MANIFEST_VERSION = versions::sdk::MANIFEST},
-    )
-    .unwrap();
-
-    let outputs = ctx
-        .cli([cmd::BUILD, flag::STEP, "build", flag::STEP, "gen-bridge"])
-        .await;
-    assert!(!outputs.success_or_dump());
-    assert!(
-        !ctx.cwd_path_join("bridge/bar-agent-client/bar-agent-guest-client/Cargo.toml")
-            .exists()
-    );
-}
-
-#[test]
-async fn guest_and_build_produced_external_bridge_output_dir_overlap_is_rejected_before_generation(
-    _tracing: &Tracing,
-) {
-    let ctx = TestContext::new();
-    let producer_wasm = placeholder_component_wasm(&ctx);
-    let producer_wasm = producer_wasm.to_str().unwrap();
-    let producer_final_wasm = ctx.cwd_path_join("producer-final.wasm");
-    let consumer_final_wasm = ctx.cwd_path_join("consumer-final.wasm");
-
-    copy_placeholder_wasm(producer_wasm, &producer_final_wasm);
-
-    let extracted_component_metadata_dir =
-        ctx.cwd_path_join("golem-temp/extracted-component-metadata");
-    fs::create_dir_all(&extracted_component_metadata_dir).unwrap();
-    let extracted_agent_types = fs::read_to_string(
-        crate::crate_path()
-            .join("test-data/goldenfiles/extracted-agent-types/code_first_snippets_ts.json"),
-    )
-    .unwrap();
-    let producer_agent_types = serde_json::to_string(
-        &serde_json::from_str::<Vec<JsonValue>>(&extracted_agent_types)
-            .unwrap()
-            .into_iter()
-            .filter(|agent_type| agent_type["type_name"] == "BarAgent")
-            .collect::<Vec<_>>(),
-    )
-    .unwrap();
-    seed_extracted_metadata(
-        &ctx,
-        "app:producer",
-        &producer_final_wasm,
-        &producer_agent_types,
-    );
-    let consumer_final_wasm_hash =
-        extracted_component_metadata_path_hash(&ctx, "app:consumer", &consumer_final_wasm);
-    let consumer_agent_types = serde_json::to_string(
-        &serde_json::from_str::<Vec<JsonValue>>(&extracted_agent_types)
-            .unwrap()
-            .into_iter()
-            .filter(|agent_type| agent_type["type_name"] == "FooAgent")
-            .collect::<Vec<_>>(),
-    )
-    .unwrap();
-    let consumer_extracted_component_metadata = format!(
-        "golem-temp/extracted-component-metadata/app:consumer-{consumer_final_wasm_hash}.json"
-    );
-    write_extracted_agent_types(
-        ctx.cwd_path_join(&consumer_extracted_component_metadata),
-        &consumer_agent_types,
-    )
-    .unwrap();
-    for component_name in ["app:producer", "app:consumer"] {
-        seed_extraction_marker(&ctx, component_name);
-    }
-
-    fs::write_str(
-        ctx.cwd_path_join("golem.yaml"),
-        formatdoc! {r#"
-            manifestVersion: {MANIFEST_VERSION}
-
-            app: overlapping-build-produced-bridge-output-dirs
-
-            environments:
-              local:
-                server: local
-
-            components:
-              app:producer:
-                componentWasm: producer-final.wasm
-
-              app:consumer:
-                templates: rust
-                buildMergeMode: replace
-                componentWasm: consumer-final.wasm
-                build:
-                  - command: test -f bridge/bar-agent-client/bar-agent-guest-client/Cargo.toml
-                  - command: cp -p {producer_wasm} consumer-final.wasm
-                  - command: touch {consumer_extracted_component_metadata}
-
-            bridge:
-              rust:
-                external:
-                  agents: app:consumer
-                  outputDir: bridge/bar-agent-client/bar-agent-guest-client
-                internal:
-                  agents: BarAgent
-                  outputDir: bridge/bar-agent-client
-        "#, MANIFEST_VERSION = versions::sdk::MANIFEST},
-    )
-    .unwrap();
-
-    let outputs = ctx
-        .cli([cmd::BUILD, flag::STEP, "build", flag::STEP, "gen-bridge"])
-        .await;
-    assert!(!outputs.success_or_dump());
-    assert!(
-        !ctx.cwd_path_join("bridge/bar-agent-client/bar-agent-guest-client/Cargo.toml")
-            .exists()
-    );
-}
-
-#[test]
-async fn rust_guest_bridge_matcher_without_non_rust_component_is_rejected(_tracing: &Tracing) {
-    let ctx = TestContext::new();
-    let producer_wasm = placeholder_component_wasm(&ctx);
-    copy_placeholder_wasm(producer_wasm, ctx.cwd_path_join("producer-final.wasm"));
 
     fs::write_str(
         ctx.cwd_path_join("golem.yaml"),
@@ -8310,45 +6991,9 @@ async fn rust_guest_bridge_matcher_without_non_rust_component_is_rejected(_traci
 
     let outputs = ctx.cli([cmd::BUILD, flag::STEP, "gen-bridge"]).await;
     assert!(!outputs.success_or_dump());
-}
-
-#[test]
-async fn rust_guest_bridge_component_matcher_without_non_rust_component_is_rejected(
-    _tracing: &Tracing,
-) {
-    let ctx = TestContext::new();
-    let producer_wasm = placeholder_component_wasm(&ctx);
-    copy_placeholder_wasm(producer_wasm, ctx.cwd_path_join("producer-final.wasm"));
-
-    fs::write_str(
-        ctx.cwd_path_join("golem.yaml"),
-        formatdoc! {r#"
-            manifestVersion: {MANIFEST_VERSION}
-
-            app: rust-guest-unmatched-component
-
-            environments:
-              local:
-                server: local
-
-            components:
-              app:producer:
-                templates: rust
-                buildMergeMode: replace
-                componentWasm: producer-final.wasm
-                build:
-                  - command: "true"
-
-            bridge:
-              rust:
-                internal:
-                  agents: app:producer
-        "#, MANIFEST_VERSION = versions::sdk::MANIFEST},
-    )
-    .unwrap();
-
-    let outputs = ctx.cli([cmd::BUILD, flag::STEP, "gen-bridge"]).await;
-    assert!(!outputs.success_or_dump());
+    assert!(outputs.stdout_contains(
+        "The following agent matchers were not found during Rust guest bridge SDK generation: MissingAgent"
+    ));
 }
 
 #[test]
@@ -9031,18 +7676,18 @@ async fn ts_repl_interactive(_tracing: &Tracing) {
             Available\s+agent\s+client\s+types:
             .*
             (
-                SampleAgent\.get\(
+                SampleAgent\.upsert\(
                     name:\s*string,\s*
                     region:\s*string,\s*
                     mode:\s*"fast"\s*\|\s*"safe",\s*
                     complex\?:\s*.*
                 \)
                 .*
-                CounterAgent\.get\(name:\s*string\)
+                CounterAgent\.upsert\(name:\s*string\)
             |
-                CounterAgent\.get\(name:\s*string\)
+                CounterAgent\.upsert\(name:\s*string\)
                 .*
-                SampleAgent\.get\(
+                SampleAgent\.upsert\(
                     name:\s*string,\s*
                     region:\s*string,\s*
                     mode:\s*"fast"\s*\|\s*"safe",\s*
@@ -9075,36 +7720,36 @@ async fn ts_repl_interactive(_tracing: &Tracing) {
             // Hints on "enter"
             {
                 session.send_line_wait_eval_expect_str("Counter", "CounterAgent")?;
-                session.send_line_wait_eval_expect_regex("CounterAgent.", "get .* getPhantom ")?;
+                session.send_line_wait_eval_expect_regex("CounterAgent.", "create .*getById .*upsert")?;
                 session.send_line_wait_eval_expect_regex(
-                    "CounterAgent.get",
-                    "\\(method\\) CounterAgent\\.get\\(name: string\\): Promise<.*CounterAgent>",
+                    "CounterAgent.upsert",
+                    "\\(method\\) CounterAgent\\.upsert\\(name: string\\): CounterAgent",
                 )?;
-                session.send_line_wait_eval_expect_str("CounterAgent.get(", "\"?\"")?;
+                session.send_line_wait_eval_expect_str("CounterAgent.upsert(", "\"?\"")?;
                 session.send_line_wait_eval_expect_regex(
-                    "CounterAgent.get(\"xyz\")",
+                    "CounterAgent.create(\"xyz\")",
                     "awaiting Promise<.*CounterAgent>",
                 )?;
 
                 session.send_line_wait_eval_expect_str(
-                    "(await CounterAgent.get(\"xyz\")).",
+                    "(await CounterAgent.create(\"xyz\")).",
                     "increment",
                 )?;
 
                 session.send_line_wait_eval_expect_str(
-                    "CounterAgent.get(\"xyz\").then(c => c.",
+                    "CounterAgent.create(\"xyz\").then(c => c.",
                     "increment",
                 )?;
 
                 session.send_line_wait_eval_expect_str("Sample", "SampleAgent")?;
 
                 session.send_line_wait_eval_expect_regex(
-                    "(await SampleAgent.get(\"xyz\", \"eu\", \"fast\", { a: 1, b: \"x\" })).",
+                    "(await SampleAgent.create(\"xyz\", \"eu\", \"fast\", { a: 1, b: \"x\" })).",
                     "sampleMethod",
                 )?;
 
                 session.send_line_wait_eval_expect_regex(
-                    "SampleAgent.get(\"xyz\", \"eu\", \"fast\", { a: 1, b: \"x\" }).then(c => c.",
+                    "SampleAgent.create(\"xyz\", \"eu\", \"fast\", { a: 1, b: \"x\" }).then(c => c.",
                     "sampleMethod",
                 )?;
             }
@@ -9116,7 +7761,7 @@ async fn ts_repl_interactive(_tracing: &Tracing) {
 
                 session.send_tab_list_wait_completion_expect_regex(
                     "CounterAgent.",
-                    "get .* getPhantom ",
+                    "create .*getById .*upsert",
                 )?;
                 session.kill_line()?;
 
@@ -9125,21 +7770,21 @@ async fn ts_repl_interactive(_tracing: &Tracing) {
 
                 session.send_tab_list_wait_completion_expect_regex(
                     "CounterAgent.get",
-                    "get .* getPhantom",
+                    "getById .*getConfiguration",
                 )?;
                 session.kill_line()?;
 
-                session.send_tab_wait_completion_expect_str("CounterAgent.get(", "\"?\"")?;
+                session.send_tab_wait_completion_expect_str("CounterAgent.upsert(", "\"?\"")?;
                 session.kill_line()?;
 
                 session.send_tab_list_wait_completion_expect_regex(
-                    "(await CounterAgent.get(\"xyz\")).",
+                    "(await CounterAgent.create(\"xyz\")).",
                     "increment",
                 )?;
                 session.kill_line()?;
 
                 session.send_tab_list_wait_completion_expect_regex(
-                    "CounterAgent.get(\"xyz\").then(x => x.",
+                    "CounterAgent.create(\"xyz\").then(x => x.",
                     "increment",
                 )?;
                 session.kill_line()?;
@@ -9148,13 +7793,13 @@ async fn ts_repl_interactive(_tracing: &Tracing) {
                 session.kill_line()?;
 
                 session.send_tab_list_wait_completion_expect_regex(
-                    "(await SampleAgent.get(\"xyz\", \"eu\", \"fast\", { a: 1, b: \"x\" })).",
+                    "(await SampleAgent.create(\"xyz\", \"eu\", \"fast\", { a: 1, b: \"x\" })).",
                     "sampleMethod",
                 )?;
                 session.kill_line()?;
 
                 session.send_tab_list_wait_completion_expect_regex(
-                    "SampleAgent.get(\"xyz\", \"eu\", \"fast\", { a: 1, b: \"x\" }).then(x => x.",
+                    "SampleAgent.create(\"xyz\", \"eu\", \"fast\", { a: 1, b: \"x\" }).then(x => x.",
                     "sampleMethod",
                 )?;
                 session.kill_line()?;
@@ -9192,7 +7837,7 @@ async fn ts_repl_foreground_cli_terminal_control(_tracing: &Tracing) {
 
             session.set_expect_timeout(Some(Duration::from_secs(120)));
             session.send_line_and_expect_str(
-                r#"await CounterAgent.get("x").then(_ => "AGENT_CREATED_1")"#,
+                r#"await CounterAgent.create("x").then(_ => "AGENT_CREATED_1")"#,
                 "AGENT_CREATED_1",
             )?;
             session.expect_regex(r"golem-ts-repl\[[^\]]+\]\[[^\]]+\]>")?;
@@ -9206,7 +7851,7 @@ async fn ts_repl_foreground_cli_terminal_control(_tracing: &Tracing) {
             session.expect_regex(r"golem-ts-repl\[[^\]]+\]\[[^\]]+\]>")?;
 
             session.send_line_and_expect_str(
-                r#"await CounterAgent.get("x").then(_ => "AGENT_CREATED_2")"#,
+                r#"await CounterAgent.create("x").then(_ => "AGENT_CREATED_2")"#,
                 "AGENT_CREATED_2",
             )?;
             session.expect_regex(r"golem-ts-repl\[[^\]]+\]\[[^\]]+\]>")?;
@@ -9232,6 +7877,90 @@ async fn ts_repl_foreground_cli_terminal_control(_tracing: &Tracing) {
         },
     )
     .await;
+}
+
+#[test]
+async fn manifest_plugins_install_on_deploy_and_uninstall_when_removed(_tracing: &Tracing) {
+    let mut ctx = TestContext::new();
+    let app_name = "plugin-app";
+
+    let outputs = ctx
+        .cli([flag::YES, cmd::NEW, app_name, flag::TEMPLATE, "rust"])
+        .await;
+    assert!(outputs.success_or_dump());
+    ctx.cd(app_name);
+    ctx.start_server().await;
+
+    let outputs = ctx
+        .cli([flag::FORMAT, "json", cmd::PLUGIN, cmd::LIST])
+        .await;
+    assert!(outputs.success_or_dump());
+    let version = outputs
+        .stdout_json::<serde_json::Value>()
+        .iter()
+        .filter_map(|list| list["plugins"].as_array())
+        .flatten()
+        .find(|entry| entry["plugin"]["name"] == "golem-otlp-exporter")
+        .and_then(|entry| entry["plugin"]["version"].as_str().map(str::to_string))
+        .expect("the server lists the built-in OTLP exporter plugin");
+
+    let write_manifest = |plugins: &str| {
+        fs::write_str(
+            ctx.cwd_path_join("golem.yaml"),
+            formatdoc! {"
+                manifestVersion: {MANIFEST_VERSION}
+                app: {app_name}
+                environments:
+                  local:
+                    server: local
+                    componentPresets: debug
+                components:
+                  {app_name}:rust-main:
+                    templates: rust
+                agents:
+                  CounterAgent:
+                    plugins: {plugins}
+            ", MANIFEST_VERSION = versions::sdk::MANIFEST},
+        )
+        .unwrap();
+    };
+    let installed_plugins = || async {
+        let outputs = ctx
+            .cli([
+                cmd::COMPONENT,
+                cmd::GET,
+                &format!("{app_name}:rust-main"),
+                flag::FORMAT,
+                "json",
+            ])
+            .await;
+        assert!(outputs.success_or_dump());
+        outputs.stdout_json::<serde_json::Value>()[0]["agentTypeProvisionConfigs"]["CounterAgent"]
+            ["plugins"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+    };
+
+    write_manifest(&format!(
+        r#"[{{ installationName: export-telemetry, name: golem-otlp-exporter, version: "{version}", parameters: {{ endpoint: "http://127.0.0.1:4318" }} }}]"#
+    ));
+    let outputs = ctx.cli([cmd::DEPLOY, flag::YES]).await;
+    assert!(outputs.success_or_dump());
+    let plugins = installed_plugins().await;
+    assert_eq!(plugins.len(), 1, "{plugins:?}");
+    assert_eq!(plugins[0]["pluginName"], "golem-otlp-exporter");
+    assert_eq!(plugins[0]["installationName"], "export-telemetry");
+    assert_eq!(plugins[0]["pluginVersion"], version.as_str());
+    assert_eq!(
+        plugins[0]["parameters"]["endpoint"],
+        "http://127.0.0.1:4318"
+    );
+
+    write_manifest("[]");
+    let outputs = ctx.cli([cmd::DEPLOY, flag::YES]).await;
+    assert!(outputs.success_or_dump());
+    assert_eq!(installed_plugins().await, Vec::<serde_json::Value>::new());
 }
 
 #[test]

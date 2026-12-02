@@ -62,11 +62,12 @@ The wire name is the field name in kebab case (`Times` → `times`, `GitDir` →
 | `bool` | `Flag` | A switch; `.Negatable()` adds `--no-<name>`, `.Default(true)` |
 | `uint32` | `CountFlag` | `-vvv`; `.Max(3)` |
 | `io.Reader` | `Stdin` | The command's standard input; `.Optional()`, `.Mime(…)` |
-| `golem.Principal` | — | Filled by the host with who invoked the command |
+
+The handler reads who invoked the command with `ctx.Caller()`. A `golem.Principal` or `golem.Caller` field is a definition error.
 
 A tool that cannot work without a filesystem binding says so with `tool.Spec{RequiresFilesystem: true}`; that declares the need, it does not grant access.
 
-Every exported field must be bound, or be the principal; a mistake — an unbound field, a field bound twice, a pointer into another struct — is a definition error, reported by `golem.DefinitionErrors()` and at deploy.
+Every exported field must be bound; a mistake — an unbound field, a field bound twice, a pointer into another struct — is a definition error, reported by `golem.DefinitionErrors()` and at deploy.
 
 Other command settings: `s.Description`, `s.Example`, `s.Aliases`, `s.ResultDoc`, `s.Formatter("json", "summary")` / `s.Formatters(…)` / `s.DefaultFormatter`, and the annotations `s.ReadOnly()`, `s.Destructive()`, `s.Idempotent()`, `s.OpenWorld()`.
 
@@ -174,6 +175,29 @@ var _ = Upper.Handle(func(ctx *tool.OutputContext, a UpperArgs) (golem.Unit, err
 - `s.Stdout()` and `s.Stderr()` return the stream's spec: `.Doc`, `.Mime`, and `.Required()`. An output is optional unless required: a caller may leave it out, and then what the handler writes to it is discarded (`ctx.Stderr().Attached()` tells). A call without a required one is refused before the handler runs.
 - Each output is finished independently for returned outcomes, including declared errors, invalid results and SDK rejections. An ordinary panic or unclassified returned error fails each output best effort and traps the component. Implicit cleanup cannot replace the outcome or an explicit output terminal. `ctx.Stdout().Fail(tool.OutputFailed("reason"))` ends one output with a specific cause. Writing to an output the command does not declare is an error.
 - A producer failure on stdin surfaces as a `*tool.OutputError`, never as `io.EOF`. An empty stdin chunk breaks the stream protocol and rejects the invocation as invalid input.
+
+## Declare HTTP Routes
+
+Set `tool.Spec{HTTP: &golem.Mount{Path: "/reports"}}` on the tool, then declare routes in command specs:
+
+```go
+type StatusArgs struct{ ID string }
+
+var Status = Tool.Command[StatusArgs, string]("status", func(a *StatusArgs, s *tool.CommandSpec) {
+	s.Positional(&a.ID).Name("id")
+	s.HTTP(golem.GET("/status/{id}"))
+})
+
+var Admin = Tool.Group("admin", golem.HTTP(golem.Prefix("/admin")))
+```
+
+With that mount, `Status` declares `GET /reports/status/{id}`. `Admin` supplies a prefix but emits no route. Each nonroot ancestor needs an endpoint or prefix. Names and aliases never supply path segments. A parent endpoint also supplies its suffix to descendants.
+
+Endpoint options include `golem.RouteID("status")`, `golem.Header("X-Token", "token")`, `golem.ResponseHeaders(golem.FileResponseHeader{Name: "X-Result", Value: "ready"})`, `golem.WithRouteMode(golem.RoutePlain)`, and `golem.DurableStreams(golem.StreamRoute{...})`. Stream routes carry `Slots` (`Input` or `Output`, `Name`, `ContentType`), `MaxReadersPerStream`, and `MaxAppendsPerSecond`. Query templates such as `?format={format}` bind declared inputs.
+
+Path captures require scalar inputs; query/header sources reject body-only complex values. GET, HEAD and DELETE implicitly bind remaining eligible inputs from query parameters. Mount/prefix captures must name globals in scope. Plain stdin routes cannot leave required inputs in the JSON body. Tool declarations reject agent auth/CORS/system variables and platform-managed response headers.
+
+Omitted mode resolves to Durable Streams for a non-idempotent command with any declared standard stream, otherwise plain. Only the command's own idempotent annotation controls that default; explicit mode wins. Default route IDs use the dot-separated canonical command path. These declarations do not change invocation compatibility or implement serving.
 
 ## Deploy
 

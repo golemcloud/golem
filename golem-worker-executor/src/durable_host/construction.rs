@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use crate::durable_host::sockets::policy::SocketPolicy;
 
 impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     #[allow(clippy::too_many_arguments)]
@@ -51,7 +52,6 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         http_connection_pool: Option<HttpConnectionPool>,
         websocket_connection_pool: websocket::WebSocketConnectionPool,
         pending_update: Option<HydratedUpdate>,
-        original_phantom_id: Option<Uuid>,
         per_invocation_http_call_limit: u64,
         per_invocation_rpc_call_limit: u64,
         runtime: OwnerRuntime,
@@ -200,7 +200,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             .is_some_and(|component| component.metadata.has_shared_linear_memory())
         {
             return Err(WorkerExecutorError::worker_creation_failed(
-                owned_agent_id.agent_id.clone(),
+                owned_agent_id.agent_id,
                 SHARED_LINEAR_MEMORY_ERROR,
             ));
         }
@@ -210,7 +210,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             .unwrap_or(0);
         if initial_linear_memory > resource_limits.max_memory_limit() as u64 {
             return Err(WorkerExecutorError::worker_creation_failed(
-                owned_agent_id.agent_id.clone(),
+                owned_agent_id.agent_id,
                 format!(
                     "Linear memories require {initial_linear_memory} bytes, exceeding the per-agent limit of {} bytes",
                     resource_limits.max_memory_limit()
@@ -268,7 +268,10 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             stderr,
             |duration| wasmtime::Error::from(SuspendForSleep(duration)),
             suspend_threshold,
-            config.agent_sockets.enabled,
+            config
+                .agent_sockets
+                .enabled
+                .then(|| SocketPolicy::new(&config)),
         )
         .map_err(|e| WorkerExecutorError::runtime(format!("Could not create WASI context: {e}")))?;
         let wasi_http = WasiHttpCtx::new();
@@ -277,6 +280,23 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             is_replay: Arc::new(AtomicBool::new(false)),
         };
         let (replay_state, owner_wallet) = owner_execution.replay_and_wallet().await?;
+        // A primary Store starts with the links of its whole history, so a connect that
+        // continues live on any path reads them. The replay horizon is a fold of this status.
+        let (resolved_names, secret_stand_ins) = match &runtime {
+            OwnerRuntime::Agent => {
+                let status = worker.get_repaired_status().await?;
+                (
+                    sockets::resolved_names::SharedResolvedNames::primary(
+                        status.resolved_names.links.clone(),
+                    ),
+                    secrets::disguise::StandIns::from_committed(status.secret_stand_ins.clone()),
+                )
+            }
+            OwnerRuntime::Entity(_) => (
+                sockets::resolved_names::SharedResolvedNames::entity(),
+                secrets::disguise::StandIns::default(),
+            ),
+        };
         let published_authority_generation = worker.published_authority_generation();
         let tail_work = match &runtime {
             OwnerRuntime::Agent => owner_execution.primary_tail_work_tracker(),
@@ -321,15 +341,17 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             worker_config.entity_start_index,
             shard_service,
             pending_update,
-            original_phantom_id,
             worker_config.replay.snapshot.map(|(index, _)| index),
             worker_config.replay.role.clone(),
             per_invocation_http_call_limit,
             per_invocation_rpc_call_limit,
             resource_limits.clone(),
             published_authority_generation,
+            resolved_names,
+            secret_stand_ins,
         )
         .await?;
+        let attribution = state.attribution.clone();
         if state.is_live() {
             linear_memory.switch_to_live();
         }
@@ -341,6 +363,8 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             }
         }));
         let store_alive_guard = StoreAliveGuard::new(&runtime);
+        let tool_frontends = (runtime != OwnerRuntime::Agent)
+            .then(|| Arc::new(stream_transport::ToolFrontendScope::default()));
 
         Ok(DurableWorkerCtx {
             table: Arc::new(Mutex::new(table)),
@@ -361,11 +385,14 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             producer_disposal_tasks: Some(crate::worker::tasks::NativeReconstructionTasks::new(
                 &worker.tasks,
             )?),
-            primary_invocation_start_index: None,
-            invocation_principal: None,
+            tool_frontends,
+            host_initiations: None,
+            schema_producers: stream_outcome::ProducerOutcomeScope::new(worker.tasks.clone()),
+            schema_output_tasks: Mutex::new(Some(Vec::new())),
             owner_execution,
             runtime_suspension: None,
             guest_imports: Default::default(),
+            attribution,
             _owner_resources: owner_resources,
             entity_reconstruction_claim_hook,
             replay_admission_hook,
@@ -384,6 +411,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             resource_limits,
             linear_memory,
             agent_export_funcs: AgentExportFuncs::default(),
+            file_locks: None,
             _store_alive_guard: store_alive_guard,
         })
     }
@@ -430,16 +458,15 @@ impl PrivateDurableWorkerState {
         entity_start_index: Option<OplogIndex>,
         shard_service: Arc<dyn ShardService>,
         pending_update: Option<HydratedUpdate>,
-        original_phantom_id: Option<Uuid>,
         last_snapshot_index: Option<OplogIndex>,
         baseline_role: BaselineRole,
         per_invocation_http_call_limit: u64,
         per_invocation_rpc_call_limit: u64,
         resource_limit_entry: Arc<AtomicResourceEntry>,
         published_authority_generation: Arc<AtomicU64>,
+        resolved_names: sockets::resolved_names::SharedResolvedNames,
+        secret_stand_ins: secrets::disguise::StandIns,
     ) -> Result<Self, WorkerExecutorError> {
-        let invocation_context = InvocationContext::new(None);
-        let current_span_id = invocation_context.root.span_id().clone();
         let dropped_call_events = tokio::sync::mpsc::unbounded_channel();
         let entity_replay_wallet = match (&runtime, entity_execution_mode) {
             (
@@ -476,7 +503,8 @@ impl PrivateDurableWorkerState {
             ),
         };
         let wallet_id_hash = CardHolder::Agent(golem_common::model::card::AgentCardHolder {
-            agent_id: owned_agent_id.agent_id.clone(),
+            environment_id: owned_agent_id.environment_id,
+            agent_id: owned_agent_id.agent_id,
         })
         .wallet_id_hash();
         let agent_effective_surface = match (&runtime, &owner_context) {
@@ -521,7 +549,6 @@ impl PrivateDurableWorkerState {
                 agent_wallet_cards.values().map(Arc::as_ref),
             ),
         };
-        let local_live_tail = matches!(entity_execution_mode, Some(InvocationExecutionMode::Live));
         let snapshot_replay_purpose =
             baseline_role.purpose(pending_update.as_ref().map(|update| &update.reference));
         let completion_marker_recorder =
@@ -530,11 +557,8 @@ impl PrivateDurableWorkerState {
             oplog_service,
             oplog,
             owner_context,
-            http_call_count: 0,
             per_invocation_http_call_limit,
-            rpc_call_count: 0,
             per_invocation_rpc_call_limit,
-            scope_card_mint_ordinal: 0,
             promise_service,
             scheduler_service,
             worker_service,
@@ -551,33 +575,39 @@ impl PrivateDurableWorkerState {
             agent_webhooks_service,
             agent_config,
             owned_agent_id,
-            current_idempotency_key: None,
+            attribution: Default::default(),
+            invocations: {
+                let mut invocations = execution_state::Invocations::default();
+                invocations
+                    .loop_entry_mut()
+                    .authority
+                    .replace_surface(agent_effective_surface);
+                invocations
+            },
             entity_logical_key_position: None,
             rpc,
             worker_proxy,
             resources: HashMap::new(),
             last_resource_id: AgentResourceId::INITIAL,
-            entity_execution_mode,
-            local_live_tail: Arc::new(AtomicBool::new(local_live_tail)),
+            store_replay_state: StoreReplayState::new(entity_execution_mode),
             active_custom_invocations: HashMap::new(),
-            tool_invocation_attempt_ordinals: HashMap::new(),
             custom_invocation_scopes: HashMap::new(),
             next_custom_invocation_scope_id: 1,
             open_p3_http_responses: HashMap::new(),
             p3_http_transmissions: Default::default(),
             open_websocket_connections: HashMap::new(),
             open_filesystem_output_streams: HashMap::new(),
-            open_filesystem_input_streams: HashSet::new(),
-            file_stream_pollables: HashSet::new(),
-            tcp_connect_replay: sockets::tcp::TcpConnectReplay::default(),
+            open_filesystem_input_streams: HashMap::new(),
+            resolved_names,
+            secret_stand_ins,
+            dns_resolver: None,
             open_tcp_input_streams: HashSet::new(),
             open_tcp_output_streams: HashSet::new(),
             p2_timer_deadlines: HashMap::new(),
-            tcp_taken_streams: HashMap::new(),
+            socket_entries: sockets::SocketEntries::default(),
             snapshotting_mode: false,
-            invocation_strictness: InvocationStrictness::Normal,
-            read_only_method_name: None,
-            operator_authorized_oplog_processor_invocation: Arc::new(AtomicBool::new(false)),
+            recovery_snapshot_load: false,
+            last_state_change: None,
             component_metadata,
             owner_component_metadata,
             authority_wallet: owner_wallet.snapshot(),
@@ -585,23 +615,13 @@ impl PrivateDurableWorkerState {
             replay_applications: VecDeque::new(),
             owner_wallet,
             entity_replay_wallet,
-            agent_effective_surface,
             agent_wallet_cards,
-            invocation_scope_card: None,
-            invocation_scope_root_cards: BTreeMap::new(),
-            invocation_scope_handles: HashMap::new(),
             inherited_invocation_scope: None,
-            scope_interest: None,
             owner_revoked_card_ids: HashSet::new(),
             wallet_id_hash,
             wallet_generation,
             published_authority_generation,
-            processed_authority_generation: 0,
-            authority_initialized: false,
-            next_authority_expiration: None,
             replay_state,
-            invocation_context,
-            current_span_id,
             forward_trace_context_headers: true,
             set_outgoing_http_idempotency_key: true,
             worker_fork,
@@ -612,7 +632,7 @@ impl PrivateDurableWorkerState {
             config,
             cached_agent_config_retry_policies: None,
             runtime_retry_policy_mutations: BTreeMap::new(),
-            rpc_pollable_to_parent: HashMap::new(),
+            next_retry_policy_scope_id: 1,
             shard_service,
             automatic_update_unsettled: pending_update.as_ref().is_some_and(|update| {
                 matches!(
@@ -622,20 +642,20 @@ impl PrivateDurableWorkerState {
                 )
             }),
             pending_update: tokio::sync::Mutex::new(pending_update),
-            current_retry_point: OplogIndex::INITIAL,
             transaction_protocols: HashMap::new(),
             live_host_calls: Arc::new(AtomicUsize::new(0)),
             tail_work,
-            invocation_deadline_exceeded: Arc::new(AtomicBool::new(false)),
+            invocation_deadlines_exceeded: Arc::new(AtomicUsize::new(0)),
             tail_work_deadline_exceeded: Arc::new(AtomicBool::new(false)),
             dropped_call_events,
             dropped_call_event_backlog: VecDeque::new(),
             completion_marker_recorder,
-            current_phantom_id: original_phantom_id,
             last_snapshot_index,
             baseline_role,
             snapshot_replay_purpose,
             authoritative_replay_failure: Arc::new(AtomicBool::new(false)),
+            bootstrap: None,
+            bootstrap_range: None,
             resource_limit_entry,
         })
     }

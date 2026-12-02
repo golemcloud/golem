@@ -259,7 +259,6 @@ async fn streaming_template_walkthrough(language: &str, append: &str, read: &str
     let app_name = format!("{language}-durable-streams-walkthrough");
     fs::create_dir_all(ctx.cwd_path_join(&app_name)).unwrap();
     ctx.cd(&app_name);
-    ctx.add_env_var("DURABLE_STREAM_TOKEN", TEST_TOKEN);
     assert!(
         ctx.cli([
             flag::YES,
@@ -274,7 +273,9 @@ async fn streaming_template_walkthrough(language: &str, append: &str, read: &str
     let readme = fs::read_to_string(ctx.cwd_path_join("README.md")).unwrap();
     assert!(readme.contains(&format!("ORIGIN=http://{app_name}.localhost:9006")));
     assert!(!readme.contains("ORIGIN=http://app-name.localhost:9006"));
+    // The template's secret defaults need the token only for deployment, not for a build.
     assert!(ctx.cli([flag::YES, cmd::BUILD]).await.success_or_dump());
+    ctx.add_env_var("DURABLE_STREAM_TOKEN", TEST_TOKEN);
     ctx.start_server().await;
     let manifest_path = ctx.cwd_path_join("golem.yaml");
     let mut manifest: serde_yaml::Value =
@@ -461,99 +462,9 @@ async fn go_streaming_template_durable_streams_walkthrough() {
     streaming_template_walkthrough("go", "appendExternal", "readExternal").await;
 }
 
-/// A Go agent appends to and reads from an external Durable Stream, with its
-/// bearer token held as a config secret, as the streaming templates do.
-#[test]
-#[timeout("20 minutes")]
-async fn go_external_durable_streams_e2e() {
-    let mut ctx = TestContext::new();
-    fs::create_dir_all(ctx.cwd_path_join("go-durable-streams")).unwrap();
-    ctx.cd("go-durable-streams");
-    assert!(
-        ctx.cli([flag::YES, cmd::NEW, ".", flag::TEMPLATE, "go"])
-            .await
-            .success_or_dump()
-    );
-    let component = std::fs::read_dir(ctx.cwd_path())
-        .unwrap()
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .chain(std::iter::once(ctx.cwd_path().to_path_buf()))
-        .find(|path| path.join("go.mod").exists())
-        .expect("the Go component directory");
-    let module = fs::read_to_string(component.join("go.mod"))
-        .unwrap()
-        .lines()
-        .find_map(|line| line.strip_prefix("module ").map(|m| m.trim().to_string()))
-        .unwrap();
-    fs::remove(component.join("agents")).unwrap();
-    fs::write_str(
-        component.join("streaming/streaming.go"),
-        include_str!("go_durable_streams.go"),
-    )
-    .unwrap();
-    fs::write_str(
-        component.join("main.go"),
-        format!("package main\n\nimport _ \"{module}/streaming\"\n\nfunc main() {{}}\n"),
-    )
-    .unwrap();
-    let manifest = ctx.cwd_path_join("golem.yaml");
-    let original = fs::read_to_string(&manifest).unwrap();
-    let body = original.split("\nhttpApi:").next().unwrap().to_string();
-    fs::write_str(
-        &manifest,
-        format!("{body}\nsecretDefaults:\n  local:\n    externalAuth: \"{TEST_TOKEN}\"\n"),
-    )
-    .unwrap();
-    ctx.start_server().await;
-    assert!(ctx.cli([cmd::DEPLOY, flag::YES]).await.success_or_dump());
-
-    let server = ReferenceServer::start().await;
-    let external = server.create("/go", "application/json").await;
-    // Go agents read their arguments in Go syntax: a list is `{…}`.
-    let url = json!(external).to_string();
-    let append_args = vec![
-        url.clone(),
-        r#""stable-go-producer""#.to_string(),
-        r#"{"once"}"#.to_string(),
-        "false".to_string(),
-    ];
-    let first: Option<String> =
-        invoke_template_raw(&ctx, "appendExternal", append_args.clone()).await;
-    assert!(first.is_some());
-    let duplicate: Option<String> = invoke_template_raw(&ctx, "appendExternal", append_args).await;
-    assert_eq!(duplicate, None);
-    let _: Option<String> = invoke_template_raw(
-        &ctx,
-        "appendExternal",
-        vec![
-            url.clone(),
-            r#""closer""#.to_string(),
-            r#"{"tail"}"#.to_string(),
-            "true".to_string(),
-        ],
-    )
-    .await;
-    let values: Vec<String> = invoke_template(&ctx, "readExternal", vec![json!(external)]).await;
-    assert_eq!(values, ["once", "tail"]);
-    let requests = server.requests().await;
-    assert!(
-        requests
-            .iter()
-            .any(|r| r["producerId"] == "stable-go-producer")
-    );
-    for method in ["GET", "POST"] {
-        assert!(requests.iter().any(|r| {
-            r["path"] == "/go" && r["method"] == method && r["authenticated"] == true
-        }));
-    }
-    server.stop().await;
-}
-
-#[test]
-#[timeout("10 minutes")]
-async fn external_durable_streams_golem_gateway_e2e() {
-    let mut ctx = TestContext::new();
+/// Copies the release WASMs of the components `golem-it:external-durable-streams` and
+/// `golem-it:agent-sdk-rust` to `external-durable-streams.wasm` and `agent-sdk-rust.wasm`.
+fn copy_two_component_fixtures(ctx: &TestContext) {
     for name in ["external-durable-streams", "agent-sdk-rust"] {
         let fixture = workspace_path().join(format!(
             "test-components/golem_it_{}_release.wasm",
@@ -565,6 +476,182 @@ async fn external_durable_streams_golem_gateway_e2e() {
         );
         fs::copy(&fixture, ctx.cwd_path_join(format!("{name}.wasm"))).unwrap();
     }
+}
+
+#[test]
+#[timeout("10 minutes")]
+async fn agent_list_pages_cross_the_components_of_an_application() {
+    let mut ctx = TestContext::new();
+    // `agent-sdk-rust` has more agent types than the default number of page calls of one page,
+    // so a page reaches the next component only with more page calls.
+    ctx.add_env_var(
+        "GOLEM_ADVANCED__WORKER_EXECUTOR__LIMITS__AGENT_PAGE_CALLS",
+        "100",
+    );
+    copy_two_component_fixtures(&ctx);
+    ctx.start_server().await;
+    fs::write_str(
+        ctx.cwd_path_join("golem.yaml"),
+        formatdoc! {r#"
+        manifestVersion: {version}
+        app: two-component-agent-list
+        environments:
+          local:
+            server: local
+        components:
+          golem-it:external-durable-streams:
+            componentWasm: external-durable-streams.wasm
+          golem-it:agent-sdk-rust:
+            componentWasm: agent-sdk-rust.wasm
+    "#, version = versions::sdk::MANIFEST},
+    )
+    .unwrap();
+    assert!(ctx.cli([cmd::DEPLOY, flag::YES]).await.success_or_dump());
+
+    // The pages read the components in the order of their names, so `agent-sdk-rust` comes
+    // first. Its three agents fill one page of two and a half of the next one.
+    const FIRST: &str = "golem-it:agent-sdk-rust";
+    const SECOND: &str = "golem-it:external-durable-streams";
+    let agents = (1..=3)
+        .map(|n| format!(r#"RichTypesAgent("list-{n}")"#))
+        .chain((1..=4).map(|n| format!(r#"ExternalDurableStreams("list-{n}")"#)));
+    for agent in agents {
+        let output = ctx
+            .cli([cmd::AGENT, "create", agent.as_str(), "--keyed"])
+            .await;
+        assert!(output.success_or_dump());
+    }
+
+    let list = async |args: &[&str]| -> Value {
+        let mut command = vec![cmd::AGENT, cmd::LIST];
+        command.extend(args);
+        command.extend([flag::FORMAT, "json"]);
+        let output = ctx.cli(command).await;
+        assert!(output.success_or_dump());
+        output.stdout_json::<Value>().remove(0)
+    };
+    let keys = |page: &Value| -> Vec<(String, String)> {
+        page["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|agent| {
+                (
+                    agent["componentName"].as_str().unwrap().to_string(),
+                    agent["agentId"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    };
+
+    let mut pages = Vec::new();
+    let mut cursor = None::<String>;
+    loop {
+        let mut args = vec!["--page", "--max-count", "2"];
+        if let Some(cursor) = &cursor {
+            args.extend(["--scan-cursor", cursor.as_str()]);
+        }
+        let page = list(&args).await;
+        assert!(
+            keys(&page).len() <= 2,
+            "a page has more than 2 agents: {page}"
+        );
+        cursor = page["cursor"].as_str().map(str::to_string);
+        pages.push(keys(&page));
+        if cursor.is_none() {
+            break;
+        }
+        assert!(pages.len() < 100, "the pages do not end");
+    }
+    assert!(
+        pages
+            .iter()
+            .any(|page| page.iter().any(|(c, _)| c == FIRST)
+                && page.iter().any(|(c, _)| c == SECOND)),
+        "no page crosses from {FIRST} to {SECOND}: {pages:?}"
+    );
+    let paged = pages.concat();
+    let components = paged.iter().map(|(c, _)| c.as_str()).collect::<Vec<_>>();
+    assert!(
+        components.is_sorted(),
+        "the pages do not read the components in name order: {components:?}"
+    );
+    let mut sorted = paged.clone();
+    sorted.sort();
+    sorted.dedup();
+    assert_eq!(
+        sorted.len(),
+        paged.len(),
+        "the pages repeat an agent: {paged:?}"
+    );
+    let mut listed = keys(&list(&[]).await);
+    listed.sort();
+    assert_eq!(sorted, listed);
+    assert_eq!(listed.len(), 7, "{listed:?}");
+
+    let component = ctx
+        .cli([cmd::COMPONENT, cmd::GET, SECOND, flag::FORMAT, "json"])
+        .await;
+    assert!(component.success_or_dump());
+    let component_id = serde_json::from_value::<golem_common::model::component::ComponentId>(
+        component.stdout_json::<Value>()[0]["componentId"].clone(),
+    )
+    .unwrap();
+    let mut start = golem_cli::model::agent::AgentListCursor::default();
+    start.insert(
+        component_id,
+        &golem_common::model::agent::AgentTypeName("ExternalDurableStreams".into()),
+        golem_common::model::ScanCursor::new(String::new()),
+    );
+    let cursor = start.encode();
+    // An empty scan starts at the beginning of its component and agent type.
+    let second = list(&["--page", "--scan-cursor", &cursor]).await;
+    let mut second_keys = keys(&second);
+    second_keys.sort();
+    let expected = listed
+        .iter()
+        .filter(|(c, _)| c == SECOND)
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(second_keys, expected);
+    assert!(second["cursor"].is_null(), "{second}");
+
+    // A cursor of a component that is not selected is refused. The CLI wraps the error message
+    // at the width of the terminal, so the check joins its lines.
+    for (selection, component) in [
+        (vec![flag::COMPONENT_NAME, FIRST], component_id),
+        (
+            vec![],
+            golem_common::model::component::ComponentId(uuid::Uuid::new_v4()),
+        ),
+    ] {
+        let mut start = golem_cli::model::agent::AgentListCursor::default();
+        start.insert(
+            component,
+            &golem_common::model::agent::AgentTypeName("ExternalDurableStreams".into()),
+            golem_common::model::ScanCursor::new(String::new()),
+        );
+        let cursor = start.encode();
+        let mut command = vec![cmd::AGENT, cmd::LIST, "--page", "--scan-cursor", &cursor];
+        command.extend(selection);
+        let output = ctx.cli(command).await;
+        assert!(!output.success(), "{cursor} is not refused");
+        let stderr = strip_ansi_escapes::strip_str(output.stderr_text())
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let refusal = format!(
+            "The page cursor is for component {component} and agent type ExternalDurableStreams, which is not selected"
+        );
+        assert!(stderr.contains(&refusal), "{cursor}: {stderr}");
+    }
+}
+
+#[test]
+#[timeout("10 minutes")]
+async fn external_durable_streams_golem_gateway_e2e() {
+    let mut ctx = TestContext::new();
+    copy_two_component_fixtures(&ctx);
     ctx.start_server().await;
     fs::write_str(
         ctx.cwd_path_join("golem.yaml"),

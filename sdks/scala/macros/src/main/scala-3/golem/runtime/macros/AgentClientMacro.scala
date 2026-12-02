@@ -54,7 +54,7 @@ object AgentClientMacro {
     val ctorAccess         = methodAccess(params)
     val ctorType           = inputTypeFor(ctorAccess, params)
     val ctorContainsStream = params.exists { case (_, tpe) => containsStream(tpe, Set.empty) }
-    val methods            = symbol.methodMembers.collect {
+    val methods            = symbol.methodMembers.sortBy(_.name).collect {
       case method if method.flags.is(Flags.Deferred) && method.isDefDef && method.name != "new" =>
         val ps       = extractParameters(method)
         val access   = methodAccess(ps)
@@ -65,9 +65,16 @@ object AgentClientMacro {
             val inCodec                                  = wireInputCodecExpr[i](access, ps)
             val outCodec: Expr[Option[ConcreteCodec[o]]] =
               if TypeRepr.of[o] =:= TypeRepr.of[Unit] then '{ None } else '{ Some(ConcreteCodec.derived[o]) }
-            val inputContainsStream = ps.exists { case (_, tpe) => containsStream(tpe, Set.empty) }
+            val inputContainsStream  = ps.exists { case (_, tpe) => containsStream(tpe, Set.empty) }
+            val outputContainsStream = containsStream(out, Set.empty)
             '{
-              WireClientMethod[Trait, i, o](${ Expr(method.name) }, $inCodec, ${ Expr(inputContainsStream) }, $outCodec)
+              WireClientMethod[Trait, i, o](
+                ${ Expr(method.name) },
+                $inCodec,
+                ${ Expr(inputContainsStream) },
+                $outCodec,
+                ${ Expr(outputContainsStream) }
+              )
             }
         }
     }
@@ -148,7 +155,7 @@ object AgentClientMacro {
     val (constructorTpe, constructorTypeExpr) = buildConstructorType(traitRepr)
     val agentTypeName                         = agentTypeNameOrDefault(traitSymbol)
 
-    val methods = traitSymbol.methodMembers.collect {
+    val methods = traitSymbol.methodMembers.sortBy(_.name).collect {
       case method if method.flags.is(Flags.Deferred) && method.isDefDef && method.name != "new" =>
         buildMethod[Trait](method)
     }
@@ -233,8 +240,9 @@ object AgentClientMacro {
     value
 
   /**
-   * The user-supplied `class Id(...)` parameters (name + type), Principal
-   * params filtered out. These define the constructor input record's shape.
+   * The user-supplied `class Id(...)` parameters (name + type),
+   * InvocationContext params filtered out. These define the constructor input
+   * record's shape.
    */
   private def agentInputParams(using
     Quotes
@@ -272,7 +280,7 @@ object AgentClientMacro {
               case v: ValDef => (sym.name, v.tpt.tpe)
               case other     => report.errorAndAbort(s"Unsupported parameter declaration in Id class: $other")
             }
-        }.filter { case (_, tpe) => tpe.dealias.typeSymbol.fullName != "golem.Principal" }
+        }.filter { case (_, tpe) => tpe.dealias.typeSymbol.fullName != "golem.InvocationContext" }
     }
   }
 
@@ -341,7 +349,7 @@ object AgentClientMacro {
               case v: ValDef => (sym.name, v.tpt.tpe)
               case other     => report.errorAndAbort(s"Unsupported parameter declaration in ${method.name}: $other")
             }
-        }.filter { case (_, tpe) => tpe.dealias.typeSymbol.fullName != "golem.Principal" }
+        }.filter { case (_, tpe) => tpe.dealias.typeSymbol.fullName != "golem.InvocationContext" }
     }.getOrElse(Nil)
   }
 

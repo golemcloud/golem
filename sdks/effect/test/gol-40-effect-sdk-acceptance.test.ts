@@ -5,6 +5,7 @@ import { ToolType } from "../src/ToolReflection.js"
 import { compileDefinition, resetTools } from "../src/internal/tool/model.js"
 import { invokeRegistered } from "../src/internal/tool/runtime.js"
 import { ToolClient } from "../src/host/ToolClient.js"
+import { userPrincipal } from "./callers.js"
 import {
   artifactDefinition,
   GeneratedArtifactClient,
@@ -19,8 +20,10 @@ import {
   lifecycleWriter,
   trackedBytes,
 } from "./fixtures/gol-40-effect-sdk-acceptance.js"
+import { withCaller } from "./mocks/golem-agent-invocation-context.js"
 
-const principal = { tag: "oidc", val: { subject: "effect-acceptance", claims: [] } } as const
+const principal = userPrincipal("effect-acceptance")
+const callerText = `user ("https://example.test","effect-acceptance")`
 const request = {
   region: "us-east-1",
   trace: true,
@@ -75,7 +78,9 @@ describe("GOL-40 Effect SDK acceptance", () => {
       new TextDecoder().decode(Uint8Array.from([...stdout].flatMap((chunk) => [...chunk]))),
     ).toBe("compiled:2:effect")
     expect([...stderr].flatMap((chunk) => [...chunk])).toEqual([0, 1, 2])
-    expect(observations).toMatchObject([{ path: "render/execute", principal, stdinClosed: true }])
+    expect(observations).toMatchObject([
+      { path: "render/execute", caller: callerText, stdinClosed: true },
+    ])
   })
 
   it("SDK-REFLECTION matches generated success, streams, principal, and cleanup", async () => {
@@ -138,7 +143,7 @@ describe("GOL-40 Effect SDK acceptance", () => {
     )
     expect([...reflectedResult[2]!]).toEqual([...generatedResult[2]].flatMap((chunk) => [...chunk]))
     expect(observations).toHaveLength(2)
-    expect(observations.every((entry) => entry.principal === principal && entry.stdinClosed)).toBe(
+    expect(observations.every((entry) => entry.caller === callerText && entry.stdinClosed)).toBe(
       true,
     )
   })
@@ -154,14 +159,15 @@ describe("GOL-40 Effect SDK acceptance", () => {
       const stdout = lifecycleWriter()
       const stderr = lifecycleWriter()
       const input = trackedBytes()
-      const invocation = invokeRegistered(
-        `gol40-lifecycle-${scenario}`,
-        [],
-        emptyInput(),
-        input.iterable,
-        stdout.writer as never,
-        stderr.writer as never,
-        principal,
+      const invocation = withCaller(principal, () =>
+        invokeRegistered(
+          `gol40-lifecycle-${scenario}`,
+          [],
+          emptyInput(),
+          input.iterable,
+          stdout.writer as never,
+          stderr.writer as never,
+        ),
       )
       if (outcome === "success") await expect(invocation).resolves.toHaveProperty("result")
       else if (outcome === "declared")
@@ -254,14 +260,15 @@ describe("GOL-40 Effect SDK acceptance", () => {
     const stderr = lifecycleWriter()
 
     await expect(
-      invokeRegistered(
-        "gol40-lifecycle-success",
-        [],
-        emptyInput(),
-        trackedBytes().iterable,
-        stdout.writer as never,
-        stderr.writer as never,
-        principal,
+      withCaller(principal, () =>
+        invokeRegistered(
+          "gol40-lifecycle-success",
+          [],
+          emptyInput(),
+          trackedBytes().iterable,
+          stdout.writer as never,
+          stderr.writer as never,
+        ),
       ),
     ).resolves.toHaveProperty("result")
     expect(stdout.events).toEqual(["write:1", "finish"])
@@ -273,14 +280,15 @@ describe("GOL-40 Effect SDK acceptance", () => {
     const stdout = lifecycleWriter(new Error("stdout finish failed"))
     const stderr = lifecycleWriter()
     await expect(
-      invokeRegistered(
-        "gol40-lifecycle-declared",
-        [],
-        emptyInput(),
-        trackedBytes().iterable,
-        stdout.writer as never,
-        stderr.writer as never,
-        principal,
+      withCaller(principal, () =>
+        invokeRegistered(
+          "gol40-lifecycle-declared",
+          [],
+          emptyInput(),
+          trackedBytes().iterable,
+          stdout.writer as never,
+          stderr.writer as never,
+        ),
       ),
     ).rejects.toMatchObject({ tag: "custom-error" })
     expect(stdout.events).toContain("finish")

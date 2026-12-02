@@ -14,8 +14,9 @@
 
 use super::WorkerResult;
 use super::{
-    AllExecutors, CallWorkerExecutorError, HasWorkerExecutorClients, RandomExecutor,
-    ResponseMapResult, RoutingLogic, WorkerServiceError, WorkerStream,
+    AcceptedInvocation, AgentCall, AllExecutors, CallWorkerExecutorError, HasWorkerExecutorClients,
+    RandomExecutor, ResponseMapResult, RoutedTarget, RoutingLogic, WorkerServiceError,
+    WorkerStream,
 };
 use crate::service::auth::AuthServiceError;
 use async_trait::async_trait;
@@ -27,9 +28,9 @@ use golem_api_grpc::proto::golem::worker::invocation_response;
 use golem_api_grpc::proto::golem::worker::invocation_session_completion;
 use golem_api_grpc::proto::golem::worker::invocation_session_result;
 use golem_api_grpc::proto::golem::worker::{
-    InvocationContext, InvocationFailure, InvocationFailureKind, InvocationRejected,
-    InvocationRejectionReason, InvocationRequest, InvocationResponse, InvocationSessionResult,
-    InvocationStart, LogEvent, ScheduledInvocationCancellation,
+    InvocationAccepted, InvocationContext, InvocationFailure, InvocationFailureKind,
+    InvocationRejected, InvocationRejectionReason, InvocationRequest, InvocationResponse,
+    InvocationSessionResult, InvocationStart, LogEvent,
 };
 use golem_api_grpc::proto::golem::workerexecutor;
 use golem_api_grpc::proto::golem::workerexecutor::v1::worker_executor_client::WorkerExecutorClient;
@@ -40,16 +41,16 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::{
     DurableStreamSegmentReadRequest, ExportStreamControlResult, ForkWorkerRequest,
     InterruptWorkerRequest, ProcessOplogEntriesRequest, ReadStreamSlotRequest,
     ReadStreamSlotSuccess, ResolveRevertLastInvocationsRequest, ResumeWorkerRequest,
-    RevertWorkerRequest, SearchOplogResponse as GrpcSearchOplogResponse, UpdateWorkerRequest,
+    RevertWorkerRequest, SearchOplogResponse, UpdateWorkerRequest,
 };
 use golem_common::model::RetryConfig;
 use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::agent::AgentConfigEntryDto;
+use golem_common::model::agent::AgentMode;
 use golem_common::model::agent::AgentUpdateMode;
 use golem_common::model::agent::InvocationFreshnessDisposition;
-use golem_common::model::agent::{
-    AgentMetadataDto, AgentTarget, ResolvedRevert, RevertWorkerTarget,
-};
+use golem_common::model::agent::{AgentMetadataDto, ResolvedRevert, RevertWorkerTarget};
+use golem_common::model::caller::{Caller, ClaimVisibility};
 use golem_common::model::card::{CardId, StoredCard};
 use golem_common::model::component::{
     CanonicalFilePath, ComponentId, ComponentRevision, PluginPriority,
@@ -59,22 +60,28 @@ use golem_common::model::filesystem::{
     FILE_READ_CHUNK_SIZE, FileByteSelection, FileReadError, FileReadExtent, FileReadHead,
     validate_file_read_path,
 };
-use golem_common::model::oplog::OplogCursor;
-use golem_common::model::oplog::{OplogIndex, PublicOplogEntryWithIndex, PublicOplogPageEntry};
+use golem_common::model::oplog::{
+    OplogCursor, OplogIndex, OplogScan, OplogScanAllowance, PublicOplogEntryWithIndex,
+    PublicOplogPageEntry,
+};
+use golem_common::model::type_id::TypeId;
 use golem_common::model::{
     AgentFilter, AgentFingerprint, AgentId, AgentStatus, FilterComparator, IdempotencyKey,
-    PromiseId, ScanCursor,
+    IdempotencyScope, InvocationRequestKey, PageScanGrant, PageScanRequest, PromiseId, ScanCursor,
 };
-use golem_common::model::{AgentInvocationOutput, AgentInvocationResult, InvocationStatus};
+use golem_common::model::{
+    AgentInvocationOutput, AgentInvocationResult, BackgroundFailure, InvocationStatus,
+};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::grpc::client::MultiTargetGrpcClient;
 use golem_service_base::model::auth::AuthCtx;
 use golem_service_base::model::{
     ComponentFileSystemNode, FileReadResponse, GetOplogResponse, SearchOplogRequest,
-    SearchOplogResponse,
+    SearchOplogResponse as OplogSearchResponse,
 };
 use golem_service_base::service::routing_table::{HasRoutingTableService, RoutingTableService};
 use std::pin::Pin;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::{collections::HashMap, sync::Arc};
 use tokio::sync::{Semaphore, mpsc};
@@ -94,6 +101,16 @@ fn freshness_disposition_for_dispatch(
     } else {
         InvocationFreshnessDisposition::MayExist
     }
+}
+
+/// The range and the scan allowance of an oplog range read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OplogRangeRead {
+    /// The last oplog index of the range, inclusive.
+    pub to: OplogIndex,
+    /// The allowance that the read may still spend; without it, the executor applies its
+    /// configured allowance.
+    pub allowance: Option<OplogScanAllowance>,
 }
 
 fn decode_file_read_error(value: i32) -> FileReadError {
@@ -168,6 +185,27 @@ async fn decode_file_read_response(
         head,
         body: Box::pin(body),
     })
+}
+
+/// One call of an agent listing: the cursor of the next call, the listed agents, and, for a call
+/// of a listing page, what the executor granted it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FoundAgents<T> {
+    pub cursor: Option<ScanCursor>,
+    pub agents: Vec<T>,
+    pub page_scan: Option<PageScanGrant>,
+}
+
+/// A call of a listing page with no keys or no time to spend cannot make progress.
+fn validate_page_scan(page_scan: Option<PageScanRequest>) -> Result<(), WorkerExecutorError> {
+    match page_scan {
+        Some(page_scan) if page_scan.keys == 0 || page_scan.millis == 0 => {
+            Err(WorkerExecutorError::invalid_request(
+                "The keys and the millis of a page scan must be at least 1",
+            ))
+        }
+        _ => Ok(()),
+    }
 }
 
 fn validate_agent_enumeration_count(count: u64) -> Result<(), WorkerExecutorError> {
@@ -278,16 +316,24 @@ fn decode_invocation_rejection(rejected: InvocationRejected) -> WorkerServiceErr
             .map(TryInto::try_into)
             .transpose()
             .map_err(WorkerServiceError::TypeChecker)
-            .and_then(|agent_id| {
-                agent_id
-                    .map(WorkerServiceError::AgentNotFound)
-                    .ok_or_else(|| WorkerServiceError::Internal(rejected.error.clone()))
+            .and_then(|agent_id| match agent_id {
+                Some(agent_id) => Ok(WorkerServiceError::AgentNotFound(agent_id)),
+                // A key target has no agent ID in the rejection; its typed error names the
+                // agent that was not found.
+                None => rejected
+                    .worker_error
+                    .clone()
+                    .and_then(|error| WorkerExecutorError::try_from(error).ok())
+                    .map(WorkerServiceError::GolemError)
+                    .ok_or_else(|| WorkerServiceError::Internal(rejected.error.clone())),
             })
             .unwrap_or_else(|error| error),
         Ok(InvocationRejectionReason::Unauthorized) => {
             WorkerServiceError::AuthError(AuthServiceError::CouldNotAuthenticate)
         }
-        Ok(InvocationRejectionReason::Internal) => match rejected.worker_error {
+        Ok(
+            InvocationRejectionReason::Internal | InvocationRejectionReason::IdempotencyConflict,
+        ) => match rejected.worker_error {
             Some(worker_error) => worker_error
                 .try_into()
                 .map(WorkerServiceError::GolemError)
@@ -296,6 +342,12 @@ fn decode_invocation_rejection(rejected: InvocationRejected) -> WorkerServiceErr
                         "failed to decode worker execution error: {error}"
                     ))
                 }),
+            None if rejected.reason() == InvocationRejectionReason::IdempotencyConflict => {
+                WorkerServiceError::GolemError(WorkerExecutorError::invalid_request(format!(
+                    "IdempotencyConflict: {}",
+                    rejected.error
+                )))
+            }
             None => WorkerServiceError::Internal(rejected.error),
         },
         _ => WorkerServiceError::TypeChecker(rejected.error),
@@ -344,6 +396,14 @@ fn decode_invocation_result(
             }
         }
     };
+    let background_failure = wire
+        .background_failure
+        .map(|failure| {
+            let error = WorkerExecutorError::try_from(failure)?;
+            BackgroundFailure::try_from(error)
+                .map_err(|error| format!("unexpected background failure: {error}"))
+        })
+        .transpose()?;
     let invocation_status = wire.status.and_then(|status| {
         golem_api_grpc::proto::golem::worker::InvocationStatus::try_from(status)
             .ok()
@@ -364,14 +424,17 @@ fn decode_invocation_result(
         agent_fingerprint: wire
             .agent_fingerprint
             .map(|uuid| AgentFingerprint(uuid.into())),
+        background_failure,
     })
 }
 
 async fn run_one_shot_invocation_session(
     client: &mut WorkerExecutorClient<OtelGrpcService<Channel>>,
     start: InvocationStart,
+    accepted: &OnceLock<AcceptedInvocation>,
 ) -> Result<OneShotInvocationSessionResult, Status> {
     let (requests, receiver) = mpsc::channel(1);
+    let environment_id = start.environment_id;
     let request = InvocationRequest {
         request: Some(invocation_request::Request::Start(start)),
     };
@@ -387,12 +450,54 @@ async fn run_one_shot_invocation_session(
         .invoke_agent_session(ReceiverStream::new(receiver))
         .await?
         .into_inner();
-    collect_one_shot_invocation_session(responses, state).await
+    collect_one_shot_invocation_session(responses, state, accepted, environment_id).await
+}
+
+fn remember_acceptance(
+    accepted: &OnceLock<AcceptedInvocation>,
+    identity: InvocationAccepted,
+    environment_id: Option<golem_api_grpc::proto::golem::common::EnvironmentId>,
+) -> Result<(), String> {
+    let identity = AcceptedInvocation {
+        id: golem_common::model::OwnedInvocationId::new(
+            golem_common::model::AgentId::try_from(
+                identity.agent_id.ok_or("acceptance has no agent ID")?,
+            )?,
+            identity
+                .idempotency_key
+                .ok_or("acceptance has no invocation ID")?
+                .into(),
+        ),
+        environment_id: identity
+            .environment_id
+            .or(environment_id)
+            .ok_or("acceptance has no environment ID")?
+            .try_into()?,
+    };
+    if accepted.get_or_init(|| identity.clone()) != &identity {
+        return Err("invocation identity changed between dispatch attempts".into());
+    }
+    Ok(())
+}
+
+fn accepted_invocation_error(
+    error: WorkerServiceError,
+    accepted: &OnceLock<AcceptedInvocation>,
+) -> WorkerServiceError {
+    match accepted.get() {
+        Some(accepted) => WorkerServiceError::AcceptedInvocation {
+            accepted: accepted.clone(),
+            source: Box::new(error),
+        },
+        None => error,
+    }
 }
 
 async fn collect_one_shot_invocation_session<S>(
     mut responses: S,
     mut state: InvocationSessionState,
+    accepted: &OnceLock<AcceptedInvocation>,
+    environment_id: Option<golem_api_grpc::proto::golem::common::EnvironmentId>,
 ) -> Result<OneShotInvocationSessionResult, Status>
 where
     S: Stream<Item = Result<InvocationResponse, Status>> + Unpin,
@@ -405,7 +510,12 @@ where
             return Ok(protocol_failure(details));
         }
         match response.response {
-            Some(invocation_response::Response::Accepted(_)) => {}
+            Some(invocation_response::Response::Accepted(identity)) => {
+                if let Err(details) = remember_acceptance(accepted, identity, environment_id) {
+                    return Ok(protocol_failure(details));
+                }
+            }
+            Some(invocation_response::Response::Ready(_)) => {}
             Some(invocation_response::Response::Rejected(rejected)) => {
                 terminal_outcome = Some(Ok(OneShotInvocationSessionResult::Rejected(rejected)));
             }
@@ -434,10 +544,8 @@ where
             }
             Some(
                 invocation_response::Response::OutputItem(_)
-                | invocation_response::Response::OutputEnd(_)
-                | invocation_response::Response::OutputError(_)
-                | invocation_response::Response::InputAck(_)
-                | invocation_response::Response::StreamCancel(_),
+                | invocation_response::Response::StreamEnd(_)
+                | invocation_response::Response::InputAck(_),
             ) => {
                 return Ok(protocol_failure(
                     "a non-streaming invocation received a stream frame",
@@ -457,11 +565,47 @@ where
     })
 }
 
+/// The metadata of an existing agent, with the component of its Create entry, which
+/// authorizes requests to the agent. The public metadata has no component.
+#[derive(Clone, Debug)]
+pub struct ExistingAgent {
+    pub metadata: AgentMetadataDto,
+    pub component_id: ComponentId,
+    /// The index of the latest oplog entry other than an invocation settlement.
+    pub state_oplog_index: OplogIndex,
+    pub retained_start: Option<OplogIndex>,
+}
+
+impl TryFrom<golem_api_grpc::proto::golem::worker::AgentMetadata> for ExistingAgent {
+    type Error = String;
+
+    fn try_from(
+        metadata: golem_api_grpc::proto::golem::worker::AgentMetadata,
+    ) -> Result<Self, Self::Error> {
+        let component_id = metadata
+            .component_id
+            .ok_or("Missing component_id in agent metadata")?
+            .try_into()?;
+        let state_oplog_index = OplogIndex::from_u64(metadata.state_oplog_idx);
+        Ok(Self {
+            metadata: metadata.try_into()?,
+            component_id,
+            state_oplog_index,
+            retained_start: None,
+        })
+    }
+}
+
 #[async_trait]
 pub trait WorkerClient: Send + Sync {
+    async fn invocation_handle(
+        &self,
+        request: workerexecutor::v1::InvocationHandleRequest,
+    ) -> WorkerResult<workerexecutor::v1::InvocationHandleSuccess>;
+
     async fn prepare(
         &self,
-        agent_id: &AgentTarget,
+        target: &RoutedTarget,
         environment_variables: HashMap<String, String>,
         config: Vec<AgentConfigEntryDto>,
         ignore_already_existing: bool,
@@ -469,14 +613,15 @@ pub trait WorkerClient: Send + Sync {
         environment_id: EnvironmentId,
         auth_ctx: AuthCtx,
         invocation_context: Option<InvocationContext>,
-        principal: Option<golem_api_grpc::proto::golem::component::Principal>,
+        caller: golem_api_grpc::proto::golem::component::Caller,
         idempotency_key: Option<IdempotencyKey>,
         freshness_disposition: InvocationFreshnessDisposition,
+        invocation: Option<golem_api_grpc::proto::golem::worker::InvocationStart>,
     ) -> WorkerResult<(AgentId, AgentFingerprint)>;
 
     async fn create(
         &self,
-        agent_id: &AgentTarget,
+        target: &RoutedTarget,
         environment_variables: HashMap<String, String>,
         config: Vec<AgentConfigEntryDto>,
         ignore_already_existing: bool,
@@ -484,7 +629,9 @@ pub trait WorkerClient: Send + Sync {
         environment_id: EnvironmentId,
         auth_ctx: AuthCtx,
         invocation_context: Option<InvocationContext>,
-        principal: Option<golem_api_grpc::proto::golem::component::Principal>,
+        caller: golem_api_grpc::proto::golem::component::Caller,
+        idempotency_key: Option<IdempotencyKey>,
+        invocation: Option<golem_api_grpc::proto::golem::worker::InvocationStart>,
     ) -> WorkerResult<(AgentId, AgentFingerprint)>;
 
     async fn connect(
@@ -499,13 +646,13 @@ pub trait WorkerClient: Send + Sync {
         &self,
         agent_id: &AgentId,
         environment_id: EnvironmentId,
+        expected_fingerprint: AgentFingerprint,
         auth_ctx: AuthCtx,
     ) -> WorkerResult<()>;
 
     async fn complete_promise(
         &self,
-        agent_id: &AgentId,
-        oplog_id: u64,
+        promise_id: &PromiseId,
         data: Vec<u8>,
         environment_id: EnvironmentId,
         auth_ctx: AuthCtx,
@@ -516,6 +663,7 @@ pub trait WorkerClient: Send + Sync {
         agent_id: &AgentId,
         recover_immediately: bool,
         environment_id: EnvironmentId,
+        expected_fingerprint: AgentFingerprint,
         auth_ctx: AuthCtx,
     ) -> WorkerResult<()>;
 
@@ -523,63 +671,84 @@ pub trait WorkerClient: Send + Sync {
         &self,
         agent_id: &AgentId,
         environment_id: EnvironmentId,
+        include_retained_start: bool,
         auth_ctx: AuthCtx,
-    ) -> WorkerResult<AgentMetadataDto>;
+    ) -> WorkerResult<ExistingAgent>;
 
+    /// Lists the agents of a type. With `page_scan`, the call is a call of a listing page: it
+    /// takes no fast path, the routing makes one attempt, and the executor scans within the page
+    /// share and time that it grants.
+    #[allow(clippy::too_many_arguments)]
     async fn find_metadata(
         &self,
-        component_id: ComponentId,
+        type_id: TypeId,
         filter: Option<AgentFilter>,
         cursor: ScanCursor,
         count: u64,
         precise: bool,
+        page_scan: Option<PageScanRequest>,
         environment_id: EnvironmentId,
         auth_ctx: AuthCtx,
-    ) -> WorkerResult<(Option<ScanCursor>, Vec<AgentMetadataDto>)>;
+    ) -> WorkerResult<FoundAgents<ExistingAgent>>;
 
     async fn resume(
         &self,
         agent_id: &AgentId,
         force: bool,
         environment_id: EnvironmentId,
+        expected_fingerprint: AgentFingerprint,
         auth_ctx: AuthCtx,
     ) -> WorkerResult<()>;
 
+    /// Updates an agent. `requester` is who asked for the update; the agent records it.
     async fn update(
         &self,
         agent_id: &AgentId,
         update_mode: AgentUpdateMode,
         target_revision: ComponentRevision,
         disable_wakeup: bool,
+        requester: Caller,
         environment_id: EnvironmentId,
+        expected_fingerprint: AgentFingerprint,
         auth_ctx: AuthCtx,
     ) -> WorkerResult<OplogIndex>;
 
+    /// Reads an oplog page. With `range`, the read is a range read: it reads no entry after
+    /// `range.to`, and the response accounts its scan. With `ClaimVisibility::Shown`, the callers
+    /// in the entries hold the users' verified claims; the caller asks for it only after its
+    /// oplog read check.
+    #[allow(clippy::too_many_arguments)]
     async fn get_oplog(
         &self,
         agent_id: &AgentId,
-        from_oplog_index: OplogIndex,
+        from_oplog_index: Option<OplogIndex>,
         cursor: Option<OplogCursor>,
         count: u64,
+        range: Option<OplogRangeRead>,
+        claims: ClaimVisibility,
         environment_id: EnvironmentId,
         auth_ctx: AuthCtx,
     ) -> Result<GetOplogResponse, WorkerServiceError>;
 
+    /// Searches the oplog. `claims` is as for [`WorkerClient::get_oplog`].
     async fn search_oplog(
         &self,
         agent_id: &AgentId,
         request: SearchOplogRequest,
+        claims: ClaimVisibility,
         environment_id: EnvironmentId,
         auth_ctx: AuthCtx,
-    ) -> Result<SearchOplogResponse, WorkerServiceError>;
+    ) -> Result<OplogSearchResponse, WorkerServiceError>;
 
     /// Reads one oplog entry in full. The executor streams the entry in chunks, so the entry
-    /// can be larger than the gRPC message size limit.
+    /// can be larger than the gRPC message size limit. `claims` is as for
+    /// [`WorkerClient::get_oplog`].
     async fn get_oplog_entry(
         &self,
         agent_id: &AgentId,
         oplog_index: OplogIndex,
         component_revision: Option<ComponentRevision>,
+        claims: ClaimVisibility,
         environment_id: EnvironmentId,
         auth_ctx: AuthCtx,
     ) -> Result<PublicOplogEntryWithIndex, WorkerServiceError>;
@@ -603,7 +772,7 @@ pub trait WorkerClient: Send + Sync {
 
     async fn get_file_contents(
         &self,
-        agent_id: &AgentId,
+        target: &RoutedTarget,
         path: CanonicalFilePath,
         selection: FileByteSelection,
         environment_id: EnvironmentId,
@@ -616,6 +785,7 @@ pub trait WorkerClient: Send + Sync {
         agent_id: &AgentId,
         plugin_priority: PluginPriority,
         environment_id: EnvironmentId,
+        expected_fingerprint: AgentFingerprint,
         auth_ctx: AuthCtx,
     ) -> WorkerResult<()>;
 
@@ -624,6 +794,7 @@ pub trait WorkerClient: Send + Sync {
         agent_id: &AgentId,
         plugin_priority: PluginPriority,
         environment_id: EnvironmentId,
+        expected_fingerprint: AgentFingerprint,
         auth_ctx: AuthCtx,
     ) -> WorkerResult<()>;
 
@@ -635,6 +806,8 @@ pub trait WorkerClient: Send + Sync {
         environment_id: EnvironmentId,
         account_id: AccountId,
         account_email: AccountEmail,
+        caller: Caller,
+        expected_fingerprint: AgentFingerprint,
         auth_ctx: AuthCtx,
     ) -> WorkerResult<()>;
 
@@ -644,6 +817,7 @@ pub trait WorkerClient: Send + Sync {
         target: RevertWorkerTarget,
         resolved_revert: Option<ResolvedRevert>,
         environment_id: EnvironmentId,
+        expected_fingerprint: AgentFingerprint,
         auth_ctx: AuthCtx,
     ) -> WorkerResult<()>;
 
@@ -658,28 +832,59 @@ pub trait WorkerClient: Send + Sync {
     async fn cancel_invocation(
         &self,
         agent_id: &AgentId,
-        idempotency_key: &IdempotencyKey,
+        idempotency_key: &golem_common::model::InvocationId,
         environment_id: EnvironmentId,
         auth_ctx: AuthCtx,
-        scheduled: Option<ScheduledInvocationCancellation>,
+        expected_fingerprint: Option<AgentFingerprint>,
     ) -> WorkerResult<bool>;
+
+    /// `None` when the agent has no invocation with this ID.
+    async fn get_invocation(
+        &self,
+        agent_id: &AgentId,
+        invocation_id: &golem_common::model::InvocationId,
+        environment_id: EnvironmentId,
+        auth_ctx: AuthCtx,
+    ) -> WorkerResult<Option<workerexecutor::v1::InvocationSummary>>;
+
+    /// Lists one page. The agent, environment and caller of `request` are filled in here.
+    async fn list_invocations(
+        &self,
+        agent_id: &AgentId,
+        request: workerexecutor::v1::ListInvocationsRequest,
+        environment_id: EnvironmentId,
+        auth_ctx: AuthCtx,
+    ) -> WorkerResult<workerexecutor::v1::ListInvocationsSuccess>;
+
+    async fn lookup_invocations(
+        &self,
+        agent_id: &AgentId,
+        scope: &IdempotencyScope,
+        idempotency_key: &IdempotencyKey,
+        operation: Option<String>,
+        environment_id: EnvironmentId,
+        auth_ctx: AuthCtx,
+    ) -> WorkerResult<Vec<workerexecutor::v1::InvocationSummary>>;
 
     async fn invoke_agent(
         &self,
-        agent_id: &AgentTarget,
+        target: &RoutedTarget,
         method_name: Option<String>,
-        method_parameters: Option<golem_schema::proto::golem::schema::SchemaValue>,
+        method_parameters: Option<golem_common::model::agent::AgentMethodInput>,
         mode: i32,
         schedule_at: Option<::prost_types::Timestamp>,
-        idempotency_key: IdempotencyKey,
+        request_key: InvocationRequestKey,
+        supplied_key: Option<IdempotencyKey>,
         invocation_context: Option<InvocationContext>,
         freshness_disposition: InvocationFreshnessDisposition,
         config: Vec<AgentConfigEntryDto>,
         environment_id: EnvironmentId,
         account_id: AccountId,
         auth_ctx: AuthCtx,
-        principal: golem_api_grpc::proto::golem::component::Principal,
+        caller: golem_api_grpc::proto::golem::component::Caller,
         scope_card: Option<golem_api_grpc::proto::golem::worker::EncodedScopeCard>,
+        expected_fingerprint: Option<AgentFingerprint>,
+        requires_own_record: bool,
     ) -> WorkerResult<AgentInvocationOutput>;
 
     async fn invoke_agent_session(
@@ -796,14 +1001,16 @@ pub trait WorkerClient: Send + Sync {
         &self,
         target_agent_id: &AgentId,
         environment_id: EnvironmentId,
+        component_id: ComponentId,
         component_revision: ComponentRevision,
-        idempotency_key: IdempotencyKey,
+        idempotency_key: golem_common::model::InvocationId,
         account_id: AccountId,
         config: std::collections::HashMap<String, String>,
         metadata: golem_api_grpc::proto::golem::worker::AgentMetadata,
         first_entry_index: OplogIndex,
         entries: Vec<golem_api_grpc::proto::golem::worker::RawOplogEntry>,
         auth_ctx: AuthCtx,
+        caller: golem_api_grpc::proto::golem::component::Caller,
     ) -> WorkerResult<()>;
 }
 
@@ -838,23 +1045,22 @@ impl WorkerExecutorWorkerClient {
 
     async fn find_running_metadata_internal(
         &self,
-        component_id: ComponentId,
+        type_id: TypeId,
+        environment_id: EnvironmentId,
         filter: Option<AgentFilter>,
         auth_ctx: AuthCtx,
-    ) -> WorkerResult<Vec<AgentMetadataDto>> {
+    ) -> WorkerResult<Vec<ExistingAgent>> {
         let result = self.call_worker_executor(
             AllExecutors,
             "get_running_workers_metadata",
             move |worker_executor_client| {
-                let component_id: golem_api_grpc::proto::golem::component::ComponentId =
-                    component_id.into();
-
                 Box::pin(
                     worker_executor_client.get_running_workers_metadata(
                         workerexecutor::v1::GetRunningWorkersMetadataRequest {
-                            component_id: Some(component_id),
+                            type_id: type_id.get(),
                             filter: filter.clone().map(|f| f.into()),
-                            auth_ctx: Some(auth_ctx.clone().into())
+                            auth_ctx: Some(auth_ctx.clone().into()),
+                            environment_id: Some(environment_id.into()),
                         }
                     )
                 )
@@ -868,7 +1074,7 @@ impl WorkerExecutorWorkerClient {
                                                                                                                 workers
                                                                                                             })),
                         } => {
-                            let workers: Vec<AgentMetadataDto> = workers.into_iter().map(|w| w.try_into()).collect::<Result<Vec<_>, _>>().map_err(|_| WorkerExecutorError::unknown("Convert response error"))?;
+                            let workers: Vec<ExistingAgent> = workers.into_iter().map(|w| w.try_into()).collect::<Result<Vec<_>, _>>().map_err(|_| WorkerExecutorError::unknown("Convert response error"))?;
                             Ok(workers)
                         }
                         workerexecutor::v1::GetRunningWorkersMetadataResponse {
@@ -887,30 +1093,35 @@ impl WorkerExecutorWorkerClient {
         Ok(result.into_iter().flatten().collect())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn find_metadata_internal(
         &self,
-        component_id: ComponentId,
+        type_id: TypeId,
         filter: Option<AgentFilter>,
         cursor: ScanCursor,
         count: u64,
         precise: bool,
+        page_scan: Option<PageScanRequest>,
         environment_id: EnvironmentId,
         auth_ctx: AuthCtx,
-    ) -> WorkerResult<(Option<ScanCursor>, Vec<AgentMetadataDto>)> {
+    ) -> WorkerResult<FoundAgents<ExistingAgent>> {
         let result = self
             .call_worker_executor(
-                RandomExecutor,
+                RandomExecutor {
+                    replayable: page_scan.is_none(),
+                },
                 "get_workers_metadata",
                 move |worker_executor_client| {
                     Box::pin(worker_executor_client.get_workers_metadata(
                         workerexecutor::v1::GetWorkersMetadataRequest {
-                            component_id: Some(component_id.into()),
+                            type_id: type_id.get(),
                             filter: filter.clone().map(|f| f.into()),
                             cursor: Some(cursor.clone().into()),
                             count,
                             precise,
                             environment_id: Some(environment_id.into()),
                             auth_ctx: Some(auth_ctx.clone().into()),
+                            page_scan: page_scan.map(Into::into),
                         },
                     ))
                 },
@@ -921,6 +1132,7 @@ impl WorkerExecutorWorkerClient {
                                 workerexecutor::v1::GetWorkersMetadataSuccessResponse {
                                     workers,
                                     cursor,
+                                    page_scan,
                                 },
                             )),
                     } => {
@@ -933,7 +1145,11 @@ impl WorkerExecutorWorkerClient {
                                     "Unexpected worker metadata in response: {err}"
                                 ))
                             })?;
-                        Ok((cursor.map(|c| c.into()), workers))
+                        Ok(FoundAgents {
+                            cursor: cursor.map(|c| c.into()),
+                            agents: workers,
+                            page_scan: page_scan.map(Into::into),
+                        })
                     }
                     workerexecutor::v1::GetWorkersMetadataResponse {
                         result:
@@ -972,10 +1188,51 @@ impl HasWorkerExecutorClients for WorkerExecutorWorkerClient {
 }
 
 #[async_trait]
+#[golem_async_trait::region_simple]
 impl WorkerClient for WorkerExecutorWorkerClient {
+    async fn invocation_handle(
+        &self,
+        request: workerexecutor::v1::InvocationHandleRequest,
+    ) -> WorkerResult<workerexecutor::v1::InvocationHandleSuccess> {
+        use crate::service::worker::{AgentCall, ResponseMapResult};
+        let agent_id = request
+            .agent_id
+            .ok_or_else(|| WorkerExecutorError::invalid_request("agent_id not found"))?
+            .try_into()
+            .map_err(WorkerExecutorError::invalid_request)?;
+        self.call_worker_executor(
+            AgentCall {
+                agent_id,
+                replayable: false,
+            },
+            "invocation_handle",
+            move |client| Box::pin(client.invocation_handle(request.clone())),
+            |response: tonic::Response<workerexecutor::v1::InvocationHandleResponse>| match response
+                .into_inner()
+                .result
+            {
+                Some(workerexecutor::v1::invocation_handle_response::Result::Success(success)) => {
+                    Ok(success)
+                }
+                Some(workerexecutor::v1::invocation_handle_response::Result::Failure(error)) => {
+                    // A routing failure may follow target acquisition. Do not resolve a new
+                    // incarnation transparently after an observer has pinned its owner.
+                    Err(ResponseMapResult::Other(WorkerServiceError::GolemError(
+                        error
+                            .try_into()
+                            .unwrap_or_else(WorkerExecutorError::unknown),
+                    )))
+                }
+                None => Err("Empty invocation handle response".into()),
+            },
+            WorkerServiceError::InternalCallError,
+        )
+        .await
+    }
+
     async fn prepare(
         &self,
-        agent_id: &AgentTarget,
+        target: &RoutedTarget,
         environment_variables: HashMap<String, String>,
         config: Vec<AgentConfigEntryDto>,
         ignore_already_existing: bool,
@@ -983,46 +1240,45 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         environment_id: EnvironmentId,
         auth_ctx: AuthCtx,
         invocation_context: Option<InvocationContext>,
-        principal: Option<golem_api_grpc::proto::golem::component::Principal>,
+        caller: golem_api_grpc::proto::golem::component::Caller,
         idempotency_key: Option<IdempotencyKey>,
         freshness_disposition: InvocationFreshnessDisposition,
+        invocation: Option<golem_api_grpc::proto::golem::worker::InvocationStart>,
     ) -> WorkerResult<(AgentId, AgentFingerprint)> {
-        let target = agent_id;
-        let AgentTarget::Current(agent_id) = target;
-        let agent_id_clone = agent_id.clone();
+        let agent_id = target.agent_id;
+        let (constructor, unkeyed_id, component_id) = target.create_fields()?;
         let first_dispatch = Arc::new(AtomicBool::new(true));
         let fingerprint = self
             .call_worker_executor(
-                target.clone(),
+                agent_id,
                 "prepare_worker",
                 move |client| {
                     let freshness_disposition =
                         freshness_disposition_for_dispatch(freshness_disposition, &first_dispatch);
                     Box::pin(client.prepare_worker(CreateWorkerRequest {
-                        agent_id: Some(agent_id_clone.clone().into()),
+                        constructor: Some(constructor.clone()),
+                        unkeyed_id,
+                        component_id: Some(component_id.into()),
                         env: environment_variables.clone(),
                         config: config.clone().into_iter().map(Into::into).collect(),
                         component_owner_account_id: Some(account_id.into()),
                         environment_id: Some(environment_id.into()),
                         ignore_already_existing,
                         auth_ctx: Some(auth_ctx.clone().into()),
-                        principal: principal.clone(),
+                        caller: Some(caller.clone()),
                         invocation_context: invocation_context.clone(),
                         idempotency_key: idempotency_key.clone().map(Into::into),
+                        invocation: invocation.clone(),
                         freshness_disposition: match freshness_disposition {
                             InvocationFreshnessDisposition::KnownFresh => golem_api_grpc::proto::golem::worker::InvocationFreshnessDisposition::KnownFresh as i32,
                             InvocationFreshnessDisposition::MayExist => golem_api_grpc::proto::golem::worker::InvocationFreshnessDisposition::MayExist as i32,
                         },
                     }))
                 },
-                |response| match response.into_inner() {
+                move |response| match response.into_inner() {
                     workerexecutor::v1::CreateWorkerResponse {
-                        result: Some(workerexecutor::v1::create_worker_response::Result::Success(
-                            workerexecutor::v1::CreateWorkerSuccessResponse {
-                                instance_id: Some(id),
-                            },
-                        )),
-                    } => Ok(AgentFingerprint(id.into())),
+                        result: Some(workerexecutor::v1::create_worker_response::Result::Success(success)),
+                    } => created_fingerprint(success, agent_id),
                     workerexecutor::v1::CreateWorkerResponse {
                         result: Some(workerexecutor::v1::create_worker_response::Result::Failure(error)),
                     } => Err(error.into()),
@@ -1032,12 +1288,12 @@ impl WorkerClient for WorkerExecutorWorkerClient {
             )
             .await?;
 
-        Ok((agent_id.clone(), fingerprint))
+        Ok((agent_id, fingerprint))
     }
 
     async fn create(
         &self,
-        agent_id: &AgentTarget,
+        target: &RoutedTarget,
         environment_variables: HashMap<String, String>,
         config: Vec<AgentConfigEntryDto>,
         ignore_already_existing: bool,
@@ -1045,21 +1301,24 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         environment_id: EnvironmentId,
         auth_ctx: AuthCtx,
         invocation_context: Option<InvocationContext>,
-        principal: Option<golem_api_grpc::proto::golem::component::Principal>,
+        caller: golem_api_grpc::proto::golem::component::Caller,
+        idempotency_key: Option<IdempotencyKey>,
+        invocation: Option<golem_api_grpc::proto::golem::worker::InvocationStart>,
     ) -> WorkerResult<(AgentId, AgentFingerprint)> {
-        let target = agent_id;
-        let AgentTarget::Current(agent_id) = target;
-        let agent_id_clone = agent_id.clone();
+        let agent_id = target.agent_id;
+        let (constructor, unkeyed_id, component_id) = target.create_fields()?;
         let account_id_clone = account_id;
+        let idempotency_key = idempotency_key.unwrap_or_else(IdempotencyKey::fresh);
         let fingerprint = self
             .call_worker_executor(
-                target.clone(),
+                agent_id,
                 "create_worker",
                 move |worker_executor_client| {
-                    let agent_id = agent_id_clone.clone();
                     Box::pin(
                         worker_executor_client.create_worker(CreateWorkerRequest {
-                            agent_id: Some(agent_id.into()),
+                            constructor: Some(constructor.clone()),
+                            unkeyed_id,
+                            component_id: Some(component_id.into()),
                             env: environment_variables.clone(),
                             config: config
                                 .clone()
@@ -1072,22 +1331,19 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                             environment_id: Some(environment_id.into()),
                             ignore_already_existing,
                             auth_ctx: Some(auth_ctx.clone().into()),
-                            principal: principal.clone(),
+                            caller: Some(caller.clone()),
                             invocation_context: invocation_context.clone(),
-                            idempotency_key: None,
+                            idempotency_key: Some(idempotency_key.clone().into()),
                             freshness_disposition: 0,
+                            invocation: invocation.clone(),
                         }),
                     )
                 },
-                |response| match response.into_inner() {
+                move |response| match response.into_inner() {
                     workerexecutor::v1::CreateWorkerResponse {
                         result:
-                            Some(workerexecutor::v1::create_worker_response::Result::Success(
-                                workerexecutor::v1::CreateWorkerSuccessResponse {
-                                    instance_id: Some(u),
-                                },
-                            )),
-                    } => Ok(AgentFingerprint(u.into())),
+                            Some(workerexecutor::v1::create_worker_response::Result::Success(success)),
+                    } => created_fingerprint(success, agent_id),
                     workerexecutor::v1::CreateWorkerResponse {
                         result:
                             Some(workerexecutor::v1::create_worker_response::Result::Failure(err)),
@@ -1098,7 +1354,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
             )
             .await?;
 
-        Ok((agent_id.clone(), fingerprint))
+        Ok((agent_id, fingerprint))
     }
 
     async fn connect(
@@ -1108,27 +1364,28 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         account_id: AccountId,
         auth_ctx: AuthCtx,
     ) -> WorkerResult<WorkerStream<LogEvent>> {
-        let agent_id_clone = agent_id.clone();
+        let agent_id_clone = *agent_id;
         let account_id_clone = account_id;
-        let agent_id_err = agent_id.clone();
+        let agent_id_err = *agent_id;
         let stream = self
             .call_worker_executor(
-                agent_id.clone(),
+                *agent_id,
                 "connect_worker",
                 move |worker_executor_client| {
                     Box::pin(worker_executor_client.connect_worker(ConnectWorkerRequest {
-                        agent_id: Some(agent_id_clone.clone().into()),
+                        agent_id: Some(agent_id_clone.into()),
                         component_owner_account_id: Some(account_id_clone.into()),
                         environment_id: Some(environment_id.into()),
                         auth_ctx: Some(auth_ctx.clone().into()),
-                        principal: None,
+                        // The 1.6 load caller; the caller of Golem-started work is set later.
+                        caller: Some(Caller::anonymous().into()),
                     }))
                 },
                 |response| Ok(WorkerStream::new(response.into_inner())),
                 |error| match error {
                     CallWorkerExecutorError::FailedToConnectToPod(status) => {
                         if status.code() == Code::NotFound {
-                            WorkerServiceError::AgentNotFound(agent_id_err.clone())
+                            WorkerServiceError::AgentNotFound(agent_id_err)
                         } else if let Some(error) =
                             WorkerExecutorError::from_status_details(&status)
                         {
@@ -1151,6 +1408,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         &self,
         agent_id: &AgentId,
         environment_id: EnvironmentId,
+        expected_fingerprint: AgentFingerprint,
         auth_ctx: AuthCtx,
     ) -> WorkerResult<()> {
         // Built once here, cloned per attempt below, the same way
@@ -1158,11 +1416,12 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         // request as the first.
         let request = workerexecutor::v1::DeleteWorkerRequest {
             agent_id: Some(golem_api_grpc::proto::golem::worker::AgentId::from(
-                agent_id.clone(),
+                *agent_id,
             )),
             environment_id: Some(environment_id.into()),
             auth_ctx: Some(auth_ctx.into()),
-            principal: None,
+            caller: Some(Caller::anonymous().into()),
+            expected_fingerprint: Some(expected_fingerprint.0.into()),
         };
 
         // How many times the request has been handed to a connection. Both
@@ -1181,7 +1440,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         let dispatches = Arc::new(AtomicU64::new(0));
 
         self.call_worker_executor(
-            agent_id.clone(),
+            *agent_id,
             "delete_worker",
             {
                 let dispatches = dispatches.clone();
@@ -1203,20 +1462,16 @@ impl WorkerClient for WorkerExecutorWorkerClient {
 
     async fn complete_promise(
         &self,
-        agent_id: &AgentId,
-        oplog_id: u64,
+        promise_id: &PromiseId,
         data: Vec<u8>,
         environment_id: EnvironmentId,
         auth_ctx: AuthCtx,
     ) -> WorkerResult<bool> {
-        let promise_id = PromiseId {
-            agent_id: agent_id.clone(),
-            oplog_idx: OplogIndex::from_u64(oplog_id),
-        };
+        let promise_id = promise_id.clone();
 
         let result = self
             .call_worker_executor(
-                agent_id.clone(),
+                promise_id.agent_id,
                 "complete_promise",
                 move |worker_executor_client| {
                     let promise_id = promise_id.clone();
@@ -1261,21 +1516,23 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         agent_id: &AgentId,
         recover_immediately: bool,
         environment_id: EnvironmentId,
+        expected_fingerprint: AgentFingerprint,
         auth_ctx: AuthCtx,
     ) -> WorkerResult<()> {
-        let agent_id = agent_id.clone();
+        let agent_id = *agent_id;
         self.call_worker_executor(
-            agent_id.clone(),
+            agent_id,
             "interrupt_worker",
             move |worker_executor_client| {
-                let agent_id = agent_id.clone();
+                let agent_id = agent_id;
                 Box::pin(
                     worker_executor_client.interrupt_worker(InterruptWorkerRequest {
                         agent_id: Some(agent_id.into()),
                         recover_immediately,
                         environment_id: Some(environment_id.into()),
+                        expected_fingerprint: Some(expected_fingerprint.0.into()),
                         auth_ctx: Some(auth_ctx.clone().into()),
-                        principal: None,
+                        caller: Some(Caller::anonymous().into()),
                     }),
                 )
             },
@@ -1300,19 +1557,21 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         &self,
         agent_id: &AgentId,
         environment_id: EnvironmentId,
+        include_retained_start: bool,
         auth_ctx: AuthCtx,
-    ) -> WorkerResult<AgentMetadataDto> {
-        let agent_id = agent_id.clone();
+    ) -> WorkerResult<ExistingAgent> {
+        let agent_id = *agent_id;
         let metadata = self.call_worker_executor(
-            agent_id.clone(),
+            agent_id,
             "get_metadata",
             move |worker_executor_client| {
-                let agent_id = agent_id.clone();
+                let agent_id = agent_id;
                 Box::pin(worker_executor_client.get_agent_metadata(
                     workerexecutor::v1::GetAgentMetadataRequest {
-                        agent_id: Some(golem_api_grpc::proto::golem::worker::AgentId::from(agent_id.clone())),
+                        agent_id: Some(golem_api_grpc::proto::golem::worker::AgentId::from(agent_id)),
                         environment_id: Some(environment_id.into()),
-                        auth_ctx: Some(auth_ctx.clone().into())
+                        auth_ctx: Some(auth_ctx.clone().into()),
+                        include_retained_start,
                     }
                 ))
             },
@@ -1321,12 +1580,18 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                     workerexecutor::v1::GetAgentMetadataResponse {
                         result:
                         Some(workerexecutor::v1::get_agent_metadata_response::Result::Success(metadata)),
+                        retained_start,
                     } => {
-                        Ok(metadata.try_into().unwrap())
+                        let mut existing: ExistingAgent = metadata
+                            .try_into()
+                            .map_err(|err: String| ResponseMapResult::Other(WorkerServiceError::Internal(err)))?;
+                        existing.retained_start = retained_start.map(OplogIndex::from_u64);
+                        Ok(existing)
                     }
                     workerexecutor::v1::GetAgentMetadataResponse {
                         result:
                         Some(workerexecutor::v1::get_agent_metadata_response::Result::Failure(err)),
+                        ..
                     } => {
                         Err(err.into())
                     }
@@ -1343,34 +1608,50 @@ impl WorkerClient for WorkerExecutorWorkerClient {
 
     async fn find_metadata(
         &self,
-        component_id: ComponentId,
+        type_id: TypeId,
         filter: Option<AgentFilter>,
         cursor: ScanCursor,
         count: u64,
         precise: bool,
+        page_scan: Option<PageScanRequest>,
         environment_id: EnvironmentId,
         auth_ctx: AuthCtx,
-    ) -> WorkerResult<(Option<ScanCursor>, Vec<AgentMetadataDto>)> {
+    ) -> WorkerResult<FoundAgents<ExistingAgent>> {
         validate_agent_enumeration_count(count)?;
+        validate_page_scan(page_scan)?;
 
-        if can_use_running_metadata_fast_path(&filter, &cursor) {
+        if let Some(running_filter) =
+            running_metadata_fast_path_filter(&filter, &cursor, page_scan.is_some())
+        {
             let result = self
-                .find_running_metadata_internal(component_id, filter, auth_ctx)
+                .find_running_metadata_internal(
+                    type_id,
+                    environment_id,
+                    Some(running_filter),
+                    auth_ctx.clone(),
+                )
                 .await?;
-
-            Ok((None, result.into_iter().take(count as usize).collect()))
-        } else {
-            self.find_metadata_internal(
-                component_id,
-                filter,
-                cursor,
-                count,
-                precise,
-                environment_id,
-                auth_ctx,
-            )
-            .await
+            // The fast path returns no cursor, so it is only complete when every match fits in
+            // one page.
+            if result.len() <= count as usize {
+                return Ok(FoundAgents {
+                    cursor: None,
+                    agents: result,
+                    page_scan: None,
+                });
+            }
         }
+        self.find_metadata_internal(
+            type_id,
+            filter,
+            cursor,
+            count,
+            precise,
+            page_scan,
+            environment_id,
+            auth_ctx,
+        )
+        .await
     }
 
     async fn resume(
@@ -1378,20 +1659,22 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         agent_id: &AgentId,
         force: bool,
         environment_id: EnvironmentId,
+        expected_fingerprint: AgentFingerprint,
         auth_ctx: AuthCtx,
     ) -> WorkerResult<()> {
-        let agent_id = agent_id.clone();
+        let agent_id = *agent_id;
         self.call_worker_executor(
-            agent_id.clone(),
+            agent_id,
             "resume_worker",
             move |worker_executor_client| {
-                let agent_id = agent_id.clone();
+                let agent_id = agent_id;
                 Box::pin(worker_executor_client.resume_worker(ResumeWorkerRequest {
                     agent_id: Some(agent_id.into()),
                     force: Some(force),
                     environment_id: Some(environment_id.into()),
+                    expected_fingerprint: Some(expected_fingerprint.0.into()),
                     auth_ctx: Some(auth_ctx.clone().into()),
-                    principal: None,
+                    caller: Some(Caller::anonymous().into()),
                 }))
             },
             |response| match response.into_inner() {
@@ -1415,24 +1698,27 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         update_mode: AgentUpdateMode,
         target_revision: ComponentRevision,
         disable_wakeup: bool,
+        requester: Caller,
         environment_id: EnvironmentId,
+        expected_fingerprint: AgentFingerprint,
         auth_ctx: AuthCtx,
     ) -> WorkerResult<OplogIndex> {
-        let agent_id = agent_id.clone();
+        let agent_id = *agent_id;
         self.call_worker_executor(
-            agent_id.clone(),
+            agent_id,
             "update_worker",
             move |worker_executor_client| {
-                let agent_id = agent_id.clone();
+                let agent_id = agent_id;
                 Box::pin(worker_executor_client.update_worker(UpdateWorkerRequest {
                     agent_id: Some(agent_id.into()),
                     mode: golem_api_grpc::proto::golem::worker::UpdateMode::from(update_mode)
                         as i32,
                     target_revision: target_revision.into(),
                     environment_id: Some(environment_id.into()),
+                    expected_fingerprint: Some(expected_fingerprint.0.into()),
                     auth_ctx: Some(auth_ctx.clone().into()),
                     disable_wakeup,
-                    principal: None,
+                    caller: Some(requester.clone().into()),
                 }))
             },
             |response| match response.into_inner() {
@@ -1452,28 +1738,37 @@ impl WorkerClient for WorkerExecutorWorkerClient {
     async fn get_oplog(
         &self,
         agent_id: &AgentId,
-        from_oplog_index: OplogIndex,
+        from_oplog_index: Option<OplogIndex>,
         cursor: Option<OplogCursor>,
         count: u64,
+        range: Option<OplogRangeRead>,
+        claims: ClaimVisibility,
         environment_id: EnvironmentId,
         auth_ctx: AuthCtx,
     ) -> Result<GetOplogResponse, WorkerServiceError> {
-        let agent_id = agent_id.clone();
+        let agent_id = *agent_id;
+        // A range read is sent at most once: an attempt that failed after it was sent can have
+        // spent scan allowance that no response reports, and a replay would spend it again.
+        let target = AgentCall {
+            agent_id,
+            replayable: range.is_none(),
+        };
         self.call_worker_executor(
-            agent_id.clone(),
+            target,
             "get_oplog",
             move |worker_executor_client| {
-                let agent_id = agent_id.clone();
-                Box::pin(
-                    worker_executor_client.get_oplog(workerexecutor::v1::GetOplogRequest {
-                        agent_id: Some(agent_id.into()),
-                        from_oplog_index: from_oplog_index.into(),
-                        cursor: cursor.clone().map(|c| c.into()),
-                        count,
-                        environment_id: Some(environment_id.into()),
-                        auth_ctx: Some(auth_ctx.clone().into()),
-                    }),
-                )
+                let request = workerexecutor::v1::GetOplogRequest {
+                    agent_id: Some(agent_id.into()),
+                    from_oplog_index: from_oplog_index.map(Into::into),
+                    cursor: cursor.clone().map(|c| c.into()),
+                    count,
+                    environment_id: Some(environment_id.into()),
+                    auth_ctx: Some(auth_ctx.clone().into()),
+                    to_oplog_index: range.map(|range| range.to.into()),
+                    scan_allowance: range.and_then(|range| range.allowance).map(Into::into),
+                    claims: claims.to_protobuf(),
+                };
+                Box::pin(worker_executor_client.get_oplog(request))
             },
             |response| match response.into_inner() {
                 workerexecutor::v1::GetOplogResponse {
@@ -1484,6 +1779,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                                 next,
                                 first_index_in_chunk,
                                 last_index,
+                                scan,
                             },
                         )),
                 } => {
@@ -1496,11 +1792,22 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                                 "Unexpected oplog entries in error: {err}"
                             ))
                         })?;
+                    let scan = scan
+                        .map(OplogScan::try_from)
+                        .transpose()
+                        .map_err(WorkerExecutorError::unknown)?;
+                    if range.is_some() && scan.is_none() {
+                        return Err(WorkerExecutorError::unknown(
+                            "The oplog range read has no scan accounting",
+                        )
+                        .into());
+                    }
                     Ok(GetOplogResponse {
                         entries,
                         next: next.map(|c| c.into()),
                         first_index_in_chunk,
                         last_index,
+                        scan,
                     })
                 }
                 workerexecutor::v1::GetOplogResponse {
@@ -1518,6 +1825,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         agent_id: &AgentId,
         oplog_index: OplogIndex,
         component_revision: Option<ComponentRevision>,
+        claims: ClaimVisibility,
         environment_id: EnvironmentId,
         auth_ctx: AuthCtx,
     ) -> Result<PublicOplogEntryWithIndex, WorkerServiceError> {
@@ -1526,17 +1834,18 @@ impl WorkerClient for WorkerExecutorWorkerClient {
             .acquire()
             .await
             .expect("the oplog entry read semaphore is never closed");
-        let agent_id = agent_id.clone();
+        let agent_id = *agent_id;
         self.call_worker_executor(
-            agent_id.clone(),
+            agent_id,
             "get_oplog_entry",
             move |worker_executor_client| {
                 let request = workerexecutor::v1::GetOplogEntryRequest {
-                    agent_id: Some(agent_id.clone().into()),
+                    agent_id: Some(agent_id.into()),
                     environment_id: Some(environment_id.into()),
                     auth_ctx: Some(auth_ctx.clone().into()),
                     oplog_index: oplog_index.into(),
                     component_revision: component_revision.map(Into::into),
+                    claims: claims.to_protobuf(),
                 };
                 Box::pin(async move {
                     use workerexecutor::v1::get_oplog_entry_response::Result as Frame;
@@ -1580,26 +1889,27 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         &self,
         agent_id: &AgentId,
         request: SearchOplogRequest,
+        claims: ClaimVisibility,
         environment_id: EnvironmentId,
         auth_ctx: AuthCtx,
-    ) -> Result<SearchOplogResponse, WorkerServiceError> {
-        let agent_id = agent_id.clone();
+    ) -> Result<OplogSearchResponse, WorkerServiceError> {
+        let agent_id = *agent_id;
         self.call_worker_executor(
-            agent_id.clone(),
+            agent_id,
             "search_oplog",
             move |worker_executor_client| {
-                let agent_id = agent_id.clone();
-                let request = request.clone();
+                let agent_id = agent_id;
                 Box::pin(
                     worker_executor_client.search_oplog(workerexecutor::v1::SearchOplogRequest {
                         agent_id: Some(agent_id.into()),
-                        text: request.text,
-                        cursor: request.cursor.map(Into::into),
+                        query: request.text.clone().unwrap_or_default(),
+                        cursor: request.cursor.clone().map(Into::into),
                         count: request.count,
-                        environment_id: Some(environment_id.into()),
-                        auth_ctx: Some(auth_ctx.clone().into()),
                         from_timestamp_millis: request.from.map(|timestamp| timestamp.to_millis()),
                         to_timestamp_millis: request.to.map(|timestamp| timestamp.to_millis()),
+                        environment_id: Some(environment_id.into()),
+                        auth_ctx: Some(auth_ctx.clone().into()),
+                        claims: claims.to_protobuf(),
                     }),
                 )
             },
@@ -1621,18 +1931,18 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                         .map(|e| e.try_into())
                         .collect::<Result<Vec<_>, _>>()
                         .map_err(|err| WorkerExecutorError::unknown(format!("Unexpected oplog entries in error: {err}")))?;
-                    Ok(SearchOplogResponse {
+                    Ok(OplogSearchResponse {
                         entries,
                         next: next.map(|c| c.into()),
                         scanned_through_index,
-                        last_index,
                         scan_limit_reached,
+                        last_index,
                     })
                 }
-                GrpcSearchOplogResponse {
+                SearchOplogResponse {
                     result: Some(workerexecutor::v1::search_oplog_response::Result::Failure(err)),
                 } => Err(err.into()),
-                GrpcSearchOplogResponse { .. } => Err("Empty response".into()),
+                SearchOplogResponse { .. } => Err("Empty response".into()),
             },
             WorkerServiceError::InternalCallError,
         )
@@ -1647,13 +1957,13 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         account_id: AccountId,
         auth_ctx: AuthCtx,
     ) -> WorkerResult<Vec<ComponentFileSystemNode>> {
-        let agent_id = agent_id.clone();
+        let agent_id = *agent_id;
         let path_clone = path.clone();
         self.call_worker_executor(
-            agent_id.clone(),
+            agent_id,
             "get_file_system_node",
             move |worker_executor_client| {
-                let agent_id = agent_id.clone();
+                let agent_id = agent_id;
                 Box::pin(
                     worker_executor_client.get_file_system_node(workerexecutor::v1::GetFileSystemNodeRequest {
                         agent_id: Some(agent_id.into()),
@@ -1661,7 +1971,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                         path: path_clone.to_string(),
                         environment_id: Some(environment_id.into()),
                         auth_ctx: Some(auth_ctx.clone().into()),
-                        principal: None,
+                        caller: Some(Caller::anonymous().into()),
                     }),
                 )
             },
@@ -1709,19 +2019,19 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         account_id: AccountId,
         auth_ctx: AuthCtx,
     ) -> WorkerResult<Vec<StoredCard>> {
-        let agent_id = agent_id.clone();
+        let agent_id = *agent_id;
         self.call_worker_executor(
-            agent_id.clone(),
+            agent_id,
             "get_agent_wallet",
             move |worker_executor_client| {
-                let agent_id = agent_id.clone();
+                let agent_id = agent_id;
                 Box::pin(worker_executor_client.get_agent_wallet(
                     workerexecutor::v1::GetAgentWalletRequest {
                         agent_id: Some(agent_id.into()),
                         component_owner_account_id: Some(account_id.into()),
                         environment_id: Some(environment_id.into()),
                         auth_ctx: Some(auth_ctx.clone().into()),
-                        principal: None,
+                        caller: Some(Caller::anonymous().into()),
                     },
                 ))
             },
@@ -1757,7 +2067,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
 
     async fn get_file_contents(
         &self,
-        agent_id: &AgentId,
+        target: &RoutedTarget,
         path: CanonicalFilePath,
         selection: FileByteSelection,
         environment_id: EnvironmentId,
@@ -1766,20 +2076,22 @@ impl WorkerClient for WorkerExecutorWorkerClient {
     ) -> WorkerResult<FileReadResponse> {
         validate_file_read_path(path.as_abs_str()).map_err(WorkerServiceError::FileRead)?;
         selection.validate().map_err(WorkerServiceError::FileRead)?;
-        let agent_id = agent_id.clone();
+        let agent_id = target.agent_id;
+        let (target, _, component_id) = target.invoke_fields();
         let path_clone = path.clone();
         let (first, stream) = self
             .call_worker_executor(
-                agent_id.clone(),
+                agent_id,
                 "read_file",
                 move |worker_executor_client| {
                     let request = workerexecutor::v1::GetFileContentsRequest {
-                            agent_id: Some(agent_id.clone().into()),
+                            target: Some(target.clone()),
+                            component_id,
                             component_owner_account_id: Some(account_id.into()),
                             file_path: path_clone.to_string(),
                             environment_id: Some(environment_id.into()),
                             auth_ctx: Some(auth_ctx.clone().into()),
-                            principal: None,
+                            caller: Some(Caller::anonymous().into()),
                             selection: Some(selection.into()),
                         };
                     Box::pin(async move {
@@ -1812,21 +2124,23 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         agent_id: &AgentId,
         plugin_priority: PluginPriority,
         environment_id: EnvironmentId,
+        expected_fingerprint: AgentFingerprint,
         auth_ctx: AuthCtx,
     ) -> WorkerResult<()> {
-        let agent_id = agent_id.clone();
+        let agent_id = *agent_id;
         self.call_worker_executor(
-            agent_id.clone(),
+            agent_id,
             "activate_plugin",
             move |worker_executor_client| {
-                let agent_id = agent_id.clone();
+                let agent_id = agent_id;
                 Box::pin(
                     worker_executor_client.activate_plugin(ActivatePluginRequest {
                         agent_id: Some(agent_id.into()),
                         plugin_priority: plugin_priority.0,
                         environment_id: Some(environment_id.into()),
+                        expected_fingerprint: Some(expected_fingerprint.0.into()),
                         auth_ctx: Some(auth_ctx.clone().into()),
-                        principal: None,
+                        caller: Some(Caller::anonymous().into()),
                     }),
                 )
             },
@@ -1852,21 +2166,23 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         agent_id: &AgentId,
         plugin_priority: PluginPriority,
         environment_id: EnvironmentId,
+        expected_fingerprint: AgentFingerprint,
         auth_ctx: AuthCtx,
     ) -> WorkerResult<()> {
-        let agent_id = agent_id.clone();
+        let agent_id = *agent_id;
         self.call_worker_executor(
-            agent_id.clone(),
+            agent_id,
             "deactivate_plugin",
             move |worker_executor_client| {
-                let agent_id = agent_id.clone();
+                let agent_id = agent_id;
                 Box::pin(
                     worker_executor_client.deactivate_plugin(DeactivatePluginRequest {
                         agent_id: Some(agent_id.into()),
                         plugin_priority: plugin_priority.0,
                         environment_id: Some(environment_id.into()),
+                        expected_fingerprint: Some(expected_fingerprint.0.into()),
                         auth_ctx: Some(auth_ctx.clone().into()),
-                        principal: None,
+                        caller: Some(Caller::anonymous().into()),
                     }),
                 )
             },
@@ -1895,25 +2211,29 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         environment_id: EnvironmentId,
         account_id: AccountId,
         account_email: AccountEmail,
+        caller: Caller,
+        expected_fingerprint: AgentFingerprint,
         auth_ctx: AuthCtx,
     ) -> WorkerResult<()> {
-        let source_agent_id = source_agent_id.clone();
-        let target_agent_id = target_agent_id.clone();
+        let source_agent_id = *source_agent_id;
+        let target_agent_id = *target_agent_id;
+        let caller: golem_api_grpc::proto::golem::component::Caller = caller.into();
         self.call_worker_executor(
-            source_agent_id.clone(),
+            source_agent_id,
             "fork_worker",
             move |worker_executor_client| {
-                let source_agent_id = source_agent_id.clone();
-                let target_agent_id = target_agent_id.clone();
+                let source_agent_id = source_agent_id;
+                let target_agent_id = target_agent_id;
                 Box::pin(worker_executor_client.fork_worker(ForkWorkerRequest {
                     source_agent_id: Some(source_agent_id.into()),
                     target_agent_id: Some(target_agent_id.into()),
                     component_owner_account_id: Some(account_id.into()),
                     component_owner_account_email: account_email.as_str().to_string(),
                     oplog_index_cutoff: oplog_index_cut_off.into(),
+                    expected_fingerprint: Some(expected_fingerprint.0.into()),
                     environment_id: Some(environment_id.into()),
                     auth_ctx: Some(auth_ctx.clone().into()),
-                    principal: None,
+                    caller: Some(caller.clone()),
                 }))
             },
             |response| match response.into_inner() {
@@ -1937,26 +2257,27 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         target: RevertWorkerTarget,
         resolved_revert: Option<ResolvedRevert>,
         environment_id: EnvironmentId,
+        expected_fingerprint: AgentFingerprint,
         auth_ctx: AuthCtx,
     ) -> WorkerResult<()> {
-        let agent_id = agent_id.clone();
+        let agent_id = *agent_id;
         self.call_worker_executor(
-            agent_id.clone(),
+            agent_id,
             "revert_worker",
             move |worker_executor_client| {
-                let agent_id = agent_id.clone();
+                let agent_id = agent_id;
                 let target = target.clone();
                 let resolved_revert = resolved_revert.clone();
                 Box::pin(worker_executor_client.revert_worker(RevertWorkerRequest {
                     agent_id: Some(agent_id.into()),
                     target: Some(target.into()),
                     environment_id: Some(environment_id.into()),
+                    expected_fingerprint: Some(expected_fingerprint.0.into()),
                     auth_ctx: Some(auth_ctx.clone().into()),
-                    principal: None,
+                    caller: Some(Caller::anonymous().into()),
                     resolved_revert: resolved_revert.map(|resolved| {
                         golem_api_grpc::proto::golem::common::ResolvedRevert {
                             last_oplog_index: resolved.last_oplog_index.as_u64(),
-                            observed_oplog_index: resolved.observed_oplog_index.as_u64(),
                         }
                     }),
                 }))
@@ -1983,12 +2304,12 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         environment_id: EnvironmentId,
         auth_ctx: AuthCtx,
     ) -> WorkerResult<ResolvedRevert> {
-        let agent_id = agent_id.clone();
+        let agent_id = *agent_id;
         self.call_worker_executor(
-            agent_id.clone(),
+            agent_id,
             "resolve_revert_last_invocations",
             move |worker_executor_client| {
-                let agent_id = agent_id.clone();
+                let agent_id = agent_id;
                 Box::pin(worker_executor_client.resolve_revert_last_invocations(
                     ResolveRevertLastInvocationsRequest {
                         agent_id: Some(agent_id.into()),
@@ -2008,7 +2329,6 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                         ),
                 } => Ok(ResolvedRevert {
                     last_oplog_index: OplogIndex::from_u64(resolved.last_oplog_index),
-                    observed_oplog_index: OplogIndex::from_u64(resolved.observed_oplog_index),
                 }),
                 workerexecutor::v1::ResolveRevertLastInvocationsResponse {
                     result:
@@ -2030,26 +2350,25 @@ impl WorkerClient for WorkerExecutorWorkerClient {
     async fn cancel_invocation(
         &self,
         agent_id: &AgentId,
-        idempotency_key: &IdempotencyKey,
+        idempotency_key: &golem_common::model::InvocationId,
         environment_id: EnvironmentId,
         auth_ctx: AuthCtx,
-        scheduled: Option<ScheduledInvocationCancellation>,
+        expected_fingerprint: Option<AgentFingerprint>,
     ) -> WorkerResult<bool> {
-        let agent_id = agent_id.clone();
-        let idempotency_key = idempotency_key.clone();
+        let agent_id = *agent_id;
+        let idempotency_key = *idempotency_key;
         let canceled = self.call_worker_executor(
-            agent_id.clone(),
+            agent_id,
             "cancel_invocation",
             move |worker_executor_client| {
-                let agent_id = agent_id.clone();
-                let idempotency_key = idempotency_key.clone();
+                let agent_id = agent_id;
                 Box::pin(worker_executor_client.cancel_invocation(CancelInvocationRequest {
                     agent_id: Some(agent_id.into()),
                     idempotency_key: Some(idempotency_key.into()),
                     environment_id: Some(environment_id.into()),
+                    expected_fingerprint: expected_fingerprint.map(|fingerprint| fingerprint.0.into()),
                     auth_ctx: Some(auth_ctx.clone().into()),
-                    principal: None,
-                    scheduled: scheduled.clone(),
+                    caller: Some(Caller::anonymous().into()),
                 }))
             },
             |response| match response.into_inner() {
@@ -2067,13 +2386,119 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         Ok(canceled)
     }
 
+    async fn get_invocation(
+        &self,
+        agent_id: &AgentId,
+        invocation_id: &golem_common::model::InvocationId,
+        environment_id: EnvironmentId,
+        auth_ctx: AuthCtx,
+    ) -> WorkerResult<Option<workerexecutor::v1::InvocationSummary>> {
+        let agent_id = *agent_id;
+        let invocation_id = *invocation_id;
+        self.call_worker_executor(
+            agent_id,
+            "get_invocation",
+            move |worker_executor_client| {
+                Box::pin(worker_executor_client.get_invocation(
+                    workerexecutor::v1::GetInvocationRequest {
+                        agent_id: Some(agent_id.into()),
+                        environment_id: Some(environment_id.into()),
+                        auth_ctx: Some(auth_ctx.clone().into()),
+                        invocation_id: Some(invocation_id.0.into()),
+                    },
+                ))
+            },
+            |response| match response.into_inner().result {
+                Some(workerexecutor::v1::get_invocation_response::Result::Success(success)) => {
+                    Ok(success.invocation)
+                }
+                Some(workerexecutor::v1::get_invocation_response::Result::Failure(err)) => {
+                    Err(err.into())
+                }
+                None => Err("Empty response".into()),
+            },
+            WorkerServiceError::InternalCallError,
+        )
+        .await
+    }
+
+    async fn list_invocations(
+        &self,
+        agent_id: &AgentId,
+        request: workerexecutor::v1::ListInvocationsRequest,
+        environment_id: EnvironmentId,
+        auth_ctx: AuthCtx,
+    ) -> WorkerResult<workerexecutor::v1::ListInvocationsSuccess> {
+        let request = workerexecutor::v1::ListInvocationsRequest {
+            agent_id: Some((*agent_id).into()),
+            environment_id: Some(environment_id.into()),
+            auth_ctx: Some(auth_ctx.into()),
+            ..request
+        };
+        self.call_worker_executor(
+            *agent_id,
+            "list_invocations",
+            move |worker_executor_client| {
+                Box::pin(worker_executor_client.list_invocations(request.clone()))
+            },
+            |response| match response.into_inner().result {
+                Some(workerexecutor::v1::list_invocations_response::Result::Success(success)) => {
+                    Ok(success)
+                }
+                Some(workerexecutor::v1::list_invocations_response::Result::Failure(err)) => {
+                    Err(err.into())
+                }
+                None => Err("Empty response".into()),
+            },
+            WorkerServiceError::InternalCallError,
+        )
+        .await
+    }
+
+    async fn lookup_invocations(
+        &self,
+        agent_id: &AgentId,
+        scope: &IdempotencyScope,
+        idempotency_key: &IdempotencyKey,
+        operation: Option<String>,
+        environment_id: EnvironmentId,
+        auth_ctx: AuthCtx,
+    ) -> WorkerResult<Vec<workerexecutor::v1::InvocationSummary>> {
+        let request = workerexecutor::v1::LookupInvocationsRequest {
+            agent_id: Some((*agent_id).into()),
+            environment_id: Some(environment_id.into()),
+            auth_ctx: Some(auth_ctx.into()),
+            idempotency_key: Some(idempotency_key.clone().into()),
+            operation,
+            scope: Some(scope.clone().into()),
+        };
+        self.call_worker_executor(
+            *agent_id,
+            "lookup_invocations",
+            move |worker_executor_client| {
+                Box::pin(worker_executor_client.lookup_invocations(request.clone()))
+            },
+            |response| match response.into_inner().result {
+                Some(workerexecutor::v1::lookup_invocations_response::Result::Success(success)) => {
+                    Ok(success.invocations)
+                }
+                Some(workerexecutor::v1::lookup_invocations_response::Result::Failure(err)) => {
+                    Err(err.into())
+                }
+                None => Err("Empty response".into()),
+            },
+            WorkerServiceError::InternalCallError,
+        )
+        .await
+    }
+
     async fn create_stream_session(
         &self,
         agent_id: &AgentId,
         request: CreateStreamSessionRequest,
     ) -> WorkerResult<CreateStreamSessionSuccess> {
         self.call_worker_executor(
-            agent_id.clone(),
+            *agent_id,
             "create_stream_session",
             move |worker_executor_client| {
                 Box::pin(worker_executor_client.create_stream_session(request.clone()))
@@ -2168,7 +2593,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
             };
         }
         self.call_worker_executor(
-            agent_id.clone(),
+            *agent_id,
             "read_stream_slot",
             move |worker_executor_client| {
                 let request = request.clone();
@@ -2212,7 +2637,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         request: workerexecutor::v1::ForkStreamSlotRequest,
     ) -> WorkerResult<workerexecutor::v1::fork_stream_slot_response::Result> {
         self.call_worker_executor(
-            agent_id.clone(),
+            *agent_id,
             "fork_stream_slot",
             move |client| Box::pin(client.fork_stream_slot(request.clone())),
             |response| match response.into_inner().result {
@@ -2229,42 +2654,63 @@ impl WorkerClient for WorkerExecutorWorkerClient {
 
     async fn invoke_agent(
         &self,
-        agent_id: &AgentTarget,
+        target: &RoutedTarget,
         method_name: Option<String>,
-        method_parameters: Option<golem_schema::proto::golem::schema::SchemaValue>,
+        method_parameters: Option<golem_common::model::agent::AgentMethodInput>,
         mode: i32,
         schedule_at: Option<::prost_types::Timestamp>,
-        idempotency_key: IdempotencyKey,
+        request_key: InvocationRequestKey,
+        supplied_key: Option<IdempotencyKey>,
         invocation_context: Option<InvocationContext>,
         freshness_disposition: InvocationFreshnessDisposition,
         config: Vec<AgentConfigEntryDto>,
         environment_id: EnvironmentId,
         account_id: AccountId,
         auth_ctx: AuthCtx,
-        principal: golem_api_grpc::proto::golem::component::Principal,
+        caller: golem_api_grpc::proto::golem::component::Caller,
         scope_card: Option<golem_api_grpc::proto::golem::worker::EncodedScopeCard>,
+        expected_fingerprint: Option<AgentFingerprint>,
+        requires_own_record: bool,
     ) -> WorkerResult<AgentInvocationOutput> {
-        let target = agent_id;
-        let AgentTarget::Current(agent_id) = target;
-        let agent_id_clone = agent_id.clone();
+        let agent_id = target.agent_id;
+        let target = target.clone();
         let first_dispatch = Arc::new(AtomicBool::new(true));
         let attempt_id = uuid::Uuid::new_v4();
+        let accepted = Arc::new(OnceLock::new());
+        let attempt_acceptance = accepted.clone();
+        let captured_method_input = method_parameters
+            .as_ref()
+            .map(golem_common::serialization::serialize)
+            .transpose()
+            .map_err(WorkerServiceError::Internal)?;
+        let idempotency_key = supplied_key.or_else(|| match &request_key {
+            InvocationRequestKey::External { key, .. }
+            | InvocationRequestKey::Internal(key)
+            | InvocationRequestKey::RouteSession { key, .. } => Some(key.clone()),
+            InvocationRequestKey::Unkeyed(_) => None,
+        });
 
         let result = self
             .call_worker_executor(
-                target.clone(),
+                agent_id,
                 "invoke_agent_session",
                 move |worker_executor_client| {
                     let freshness_disposition =
                         freshness_disposition_for_dispatch(freshness_disposition, &first_dispatch);
-                    let start = InvocationStart {
-                        agent_id: Some(agent_id_clone.clone().into()),
+                    let mut start = InvocationStart {
+                        requires_own_record,
+                        target: None,
+                        constructor: None,
+                        component_id: None,
                         method_name: method_name.clone(),
-                        input: method_parameters.clone(),
-                        idempotency_key: Some(idempotency_key.clone().into()),
+                        captured_method_input: captured_method_input.clone(),
+                        allow_streams: false,
+                        input: None,
+                        idempotency_key: idempotency_key.clone().map(Into::into),
+                        request_key: Some(request_key.clone().into()),
                         context: invocation_context.clone(),
                         auth_ctx: Some(auth_ctx.clone().into()),
-                        principal: Some(principal.clone()),
+                        caller: Some(caller.clone()),
                         environment_id: Some(environment_id.into()),
                         config: config.clone().into_iter().map(Into::into).collect(),
                         component_owner_account_id: Some(account_id.into()),
@@ -2281,16 +2727,18 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                             }
                         },
                         attempt_id: Some(attempt_id.into()),
-                        expected_callee_fingerprint: None,
+                        expected_callee_fingerprint: expected_fingerprint
+                            .map(|fingerprint| fingerprint.0.into()),
                         durable_input_mappings: Vec::new(),
                         scope_card: scope_card.clone(),
                         origin_invocation: None,
                         external_tool: None,
                     };
-                    Box::pin(run_one_shot_invocation_session(
-                        worker_executor_client,
-                        start,
-                    ))
+                    target.apply(&mut start);
+                    let accepted = attempt_acceptance.clone();
+                    Box::pin(async move {
+                        run_one_shot_invocation_session(worker_executor_client, start, &accepted).await
+                    })
                 },
                 |outcome| match outcome {
                     OneShotInvocationSessionResult::Success(output) => Ok(*output),
@@ -2317,7 +2765,8 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                 },
                 WorkerServiceError::InternalCallError,
             )
-            .await?;
+            .await
+            .map_err(|error| accepted_invocation_error(error, &accepted))?;
 
         Ok(result)
     }
@@ -2346,7 +2795,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
 
         let dispatch = self
             .call_worker_executor(
-                agent_id.clone(),
+                *agent_id,
                 "invoke_agent_session",
                 move |worker_executor_client| {
                     let mut first = first.clone();
@@ -2409,8 +2858,10 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         agent_id: &AgentId,
         start: InvocationStart,
     ) -> WorkerResult<AgentInvocationOutput> {
-        let agent_id = agent_id.clone();
+        let agent_id = *agent_id;
         let first_dispatch = Arc::new(AtomicBool::new(true));
+        let accepted = Arc::new(OnceLock::new());
+        let attempt_acceptance = accepted.clone();
         self.call_worker_executor(
             agent_id,
             "invoke_agent_session",
@@ -2431,15 +2882,19 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                     InvocationFreshnessDisposition::KnownFresh => golem_api_grpc::proto::golem::worker::InvocationFreshnessDisposition::KnownFresh as i32,
                     InvocationFreshnessDisposition::MayExist => golem_api_grpc::proto::golem::worker::InvocationFreshnessDisposition::MayExist as i32,
                 };
-                Box::pin(run_one_shot_invocation_session(
-                    worker_executor_client,
-                    start,
-                ))
+                let accepted = attempt_acceptance.clone();
+                Box::pin(async move {
+                    run_one_shot_invocation_session(worker_executor_client, start, &accepted).await
+                })
             },
             |outcome| match outcome {
                 OneShotInvocationSessionResult::Success(output) => Ok(*output),
                 OneShotInvocationSessionResult::Rejected(rejected) => {
-                    Err(decode_invocation_rejection(rejected).into())
+                    // A routing miss is retried on the shard's owner, as in `invoke_agent`.
+                    match routing_miss_error(&rejected) {
+                        Some(error) => Err(error.into()),
+                        None => Err(decode_invocation_rejection(rejected).into()),
+                    }
                 }
                 OneShotInvocationSessionResult::Failure(failure) => {
                     Err(decode_invocation_failure(failure).into())
@@ -2451,6 +2906,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
             WorkerServiceError::InternalCallError,
         )
         .await
+        .map_err(|error| accepted_invocation_error(error, &accepted))
     }
 
     async fn control_export_stream(
@@ -2460,7 +2916,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
     ) -> WorkerResult<ExportStreamControlResult> {
         use workerexecutor::v1::durable_stream_attachment_control_response::Result;
         self.call_worker_executor(
-            agent_id.clone(),
+            *agent_id,
             "control_export_stream",
             move |client| Box::pin(client.control_durable_stream_attachment(request.clone())),
             |response| match response.into_inner().result {
@@ -2533,18 +2989,18 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         payload: Vec<u8>,
         auth_ctx: AuthCtx,
     ) -> WorkerResult<bool> {
-        let producer_agent_id = producer_agent_id.clone();
-        let consumer_agent_id = consumer_agent_id.clone();
+        let producer_agent_id = *producer_agent_id;
+        let consumer_agent_id = *consumer_agent_id;
         self.call_worker_executor(
-            producer_agent_id.clone(),
+            producer_agent_id,
             "control_durable_stream_attachment",
             move |worker_executor_client| {
                 Box::pin(worker_executor_client.control_durable_stream_attachment(
                     DurableStreamAttachmentControlRequest {
-                        producer_agent_id: Some(producer_agent_id.clone().into()),
+                        producer_agent_id: Some(producer_agent_id.into()),
                         producer_environment_id: Some(producer_environment_id.into()),
                         payload: payload.clone(),
-                        consumer_agent_id: Some(consumer_agent_id.clone().into()),
+                        consumer_agent_id: Some(consumer_agent_id.into()),
                         consumer_environment_id: Some(consumer_environment_id.into()),
                         expected_consumer_fingerprint: Some(expected_consumer_fingerprint.0.into()),
                         auth_ctx: Some(auth_ctx.clone().into()),
@@ -2584,18 +3040,18 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         payload: Vec<u8>,
         auth_ctx: AuthCtx,
     ) -> WorkerResult<Vec<u8>> {
-        let producer_agent_id = producer_agent_id.clone();
+        let producer_agent_id = *producer_agent_id;
         let consumer_agent_id = consumer_agent_id.cloned();
         self.call_worker_executor(
-            producer_agent_id.clone(),
+            producer_agent_id,
             "read_durable_stream_segment",
             move |worker_executor_client| {
                 Box::pin(worker_executor_client.read_durable_stream_segment(
                     DurableStreamSegmentReadRequest {
-                        producer_agent_id: Some(producer_agent_id.clone().into()),
+                        producer_agent_id: Some(producer_agent_id.into()),
                         producer_environment_id: Some(producer_environment_id.into()),
                         payload: payload.clone(),
-                        consumer_agent_id: consumer_agent_id.clone().map(Into::into),
+                        consumer_agent_id: consumer_agent_id.map(Into::into),
                         consumer_environment_id: consumer_environment_id.map(Into::into),
                         expected_consumer_fingerprint: expected_consumer_fingerprint
                             .map(|fingerprint| fingerprint.0.into()),
@@ -2634,15 +3090,15 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         card: StoredCard,
         auth_ctx: AuthCtx,
     ) -> WorkerResult<()> {
-        let target_agent_id = target_agent_id.clone();
+        let target_agent_id = *target_agent_id;
         let card = desert_rust::serialize_to_byte_vec(&card)
             .map_err(|error| WorkerServiceError::Internal(error.to_string()))?;
 
         self.call_worker_executor(
-            target_agent_id.clone(),
+            target_agent_id,
             "deliver_card_transfer",
             move |worker_executor_client| {
-                let target_agent_id = target_agent_id.clone();
+                let target_agent_id = target_agent_id;
                 let card = card.clone();
                 let auth_ctx = auth_ctx.clone();
                 Box::pin(
@@ -2686,34 +3142,38 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         &self,
         target_agent_id: &AgentId,
         environment_id: EnvironmentId,
+        component_id: ComponentId,
         component_revision: ComponentRevision,
-        idempotency_key: IdempotencyKey,
+        idempotency_key: golem_common::model::InvocationId,
         account_id: AccountId,
         config: std::collections::HashMap<String, String>,
         metadata: golem_api_grpc::proto::golem::worker::AgentMetadata,
         first_entry_index: OplogIndex,
         entries: Vec<golem_api_grpc::proto::golem::worker::RawOplogEntry>,
         auth_ctx: AuthCtx,
+        caller: golem_api_grpc::proto::golem::component::Caller,
     ) -> WorkerResult<()> {
-        let target_agent_id = target_agent_id.clone();
+        let target_agent_id = *target_agent_id;
         self.call_worker_executor(
-            target_agent_id.clone(),
+            target_agent_id,
             "process_oplog_entries",
             move |worker_executor_client| {
-                let target_agent_id = target_agent_id.clone();
+                let target_agent_id = target_agent_id;
                 Box::pin(
                     worker_executor_client
                         .process_oplog_entries(ProcessOplogEntriesRequest {
                             agent_id: Some(target_agent_id.into()),
                             environment_id: Some(environment_id.into()),
                             component_revision: component_revision.into(),
-                            idempotency_key: Some(idempotency_key.clone().into()),
+                            idempotency_key: Some(idempotency_key.into()),
                             account_id: Some(account_id.into()),
                             config: config.clone(),
                             metadata: Some(metadata.clone()),
                             first_entry_index: first_entry_index.into(),
                             entries: entries.clone(),
                             auth_ctx: Some(auth_ctx.clone().into()),
+                            component_id: Some(component_id.into()),
+                            caller: Some(caller.clone()),
                         }),
                 )
             },
@@ -2739,6 +3199,28 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         .await?;
         Ok(())
     }
+}
+
+/// The fingerprint of the agent that a create response reports. The executor must have created
+/// the agent at the routed ID, because the routed ID is the one the caller receives.
+fn created_fingerprint(
+    success: workerexecutor::v1::CreateWorkerSuccessResponse,
+    routed: AgentId,
+) -> Result<AgentFingerprint, ResponseMapResult> {
+    let fingerprint = success
+        .instance_id
+        .ok_or("Missing instance_id in create response")?;
+    let created: AgentId = success
+        .agent_id
+        .ok_or("Missing agent_id in create response")?
+        .try_into()
+        .map_err(|err: String| ResponseMapResult::Other(WorkerServiceError::Internal(err)))?;
+    if created != routed {
+        return Err(ResponseMapResult::Other(WorkerServiceError::Internal(
+            format!("The executor created agent {created} instead of the routed agent {routed}"),
+        )));
+    }
+    Ok(AgentFingerprint(fingerprint.into()))
 }
 
 /// One attempt's worth of `delete_worker` reply handling.
@@ -2866,34 +3348,96 @@ fn is_filter_with_running_status(filter: &AgentFilter) -> bool {
     }
 }
 
-fn can_use_running_metadata_fast_path(filter: &Option<AgentFilter>, cursor: &ScanCursor) -> bool {
-    cursor.is_finished() && filter.as_ref().is_some_and(is_filter_with_running_status)
+/// The filter for the running-agents fast path, when the request can use it. The enumeration of
+/// running agents has no default durability mode, so the filter gets the default of the full
+/// enumeration: durable agents only, unless the filter mentions a mode.
+fn running_metadata_fast_path_filter(
+    filter: &Option<AgentFilter>,
+    cursor: &ScanCursor,
+    page_call: bool,
+) -> Option<AgentFilter> {
+    // The fast path asks every executor for all of its active agents, so a call of a listing
+    // page, which scans within a page share, does not take it.
+    if page_call {
+        return None;
+    }
+    let filter = filter.as_ref()?;
+    if !cursor.is_finished() || !is_filter_with_running_status(filter) {
+        return None;
+    }
+    Some(if filter.mentions_mode() {
+        filter.clone()
+    } else {
+        filter.and(AgentFilter::new_mode(
+            FilterComparator::Equal,
+            AgentMode::Durable,
+        ))
+    })
 }
 
 #[cfg(test)]
 mod running_metadata_fast_path_tests {
-    use super::can_use_running_metadata_fast_path;
+    use super::running_metadata_fast_path_filter;
     use golem_common::base_model::worker_filter::FilterComparator;
+    use golem_common::model::agent::AgentMode;
     use golem_common::model::{AgentFilter, AgentStatus, ScanCursor};
     use test_r::test;
 
-    fn running_filter() -> Option<AgentFilter> {
-        Some(AgentFilter::new_status(
-            FilterComparator::Equal,
-            AgentStatus::Running,
-        ))
+    fn running() -> AgentFilter {
+        AgentFilter::new_status(FilterComparator::Equal, AgentStatus::Running)
+    }
+
+    fn mode(mode: AgentMode) -> AgentFilter {
+        AgentFilter::new_mode(FilterComparator::Equal, mode)
     }
 
     #[test]
     fn running_filter_uses_fast_path_only_without_a_cursor() {
-        assert!(can_use_running_metadata_fast_path(
-            &running_filter(),
-            &ScanCursor::default()
-        ));
-        assert!(!can_use_running_metadata_fast_path(
-            &running_filter(),
-            &ScanCursor::new("malformed".to_string())
-        ));
+        assert!(
+            running_metadata_fast_path_filter(&Some(running()), &ScanCursor::default(), false)
+                .is_some()
+        );
+        assert!(
+            running_metadata_fast_path_filter(
+                &Some(running()),
+                &ScanCursor::new("malformed".to_string()),
+                false
+            )
+            .is_none()
+        );
+    }
+
+    /// The fast path asks every executor for all of its active agents with no scan budget, so a
+    /// call of a listing page never takes it.
+    #[test]
+    fn a_page_call_does_not_take_the_fast_path() {
+        assert!(
+            running_metadata_fast_path_filter(&Some(running()), &ScanCursor::default(), true)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn fast_path_lists_durable_agents_unless_the_filter_mentions_a_mode() {
+        assert_eq!(
+            running_metadata_fast_path_filter(&Some(running()), &ScanCursor::default(), false),
+            Some(AgentFilter::new_and(vec![
+                running(),
+                mode(AgentMode::Durable)
+            ]))
+        );
+        let ephemeral = AgentFilter::new_and(vec![
+            running(),
+            AgentFilter::new_or(vec![mode(AgentMode::Ephemeral), mode(AgentMode::Durable)]),
+        ]);
+        assert_eq!(
+            running_metadata_fast_path_filter(
+                &Some(ephemeral.clone()),
+                &ScanCursor::default(),
+                false
+            ),
+            Some(ephemeral)
+        );
     }
 }
 
@@ -2948,8 +3492,8 @@ mod freshness_tests {
 #[cfg(test)]
 mod one_shot_session_tests {
     use super::{
-        OneShotInvocationSessionResult, collect_one_shot_invocation_session,
-        decode_invocation_failure, protocol_executor_error,
+        OneShotInvocationSessionResult, decode_invocation_failure, decode_invocation_result,
+        protocol_executor_error,
     };
     use futures::stream;
     use golem_api_grpc::invocation_session_protocol::InvocationSessionState;
@@ -2967,20 +3511,40 @@ mod one_shot_session_tests {
     use test_r::test;
     use tonic::Status;
 
-    fn key() -> Option<IdempotencyKey> {
-        Some(IdempotencyKey {
-            value: "session-key".to_string(),
+    async fn collect_one_shot_invocation_session<S>(
+        responses: S,
+        state: InvocationSessionState,
+    ) -> Result<OneShotInvocationSessionResult, Status>
+    where
+        S: futures::Stream<Item = Result<InvocationResponse, Status>> + Unpin,
+    {
+        super::collect_one_shot_invocation_session(
+            responses,
+            state,
+            &Default::default(),
+            Some(golem_common::model::environment::EnvironmentId::new().into()),
+        )
+        .await
+    }
+
+    fn key() -> Option<golem_schema::proto::golem::common::Uuid> {
+        Some(uuid::Uuid::nil().into())
+    }
+
+    #[test]
+    fn session_output_preserves_final_invocation_id() {
+        let id = golem_common::model::InvocationId(uuid::Uuid::from_u128((1 << 64) + 2));
+        let result = decode_invocation_result(InvocationSessionResult {
+            result: Some(invocation_session_result::Result::NoResult(Empty {})),
+            idempotency_key: Some(id.into()),
+            ..Default::default()
         })
+        .unwrap();
+        assert_eq!(result.idempotency_key, Some(id));
     }
 
     fn agent_id() -> Option<AgentId> {
-        Some(
-            golem_common::model::AgentId {
-                component_id: golem_common::model::component::ComponentId(uuid::Uuid::nil()),
-                agent_id: "agent".to_string(),
-            }
-            .into(),
-        )
+        Some(golem_common::model::AgentId::from_parts(7, 1).into())
     }
 
     fn state_after_start() -> InvocationSessionState {
@@ -2992,7 +3556,9 @@ mod one_shot_session_tests {
                     input: Some(SchemaValue {
                         value: Some(schema_value::Value::U8Value(1)),
                     }),
-                    idempotency_key: key(),
+                    idempotency_key: Some(IdempotencyKey {
+                        value: "raw-request-key".to_string(),
+                    }),
                     ..Default::default()
                 })),
             })
@@ -3015,6 +3581,63 @@ mod one_shot_session_tests {
         })
     }
 
+    #[test]
+    async fn adversarial_invalid_acceptance_cannot_poison_receipt() {
+        use golem_common::model::environment::EnvironmentId;
+        use std::sync::OnceLock;
+
+        let environment = EnvironmentId::new();
+        for prior_acceptance in [false, true] {
+            for invalid_kind in 0..3 {
+                let receipt = OnceLock::new();
+                let mut frames = Vec::new();
+                if prior_acceptance {
+                    frames.push(frame(accepted()));
+                }
+                let mut invalid = InvocationAccepted {
+                    agent_id: agent_id(),
+                    idempotency_key: key(),
+                    component_revision: Some(3),
+                    ..Default::default()
+                };
+                match invalid_kind {
+                    0 => invalid.agent_id = None,
+                    1 => invalid.idempotency_key = None,
+                    // Supplying an environment alone is an incomplete durable acceptance.
+                    _ => invalid.environment_id = Some(EnvironmentId::new().into()),
+                }
+                frames.push(frame(invocation_response::Response::Accepted(invalid)));
+                frames.push(Err(Status::unavailable(
+                    "transport lost after invalid acceptance",
+                )));
+                let result = super::collect_one_shot_invocation_session(
+                    stream::iter(frames),
+                    state_after_start(),
+                    &receipt,
+                    Some(environment.into()),
+                )
+                .await
+                .unwrap();
+                assert!(matches!(
+                    result,
+                    OneShotInvocationSessionResult::ProtocolFailure(_)
+                ));
+                assert_eq!(receipt.get().is_some(), prior_acceptance);
+                if let Some(receipt) = receipt.get() {
+                    assert_eq!(receipt.environment_id, environment);
+                    assert_eq!(
+                        *receipt.id.agent_id().unwrap(),
+                        golem_common::model::AgentId::from_parts(7, 1)
+                    );
+                    assert_eq!(
+                        receipt.id.id(),
+                        golem_common::model::InvocationId(uuid::Uuid::nil())
+                    );
+                }
+            }
+        }
+    }
+
     fn no_result() -> invocation_response::Response {
         invocation_response::Response::Result(InvocationSessionResult {
             result: Some(invocation_session_result::Result::NoResult(Empty {})),
@@ -3029,6 +3652,53 @@ mod one_shot_session_tests {
         invocation_response::Response::Finished(InvocationSessionCompletion {
             outcome: Some(outcome),
         })
+    }
+
+    #[test]
+    async fn queued_ready_preserves_acceptance_receipt() {
+        use std::sync::OnceLock;
+        let environment = golem_common::model::environment::EnvironmentId::new();
+        let mut queued = InvocationAccepted {
+            agent_id: agent_id(),
+            idempotency_key: key(),
+            environment_id: Some(environment.into()),
+            callee_fingerprint: Some(uuid::Uuid::from_u128(31).into()),
+            attachment_id: Some(uuid::Uuid::from_u128(32).into()),
+            attempt_id: Some(uuid::Uuid::from_u128(33).into()),
+            epoch: 1,
+            method_name: Some("run".into()),
+            ..Default::default()
+        };
+        let initial = frame(invocation_response::Response::Accepted(queued.clone()));
+        queued.component_revision = Some(3);
+        let receipt = OnceLock::new();
+        let result = super::collect_one_shot_invocation_session(
+            stream::iter([
+                initial,
+                frame(invocation_response::Response::Ready(queued)),
+                frame(no_result()),
+                frame(finished(invocation_session_completion::Outcome::Success(
+                    Empty {},
+                ))),
+            ]),
+            state_after_start(),
+            &receipt,
+            Some(environment.into()),
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(result, OneShotInvocationSessionResult::Success(_)),
+            "{result:?}"
+        );
+        let receipt = receipt
+            .get()
+            .expect("queued acceptance must retain its receipt");
+        assert_eq!(receipt.environment_id, environment);
+        assert_eq!(
+            receipt.id.id(),
+            golem_common::model::InvocationId(uuid::Uuid::nil())
+        );
     }
 
     fn string_result(value: String) -> invocation_response::Response {
@@ -3159,6 +3829,13 @@ mod one_shot_session_tests {
                     oplog_index: Some(29),
                     agent_fingerprint: Some(uuid::Uuid::nil().into()),
                     new_stream_mappings: Vec::new(),
+                    background_failure: Some(
+                        WorkerExecutorError::PreviousInvocationFailed {
+                            error: AgentError::Unknown("background work trapped".to_string()),
+                            stderr: "guest stderr".to_string(),
+                        }
+                        .into(),
+                    ),
                 },
             )),
             frame(finished(invocation_session_completion::Outcome::Success(
@@ -3172,8 +3849,14 @@ mod one_shot_session_tests {
         let OneShotInvocationSessionResult::Success(output) = result else {
             panic!("expected a successful invocation session");
         };
-        assert_eq!(output.agent_id.unwrap().agent_id, "agent");
-        assert_eq!(output.idempotency_key.unwrap().value, "session-key");
+        assert_eq!(
+            output.agent_id.unwrap(),
+            golem_common::model::AgentId::from_parts(7, 1)
+        );
+        assert_eq!(
+            output.idempotency_key.unwrap(),
+            golem_common::model::InvocationId(uuid::Uuid::nil())
+        );
         assert_eq!(output.component_revision.unwrap().get(), 3);
         assert_eq!(output.consumed_fuel, Some(17));
         assert_eq!(
@@ -3184,6 +3867,13 @@ mod one_shot_session_tests {
         assert_eq!(
             output.agent_fingerprint,
             Some(AgentFingerprint(uuid::Uuid::nil()))
+        );
+        assert_eq!(
+            output.background_failure,
+            Some(golem_common::model::BackgroundFailure::Trapped {
+                error: AgentError::Unknown("background work trapped".to_string()),
+                stderr: "guest stderr".to_string(),
+            })
         );
     }
 
@@ -3314,6 +4004,7 @@ mod rejection_mapping_tests {
         WorkerClient, WorkerExecutorWorkerClient, WorkerServiceError, decode_invocation_rejection,
         validate_agent_enumeration_count,
     };
+    use crate::service::worker::RoutedTarget;
     use futures::{Stream, StreamExt, stream};
     use golem_api_grpc::proto::golem::shardmanager::{
         IpAddress, Pod as GrpcPod, RoutingTable as GrpcRoutingTable, RoutingTableEntry, ShardId,
@@ -3321,17 +4012,18 @@ mod rejection_mapping_tests {
     };
     use golem_api_grpc::proto::golem::worker::v1::{AgentError, agent_error};
     use golem_api_grpc::proto::golem::worker::{
-        InputStreamEnd, InvocationAccepted, InvocationFreshnessDisposition as WireFreshness,
-        InvocationRejected, InvocationRejectionReason, InvocationRequest, InvocationResponse,
-        InvocationStart, invocation_request, invocation_response,
+        InvocationAccepted, InvocationFreshnessDisposition as WireFreshness, InvocationRejected,
+        InvocationRejectionReason, InvocationRequest, InvocationResponse, InvocationStart,
+        StreamEnd, invocation_request, invocation_response,
     };
     use golem_api_grpc::proto::golem::workerexecutor::v1::worker_executor_server::{
         WorkerExecutor, WorkerExecutorServer,
     };
     use golem_api_grpc::proto::golem::workerexecutor::v1::*;
     use golem_common::model::account::AccountId;
-    use golem_common::model::agent::{AgentTarget, InvocationFreshnessDisposition, Principal};
-    use golem_common::model::component::ComponentId;
+    use golem_common::model::agent::InvocationFreshnessDisposition;
+    use golem_common::model::caller::Caller;
+    use golem_common::model::caller::ClaimVisibility;
     use golem_common::model::environment::EnvironmentId;
     use golem_common::model::oplog::AgentError as OplogAgentError;
     use golem_common::model::oplog::{OplogIndex, PublicOplogEntryWithIndex};
@@ -3369,6 +4061,16 @@ mod rejection_mapping_tests {
         };
         let error: AgentError = decode_invocation_rejection(rejection).into();
         error.error.expect("missing public error")
+    }
+
+    #[test]
+    fn a_page_call_needs_keys_and_time() {
+        use golem_common::model::PageScanRequest;
+        assert!(super::validate_page_scan(None).is_ok());
+        assert!(super::validate_page_scan(Some(PageScanRequest::FIRST)).is_ok());
+        assert!(super::validate_page_scan(Some(PageScanRequest { keys: 1, millis: 1 })).is_ok());
+        assert!(super::validate_page_scan(Some(PageScanRequest { keys: 0, millis: 1 })).is_err());
+        assert!(super::validate_page_scan(Some(PageScanRequest { keys: 1, millis: 0 })).is_err());
     }
 
     #[test]
@@ -3449,13 +4151,29 @@ mod rejection_mapping_tests {
         ));
     }
 
+    /// A shard manager whose routing table, or failure to read it, changes only when a test sets
+    /// it, and which counts how often it is asked for it.
     #[derive(Clone)]
-    struct StaticShardManager(RoutingTable);
+    struct StaticShardManager(
+        Arc<std::sync::Mutex<Result<RoutingTable, ShardManagerError>>>,
+        Arc<AtomicUsize>,
+    );
+
+    impl StaticShardManager {
+        fn new(routing_table: RoutingTable) -> Self {
+            Self(
+                Arc::new(std::sync::Mutex::new(Ok(routing_table))),
+                Arc::default(),
+            )
+        }
+    }
 
     #[async_trait::async_trait]
+    #[golem_async_trait::region_simple]
     impl ShardManager for StaticShardManager {
         async fn get_routing_table(&self) -> Result<RoutingTable, ShardManagerError> {
-            Ok(self.0.clone())
+            self.1.fetch_add(1, Ordering::SeqCst);
+            self.0.lock().unwrap().clone()
         }
 
         async fn register(
@@ -3522,22 +4240,43 @@ mod rejection_mapping_tests {
         }
     }
 
+    type OneShotResponses = std::collections::VecDeque<Vec<Result<InvocationResponse, Status>>>;
+
     /// Rejects every invocation as `NotFound`, after first rejecting `routing_misses` of them as
     /// having reached an executor that does not own the agent's shard. With `accept` it accepts
     /// instead of rejecting as `NotFound`, and keeps the session open until its request stream ends.
+    /// Every `get_workers_metadata` call counts in `calls`, and fails with `listing_failure` or
+    /// finds no agents.
     #[derive(Clone, Default)]
     struct RejectingExecutor {
         routing_misses: Arc<AtomicUsize>,
+        create_request: Arc<std::sync::Mutex<Option<CreateWorkerRequest>>>,
+        create_sharding_error: bool,
+        delete_requests: Arc<std::sync::Mutex<Vec<DeleteWorkerRequest>>>,
+        delete_sharding_error: bool,
+        cancel_requests: Arc<std::sync::Mutex<Vec<CancelInvocationRequest>>>,
+        handle_requests: Arc<std::sync::Mutex<Vec<InvocationHandleRequest>>>,
+        handle_responses: Arc<
+            std::sync::Mutex<std::collections::VecDeque<Result<InvocationHandleResponse, Status>>>,
+        >,
         accept: bool,
         calls: Arc<AtomicUsize>,
+        one_shot_responses: Option<Arc<std::sync::Mutex<OneShotResponses>>>,
         /// The opening frame's freshness disposition, one per call in call order.
         dispositions: Arc<std::sync::Mutex<Vec<i32>>>,
+        request_keys: Arc<
+            std::sync::Mutex<
+                Vec<Option<golem_api_grpc::proto::golem::worker::InvocationRequestKey>>,
+            >,
+        >,
+        supplied_keys: Arc<std::sync::Mutex<Vec<Option<String>>>>,
         /// Receives `(call index, frames after the opening one)` once a call's request stream has
         /// ended, which happens after the call returned its response stream.
         tail_frames: Option<tokio::sync::mpsc::UnboundedSender<(usize, usize)>>,
         /// With this set, `get_oplog_entry` counts the call in `calls`, waits for one permit of
         /// the semaphore, and returns a `Log` entry at the requested index.
         oplog_entry_release: Option<Arc<tokio::sync::Semaphore>>,
+        listing_failure: Option<tonic::Code>,
     }
 
     macro_rules! unimplemented_unary {
@@ -3562,6 +4301,7 @@ mod rejection_mapping_tests {
     }
 
     #[tonic::async_trait]
+    #[golem_async_trait::region_simple]
     impl WorkerExecutor for RejectingExecutor {
         type ConnectWorkerStream = Pin<
             Box<
@@ -3593,9 +4333,64 @@ mod rejection_mapping_tests {
             golem_api_grpc::proto::golem::workerexecutor::v1::CreateStreamSessionResponse
         );
 
-        unimplemented_unary!(create_worker, CreateWorkerRequest, CreateWorkerResponse);
+        async fn create_worker(
+            &self,
+            request: Request<CreateWorkerRequest>,
+        ) -> Result<Response<CreateWorkerResponse>, Status> {
+            use create_worker_response::Result as Reply;
+
+            let request = request.into_inner();
+            let mut stored = self.create_request.lock().unwrap();
+            let result = if let Some(original) = stored.as_ref() {
+                if request.idempotency_key.is_some()
+                    && request.idempotency_key == original.idempotency_key
+                {
+                    Reply::Success(CreateWorkerSuccessResponse {
+                        instance_id: Some(uuid::Uuid::from_u128(17).into()),
+                        agent_id: request.unkeyed_id,
+                    })
+                } else {
+                    Reply::Failure(
+                        WorkerExecutorError::worker_already_exists(
+                            request.unkeyed_id.unwrap().try_into().unwrap(),
+                        )
+                        .into(),
+                    )
+                }
+            } else {
+                // The first attempt persisted Create, but its caller did not receive success.
+                *stored = Some(request);
+                if !self.create_sharding_error {
+                    return Err(Status::unavailable("response lost after Create"));
+                }
+                Reply::Failure(WorkerExecutorError::ShardingNotReady.into())
+            };
+            Ok(Response::new(CreateWorkerResponse {
+                result: Some(result),
+            }))
+        }
         unimplemented_unary!(prepare_worker, CreateWorkerRequest, CreateWorkerResponse);
-        unimplemented_unary!(delete_worker, DeleteWorkerRequest, DeleteWorkerResponse);
+        async fn delete_worker(
+            &self,
+            request: Request<DeleteWorkerRequest>,
+        ) -> Result<Response<DeleteWorkerResponse>, Status> {
+            use golem_api_grpc::proto::golem::workerexecutor::v1::delete_worker_response::Result as Reply;
+            let first = {
+                let mut requests = self.delete_requests.lock().unwrap();
+                requests.push(request.into_inner());
+                requests.len() == 1
+            };
+            if first && !self.delete_sharding_error {
+                return Err(Status::unavailable("delete response lost"));
+            }
+            Ok(Response::new(DeleteWorkerResponse {
+                result: Some(if first {
+                    Reply::Failure(WorkerExecutorError::ShardingNotReady.into())
+                } else {
+                    Reply::Success(Default::default())
+                }),
+            }))
+        }
         unimplemented_unary!(
             complete_promise,
             CompletePromiseRequest,
@@ -3613,17 +4408,54 @@ mod rejection_mapping_tests {
             GetAgentMetadataRequest,
             GetAgentMetadataResponse
         );
+        unimplemented_unary!(lookup_agent, LookupAgentRequest, LookupAgentResponse);
+        async fn invocation_handle(
+            &self,
+            request: Request<InvocationHandleRequest>,
+        ) -> Result<Response<InvocationHandleResponse>, Status> {
+            self.handle_requests
+                .lock()
+                .unwrap()
+                .push(request.into_inner());
+            self.handle_responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| Err(Status::unimplemented("no scripted handle response")))
+                .map(Response::new)
+        }
         unimplemented_unary!(resume_worker, ResumeWorkerRequest, ResumeWorkerResponse);
         unimplemented_unary!(
             get_running_workers_metadata,
             GetRunningWorkersMetadataRequest,
             GetRunningWorkersMetadataResponse
         );
-        unimplemented_unary!(
-            get_workers_metadata,
-            GetWorkersMetadataRequest,
-            GetWorkersMetadataResponse
-        );
+        async fn get_workers_metadata(
+            &self,
+            request: Request<GetWorkersMetadataRequest>,
+        ) -> Result<Response<GetWorkersMetadataResponse>, Status> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(code) = self.listing_failure {
+                return Err(Status::new(code, "connection reset"));
+            }
+            let page_scan = request
+                .into_inner()
+                .page_scan
+                .map(|page_scan| PageScanGrant {
+                    calls: 1,
+                    keys: page_scan.keys,
+                    millis: page_scan.millis,
+                });
+            Ok(Response::new(GetWorkersMetadataResponse {
+                result: Some(get_workers_metadata_response::Result::Success(
+                    GetWorkersMetadataSuccessResponse {
+                        workers: vec![],
+                        cursor: None,
+                        page_scan,
+                    },
+                )),
+            }))
+        }
         unimplemented_unary!(update_worker, UpdateWorkerRequest, UpdateWorkerResponse);
         unimplemented_unary!(get_oplog, GetOplogRequest, GetOplogResponse);
         unimplemented_unary!(search_oplog, SearchOplogRequest, SearchOplogResponse);
@@ -3639,10 +4471,32 @@ mod rejection_mapping_tests {
             ResolveRevertLastInvocationsRequest,
             ResolveRevertLastInvocationsResponse
         );
+        async fn cancel_invocation(
+            &self,
+            request: Request<CancelInvocationRequest>,
+        ) -> Result<Response<CancelInvocationResponse>, Status> {
+            self.cancel_requests
+                .lock()
+                .unwrap()
+                .push(request.into_inner());
+            Ok(Response::new(CancelInvocationResponse {
+                result: Some(cancel_invocation_response::Result::Success(true)),
+            }))
+        }
         unimplemented_unary!(
-            cancel_invocation,
-            CancelInvocationRequest,
-            CancelInvocationResponse
+            get_invocation,
+            golem_api_grpc::proto::golem::workerexecutor::v1::GetInvocationRequest,
+            golem_api_grpc::proto::golem::workerexecutor::v1::GetInvocationResponse
+        );
+        unimplemented_unary!(
+            list_invocations,
+            golem_api_grpc::proto::golem::workerexecutor::v1::ListInvocationsRequest,
+            golem_api_grpc::proto::golem::workerexecutor::v1::ListInvocationsResponse
+        );
+        unimplemented_unary!(
+            lookup_invocations,
+            golem_api_grpc::proto::golem::workerexecutor::v1::LookupInvocationsRequest,
+            golem_api_grpc::proto::golem::workerexecutor::v1::LookupInvocationsResponse
         );
         unimplemented_unary!(
             control_durable_stream_attachment,
@@ -3738,21 +4592,32 @@ mod rejection_mapping_tests {
         ) -> Result<Response<Self::InvokeAgentSessionStream>, Status> {
             let mut requests = request.into_inner();
             let start = requests.message().await?.expect("missing invocation start");
-            let (idempotency_key, agent_id, freshness_disposition) = match start.request {
+            let (agent_id, freshness_disposition, request_key, supplied_key) = match start.request {
                 Some(golem_api_grpc::proto::golem::worker::invocation_request::Request::Start(
                     start,
                 )) => (
-                    start.idempotency_key,
-                    start.agent_id,
+                    start.target_agent_id().cloned(),
                     start.freshness_disposition,
+                    start.request_key,
+                    start.idempotency_key.map(|key| key.value),
                 ),
                 other => panic!("expected invocation start, got {other:?}"),
             };
             let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            self.request_keys.lock().unwrap().push(request_key);
+            self.supplied_keys.lock().unwrap().push(supplied_key);
             self.dispositions
                 .lock()
                 .unwrap()
                 .push(freshness_disposition);
+            if let Some(attempts) = &self.one_shot_responses {
+                let frames = attempts
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .expect("unexpected retry");
+                return Ok(Response::new(Box::pin(futures::stream::iter(frames))));
+            }
             let routing_miss = self
                 .routing_misses
                 .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
@@ -3762,7 +4627,7 @@ mod rejection_mapping_tests {
             let response = if !routing_miss && self.accept {
                 invocation_response::Response::Accepted(InvocationAccepted {
                     agent_id,
-                    idempotency_key,
+                    idempotency_key: Some(uuid::Uuid::from_u128(37).into()),
                     ..Default::default()
                 })
             } else {
@@ -3786,7 +4651,7 @@ mod rejection_mapping_tests {
                 invocation_response::Response::Rejected(InvocationRejected {
                     reason: reason as i32,
                     error,
-                    idempotency_key,
+                    idempotency_key: None,
                     agent_id,
                     component_revision: None,
                     worker_error,
@@ -3821,12 +4686,241 @@ mod rejection_mapping_tests {
         }
     }
 
+    fn routing_table_without_executors() -> RoutingTable {
+        GrpcRoutingTable {
+            number_of_shards: 1,
+            shard_assignments: vec![],
+        }
+        .try_into()
+        .unwrap()
+    }
+
+    /// A worker service client with no executor in its routing table, and the count of its
+    /// routing table reads.
+    fn client_without_executors() -> (WorkerExecutorWorkerClient, Arc<AtomicUsize>) {
+        let shard_manager = StaticShardManager::new(routing_table_without_executors());
+        let reads = shard_manager.1.clone();
+        (client_routed_by(shard_manager), reads)
+    }
+
+    /// One agent listing call of `client`, a page call when `page_scan` is set.
+    async fn find_agents(
+        client: &WorkerExecutorWorkerClient,
+        page_scan: Option<golem_common::model::PageScanRequest>,
+    ) -> Result<super::FoundAgents<super::ExistingAgent>, WorkerServiceError> {
+        client
+            .find_metadata(
+                golem_common::model::type_id::TypeId::try_from(7u32).unwrap(),
+                None,
+                golem_common::model::ScanCursor::default(),
+                10,
+                false,
+                page_scan,
+                EnvironmentId::new(),
+                AuthCtx::System,
+            )
+            .await
+    }
+
+    fn http_status(error: WorkerServiceError) -> poem::http::StatusCode {
+        use poem::IntoResponse;
+        crate::api::common::ApiEndpointError::from(error)
+            .into_response()
+            .status()
+    }
+
+    /// A page call that found no executor fails at once: the routing would retry it with no end,
+    /// and no grant reaches the page while it waits.
+    #[test]
+    async fn a_page_call_without_an_executor_fails_after_one_attempt() {
+        let (client, reads) = client_without_executors();
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            find_agents(&client, Some(golem_common::model::PageScanRequest::FIRST)),
+        )
+        .await
+        .expect("a page call must not wait for an executor")
+        .expect_err("a page call without an executor must fail");
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        assert!(
+            matches!(&error, WorkerServiceError::Internal(message) if message.contains("NoActiveShards")),
+            "{error:?}"
+        );
+        assert_eq!(
+            http_status(error),
+            poem::http::StatusCode::INTERNAL_SERVER_ERROR
+        );
+
+        // A call that is not a page call still waits for an executor.
+        let (client, reads) = client_without_executors();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), find_agents(&client, None))
+                .await
+                .is_err()
+        );
+        assert!(reads.load(Ordering::SeqCst) > 1);
+    }
+
+    /// A page call whose connection failed after it was sent is neither replayed nor retried,
+    /// and keeps the cause of the failure.
+    #[test]
+    async fn a_page_call_that_failed_after_it_was_sent_is_not_sent_again() {
+        let executor = RejectingExecutor {
+            listing_failure: Some(tonic::Code::Unavailable),
+            ..RejectingExecutor::default()
+        };
+        let calls = executor.calls.clone();
+        let (client, _) = client_against(executor, 32 * 1024 * 1024).await;
+        let error = find_agents(&client, Some(golem_common::model::PageScanRequest::FIRST))
+            .await
+            .expect_err("the executor fails every listing call");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let WorkerServiceError::InternalCallError(
+            super::CallWorkerExecutorError::FailedToConnectToPod(status),
+        ) = &error
+        else {
+            panic!("unexpected error: {error:?}");
+        };
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        assert!(status.message().contains("connection reset"), "{status:?}");
+        assert_eq!(
+            http_status(error),
+            poem::http::StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+
+    /// A page call that failed at a stale routing table, without an executor or at an executor that
+    /// failed, does not keep that routing table: the next page call of the same client reads a new
+    /// one and reaches the executor that the shard manager returns now.
+    #[test]
+    async fn the_page_call_after_a_stale_routing_table_reads_a_new_one() {
+        let listing_executor = RejectingExecutor::default();
+        let listing_calls = listing_executor.calls.clone();
+        let listing_table = serve(listing_executor, 32 * 1024 * 1024).await;
+        let failing_executor = RejectingExecutor {
+            listing_failure: Some(tonic::Code::Unavailable),
+            ..RejectingExecutor::default()
+        };
+        let failing_calls = failing_executor.calls.clone();
+        let failing_table = serve(failing_executor, 32 * 1024 * 1024).await;
+
+        for (stale_table, cause) in [
+            (routing_table_without_executors(), "no executor"),
+            (failing_table, "a failed executor"),
+        ] {
+            let shard_manager = StaticShardManager::new(stale_table);
+            let client = client_routed_by(shard_manager.clone());
+            let error = find_agents(&client, Some(golem_common::model::PageScanRequest::FIRST))
+                .await
+                .expect_err(cause);
+            assert_eq!(
+                http_status(error),
+                poem::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "{cause}"
+            );
+
+            *shard_manager.0.lock().unwrap() = Ok(listing_table.clone());
+            let found = find_agents(&client, Some(golem_common::model::PageScanRequest::FIRST))
+                .await
+                .unwrap_or_else(|error| panic!("after {cause}: {error:?}"));
+            assert!(found.agents.is_empty(), "{cause}");
+            assert!(found.page_scan.is_some(), "{cause}");
+            assert_eq!(shard_manager.1.load(Ordering::SeqCst), 2, "{cause}");
+        }
+        assert_eq!(failing_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(listing_calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// A page call that failed at its executor with a status that the routing does not retry
+    /// keeps the cached routing table: its executor is still in the routing table.
+    #[test]
+    async fn a_page_call_that_failed_for_another_reason_keeps_the_routing_table() {
+        let executor = RejectingExecutor {
+            listing_failure: Some(tonic::Code::InvalidArgument),
+            ..RejectingExecutor::default()
+        };
+        let calls = executor.calls.clone();
+        let shard_manager = StaticShardManager::new(serve(executor, 32 * 1024 * 1024).await);
+        let client = client_routed_by(shard_manager.clone());
+        for _ in 0..2 {
+            let error = find_agents(&client, Some(golem_common::model::PageScanRequest::FIRST))
+                .await
+                .expect_err("the executor fails every listing call");
+            let WorkerServiceError::InternalCallError(
+                super::CallWorkerExecutorError::FailedToConnectToPod(status),
+            ) = &error
+            else {
+                panic!("unexpected error: {error:?}");
+            };
+            assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(shard_manager.1.load(Ordering::SeqCst), 1);
+    }
+
+    /// A page call whose routing table read failed has no routing table to invalidate, so it does
+    /// not spend the one invalidation that the routing table service allows per
+    /// `invalidation_min_delay`: the next page call that finds a stale routing table invalidates it.
+    #[test]
+    async fn a_page_call_whose_routing_table_read_failed_keeps_the_next_invalidation() {
+        let executor = RejectingExecutor::default();
+        let calls = executor.calls.clone();
+        let listing_table = serve(executor, 32 * 1024 * 1024).await;
+        let shard_manager = StaticShardManager::new(routing_table_without_executors());
+        *shard_manager.0.lock().unwrap() = Err(ShardManagerError::InternalServerError(
+            "shard manager unavailable".to_string(),
+        ));
+        let client = client_routed_with(
+            shard_manager.clone(),
+            RoutingTableConfig {
+                invalidation_min_delay: Duration::from_secs(3600),
+            },
+        );
+
+        let error = find_agents(&client, Some(golem_common::model::PageScanRequest::FIRST))
+            .await
+            .expect_err("the routing table read fails");
+        assert!(
+            matches!(
+                &error,
+                WorkerServiceError::InternalCallError(
+                    super::CallWorkerExecutorError::FailedToGetRoutingTable(_)
+                )
+            ),
+            "{error:?}"
+        );
+
+        *shard_manager.0.lock().unwrap() = Ok(routing_table_without_executors());
+        let error = find_agents(&client, Some(golem_common::model::PageScanRequest::FIRST))
+            .await
+            .expect_err("the routing table has no executor");
+        assert!(
+            matches!(&error, WorkerServiceError::Internal(message) if message.contains("NoActiveShards")),
+            "{error:?}"
+        );
+
+        *shard_manager.0.lock().unwrap() = Ok(listing_table);
+        find_agents(&client, Some(golem_common::model::PageScanRequest::FIRST))
+            .await
+            .expect("the page call reads the new routing table");
+        assert_eq!(shard_manager.1.load(Ordering::SeqCst), 3);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
     /// A worker service client whose only executor is `executor`, and an agent to invoke through
     /// it.
     async fn client_against(
         executor: RejectingExecutor,
         max_decoding_message_size: usize,
     ) -> (WorkerExecutorWorkerClient, AgentId) {
+        let routing_table = serve(executor, max_decoding_message_size).await;
+        let client = client_routed_by(StaticShardManager::new(routing_table));
+        let agent_id = AgentId::from_parts(7, 1);
+        (client, agent_id)
+    }
+
+    /// Serves `executor`, and returns a routing table whose only executor it is.
+    async fn serve(executor: RejectingExecutor, max_decoding_message_size: usize) -> RoutingTable {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
@@ -3842,7 +4936,7 @@ mod rejection_mapping_tests {
                 .unwrap();
         });
 
-        let routing_table: RoutingTable = GrpcRoutingTable {
+        GrpcRoutingTable {
             number_of_shards: 1,
             shard_assignments: vec![RoutingTableEntry {
                 shard_id: Some(ShardId { value: 0 }),
@@ -3855,10 +4949,20 @@ mod rejection_mapping_tests {
             }],
         }
         .try_into()
-        .unwrap();
+        .unwrap()
+    }
+
+    fn client_routed_by(shard_manager: StaticShardManager) -> WorkerExecutorWorkerClient {
+        client_routed_with(shard_manager, RoutingTableConfig::default())
+    }
+
+    fn client_routed_with(
+        shard_manager: StaticShardManager,
+        routing_config: RoutingTableConfig,
+    ) -> WorkerExecutorWorkerClient {
         let routing = Arc::new(RoutingTableService::new(
-            RoutingTableConfig::default(),
-            Arc::new(StaticShardManager(routing_table)),
+            routing_config,
+            Arc::new(shard_manager),
         ));
         let clients = MultiTargetGrpcClient::new(
             "provisional-rejecting-executor",
@@ -3871,12 +4975,60 @@ mod rejection_mapping_tests {
             },
             GrpcClientConfig::default(),
         );
-        let client = WorkerExecutorWorkerClient::new(clients, RetryConfig::default(), routing, 1);
-        let agent_id = AgentId {
-            component_id: ComponentId::new(),
-            agent_id: "missing".to_string(),
+        WorkerExecutorWorkerClient::new(clients, RetryConfig::default(), routing, 1)
+    }
+
+    /// A target that creates the agent without a key at `agent_id`, of the agent type `missing`
+    /// without constructor parameters.
+    fn creating_target(agent_id: AgentId) -> RoutedTarget {
+        use golem_common::base_model::component_metadata::KnownExports;
+        use golem_common::model::agent::{AgentTypeName, ParsedAgentKey, Snapshotting};
+        use golem_common::model::component_metadata::ComponentMetadata;
+        use golem_common::schema::{
+            AgentConstructorSchema, AgentTypeSchema, InputSchema, SchemaGraph, SchemaType,
+            TypedSchemaValue,
         };
-        (client, agent_id)
+        use golem_schema::Empty;
+        let agent_type_name = AgentTypeName("missing".to_string());
+        let mut component = crate::service::component::tests::component();
+        component.metadata = ComponentMetadata::from_parts(
+            KnownExports::default(),
+            vec![],
+            vec![AgentTypeSchema {
+                kind: golem_common::schema::agent::AgentTypeKind::Regular,
+                type_name: agent_type_name.clone(),
+                description: String::new(),
+                source_language: String::new(),
+                schema: SchemaGraph::empty(),
+                constructor: AgentConstructorSchema {
+                    name: None,
+                    description: String::new(),
+                    prompt_hint: None,
+                    input_schema: InputSchema::Parameters(vec![]),
+                },
+                methods: vec![],
+                dependencies: vec![],
+                mode: golem_common::model::agent::AgentMode::Durable,
+                serial: true,
+                http_mount: None,
+                snapshotting: Snapshotting::Disabled(Empty {}),
+                config: vec![],
+                a2a: None,
+            }],
+            BTreeMap::new(),
+        );
+        RoutedTarget::unkeyed(
+            agent_id,
+            &component,
+            &ParsedAgentKey::new(
+                agent_type_name,
+                TypedSchemaValue::new(
+                    SchemaGraph::anonymous(SchemaType::record(vec![])),
+                    golem_schema::schema::SchemaValue::Record { fields: vec![] },
+                ),
+            ),
+        )
+        .unwrap()
     }
 
     /// Invokes an agent through a worker service whose only executor is `executor`, and returns
@@ -3887,27 +5039,422 @@ mod rejection_mapping_tests {
     ) -> WorkerServiceError {
         let (client, agent_id) = client_against(executor, max_decoding_message_size).await;
 
+        invoke_once(&client, agent_id, EnvironmentId::new(), None)
+            .await
+            .unwrap_err()
+    }
+
+    async fn invoke_once(
+        client: &WorkerExecutorWorkerClient,
+        agent_id: AgentId,
+        environment_id: EnvironmentId,
+        supplied_key: Option<golem_common::model::IdempotencyKey>,
+    ) -> super::WorkerResult<golem_common::model::AgentInvocationOutput> {
         client
             .invoke_agent(
-                &AgentTarget::Current(agent_id),
+                &RoutedTarget::existing(agent_id, None),
                 Some("run".to_string()),
-                Some(SchemaValue {
-                    value: Some(schema_value::Value::TupleValue(Default::default())),
-                }),
+                Some(golem_common::model::agent::AgentMethodInput::Native(
+                    golem_common::model::agent::NativeMethodInput::capture(
+                        SchemaValue {
+                            value: Some(schema_value::Value::TupleValue(Default::default())),
+                        },
+                        Vec::new(),
+                    )
+                    .unwrap()
+                    .0,
+                )),
                 golem_api_grpc::proto::golem::worker::AgentInvocationMode::Await as i32,
                 None,
-                golem_common::model::IdempotencyKey::new("session-key".to_string()),
+                golem_common::model::InvocationRequestKey::external(None, supplied_key.as_ref()),
+                supplied_key,
                 None,
                 InvocationFreshnessDisposition::MayExist,
                 vec![],
-                EnvironmentId::new(),
+                environment_id,
                 AccountId::new(),
                 AuthCtx::System,
-                Principal::anonymous().into(),
+                Caller::anonymous().into(),
                 None,
+                None,
+                false,
             )
             .await
-            .unwrap_err()
+    }
+
+    #[test]
+    #[test_r::timeout("30s")]
+    async fn one_shot_acceptance_survives_transport_and_routing_retries() {
+        use crate::service::worker::WorkerServiceError;
+        use golem_api_grpc::proto::golem::worker::{
+            InvocationFailure, InvocationFailureKind, InvocationSessionCompletion,
+            InvocationSessionResult, invocation_session_completion, invocation_session_result,
+        };
+        use golem_schema::proto::golem::common::Empty;
+
+        let owner = AgentId::from_parts(7, 19);
+        let environment = EnvironmentId::new();
+        let invocation = golem_common::model::InvocationId(uuid::Uuid::from_u128(91));
+        for durable in [false, true] {
+            let accepted = || {
+                Ok(InvocationResponse {
+                    response: Some(invocation_response::Response::Accepted(
+                        InvocationAccepted {
+                            agent_id: Some(owner.into()),
+                            environment_id: durable.then(|| environment.into()),
+                            idempotency_key: Some(invocation.into()),
+                            component_revision: Some(3),
+                            attachment_id: durable.then(|| uuid::Uuid::from_u128(1).into()),
+                            attempt_id: durable.then(|| uuid::Uuid::from_u128(2).into()),
+                            epoch: if durable { 1 } else { 0 },
+                            callee_fingerprint: durable.then(|| uuid::Uuid::from_u128(3).into()),
+                            ..Default::default()
+                        },
+                    )),
+                })
+            };
+            let finished = || {
+                vec![
+                    accepted(),
+                    Ok(InvocationResponse {
+                        response: Some(invocation_response::Response::Result(
+                            InvocationSessionResult {
+                                result: Some(invocation_session_result::Result::NoResult(Empty {})),
+                                agent_id: Some(owner.into()),
+                                idempotency_key: Some(invocation.into()),
+                                component_revision: Some(3),
+                                ..Default::default()
+                            },
+                        )),
+                    }),
+                    Ok(InvocationResponse {
+                        response: Some(invocation_response::Response::Finished(
+                            InvocationSessionCompletion {
+                                outcome: Some(invocation_session_completion::Outcome::Success(
+                                    Empty {},
+                                )),
+                            },
+                        )),
+                    }),
+                ]
+            };
+            let routing_rejection = || {
+                vec![Ok(InvocationResponse {
+                    response: Some(invocation_response::Response::Rejected(
+                        InvocationRejected {
+                            reason: InvocationRejectionReason::Internal as i32,
+                            worker_error: Some(WorkerExecutorError::ShardingNotReady.into()),
+                            ..Default::default()
+                        },
+                    )),
+                })]
+            };
+            for outcome in 0..4 {
+                let last = match outcome {
+                    0 => finished(),
+                    1 => vec![Err(Status::permission_denied(
+                        "transport authorization lost",
+                    ))],
+                    2 => vec![
+                        accepted(),
+                        Ok(InvocationResponse {
+                            response: Some(invocation_response::Response::Finished(
+                                InvocationSessionCompletion {
+                                    outcome: Some(invocation_session_completion::Outcome::Failure(
+                                        InvocationFailure {
+                                            kind: InvocationFailureKind::Execution as i32,
+                                            message: "execution failed after acceptance".into(),
+                                            ..Default::default()
+                                        },
+                                    )),
+                                },
+                            )),
+                        }),
+                    ],
+                    _ => vec![Ok(InvocationResponse {
+                        response: Some(invocation_response::Response::Accepted(
+                            InvocationAccepted {
+                                agent_id: Some(owner.into()),
+                                environment_id: durable.then(|| environment.into()),
+                                idempotency_key: Some(
+                                    golem_common::model::InvocationId(uuid::Uuid::from_u128(92))
+                                        .into(),
+                                ),
+                                component_revision: Some(3),
+                                attachment_id: durable.then(|| uuid::Uuid::from_u128(1).into()),
+                                attempt_id: durable.then(|| uuid::Uuid::from_u128(2).into()),
+                                epoch: if durable { 1 } else { 0 },
+                                callee_fingerprint: durable
+                                    .then(|| uuid::Uuid::from_u128(3).into()),
+                                ..Default::default()
+                            },
+                        )),
+                    })],
+                };
+                let attempts = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from([
+                    routing_rejection(),
+                    vec![
+                        accepted(),
+                        Err(Status::unavailable("accepted response lost")),
+                    ],
+                    routing_rejection(),
+                    last,
+                ])));
+                let executor = RejectingExecutor {
+                    one_shot_responses: Some(attempts.clone()),
+                    ..Default::default()
+                };
+                let keys = executor.request_keys.clone();
+                let supplied_keys = executor.supplied_keys.clone();
+                let (client, target) = client_against(executor, 32 * 1024 * 1024).await;
+                let result = invoke_once(
+                    &client,
+                    target,
+                    environment,
+                    Some(golem_common::model::IdempotencyKey::new("k1".into())),
+                )
+                .await;
+                if outcome != 0 {
+                    let WorkerServiceError::AcceptedInvocation { accepted, source } =
+                        result.unwrap_err()
+                    else {
+                        panic!("terminal error lost the accepted identity");
+                    };
+                    assert_eq!(accepted.id.agent_id(), Some(&owner));
+                    assert_eq!(accepted.id.id(), invocation);
+                    assert_eq!(accepted.environment_id, environment);
+                    if outcome == 1 {
+                        assert!(matches!(*source, WorkerServiceError::InternalCallError(_)));
+                    } else if outcome == 3 {
+                        assert!(
+                            matches!(*source, WorkerServiceError::GolemError(WorkerExecutorError::Unknown { details }) if details.contains("invocation identity changed between dispatch attempts"))
+                        );
+                    } else {
+                        assert!(matches!(*source, WorkerServiceError::GolemError(_)));
+                    }
+                } else {
+                    let result = result.unwrap();
+                    assert_eq!(result.agent_id, Some(owner));
+                    assert_eq!(result.idempotency_key, Some(invocation));
+                }
+                assert!(attempts.lock().unwrap().is_empty());
+                let keys = keys.lock().unwrap();
+                assert_eq!(keys.len(), 4);
+                assert!(keys.iter().all(|key| key == &keys[0]));
+                let decoded: golem_common::model::InvocationRequestKey =
+                    keys[0].clone().unwrap().try_into().unwrap();
+                assert!(matches!(
+                    decoded,
+                    golem_common::model::InvocationRequestKey::Unkeyed(_)
+                ));
+                assert_eq!(*supplied_keys.lock().unwrap(), vec![Some("k1".into()); 4]);
+            }
+        }
+    }
+
+    async fn assert_handle_failure_is_not_replayed(routing_error: bool) {
+        use crate::service::worker::CallWorkerExecutorError;
+        use golem_api_grpc::proto::golem::workerexecutor::v1::{
+            InvocationHandleOperation, invocation_handle_response,
+        };
+
+        let executor = RejectingExecutor::default();
+        let requests = executor.handle_requests.clone();
+        let responses = executor.handle_responses.clone();
+        let (client, agent_id) = client_against(executor, 32 * 1024 * 1024).await;
+        for operation in [
+            InvocationHandleOperation::Status,
+            InvocationHandleOperation::Await,
+            InvocationHandleOperation::Cancel,
+        ] {
+            requests.lock().unwrap().clear();
+            let failure = if routing_error {
+                Ok(InvocationHandleResponse {
+                    result: Some(invocation_handle_response::Result::Failure(
+                        WorkerExecutorError::ShardingNotReady.into(),
+                    )),
+                })
+            } else {
+                Err(Status::unavailable("handle response lost after dispatch"))
+            };
+            *responses.lock().unwrap() = [
+                failure,
+                Ok(InvocationHandleResponse {
+                    result: Some(invocation_handle_response::Result::Success(
+                        Default::default(),
+                    )),
+                }),
+            ]
+            .into();
+            let request = InvocationHandleRequest {
+                agent_id: Some(agent_id.into()),
+                environment_id: Some(EnvironmentId::new().into()),
+                invocation_id: Some(uuid::Uuid::new_v4().into()),
+                caller: None,
+                auth_ctx: Some(AuthCtx::System.into()),
+                operation: operation as i32,
+            };
+            let error = client.invocation_handle(request.clone()).await.unwrap_err();
+            if routing_error {
+                assert!(
+                    matches!(
+                        error,
+                        WorkerServiceError::GolemError(WorkerExecutorError::ShardingNotReady)
+                    ),
+                    "{error:?}"
+                );
+            } else {
+                let WorkerServiceError::InternalCallError(
+                    CallWorkerExecutorError::FailedToConnectToPod(status),
+                ) = error
+                else {
+                    panic!("expected original transport failure, got {error:?}");
+                };
+                assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+                assert_eq!(
+                    status.message(),
+                    format!(
+                        "a call that cannot be replayed failed after it was sent ({}): handle response lost after dispatch",
+                        tonic::Code::Unavailable
+                    )
+                );
+            }
+            assert_eq!(*requests.lock().unwrap(), vec![request]);
+        }
+    }
+
+    #[test]
+    #[test_r::timeout("30s")]
+    async fn invocation_handle_does_not_replay_target_routing_failure() {
+        assert_handle_failure_is_not_replayed(true).await;
+    }
+
+    #[test]
+    #[test_r::timeout("30s")]
+    async fn invocation_handle_does_not_replay_ambiguous_transport_failure() {
+        assert_handle_failure_is_not_replayed(false).await;
+    }
+
+    #[test]
+    #[test_r::timeout("30s")]
+    async fn delete_retries_keep_the_authorized_fingerprint() {
+        for delete_sharding_error in [false, true] {
+            let executor = RejectingExecutor {
+                delete_sharding_error,
+                ..Default::default()
+            };
+            let requests = executor.delete_requests.clone();
+            let (client, agent_id) = client_against(executor, 32 * 1024 * 1024).await;
+            let fingerprint = golem_common::model::AgentFingerprint(uuid::Uuid::new_v4());
+            client
+                .delete(
+                    &agent_id,
+                    EnvironmentId::new(),
+                    fingerprint,
+                    AuthCtx::system(),
+                )
+                .await
+                .unwrap();
+            let requests = requests.lock().unwrap();
+            assert!(requests.len() >= 2);
+            for request in requests.iter() {
+                assert_eq!(
+                    request.expected_fingerprint.map(uuid::Uuid::from),
+                    Some(fingerprint.0)
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[test_r::timeout("30s")]
+    async fn delete_request_has_a_decodable_caller() {
+        let executor = RejectingExecutor::default();
+        let requests = executor.delete_requests.clone();
+        let (client, agent_id) = client_against(executor, 32 * 1024 * 1024).await;
+        client
+            .delete(
+                &agent_id,
+                EnvironmentId::new(),
+                golem_common::model::AgentFingerprint(uuid::Uuid::new_v4()),
+                AuthCtx::system(),
+            )
+            .await
+            .unwrap();
+        let requests = requests.lock().unwrap();
+        assert!(!requests.is_empty());
+        for request in requests.iter() {
+            let caller = request
+                .caller
+                .clone()
+                .expect("executor rejects a missing caller");
+            Caller::try_from(caller).expect("executor rejects a malformed caller");
+        }
+    }
+
+    #[test]
+    #[test_r::timeout("30s")]
+    async fn cancel_request_has_a_decodable_caller() {
+        let executor = RejectingExecutor::default();
+        let requests = executor.cancel_requests.clone();
+        let (client, agent_id) = client_against(executor, 32 * 1024 * 1024).await;
+        client
+            .cancel_invocation(
+                &agent_id,
+                &golem_common::model::InvocationId(uuid::Uuid::new_v4()),
+                EnvironmentId::new(),
+                AuthCtx::system(),
+                Some(golem_common::model::AgentFingerprint(uuid::Uuid::new_v4())),
+            )
+            .await
+            .unwrap();
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let caller = requests[0]
+            .caller
+            .clone()
+            .expect("executor rejects a missing caller");
+        Caller::try_from(caller).expect("executor rejects a malformed caller");
+    }
+
+    #[test]
+    #[test_r::timeout("30s")]
+    async fn exclusive_create_retries_the_same_identity_after_a_lost_response() {
+        for create_sharding_error in [false, true] {
+            let executor = RejectingExecutor {
+                create_sharding_error,
+                ..Default::default()
+            };
+            let (client, agent_id) = client_against(executor, 32 * 1024 * 1024).await;
+            let account_id = AccountId::new();
+            let environment_id = EnvironmentId::new();
+            let target = creating_target(agent_id);
+            let create = || {
+                client.create(
+                    &target,
+                    Default::default(),
+                    vec![],
+                    false,
+                    account_id,
+                    environment_id,
+                    AuthCtx::System,
+                    None,
+                    Caller::anonymous().into(),
+                    None,
+                    None,
+                )
+            };
+
+            let (created_id, fingerprint) = create().await.unwrap();
+            assert_eq!(created_id, agent_id);
+            assert_eq!(fingerprint.0, uuid::Uuid::from_u128(17));
+            assert!(matches!(
+                create().await,
+                Err(WorkerServiceError::GolemError(
+                    WorkerExecutorError::AgentAlreadyExists { agent_id: existing }
+                )) if existing == agent_id
+            ));
+        }
     }
 
     #[test]
@@ -3963,13 +5510,13 @@ mod rejection_mapping_tests {
         let (client, agent_id) = client_against(executor, 32 * 1024 * 1024).await;
         let read = |oplog_index: u64| {
             let client = client.clone();
-            let agent_id = agent_id.clone();
             tokio::spawn(async move {
                 client
                     .get_oplog_entry(
                         &agent_id,
                         OplogIndex::from_u64(oplog_index),
                         None,
+                        ClaimVisibility::Hidden,
                         EnvironmentId::new(),
                         AuthCtx::System,
                     )
@@ -4017,8 +5564,16 @@ mod rejection_mapping_tests {
             ..Default::default()
         };
         let calls = executor.calls.clone();
+        let request_keys = executor.request_keys.clone();
 
         let error = invoke_against(executor, 32 * 1024 * 1024).await;
+        let keys = request_keys.lock().unwrap();
+        assert_eq!(keys.len(), 2);
+        assert_eq!(keys[0], keys[1]);
+        assert!(matches!(
+            golem_common::model::InvocationRequestKey::try_from(keys[0].clone().unwrap()).unwrap(),
+            golem_common::model::InvocationRequestKey::Unkeyed(_)
+        ));
 
         assert_eq!(
             calls.load(Ordering::SeqCst),
@@ -4035,8 +5590,17 @@ mod rejection_mapping_tests {
     fn session_start(agent_id: &AgentId) -> InvocationRequest {
         InvocationRequest {
             request: Some(invocation_request::Request::Start(InvocationStart {
-                agent_id: Some(agent_id.clone().into()),
+                target: Some(golem_api_grpc::proto::golem::worker::AgentTarget {
+                    target: Some(
+                        golem_api_grpc::proto::golem::worker::agent_target::Target::Id(
+                            (*agent_id).into(),
+                        ),
+                    ),
+                }),
                 method_name: Some("run".to_string()),
+                request_key: Some(
+                    golem_common::model::InvocationRequestKey::external(None, None).into(),
+                ),
                 idempotency_key: Some(
                     golem_common::model::IdempotencyKey::new("session-key".to_string()).into(),
                 ),
@@ -4057,6 +5621,7 @@ mod rejection_mapping_tests {
         };
         let calls = executor.calls.clone();
         let dispositions = executor.dispositions.clone();
+        let request_keys = executor.request_keys.clone();
         let (client, agent_id) = client_against(executor, 32 * 1024 * 1024).await;
 
         let responses = client
@@ -4070,6 +5635,13 @@ mod rejection_mapping_tests {
             tokio::time::timeout(Duration::from_secs(30), responses.collect::<Vec<_>>())
                 .await
                 .expect("the session's response stream never ended");
+        let keys = request_keys.lock().unwrap();
+        assert_eq!(keys.len(), 2);
+        assert_eq!(keys[0], keys[1]);
+        assert!(matches!(
+            golem_common::model::InvocationRequestKey::try_from(keys[0].clone().unwrap()).unwrap(),
+            golem_common::model::InvocationRequestKey::Unkeyed(_)
+        ));
 
         assert_eq!(
             calls.load(Ordering::SeqCst),
@@ -4098,6 +5670,38 @@ mod rejection_mapping_tests {
     }
 
     #[test]
+    async fn a_routing_miss_rejection_on_a_one_shot_session_is_retried_on_the_shard_owner() {
+        // Standalone tool invocations use the one-shot session. Right after a shard moves, the
+        // first executor turns it away, and the caller must get the shard owner's answer.
+        let executor = RejectingExecutor {
+            routing_misses: Arc::new(AtomicUsize::new(1)),
+            ..Default::default()
+        };
+        let calls = executor.calls.clone();
+        let (client, agent_id) = client_against(executor, 32 * 1024 * 1024).await;
+        let Some(invocation_request::Request::Start(start)) = session_start(&agent_id).request
+        else {
+            unreachable!()
+        };
+
+        let error = client
+            .invoke_agent_session_one_shot(&agent_id, start)
+            .await
+            .expect_err("the fake executor never accepts");
+
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "the routing miss must be retried, exactly once"
+        );
+        let public_error: AgentError = error.into();
+        assert!(
+            matches!(public_error.error, Some(agent_error::Error::NotFound(_))),
+            "the retried call's answer must be the one surfaced, got {public_error:?}"
+        );
+    }
+
+    #[test]
     async fn session_input_reaches_only_the_executor_that_accepted() {
         // No input may precede acceptance, so the executor that turned the session away must have
         // seen the opening frame alone, and the caller's input must reach the one that accepted.
@@ -4112,9 +5716,7 @@ mod rejection_mapping_tests {
         let request = stream::iter([
             session_start(&agent_id),
             InvocationRequest {
-                request: Some(invocation_request::Request::InputEnd(
-                    InputStreamEnd::default(),
-                )),
+                request: Some(invocation_request::Request::StreamEnd(StreamEnd::default())),
             },
         ]);
 
@@ -4157,15 +5759,10 @@ mod rejection_mapping_tests {
 mod delete_reply_tests {
     use super::*;
     use golem_common::model::ShardId;
-    use golem_common::model::component::ComponentId;
     use test_r::test;
-    use uuid::Uuid;
 
     fn agent_id() -> AgentId {
-        AgentId {
-            component_id: ComponentId(Uuid::new_v4()),
-            agent_id: "counter-1".to_string(),
-        }
+        AgentId::from_parts(7, 1)
     }
 
     fn success() -> workerexecutor::v1::DeleteWorkerResponse {
@@ -4514,5 +6111,66 @@ mod file_read_tests {
             }
             assert!(body.next().await.is_none());
         }
+    }
+}
+
+#[cfg(test)]
+mod invocation_rejection_status {
+    use super::decode_invocation_rejection;
+    use crate::api::common::ApiEndpointError;
+    use golem_api_grpc::proto::golem::worker::v1::agent_error;
+    use golem_api_grpc::proto::golem::worker::{InvocationRejected, InvocationRejectionReason};
+    use golem_service_base::error::worker_executor::WorkerExecutorError;
+    use poem::IntoResponse;
+    use test_r::test;
+
+    #[test]
+    fn pre_acceptance_idempotency_conflict_rejection_is_a_public_422() {
+        let error = WorkerExecutorError::invalid_request(
+            "IdempotencyConflict: invocation identity was already accepted with a different request",
+        );
+        let rejection = InvocationRejected {
+            reason: InvocationRejectionReason::IdempotencyConflict as i32,
+            error: error.to_string(),
+            worker_error: Some(error.into()),
+            ..Default::default()
+        };
+        let response =
+            ApiEndpointError::from(decode_invocation_rejection(rejection)).into_response();
+        assert_eq!(response.status(), http::StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[test]
+    fn idempotency_conflict_rejection_without_worker_error_is_a_public_422() {
+        let rejection = InvocationRejected {
+            reason: InvocationRejectionReason::IdempotencyConflict as i32,
+            error: "invocation identity was already accepted with a different request".into(),
+            worker_error: None,
+            ..Default::default()
+        };
+        let response =
+            ApiEndpointError::from(decode_invocation_rejection(rejection)).into_response();
+        assert_eq!(response.status(), http::StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[test]
+    fn idempotency_conflict_rejection_is_a_grpc_client_error() {
+        let error = WorkerExecutorError::invalid_request(
+            "IdempotencyConflict: invocation identity was already accepted with a different request",
+        );
+        let rejection = InvocationRejected {
+            reason: InvocationRejectionReason::IdempotencyConflict as i32,
+            error: error.to_string(),
+            worker_error: Some(error.into()),
+            ..Default::default()
+        };
+        let grpc_error = agent_error::Error::from(decode_invocation_rejection(rejection));
+        let agent_error::Error::BadRequest(body) = grpc_error else {
+            panic!("expected a bad request, got {grpc_error:?}");
+        };
+        assert_eq!(
+            body.code,
+            golem_common::base_model::api::error_code::IDEMPOTENCY_CONFLICT
+        );
     }
 }

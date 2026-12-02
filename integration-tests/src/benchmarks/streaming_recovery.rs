@@ -18,11 +18,11 @@ use crate::benchmarks::public_invocation::{
     DetachedSession, PublicInvocationSession, SessionCheckpoint, SessionEvents, StreamId,
     public_record, public_u32, public_value,
 };
-use crate::benchmarks::{cleanup_account, cleanup_user_state, delete_workers};
+use crate::benchmarks::{cleanup_account, cleanup_user_state, delete_workers, lookup_keyed_agent};
 use anyhow::{Context, ensure};
 use async_trait::async_trait;
 use futures::future::try_join_all;
-use golem_common::model::agent::ParsedAgentId;
+use golem_common::model::agent::{OwnedAgentId, ParsedAgentKey};
 use golem_common::model::component::ComponentDto;
 use golem_common::model::durable_stream::StreamSessionRecord;
 use golem_common::model::environment::EnvironmentId;
@@ -32,11 +32,11 @@ use golem_common::model::invocation_session_public::{
 use golem_common::model::oplog::{
     OplogIndex, PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
 };
-use golem_common::model::{AgentId, IdempotencyKey, PromiseId};
+use golem_common::model::{InvocationId, PromiseId};
 use golem_common::schema::FromSchema;
 #[cfg(test)]
 use golem_common::schema::{SchemaGraph, SchemaType};
-use golem_common::{agent_id, data_value};
+use golem_common::{agent_key, data_value};
 use golem_test_framework::benchmark::storage_metrics::{
     StorageMetricsClient, StorageOperation, StorageSnapshot,
 };
@@ -79,8 +79,8 @@ pub struct RecoveryIteration {
     application: String,
     environment: String,
     deadline: tokio::time::Instant,
-    warm_agent: Option<AgentId>,
-    agents: Vec<ParsedAgentId>,
+    warm_agent: Option<OwnedAgentId>,
+    agents: Vec<ParsedAgentKey>,
     gates: Vec<PromiseId>,
     expected: Vec<Vec<(u32, u32)>>,
     streams: Vec<Vec<StreamId>>,
@@ -103,19 +103,22 @@ async fn phase<T>(
         .map_err(|e| error(name, format!("{e:#}")))
 }
 
-fn session_key(report: &SessionCheckpoint) -> anyhow::Result<IdempotencyKey> {
+fn session_key(report: &SessionCheckpoint) -> anyhow::Result<InvocationId> {
     report
         .idempotency_key
-        .clone()
         .context("missing accepted invocation key")
 }
 
-fn worker(iteration: &RecoveryIteration, index: usize) -> anyhow::Result<AgentId> {
-    AgentId::from_agent_id(iteration.component.id, &iteration.agents[index])
-        .map_err(anyhow::Error::msg)
+async fn worker(iteration: &RecoveryIteration, index: usize) -> anyhow::Result<OwnedAgentId> {
+    lookup_keyed_agent(
+        &iteration.user,
+        &iteration.component,
+        &iteration.agents[index],
+    )
+    .await
 }
 
-fn finished_keys(history: &[PublicOplogEntryWithIndex]) -> anyhow::Result<Vec<IdempotencyKey>> {
+fn finished_keys(history: &[PublicOplogEntryWithIndex]) -> anyhow::Result<Vec<InvocationId>> {
     let mut keys = Vec::new();
     for entry in history {
         if let PublicOplogEntry::StreamSession(session) = &entry.entry
@@ -124,18 +127,45 @@ fn finished_keys(history: &[PublicOplogEntryWithIndex]) -> anyhow::Result<Vec<Id
                     .map_err(anyhow::Error::msg)?
         {
             ensure!(finished.result.is_ok(), "producer session failed");
-            keys.push(finished.session_key.idempotency_key().clone());
+            keys.push(*finished.session_key.idempotency_key());
         }
     }
     Ok(keys)
 }
 
+// Finished is sent before the transport commits Detached. The last attachment transition
+// must be Detached before an unchanged-session-records observation can begin.
+fn transport_detached(
+    history: &[PublicOplogEntryWithIndex],
+    key: &InvocationId,
+) -> anyhow::Result<bool> {
+    for entry in history.iter().rev() {
+        if let PublicOplogEntry::StreamSession(session) = &entry.entry {
+            match StreamSessionRecord::from_value(session.record.value())
+                .map_err(anyhow::Error::msg)?
+            {
+                StreamSessionRecord::Detached(record) if &record.session_key == key => {
+                    return Ok(true);
+                }
+                StreamSessionRecord::Attached(record) if &record.session_key == key => {
+                    return Ok(false);
+                }
+                StreamSessionRecord::ResumeAttempt(record) if &record.session_key == key => {
+                    return Ok(false);
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(false)
+}
+
 async fn wait_finished(
     iteration: &RecoveryIteration,
     index: usize,
-    expected: &[IdempotencyKey],
+    expected: &[InvocationId],
 ) -> anyhow::Result<Vec<PublicOplogEntryWithIndex>> {
-    let id = worker(iteration, index)?;
+    let id = worker(iteration, index).await?;
     loop {
         let history = iteration.user.get_oplog(&id, OplogIndex::INITIAL).await?;
         let keys = finished_keys(&history)?;
@@ -269,7 +299,7 @@ fn validate_report(
 
 fn validate_execution(
     history: &[PublicOplogEntryWithIndex],
-    key: &IdempotencyKey,
+    key: &InvocationId,
 ) -> anyhow::Result<()> {
     let starts = history
         .iter()
@@ -277,7 +307,7 @@ fn validate_execution(
             matches!(&entry.entry,
         PublicOplogEntry::AgentInvocationStarted(start)
             if matches!(&start.invocation, PublicAgentInvocation::AgentMethodInvocation(invocation)
-                if &invocation.idempotency_key == key))
+                if &invocation.invocation_id == key))
         })
         .count();
     ensure!(
@@ -289,7 +319,7 @@ fn validate_execution(
     for entry in history {
         match &entry.entry {
             PublicOplogEntry::AgentInvocationStarted(start) => {
-                current_is_target = matches!(&start.invocation, PublicAgentInvocation::AgentMethodInvocation(invocation) if &invocation.idempotency_key == key);
+                current_is_target = matches!(&start.invocation, PublicAgentInvocation::AgentMethodInvocation(invocation) if &invocation.invocation_id == key);
             }
             PublicOplogEntry::AgentInvocationFinished(_) if current_is_target => {
                 finishes += 1;
@@ -544,7 +574,7 @@ impl<const CASE: u8> Benchmark for StreamingRecovery<CASE> {
         iteration.sessions.lock().await.clear();
         let mut workers = iteration.warm_agent.iter().cloned().collect::<Vec<_>>();
         for index in 0..iteration.agents.len() {
-            match worker(&iteration, index) {
+            match worker(&iteration, index).await {
                 Ok(id) => workers.push(id),
                 Err(e) => recorder.failure(&ResultKey::primary("cleanup-agent-id"), e.to_string()),
             }
@@ -597,17 +627,14 @@ impl<const CASE: u8> StreamingRecovery<CASE> {
         recorder: &BenchmarkRecorder,
     ) -> BenchmarkResultValue {
         let result: anyhow::Result<()> = async {
-            let warm = agent_id!(
+            let warm = agent_key!(
                 "StreamingRpcTarget",
                 format!("warm-{}", uuid::Uuid::new_v4())
-            );
-            iteration.warm_agent = Some(
-                AgentId::from_agent_id(iteration.component.id, &warm)
-                    .map_err(anyhow::Error::msg)?,
             );
             PublicInvocationSession::start(
                 &context.deps,
                 &iteration.user.token,
+                iteration.env,
                 &iteration.application,
                 &iteration.environment,
                 &warm,
@@ -618,8 +645,10 @@ impl<const CASE: u8> StreamingRecovery<CASE> {
             .await?
             .finish()
             .await?;
+            iteration.warm_agent =
+                Some(lookup_keyed_agent(&iteration.user, &iteration.component, &warm).await?);
             for branch in 0..if CASE == 1 { 2 } else { 1 } {
-                let agent = agent_id!("StreamingRpcTarget", uuid::Uuid::new_v4().to_string());
+                let agent = agent_key!("StreamingRpcTarget", uuid::Uuid::new_v4().to_string());
                 iteration.agents.push(agent.clone());
                 let length = self.config.length as u32;
                 let mut keys = Vec::new();
@@ -627,6 +656,7 @@ impl<const CASE: u8> StreamingRecovery<CASE> {
                     let checkpoint = PublicInvocationSession::start(
                         &context.deps,
                         &iteration.user.token,
+                        iteration.env,
                         &iteration.application,
                         &iteration.environment,
                         &agent,
@@ -664,6 +694,7 @@ impl<const CASE: u8> StreamingRecovery<CASE> {
                     let report = PublicInvocationSession::start(
                         &context.deps,
                         &iteration.user.token,
+                        iteration.env,
                         &iteration.application,
                         &iteration.environment,
                         &agent,
@@ -736,6 +767,7 @@ impl<const CASE: u8> StreamingRecovery<CASE> {
                     let mut session = PublicInvocationSession::start(
                         &context.deps,
                         &iteration.user.token,
+                        iteration.env,
                         &iteration.application,
                         &iteration.environment,
                         &agent,
@@ -862,7 +894,10 @@ impl<const CASE: u8> StreamingRecovery<CASE> {
         // Both public takeover requests are accepted before any gate can advance a suffix.
         phase("release-gates", async {
             for gate in &iteration.gates {
-                iteration.user.complete_promise(gate, Vec::new()).await?;
+                iteration
+                    .user
+                    .complete_promise(&iteration.env, gate, Vec::new())
+                    .await?;
             }
             Ok(())
         })
@@ -929,11 +964,16 @@ impl<const CASE: u8> StreamingRecovery<CASE> {
                     &iteration.streams[index],
                     &iteration.expected[index],
                 )?;
-                let history = iteration
-                    .user
-                    .get_oplog(&worker(iteration, index)?, OplogIndex::INITIAL)
-                    .await?;
-                validate_execution(&history, &session_key(report)?)?;
+                let id = worker(iteration, index).await?;
+                let key = session_key(report)?;
+                let history = loop {
+                    let history = iteration.user.get_oplog(&id, OplogIndex::INITIAL).await?;
+                    validate_execution(&history, &key)?;
+                    if CASE == 0 || transport_detached(&history, &key)? {
+                        break history;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                };
                 let events = report.attempts.last().context("missing request timing")?;
                 for (branch, id) in iteration.streams[index].iter().enumerate() {
                     recorder.duration(
@@ -989,7 +1029,7 @@ impl<const CASE: u8> StreamingRecovery<CASE> {
                 for (index, history) in histories.iter().enumerate() {
                     let after = iteration
                         .user
-                        .get_oplog(&worker(iteration, index)?, OplogIndex::INITIAL)
+                        .get_oplog(&worker(iteration, index).await?, OplogIndex::INITIAL)
                         .await?;
                     ensure!(
                         session_records(history) == session_records(&after),
@@ -1011,7 +1051,7 @@ impl<const CASE: u8> StreamingRecovery<CASE> {
                     );
                     let demanded = iteration
                         .user
-                        .get_oplog(&worker(iteration, index)?, OplogIndex::INITIAL)
+                        .get_oplog(&worker(iteration, index).await?, OplogIndex::INITIAL)
                         .await?;
                     ensure!(
                         session_records(history) == session_records(&demanded),
@@ -1181,6 +1221,105 @@ mod tests {
     use crate::benchmarks::public_invocation::OutputObservation;
     use std::collections::BTreeMap;
     use test_r::test;
+
+    #[test]
+    fn retirement_baseline_waits_for_the_resumed_transport_to_detach() {
+        use golem_common::model::durable_stream::{
+            AttachmentId, AttemptId, ResumeAttemptDescriptor, StreamResumeOperation,
+            StreamSessionAcceptance, StreamSessionAttachedRecord, StreamSessionDetachedRecord,
+            StreamSessionExpiryPolicy, StreamSessionFinishedRecord, StreamSessionKey,
+            StreamSessionResumeAttemptRecord,
+        };
+        use golem_common::model::oplog::public_oplog_entry::StreamSessionParams;
+        use golem_common::model::{AgentFingerprint, AgentId, Timestamp};
+        use golem_common::schema::IntoTypedSchemaValue;
+
+        let key = InvocationId::new();
+        let attachment_id = AttachmentId(uuid::Uuid::new_v4());
+        let first_attempt = AttemptId::fresh();
+        let resumed_attempt = AttemptId::fresh();
+        let fingerprint = AgentFingerprint::new();
+        let entry = |index, record: StreamSessionRecord| PublicOplogEntryWithIndex {
+            oplog_index: OplogIndex::from_u64(index),
+            attribution: golem_common::model::oplog::PublicOplogEntryAttribution::agent(),
+            entry: PublicOplogEntry::StreamSession(StreamSessionParams {
+                timestamp: Timestamp::now_utc(),
+                record: record.into_typed_schema_value().unwrap(),
+            }),
+        };
+        let detached = |key, attempt, epoch| {
+            StreamSessionRecord::Detached(StreamSessionDetachedRecord {
+                format_version: 1,
+                session_key: key,
+                attachment_id,
+                owner_attempt_id: attempt,
+                epoch,
+            })
+        };
+        let mut history = vec![entry(
+            2,
+            StreamSessionRecord::Attached(StreamSessionAttachedRecord {
+                format_version: 1,
+                session_key: key,
+                attachment_id,
+                attempt_id: first_attempt,
+                epoch: 1,
+                pending_invocation_oplog_index: OplogIndex::INITIAL,
+                acceptance: StreamSessionAcceptance {
+                    public_session_id: key.to_string(),
+                    route_scope: None,
+                    expiry_policy: StreamSessionExpiryPolicy::None,
+                    expiry_deadline_millis: None,
+                    effective_identity: Vec::new(),
+                    execution_config: Vec::new(),
+                    live_join_buffer_events: 8,
+                    transport_stream_ids: Vec::new(),
+                },
+            }),
+        )];
+        assert!(!transport_detached(&history, &key).unwrap());
+        history.push(entry(3, detached(key, first_attempt, 1)));
+        assert!(transport_detached(&history, &key).unwrap());
+        history.push(entry(
+            4,
+            StreamSessionRecord::ResumeAttempt(StreamSessionResumeAttemptRecord {
+                format_version: 1,
+                session_key: key,
+                attempt: ResumeAttemptDescriptor {
+                    format_version: 1,
+                    operation: StreamResumeOperation::Resume,
+                    session_key: StreamSessionKey {
+                        callee_environment_id: EnvironmentId::new(),
+                        callee: AgentId::from_parts(1, 7),
+                        callee_fingerprint: fingerprint,
+                        idempotency_key: key,
+                    },
+                    attachment_id,
+                    expected_callee_fingerprint: fingerprint,
+                    attempt_id: resumed_attempt,
+                    expected_epoch: 1,
+                    effective_identity: Vec::new(),
+                    cursors: Vec::new(),
+                    live_join_buffer_events: 8,
+                },
+                accepted_epoch: 2,
+            }),
+        ));
+        history.push(entry(
+            5,
+            StreamSessionRecord::Finished(StreamSessionFinishedRecord {
+                format_version: 1,
+                session_key:
+                    golem_common::model::durable_stream::StreamRegistrationInvocation::Local(key),
+                result: Ok(()),
+            }),
+        ));
+        assert!(!transport_detached(&history, &key).unwrap());
+        history.push(entry(6, detached(InvocationId::new(), first_attempt, 1)));
+        assert!(!transport_detached(&history, &key).unwrap());
+        history.push(entry(7, detached(key, resumed_attempt, 2)));
+        assert!(transport_detached(&history, &key).unwrap());
+    }
 
     #[test]
     fn resumed_timing_includes_acceptance_and_gate_delay() {

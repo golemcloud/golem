@@ -122,6 +122,7 @@ impl<Repo: McpDeploymentRepo> LoggedMcpDeploymentRepo<Repo> {
 }
 
 #[async_trait]
+#[golem_async_trait::region_simple]
 impl<Repo: McpDeploymentRepo> McpDeploymentRepo for LoggedMcpDeploymentRepo<Repo> {
     async fn create(
         &self,
@@ -266,6 +267,7 @@ impl<DBP: Pool> DbMcpDeploymentRepo<DBP> {
 
 #[trait_gen(PostgresPool -> PostgresPool, SqlitePool)]
 #[async_trait]
+#[golem_async_trait::region_simple]
 impl McpDeploymentRepo for DbMcpDeploymentRepo<PostgresPool> {
     async fn create(
         &self,
@@ -494,7 +496,6 @@ impl McpDeploymentRepo for DbMcpDeploymentRepo<PostgresPool> {
                         ON m.mcp_deployment_id = mr.mcp_deployment_id
                     WHERE m.mcp_deployment_id = $1
                         AND mr.revision_id = $2
-                        AND m.deleted_at IS NULL
                         AND e.deleted_at IS NULL
                         AND ap.deleted_at IS NULL
                         AND a.deleted_at IS NULL
@@ -595,6 +596,7 @@ trait McpDeploymentRepoInternal: McpDeploymentRepo {
 
 #[trait_gen(PostgresPool -> PostgresPool, SqlitePool)]
 #[async_trait]
+#[golem_async_trait::region_simple]
 impl McpDeploymentRepoInternal for DbMcpDeploymentRepo<PostgresPool> {
     type Db = <PostgresPool as Pool>::Db;
     type Tx = <<PostgresPool as Pool>::LabelledApi as LabelledPoolApi>::LabelledTransaction;

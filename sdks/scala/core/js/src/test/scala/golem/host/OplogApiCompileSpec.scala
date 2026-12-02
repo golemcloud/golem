@@ -17,7 +17,6 @@
 package golem.host
 
 import golem.HostApi
-import golem.runtime.rpc.host.AgentHostApi
 import golem.schema.{IntoSchema, TypedSchemaValue}
 import zio.test._
 
@@ -30,9 +29,10 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
   private val attr                          = ContextApi.Attribute("k", ContextApi.AttributeValue.StringValue("v"))
   private val sampleTyped: TypedSchemaValue = IntoSchema[String].toTyped("test")
 
-  private val pluginDesc  = PluginInstallationDescription("plug", "1.0", Map("key" -> "val"))
-  private val oplogRegion = OplogRegion(BigInt(0), BigInt(10))
-  private val walletPin   = PublicInvocationWalletPin(
+  private val invocationUuid = new java.util.UUID(1L, 2L)
+  private val pluginDesc     = PluginInstallationDescription(invocationUuid, "first", "plug", "1.0", Map("key" -> "val"))
+  private val oplogRegion    = OplogRegion(BigInt(0), BigInt(10))
+  private val walletPin      = PublicInvocationWalletPin(
     PermissionsApi.WalletVersionToken(Vector[Byte](1, 2, 3), BigInt(7)),
     Some(new java.util.UUID(10L, 20L))
   )
@@ -41,18 +41,31 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
   private val externalSpan              = ExternalSpanData("span2")
   private val spanDatas: List[SpanData] = List(SpanData.LocalSpan(localSpan), SpanData.ExternalSpan(externalSpan))
 
+  private val sampleCaller = PublicCaller(
+    original = PublicPrincipal.User(PublicPrincipalRef("https://idp.example", "bob"), ts),
+    immediate = PublicPrincipal.Agent(
+      PublicPrincipalRef("https://golem.example", "agent:relay"),
+      golem.AgentId(new java.util.UUID(3L, 4L)),
+      "Relay",
+      new java.util.UUID(5L, 6L)
+    ),
+    tokens = List(PublicTokenProvenance(new java.util.UUID(7L, 8L), None))
+  )
+
   private val agentInvocations: List[AgentInvocation] = List(
     AgentInvocation.ExportedFunction(
       AgentMethodInvocationParameters(
-        "idem-1",
+        invocationUuid,
         "func",
         Some(List(sampleTyped)),
         "trace1",
         List("state1"),
-        List(spanDatas)
+        List(spanDatas),
+        sampleCaller
       )
     ),
-    AgentInvocation.ManualUpdate(BigInt(2))
+    AgentInvocation.ManualUpdate(BigInt(2), sampleCaller),
+    AgentInvocation.SaveSnapshot(sampleCaller)
   )
 
   private val updateDescs: List[UpdateDescription] = List(
@@ -84,53 +97,55 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
 
   @SuppressWarnings(Array("all"))
   private def describeEntry(e: OplogEntry): String = e match {
-    case OplogEntry.Create(p)                       => s"create(${p.componentRevision})"
-    case OplogEntry.Start(p)                        => s"start(${p.functionName})"
-    case OplogEntry.End(p)                          => s"end(${p.startIndex})"
-    case OplogEntry.Cancelled(p)                    => s"cancelled(${p.startIndex})"
-    case OplogEntry.CompletionDiscarded(p)          => s"completion-discarded(${p.startIndex})"
-    case OplogEntry.CompletionDelivered(p)          => s"completion-delivered(${p.startIndex})"
-    case OplogEntry.HostCall(p)                     => s"import(${p.functionName})"
-    case OplogEntry.AgentInvocationStarted(p)       => s"export(${p.functionName})"
-    case OplogEntry.AgentInvocationFinished(p)      => s"completed(${p.consumedFuel})"
-    case OplogEntry.Suspend(t)                      => s"suspend(${t.seconds})"
-    case OplogEntry.Error(p)                        => s"error(${p.kind},${p.error})"
-    case OplogEntry.RecoverySucceeded(t)            => s"recovery-succeeded(${t.seconds})"
-    case OplogEntry.Jump(p)                         => s"jump(${p.jump.start})"
-    case OplogEntry.Interrupted(t)                  => s"interrupted(${t.seconds})"
-    case OplogEntry.Exited(t)                       => s"exited(${t.seconds})"
-    case OplogEntry.SetRetryPolicy(p)               => s"set-retry(${p.name})"
-    case OplogEntry.RemoveRetryPolicy(p)            => s"remove-retry(${p.name})"
-    case OplogEntry.BeginRemoteWrite(t)             => s"begin-rw(${t.seconds})"
-    case OplogEntry.EndRemoteWrite(p)               => s"end-rw(${p.beginIndex})"
-    case OplogEntry.PendingAgentInvocation(p)       => s"pending-inv(${p.invocation})"
-    case OplogEntry.PendingUpdate(p)                => s"pending-upd(${p.targetRevision})"
-    case OplogEntry.SuccessfulUpdate(p)             => s"success-upd(${p.targetRevision})"
-    case OplogEntry.FailedUpdate(p)                 => s"failed-upd(${p.details})"
-    case OplogEntry.GrowMemory(p)                   => s"grow(${p.delta})"
-    case OplogEntry.CreateResource(p)               => s"create-res(${p.name})"
-    case OplogEntry.DropResource(p)                 => s"drop-res(${p.name})"
-    case OplogEntry.Log(p)                          => s"log(${p.level},${p.message})"
-    case OplogEntry.Restart(t)                      => s"restart(${t.seconds})"
-    case OplogEntry.Resumed(t)                      => s"resumed(${t.seconds})"
-    case OplogEntry.ActivatePlugin(p)               => s"activate(${p.plugin.name})"
-    case OplogEntry.DeactivatePlugin(p)             => s"deactivate(${p.plugin.name})"
-    case OplogEntry.Revert(p)                       => s"revert(${p.start})"
-    case OplogEntry.CancelPendingInvocation(p)      => s"cancel(${p.idempotencyKey})"
-    case OplogEntry.BeginRemoteTransaction(p)       => s"begin-tx(${p.transactionId})"
-    case OplogEntry.PreCommitRemoteTransaction(p)   => s"pre-commit(${p.beginIndex})"
-    case OplogEntry.PreRollbackRemoteTransaction(p) => s"pre-rollback(${p.beginIndex})"
-    case OplogEntry.CommittedRemoteTransaction(p)   => s"committed(${p.beginIndex})"
-    case OplogEntry.RolledBackRemoteTransaction(p)  => s"rolled-back(${p.beginIndex})"
-    case OplogEntry.Snapshot(ts, _, mime, fs)       => s"snapshot($ts,$mime,$fs)"
-    case OplogEntry.SnapshotConfirmed(ts, fs)       => s"snapshot-confirmed($ts,$fs)"
-    case OplogEntry.SpanClosed(ts, idx, sf)         => s"span-closed($ts,$idx,${sf.outcome})"
-    case OplogEntry.OplogProcessorCheckpoint(p)     => s"checkpoint(${p.confirmedUpTo})"
+    case OplogEntry.Create(p)                        => s"create(${p.componentRevision})"
+    case OplogEntry.Start(p)                         => s"start(${p.functionName})"
+    case OplogEntry.End(p)                           => s"end(${p.startIndex})"
+    case OplogEntry.Cancelled(p)                     => s"cancelled(${p.startIndex})"
+    case OplogEntry.CompletionDiscarded(p)           => s"completion-discarded(${p.startIndex})"
+    case OplogEntry.CompletionDelivered(p)           => s"completion-delivered(${p.startIndex})"
+    case OplogEntry.HostCall(p)                      => s"import(${p.functionName})"
+    case OplogEntry.AgentInvocationStarted(p)        => s"export(${p.functionName})"
+    case OplogEntry.AgentInvocationReturned(p)       => s"returned(${p.invocationId})"
+    case OplogEntry.AgentInvocationFinished(p)       => s"completed(${p.consumedFuel})"
+    case OplogEntry.AgentInvocationFailed(p)         => s"failed(${p.error})"
+    case OplogEntry.AgentInvocationSettled(p)        => s"settled(${p.consumedFuel})"
+    case OplogEntry.Suspend(t)                       => s"suspend(${t.seconds})"
+    case OplogEntry.Error(p)                         => s"error(${p.kind},${p.error})"
+    case OplogEntry.RecoverySucceeded(t)             => s"recovery-succeeded(${t.seconds})"
+    case OplogEntry.Interrupted(t)                   => s"interrupted(${t.seconds})"
+    case OplogEntry.Exited(t)                        => s"exited(${t.seconds})"
+    case OplogEntry.SetRetryPolicy(p)                => s"set-retry(${p.name})"
+    case OplogEntry.RemoveRetryPolicy(p)             => s"remove-retry(${p.name})"
+    case OplogEntry.BeginRemoteWrite(t)              => s"begin-rw(${t.seconds})"
+    case OplogEntry.EndRemoteWrite(p)                => s"end-rw(${p.beginIndex})"
+    case OplogEntry.PendingAgentInvocation(p)        => s"pending-inv(${p.invocation})"
+    case OplogEntry.PendingUpdate(p)                 => s"pending-upd(${p.targetRevision})"
+    case OplogEntry.SuccessfulUpdate(p)              => s"success-upd(${p.targetRevision})"
+    case OplogEntry.FailedUpdate(p)                  => s"failed-upd(${p.details})"
+    case OplogEntry.GrowMemory(p)                    => s"grow(${p.delta})"
+    case OplogEntry.CreateResource(p)                => s"create-res(${p.name})"
+    case OplogEntry.DropResource(p)                  => s"drop-res(${p.name})"
+    case OplogEntry.Log(p)                           => s"log(${p.level},${p.message})"
+    case OplogEntry.Restart(t)                       => s"restart(${t.seconds})"
+    case OplogEntry.Resumed(t)                       => s"resumed(${t.seconds})"
+    case OplogEntry.ActivatePlugin(p)                => s"activate(${p.plugin.name})"
+    case OplogEntry.DeactivatePlugin(p)              => s"deactivate(${p.plugin.name})"
+    case OplogEntry.Revert(p)                        => s"revert(${p.start})"
+    case OplogEntry.CancelPendingInvocation(p)       => s"cancel(${p.invocationId})"
+    case OplogEntry.BeginRemoteTransaction(p)        => s"begin-tx(${p.transactionId})"
+    case OplogEntry.PreCommitRemoteTransaction(p)    => s"pre-commit(${p.beginIndex})"
+    case OplogEntry.PreRollbackRemoteTransaction(p)  => s"pre-rollback(${p.beginIndex})"
+    case OplogEntry.CommittedRemoteTransaction(p)    => s"committed(${p.beginIndex})"
+    case OplogEntry.RolledBackRemoteTransaction(p)   => s"rolled-back(${p.beginIndex})"
+    case OplogEntry.Snapshot(ts, _, mime, fs)        => s"snapshot($ts,$mime,$fs)"
+    case OplogEntry.SnapshotConfirmed(ts, fs)        => s"snapshot-confirmed($ts,$fs)"
+    case OplogEntry.SecretStandInCreated(ts, secret) => s"secret-stand-in-created($ts,$secret)"
+    case OplogEntry.SpanClosed(ts, idx, sf)          => s"span-closed($ts,$idx,${sf.outcome})"
+    case e: OplogEntry.FilesystemOrderingPoint       => s"filesystem-ordering-point(${e.anchor},${e.point})"
+    case OplogEntry.OplogProcessorCheckpoint(p)      => s"checkpoint(${p.confirmedUpTo})"
   }
 
-  private val mockUuid    = AgentHostApi.UuidLiteral(js.BigInt("0"), js.BigInt("0"))
-  private val mockCompId  = AgentHostApi.ComponentIdLiteral(mockUuid)
-  private val mockAgentId = AgentHostApi.AgentIdLiteral(mockCompId, "test-agent")
+  private val mockAgentId = golem.AgentId(java.util.UUID.fromString("0a1b2c3d-4e5f-8a6b-9c7d-0e1f2a3b4c5d"))
 
   private val allEntries: List[OplogEntry] =
     List(
@@ -138,6 +153,7 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
         CreateParameters(
           ts,
           mockAgentId,
+          Some("test-agent"),
           OwnerKind.ComponentAgent,
           BigInt(1),
           Map("env" -> "val"),
@@ -146,7 +162,8 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
           None,
           BigInt(1024),
           BigInt(65536),
-          List(pluginDesc)
+          List(pluginDesc),
+          neverLive = true
         )
       ),
       OplogEntry.Suspend(ts),
@@ -155,17 +172,16 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
       OplogEntry.BeginRemoteWrite(ts),
       OplogEntry.Restart(ts),
       OplogEntry.Resumed(ts),
-      OplogEntry.Error(ErrorParameters(ts, OplogErrorKind.Invocation, "boom", BigInt(5))),
-      OplogEntry.Error(ErrorParameters(ts, OplogErrorKind.Recovery, "replay failed", BigInt(5))),
+      OplogEntry.Error(ErrorParameters(ts, OplogErrorKind.Invocation, Some(invocationUuid), "boom", BigInt(5))),
+      OplogEntry.Error(ErrorParameters(ts, OplogErrorKind.Recovery, None, "replay failed", BigInt(5))),
       OplogEntry.RecoverySucceeded(ts),
-      OplogEntry.Jump(JumpParameters(ts, oplogRegion)),
       OplogEntry.SetRetryPolicy(
-        SetRetryPolicyParameters(ts, "default", 0, """{"nodes":[]}""", """{"nodes":[]}""")
+        SetRetryPolicyParameters(ts, None, "default", 0, """{"nodes":[]}""", """{"nodes":[]}""")
       ),
-      OplogEntry.RemoveRetryPolicy(RemoveRetryPolicyParameters(ts, "default")),
+      OplogEntry.RemoveRetryPolicy(RemoveRetryPolicyParameters(ts, None, "default")),
       OplogEntry.EndRemoteWrite(EndRemoteWriteParameters(ts, BigInt(2))),
       OplogEntry.GrowMemory(GrowMemoryParameters(ts, BigInt(65536))),
-      OplogEntry.CancelPendingInvocation(CancelPendingInvocationParameters(ts, "idem-key")),
+      OplogEntry.CancelPendingInvocation(CancelPendingInvocationParameters(ts, invocationUuid)),
       OplogEntry.BeginRemoteTransaction(BeginRemoteTransactionParameters(ts, "tx-1")),
       OplogEntry.PreCommitRemoteTransaction(RemoteTransactionParameters(ts, BigInt(10))),
       OplogEntry.PreRollbackRemoteTransaction(RemoteTransactionParameters(ts, BigInt(11))),
@@ -174,9 +190,13 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
       OplogEntry
         .Snapshot(ts, Array[Byte](1), "application/octet-stream", Some("p-3f2a1b0c-9d8e-4f7a-b6c5-d4e3f2a1b0c9")),
       OplogEntry.SnapshotConfirmed(ts, "p-3f2a1b0c-9d8e-4f7a-b6c5-d4e3f2a1b0c9"),
+      OplogEntry.SecretStandInCreated(ts, "‹secret config.api-key›"),
       OplogEntry.SpanClosed(ts, Some(BigInt(7)), SpanFinished("span-1", ts, SpanOutcome.Completed)),
-      OplogEntry.AgentInvocationFinished(AgentInvocationFinishedParameters(ts, Some(sampleTyped), 1000L)),
-      OplogEntry.AgentInvocationFinished(AgentInvocationFinishedParameters(ts, None, 0L)),
+      OplogEntry.FilesystemOrderingPoint(ts, BigInt(21), BigInt(1)),
+      OplogEntry.AgentInvocationFinished(
+        AgentInvocationFinishedParameters(ts, invocationUuid, Some(sampleTyped), 1000L)
+      ),
+      OplogEntry.AgentInvocationFinished(AgentInvocationFinishedParameters(ts, invocationUuid, None, 0L)),
       OplogEntry.HostCall(
         HostCallParameters(
           ts,
@@ -206,15 +226,16 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
           ts,
           "increment",
           List(sampleTyped),
-          "idem-1",
+          Some(invocationUuid),
           "trace-1",
           List("state"),
           List(spanDatas),
-          walletPin
+          walletPin,
+          Some(sampleCaller)
         )
       ),
       OplogEntry.PendingAgentInvocation(PendingAgentInvocationParameters(ts, agentInvocations.head, None)),
-      OplogEntry.PendingUpdate(PendingUpdateParameters(ts, BigInt(3), UpdateDescription.AutoUpdate)),
+      OplogEntry.PendingUpdate(PendingUpdateParameters(ts, BigInt(3), UpdateDescription.AutoUpdate, sampleCaller)),
       OplogEntry.SuccessfulUpdate(SuccessfulUpdateParameters(ts, BigInt(3), BigInt(1024), List(pluginDesc))),
       OplogEntry.FailedUpdate(FailedUpdateParameters(ts, BigInt(3), Some("compile error"))),
       OplogEntry.FailedUpdate(FailedUpdateParameters(ts, BigInt(3), None)),
@@ -251,7 +272,17 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
   def spec = suite("OplogApiCompileSpec")(
     test("all OplogEntry variants constructed") {
       val distinctTags = allEntries.map(describeEntry).map(_.takeWhile(_ != '(')).distinct
-      assertTrue(distinctTags.size == 41)
+      assertTrue(distinctTags.size == 42)
+    },
+    test("secret stand-in hint decodes its public redaction") {
+      val raw = js.Dynamic.literal(
+        tag = "secret-stand-in-created",
+        `val` = js.Dynamic.literal(
+          timestamp = js.Dynamic.literal(seconds = js.BigInt("1700000000"), nanoseconds = 500000000),
+          secret = "‹secret config.api-key›"
+        )
+      )
+      assertTrue(OplogEntry.fromJs(raw) == OplogEntry.SecretStandInCreated(ts, "‹secret config.api-key›"))
     },
     test("exhaustive OplogEntry match compiles") {
       allEntries.foreach(e => Predef.assert(describeEntry(e).nonEmpty))
@@ -270,12 +301,23 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
     },
     test("AgentInvocation exhaustive match") {
       agentInvocations.foreach {
-        case AgentInvocation.ExportedFunction(p)    => Predef.assert(p.functionName.nonEmpty)
-        case AgentInvocation.ManualUpdate(rev)      => Predef.assert(rev > 0)
-        case AgentInvocation.AgentInitialization(k) => Predef.assert(k.nonEmpty)
-        case AgentInvocation.SaveSnapshot           => ()
-        case AgentInvocation.LoadSnapshot           => ()
-        case AgentInvocation.ProcessOplogEntries(k) => Predef.assert(k.nonEmpty)
+        case AgentInvocation.ExportedFunction(p)       => Predef.assert(p.functionName.nonEmpty)
+        case AgentInvocation.ManualUpdate(rev, r)      => Predef.assert(rev > 0 && r.tokens.nonEmpty)
+        case AgentInvocation.AgentInitialization(k, _) => Predef.assert(k == invocationUuid)
+        case AgentInvocation.ExternalTool(k, _)        => Predef.assert(k == invocationUuid)
+        case AgentInvocation.SaveSnapshot(c)           => Predef.assert(c.tokens.nonEmpty)
+        case AgentInvocation.LoadSnapshot(c)           => Predef.assert(c.tokens.nonEmpty)
+        case AgentInvocation.ProcessOplogEntries(k, _) => Predef.assert(k == invocationUuid)
+      }
+      assertCompletes
+    },
+    test("PublicPrincipal exhaustive match") {
+      List(sampleCaller.original, sampleCaller.immediate, PublicPrincipal.Anonymous).foreach {
+        case PublicPrincipal.User(pair, _)        => Predef.assert(pair.subject.nonEmpty)
+        case PublicPrincipal.Account(pair, _, _)  => Predef.assert(pair.subject.nonEmpty)
+        case PublicPrincipal.Agent(pair, _, _, _) => Predef.assert(pair.subject.nonEmpty)
+        case PublicPrincipal.Tool(pair, _, _)     => Predef.assert(pair.subject.nonEmpty)
+        case PublicPrincipal.Anonymous            => ()
       }
       assertCompletes
     },

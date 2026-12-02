@@ -23,30 +23,30 @@
 //! [`SchemaType`] roots into (and out of) that single flat pool.
 //!
 //! Non-schema structural fields (HTTP mount / endpoints, snapshotting,
-//! principals, …) are byte-identical to the legacy `golem:agent@1.5.0` form;
-//! they are converted between the `base_model` representation and the new wire
-//! bindings by the `From` impls below, mirroring
-//! [`crate::model::agent::conversions`].
+//! principals, …) are converted between the `base_model` representation and
+//! the wire bindings by the `From` impls below.
 
-use crate::base_model::Empty;
 use crate::base_model::agent::AgentTypeName;
 use crate::base_model::agent::{
-    AgentConfigSource, AgentHttpAuthDetails, AgentMode, AgentPrincipal, CachePolicy,
-    CachePolicyTtl, CorsOptions, CustomHttpMethod, DurableStreamInputSlotSource,
-    DurableStreamOutputSlotSource, DurableStreamRouteLoadOptions, DurableStreamRouteOptions,
-    DurableStreamSlotOptions, DurableStreamSlotSource, ExactFileMapping, FileMapping,
-    FileResponseHeader, GolemUserPrincipal, HeaderVariable, HttpEndpointDetails, HttpMethod,
-    HttpMountDetails, LiteralSegment, OidcPrincipal, PathSegment, PathVariable, PhantomIdBinding,
-    PhantomIdBindingDetails, Principal, QueryVariable, ReadOnlyConfig, Snapshotting,
-    SnapshottingConfig, SnapshottingEveryNInvocation, SnapshottingPeriodic, SubtreeFileMapping,
-    SystemVariable, SystemVariableSegment,
+    A2aDetails, A2aSkill, AgentConfigSource, AgentHttpAuthDetails, AgentIdBinding,
+    AgentIdBindingDetails, AgentMode, CachePolicy, CachePolicyTtl, CorsOptions,
+    HttpEndpointDetails, HttpMethod, HttpMountDetails, PathSegment, ReadOnlyConfig, Snapshotting,
+    SnapshottingConfig, SnapshottingEveryNInvocation, SnapshottingPeriodic, SystemVariable,
+    SystemVariableSegment,
 };
+use crate::base_model::caller::{
+    AccountAuthentication, AccountPrincipal, AgentPrincipal, Caller, Claims, GolemSubject, Pair,
+    Principal, PrincipalRef, TokenProvenance, ToolPrincipal, UserPrincipal, agent_subject_uuid,
+};
+use crate::base_model::environment::EnvironmentId;
+use crate::base_model::tool::ToolName;
 use crate::schema::agent::{
     AgentConfigDeclarationSchema, AgentConstructorSchema, AgentDependencySchema, AgentMethodSchema,
-    AgentTypeKind, AgentTypeSchema, AutoInjectedKind, FieldSource, InputSchema, NamedField,
-    OutputSchema, RegisteredAgentTypeSchema,
+    AgentTypeKind, AgentTypeSchema, FieldSource, InputSchema, NamedField, OutputSchema,
+    RegisteredAgentTypeSchema,
 };
 use crate::schema::graph::SchemaGraph;
+use golem_schema::Empty;
 use golem_schema::schema::wit::{
     DecodeError, EncodeError, GraphDecoder, GraphEncoder, decode_metadata, decode_typed,
     encode_metadata, encode_typed,
@@ -65,7 +65,8 @@ pub use super::bindings::golem::agent::common as wire;
 
 use crate::base_model::account::AccountId;
 use crate::base_model::component::ComponentId;
-use crate::base_model::{AgentId, OplogIndex, PromiseId};
+use crate::base_model::{AgentFingerprint, AgentId, OplogIndex, PromiseId, Timestamp};
+use std::str::FromStr;
 
 fn uuid_to_core2(value: uuid::Uuid) -> golem_schema::schema::wit::wire::Uuid {
     let (high_bits, low_bits) = value.as_u64_pair();
@@ -110,18 +111,14 @@ impl From<golem_schema::schema::wit::wire::AccountId> for AccountId {
 impl From<AgentId> for golem_schema::schema::wit::wire::AgentId {
     fn from(value: AgentId) -> Self {
         Self {
-            component_id: value.component_id.into(),
-            agent_id: value.agent_id,
+            uuid: uuid_to_core2(value.0),
         }
     }
 }
 
 impl From<golem_schema::schema::wit::wire::AgentId> for AgentId {
     fn from(value: golem_schema::schema::wit::wire::AgentId) -> Self {
-        AgentId {
-            component_id: value.component_id.into(),
-            agent_id: value.agent_id,
-        }
+        AgentId(uuid_from_core2(value.uuid))
     }
 }
 
@@ -129,6 +126,7 @@ impl From<PromiseId> for golem_schema::schema::wit::wire::PromiseId {
     fn from(value: PromiseId) -> Self {
         Self {
             agent_id: value.agent_id.into(),
+            fingerprint: uuid_to_core2(value.fingerprint.0),
             oplog_idx: value.oplog_idx.into(),
         }
     }
@@ -138,6 +136,7 @@ impl From<golem_schema::schema::wit::wire::PromiseId> for PromiseId {
     fn from(value: golem_schema::schema::wit::wire::PromiseId) -> Self {
         PromiseId {
             agent_id: value.agent_id.into(),
+            fingerprint: AgentFingerprint(uuid_from_core2(value.fingerprint)),
             oplog_idx: OplogIndex::from_u64(value.oplog_idx),
         }
     }
@@ -215,9 +214,11 @@ pub fn encode_agent_type(ty: &AgentTypeSchema) -> Result<wire::AgentType, AgentW
         methods,
         dependencies,
         mode: ty.mode.into(),
+        serial: ty.serial,
         http_mount: ty.http_mount.clone().map(Into::into),
         snapshotting: ty.snapshotting.clone().into(),
         config,
+        a2a: ty.a2a.clone().map(Into::into),
     })
 }
 
@@ -256,21 +257,21 @@ pub fn decode_agent_type(w: &wire::AgentType) -> Result<AgentTypeSchema, AgentWi
         methods,
         dependencies,
         mode: w.mode.into(),
+        serial: w.serial,
         http_mount: w.http_mount.clone().map(Into::into),
         snapshotting: w.snapshotting.into(),
         config,
+        a2a: w.a2a.clone().map(Into::into),
     })
 }
 
-/// Encode a [`RegisteredAgentTypeSchema`] into the wire form. The wire type
-/// carries only the implementer's `component-id`; the component revision is
+/// Encode a [`RegisteredAgentTypeSchema`] into the wire form. The implementer is
 /// host-side metadata that does not cross this interface.
 pub fn encode_registered_agent_type(
     rt: &RegisteredAgentTypeSchema,
 ) -> Result<wire::RegisteredAgentType, AgentWitError> {
     Ok(wire::RegisteredAgentType {
         agent_type: encode_agent_type(&rt.agent_type)?,
-        implemented_by: rt.implemented_by.component_id.into(),
     })
 }
 
@@ -445,26 +446,12 @@ fn decode_output_schema(
 fn encode_field_source(s: &FieldSource) -> wire::FieldSource {
     match s {
         FieldSource::UserSupplied => wire::FieldSource::UserSupplied,
-        FieldSource::AutoInjected(k) => wire::FieldSource::AutoInjected(encode_auto_injected(k)),
     }
 }
 
 fn decode_field_source(s: &wire::FieldSource) -> FieldSource {
     match s {
         wire::FieldSource::UserSupplied => FieldSource::UserSupplied,
-        wire::FieldSource::AutoInjected(k) => FieldSource::AutoInjected(decode_auto_injected(k)),
-    }
-}
-
-fn encode_auto_injected(k: &AutoInjectedKind) -> wire::AutoInjectedKind {
-    match k {
-        AutoInjectedKind::Principal => wire::AutoInjectedKind::Principal,
-    }
-}
-
-fn decode_auto_injected(k: &wire::AutoInjectedKind) -> AutoInjectedKind {
-    match k {
-        wire::AutoInjectedKind::Principal => AutoInjectedKind::Principal,
     }
 }
 
@@ -590,7 +577,6 @@ impl From<wire::ReadOnlyConfig> for ReadOnlyConfig {
     fn from(value: wire::ReadOnlyConfig) -> Self {
         Self {
             cache_policy: value.cache_policy.into(),
-            uses_principal: value.uses_principal,
         }
     }
 }
@@ -599,7 +585,6 @@ impl From<ReadOnlyConfig> for wire::ReadOnlyConfig {
     fn from(value: ReadOnlyConfig) -> Self {
         Self {
             cache_policy: value.cache_policy.into(),
-            uses_principal: value.uses_principal,
         }
     }
 }
@@ -626,13 +611,58 @@ impl From<CachePolicy> for wire::CachePolicy {
     }
 }
 
+impl From<A2aDetails> for wire::A2aDetails {
+    fn from(value: A2aDetails) -> Self {
+        Self {
+            handler: value.handler,
+            accepts: value.accepts,
+            produces: value.produces,
+            skills: value
+                .skills
+                .into_iter()
+                .map(|skill| wire::A2aSkill {
+                    id: skill.id,
+                    name: skill.name,
+                    description: skill.description,
+                    tags: skill.tags,
+                    examples: skill.examples,
+                })
+                .collect(),
+        }
+    }
+}
+
+impl From<wire::A2aDetails> for A2aDetails {
+    fn from(value: wire::A2aDetails) -> Self {
+        Self {
+            handler: value.handler,
+            accepts: value.accepts,
+            produces: value.produces,
+            skills: value
+                .skills
+                .into_iter()
+                .map(|skill| A2aSkill {
+                    id: skill.id,
+                    name: skill.name,
+                    description: skill.description,
+                    tags: skill.tags,
+                    examples: skill.examples,
+                })
+                .collect(),
+        }
+    }
+}
+
 impl From<HttpMountDetails> for wire::HttpMountDetails {
     fn from(value: HttpMountDetails) -> Self {
         Self {
             path_prefix: value.path_prefix.into_iter().map(Into::into).collect(),
             auth_details: value.auth_details.map(Into::into),
             phantom_agent: value.phantom_agent,
-            phantom_id_binding: value.phantom_id_binding.map(Into::into),
+            agent_id_binding: value.agent_id_binding.map(Into::into),
+            create_route: value
+                .create_route
+                .map(|path| path.into_iter().map(Into::into).collect()),
             cors_options: value.cors_options.into(),
             webhook_suffix: value.webhook_suffix.into_iter().map(Into::into).collect(),
             static_bindings: value.static_bindings.into_iter().map(Into::into).collect(),
@@ -657,7 +687,10 @@ impl From<wire::HttpMountDetails> for HttpMountDetails {
             path_prefix: value.path_prefix.into_iter().map(Into::into).collect(),
             auth_details: value.auth_details.map(Into::into),
             phantom_agent: value.phantom_agent,
-            phantom_id_binding: value.phantom_id_binding.map(Into::into),
+            agent_id_binding: value.agent_id_binding.map(Into::into),
+            create_route: value
+                .create_route
+                .map(|path| path.into_iter().map(Into::into).collect()),
             cors_options: value.cors_options.into(),
             webhook_suffix: value.webhook_suffix.into_iter().map(Into::into).collect(),
             static_bindings: value.static_bindings.into_iter().map(Into::into).collect(),
@@ -676,80 +709,28 @@ impl From<wire::HttpMountDetails> for HttpMountDetails {
     }
 }
 
-impl From<PhantomIdBinding> for wire::PhantomIdBinding {
-    fn from(value: PhantomIdBinding) -> Self {
+impl From<AgentIdBinding> for wire::AgentIdBinding {
+    fn from(value: AgentIdBinding) -> Self {
         match value {
-            PhantomIdBinding::Path(value) => Self::Path(wire::PhantomIdBindingDetails {
-                name: value.name,
-                optional: value.optional,
-            }),
-            PhantomIdBinding::Query(value) => Self::Query(wire::PhantomIdBindingDetails {
-                name: value.name,
-                optional: value.optional,
-            }),
+            AgentIdBinding::Path(value) => {
+                Self::Path(wire::AgentIdBindingDetails { name: value.name })
+            }
+            AgentIdBinding::Query(value) => {
+                Self::Query(wire::AgentIdBindingDetails { name: value.name })
+            }
         }
     }
 }
 
-impl From<FileResponseHeader> for wire::FileResponseHeader {
-    fn from(value: FileResponseHeader) -> Self {
-        Self {
-            name: value.name,
-            value: value.value,
-        }
-    }
-}
-
-impl From<wire::PhantomIdBinding> for PhantomIdBinding {
-    fn from(value: wire::PhantomIdBinding) -> Self {
+impl From<wire::AgentIdBinding> for AgentIdBinding {
+    fn from(value: wire::AgentIdBinding) -> Self {
         match value {
-            wire::PhantomIdBinding::Path(value) => Self::Path(PhantomIdBindingDetails {
-                name: value.name,
-                optional: value.optional,
-            }),
-            wire::PhantomIdBinding::Query(value) => Self::Query(PhantomIdBindingDetails {
-                name: value.name,
-                optional: value.optional,
-            }),
-        }
-    }
-}
-
-impl From<wire::FileResponseHeader> for FileResponseHeader {
-    fn from(value: wire::FileResponseHeader) -> Self {
-        Self {
-            name: value.name,
-            value: value.value,
-        }
-    }
-}
-
-impl From<FileMapping> for wire::FileMapping {
-    fn from(value: FileMapping) -> Self {
-        match value {
-            FileMapping::Exact(mapping) => Self::Exact(wire::ExactFileMapping {
-                public_path: mapping.public_path,
-                file_path: mapping.file_path,
-            }),
-            FileMapping::Subtree(mapping) => Self::Subtree(wire::SubtreeFileMapping {
-                public_prefix: mapping.public_prefix,
-                filesystem_root: mapping.filesystem_root,
-            }),
-        }
-    }
-}
-
-impl From<wire::FileMapping> for FileMapping {
-    fn from(value: wire::FileMapping) -> Self {
-        match value {
-            wire::FileMapping::Exact(mapping) => Self::Exact(ExactFileMapping {
-                public_path: mapping.public_path,
-                file_path: mapping.file_path,
-            }),
-            wire::FileMapping::Subtree(mapping) => Self::Subtree(SubtreeFileMapping {
-                public_prefix: mapping.public_prefix,
-                filesystem_root: mapping.filesystem_root,
-            }),
+            wire::AgentIdBinding::Path(value) => {
+                Self::Path(AgentIdBindingDetails { name: value.name })
+            }
+            wire::AgentIdBinding::Query(value) => {
+                Self::Query(AgentIdBindingDetails { name: value.name })
+            }
         }
     }
 }
@@ -763,6 +744,7 @@ impl From<HttpEndpointDetails> for wire::HttpEndpointDetails {
             query_vars: value.query_vars.into_iter().map(Into::into).collect(),
             auth_details: value.auth_details.map(Into::into),
             cors_options: value.cors_options.into(),
+            mode: value.mode.map(Into::into),
             durable_streams: value.durable_streams.map(Into::into),
         }
     }
@@ -777,93 +759,8 @@ impl From<wire::HttpEndpointDetails> for HttpEndpointDetails {
             query_vars: value.query_vars.into_iter().map(Into::into).collect(),
             auth_details: value.auth_details.map(Into::into),
             cors_options: value.cors_options.into(),
+            mode: value.mode.map(Into::into),
             durable_streams: value.durable_streams.map(Into::into),
-        }
-    }
-}
-
-impl From<DurableStreamRouteOptions> for wire::DurableStreamRouteOptions {
-    fn from(value: DurableStreamRouteOptions) -> Self {
-        Self {
-            slots: value.slots.into_iter().map(Into::into).collect(),
-            allow_external_writes: value.allow_external_writes,
-            allow_stream_delete: value.allow_stream_delete,
-            allow_invocation_delete: value.allow_invocation_delete,
-            load: value.load.map(Into::into),
-        }
-    }
-}
-
-impl From<wire::DurableStreamRouteOptions> for DurableStreamRouteOptions {
-    fn from(value: wire::DurableStreamRouteOptions) -> Self {
-        Self {
-            slots: value.slots.into_iter().map(Into::into).collect(),
-            allow_external_writes: value.allow_external_writes,
-            allow_stream_delete: value.allow_stream_delete,
-            allow_invocation_delete: value.allow_invocation_delete,
-            load: value.load.map(Into::into),
-        }
-    }
-}
-
-impl From<DurableStreamSlotOptions> for wire::DurableStreamSlotOptions {
-    fn from(value: DurableStreamSlotOptions) -> Self {
-        Self {
-            source: value.source.into(),
-            name: value.name,
-            content_type: value.content_type,
-        }
-    }
-}
-
-impl From<wire::DurableStreamSlotOptions> for DurableStreamSlotOptions {
-    fn from(value: wire::DurableStreamSlotOptions) -> Self {
-        Self {
-            source: value.source.into(),
-            name: value.name,
-            content_type: value.content_type,
-        }
-    }
-}
-
-impl From<DurableStreamSlotSource> for wire::DurableStreamSlotSource {
-    fn from(value: DurableStreamSlotSource) -> Self {
-        match value {
-            DurableStreamSlotSource::Input(source) => Self::Input(source.name),
-            DurableStreamSlotSource::Output(source) => Self::Output(source.name),
-        }
-    }
-}
-
-impl From<wire::DurableStreamSlotSource> for DurableStreamSlotSource {
-    fn from(value: wire::DurableStreamSlotSource) -> Self {
-        match value {
-            wire::DurableStreamSlotSource::Input(name) => {
-                Self::Input(DurableStreamInputSlotSource { name })
-            }
-            wire::DurableStreamSlotSource::Output(name) => {
-                Self::Output(DurableStreamOutputSlotSource { name })
-            }
-        }
-    }
-}
-
-impl From<DurableStreamRouteLoadOptions> for wire::DurableStreamRouteLoadOptions {
-    fn from(value: DurableStreamRouteLoadOptions) -> Self {
-        Self {
-            max_concurrent_readers_per_stream: value.max_concurrent_readers_per_stream,
-            max_append_requests_per_second_per_stream: value
-                .max_append_requests_per_second_per_stream,
-        }
-    }
-}
-
-impl From<wire::DurableStreamRouteLoadOptions> for DurableStreamRouteLoadOptions {
-    fn from(value: wire::DurableStreamRouteLoadOptions) -> Self {
-        Self {
-            max_concurrent_readers_per_stream: value.max_concurrent_readers_per_stream,
-            max_append_requests_per_second_per_stream: value
-                .max_append_requests_per_second_per_stream,
         }
     }
 }
@@ -871,16 +768,7 @@ impl From<wire::DurableStreamRouteLoadOptions> for DurableStreamRouteLoadOptions
 impl From<HttpMethod> for wire::HttpMethod {
     fn from(value: HttpMethod) -> Self {
         match value {
-            HttpMethod::Get(_) => Self::Get,
-            HttpMethod::Head(_) => Self::Head,
-            HttpMethod::Post(_) => Self::Post,
-            HttpMethod::Put(_) => Self::Put,
-            HttpMethod::Delete(_) => Self::Delete,
-            HttpMethod::Connect(_) => Self::Connect,
-            HttpMethod::Options(_) => Self::Options,
-            HttpMethod::Trace(_) => Self::Trace,
-            HttpMethod::Patch(_) => Self::Patch,
-            HttpMethod::Custom(c) => Self::Custom(c.value),
+            HttpMethod::Method(value) => Self::Method(value.into()),
             HttpMethod::Any(_) => Self::Any,
         }
     }
@@ -889,16 +777,7 @@ impl From<HttpMethod> for wire::HttpMethod {
 impl From<wire::HttpMethod> for HttpMethod {
     fn from(value: wire::HttpMethod) -> Self {
         match value {
-            wire::HttpMethod::Get => Self::Get(Empty {}),
-            wire::HttpMethod::Head => Self::Head(Empty {}),
-            wire::HttpMethod::Post => Self::Post(Empty {}),
-            wire::HttpMethod::Put => Self::Put(Empty {}),
-            wire::HttpMethod::Delete => Self::Delete(Empty {}),
-            wire::HttpMethod::Connect => Self::Connect(Empty {}),
-            wire::HttpMethod::Options => Self::Options(Empty {}),
-            wire::HttpMethod::Trace => Self::Trace(Empty {}),
-            wire::HttpMethod::Patch => Self::Patch(Empty {}),
-            wire::HttpMethod::Custom(value) => Self::Custom(CustomHttpMethod { value }),
+            wire::HttpMethod::Method(value) => Self::Method(value.into()),
             wire::HttpMethod::Any => Self::Any(Empty {}),
         }
     }
@@ -923,10 +802,8 @@ impl From<wire::CorsOptions> for CorsOptions {
 impl From<PathSegment> for wire::PathSegment {
     fn from(value: PathSegment) -> Self {
         match value {
-            PathSegment::Literal(v) => Self::Literal(v.value),
+            PathSegment::Segment(v) => Self::Segment(v.into()),
             PathSegment::SystemVariable(v) => Self::SystemVariable(v.value.into()),
-            PathSegment::PathVariable(v) => Self::PathVariable(v.into()),
-            PathSegment::RemainingPathVariable(v) => Self::RemainingPathVariable(v.into()),
         }
     }
 }
@@ -934,14 +811,12 @@ impl From<PathSegment> for wire::PathSegment {
 impl From<wire::PathSegment> for PathSegment {
     fn from(value: wire::PathSegment) -> Self {
         match value {
-            wire::PathSegment::Literal(value) => Self::Literal(LiteralSegment { value }),
+            wire::PathSegment::Segment(value) => Self::Segment(value.into()),
             wire::PathSegment::SystemVariable(value) => {
                 Self::SystemVariable(SystemVariableSegment {
                     value: value.into(),
                 })
             }
-            wire::PathSegment::PathVariable(v) => Self::PathVariable(v.into()),
-            wire::PathSegment::RemainingPathVariable(v) => Self::RemainingPathVariable(v.into()),
         }
     }
 }
@@ -964,58 +839,6 @@ impl From<wire::SystemVariable> for SystemVariable {
     }
 }
 
-impl From<PathVariable> for wire::PathVariable {
-    fn from(value: PathVariable) -> Self {
-        Self {
-            variable_name: value.variable_name,
-        }
-    }
-}
-
-impl From<wire::PathVariable> for PathVariable {
-    fn from(value: wire::PathVariable) -> Self {
-        Self {
-            variable_name: value.variable_name,
-        }
-    }
-}
-
-impl From<HeaderVariable> for wire::HeaderVariable {
-    fn from(value: HeaderVariable) -> Self {
-        Self {
-            header_name: value.header_name,
-            variable_name: value.variable_name,
-        }
-    }
-}
-
-impl From<wire::HeaderVariable> for HeaderVariable {
-    fn from(value: wire::HeaderVariable) -> Self {
-        Self {
-            header_name: value.header_name,
-            variable_name: value.variable_name,
-        }
-    }
-}
-
-impl From<QueryVariable> for wire::QueryVariable {
-    fn from(value: QueryVariable) -> Self {
-        Self {
-            query_param_name: value.query_param_name,
-            variable_name: value.variable_name,
-        }
-    }
-}
-
-impl From<wire::QueryVariable> for QueryVariable {
-    fn from(value: wire::QueryVariable) -> Self {
-        Self {
-            query_param_name: value.query_param_name,
-            variable_name: value.variable_name,
-        }
-    }
-}
-
 impl From<AgentHttpAuthDetails> for wire::AuthDetails {
     fn from(value: AgentHttpAuthDetails) -> Self {
         Self {
@@ -1032,91 +855,221 @@ impl From<wire::AuthDetails> for AgentHttpAuthDetails {
     }
 }
 
+fn environment_id_to_core2(value: EnvironmentId) -> golem_schema::schema::wit::wire::EnvironmentId {
+    golem_schema::schema::wit::wire::EnvironmentId {
+        uuid: uuid_to_core2(value.0),
+    }
+}
+
+fn environment_id_from_core2(
+    value: golem_schema::schema::wit::wire::EnvironmentId,
+) -> EnvironmentId {
+    EnvironmentId(uuid_from_core2(value.uuid))
+}
+
+fn timestamp_to_core2(value: Timestamp) -> golem_schema::schema::wit::wire::Datetime {
+    let value = prost_types::Timestamp::from(value);
+    golem_schema::schema::wit::wire::Datetime {
+        seconds: value.seconds,
+        nanoseconds: value.nanos as u32,
+    }
+}
+
+fn timestamp_from_core2(
+    value: golem_schema::schema::wit::wire::Datetime,
+) -> Result<Timestamp, String> {
+    let seconds = u64::try_from(value.seconds)
+        .map_err(|_| "Invalid field: authenticated-at: negative seconds".to_string())?;
+    if value.nanoseconds >= 1_000_000_000 {
+        return Err("Invalid field: authenticated-at: nanoseconds out of range".to_string());
+    }
+    Ok(Timestamp::from(prost_types::Timestamp {
+        seconds: seconds as i64,
+        nanos: value.nanoseconds as i32,
+    }))
+}
+
+impl From<Pair> for wire::PrincipalRef {
+    fn from(value: Pair) -> Self {
+        Self {
+            issuer: value.issuer,
+            subject: value.subject,
+        }
+    }
+}
+
+impl From<wire::PrincipalRef> for Pair {
+    fn from(value: wire::PrincipalRef) -> Self {
+        Pair::new(value.issuer, value.subject)
+    }
+}
+
+impl From<AccountAuthentication> for wire::AccountAuthentication {
+    fn from(value: AccountAuthentication) -> Self {
+        match value {
+            AccountAuthentication::ApiToken => Self::ApiToken,
+            AccountAuthentication::BootstrapToken => Self::BootstrapToken,
+            AccountAuthentication::SignIn => Self::SignIn,
+        }
+    }
+}
+
+impl From<wire::AccountAuthentication> for AccountAuthentication {
+    fn from(value: wire::AccountAuthentication) -> Self {
+        match value {
+            wire::AccountAuthentication::ApiToken => Self::ApiToken,
+            wire::AccountAuthentication::BootstrapToken => Self::BootstrapToken,
+            wire::AccountAuthentication::SignIn => Self::SignIn,
+        }
+    }
+}
+
 impl From<Principal> for wire::Principal {
     fn from(value: Principal) -> Self {
+        let pair = value.pair().map(wire::PrincipalRef::from);
+        match (value, pair) {
+            (Principal::User(user), Some(pair)) => Self::User(wire::UserPrincipal {
+                pair,
+                claims: user.claims.as_json().to_string(),
+                authenticated_at: timestamp_to_core2(user.authenticated_at),
+            }),
+            (Principal::Account(account), Some(pair)) => Self::Account(wire::AccountPrincipal {
+                pair,
+                account_id: account.account_id.into(),
+                authentication: account.authentication.into(),
+            }),
+            (Principal::Agent(agent), Some(pair)) => Self::Agent(wire::AgentPrincipal {
+                pair,
+                agent_id: agent.address.into(),
+                agent_type: agent.agent_type.0,
+                environment_id: environment_id_to_core2(agent.environment_id),
+            }),
+            (Principal::Tool(tool), Some(pair)) => Self::Tool(wire::ToolPrincipal {
+                pair,
+                environment_id: environment_id_to_core2(tool.environment_id),
+                tool_name: tool.tool_name.to_string(),
+            }),
+            _ => Self::Anonymous,
+        }
+    }
+}
+
+impl TryFrom<wire::Principal> for Principal {
+    type Error = String;
+
+    /// Decodes a principal and checks that the pair it carries is the pair of its details, so a
+    /// guest cannot present a pair that names another principal.
+    fn try_from(value: wire::Principal) -> Result<Self, Self::Error> {
+        fn check(principal: Principal, pair: Pair) -> Result<Principal, String> {
+            if principal.pair().as_ref() == Some(&pair) {
+                Ok(principal)
+            } else {
+                Err(format!(
+                    "The pair {pair} does not belong to the principal's details"
+                ))
+            }
+        }
+
         match value {
-            Principal::Oidc(inner) => Self::Oidc(inner.into()),
-            Principal::Agent(inner) => Self::Agent(inner.into()),
-            Principal::GolemUser(inner) => Self::GolemUser(inner.into()),
-            Principal::Anonymous(_) => Self::Anonymous,
+            wire::Principal::User(user) => Ok(Principal::User(UserPrincipal {
+                pair: user.pair.into(),
+                claims: Claims::from_json(user.claims)
+                    .map_err(|error| format!("Invalid field: claims: {error}"))?,
+                authenticated_at: timestamp_from_core2(user.authenticated_at)?,
+            })),
+            wire::Principal::Account(account) => {
+                let pair = Pair::from(account.pair);
+                check(
+                    Principal::Account(AccountPrincipal {
+                        issuer: pair.issuer.clone(),
+                        account_id: account.account_id.into(),
+                        authentication: account.authentication.into(),
+                    }),
+                    pair,
+                )
+            }
+            wire::Principal::Agent(agent) => {
+                let pair = Pair::from(agent.pair);
+                let subject = GolemSubject::from_str(&pair.subject)
+                    .map_err(|error| format!("Invalid agent subject: {error}"))?;
+                let GolemSubject::Agent {
+                    agent_id,
+                    fingerprint,
+                } = subject
+                else {
+                    return Err(
+                        "The subject of an agent principal must be an agent subject".to_string()
+                    );
+                };
+                let address = AgentId::from(agent.agent_id);
+                if agent_id != agent_subject_uuid(&address) {
+                    return Err("The agent subject does not belong to the agent ID".to_string());
+                }
+                check(
+                    Principal::Agent(AgentPrincipal {
+                        issuer: pair.issuer.clone(),
+                        agent_id,
+                        address,
+                        fingerprint,
+                        agent_type: AgentTypeName(agent.agent_type),
+                        environment_id: environment_id_from_core2(agent.environment_id),
+                    }),
+                    pair,
+                )
+            }
+            wire::Principal::Tool(tool) => {
+                let pair = Pair::from(tool.pair);
+                check(
+                    Principal::Tool(ToolPrincipal {
+                        issuer: pair.issuer.clone(),
+                        environment_id: environment_id_from_core2(tool.environment_id),
+                        tool_name: ToolName::try_from(tool.tool_name)?,
+                    }),
+                    pair,
+                )
+            }
+            wire::Principal::Anonymous => Ok(Principal::Anonymous),
         }
     }
 }
 
-impl From<wire::Principal> for Principal {
-    fn from(value: wire::Principal) -> Self {
-        match value {
-            wire::Principal::Oidc(inner) => Self::Oidc(inner.into()),
-            wire::Principal::Agent(inner) => Self::Agent(inner.into()),
-            wire::Principal::GolemUser(inner) => Self::GolemUser(inner.into()),
-            wire::Principal::Anonymous => Self::Anonymous(Empty {}),
-        }
-    }
-}
-
-impl From<OidcPrincipal> for wire::OidcPrincipal {
-    fn from(value: OidcPrincipal) -> Self {
+impl From<TokenProvenance> for wire::TokenProvenance {
+    fn from(value: TokenProvenance) -> Self {
         Self {
-            sub: value.sub,
-            issuer: value.issuer,
-            email: value.email,
-            name: value.name,
-            email_verified: value.email_verified,
-            given_name: value.given_name,
-            family_name: value.family_name,
-            picture: value.picture,
-            preferred_username: value.preferred_username,
-            claims: value.claims,
+            id: uuid_to_core2(value.id),
+            maker: value.maker.map(|maker| maker.into_pair().into()),
         }
     }
 }
 
-impl From<wire::OidcPrincipal> for OidcPrincipal {
-    fn from(value: wire::OidcPrincipal) -> Self {
+impl From<wire::TokenProvenance> for TokenProvenance {
+    fn from(value: wire::TokenProvenance) -> Self {
         Self {
-            sub: value.sub,
-            issuer: value.issuer,
-            email: value.email,
-            name: value.name,
-            email_verified: value.email_verified,
-            given_name: value.given_name,
-            family_name: value.family_name,
-            picture: value.picture,
-            preferred_username: value.preferred_username,
-            claims: value.claims,
+            id: uuid_from_core2(value.id),
+            maker: value.maker.map(|maker| PrincipalRef::new(maker.into())),
         }
     }
 }
 
-impl From<AgentPrincipal> for wire::AgentPrincipal {
-    fn from(value: AgentPrincipal) -> Self {
+impl From<Caller> for wire::Caller {
+    fn from(value: Caller) -> Self {
         Self {
-            agent_id: value.agent_id.into(),
+            original: value.original.into(),
+            immediate: value.immediate.into(),
+            tokens: value.tokens.into_iter().map(Into::into).collect(),
         }
     }
 }
 
-impl From<wire::AgentPrincipal> for AgentPrincipal {
-    fn from(value: wire::AgentPrincipal) -> Self {
-        Self {
-            agent_id: value.agent_id.into(),
-        }
-    }
-}
+impl TryFrom<wire::Caller> for Caller {
+    type Error = String;
 
-impl From<GolemUserPrincipal> for wire::GolemUserPrincipal {
-    fn from(value: GolemUserPrincipal) -> Self {
-        Self {
-            account_id: value.account_id.into(),
-        }
-    }
-}
-
-impl From<wire::GolemUserPrincipal> for GolemUserPrincipal {
-    fn from(value: wire::GolemUserPrincipal) -> Self {
-        Self {
-            account_id: value.account_id.into(),
-        }
+    fn try_from(value: wire::Caller) -> Result<Self, Self::Error> {
+        Ok(Self {
+            original: value.original.try_into()?,
+            immediate: value.immediate.try_into()?,
+            tokens: value.tokens.into_iter().map(Into::into).collect(),
+        })
     }
 }
 
@@ -1183,10 +1136,19 @@ impl From<AgentConfigSource> for wire::AgentConfigSource {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::base_model::Empty;
     use crate::schema::graph::{SchemaGraph, SchemaTypeDef};
     use crate::schema::metadata::{MetadataEnvelope, TypeId};
     use crate::schema::schema_type::{NamedFieldType, SchemaType};
+    use golem_schema::Empty;
+    use golem_schema::http::{
+        CustomHttpMethod, ExactFileMapping, FileMapping, FileResponseHeader, LiteralSegment,
+        SubtreeFileMapping,
+    };
+    use golem_schema::http::{
+        DurableStreamInputSlotSource, DurableStreamOutputSlotSource, DurableStreamRouteLoadOptions,
+        DurableStreamRouteOptions, DurableStreamSlotOptions, DurableStreamSlotSource,
+        HttpRouteMode,
+    };
     use test_r::test;
 
     fn point_def() -> SchemaTypeDef {
@@ -1225,11 +1187,7 @@ mod tests {
             prompt_hint: None,
             input_schema: InputSchema::parameters(vec![
                 NamedField::user_supplied("origin", point_ref()),
-                NamedField::auto_injected(
-                    "caller",
-                    AutoInjectedKind::Principal,
-                    SchemaType::string(),
-                ),
+                NamedField::user_supplied("label", SchemaType::string()),
             ]),
         };
 
@@ -1243,7 +1201,9 @@ mod tests {
             )]),
             output_schema: OutputSchema::Single(Box::new(point_ref())),
             http_endpoint: vec![HttpEndpointDetails {
-                http_method: HttpMethod::Post(Empty {}),
+                http_method: HttpMethod::Method(golem_schema::http::HttpMethod::Post(
+                    Default::default(),
+                )),
                 path_suffix: vec![],
                 header_vars: vec![],
                 query_vars: vec![],
@@ -1251,6 +1211,7 @@ mod tests {
                 cors_options: CorsOptions {
                     allowed_patterns: vec![],
                 },
+                mode: Some(HttpRouteMode::Sse),
                 durable_streams: Some(DurableStreamRouteOptions {
                     slots: vec![
                         DurableStreamSlotOptions {
@@ -1270,9 +1231,6 @@ mod tests {
                             content_type: Some("application/vnd.golem.events".to_string()),
                         },
                     ],
-                    allow_external_writes: Some(false),
-                    allow_stream_delete: None,
-                    allow_invocation_delete: Some(false),
                     load: Some(DurableStreamRouteLoadOptions {
                         max_concurrent_readers_per_stream: Some(8),
                         max_append_requests_per_second_per_stream: None,
@@ -1333,9 +1291,11 @@ mod tests {
             methods: vec![method_single, method_unit],
             dependencies: vec![dependency],
             mode: AgentMode::Durable,
+            serial: true,
             http_mount: None,
             snapshotting: Snapshotting::Disabled(Empty {}),
             config,
+            a2a: None,
         }
     }
 
@@ -1348,17 +1308,85 @@ mod tests {
     }
 
     #[test]
+    fn a2a_metadata_round_trips_and_its_absence_stays_absent() {
+        let mut with_a2a = sample_agent_type();
+        with_a2a.a2a = Some(A2aDetails {
+            handler: "on-message".to_string(),
+            accepts: vec!["text/plain".to_string(), "image/*".to_string()],
+            produces: vec!["application/json".to_string()],
+            skills: vec![
+                A2aSkill {
+                    id: "order-help".to_string(),
+                    name: "Order help".to_string(),
+                    description: None,
+                    tags: vec!["orders".to_string()],
+                    examples: vec![],
+                },
+                A2aSkill {
+                    id: "refunds".to_string(),
+                    name: "Refunds".to_string(),
+                    description: Some("Starts a refund".to_string()),
+                    tags: vec![],
+                    examples: vec!["Refund order 42".to_string()],
+                },
+            ],
+        });
+        let without_a2a = sample_agent_type();
+
+        for original in [with_a2a, without_a2a] {
+            let wire = encode_agent_type(&original).expect("encode");
+            assert_eq!(wire.a2a.is_some(), original.a2a.is_some());
+            assert_eq!(decode_agent_type(&wire).expect("decode"), original);
+
+            let proto =
+                golem_api_grpc::proto::golem::schema::AgentTypeSchema::from(original.clone());
+            assert_eq!(proto.a2a.is_some(), original.a2a.is_some());
+            assert_eq!(AgentTypeSchema::try_from(proto).unwrap(), original);
+
+            let json = serde_json::to_value(&original).unwrap();
+            assert_eq!(json.get("a2a").is_some(), original.a2a.is_some());
+            assert_eq!(
+                serde_json::from_value::<AgentTypeSchema>(json).unwrap(),
+                original
+            );
+
+            let bytes = desert_rust::serialize_to_byte_vec(&original).unwrap();
+            assert_eq!(
+                desert_rust::deserialize::<AgentTypeSchema>(&bytes).unwrap(),
+                original
+            );
+        }
+
+        // Undeclared options default to empty, and a missing `a2a` stays `None`.
+        let mut json = serde_json::to_value(sample_agent_type()).unwrap();
+        json["a2a"] = serde_json::json!({ "handler": "on-message" });
+        let decoded = serde_json::from_value::<AgentTypeSchema>(json).unwrap();
+        assert_eq!(
+            decoded.a2a,
+            Some(A2aDetails {
+                handler: "on-message".to_string(),
+                accepts: vec![],
+                produces: vec![],
+                skills: vec![],
+            })
+        );
+    }
+
+    #[test]
     fn http_metadata_round_trips_without_reordering_or_decoding() {
         for kind in [AgentTypeKind::Regular, AgentTypeKind::HttpRouter] {
             let mut original = sample_agent_type();
             original.kind = kind;
             original.http_mount = Some(HttpMountDetails {
-                path_prefix: vec![PathSegment::Literal(LiteralSegment {
-                    value: "site".into(),
-                })],
+                path_prefix: vec![PathSegment::Segment(
+                    golem_schema::http::PathSegment::Literal(LiteralSegment {
+                        value: "site".into(),
+                    }),
+                )],
                 auth_details: Some(AgentHttpAuthDetails { required: true }),
                 phantom_agent: false,
-                phantom_id_binding: None,
+                agent_id_binding: None,
+                create_route: None,
                 cors_options: CorsOptions {
                     allowed_patterns: vec!["https://example.com".into()],
                 },
@@ -1413,24 +1441,31 @@ mod tests {
     }
 
     #[test]
-    fn phantom_binding_round_trips_through_all_transports() {
-        for optional in [false, true] {
-            for binding in [
-                PhantomIdBinding::Path(PhantomIdBindingDetails {
-                    name: "instance".into(),
-                    optional,
+    fn agent_id_binding_round_trips_through_all_transports() {
+        for create_route in [
+            None,
+            Some(vec![]),
+            Some(vec![PathSegment::Segment(
+                golem_schema::http::PathSegment::Literal(LiteralSegment {
+                    value: "create".into(),
                 }),
-                PhantomIdBinding::Query(PhantomIdBindingDetails {
+            )]),
+        ] {
+            for binding in [
+                AgentIdBinding::Path(AgentIdBindingDetails {
+                    name: "instance".into(),
+                }),
+                AgentIdBinding::Query(AgentIdBindingDetails {
                     name: "other-instance".into(),
-                    optional,
                 }),
             ] {
                 let mut original = sample_agent_type();
                 original.http_mount = Some(HttpMountDetails {
                     path_prefix: vec![],
                     auth_details: None,
-                    phantom_agent: true,
-                    phantom_id_binding: Some(binding),
+                    phantom_agent: false,
+                    agent_id_binding: Some(binding),
+                    create_route: create_route.clone(),
                     cors_options: CorsOptions {
                         allowed_patterns: vec![],
                     },
@@ -1460,8 +1495,8 @@ mod tests {
                 );
             }
         }
-        let malformed = golem_api_grpc::proto::golem::component::PhantomIdBinding { source: None };
-        assert!(PhantomIdBinding::try_from(malformed).is_err());
+        let malformed = golem_api_grpc::proto::golem::component::AgentIdBinding { source: None };
+        assert!(AgentIdBinding::try_from(malformed).is_err());
     }
 
     #[test]
@@ -1491,9 +1526,9 @@ mod tests {
     #[test]
     fn any_matcher_is_not_a_concrete_extension_method() {
         let any = HttpMethod::Any(Empty {});
-        let custom = HttpMethod::Custom(CustomHttpMethod {
+        let custom = HttpMethod::Method(golem_schema::http::HttpMethod::Custom(CustomHttpMethod {
             value: "ANY".into(),
-        });
+        }));
         assert!(http::Method::try_from(any.clone()).is_err());
         assert_eq!(
             http::Method::try_from(custom.clone()).unwrap().as_str(),
@@ -1513,10 +1548,8 @@ mod tests {
             );
         }
         assert!(
-            FileMapping::try_from(golem_api_grpc::proto::golem::component::FileMapping {
-                value: None
-            })
-            .is_err()
+            FileMapping::try_from(golem_schema::proto::golem::http::FileMapping { value: None })
+                .is_err()
         );
     }
 
@@ -1533,5 +1566,65 @@ mod tests {
             let decoded = decode_agent_error(wire).expect("decode");
             assert_eq!(format!("{decoded}"), format!("{original}"));
         }
+    }
+
+    #[test]
+    fn caller_wit_round_trips_every_kind() {
+        use crate::base_model::caller::Caller;
+        use crate::base_model::caller::test_support::{every_principal, sample_caller};
+
+        let mut callers = vec![sample_caller()];
+        for original in every_principal() {
+            for immediate in every_principal() {
+                callers.push(Caller {
+                    original: original.clone(),
+                    immediate,
+                    tokens: sample_caller().tokens,
+                });
+            }
+        }
+        for caller in callers {
+            let wire = wire::Caller::from(caller.clone());
+            let back = Caller::try_from(wire).expect("decode");
+            assert_eq!(back, caller);
+        }
+    }
+
+    #[test]
+    fn caller_wit_refuses_a_pair_that_does_not_belong_to_the_principal() {
+        use crate::base_model::caller::Principal;
+        use crate::base_model::caller::test_support::{
+            account_principal, agent_principal, tool_principal,
+        };
+
+        let mut account = wire::Principal::from(account_principal());
+        let wire::Principal::Account(details) = &mut account else {
+            unreachable!()
+        };
+        details.account_id = AccountId(uuid::Uuid::from_u128(0xbad)).into();
+        assert!(Principal::try_from(account).is_err());
+
+        let mut tool = wire::Principal::from(tool_principal());
+        let wire::Principal::Tool(details) = &mut tool else {
+            unreachable!()
+        };
+        details.tool_name = "other".to_string();
+        assert!(Principal::try_from(tool).is_err());
+
+        // The subject of an agent must belong to the agent ID that the principal carries.
+        let mut agent = wire::Principal::from(agent_principal());
+        let wire::Principal::Agent(details) = &mut agent else {
+            unreachable!()
+        };
+        details.agent_id = AgentId::from_parts(7, 0xbad).into();
+        assert!(Principal::try_from(agent).is_err());
+
+        // A subject of another kind is refused.
+        let mut agent = wire::Principal::from(agent_principal());
+        let wire::Principal::Agent(details) = &mut agent else {
+            unreachable!()
+        };
+        details.pair.subject = "account:00000000-0000-0000-0000-000000000bad".to_string();
+        assert!(Principal::try_from(agent).is_err());
     }
 }

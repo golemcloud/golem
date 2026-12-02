@@ -65,7 +65,13 @@ async fn reject_initial_with_saturated_data_budgets(first: Message) -> Message {
     let mut messages = ReceiverStream::new(messages);
     let rejected = tokio::time::timeout(
         Duration::from_secs(1),
-        receive_initial(&mut messages, &outbound, &keyring, &bindings),
+        receive_initial(
+            &mut messages,
+            &outbound,
+            &keyring,
+            &bindings,
+            golem_common::model::environment::EnvironmentId::new(),
+        ),
     )
     .await
     .expect("prefetched input must not block protocol rejection writes");
@@ -97,9 +103,10 @@ async fn invocation_rejection_bypasses_saturated_input_and_output_byte_budgets()
         session_token: "invalid-session-token".to_string(),
         version: 1,
     };
-    let message =
-        reject_initial_with_saturated_data_budgets(Message::Text(encode_text(&resume).unwrap()))
-            .await;
+    let message = reject_initial_with_saturated_data_budgets(Message::Text(
+        encode_client_text(&resume).unwrap(),
+    ))
+    .await;
     let Message::Text(text) = message else {
         panic!("expected invocation rejection");
     };
@@ -125,6 +132,7 @@ async fn oversized_rejection_keeps_its_identity_with_a_bounded_safe_message() {
             code: PublicErrorCode::ProtocolError,
             message: "x".repeat(CONTROL_BYTE_BUDGET),
             retryable: true,
+            stderr: None,
             version: 1,
         },
     )
@@ -142,6 +150,7 @@ async fn oversized_rejection_keeps_its_identity_with_a_bounded_safe_message() {
             code: PublicErrorCode::ProtocolError,
             message: safe_rejection_message(PublicErrorCode::ProtocolError),
             retryable: true,
+            stderr: None,
             version: 1,
         }
     );

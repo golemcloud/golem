@@ -16,7 +16,7 @@ use crate::agent_id_display::{SourceLanguage, render_type_for_language};
 use crate::command::shared_args::{ForceBuildArg, PostDeployArgs};
 use crate::error::service::ServiceError;
 use crate::log::{LogColorize, logln};
-use crate::model::agent::{AgentActionError, RawAgentId};
+use crate::model::agent::AgentActionError;
 use crate::model::cli_output::StructuredOutput;
 use crate::model::component::{
     render_agent_constructor, render_input_schema, render_output_schema,
@@ -33,6 +33,7 @@ use crate::model::text_format::{
 use colored::Colorize;
 use golem_client::model::{AgentSecretDto, Deployment, RetryPolicyDto};
 use golem_common::base_model::json::NormalizedJsonValue;
+use golem_common::model::AgentId;
 use golem_common::model::agent::{
     AgentConfigSource, HttpEndpointDetails, HttpMethod, HttpMountDetails, PathSegment,
 };
@@ -405,7 +406,7 @@ pub fn build_environment_setup_plan(
             continue;
         };
         match current_secrets_by_path.get(&key) {
-            Some(current) if current.secret_value.is_some() => {
+            Some(current) if current.has_value => {
                 display
                     .skipped_already_exists
                     .secret_values
@@ -593,6 +594,9 @@ pub struct DeploymentDisplayAgentFile {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeploymentDisplayPlugin {
+    pub name: String,
+    pub version: String,
+    pub grant_id: uuid::Uuid,
     pub priority: i32,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub parameters: BTreeMap<String, String>,
@@ -636,7 +640,9 @@ pub struct DeploymentDisplayHttpMount {
     pub webhook: Option<String>,
     pub phantom_agent: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub phantom_id_binding: Option<golem_common::model::agent::PhantomIdBinding>,
+    pub agent_id_binding: Option<golem_common::model::agent::AgentIdBinding>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub create_route: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auth_required: Option<bool>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -736,7 +742,7 @@ pub struct DeploymentDisplayRemoteTool {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata_digest: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub provision: Option<golem_common::model::tool::ToolProvisionConfig>,
+    pub provision: Option<diff::ToolProvision>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub bindings: BTreeMap<String, diff::EffectiveToolBinding>,
 }
@@ -1087,10 +1093,9 @@ fn display_plugins(
     provision_config: &diff::AgentTypeProvisionConfig,
 ) -> BTreeMap<String, DeploymentDisplayPlugin> {
     provision_config
-        .plugins_by_grant_id
-        .values()
-        .map(|plugin| {
-            let key = format!("{}@{}", plugin.name, plugin.version);
+        .plugins_by_installation_name
+        .iter()
+        .map(|(key, plugin)| {
             let parameters = plugin
                 .parameters
                 .iter()
@@ -1103,8 +1108,11 @@ fn display_plugins(
                 .collect();
 
             (
-                key,
+                key.clone(),
                 DeploymentDisplayPlugin {
+                    name: plugin.name.clone(),
+                    version: plugin.version.clone(),
+                    grant_id: plugin.grant_id,
                     priority: plugin.priority,
                     parameters,
                 },
@@ -1172,7 +1180,8 @@ fn display_http_mount(http_mount: &HttpMountDetails) -> DeploymentDisplayHttpMou
         webhook: (!http_mount.webhook_suffix.is_empty())
             .then(|| render_path(&http_mount.webhook_suffix)),
         phantom_agent: http_mount.phantom_agent,
-        phantom_id_binding: http_mount.phantom_id_binding.clone(),
+        agent_id_binding: http_mount.agent_id_binding.clone(),
+        create_route: http_mount.create_route.as_deref().map(render_path),
         auth_required: http_mount.auth_details.as_ref().map(|auth| auth.required),
         cors: http_mount.cors_options.allowed_patterns.clone(),
     }
@@ -1346,26 +1355,34 @@ fn render_path(segments: &[PathSegment]) -> String {
 }
 
 fn render_path_segment(segment: &PathSegment) -> String {
+    use golem_schema::http as schema_http;
     match segment {
-        PathSegment::Literal(segment) => segment.value.clone(),
+        PathSegment::Segment(schema_http::PathSegment::Literal(segment)) => segment.value.clone(),
         PathSegment::SystemVariable(segment) => format!("{{{}}}", segment.value),
-        PathSegment::PathVariable(segment) => format!("{{{}}}", segment.variable_name),
-        PathSegment::RemainingPathVariable(segment) => format!("{{*{}}}", segment.variable_name),
+        PathSegment::Segment(schema_http::PathSegment::PathVariable(segment)) => {
+            format!("{{{}}}", segment.variable_name)
+        }
+        PathSegment::Segment(schema_http::PathSegment::RemainingPathVariable(segment)) => {
+            format!("{{*{}}}", segment.variable_name)
+        }
     }
 }
 
 fn render_http_method(method: &HttpMethod) -> &str {
+    use golem_schema::http as schema_http;
     match method {
-        HttpMethod::Get(_) => "GET",
-        HttpMethod::Head(_) => "HEAD",
-        HttpMethod::Post(_) => "POST",
-        HttpMethod::Put(_) => "PUT",
-        HttpMethod::Delete(_) => "DELETE",
-        HttpMethod::Connect(_) => "CONNECT",
-        HttpMethod::Options(_) => "OPTIONS",
-        HttpMethod::Trace(_) => "TRACE",
-        HttpMethod::Patch(_) => "PATCH",
-        HttpMethod::Custom(method) => &method.value,
+        HttpMethod::Method(method) => match method {
+            schema_http::HttpMethod::Get(_) => "GET",
+            schema_http::HttpMethod::Head(_) => "HEAD",
+            schema_http::HttpMethod::Post(_) => "POST",
+            schema_http::HttpMethod::Put(_) => "PUT",
+            schema_http::HttpMethod::Delete(_) => "DELETE",
+            schema_http::HttpMethod::Connect(_) => "CONNECT",
+            schema_http::HttpMethod::Options(_) => "OPTIONS",
+            schema_http::HttpMethod::Trace(_) => "TRACE",
+            schema_http::HttpMethod::Patch(_) => "PATCH",
+            schema_http::HttpMethod::Custom(method) => &method.value,
+        },
         HttpMethod::Any(_) => "<any>",
     }
 }
@@ -1418,7 +1435,7 @@ impl TextOutput for TryUpdateAllWorkersView {
 #[serde(rename_all = "camelCase")]
 pub struct AgentUpdateMeta {
     pub component_name: ComponentName,
-    pub agent_id: RawAgentId,
+    pub agent_id: AgentId,
     pub from_revision: ComponentRevision,
     pub revision: ComponentRevision,
 }
@@ -1633,6 +1650,24 @@ impl TextOutput for DeploymentDiff {
                             ));
                             if diff.wasm_changed {
                                 logln("    - binary");
+                            }
+                            if diff.package_metadata_changed {
+                                logln("    - package metadata");
+                            }
+                            if !diff.agent_type_changes.is_empty() {
+                                logln("    - agent type declarations");
+                                for (agent_type, change) in &diff.agent_type_changes {
+                                    let action = match change {
+                                        BTreeMapDiffValue::Create => "create".green(),
+                                        BTreeMapDiffValue::Delete => "delete".red(),
+                                        BTreeMapDiffValue::Update(_) => "update".yellow(),
+                                    };
+                                    logln(format!(
+                                        "      - {} agent type {}",
+                                        action,
+                                        agent_type.log_color_highlight()
+                                    ));
+                                }
                             }
                             if !diff.agent_type_provision_config_changes.is_empty() {
                                 logln("    - provision configs");
@@ -2055,11 +2090,15 @@ fn log_provision_config_diff(diff: &AgentTypeProvisionConfigDiff) {
         }
     }
     if !diff.plugin_changes.is_empty() {
-        // TODO: show plugin name/version once grant ID → name mapping is available
-        logln(format!(
-            "        - plugins ({} change(s))",
-            diff.plugin_changes.len()
-        ));
+        logln("        - plugins:");
+        for (name, change) in &diff.plugin_changes {
+            let action = match change {
+                BTreeMapDiffValue::Create => "create",
+                BTreeMapDiffValue::Delete => "delete",
+                BTreeMapDiffValue::Update(_) => "update",
+            };
+            logln(format!("          - {name} ({action})"));
+        }
     }
     if diff.initial_permission_changed {
         logln("        - initial permissions");

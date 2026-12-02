@@ -16,10 +16,10 @@ use crate::command_handler::Handlers;
 use crate::context::Context;
 use crate::model::agent::RawAgentId;
 use crate::model::agent::oplog::{OplogEntryCategory, OplogEntryGroupKey, OplogEntryPresentation};
-use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 use golem_common::model::component::ComponentName;
 use golem_common::model::oplog::OplogCursor;
+use jiff::Timestamp;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -29,7 +29,7 @@ pub(in crate::tui) const HARD_AGENT_LIMIT: usize = 20;
 pub(in crate::tui) const ENTRIES_PER_AGENT: u64 = 100;
 const MAX_CONCURRENCY: usize = 4;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(in crate::tui) enum OplogRepresentation {
     Grouped,
     Entries,
@@ -51,7 +51,7 @@ impl OplogRepresentation {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(in crate::tui) enum OplogOrder {
     Newest,
     Oldest,
@@ -63,7 +63,7 @@ pub(in crate::tui) enum OplogFocus {
     Details,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(in crate::tui) enum OplogInputKind {
     Loaded,
     Server,
@@ -91,11 +91,11 @@ pub(in crate::tui) struct OplogEntry {
     pub(in crate::tui) presentation: OplogEntryPresentation,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub(in crate::tui) struct OplogQuery {
     pub(in crate::tui) text: String,
-    pub(in crate::tui) from: Option<DateTime<Utc>>,
-    pub(in crate::tui) to: Option<DateTime<Utc>>,
+    pub(in crate::tui) from: Option<Timestamp>,
+    pub(in crate::tui) to: Option<Timestamp>,
 }
 
 impl OplogQuery {

@@ -13,90 +13,83 @@
 // limitations under the License.
 
 use super::{
-    AccountId, AgentConfigEntryDto, AgentFingerprint, AgentId, AgentMetadata, AuthCtx,
-    CancelInvocationRequest, DeleteWorkerRequest, EnvironmentId, Event, ForkWorkerRequest,
-    ForkWorkerResponse, HasActiveAgents, HasAll, HasEvents, HasPromiseService, HasWorkerService,
-    HashMap, InvocationContextStack, LookupResult, OplogIndex, OwnedAgentId, RecvError,
-    ResolveRevertLastInvocationsRequest, ResolvedRevert, RevertWorkerRequest, UpdateMode,
-    UpdateWorkerRequest, UsesAllDeps, Worker, WorkerCtx, WorkerExecutorError, WorkerExecutorImpl,
-    WorkerUpdateMode, common_model, extract_owned_agent_id, extract_principal,
-    from_proto_invocation_context, golem,
+    AccountId, AgentConfigEntryDto, AgentFingerprint, AgentId, AuthCtx, CancelInvocationRequest,
+    DeleteWorkerRequest, EnvironmentId, ForkWorkerRequest, ForkWorkerResponse, HasAll,
+    HasPromiseService, LookupResult, OplogIndex, OwnedAgentId, ResolveRevertLastInvocationsRequest,
+    ResolvedRevert, RevertWorkerRequest, UpdateMode, UpdateWorkerRequest, UsesAllDeps, Worker,
+    WorkerCtx, WorkerExecutorError, WorkerExecutorImpl, WorkerUpdateMode, common_model,
+    extract_caller, extract_owned_agent_id, from_proto_invocation_context, golem,
 };
-use golem_common::model::agent::{
-    AgentTarget, InvocationFreshnessDisposition, Principal, ScheduleId,
-};
+use crate::services::{HasAgentTypesService, HasComponentService};
+use crate::worker::{CancelInvocationOutcome, CreateIntent};
+use golem_common::model::agent::{InvocationFreshnessDisposition, ParsedAgentKey};
+use golem_common::model::invocation_context::InvocationContextStack;
+use golem_common::model::oplog::{CreateRequest, CreateRequestKind};
+use std::sync::Arc;
 
 impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 'static>
     WorkerExecutorImpl<Ctx, Svcs>
 {
-    /// Checks whether a create-worker request carries the same per-worker override
-    /// parameters that an already-persisted worker was created with. When this returns
-    /// `true` the request is treated as an idempotent duplicate and execution falls
-    /// through to `get_or_create_suspended` which handles the already-existing worker.
-    ///
-    /// All three fields store only per-worker overrides — agent-type defaults are
-    /// applied at runtime and not stored. Direct equality is therefore used for all three.
-    fn is_same_worker_creation_request(
-        existing: &AgentMetadata,
-        request_env: &[(String, String)],
-        request_config: &[AgentConfigEntryDto],
-    ) -> bool {
-        // env — both sides hold only per-worker overrides; compare order-independently
-        let existing_env: HashMap<&str, &str> = existing
-            .env
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str()))
-            .collect();
-        let request_env_map: HashMap<&str, &str> = request_env
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str()))
-            .collect();
-        if existing_env != request_env_map {
-            return false;
-        }
-
-        // config — both sides hold only per-worker overrides; compare path and value
-        if existing.config.len() != request_config.len() {
-            return false;
-        }
-        for (existing_entry, request_entry) in existing.config.iter().zip(request_config.iter()) {
-            if existing_entry.path != request_entry.path {
-                return false;
-            }
-            // Compare the existing entry's plain (schema-guided) JSON (the same
-            // form the request DTO carries) against the requested value.
-            let existing_json = golem_schema::schema::render::to_json_value(
-                existing_entry.value.graph(),
-                existing_entry.value.root_type(),
-                existing_entry.value.value(),
-            )
-            .ok();
-            if existing_json.as_ref() != Some(&request_entry.value.0) {
-                return false;
-            }
-        }
-
-        true
-    }
-
+    /// Creates the keyed agent of `constructor`, or, with `unkeyed_id`, an agent without a key at
+    /// that pre-allocated ID. Returns the fingerprint and the ID of the agent.
     pub(super) async fn create_worker_internal(
         &self,
         request: golem::workerexecutor::v1::CreateWorkerRequest,
-        wait_until_loaded: bool,
-    ) -> Result<AgentFingerprint, WorkerExecutorError> {
-        let owned_agent_id =
-            extract_owned_agent_id(&request, |r| &r.agent_id, |r| &r.environment_id)?;
-        let owned_agent_id = self
-            .canonicalize_agent_target(
-                owned_agent_id.environment_id,
-                &AgentTarget::Current(owned_agent_id.agent_id),
-            )
-            .await?;
+        wait_until_initialized: bool,
+    ) -> Result<(AgentFingerprint, AgentId), WorkerExecutorError> {
+        let environment_id: EnvironmentId = request
+            .environment_id
+            .ok_or(WorkerExecutorError::invalid_request(
+                "environment_id not found",
+            ))?
+            .try_into()
+            .map_err(WorkerExecutorError::invalid_request)?;
+        let component_id = request
+            .component_id
+            .ok_or(WorkerExecutorError::invalid_request(
+                "component_id not found",
+            ))?
+            .try_into()
+            .map_err(WorkerExecutorError::invalid_request)?;
+        let constructor = ParsedAgentKey::try_from(request.constructor.clone().ok_or(
+            WorkerExecutorError::invalid_request("constructor not found"),
+        )?)
+        .map_err(WorkerExecutorError::invalid_request)?;
+        let target = match request.unkeyed_id {
+            Some(agent_id) => {
+                let agent_id: AgentId = agent_id
+                    .try_into()
+                    .map_err(WorkerExecutorError::invalid_request)?;
+                crate::worker::target::resolve_unkeyed(
+                    self.component_service().as_ref(),
+                    self.agent_types().as_ref(),
+                    environment_id,
+                    component_id,
+                    agent_id,
+                    constructor,
+                )
+                .await?
+            }
+            None => {
+                crate::worker::target::resolve_key(
+                    self.component_service().as_ref(),
+                    self.agent_types().as_ref(),
+                    environment_id,
+                    component_id,
+                    constructor,
+                )
+                .await?
+            }
+        };
+        let owned_agent_id = target.owned_agent_id;
+        let owner = target
+            .new_owner
+            .expect("a resolved constructor creates an owner");
 
         self.ensure_worker_belongs_to_this_executor(&owned_agent_id)?;
         Self::validate_auth_ctx(&request.auth_ctx)?;
 
-        let freshness_disposition = if !wait_until_loaded
+        let freshness_disposition = if !wait_until_initialized
             && request.freshness_disposition
                 == golem::worker::InvocationFreshnessDisposition::KnownFresh as i32
         {
@@ -110,6 +103,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                 &owned_agent_id,
                 &key.into(),
                 freshness_disposition,
+                Some(&owner),
             )
             .await?;
         } else if freshness_disposition == InvocationFreshnessDisposition::KnownFresh {
@@ -118,7 +112,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             ));
         }
 
-        let principal = extract_principal(&request.principal);
+        let caller = extract_caller(&request.caller)?;
 
         let env: Vec<(String, String)> = request
             .env
@@ -137,35 +131,6 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                 ))
             })?;
 
-        if !request.ignore_already_existing
-            && freshness_disposition == InvocationFreshnessDisposition::MayExist
-        {
-            if let Some(existing) = self.active_agents().try_get(&owned_agent_id).await {
-                if !Self::is_same_worker_creation_request(
-                    &existing.get_initial_worker_metadata(),
-                    &env,
-                    &config,
-                ) {
-                    return Err(WorkerExecutorError::worker_already_exists(
-                        owned_agent_id.agent_id(),
-                    ));
-                }
-            } else {
-                let existing_worker = self.worker_service().get(&owned_agent_id).await?;
-                if let Some(existing) = existing_worker
-                    && !Self::is_same_worker_creation_request(
-                        &existing.initial_worker_metadata,
-                        &env,
-                        &config,
-                    )
-                {
-                    return Err(WorkerExecutorError::worker_already_exists(
-                        owned_agent_id.agent_id(),
-                    ));
-                }
-            }
-        }
-
         let invocation_context = self.limit_invocation_context_stack_depth(
             from_proto_invocation_context(&request.invocation_context),
         );
@@ -178,47 +143,33 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             None,
             None,
             &invocation_context,
-            principal,
+            caller,
             freshness_disposition,
+            if request.invocation.is_some() {
+                CreateIntent::Invocation {
+                    owner,
+                    idempotency_key: request.idempotency_key.map(Into::into),
+                    invocation: request.invocation.map(Box::new),
+                }
+            } else {
+                CreateIntent::Create {
+                    owner,
+                    exclusive: !request.ignore_already_existing,
+                    idempotency_key: request.idempotency_key.clone().map(Into::into),
+                }
+            },
         )
         .await?;
 
         let fingerprint = worker.get_initial_worker_metadata().fingerprint;
+        let agent_id = owned_agent_id.agent_id;
 
-        if !wait_until_loaded {
-            return Ok(fingerprint);
+        if !wait_until_initialized {
+            return Ok((fingerprint, agent_id));
         }
 
-        let mut subscription = self.events().subscribe();
-        let start_attempt = Worker::start_if_needed(worker.clone()).await?;
-        if let Some(start_attempt) = start_attempt {
-            match subscription
-                .wait_for(|event| match event {
-                    Event::WorkerLoaded {
-                        agent_id,
-                        start_attempt: event_attempt,
-                        result,
-                    } if agent_id == &owned_agent_id.agent_id
-                        && event_attempt == &start_attempt =>
-                    {
-                        Some(result.clone())
-                    }
-                    _ => None,
-                })
-                .await
-            {
-                Ok(Ok(())) => Ok(fingerprint),
-                Ok(Err(e)) => Err(e),
-                Err(RecvError::Closed) => {
-                    Err(WorkerExecutorError::unknown("Events subscription closed"))
-                }
-                Err(RecvError::Lagged(_)) => Err(WorkerExecutorError::unknown(
-                    "Worker executor is overloaded and could not wait for worker to load",
-                )),
-            }
-        } else {
-            Ok(fingerprint)
-        }
+        worker.await_initialization().await?;
+        Ok((fingerprint, agent_id))
     }
 
     pub(super) async fn complete_promise_internal(
@@ -233,7 +184,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             .ok_or(WorkerExecutorError::invalid_request("promise_id not found"))?;
 
         let owned_agent_id = extract_owned_agent_id(
-            &(&request, promise_id.clone()),
+            &(&request, *promise_id),
             |(_, r)| &r.agent_id,
             |(r, _)| &r.environment_id,
         )?;
@@ -242,12 +193,14 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
 
         let data = request.data;
 
-        let promise_id: common_model::PromiseId = promise_id
-            .clone()
+        let promise_id: common_model::PromiseId = (*promise_id)
             .try_into()
             .map_err(WorkerExecutorError::invalid_request)?;
 
-        let completed = self.promise_service().complete(promise_id, data).await?;
+        let completed = self
+            .promise_service()
+            .complete(owned_agent_id.environment_id, promise_id, data)
+            .await?;
 
         let success = golem::workerexecutor::v1::CompletePromiseSuccess { completed };
 
@@ -263,9 +216,17 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         self.ensure_worker_belongs_to_this_executor(&owned_agent_id)?;
         Self::validate_auth_ctx(&request.auth_ctx)?;
 
-        let principal = extract_principal(&request.principal);
+        extract_caller(&request.caller)?;
 
-        Worker::<Ctx>::delete(self, &owned_agent_id, principal).await
+        let expected_fingerprint = AgentFingerprint(
+            request
+                .expected_fingerprint
+                .ok_or_else(|| {
+                    WorkerExecutorError::invalid_request("expected_fingerprint not found")
+                })?
+                .into(),
+        );
+        Worker::<Ctx>::delete(self, &owned_agent_id, expected_fingerprint).await
     }
 
     pub(super) async fn fork_worker_internal(
@@ -295,7 +256,6 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
 
         let target_agent_id_proto = request
             .target_agent_id
-            .clone()
             .ok_or(WorkerExecutorError::invalid_request("agent_id not found"))?;
 
         let target_agent_id: AgentId = target_agent_id_proto
@@ -306,7 +266,6 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
 
         let source_agent_id_proto = request
             .source_agent_id
-            .clone()
             .ok_or(WorkerExecutorError::invalid_request("agent_id not found"))?;
 
         let source_agent_id: AgentId = source_agent_id_proto
@@ -323,6 +282,15 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                 &owned_target_agent_id.agent_id,
                 OplogIndex::from_u64(request.oplog_index_cutoff),
                 &auth_ctx,
+                CreateRequest::new(
+                    CreateRequestKind::Fork,
+                    None,
+                    extract_caller(&request.caller)?,
+                    &InvocationContextStack::fresh(),
+                ),
+                request
+                    .expected_fingerprint
+                    .map(|fingerprint| AgentFingerprint(fingerprint.into())),
             )
             .await?;
 
@@ -345,11 +313,10 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         self.ensure_worker_belongs_to_this_executor(&owned_agent_id)?;
         Self::validate_auth_ctx(&request.auth_ctx)?;
 
-        let principal = extract_principal(&request.principal);
+        extract_caller(&request.caller)?;
 
         let resolved_revert = request.resolved_revert.map(|resolved| ResolvedRevert {
             last_oplog_index: OplogIndex::from_u64(resolved.last_oplog_index),
-            observed_oplog_index: OplogIndex::from_u64(resolved.observed_oplog_index),
         });
 
         let target = request
@@ -360,7 +327,16 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             .try_into()
             .map_err(WorkerExecutorError::invalid_request)?;
 
-        Worker::<Ctx>::revert(self, &owned_agent_id, target, resolved_revert, principal).await
+        Worker::<Ctx>::revert(
+            self,
+            &owned_agent_id,
+            target,
+            resolved_revert,
+            request
+                .expected_fingerprint
+                .map(|fingerprint| AgentFingerprint(fingerprint.into())),
+        )
+        .await
     }
 
     pub(super) async fn resolve_revert_last_invocations_internal(
@@ -391,126 +367,80 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         self.ensure_worker_belongs_to_this_executor(&owned_agent_id)?;
         Self::validate_auth_ctx(&request.auth_ctx)?;
 
-        let principal = extract_principal(&request.principal);
+        extract_caller(&request.caller)?;
 
-        let idempotency_key = request
+        let idempotency_key: golem_common::model::InvocationId = request
             .idempotency_key
             .ok_or(WorkerExecutorError::invalid_request(
                 "idempotency_key not found",
             ))?
             .into();
 
-        if let Some(scheduled) = request.scheduled {
-            let auth: AuthCtx = request.auth_ctx.unwrap().try_into().map_err(|error| {
-                WorkerExecutorError::invalid_request(format!("invalid auth_ctx: {error}"))
-            })?;
-            if !matches!(auth, AuthCtx::System | AuthCtx::Agent(_)) {
-                return Err(WorkerExecutorError::invalid_request(
-                    "schedule cancellation requires an authenticated internal caller",
-                ));
-            }
-            let owner: AgentId = scheduled
-                .owner_agent_id
-                .ok_or_else(|| WorkerExecutorError::invalid_request("owner_agent_id not found"))?
-                .try_into()
-                .map_err(WorkerExecutorError::invalid_request)?;
-            let schedule_id = ScheduleId {
-                id: scheduled
-                    .schedule_id
-                    .ok_or_else(|| WorkerExecutorError::invalid_request("schedule_id not found"))?
-                    .into(),
-            };
-            let environment: EnvironmentId = scheduled
-                .target_environment_id
-                .ok_or_else(|| {
-                    WorkerExecutorError::invalid_request("target_environment_id not found")
-                })?
-                .try_into()
-                .map_err(WorkerExecutorError::invalid_request)?;
-            if environment != owned_agent_id.environment_id {
-                return Err(WorkerExecutorError::invalid_request(
-                    "target environment mismatch",
-                ));
-            }
-            let worker = match Worker::get_exact_existing_suspended(
-                self,
-                &owned_agent_id,
-                Principal::anonymous(),
-            )
-            .await
-            {
-                Ok(worker) => worker,
-                Err(WorkerExecutorError::AgentNotFound { .. }) => return Ok(false),
-                Err(error) => return Err(error),
-            };
-            return worker
-                .cancel_scheduled_invocation(idempotency_key, schedule_id, &owner)
-                .await;
-        }
-
+        self.ensure_not_being_deleted(&owned_agent_id).await?;
         let metadata = Worker::<Ctx>::get_latest_metadata(&self.services, &owned_agent_id)
             .await?
             .ok_or(WorkerExecutorError::worker_not_found(
                 owned_agent_id.agent_id(),
             ))?;
+        let expected_fingerprint = request
+            .expected_fingerprint
+            .map(|fingerprint| AgentFingerprint(fingerprint.into()));
+        if expected_fingerprint.is_some_and(|expected| expected != metadata.fingerprint) {
+            return Err(WorkerExecutorError::worker_not_found(
+                owned_agent_id.agent_id(),
+            ));
+        }
 
-        let status = &metadata.last_known_status;
-        if status
-            .pending_invocations
-            .iter()
-            .any(|invocation| invocation.idempotency_key() == Some(&idempotency_key))
-        {
-            let worker = Worker::get_or_create_suspended(
-                self,
-                &owned_agent_id,
-                None,
-                Vec::new(),
-                None,
-                None,
-                &InvocationContextStack::fresh(),
-                principal,
-            )
+        // The worker decides under its instance lock first: a recent result can belong to an
+        // invocation that still runs (a retry marker) or is still queued (a fail-fast error after
+        // an earlier invocation trapped), and neither is terminal.
+        let worker = self
+            .get_existing_for_management(&owned_agent_id, "cancel")
             .await?;
-            worker.cancel_invocation(idempotency_key).await?;
-            Ok(true)
-        } else if status.invocation_results.contains_key(&idempotency_key) {
-            Ok(false)
-        } else if status.current_idempotency_key.as_ref() == Some(&idempotency_key)
-            || status.invocation_results.is_exact_complete()
-            || !status.invocation_results.might_contain(&idempotency_key)
-        {
-            Err(WorkerExecutorError::invalid_request("Invocation not found"))
-        } else {
-            let worker = Worker::get_or_create_suspended(
-                self,
-                &owned_agent_id,
-                None,
-                Vec::new(),
-                None,
-                None,
-                &InvocationContextStack::fresh(),
-                principal,
-            )
+        worker
+            .ensure_management_fingerprint(expected_fingerprint)
             .await?;
-            match worker.lookup_invocation_result(&idempotency_key).await {
-                LookupResult::Complete(_) | LookupResult::Interrupted => Ok(false),
-                LookupResult::Pending => {
-                    let status = worker.get_last_known_status().await;
-                    if status
-                        .pending_invocations
-                        .iter()
-                        .any(|invocation| invocation.idempotency_key() == Some(&idempotency_key))
-                    {
-                        worker.cancel_invocation(idempotency_key).await?;
-                        Ok(true)
-                    } else {
-                        Err(WorkerExecutorError::invalid_request("Invocation not found"))
-                    }
-                }
-                LookupResult::New => {
-                    Err(WorkerExecutorError::invalid_request("Invocation not found"))
-                }
+        if let Some(decided) = Self::cancel_decided(&worker, idempotency_key).await? {
+            return Ok(decided);
+        }
+        // A deletion, even one that failed later and left the generation cached, can have
+        // stopped its state actor. The lookup then fails, and the deletion answers instead.
+        let lookup = match worker.try_lookup_invocation_result(&idempotency_key).await {
+            Err(_)
+                if !worker.retired_for_lost_shard() && worker.deletion_owns_retirement().await =>
+            {
+                Err(WorkerExecutorError::invalid_request(
+                    "Worker is being deleted",
+                ))
             }
+            lookup => lookup,
+        };
+        match Self::not_found_if_deleting(&worker, lookup).await? {
+            LookupResult::Complete(_) => Ok(false),
+            LookupResult::New => Err(WorkerExecutorError::invalid_request("Invocation not found")),
+            // Accepted after the first decision.
+            LookupResult::Pending | LookupResult::Interrupted => {
+                Ok(Self::cancel_decided(&worker, idempotency_key)
+                    .await?
+                    .unwrap_or(false))
+            }
+        }
+    }
+
+    /// Asks the worker to cancel under its instance lock: `true` when withdrawn, a typed error
+    /// when it is running, and `None` when it is neither pending nor running.
+    async fn cancel_decided(
+        worker: &Arc<Worker<Ctx>>,
+        idempotency_key: golem_common::model::InvocationId,
+    ) -> Result<Option<bool>, WorkerExecutorError> {
+        match Self::not_found_if_deleting(worker, worker.cancel_invocation(idempotency_key).await)
+            .await?
+        {
+            CancelInvocationOutcome::Withdrawn => Ok(Some(true)),
+            CancelInvocationOutcome::Running => {
+                Err(WorkerExecutorError::CannotCancelRunningInvocation)
+            }
+            CancelInvocationOutcome::NotPending => Ok(None),
         }
     }
 
@@ -524,13 +454,15 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         self.ensure_worker_belongs_to_this_executor(&owned_agent_id)?;
         Self::validate_auth_ctx(&request.auth_ctx)?;
 
-        let principal = extract_principal(&request.principal);
+        extract_caller(&request.caller)?;
 
         Worker::<Ctx>::interrupt(
             self,
             &owned_agent_id,
             request.recover_immediately,
-            principal,
+            request
+                .expected_fingerprint
+                .map(|fingerprint| AgentFingerprint(fingerprint.into())),
         )
         .await
     }
@@ -545,11 +477,19 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         self.ensure_worker_belongs_to_this_executor(&owned_agent_id)?;
         Self::validate_auth_ctx(&request.auth_ctx)?;
 
-        let principal = extract_principal(&request.principal);
+        extract_caller(&request.caller)?;
 
         let force_resume = request.force.unwrap_or(false);
 
-        Worker::<Ctx>::resume(self, &owned_agent_id, force_resume, principal).await
+        Worker::<Ctx>::resume(
+            self,
+            &owned_agent_id,
+            force_resume,
+            request
+                .expected_fingerprint
+                .map(|fingerprint| AgentFingerprint(fingerprint.into())),
+        )
+        .await
     }
 
     pub(super) async fn update_worker_internal(
@@ -559,7 +499,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         let owned_agent_id =
             extract_owned_agent_id(&request, |r| &r.agent_id, |r| &r.environment_id)?;
 
-        let principal = extract_principal(&request.principal);
+        let caller = extract_caller(&request.caller)?;
 
         let target_revision = request.target_revision.try_into().map_err(|e| {
             WorkerExecutorError::invalid_request(format!(
@@ -581,7 +521,10 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             mode,
             target_revision,
             request.disable_wakeup,
-            principal,
+            caller,
+            request
+                .expected_fingerprint
+                .map(|fingerprint| AgentFingerprint(fingerprint.into())),
         )
         .await
     }

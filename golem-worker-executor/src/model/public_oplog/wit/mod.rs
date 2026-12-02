@@ -38,13 +38,18 @@ use tracing::{
 pub(crate) use values::reject_quota_handles_in_oplog_entries;
 use values::{
     decode_untyped_schema_value, encode_public_typed_schema_value, encode_untyped_schema_value,
-    oplog_payload_from_wit, oplog_payload_to_wit,
+    oplog_payload_from_wit, oplog_payload_to_wit, replay_divergence_from_wit,
+    replay_divergence_to_wit, requester_from_wit, requester_to_wit, update_failure_class_from_wit,
+    update_failure_class_to_wit,
 };
 
 #[cfg(test)]
 mod tests;
 
 use crate::preview2::golem_api_1_x::oplog;
+use golem_common::base_model::caller::{
+    AccountAuthentication, Pair, PublicCaller, PublicPrincipal,
+};
 use golem_common::base_model::oplog::{
     CardInstallFailure, PublicQueuedCardEvent, QueuedCardEvent, QueuedCardEventCard,
 };
@@ -54,41 +59,45 @@ use golem_common::model::card::{
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::oplog::payload::types::{SerializableToolError, SerializableToolRpcError};
 use golem_common::model::oplog::public_oplog_entry::{
-    ActivatePluginParams, AgentInvocationFinishedParams, AgentInvocationStartedParams,
-    BeginRemoteTransactionParams, CancelPendingInvocationParams, CancelledParams,
-    CardEventQueuedParams, CardExpiredParams, CardInstallFailedParams, CardInstalledParams,
-    CardRevokedParams, CommittedRemoteTransactionParams, CompletionDeliveredParams,
-    CompletionDiscardedParams, CreateParams, CreateResourceParams, DeactivatePluginParams,
-    DropResourceParams, EndParams, ErrorParams, ExitedParams, FailedUpdateParams, GrowMemoryParams,
-    HostStreamFrameParams, InterruptedParams, JumpParams, LogParams, ManualUpdateParameters,
-    OplogProcessorCheckpointParams, PendingAgentInvocationParams, PendingUpdateParams,
-    PluginInstallationDescription, PreCommitRemoteTransactionParams,
+    ActivatePluginParams, AgentInvocationFailedParams, AgentInvocationFinishedParams,
+    AgentInvocationSettledParams, AgentInvocationStartedParams, BeginRemoteTransactionParams,
+    CancelPendingInvocationParams, CancelledParams, CardEventQueuedParams, CardExpiredParams,
+    CardInstallFailedParams, CardInstalledParams, CardRevokedParams,
+    CommittedRemoteTransactionParams, CompletionDeliveredParams, CompletionDiscardedParams,
+    CreateParams, CreateResourceParams, DeactivatePluginParams, DropResourceParams, EndParams,
+    ErrorParams, ExitedParams, FailedUpdateParams, FilesystemOrderingPointParams, GrowMemoryParams,
+    HostStreamFrameParams, InterruptedParams, LogParams, ManualUpdateParameters,
+    MemorySizeReconciledParams, OplogProcessorCheckpointParams, PendingAgentInvocationParams,
+    PendingUpdateParams, PluginInstallationDescription, PreCommitRemoteTransactionParams,
     PreRollbackRemoteTransactionParams, PublicAgentInvocation, PublicAgentInvocationResult,
     PublicAttribute, PublicAttributeValue, PublicDurableFunctionType, PublicExternalToolResult,
     PublicSpanAttributes, PublicSpanData, PublicSpanFinished, PublicSpanKind, PublicSpanOutcome,
     PublicSpanStarted, RecoverySucceededParams, RemoveRetryPolicyParams, RestartParams,
-    ResumedParams, RevertParams, RolledBackRemoteTransactionParams, SetRetryPolicyParams,
-    SnapshotConfirmedParams, SnapshotParams, SpanClosedParams, StartParams, StreamCancelParams,
-    StreamEndParams, StreamItemsParams, StreamRegisteredParams, StreamSessionParams,
+    ResumedParams, RevertParams, RolledBackRemoteTransactionParams, SecretStandInCreatedParams,
+    SetRetryPolicyParams, SnapshotConfirmedParams, SnapshotParams, SpanClosedParams, StartParams,
+    StreamItemsParams, StreamRegisteredParams, StreamSessionParams, StreamTerminalParams,
     StringAttributeValue, SuccessfulUpdateParams, SuspendParams, ToolAttachmentControlParams,
     ToolAttachmentReadParams,
 };
 
+use golem_common::model::Timestamp;
 use golem_common::model::oplog::{
     AgentInvocationOutputParameters, AgentTerminatedByQuotaError, EphemeralCannotSuspendError,
     EphemeralFuelExhaustedError, EphemeralSleepTooLongError, FallibleResultParameters,
     JsonSnapshotData, MultipartPartData, MultipartSnapshotData, PublicOplogEntry,
     PublicSnapshotData, PublicUpdateDescription, RawSnapshotData, ReadOnlyViolationError,
-    SaveSnapshotResultParameters, SnapshotBasedUpdateParameters,
+    ReplayDivergence, ReplayHostCall, ReplayStart, ReplayStep, SaveSnapshotResultParameters,
+    SnapshotBasedUpdateParameters, StartIdentityField, UpdateFailureClass,
 };
 use golem_common::model::quota::ResourceName;
-use golem_common::model::{Empty, Timestamp};
 use golem_common::schema::{
     SchemaValue, TypedSchemaValue, redact_host_managed_typed_value, redact_host_managed_value,
 };
+use golem_schema::Empty;
 use golem_schema::schema::wit::{
-    PermissionCardHandleDropper, QuotaTokenHandleDropper, SecretHandleDropper, decode_value,
-    encode_typed, encode_value, reject_quota_handles_in_value_tree, wire,
+    PermissionCardHandleDropper, QuotaTokenHandleDropper, SchemaValueStreamResolver,
+    SecretHandleDropper, decode_value, encode_typed, encode_value,
+    reject_quota_handles_in_value_tree, wire,
 };
 
 fn durable_invocation_id_to_wit(
@@ -109,6 +118,20 @@ fn durable_invocation_id_from_wit(
     )
 }
 
+fn oplog_region_to_wit(region: golem_common::model::regions::OplogRegion) -> oplog::OplogRegion {
+    oplog::OplogRegion {
+        start: region.start.into(),
+        end: region.end.into(),
+    }
+}
+
+fn oplog_region_from_wit(region: oplog::OplogRegion) -> golem_common::model::regions::OplogRegion {
+    golem_common::model::regions::OplogRegion {
+        start: golem_common::model::OplogIndex::from_u64(region.start),
+        end: golem_common::model::OplogIndex::from_u64(region.end),
+    }
+}
+
 fn durable_stream_summary_to_wit(
     value: golem_common::model::oplog::DurableStreamEventSummary,
 ) -> oplog::DurableStreamEventSummary {
@@ -124,8 +147,24 @@ fn durable_stream_summary_to_wit(
     match value {
         S::Registered => oplog::DurableStreamEventSummary::Registered,
         S::Items { item_count } => oplog::DurableStreamEventSummary::Items(item_count),
-        S::End { outcome: value } => oplog::DurableStreamEventSummary::End(outcome(value)),
-        S::Cancelled => oplog::DurableStreamEventSummary::Cancelled,
+        S::Terminal {
+            outcome: value,
+            origin,
+        } => {
+            use golem_common::model::durable_stream::StreamTerminalOrigin as O;
+            use golem_common::model::oplog::DurableStreamTerminalOutcome as T;
+            oplog::DurableStreamEventSummary::Terminal(oplog::DurableStreamTerminalSummary {
+                origin: match origin {
+                    O::Source => oplog::StreamTerminalOrigin::Source,
+                    O::Control => oplog::StreamTerminalOrigin::Control,
+                },
+                outcome: match value {
+                    T::Finished => oplog::DurableStreamTerminalOutcome::Finished,
+                    T::Failed => oplog::DurableStreamTerminalOutcome::Failed,
+                    T::ConsumerCancelled => oplog::DurableStreamTerminalOutcome::ConsumerCancelled,
+                },
+            })
+        }
         S::SessionResult => oplog::DurableStreamEventSummary::SessionResult,
         S::SessionFinished { outcome: value } => {
             oplog::DurableStreamEventSummary::SessionFinished(outcome(value))
@@ -146,16 +185,74 @@ fn durable_stream_summary_from_wit(
     match value {
         oplog::DurableStreamEventSummary::Registered => S::Registered,
         oplog::DurableStreamEventSummary::Items(count) => S::Items { item_count: count },
-        oplog::DurableStreamEventSummary::End(value) => S::End {
-            outcome: outcome(value),
-        },
-        oplog::DurableStreamEventSummary::Cancelled => S::Cancelled,
+        oplog::DurableStreamEventSummary::Terminal(value) => {
+            use golem_common::model::durable_stream::StreamTerminalOrigin as O;
+            use golem_common::model::oplog::DurableStreamTerminalOutcome as T;
+            S::Terminal {
+                origin: match value.origin {
+                    oplog::StreamTerminalOrigin::Source => O::Source,
+                    oplog::StreamTerminalOrigin::Control => O::Control,
+                },
+                outcome: match value.outcome {
+                    oplog::DurableStreamTerminalOutcome::Finished => T::Finished,
+                    oplog::DurableStreamTerminalOutcome::Failed => T::Failed,
+                    oplog::DurableStreamTerminalOutcome::ConsumerCancelled => T::ConsumerCancelled,
+                },
+            }
+        }
         oplog::DurableStreamEventSummary::SessionResult => S::SessionResult,
         oplog::DurableStreamEventSummary::SessionFinished(value) => S::SessionFinished {
             outcome: outcome(value),
         },
         oplog::DurableStreamEventSummary::SessionCancellation => S::SessionCancellation,
         oplog::DurableStreamEventSummary::SessionExpired => S::SessionExpired,
+    }
+}
+
+impl From<golem_common::model::InvocationRequestOperation>
+    for oplog::RawInvocationRequestOperation
+{
+    fn from(value: golem_common::model::InvocationRequestOperation) -> Self {
+        use golem_common::model::InvocationRequestOperation as Op;
+        match value {
+            Op::ManualUpdate { target_revision } => Self::ManualUpdate(target_revision.get()),
+            Op::AgentInitialization => Self::AgentInitialization,
+            Op::AgentMethod { method_name } => Self::AgentMethod(method_name),
+            Op::ExternalTool {
+                tool_name,
+                command_path,
+            } => Self::ExternalTool(oplog::RawExternalToolOperation {
+                tool_name: tool_name.into_inner(),
+                command_path,
+            }),
+            Op::LoadSnapshot => Self::LoadSnapshot,
+            Op::SaveSnapshot => Self::SaveSnapshot,
+            Op::ProcessOplogEntries => Self::ProcessOplogEntries,
+        }
+    }
+}
+
+impl TryFrom<oplog::RawInvocationRequestOperation>
+    for golem_common::model::InvocationRequestOperation
+{
+    type Error = String;
+
+    fn try_from(value: oplog::RawInvocationRequestOperation) -> Result<Self, String> {
+        use oplog::RawInvocationRequestOperation as Raw;
+        Ok(match value {
+            Raw::ManualUpdate(target_revision) => Self::ManualUpdate {
+                target_revision: target_revision.try_into()?,
+            },
+            Raw::AgentInitialization => Self::AgentInitialization,
+            Raw::AgentMethod(method_name) => Self::AgentMethod { method_name },
+            Raw::ExternalTool(tool) => Self::ExternalTool {
+                tool_name: tool.tool_name.try_into()?,
+                command_path: tool.command_path,
+            },
+            Raw::LoadSnapshot => Self::LoadSnapshot,
+            Raw::SaveSnapshot => Self::SaveSnapshot,
+            Raw::ProcessOplogEntries => Self::ProcessOplogEntries,
+        })
     }
 }
 
@@ -224,9 +321,10 @@ impl From<golem_common::model::oplog::LogLevel> for oplog::LogLevel {
 impl From<PluginInstallationDescription> for oplog::PluginInstallationDescription {
     fn from(value: PluginInstallationDescription) -> Self {
         Self {
-            environment_plugin_grant_id: oplog::EnvironmentPluginGrantId {
-                uuid: value.environment_plugin_grant_id.0.into(),
+            installation_id: oplog::PluginInstallationId {
+                uuid: value.installation_id.0.into(),
             },
+            installation_name: value.installation_name,
             plugin_priority: value.plugin_priority.0,
             plugin_name: value.plugin_name,
             plugin_version: value.plugin_version,
@@ -321,12 +419,10 @@ impl From<oplog::LogLevel> for golem_common::model::oplog::LogLevel {
     }
 }
 
-impl From<golem_common::base_model::environment_plugin_grant::EnvironmentPluginGrantId>
-    for oplog::EnvironmentPluginGrantId
+impl From<golem_common::base_model::component::PluginInstallationId>
+    for oplog::PluginInstallationId
 {
-    fn from(
-        value: golem_common::base_model::environment_plugin_grant::EnvironmentPluginGrantId,
-    ) -> Self {
+    fn from(value: golem_common::base_model::component::PluginInstallationId) -> Self {
         Self {
             uuid: value.0.into(),
         }

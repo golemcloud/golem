@@ -12,9 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use uuid::Uuid;
+
+use golem_common::model::InvocationId;
+
 use super::*;
 use async_trait::async_trait;
-use chrono::Utc;
+
 use golem_common::model::agent::{AgentTypeName, RegisteredAgentType, ResolvedAgentType};
 use golem_common::model::application::{ApplicationId, ApplicationName};
 use golem_common::model::auth::TokenSecret;
@@ -24,7 +28,7 @@ use golem_common::model::deployment::DeploymentRevision;
 use golem_common::model::domain_registration::Domain;
 use golem_common::model::environment::{EnvironmentId, EnvironmentName};
 use golem_common::model::quota::{ResourceDefinition, ResourceDefinitionId, ResourceName};
-use golem_common::model::{AgentId, IdempotencyKey, OplogIndex};
+use golem_common::model::{AgentId, OplogIndex};
 use golem_service_base::clients::registry::{
     RegistryInvalidationHandler, RegistryServiceError, ResourceUsageUpdate,
 };
@@ -412,9 +416,11 @@ impl RegistryService for TestRegistryService {
     async fn get_agent_secret_revision(
         &self,
         _environment_id: EnvironmentId,
+        _owner: golem_common::model::agent_secret::AgentSecretOwner,
         _agent_secret_id: golem_common::model::agent_secret::AgentSecretId,
         _path: golem_common::model::agent_secret::CanonicalAgentSecretPath,
-        _revision: golem_common::model::agent_secret::AgentSecretRevision,
+        _selector: golem_common::model::agent_secret::AgentSecretRevisionSelector,
+        _mode: golem_common::model::agent_secret::AgentSecretReadMode,
     ) -> Result<Option<golem_service_base::model::agent_secret::AgentSecret>, RegistryServiceError>
     {
         unimplemented!()
@@ -678,9 +684,11 @@ impl RegistryService for BlockingRegistryService {
     async fn get_agent_secret_revision(
         &self,
         _environment_id: EnvironmentId,
+        _owner: golem_common::model::agent_secret::AgentSecretOwner,
         _agent_secret_id: golem_common::model::agent_secret::AgentSecretId,
         _path: golem_common::model::agent_secret::CanonicalAgentSecretPath,
-        _revision: golem_common::model::agent_secret::AgentSecretRevision,
+        _selector: golem_common::model::agent_secret::AgentSecretRevisionSelector,
+        _mode: golem_common::model::agent_secret::AgentSecretReadMode,
     ) -> Result<Option<golem_service_base::model::agent_secret::AgentSecret>, RegistryServiceError>
     {
         unimplemented!()
@@ -746,7 +754,7 @@ fn stored_card_with_parents(card_id: CardId, parent_ids: Vec<CardId>) -> StoredC
         lower_negative: Vec::new(),
         upper_positive: Vec::new(),
         upper_negative: Vec::new(),
-        created_at: Utc::now(),
+        created_at: jiff::Timestamp::now(),
         expires_at: None,
         system_card: false,
         managed_by: None,
@@ -895,6 +903,7 @@ async fn scope_card_admission_negatively_caches_a_registry_missing_root() {
 struct FailingCardService;
 
 #[async_trait]
+#[golem_async_trait::region_simple]
 impl CardService for FailingCardService {
     async fn record_revoked_cards(&self, _card_ids: &[CardId]) {}
 
@@ -921,6 +930,7 @@ async fn scope_card_admission_propagates_liveness_service_errors() {
 struct OmittingCardService;
 
 #[async_trait]
+#[golem_async_trait::region_simple]
 impl CardService for OmittingCardService {
     async fn record_revoked_cards(&self, _card_ids: &[CardId]) {}
 
@@ -1022,11 +1032,8 @@ async fn created_runtime_card_is_immediately_cached_as_live() {
     )));
     let provenance = CardManagedByRuntimeDerived {
         environment_id: EnvironmentId::new(),
-        agent_id: AgentId {
-            component_id: ComponentId::new(),
-            agent_id: "deriving-agent".to_string(),
-        },
-        invocation_key: IdempotencyKey::new("derive-test".to_string()),
+        agent_id: AgentId::from_parts(7, 1),
+        invocation_key: test_invocation_id("derive-test".to_string()),
         oplog_index: OplogIndex::from_u64(42),
     };
 
@@ -1066,11 +1073,8 @@ async fn stale_missing_lookup_cannot_revoke_concurrently_created_runtime_card() 
             card,
             CardManagedByRuntimeDerived {
                 environment_id: EnvironmentId::new(),
-                agent_id: AgentId {
-                    component_id: ComponentId::new(),
-                    agent_id: "deriving-agent".to_string(),
-                },
-                invocation_key: IdempotencyKey::new("concurrent-derive".to_string()),
+                agent_id: AgentId::from_parts(7, 2),
+                invocation_key: test_invocation_id("concurrent-derive".to_string()),
                 oplog_index: OplogIndex::from_u64(42),
             },
         )
@@ -1096,11 +1100,8 @@ async fn revocation_after_runtime_creation_commit_wins_over_delayed_response() {
     })));
     let provenance = CardManagedByRuntimeDerived {
         environment_id: EnvironmentId::new(),
-        agent_id: AgentId {
-            component_id: ComponentId::new(),
-            agent_id: "deriving-agent".to_string(),
-        },
-        invocation_key: IdempotencyKey::new("delayed-create-response".to_string()),
+        agent_id: AgentId::from_parts(7, 3),
+        invocation_key: test_invocation_id("delayed-create-response".to_string()),
         oplog_index: OplogIndex::from_u64(42),
     };
 
@@ -1134,11 +1135,8 @@ async fn successful_runtime_creation_supersedes_cached_missing_state() {
             card,
             CardManagedByRuntimeDerived {
                 environment_id: EnvironmentId::new(),
-                agent_id: AgentId {
-                    component_id: ComponentId::new(),
-                    agent_id: "deriving-agent".to_string(),
-                },
-                invocation_key: IdempotencyKey::new("post-lookup-derive".to_string()),
+                agent_id: AgentId::from_parts(7, 4),
+                invocation_key: test_invocation_id("post-lookup-derive".to_string()),
                 oplog_index: OplogIndex::from_u64(42),
             },
         )
@@ -1196,7 +1194,7 @@ async fn expired_card_is_not_reported_live() {
     let lookup_count = Arc::new(AtomicUsize::new(0));
     let card_id = CardId::new();
     let expired_card = StoredCard::Concrete(Card {
-        expires_at: Some(Utc::now() - chrono::Duration::seconds(1)),
+        expires_at: Some(jiff::Timestamp::now() - jiff::SignedDuration::from_secs(1)),
         ..match stored_card(card_id) {
             StoredCard::Concrete(card) => card,
             StoredCard::Polymorphic(_) => unreachable!(),
@@ -1486,7 +1484,7 @@ async fn exhausted_generation_retries_do_not_return_final_fetch_live_from_before
 async fn exhausted_generation_retries_report_expired_fetched_card_as_revoked() {
     let card_id = CardId::new();
     let expired_card = StoredCard::Concrete(Card {
-        expires_at: Some(Utc::now() - chrono::Duration::seconds(1)),
+        expires_at: Some(jiff::Timestamp::now() - jiff::SignedDuration::from_secs(1)),
         ..match stored_card(card_id) {
             StoredCard::Concrete(card) => card,
             StoredCard::Polymorphic(_) => unreachable!(),
@@ -1520,7 +1518,7 @@ async fn exhausted_generation_retries_report_expired_fetched_card_as_revoked() {
 async fn exhausted_generation_retries_do_not_return_expired_cached_live_card() {
     let cached_card_id = CardId::new();
     let fetched_card_id = CardId::new();
-    let expires_at = Utc::now() + chrono::Duration::milliseconds(300);
+    let expires_at = jiff::Timestamp::now() + jiff::SignedDuration::from_millis(300);
     let cached_card = StoredCard::Concrete(Card {
         expires_at: Some(expires_at),
         ..match stored_card(cached_card_id) {
@@ -1594,11 +1592,10 @@ async fn exhausted_generation_retries_do_not_return_expired_cached_live_card() {
         .notify_one();
     assert_live(&repopulate_cached_card.await.unwrap(), cached_card_id);
 
-    let sleep_for = expires_at
-        .signed_duration_since(Utc::now())
-        .to_std()
-        .unwrap_or_default()
-        + std::time::Duration::from_millis(25);
+    let sleep_for =
+        std::time::Duration::try_from(expires_at.duration_since(jiff::Timestamp::now()))
+            .unwrap_or_default()
+            + std::time::Duration::from_millis(25);
     tokio::time::sleep(sleep_for).await;
     final_blocked_mixed_lookup.notify_one();
 
@@ -1607,4 +1604,8 @@ async fn exhausted_generation_retries_do_not_return_expired_cached_live_card() {
         !matches!(states.get(&cached_card_id), Some(CardState::Live(_))),
         "expired cached live card was returned as live from the exhausted generation retry fallback: {states:?}"
     );
+}
+
+fn test_invocation_id(value: String) -> InvocationId {
+    InvocationId(Uuid::new_v5(&Uuid::NAMESPACE_OID, value.as_bytes()))
 }

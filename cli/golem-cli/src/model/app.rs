@@ -70,7 +70,7 @@ use std::str::FromStr;
 use strum::IntoEnumIterator;
 use url::Url;
 
-const TEMP_DIR: &str = "golem-temp";
+pub(crate) const TEMP_DIR: &str = "golem-temp";
 const APP_ENV_PRESET_PREFIX: &str = "app-env:";
 
 #[derive(Clone, Debug, Default)]
@@ -138,6 +138,7 @@ pub struct ApplicationConfig {
 #[derive(Debug, Clone)]
 pub struct LoadedRawApps {
     pub app_root_dir: PathBuf,
+    pub root_manifest: PathBuf,
     pub calling_working_dir: PathBuf,
     pub raw_apps: Vec<app_raw::ApplicationWithSource>,
 }
@@ -859,6 +860,7 @@ pub struct Application {
     app_root_dir_str: String,
     golem_temp_dir_str: String,
     cargo_workspace_mode: bool,
+    development_roots: BTreeMap<PathBuf, (PathBuf, Option<String>)>,
 
     application_name: WithSource<ApplicationName>,
     environments: BTreeMap<EnvironmentName, app_raw::Environment>,
@@ -868,6 +870,7 @@ pub struct Application {
     components:
         BTreeMap<ComponentName, WithSource<(ComponentProperties, ComponentLayerProperties)>>,
     agents: BTreeMap<AgentTypeName, WithSource<app_raw::Agent>>,
+    pub(crate) package_agent_defaults: BTreeMap<AgentTypeName, WithSource<app_raw::Agent>>,
     tool_declarations: BTreeMap<ToolName, WithSource<app_raw::ToolDeclaration>>,
     // Kept apart from `tool_declarations`: a build does not see the default tools.
     default_tools: BTreeMap<ToolName, DefaultTool>,
@@ -957,16 +960,23 @@ impl Application {
     /// Returns the cargo manifest directory used to resolve the `cargoTarget` template
     /// variable for a component located at `component_dir`.
     ///
-    /// In a cargo workspace the target directory is shared at the application root; otherwise
-    /// it is resolved relative to the component directory. The directory is only used to query
+    /// For the consuming app's workspace, resolve from its root. For a development package,
+    /// resolve from the component directory, where its Cargo build runs. The directory is only used to query
     /// cargo (see [`resolve_cargo_target_dir`]) lazily, when a template actually references
     /// `cargoTarget`.
-    fn cargo_manifest_dir_for(&self, component_dir: &str) -> String {
-        if self.cargo_workspace_mode {
+    fn cargo_manifest_dir_for(&self, source: &Path, component_dir: &str) -> String {
+        if self.cargo_workspace_mode && !self.development_roots.contains_key(source) {
             self.app_root_dir_str.clone()
         } else {
             component_dir.to_string()
         }
+    }
+
+    pub(crate) fn component_build_root(&self, name: &ComponentName) -> &Path {
+        self.development_roots
+            .get(self.component(name).source())
+            .map(|(root, _)| root.as_path())
+            .unwrap_or(&self.app_root_dir)
     }
 
     pub fn preload_from_raw_apps(
@@ -1432,7 +1442,17 @@ impl Application {
                 properties: AgentLayerPropertiesKind::ComponentBase {
                     properties: Box::new(component_base),
                     tool_bindings: component_tool_bindings,
+                    config: self
+                        .component(component_name)
+                        .layer_properties()
+                        .config
+                        .clone(),
+                    files: self
+                        .component(component_name)
+                        .layer_properties()
+                        .provision_files(),
                 },
+                source: self.component(component_name).source().to_path_buf(),
             })
             .map_err(|err| anyhow!(err.to_string()))
             .with_context(|| {
@@ -1442,134 +1462,163 @@ impl Application {
                 )
             })?;
 
-        let target_id =
-            if let Some(agent) = self.agents.get(agent_type_name).map(|agent| &agent.value) {
-                let component = self.component(component_name);
-                let template_apply_ctx = ComponentLayerApplyContext::new(
-                    Some(component_name.clone()),
-                    Some(self.app_root_dir_str.clone()),
-                    Some(self.golem_temp_dir_str.clone()),
-                    fs::path_to_str(component.component_dir())
-                        .ok()
-                        .map(|s| s.to_string()),
-                    fs::path_to_str(component.component_dir())
-                        .ok()
-                        .map(|component_dir| self.cargo_manifest_dir_for(component_dir)),
-                );
+        let base_id = if let Some(defaults) = self.package_agent_defaults.get(agent_type_name) {
+            let id = AgentLayerId::AgentPackage(agent_type_name.clone());
+            agent_layer_store
+                .add_layer(AgentLayer {
+                    id: id.clone(),
+                    parents: vec![base_component_id],
+                    source: defaults.source.clone(),
+                    properties: AgentLayerPropertiesKind::Common(Box::new(
+                        defaults.value.agent_layer_properties(),
+                    )),
+                })
+                .map_err(|err| anyhow!(err.to_string()))?;
+            id
+        } else {
+            base_component_id
+        };
 
-                let template_names = agent.templates.clone().into_vec();
-                check_template_list_ancestry(
-                    &self.component_layer_store,
-                    &format!("agent {}", agent_type_name.0),
-                    &template_names,
-                )?;
+        let target_id = if let Some(WithSource {
+            value: agent,
+            source,
+        }) = self.agents.get(agent_type_name)
+        {
+            let component = self.component(component_name);
+            let template_apply_ctx = ComponentLayerApplyContext::new(
+                Some(&self.application_name.value),
+                Some(component_name.clone()),
+                Some(self.app_root_dir_str.clone()),
+                Some(self.golem_temp_dir_str.clone()),
+                fs::path_to_str(component.component_dir())
+                    .ok()
+                    .map(|s| s.to_string()),
+                fs::path_to_str(component.component_dir())
+                    .ok()
+                    .map(|component_dir| {
+                        self.cargo_manifest_dir_for(component.source(), component_dir)
+                    }),
+            );
 
-                let mut latest_parent_id = base_component_id.clone();
-                for template_name in template_names {
-                    let template_layer_id =
-                        ComponentLayerId::TemplateCustomPresets(template_name.clone());
-                    let template_layer_props = self
-                        .component_layer_store
-                        .value(
-                            &template_layer_id,
-                            &self.component_preset_selector,
-                            &template_apply_ctx,
+            let template_names = agent.templates.clone().into_vec();
+            check_template_list_ancestry(
+                &self.component_layer_store,
+                &format!("agent {}", agent_type_name.0),
+                &template_names,
+            )?;
+
+            let mut latest_parent_id = base_id;
+            for template_name in template_names {
+                let template_layer_id =
+                    ComponentLayerId::TemplateCustomPresets(template_name.clone());
+                let template_layer_props = self
+                    .component_layer_store
+                    .value(
+                        &template_layer_id,
+                        &self.component_preset_selector,
+                        &template_apply_ctx,
+                    )
+                    .map_err(|err| anyhow!(err.to_string()))
+                    .with_context(|| {
+                        format!(
+                            "Failed to resolve template layer '{}' for agent '{}'",
+                            template_layer_id, agent_type_name.0
                         )
-                        .map_err(|err| anyhow!(err.to_string()))
-                        .with_context(|| {
-                            format!(
-                                "Failed to resolve template layer '{}' for agent '{}'",
-                                template_layer_id, agent_type_name.0
-                            )
-                        })?;
+                    })?;
 
-                    let template_agent_props = app_raw::AgentLayerProperties {
-                        config: template_layer_props.config.value().clone(),
-                        initial_card: template_layer_props.initial_card.value().clone(),
-                        env_merge_mode: None,
-                        env: Some(template_layer_props.env.value().clone()),
-                        plugins_merge_mode: None,
-                        plugins: Some(template_layer_props.plugins.value().clone()),
-                        files_merge_mode: None,
-                        files: Some(template_layer_props.files.value().clone()),
-                        tools_merge_mode: None,
-                        tools: None,
-                    };
+                let template_agent_props = app_raw::AgentLayerProperties {
+                    config: template_layer_props.config.value().clone(),
+                    initial_card: template_layer_props.initial_card.value().clone(),
+                    env_merge_mode: None,
+                    env: Some(template_layer_props.env.value().clone()),
+                    plugins_merge_mode: None,
+                    plugins: Some(template_layer_props.plugins.value().clone()),
+                    files_merge_mode: None,
+                    files: None,
+                    tools_merge_mode: None,
+                    tools: None,
+                };
 
-                    let template_id =
-                        AgentLayerId::AgentTemplate(agent_type_name.clone(), template_name);
-                    agent_layer_store
-                        .add_layer(AgentLayer {
-                            id: template_id.clone(),
-                            parents: vec![latest_parent_id],
-                            properties: AgentLayerPropertiesKind::ComponentTemplate {
-                                properties: Box::new(template_agent_props),
-                                tool_bindings: template_layer_props.tool_bindings.clone(),
-                            },
-                        })
-                        .map_err(|err| anyhow!(err.to_string()))
-                        .with_context(|| {
-                            format!("Failed to add agent template layer '{}'", template_id)
-                        })?;
-
-                    latest_parent_id = template_id;
-                }
-
-                let partitioned = PartitionedAgentPresets::new(agent.presets.clone());
-
-                let common_id = AgentLayerId::AgentCommon(agent_type_name.clone());
+                let template_id =
+                    AgentLayerId::AgentTemplate(agent_type_name.clone(), template_name);
                 agent_layer_store
                     .add_layer(AgentLayer {
-                        id: common_id.clone(),
+                        id: template_id.clone(),
                         parents: vec![latest_parent_id],
-                        properties: AgentLayerPropertiesKind::Common(Box::new(
-                            agent.agent_layer_properties(),
-                        )),
-                    })
-                    .map_err(|err| anyhow!(err.to_string()))
-                    .with_context(|| format!("Failed to add agent common layer '{}'", common_id))?;
-
-                let env_id = AgentLayerId::AgentEnvironmentPresets(agent_type_name.clone());
-                agent_layer_store
-                    .add_layer(AgentLayer {
-                        id: env_id.clone(),
-                        parents: vec![common_id],
-                        properties: if partitioned.env_presets.is_empty() {
-                            AgentLayerPropertiesKind::Empty
-                        } else {
-                            AgentLayerPropertiesKind::Presets {
-                                presets: partitioned.env_presets,
-                                default_preset: EMPTY_STR.to_string(),
-                            }
+                        source: source.clone(),
+                        properties: AgentLayerPropertiesKind::ComponentTemplate {
+                            properties: Box::new(template_agent_props),
+                            tool_bindings: template_layer_props.tool_bindings.clone(),
+                            files: template_layer_props.provision_files(),
+                            config: template_layer_props.config,
                         },
                     })
                     .map_err(|err| anyhow!(err.to_string()))
                     .with_context(|| {
-                        format!("Failed to add agent environment preset layer '{}'", env_id)
+                        format!("Failed to add agent template layer '{}'", template_id)
                     })?;
 
-                let custom_id = AgentLayerId::AgentCustomPresets(agent_type_name.clone());
-                agent_layer_store
-                    .add_layer(AgentLayer {
-                        id: custom_id.clone(),
-                        parents: vec![env_id],
-                        properties: match partitioned.default_custom_preset {
-                            Some(default_custom_preset) => AgentLayerPropertiesKind::Presets {
-                                presets: partitioned.custom_presets,
-                                default_preset: default_custom_preset,
-                            },
-                            None => AgentLayerPropertiesKind::Empty,
+                latest_parent_id = template_id;
+            }
+
+            let partitioned = PartitionedAgentPresets::new(agent.presets.clone());
+
+            let common_id = AgentLayerId::AgentCommon(agent_type_name.clone());
+            agent_layer_store
+                .add_layer(AgentLayer {
+                    id: common_id.clone(),
+                    parents: vec![latest_parent_id],
+                    source: source.clone(),
+                    properties: AgentLayerPropertiesKind::Common(Box::new(
+                        agent.agent_layer_properties(),
+                    )),
+                })
+                .map_err(|err| anyhow!(err.to_string()))
+                .with_context(|| format!("Failed to add agent common layer '{}'", common_id))?;
+
+            let env_id = AgentLayerId::AgentEnvironmentPresets(agent_type_name.clone());
+            agent_layer_store
+                .add_layer(AgentLayer {
+                    id: env_id.clone(),
+                    parents: vec![common_id],
+                    source: source.clone(),
+                    properties: if partitioned.env_presets.is_empty() {
+                        AgentLayerPropertiesKind::Empty
+                    } else {
+                        AgentLayerPropertiesKind::Presets {
+                            presets: partitioned.env_presets,
+                            default_preset: EMPTY_STR.to_string(),
+                        }
+                    },
+                })
+                .map_err(|err| anyhow!(err.to_string()))
+                .with_context(|| {
+                    format!("Failed to add agent environment preset layer '{}'", env_id)
+                })?;
+
+            let custom_id = AgentLayerId::AgentCustomPresets(agent_type_name.clone());
+            agent_layer_store
+                .add_layer(AgentLayer {
+                    id: custom_id.clone(),
+                    parents: vec![env_id],
+                    source: source.clone(),
+                    properties: match partitioned.default_custom_preset {
+                        Some(default_custom_preset) => AgentLayerPropertiesKind::Presets {
+                            presets: partitioned.custom_presets,
+                            default_preset: default_custom_preset,
                         },
-                    })
-                    .map_err(|err| anyhow!(err.to_string()))
-                    .with_context(|| {
-                        format!("Failed to add agent custom preset layer '{}'", custom_id)
-                    })?;
+                        None => AgentLayerPropertiesKind::Empty,
+                    },
+                })
+                .map_err(|err| anyhow!(err.to_string()))
+                .with_context(|| {
+                    format!("Failed to add agent custom preset layer '{}'", custom_id)
+                })?;
 
-                custom_id
-            } else {
-                base_component_id
-            };
+            custom_id
+        } else {
+            base_id
+        };
 
         let resolved = AgentLayerProperties::from_store(
             &target_id,
@@ -1663,6 +1712,7 @@ impl Application {
                 (
                     Some(component_id),
                     ComponentLayerApplyContext::new(
+                        Some(&self.application_name.value),
                         Some(component_name.clone()),
                         Some(self.app_root_dir_str.clone()),
                         Some(self.golem_temp_dir_str.clone()),
@@ -1671,13 +1721,16 @@ impl Application {
                             .map(str::to_string),
                         fs::path_to_str(component.component_dir())
                             .ok()
-                            .map(|component_dir| self.cargo_manifest_dir_for(component_dir)),
+                            .map(|component_dir| {
+                                self.cargo_manifest_dir_for(component.source(), component_dir)
+                            }),
                     ),
                 )
             }
             None => (
                 None,
                 ComponentLayerApplyContext::new(
+                    Some(&self.application_name.value),
                     None,
                     Some(self.app_root_dir_str.clone()),
                     Some(self.golem_temp_dir_str.clone()),
@@ -1994,6 +2047,14 @@ impl Application {
         self.mcp_deployments.get(environment)
     }
 
+    pub(crate) fn http_api_deployment_domains(&self) -> impl Iterator<Item = &Domain> {
+        self.http_api_deployments.values().flat_map(BTreeMap::keys)
+    }
+
+    pub(crate) fn mcp_deployment_domains(&self) -> impl Iterator<Item = &Domain> {
+        self.mcp_deployments.values().flat_map(BTreeMap::keys)
+    }
+
     pub fn mcp_imports(&self, environment: &EnvironmentName) -> Option<&Vec<app_raw::McpImport>> {
         self.mcp_imports
             .get(environment)
@@ -2267,15 +2328,18 @@ pub struct ComponentLayerApplyContext {
     env: minijinja::Environment<'static>,
     component_name: Option<ComponentName>,
     app_root_dir: Option<String>,
+    component_build_root_dir: Option<String>,
     golem_temp_dir: Option<String>,
     component_dir: Option<String>,
     component_dir_rel: Option<String>,
     cargo_manifest_dir: Option<String>,
     moonbit_build_package_path: Option<String>,
+    moonbit_producer_name: Option<String>,
 }
 
 impl ComponentLayerApplyContext {
     pub fn new(
+        application_name: Option<&ApplicationName>,
         component_name: Option<ComponentName>,
         app_root_dir: Option<String>,
         golem_temp_dir: Option<String>,
@@ -2306,18 +2370,10 @@ impl ComponentLayerApplyContext {
         // emits the .wasm artifact for this component. `moon build` writes either
         // `<root_pkg>.wasm` for a root-level package or `<dir>/<last-segment>.wasm`
         // for a sub-package, where the package name is the last segment of the
-        // package directory, not the whole directory path. By convention the moon
-        // module name equals the application name, which equals the part of
-        // `componentName` before `:`. Pre-computing this here lets the moonbit
-        // template avoid embedding that branching.
-        let moonbit_build_package_path = match (
-            component_dir_rel.as_deref(),
-            component_name.as_ref().map(|n| n.0.as_str()),
-        ) {
-            (Some(""), Some(name)) => {
-                let root_pkg = name.split(':').next().unwrap_or(name);
-                Some(format!("{root_pkg}.wasm"))
-            }
+        // package directory, not the whole directory path. The generated MoonBit
+        // module has the application name, independently of the component namespace.
+        let moonbit_build_package_path = match (component_dir_rel.as_deref(), application_name) {
+            (Some(""), Some(name)) => Some(format!("{}.wasm", name.0)),
             (Some(rel), _) if !rel.is_empty() => {
                 // `component_dir_rel` is always unix-separated, see above.
                 let package_name = rel.rsplit('/').next().unwrap_or(rel);
@@ -2330,11 +2386,13 @@ impl ComponentLayerApplyContext {
             env: Self::new_template_env(),
             component_name,
             app_root_dir,
+            component_build_root_dir: None,
             golem_temp_dir,
             component_dir,
             component_dir_rel,
             cargo_manifest_dir,
             moonbit_build_package_path,
+            moonbit_producer_name: None,
         }
     }
 
@@ -2369,11 +2427,13 @@ impl ComponentLayerApplyContext {
         minijinja::Value::from_object(ComponentLayerTemplateContext {
             component_name: self.component_name.as_ref().map(|name| name.0.clone()),
             app_root_dir: self.app_root_dir.clone(),
+            component_build_root_dir: self.component_build_root_dir.clone(),
             golem_temp_dir: self.golem_temp_dir.clone(),
             component_dir: self.component_dir.clone(),
             component_dir_rel: self.component_dir_rel.clone(),
             cargo_manifest_dir: self.cargo_manifest_dir.clone(),
             moonbit_build_package_path: self.moonbit_build_package_path.clone(),
+            moonbit_producer_name: self.moonbit_producer_name.clone(),
         })
     }
 }
@@ -2388,11 +2448,13 @@ impl ComponentLayerApplyContext {
 struct ComponentLayerTemplateContext {
     component_name: Option<String>,
     app_root_dir: Option<String>,
+    component_build_root_dir: Option<String>,
     golem_temp_dir: Option<String>,
     component_dir: Option<String>,
     component_dir_rel: Option<String>,
     cargo_manifest_dir: Option<String>,
     moonbit_build_package_path: Option<String>,
+    moonbit_producer_name: Option<String>,
 }
 
 impl minijinja::value::Object for ComponentLayerTemplateContext {
@@ -2402,6 +2464,11 @@ impl minijinja::value::Object for ComponentLayerTemplateContext {
                 self.component_name.as_deref().map(minijinja::Value::from)
             }
             "appRootDir" => self.app_root_dir.as_deref().map(minijinja::Value::from),
+            "componentBuildRootDir" => self
+                .component_build_root_dir
+                .as_deref()
+                .or(self.app_root_dir.as_deref())
+                .map(minijinja::Value::from),
             "golemTempDir" => self.golem_temp_dir.as_deref().map(minijinja::Value::from),
             "componentDir" => self.component_dir.as_deref().map(minijinja::Value::from),
             "componentDirRel" => self
@@ -2416,6 +2483,10 @@ impl minijinja::value::Object for ComponentLayerTemplateContext {
                 .moonbit_build_package_path
                 .as_deref()
                 .map(minijinja::Value::from),
+            "moonbitProducerName" => self
+                .moonbit_producer_name
+                .as_deref()
+                .map(minijinja::Value::from),
             _ => None,
         }
     }
@@ -2425,11 +2496,13 @@ impl minijinja::value::Object for ComponentLayerTemplateContext {
             "componentName",
             "component_name",
             "appRootDir",
+            "componentBuildRootDir",
             "golemTempDir",
             "componentDir",
             "componentDirRel",
             "cargoTarget",
             "moonbitBuildPackagePath",
+            "moonbitProducerName",
         ])
     }
 }
@@ -2645,9 +2718,16 @@ impl Layer for ComponentLayer {
                 value.node_http_routers_origin = Some((self.source.clone(), id.clone(), preset));
             }
 
+            value.config.apply_sourced(
+                id,
+                selection,
+                properties.config.value().clone(),
+                &self.source,
+            );
+
             value
-                .config
-                .apply_layer(id, selection, properties.config.value().clone());
+                .initial_card
+                .apply_layer(id, selection, properties.initial_card.value().clone());
 
             value.env.apply_layer(
                 id,
@@ -2737,6 +2817,10 @@ impl<'a> Agent<'a> {
         self.resolved.properties.config.as_ref()
     }
 
+    pub fn config_source_at(&self, path: &[String]) -> Option<&Path> {
+        self.resolved.layer_properties.config.source_at(path)
+    }
+
     pub fn initial_card(&self) -> Option<&app_raw::ManifestInitialCard> {
         self.resolved.properties.initial_card.as_ref()
     }
@@ -2749,7 +2833,7 @@ impl<'a> Agent<'a> {
         &self.resolved.properties.plugins
     }
 
-    pub fn files(&self) -> &[app_raw::InitialComponentFile] {
+    pub fn files(&self) -> &[ProvisionFile] {
         &self.resolved.properties.files
     }
 
@@ -2900,7 +2984,7 @@ impl<'a> Component<'a> {
             plugins_merge_mode: None,
             plugins: Some(self.layer_properties().plugins.value().clone()),
             files_merge_mode: None,
-            files: Some(self.layer_properties().files.value().clone()),
+            files: None,
             tools_merge_mode: None,
             tools: None,
         }
@@ -3152,7 +3236,7 @@ enum ToolLayerPropertiesKind {
 #[derive(Debug, Clone, Serialize)]
 struct ToolLayerInput {
     properties: app_raw::ToolLayerProperties,
-    files: Vec<ToolProvisionFile>,
+    files: Vec<ProvisionFile>,
 }
 
 impl ToolLayerInput {
@@ -3162,7 +3246,7 @@ impl ToolLayerInput {
             .take()
             .unwrap_or_default()
             .into_iter()
-            .map(|file| ToolProvisionFile {
+            .map(|file| ProvisionFile {
                 source: source.to_path_buf(),
                 file,
             })
@@ -3181,10 +3265,6 @@ impl ToolLayerInput {
     }
 
     fn from_component_properties(properties: &ComponentLayerProperties) -> Self {
-        debug_assert_eq!(
-            properties.files.value().len(),
-            properties.file_sources.value().len()
-        );
         Self {
             properties: app_raw::ToolLayerProperties {
                 config: properties.config.value().clone(),
@@ -3195,15 +3275,21 @@ impl ToolLayerInput {
                 files_merge_mode: None,
                 files: None,
             },
-            files: properties
-                .files
-                .value()
-                .iter()
-                .cloned()
-                .zip(properties.file_sources.value().iter().cloned())
-                .map(|(file, source)| ToolProvisionFile { source, file })
-                .collect(),
+            files: properties.provision_files(),
         }
+    }
+}
+
+impl ComponentLayerProperties {
+    fn provision_files(&self) -> Vec<ProvisionFile> {
+        debug_assert_eq!(self.files.value().len(), self.file_sources.value().len());
+        self.files
+            .value()
+            .iter()
+            .cloned()
+            .zip(self.file_sources.value().iter().cloned())
+            .map(|(file, source)| ProvisionFile { source, file })
+            .collect()
     }
 }
 
@@ -3320,7 +3406,7 @@ pub struct ToolLayerProperties {
     config: JsonProperty<ToolLayer>,
     env: MapProperty<ToolLayer, String, String>,
     plugins: VecProperty<ToolLayer, app_raw::PluginInstallation>,
-    files: VecProperty<ToolLayer, ToolProvisionFile>,
+    files: VecProperty<ToolLayer, ProvisionFile>,
 }
 
 impl ToolLayerProperties {
@@ -3360,12 +3446,12 @@ pub struct ToolProvisionProperties {
     pub config: Option<JsonValue>,
     pub env: BTreeMap<String, String>,
     pub plugins: Vec<app_raw::PluginInstallation>,
-    pub files: Vec<ToolProvisionFile>,
+    pub files: Vec<ProvisionFile>,
 }
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ToolProvisionFile {
+pub struct ProvisionFile {
     pub source: PathBuf,
     pub file: app_raw::InitialComponentFile,
 }
@@ -3397,6 +3483,7 @@ pub struct ResolvedToolProvision {
 #[serde(rename_all = "camelCase")]
 pub enum AgentLayerId {
     Component(ComponentName),
+    AgentPackage(AgentTypeName),
     AgentTemplate(AgentTypeName, String),
     AgentCommon(AgentTypeName),
     AgentEnvironmentPresets(AgentTypeName),
@@ -3408,6 +3495,9 @@ impl Display for AgentLayerId {
         match self {
             AgentLayerId::Component(component_name) => {
                 write!(f, "component:{component_name}")
+            }
+            AgentLayerId::AgentPackage(agent_type_name) => {
+                write!(f, "agent:{}:package", agent_type_name.0)
             }
             AgentLayerId::AgentTemplate(agent_type_name, template_name) => {
                 write!(f, "agent:{}:template:{}", agent_type_name.0, template_name)
@@ -3436,9 +3526,11 @@ impl AgentLayerId {
 }
 
 #[derive(Debug, Clone, Serialize)]
-struct AgentLayer {
+pub struct AgentLayer {
     id: AgentLayerId,
     parents: Vec<AgentLayerId>,
+    #[serde(skip)]
+    source: PathBuf,
     properties: AgentLayerPropertiesKind,
 }
 
@@ -3448,10 +3540,14 @@ enum AgentLayerPropertiesKind {
     ComponentBase {
         properties: Box<app_raw::AgentLayerProperties>,
         tool_bindings: ToolBindingsProperty<AgentLayer>,
+        config: JsonProperty<ComponentLayer>,
+        files: Vec<ProvisionFile>,
     },
     ComponentTemplate {
         properties: Box<app_raw::AgentLayerProperties>,
         tool_bindings: ToolBindingsProperty<ComponentLayer>,
+        config: JsonProperty<ComponentLayer>,
+        files: Vec<ProvisionFile>,
     },
     Common(Box<app_raw::AgentLayerProperties>),
     Presets {
@@ -3486,6 +3582,7 @@ impl Layer for AgentLayer {
             AgentLayerPropertiesKind::ComponentBase {
                 properties,
                 tool_bindings,
+                ..
             } => {
                 value.tool_bindings = tool_bindings.clone();
                 (vec![properties.as_ref()], None)
@@ -3493,6 +3590,7 @@ impl Layer for AgentLayer {
             AgentLayerPropertiesKind::ComponentTemplate {
                 properties,
                 tool_bindings,
+                ..
             } => {
                 value.tool_bindings.apply_template(&self.id, tool_bindings);
                 (vec![properties.as_ref()], None)
@@ -3547,9 +3645,18 @@ impl Layer for AgentLayer {
         }
 
         for properties in property_layers_to_apply {
-            value
-                .config
-                .apply_layer(id, selection, properties.config.clone());
+            match &self.properties {
+                AgentLayerPropertiesKind::ComponentBase { config, .. }
+                | AgentLayerPropertiesKind::ComponentTemplate { config, .. } => {
+                    value.config.apply_inherited(id, selection, config);
+                }
+                _ => value.config.apply_sourced(
+                    id,
+                    selection,
+                    properties.config.clone(),
+                    &self.source,
+                ),
+            }
             value
                 .initial_card
                 .apply_layer(id, selection, properties.initial_card.clone());
@@ -3574,7 +3681,22 @@ impl Layer for AgentLayer {
                 selection,
                 (
                     properties.files_merge_mode.unwrap_or_default(),
-                    properties.files.clone().unwrap_or_default(),
+                    match &self.properties {
+                        AgentLayerPropertiesKind::ComponentBase { files, .. }
+                        | AgentLayerPropertiesKind::ComponentTemplate { files, .. } => {
+                            files.clone()
+                        }
+                        _ => properties
+                            .files
+                            .iter()
+                            .flatten()
+                            .cloned()
+                            .map(|file| ProvisionFile {
+                                source: self.source.clone(),
+                                file,
+                            })
+                            .collect(),
+                    },
                 ),
             );
             value.tool_bindings.apply_layer(
@@ -3592,18 +3714,19 @@ impl Layer for AgentLayer {
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AgentLayerProperties {
     #[serde(
         serialize_with = "AgentLayerProperties::serialize_applied_layers",
         skip_serializing_if = "Vec::is_empty"
     )]
     pub applied_layers: Vec<(AgentLayerId, Option<String>)>,
-    config: JsonProperty<AgentLayer>,
-    initial_card: OptionalProperty<AgentLayer, app_raw::ManifestInitialCard>,
-    env: MapProperty<AgentLayer, String, String>,
-    plugins: VecProperty<AgentLayer, app_raw::PluginInstallation>,
-    files: VecProperty<AgentLayer, app_raw::InitialComponentFile>,
-    tool_bindings: ToolBindingsProperty<AgentLayer>,
+    pub config: JsonProperty<AgentLayer>,
+    pub initial_card: OptionalProperty<AgentLayer, app_raw::ManifestInitialCard>,
+    pub env: MapProperty<AgentLayer, String, String>,
+    pub plugins: VecProperty<AgentLayer, app_raw::PluginInstallation>,
+    pub files: VecProperty<AgentLayer, ProvisionFile>,
+    pub tool_bindings: ToolBindingsProperty<AgentLayer>,
 }
 
 impl AgentLayerProperties {
@@ -3658,7 +3781,7 @@ pub struct AgentProperties {
     pub initial_card: Option<app_raw::ManifestInitialCard>,
     pub env: BTreeMap<String, String>,
     pub plugins: Vec<app_raw::PluginInstallation>,
-    pub files: Vec<app_raw::InitialComponentFile>,
+    pub files: Vec<ProvisionFile>,
     pub tool_bindings: BTreeMap<String, ToolBindingState>,
 }
 
@@ -4054,6 +4177,7 @@ impl InitialComponentFileSource {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginInstallation {
+    pub installation_name: String,
     pub account: Option<String>,
     pub name: String,
     pub version: String,
@@ -4067,6 +4191,7 @@ impl PluginInstallation {
         file: app_raw::PluginInstallation,
     ) -> Option<PluginInstallation> {
         Some(PluginInstallation {
+            installation_name: file.installation_name,
             account: file.account,
             name: file.name,
             version: file.version,
@@ -4551,6 +4676,7 @@ mod app_builder {
         app_root_dir_str: String,
         golem_temp_dir_str: String,
         cargo_workspace_mode: bool,
+        development_roots: BTreeMap<PathBuf, (PathBuf, Option<String>)>,
 
         // For app build
         include: Vec<String>,
@@ -4653,7 +4779,11 @@ mod app_builder {
 
             builder.validate_environment_preset_references(&mut validation);
             builder.validate_selected_preset_references(&mut validation, &component_presets);
-            builder.resolve_and_validate_components(&mut validation, &component_presets);
+            builder.resolve_and_validate_components(
+                &mut validation,
+                &component_presets,
+                &application_name.value,
+            );
             builder.validate_unique_sources(&mut validation);
             builder.validate_tool_release_configuration(&mut validation);
             builder.validate_http_api_deployments(&mut validation, &environments);
@@ -4665,6 +4795,7 @@ mod app_builder {
                 app_root_dir_str: builder.app_root_dir_str,
                 golem_temp_dir_str: builder.golem_temp_dir_str,
                 cargo_workspace_mode: builder.cargo_workspace_mode,
+                development_roots: builder.development_roots,
                 environments,
                 environment_sources: builder.environment_sources,
                 component_preset_selector: component_presets,
@@ -4672,6 +4803,7 @@ mod app_builder {
                 all_sources: builder.all_sources,
                 components: builder.components,
                 agents: builder.agents,
+                package_agent_defaults: BTreeMap::new(),
                 tool_declarations: builder.tool_declarations,
                 default_tools: builder.default_tools,
                 tool_middleware_declarations: builder.tool_middleware_declarations,
@@ -4822,6 +4954,9 @@ mod app_builder {
                 |validation| {
                     let app_source_dir = fs::parent_or_err(&app.source).expect("Failed to get parent");
                     self.all_sources.insert(app.source.clone());
+                    if let Some(root) = app.development_root {
+                        self.development_roots.insert(app.source.clone(), root);
+                    }
 
                     for environment_name in app.application.environments.keys() {
                         if let Ok(environment_name) = environment_name.parse::<EnvironmentName>() {
@@ -5862,6 +5997,7 @@ mod app_builder {
             &mut self,
             validation: &mut ValidationBuilder,
             component_presets: &ComponentPresetSelector,
+            application_name: &ApplicationName,
         ) {
             for (component_name, (source, dir)) in self.component_names_to_source_and_dir.clone() {
                 validation.with_context(
@@ -5873,6 +6009,7 @@ mod app_builder {
                         self.resolve_and_validate_component(
                             validation,
                             component_presets,
+                            application_name,
                             source,
                             dir,
                             component_name,
@@ -5886,6 +6023,7 @@ mod app_builder {
             &mut self,
             validation: &mut ValidationBuilder,
             component_presets: &ComponentPresetSelector,
+            application_name: &ApplicationName,
             source: PathBuf,
             dir: Option<PathBuf>,
             component_name: ComponentName,
@@ -5912,17 +6050,51 @@ mod app_builder {
                     }
                 };
 
-            let ctx = ComponentLayerApplyContext::new(
+            let development_root = self.development_roots.get(&source);
+            let build_root = match development_root
+                .map(|(root, _)| fs::path_to_str(root))
+                .transpose()
+            {
+                Ok(root) => root.unwrap_or(&self.app_root_dir_str),
+                Err(err) => {
+                    validation.add_error(err.to_string());
+                    return;
+                }
+            };
+            let mut ctx = ComponentLayerApplyContext::new(
+                Some(application_name),
                 Some(component_name.clone()),
                 Some(self.app_root_dir_str.clone()),
                 Some(self.golem_temp_dir_str.clone()),
                 Some(component_dir_str.clone()),
-                Some(if self.cargo_workspace_mode {
+                Some(if self.cargo_workspace_mode && development_root.is_none() {
                     self.app_root_dir_str.clone()
                 } else {
                     component_dir_str.clone()
                 }),
             );
+            ctx.component_build_root_dir = Some(build_root.to_owned());
+            if let Some((_, producer_name)) = development_root {
+                let producer_application =
+                    ApplicationName(producer_name.clone().unwrap_or_else(|| {
+                        component_name
+                            .0
+                            .split(':')
+                            .next()
+                            .unwrap_or(&component_name.0)
+                            .to_owned()
+                    }));
+                let build_ctx = ComponentLayerApplyContext::new(
+                    Some(&producer_application),
+                    Some(component_name.clone()),
+                    Some(build_root.to_owned()),
+                    None,
+                    Some(component_dir_str.clone()),
+                    None,
+                );
+                ctx.moonbit_build_package_path = build_ctx.moonbit_build_package_path;
+                ctx.moonbit_producer_name = producer_name.clone();
+            }
 
             match self.component_layer_store.value(
                 &ComponentLayerId::ComponentCustomPresets(component_name.clone()),
@@ -6359,20 +6531,23 @@ mod test {
     use crate::bridge_gen::{BridgeMode, bridge_client_directory_name};
     use crate::fs;
     use crate::model::app::{
-        Application, ApplicationPreload, ComponentDependency, ComponentLayerApplyContext,
-        ComponentPresetSelector, EnvironmentToolBridgeRequests, SubjectSource, ToolName,
-        includes_from_yaml_file,
+        AgentLayerId, Application, ApplicationPreload, ComponentDependency,
+        ComponentLayerApplyContext, ComponentLayerId, ComponentPresetSelector,
+        EnvironmentToolBridgeRequests, SubjectSource, ToolName, includes_from_yaml_file,
     };
     use crate::model::app_raw;
     use crate::model::cascade::property::Property;
+    use crate::model::cascade::property::optional::OptionalPropertyTraceElem;
     use crate::model::language::GuestLanguage;
     use golem_common::model::agent::AgentTypeName;
+    use golem_common::model::application::ApplicationName;
     use golem_common::model::component::ComponentName;
     use golem_common::model::domain_registration::Domain;
     use golem_common::model::environment::EnvironmentName;
     use golem_common::model::http_api_deployment::HttpApiDeploymentScheme;
     use golem_common::model::tool::ToolFilesystemAccess;
     use indoc::indoc;
+    use itertools::Itertools;
     use pretty_assertions::assert_eq;
     use serde_json::json;
     use std::collections::{BTreeMap, BTreeSet};
@@ -6790,6 +6965,10 @@ mod test {
                 raw_apps,
             )
             .into_product();
+            let errors: Vec<String> = errors
+                .into_iter()
+                .map(strip_ansi_escapes::strip_str)
+                .collect();
             assert_eq!(errors.len(), 1, "{errors:#?}");
             for expected in [
                 "templates.yaml",
@@ -7678,9 +7857,10 @@ mod test {
 
         let (app, _tmp_dir) = load_app_for_env(source, "local", &[]);
         let err = resolve_agents_for(&app, "app:main", "FooAgent").unwrap_err();
+        let err = strip_ansi_escapes::strip_str(format!("{err:#}"));
 
         assert!(
-            format!("{err:#}").contains(
+            err.contains(
                 "Template base is inherited by agent FooAgent through multiple paths: \
                  base and derived -> base"
             ),
@@ -7720,9 +7900,10 @@ mod test {
                 &parse_component_name("app:main"),
             )
             .unwrap_err();
+        let err = strip_ansi_escapes::strip_str(format!("{err:#}"));
 
         assert!(
-            format!("{err:#}").contains(
+            err.contains(
                 "Template base is inherited by tool grep through multiple paths: \
                  base and derived -> base"
             ),
@@ -9432,6 +9613,225 @@ bridge:
         });
     }
 
+    /// The layers that can set `initialCard` for the agent `test-agent` of `app:main`, from the
+    /// least to the most specific.
+    const INITIAL_CARD_LEVELS: [&str; 6] = [
+        "component-template",
+        "component",
+        "component-preset",
+        "agent-template",
+        "agent",
+        "agent-preset",
+    ];
+
+    fn initial_card_of_level(level: &str) -> app_raw::ManifestInitialCard {
+        app_raw::ManifestInitialCard {
+            lower_bound: app_raw::ManifestInitialCardBound {
+                positive: vec![format!("env(?agent) @ ?agent : read : FROM_{level}")],
+                negative: vec![],
+            },
+            upper_bound: app_raw::ManifestInitialCardBound::default(),
+        }
+    }
+
+    /// A manifest where each layer in `levels_with_card` sets an `initialCard` that names the
+    /// layer. Every layer also sets `config`, so that no layer is empty.
+    fn initial_card_cascade_manifest(levels_with_card: &[&str]) -> String {
+        let layer = |level: &str| {
+            let card = if levels_with_card.contains(&level) {
+                format!(
+                    r#"initialCard: {{ lowerBound: {{ positive: ["env(?agent) @ ?agent : read : FROM_{level}"] }} }}"#
+                )
+            } else {
+                String::new()
+            };
+            format!("config: {{ from: {level} }}\n{card}")
+        };
+        let indented = |level: &str, indent: usize| {
+            layer(level)
+                .lines()
+                .map(|line| format!("{}{line}", " ".repeat(indent)))
+                .join("\n")
+        };
+        format!(
+            "app: hello-app\n\
+             environments:\n  local:\n    server: local\n    componentPresets: debug\n\
+             componentTemplates:\n  component-template:\n{}\n  agent-template:\n{}\n\
+             components:\n  app:main:\n    templates: component-template\n    componentWasm: dummy-component.wasm\n{}\n    presets:\n      debug:\n{}\n\
+             agents:\n  test-agent:\n    templates: agent-template\n{}\n    presets:\n      debug:\n{}\n",
+            indented("component-template", 4),
+            indented("agent-template", 4),
+            indented("component", 4),
+            indented("component-preset", 8),
+            indented("agent", 4),
+            indented("agent-preset", 8),
+        )
+    }
+
+    /// The card that `app:main` and `test-agent` resolve to.
+    fn resolved_initial_cards(
+        levels_with_card: &[&str],
+    ) -> (
+        Option<app_raw::ManifestInitialCard>,
+        Option<app_raw::ManifestInitialCard>,
+    ) {
+        let (app, _app_tmp_dir) = load_app_for_env(
+            &initial_card_cascade_manifest(levels_with_card),
+            "local",
+            &["debug"],
+        );
+        let component_name = parse_component_name("app:main");
+        let component_card = app.component(&component_name).initial_card().cloned();
+        let agent_card = with_resolved_agent(&app, "app:main", "test-agent", |agent| {
+            agent.initial_card().cloned()
+        });
+        (component_card, agent_card)
+    }
+
+    #[test]
+    fn test_initial_card_of_the_most_specific_layer_replaces_the_inherited_card() {
+        for (index, level) in INITIAL_CARD_LEVELS.iter().enumerate() {
+            let (component_card, agent_card) =
+                resolved_initial_cards(&INITIAL_CARD_LEVELS[..=index]);
+            let component_level = INITIAL_CARD_LEVELS[index.min(2)];
+
+            assert_eq!(
+                agent_card,
+                Some(initial_card_of_level(level)),
+                "the agent card set on {level} must replace the cards of the layers above it"
+            );
+            assert_eq!(
+                component_card,
+                Some(initial_card_of_level(component_level)),
+                "the component must have the card of {component_level}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_initial_card_set_on_one_layer_reaches_the_agent() {
+        for (index, level) in INITIAL_CARD_LEVELS.iter().enumerate() {
+            let (component_card, agent_card) = resolved_initial_cards(&[level]);
+
+            assert_eq!(
+                agent_card,
+                Some(initial_card_of_level(level)),
+                "a card set only on {level} must reach the agent"
+            );
+            assert_eq!(
+                component_card,
+                (index <= 2).then(|| initial_card_of_level(level)),
+                "a card set only on {level} reaches the component only from a component layer"
+            );
+        }
+    }
+
+    #[test]
+    fn test_initial_card_is_absent_when_no_layer_sets_it() {
+        assert_eq!(resolved_initial_cards(&[]), (None, None));
+    }
+
+    #[test]
+    fn test_initial_card_trace_names_the_layer_that_set_the_card() {
+        let expected_agent_layers = [
+            (
+                AgentLayerId::Component(parse_component_name("app:main")),
+                None,
+            ),
+            (
+                AgentLayerId::Component(parse_component_name("app:main")),
+                None,
+            ),
+            (
+                AgentLayerId::Component(parse_component_name("app:main")),
+                None,
+            ),
+            (
+                AgentLayerId::AgentTemplate(
+                    parse_agent_type_name("test-agent"),
+                    "agent-template".to_string(),
+                ),
+                None,
+            ),
+            (
+                AgentLayerId::AgentCommon(parse_agent_type_name("test-agent")),
+                None,
+            ),
+            (
+                AgentLayerId::AgentCustomPresets(parse_agent_type_name("test-agent")),
+                Some("debug".to_string()),
+            ),
+        ];
+        let expected_component_layers = [
+            (
+                ComponentLayerId::TemplateCommon("component-template".to_string()),
+                None,
+            ),
+            (
+                ComponentLayerId::ComponentCommon(parse_component_name("app:main")),
+                None,
+            ),
+            (
+                ComponentLayerId::ComponentCustomPresets(parse_component_name("app:main")),
+                Some("debug".to_string()),
+            ),
+        ];
+
+        for (index, level) in INITIAL_CARD_LEVELS.iter().enumerate() {
+            let (app, _app_tmp_dir) = load_app_for_env(
+                &initial_card_cascade_manifest(&[level]),
+                "local",
+                &["debug"],
+            );
+
+            let agent_overrides = with_resolved_agent(&app, "app:main", "test-agent", |agent| {
+                agent
+                    .layer_properties()
+                    .with_compacted_traces()
+                    .initial_card
+                    .trace()
+                    .iter()
+                    .map(|elem| match elem {
+                        OptionalPropertyTraceElem::Override { id, selection, .. } => {
+                            (id.clone(), selection.clone())
+                        }
+                        OptionalPropertyTraceElem::Skip { .. } => unreachable!(),
+                    })
+                    .collect::<Vec<_>>()
+            });
+            assert_eq!(
+                agent_overrides,
+                vec![expected_agent_layers[index].clone()],
+                "agent trace of a card set on {level}"
+            );
+
+            let component_name = parse_component_name("app:main");
+            let component_overrides = app
+                .component(&component_name)
+                .layer_properties()
+                .with_compacted_traces()
+                .initial_card
+                .trace()
+                .iter()
+                .map(|elem| match elem {
+                    OptionalPropertyTraceElem::Override { id, selection, .. } => {
+                        (id.clone(), selection.clone())
+                    }
+                    OptionalPropertyTraceElem::Skip { .. } => unreachable!(),
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                component_overrides,
+                expected_component_layers
+                    .get(index)
+                    .cloned()
+                    .into_iter()
+                    .collect::<Vec<_>>(),
+                "component trace of a card set on {level}"
+            );
+        }
+    }
+
     #[test]
     fn test_agent_custom_preset_falls_back_to_default() {
         let source = indoc! { r#"
@@ -9837,7 +10237,7 @@ bridge:
         let (app, _app_tmp_dir) = load_app_for_env(source, "local", &[]);
 
         let err = resolve_agents_for(&app, "app:main", "test-agent").unwrap_err();
-        let message = format!("{err:#}");
+        let message = strip_ansi_escapes::strip_str(format!("{err:#}"));
         assert!(
             message.contains(
                 "Template shared-template is inherited by agent test-agent through multiple paths"
@@ -10742,6 +11142,9 @@ bridge:
         .into_product();
         assert!(warns.is_empty(), "\n{}", warns.join("\n\n"));
         errors
+            .into_iter()
+            .map(strip_ansi_escapes::strip_str)
+            .collect()
     }
 
     fn with_resolved_agent<T>(
@@ -10884,6 +11287,7 @@ bridge:
                 .fold(app_root_dir.clone(), |dir, segment| dir.join(segment));
 
             ComponentLayerApplyContext::new(
+                Some(&ApplicationName("myapp".to_string())),
                 Some(ComponentName::try_from(component_name).unwrap()),
                 Some(fs::path_to_str(&app_root_dir).unwrap().to_string()),
                 Some(
@@ -10903,8 +11307,8 @@ bridge:
 
         // Root-level package: moon names the artifact after the module.
         assert_eq!(
-            package_path("app-root:moonbit-main", ""),
-            Some("app-root.wasm".to_string())
+            package_path("other-ns:moonbit-main", ""),
+            Some("myapp.wasm".to_string())
         );
 
         // Sub-package: moon names the artifact after the last directory segment,

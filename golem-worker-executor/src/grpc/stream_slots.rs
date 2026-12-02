@@ -15,11 +15,9 @@
 //! Transport conversion for the Worker's domain stream-slot operations.
 
 use super::{
-    AgentInvocation, Arc, AuthCtx, CanStartWorker, DurableStreamRemoteError, HasAll,
-    HasComponentService, HasConfig, InvocationFreshnessDisposition, Message, OwnedAgentId,
-    UsesAllDeps, Worker, WorkerCtx, WorkerExecutorImpl, build_durable_streaming_request,
-    decode_invocation_input, extract_owned_agent_id, from_proto_invocation_context, golem,
-    stream_slots,
+    AgentInvocation, Arc, AuthCtx, CanStartWorker, DurableStreamRemoteError, HasAll, HasConfig,
+    InvocationFreshnessDisposition, OwnedAgentId, UsesAllDeps, Worker, WorkerCtx,
+    WorkerExecutorImpl, from_proto_invocation_context, golem, stream_slots,
 };
 use crate::worker;
 use golem_api_grpc::proto::golem::workerexecutor::v1 as proto;
@@ -32,7 +30,7 @@ impl From<worker::CreateStreamSessionResult> for proto::CreateStreamSessionSucce
         Self {
             session: result.session,
             replayed: result.replayed,
-            component_revision: result.component_revision.into(),
+            component_revision: result.component_revision.map(Into::into),
             invocation_key: Some(result.invocation_key.into()),
             expiry_policy: Some(expiry_policy_to_proto(result.expiry_policy)),
             expiry_deadline_millis: result.expiry_deadline_millis,
@@ -101,6 +99,7 @@ impl TryFrom<proto::ReadStreamSlotRequest> for worker::ReadStreamSlotRequest {
         };
         Ok(Self {
             session: request.session,
+            route_scope: request.route_scope,
             slot: request.slot,
             from_offset,
             max_items: request.max_items,
@@ -116,13 +115,21 @@ impl TryFrom<proto::ReadStreamSlotRequest> for worker::ReadStreamSlotRequest {
                 Ok(proto::StreamSlotReadAdmission::Head) if request.invocation_key.is_none() => {
                     worker::StreamSlotReadAdmission::Head
                 }
+                Ok(proto::StreamSlotReadAdmission::WaitReady)
+                    if request.invocation_key.is_none() =>
+                {
+                    worker::StreamSlotReadAdmission::WaitReady
+                }
                 Ok(proto::StreamSlotReadAdmission::Continuation) => {
                     worker::StreamSlotReadAdmission::Continuation(
-                        request.invocation_key.map(Into::into).ok_or_else(|| {
-                            WorkerExecutorError::invalid_request(
-                                "stream read continuation requires an invocation key",
-                            )
-                        })?,
+                        request
+                            .invocation_key
+                            .ok_or_else(|| {
+                                WorkerExecutorError::invalid_request(
+                                    "stream read continuation requires an invocation key",
+                                )
+                            })?
+                            .into(),
                     )
                 }
                 _ => {
@@ -159,7 +166,8 @@ impl From<worker::ReadStreamSlotResult> for proto::ReadStreamSlotSuccess {
                 .unwrap_or_default(),
             closed: value.closed,
             cancelled: value.cancelled,
-            element_schema: Some(value.element_schema.into()),
+            element_schema: value.element_schema.map(Into::into),
+            queued: value.queued,
             content_type: value.content_type.into(),
             up_to_date: value.up_to_date,
             head_offset: value
@@ -182,6 +190,7 @@ impl From<proto::AppendToStreamSlotRequest> for worker::AppendToStreamSlotReques
     fn from(request: proto::AppendToStreamSlotRequest) -> Self {
         Self {
             session: request.session,
+            route_scope: request.route_scope,
             slot: request.slot,
             payload: request.payload.map(|payload| match payload {
                 proto::append_to_stream_slot_request::Payload::Values(values) => {
@@ -246,6 +255,7 @@ impl From<proto::ExportStreamControl> for worker::ExportStreamControlRequest {
     fn from(request: proto::ExportStreamControl) -> Self {
         Self {
             session: request.session,
+            route_scope: request.route_scope,
             slot: request.slot,
             expected_method: request.expected_method,
         }
@@ -295,6 +305,9 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         request: golem::workerexecutor::v1::CreateStreamSessionRequest,
     ) -> Result<golem::workerexecutor::v1::CreateStreamSessionSuccess, WorkerExecutorError> {
         let public_session_id = request.public_session_id;
+        let route_scope = request.route_scope;
+        golem_common::model::durable_stream::validate_durable_stream_route_scope(&route_scope)
+            .map_err(WorkerExecutorError::invalid_request)?;
         golem_common::model::invocation_session_public::validate_durable_stream_session_id(
             &public_session_id,
         )
@@ -312,64 +325,55 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             .map_err(WorkerExecutorError::invalid_request)?;
         auth.authorize_system_only("create authorized Durable Streams session")
             .map_err(|error| WorkerExecutorError::invalid_request(error.to_string()))?;
-        let id = extract_owned_agent_id(&request, |r| &r.agent_id, |r| &r.environment_id)?;
+        let resolved = self.resolve_request_target(&request).await?;
+        let id = resolved.owned_agent_id.clone();
         self.ensure_worker_belongs_to_this_executor(&id)?;
-        let (worker, _response_lease) =
-            match self.get_or_create_pending_for_lookup(&request).await? {
-                Some(worker) => worker,
-                None => {
-                    self.get_or_create_pending_with_freshness(
-                        &request,
-                        InvocationFreshnessDisposition::MayExist,
-                    )
-                    .await?
-                }
-            };
+        let (worker, _response_lease) = match self
+            .get_or_create_pending_for_lookup(&request, &resolved, None)
+            .await?
+        {
+            Some(worker) => worker,
+            None => {
+                self.get_or_create_pending_with_freshness(
+                    &request,
+                    &resolved,
+                    InvocationFreshnessDisposition::MayExist,
+                    None,
+                )
+                .await?
+            }
+        };
+        let operation = request
+            .method_name
+            .as_deref()
+            .ok_or_else(|| WorkerExecutorError::invalid_request("method_name not found"))?;
         let admission = worker
-            .begin_stream_session_creation(public_session_id, expiry_policy, creation_intent)
+            .begin_stream_session_creation(
+                public_session_id,
+                route_scope,
+                operation,
+                expiry_policy,
+                creation_intent,
+            )
             .await?;
-        let key = admission.invocation_key().clone();
-        request.idempotency_key = Some(key.clone().into());
-        let revision = worker.stream_session_revision(&key).await?;
-        let component = worker
-            .component_service()
-            .get_metadata(worker.component_id(), Some(revision))
-            .await?;
+        let key = *admission.invocation_key();
+        request.idempotency_key =
+            Some(golem_common::model::IdempotencyKey::from_uuid(key.0).into());
         let method_name = request
             .method_name
             .clone()
             .ok_or_else(|| WorkerExecutorError::invalid_request("method_name not found"))?;
-        let proto_input = request
-            .input
-            .clone()
-            .ok_or_else(|| WorkerExecutorError::invalid_request("input not found"))?;
-        let input_len = proto_input.encoded_len();
-        let input =
-            decode_invocation_input(proto_input).map_err(WorkerExecutorError::invalid_request)?;
-        let parsed = worker
-            .get_initial_worker_metadata()
-            .parse_agent_id(&component.metadata)
-            .map_err(WorkerExecutorError::invalid_request)?;
-        if !crate::worker::invocation::validate_agent_method_invocation(
-            &component.metadata,
-            Some(&parsed),
-            &method_name,
-            &input,
-        )? {
-            return Err(WorkerExecutorError::invalid_request(
-                "Durable Streams requires a streaming method",
-            ));
-        }
         request.attempt_id = Some(uuid::Uuid::new_v4().into());
         request.expected_callee_fingerprint =
             Some(worker.get_initial_worker_metadata().fingerprint.0.into());
         let invocation = AgentInvocation::AgentMethod {
-            idempotency_key: key.clone(),
+            idempotency_key: key,
             method_name,
-            input,
+            allow_streams: true,
+            input: super::invocation_session::capture_method_input(&request)?,
             invocation_context: from_proto_invocation_context(&request.context)
                 .limit_depth(worker.config().limits.max_invocation_context_stack_depth),
-            principal: request.principal(),
+            caller: request.caller()?,
             scope_card: request
                 .scope_card
                 .clone()
@@ -377,15 +381,8 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                 .transpose()
                 .map_err(WorkerExecutorError::permission_denied)?,
         };
-        let (committed, _receipt) = tokio::sync::oneshot::channel();
-        let domain_request = build_durable_streaming_request(
+        let acceptance = super::capture_session_acceptance(
             &request,
-            &component.metadata,
-            revision,
-            worker.get_initial_worker_metadata().fingerprint,
-            invocation,
-            input_len,
-            committed,
             worker
                 .config()
                 .limits
@@ -393,7 +390,12 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                 .get(),
         )?;
         let result = worker
-            .create_stream_session(domain_request, admission)
+            .create_stream_session(
+                invocation,
+                acceptance,
+                golem_common::model::durable_stream::AttemptId(request.attempt_id.unwrap().into()),
+                admission,
+            )
             .await?;
         Ok(result.into())
     }
@@ -418,7 +420,7 @@ mod tests {
             fork_offset: first.0.to_vec(),
             sub_offset: 2,
             oplog_index: 23,
-            invocation_key: Some(golem_common::model::IdempotencyKey::new("fork".into()).into()),
+            invocation_key: Some(uuid::Uuid::from_u128(906).into()),
         };
         let result = proto::ReadStreamSlotSuccess::from(worker::ReadStreamSlotResult {
             items: vec![
@@ -435,7 +437,8 @@ mod tests {
             head_offset: Some(head),
             closed: true,
             cancelled: false,
-            element_schema: schema,
+            queued: false,
+            element_schema: Some(schema),
             content_type: "application/octet-stream",
             up_to_date: false,
             stream_identity: "identity".into(),
@@ -443,7 +446,7 @@ mod tests {
             tombstoned: false,
             writable: true,
             fork: Some(fork.clone()),
-            invocation_key: golem_common::model::IdempotencyKey::new("invocation".into()),
+            invocation_key: uuid::Uuid::from_u128(905).into(),
             expiry_policy: StreamSessionExpiryPolicy::Sliding { ttl_seconds: 30 },
             expiry_deadline_millis: Some(40_000),
         });
@@ -479,6 +482,7 @@ mod tests {
         let offset = StreamOffset::new(OplogIndex::from_u64(257), 3);
         let request = proto::ReadStreamSlotRequest {
             session: "session-1".into(),
+            route_scope: "[\"environment\",\"1\",\"route\"]".into(),
             slot: "input".into(),
             expected_method: "run".into(),
             from_offset: offset.0.to_vec(),
@@ -491,6 +495,7 @@ mod tests {
         let domain = worker::ReadStreamSlotRequest::try_from(request.clone()).unwrap();
         assert_eq!(domain.from_offset, Some(offset));
         assert_eq!(domain.session, "session-1");
+        assert_eq!(domain.route_scope, request.route_scope);
         assert_eq!(domain.slot, "input");
         assert_eq!(domain.expected_method, "run");
         assert_eq!(
@@ -522,6 +527,7 @@ mod tests {
         use proto::append_to_stream_slot_request::Payload;
         let request = proto::AppendToStreamSlotRequest {
             session: "session-2".into(),
+            route_scope: "[\"environment\",\"1\",\"route\"]".into(),
             slot: "bytes".into(),
             expected_method: "write".into(),
             close: true,
@@ -532,6 +538,7 @@ mod tests {
         assert!(plain.producer.is_none());
         assert!(plain.close);
         assert_eq!(plain.session, "session-2");
+        assert_eq!(plain.route_scope, request.route_scope);
         assert_eq!(plain.slot, "bytes");
         assert_eq!(plain.expected_method, "write");
         let empty = worker::AppendToStreamSlotRequest::from(proto::AppendToStreamSlotRequest {

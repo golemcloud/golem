@@ -16,10 +16,7 @@ use golem_common::SafeDisplay;
 use golem_common::config::LoadOrDump;
 use golem_common::tracing::init_tracing_with_default_env_filter;
 use golem_worker_service::WorkerService;
-use golem_worker_service::bootstrap::Services;
 use golem_worker_service::config::{WorkerServiceConfig, make_worker_service_config_loader};
-use opentelemetry::global;
-use opentelemetry_sdk::metrics::MeterProviderBuilder;
 use opentelemetry_sdk::trace::SdkTracer;
 use prometheus::Registry;
 use tracing::info;
@@ -51,17 +48,6 @@ fn main() -> anyhow::Result<()> {
 
     let prometheus_registry = golem_worker_service::metrics::register_all();
 
-    let exporter = opentelemetry_prometheus_text_exporter::ExporterBuilder::default()
-        .without_counter_suffixes()
-        .without_units()
-        .build();
-
-    global::set_meter_provider(
-        MeterProviderBuilder::default()
-            .with_reader(exporter)
-            .build(),
-    );
-
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
@@ -69,10 +55,7 @@ fn main() -> anyhow::Result<()> {
 }
 
 pub async fn dump_openapi_yaml() -> anyhow::Result<()> {
-    let config = WorkerServiceConfig::default();
-    let services = Services::new(&config).await?;
-    let open_api_service = golem_worker_service::api::make_open_api_service(&services);
-    println!("{}", open_api_service.spec_yaml());
+    println!("{}", golem_worker_service::openapi_yaml().await?);
     Ok(())
 }
 

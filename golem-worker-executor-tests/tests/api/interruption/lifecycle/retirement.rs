@@ -1,9 +1,9 @@
 use super::*;
 use anyhow::Context as _;
+use golem_common::model::InterruptKind;
 use golem_common::model::Timestamp;
 use golem_common::model::agent::AgentMode;
 use golem_common::model::oplog::{AgentError, OplogEntry};
-use golem_service_base::error::worker_executor::InterruptKind;
 use golem_worker_executor::services::{HasOplog, HasOplogService, UsesAllDeps};
 use pretty_assertions::assert_eq;
 use test_r::test;
@@ -86,22 +86,25 @@ async fn stop_order(
         .store()
         .await?;
     let name = if durable {
-        agent_id!("Networking", format!("stop-order-{first:?}"))
+        agent_key!("Networking", format!("stop-order-{first:?}"))
     } else {
-        agent_id!("EphemeralNetworking", format!("stop-order-{first:?}"))
+        agent_key!("EphemeralNetworking", format!("stop-order-{first:?}"))
     };
     let key = IdempotencyKey::fresh();
     let id = if durable {
-        executor.start_agent(&component.id, name.clone()).await?
+        executor
+            .start_agent(&component.id, name.clone())
+            .await?
+            .agent_id
     } else {
-        AgentId::from_agent_id(
-            component.id,
-            &name
-                .clone()
-                .with_ephemeral_invocation_phantom(&key)
-                .unwrap(),
+        invocation_agent_id(
+            &executor,
+            component.environment_id,
+            &name,
+            false,
+            &key,
+            "tcp_collect_p3",
         )
-        .unwrap()
     };
     let owned = OwnedAgentId::new(context.default_environment_id, &id);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -131,7 +134,7 @@ async fn stop_order(
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             executor.commit_oplog(&id).await?;
-            let entries = executor.get_oplog(&id, OplogIndex::INITIAL).await?;
+            let entries = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
             if let Some(start) = entries.iter().find_map(|entry| match &entry.entry {
                 PublicOplogEntry::Start(start)
                     if start.function_name == "sockets::types::tcp-socket::receive-chunk" =>
@@ -151,6 +154,9 @@ async fn stop_order(
         }
     })
     .await??;
+    let stored_key = executor
+        .external_invocation_key(&id, &key, "tcp_collect_p3")
+        .await?;
     let mode = if durable {
         AgentMode::Durable
     } else {
@@ -174,8 +180,8 @@ async fn stop_order(
     let delete = || {
         tokio::spawn({
             let executor = executor.clone();
-            let id = id.clone();
-            async move { executor.delete_worker(&id).await }
+            let owned = owned.clone();
+            async move { executor.delete_worker(&owned).await }
         })
     };
     if first == FirstStop::Deletion {
@@ -302,7 +308,7 @@ async fn stop_order(
     assert!(
         !entries
             .values()
-            .any(|entry| matches!(entry, OplogEntry::Jump { .. }))
+            .any(|entry| matches!(entry, OplogEntry::Revert { .. }))
     );
     if let Some(deleting) = deleting {
         before_remove.take().unwrap().1.send(()).unwrap();
@@ -332,7 +338,7 @@ async fn stop_order(
     );
     shutdown.cancel();
 
-    assert_eq!(entries.values().filter(|e| matches!(e, OplogEntry::AgentInvocationStarted { idempotency_key, .. } if idempotency_key == &key)).count(), 1);
+    assert_eq!(entries.values().filter(|e| matches!(e, OplogEntry::AgentInvocationStarted { invocation_id: idempotency_key, .. } if idempotency_key == &stored_key)).count(), 1);
     assert_eq!(
         entries
             .values()

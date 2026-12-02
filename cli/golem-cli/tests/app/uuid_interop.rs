@@ -12,6 +12,12 @@
 //! option, in a list and in a record field, reads back the constructor key,
 //! and increments a counter. The counter proves that every bridge computes the
 //! same agent ID for a UUID constructor parameter.
+//!
+//! `RustUuidTarget` also reads a `label` config that the manifest sets. The
+//! Rust, TypeScript and MoonBit guest callers override it with a keyed
+//! `create`, create an agent without a key, trigger `touch` on it through
+//! `get_by_id` and then await it, and the Rust caller checks that every
+//! `create` without a key makes a new agent.
 
 use super::agents::{assert_generated_driver, run_generated_driver};
 use super::{TestContext, cmd, flag};
@@ -75,6 +81,11 @@ fn manifest() -> String {
                 - {APP}:go/GoUuidTarget
                 - {APP}:scala/ScalaUuidTarget
                 - {APP}:moonbit/MoonbitUuidTarget
+                - {APP}:rust-target/RustUuidTarget
+        agents:
+          RustUuidTarget:
+            config:
+              label: manifest
     "#, version = versions::sdk::MANIFEST}
 }
 
@@ -82,7 +93,13 @@ fn write_rust_target(ctx: &TestContext) {
     fs::write_str(
         ctx.cwd_path_join("rust-target/src/lib.rs"),
         indoc! {r#"
-            use golem_rust::{agent_definition, agent_implementation, FromSchema, FromWire, IntoSchema, IntoWire, Uuid, WireSchema};
+            use golem_rust::agentic::Config;
+            use golem_rust::{agent_definition, agent_implementation, ConfigSchema, FromSchema, FromWire, IntoSchema, IntoWire, Uuid, WireSchema};
+
+            #[derive(ConfigSchema)]
+            pub struct TargetConfig {
+                pub label: String,
+            }
 
             #[derive(Clone, Debug, PartialEq, IntoSchema, FromSchema, IntoWire, FromWire, WireSchema)]
             pub struct UuidHolder {
@@ -93,22 +110,24 @@ fn write_rust_target(ctx: &TestContext) {
 
             #[agent_definition]
             pub trait RustUuidTarget {
-                fn new(key: Uuid) -> Self;
+                fn new(key: Uuid, #[agent_config] config: Config<TargetConfig>) -> Self;
                 fn echo(&self, value: Uuid) -> Uuid;
                 fn nested(&self, value: UuidHolder) -> UuidHolder;
                 fn identity(&self) -> Uuid;
                 fn touch(&mut self) -> u32;
+                fn label(&self) -> String;
             }
 
             struct RustUuidTargetImpl {
                 key: Uuid,
                 touches: u32,
+                config: Config<TargetConfig>,
             }
 
             #[agent_implementation]
             impl RustUuidTarget for RustUuidTargetImpl {
-                fn new(key: Uuid) -> Self {
-                    Self { key, touches: 0 }
+                fn new(key: Uuid, #[agent_config] config: Config<TargetConfig>) -> Self {
+                    Self { key, touches: 0, config }
                 }
                 fn echo(&self, value: Uuid) -> Uuid {
                     value
@@ -122,6 +141,9 @@ fn write_rust_target(ctx: &TestContext) {
                 fn touch(&mut self) -> u32 {
                     self.touches += 1;
                     self.touches
+                }
+                fn label(&self) -> String {
+                    self.config.get().expect("target config").label
                 }
             }
         "#},
@@ -141,7 +163,7 @@ fn write_rust_caller(ctx: &TestContext) {
                     let key = $key;
                     let nil = Uuid::nil();
                     let max = Uuid::from_u128(u128::MAX);
-                    let target = $agent::get(key).unwrap();
+                    let target = $agent::upsert(key).unwrap();
                     for value in [key, nil, max] {
                         assert_eq!(target.echo(value).await.unwrap(), value);
                     }
@@ -164,6 +186,7 @@ fn write_rust_caller(ctx: &TestContext) {
             pub trait RustUuidCaller {
                 fn new(name: String) -> Self;
                 async fn run(&self, target: String, key: String) -> String;
+                async fn probe(&self, key: String) -> String;
             }
 
             struct RustUuidCallerImpl;
@@ -183,6 +206,22 @@ fn write_rust_caller(ctx: &TestContext) {
                         other => panic!("unknown target {other}"),
                     }
                 }
+                async fn probe(&self, key: String) -> String {
+                    use rust_uuid_target_guest_client::RustUuidTarget;
+                    let key = Uuid::parse_str(&key).unwrap();
+                    assert_eq!(RustUuidTarget::upsert(key).unwrap().label().await.unwrap(), "manifest");
+                    let configured = RustUuidTarget::create(
+                        Uuid::from_u128(11),
+                        golem_rust::CreateOptions { keyed: true, config: Some("rust".to_string()), ..Default::default() },
+                    ).await.unwrap();
+                    assert_eq!(configured.label().await.unwrap(), "rust");
+                    let unkeyed = RustUuidTarget::create(key, Default::default()).await.unwrap();
+                    let unkeyed_id = unkeyed.agent_id().await.unwrap();
+                    RustUuidTarget::get_by_id(&unkeyed_id).unwrap().trigger_touch().await.unwrap();
+                    assert_eq!(RustUuidTarget::get_by_id(&unkeyed_id).unwrap().touch().await.unwrap(), 2);
+                    assert_eq!(RustUuidTarget::create(key, Default::default()).await.unwrap().touch().await.unwrap(), 1);
+                    "probed".to_string()
+                }
             }
         "#},
     )
@@ -199,6 +238,7 @@ fn write_rust_caller(ctx: &TestContext) {
                 go-uuid-target-guest-client = { path = "../golem-temp/bridge-sdk/rust/internal/go-uuid-target-guest-client" }
                 scala-uuid-target-guest-client = { path = "../golem-temp/bridge-sdk/rust/internal/scala-uuid-target-guest-client" }
                 moonbit-uuid-target-guest-client = { path = "../golem-temp/bridge-sdk/rust/internal/moonbit-uuid-target-guest-client" }
+                rust-uuid-target-guest-client = { path = "../golem-temp/bridge-sdk/rust/internal/rust-uuid-target-guest-client" }
             "#}
             .trim_end(),
         ),
@@ -269,7 +309,7 @@ fn write_ts(ctx: &TestContext) {
                   const id = Uuid.parse(key);
                   const nil = Uuid.parse('00000000-0000-0000-0000-000000000000');
                   const max = Uuid.parse('ffffffff-ffff-ffff-ffff-ffffffffffff');
-                  const target = RustUuidTarget.get(id);
+                  const target = RustUuidTarget.upsert(id);
                   for (const value of [id, nil, max]) {
                     check(text(await target.echo(value)) === text(value), `echo ${text(value)}`);
                   }
@@ -280,6 +320,14 @@ fn write_ts(ctx: &TestContext) {
                     check(back.all.map(text).join() === [id, nil, max].map(text).join(), 'nested all');
                   }
                   check(text(await target.identity()) === key, 'identity');
+                  const configured = await RustUuidTarget.create(
+                    Uuid.parse('00000000-0000-0000-0000-00000000000c'),
+                    { keyed: true, config: { label: 'ts' } },
+                  );
+                  check(await configured.label() === 'ts', 'config override');
+                  const unkeyedId = await (await RustUuidTarget.create(id)).agentId();
+                  await RustUuidTarget.getById(unkeyedId).touch.trigger();
+                  check(await RustUuidTarget.getById(unkeyedId).touch() === 2, 'trigger by agent ID');
                   return `ok:${await target.touch()}`;
                 },
               },
@@ -385,7 +433,7 @@ fn write_go(ctx: &TestContext) {
             		key := golem.Must(values.ParseUUID(in.Key))
             		var nilUUID values.UUID
             		maxUUID := golem.Must(values.ParseUUID("ffffffff-ffff-ffff-ffff-ffffffffffff"))
-            		remote := golem.Must(rust.GetRustUUIDTarget(rust.RustUUIDTargetID{{Key: key}}))
+            		remote := golem.Must(rust.UpsertRustUUIDTarget(rust.RustUUIDTargetID{{Key: key}}))
             		for _, value := range []values.UUID{{key, nilUUID, maxUUID}} {{
             			echoed := golem.Must(remote.Echo(value))
             			check(echoed == value, "echo %s returned %s", value, echoed)
@@ -478,7 +526,7 @@ fn write_scala(ctx: &TestContext) {
                 val id = UUID.fromString(key)
                 val nil = new UUID(0L, 0L)
                 val max = new UUID(-1L, -1L)
-                val target = RustUuidTargetClient.get(id)
+                val target = RustUuidTargetClient.upsert(id)
                 for {
                   echoed <- Future.sequence(List(id, nil, max).map(v => target.echo(v)))
                   withSome <- target.nested(RustHolder(id, Some(max), List(id, nil, max)))
@@ -531,7 +579,7 @@ fn write_scala_caller(ctx: &TestContext) {
                 val id = UUID.fromString(key)
                 val nil = new UUID(0L, 0L)
                 val max = new UUID(-1L, -1L)
-                val target = ScalaUuidTargetClient.get(id)
+                val target = ScalaUuidTargetClient.upsert(id)
                 for {
                   echoed <- Future.sequence(List(id, nil, max).map(v => target.echo(v)))
                   withSome <- target.nested(UuidHolder(id, Some(max), List(id, nil, max)))
@@ -628,6 +676,18 @@ fn write_moonbit(ctx: &TestContext) {
               let id = @schema.Uuid::parse(key) catch { _ => abort("invalid key") }
               let nil = @schema.Uuid::from_bits(0, 0)
               let max = @schema.Uuid::from_bits(0xFFFFFFFFFFFFFFFFUL, 0xFFFFFFFFFFFFFFFFUL)
+              let configured = @rust.RustUuidTargetClient::create(@schema.Uuid::from_bits(0, 13), keyed=true, config_label="moonbit")
+              defer configured.drop()
+              assert_eq(configured.label(), "moonbit")
+              let unkeyed = @rust.RustUuidTargetClient::create(id)
+              defer unkeyed.drop()
+              let pinned = @rust.RustUuidTargetClient::get_by_id(unkeyed.agent_id()) catch {
+                _ => abort("get_by_id")
+              }
+              defer pinned.drop()
+              let touched = pinned.trigger_touch()
+              defer touched.drop()
+              assert_eq(pinned.touch(), 2)
               @rust.RustUuidTargetClient::scoped(id, async fn(remote) {
                 for value in [id, nil, max] {
                   assert_eq(remote.echo(value), value)
@@ -745,7 +805,7 @@ async fn run_external_drivers(ctx: &TestContext, first_touch: u32) {
                 let key = Uuid::parse_str("{KEY}")?;
                 let nil = Uuid::nil();
                 let max = Uuid::from_u128(u128::MAX);
-                let target = RustUuidTarget::get(key).await?;
+                let target = RustUuidTarget::upsert(key)?;
                 for value in [key, nil, max] {{
                     assert_eq!(target.echo(value).await?, value);
                 }}
@@ -792,7 +852,7 @@ async fn run_external_drivers(ctx: &TestContext, first_touch: u32) {
             const key = Uuid.parse('{KEY}')
             const nil = Uuid.parse('00000000-0000-0000-0000-000000000000')
             const max = Uuid.parse('ffffffff-ffff-ffff-ffff-ffffffffffff')
-            const target = await RustUuidTarget.get(key)
+            const target = RustUuidTarget.upsert(key)
             for (const value of [key, nil, max]) assert.equal(text(await target.echo(value)), text(value))
             for (const maybe of [max, undefined]) {{
               const holder = await target.nested({{ primary: key, maybe, all: [key, nil, max] }})
@@ -844,7 +904,7 @@ async fn run_external_drivers(ctx: &TestContext, first_touch: u32) {
                 val key = UUID.fromString("{KEY}")
                 val nil = new UUID(0L, 0L)
                 val max = new UUID(-1L, -1L)
-                val target = Await.result(RustUuidTargetClient.get(key), timeout)
+                val target = RustUuidTargetClient.upsert(key)
                 for (value <- List(key, nil, max)) assert(Await.result(target.echo(value), timeout) == value)
                 for (maybe <- List(Some(max), None)) {{
                   val holder = UuidHolder(key, maybe, List(key, nil, max))
@@ -932,7 +992,7 @@ async fn run_external_drivers(ctx: &TestContext, first_touch: u32) {
             	key := must(values.ParseUUID("{KEY}"))
             	var nilUUID values.UUID
             	maxUUID := must(values.ParseUUID("ffffffff-ffff-ffff-ffff-ffffffffffff"))
-            	target := must(client.GetRustUUIDTarget(client.RustUUIDTargetID{{Key: key}}))
+            	target := must(client.UpsertRustUUIDTarget(client.RustUUIDTargetID{{Key: key}}))
             	for _, value := range []values.UUID{{key, nilUUID, maxUUID}} {{
             		if echoed := must(target.Echo(ctx, value)); echoed != value {{
             			log.Fatalf("echo %s returned %s", value, echoed)
@@ -1003,7 +1063,7 @@ async fn run_external_drivers(ctx: &TestContext, first_touch: u32) {
               let key = @runtime.Uuid::parse("{KEY}")
               let nil = @runtime.Uuid::from_bits(0, 0)
               let max = @runtime.Uuid::from_bits(0xFFFFFFFFFFFFFFFFUL, 0xFFFFFFFFFFFFFFFFUL)
-              let target = @client.RustUuidTarget::get(key)
+              let target = @client.RustUuidTarget::upsert(key)
               for value in [key, nil, max] {{
                 assert_eq(target.echo(value), value)
               }}
@@ -1063,6 +1123,17 @@ async fn uuid_values_cross_every_bridge() {
             "Rust guest caller of the {target} target: {stdout}"
         );
     }
+
+    let stdout = invoke(
+        &ctx,
+        "RustUuidCaller(\"hub\")",
+        &["probe", &format!("\"{KEY}\"")],
+    )
+    .await;
+    assert!(
+        stdout.contains("probed"),
+        "Rust guest caller config, trigger and create calls: {stdout}"
+    );
 
     let stdout = invoke(
         &ctx,

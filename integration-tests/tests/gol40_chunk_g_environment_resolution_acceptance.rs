@@ -16,7 +16,7 @@ use crate::Tracing;
 use golem_client::api::RegistryServiceClient;
 use golem_client::model::{AgentSecretCreation, DeploymentCreation};
 use golem_common::model::agent::{AgentConfigEntryDto, AgentMetadataDto};
-use golem_common::model::agent::{AgentTypeName, ParsedAgentId};
+use golem_common::model::agent::{AgentTypeName, ParsedAgentKey};
 use golem_common::model::agent_secret::{AgentSecretPath, CanonicalAgentSecretPath};
 use golem_common::model::component::ComponentDto;
 use golem_common::model::deployment::{DeploymentPlan, DeploymentVersion};
@@ -40,7 +40,7 @@ use golem_common::model::tool::{
 };
 use golem_common::model::tool_release::{ToolReleaseByCoordinates, ToolReleaseReference};
 use golem_common::schema::{ExternalSchemaValue, SchemaGraph, SchemaType, SchemaValue};
-use golem_common::{agent_id, data_value};
+use golem_common::{agent_key, data_value};
 use golem_test_framework::config::dsl_impl::TestUserContext;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::{TestDsl, TestDslExtended};
@@ -65,8 +65,8 @@ struct ChunkGEnvironmentFixture {
 struct ChunkGConsumer {
     environment: Environment,
     component: ComponentDto,
-    parsed_agent_id: ParsedAgentId,
-    agent_id: golem_common::model::AgentId,
+    parsed_agent_id: ParsedAgentKey,
+    agent_id: golem_common::model::agent::OwnedAgentId,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -191,7 +191,7 @@ async fn identity(
 ) -> anyhow::Result<AgentMetadataDto> {
     let metadata = user.get_worker_metadata(&consumer.agent_id).await?;
     assert_eq!(metadata.environment_id, consumer.environment.id);
-    assert_eq!(metadata.agent_id, consumer.agent_id);
+    assert_eq!(metadata.agent_id, consumer.agent_id.agent_id);
     Ok(metadata)
 }
 
@@ -337,6 +337,7 @@ async fn prepare_consumer(
         .create_agent_secret(
             &environment.id.0,
             &AgentSecretCreation {
+                destinations: Vec::new(),
                 path: AgentSecretPath(vec!["secret".to_string()]),
                 secret_type: SchemaGraph::anonymous(SchemaType::string()),
                 secret_value: Some(
@@ -378,7 +379,7 @@ async fn prepare_consumer(
             ),
         )
         .await?;
-    let parsed_agent_id = agent_id!(CALLER, &format!("gol40-chunk-g-{label}"));
+    let parsed_agent_id = agent_key!(CALLER, &format!("gol40-chunk-g-{label}"));
     let agent_id = user
         .start_agent_with(
             &component.id,
@@ -501,12 +502,13 @@ fn remote_hash_input(release: &EnvironmentToolGrantWithDetails) -> DiffRemoteToo
         owner_account_email: release.release_owner.email.clone(),
         metadata_version: release.release.metadata_version.clone(),
         metadata_digest: release.release.metadata_digest,
-        provision: ToolProvisionConfig {
+        provision: (&ToolProvisionConfig {
             config: NormalizedJsonValue::new(json!({"marker": "publisher"})),
             env: BTreeMap::from([("OWNER_MARKER".to_string(), "publisher".to_string())]),
             plugins: Vec::new(),
             files: Vec::new(),
-        },
+        })
+            .into(),
         component_bindings: BTreeMap::new(),
         bindings: BTreeMap::from([(
             AgentTypeName(CALLER.to_string()),

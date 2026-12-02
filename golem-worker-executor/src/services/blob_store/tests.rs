@@ -12,6 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use uuid::Uuid;
+
+use golem_common::model::InvocationId;
+
 use crate::durable_host::blobstore::{
     BlobProviderOperation, await_blob_provider, classify_blob_store_error,
 };
@@ -25,7 +29,7 @@ use crate::worker::entity_invocation::{RetainedEntityStore, await_component_enti
 use crate::worker::entity_slot::{EntitySlot, EntitySlotRegistration};
 use anyhow::Error;
 use async_trait::async_trait;
-use golem_common::model::agent::Principal;
+use golem_common::model::InterruptKind;
 use golem_common::model::component::ComponentId;
 use golem_common::model::entity::{
     EntityActivation, EntityActivationPolicy, EntityInvocationId, EntityInvocationScope,
@@ -33,9 +37,9 @@ use golem_common::model::entity::{
 };
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::tool::{SecretKeyScope, ToolFilesystemAccess};
-use golem_common::model::{AgentId, IdempotencyKey, OplogIndex, OwnedAgentId};
+use golem_common::model::{AgentId, OplogIndex, OwnedAgentId};
 use golem_service_base::db::sqlite::SqlitePool;
-use golem_service_base::error::worker_executor::{InterruptKind, WorkerExecutorError};
+use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::storage::blob::fs::FileSystemBlobStorage;
 use golem_service_base::storage::blob::memory::InMemoryBlobStorage;
 use golem_service_base::storage::blob::sqlite::SqliteBlobStorage;
@@ -151,6 +155,7 @@ impl Drop for BackendMutationObservation<'_> {
 }
 
 #[async_trait]
+#[golem_async_trait::region_simple]
 impl BlobStorageBackend for FailingPutBlobStorage {
     async fn get_raw_at(
         &self,
@@ -331,37 +336,42 @@ impl BlobStorageBackend for FailingPutBlobStorage {
 /// is not an error of the input of the guest and not one that a retry can pass. The guest
 /// gets a permanent `PermissionDenied` that names the refusal.
 #[cfg(unix)]
-#[test]
-async fn blob_store_error_makes_a_refusal_of_the_storage_a_permanent_permission_error() {
-    use std::os::unix::fs::PermissionsExt;
-    let tempdir = TempDir::new().unwrap();
-    let storage = FileSystemBlobStorage::new(tempdir.path()).await.unwrap();
-    let namespace = BlobStorageNamespace::CustomStorage {
-        environment_id: EnvironmentId::new(),
-    };
-    let path = Path::new("container/object");
-    storage
-        .put_raw("test", "put-raw", namespace.clone(), path, &[1])
-        .await
-        .unwrap();
-    let set_mode = |mode| {
-        std::fs::set_permissions(tempdir.path(), std::fs::Permissions::from_mode(mode)).unwrap()
-    };
+mod unix {
+    use super::*;
+    use test_r::test;
 
-    set_mode(0o000);
-    let read = storage.get_raw("test", "get-raw", namespace, path).await;
-    set_mode(0o755);
-    let error = blob_store_error(read.unwrap_err());
+    #[test]
+    async fn blob_store_error_makes_a_refusal_of_the_storage_a_permanent_permission_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let tempdir = TempDir::new().unwrap();
+        let storage = FileSystemBlobStorage::new(tempdir.path()).await.unwrap();
+        let namespace = BlobStorageNamespace::CustomStorage {
+            environment_id: EnvironmentId::new(),
+        };
+        let path = Path::new("container/object");
+        storage
+            .put_raw("test", "put-raw", namespace.clone(), path, &[1])
+            .await
+            .unwrap();
+        let set_mode = |mode| {
+            std::fs::set_permissions(tempdir.path(), std::fs::Permissions::from_mode(mode)).unwrap()
+        };
 
-    assert_eq!(
-        (
-            matches!(&error, BlobStoreError::PermissionDenied(message)
+        set_mode(0o000);
+        let read = storage.get_raw("test", "get-raw", namespace, path).await;
+        set_mode(0o755);
+        let error = blob_store_error(read.unwrap_err());
+
+        assert_eq!(
+            (
+                matches!(&error, BlobStoreError::PermissionDenied(message)
                     if message.starts_with("the blob storage refused the request (access denied)")),
-            classify_blob_store_error(&error)
-        ),
-        (true, HostFailureKind::Permanent),
-        "{error}"
-    );
+                classify_blob_store_error(&error)
+            ),
+            (true, HostFailureKind::Permanent),
+            "{error}"
+        );
+    }
 }
 
 /// `BlobFailure::of` has one downcast for `BlobNameError`, so each rule of a name is
@@ -2004,13 +2014,7 @@ async fn environment_locks_serialize_only_matching_environments() {
 fn registered_blob_entity(
     environment_id: EnvironmentId,
 ) -> (Arc<EntitySlot>, EntitySlotRegistration) {
-    let owner = OwnedAgentId::new(
-        environment_id,
-        &AgentId {
-            component_id: ComponentId::new(),
-            agent_id: "blob-owner".into(),
-        },
-    );
+    let owner = OwnedAgentId::new(environment_id, &AgentId::from_parts(7, 1));
     let activation = Arc::new(
         EntityActivation::new(
             ExecutableTarget::new(ComponentId::new(), 1_u64.try_into().unwrap()),
@@ -2027,9 +2031,7 @@ fn registered_blob_entity(
         )
         .unwrap(),
     );
-    let principal = Principal::Agent(golem_common::model::agent::AgentPrincipal {
-        agent_id: owner.agent_id.clone(),
-    });
+    let caller = crate::test_callers::agent_caller(owner.agent_id);
     let entity = OwnedAgentEntityId {
         owner,
         entity: activation.entity(),
@@ -2039,11 +2041,11 @@ fn registered_blob_entity(
         EntityInvocationId::new(entity, OplogIndex::from_u64(2)).unwrap(),
         OplogIndex::from_u64(1),
         activation,
-        principal,
+        caller.immediate.clone(),
         InvocationExecutionMode::Live,
-        IdempotencyKey::fresh(),
+        InvocationId(Uuid::new_v4()),
         false,
-        IdempotencyKey::fresh(),
+        InvocationId(Uuid::new_v4()),
     )
     .unwrap();
     let registration = slot.register(&scope, Default::default()).unwrap();

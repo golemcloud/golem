@@ -1,4 +1,5 @@
 /** Finite guest-side saga retries against the real runtime. */
+import { stripVTControlCharacters } from "node:util"
 import { Effect } from "effect"
 import { GolemCli } from "../harness/golem-cli.ts"
 import { TestFailure, TestSession, defineCase, expectMatch, liftCliError } from "../harness/case.ts"
@@ -18,11 +19,11 @@ const run: Effect.Effect<void, TestFailure, GolemCli | TestSession> = Effect.gen
   const oplog = yield* liftCliError(cli.oplog(retryRef))
   yield* expectMatch(oplog.stdout, /reserve.comp/, "failed attempt records reserve compensation")
   yield* expectMatch(oplog.stdout, /commit.comp/, "failed attempt records commit compensation")
-  if (/JUMP|BEGIN\s*ATOMIC\s*REGION|END\s*ATOMIC\s*REGION/i.test(oplog.stdout)) {
+  if (/^REVERT$/m.test(stripVTControlCharacters(oplog.stdout))) {
     return yield* Effect.fail(
       new TestFailure({
         testName: session.currentTest,
-        message: "saga retries must append calls without rewinding or atomic regions",
+        message: "saga retries must append calls without reverting history",
         diagnostic: oplog.stdout,
       }),
     )

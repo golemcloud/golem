@@ -50,6 +50,12 @@ sealed trait SchemaError extends Product with Serializable {
   def message: String; override def toString: String = message
 }
 object SchemaError {
+  final case class RoleShapeMismatch(role: String, reason: String) extends SchemaError {
+    def message = s"role '$role' does not have its shape: $reason"
+  }
+  final case class MisplacedRole(role: String) extends SchemaError {
+    def message = s"role '$role' must be on a type, not a field or a case"
+  }
   final case class DuplicateTypeId(id: String) extends SchemaError { def message = s"duplicate type id `$id`"       }
   final case class DanglingRef(id: String)     extends SchemaError { def message = s"dangling type reference `$id`" }
   final case class RecursiveAlias(id: String)  extends SchemaError {
@@ -132,7 +138,28 @@ object WellFormedness {
     checkType(graph, root, errors)
     if (errors.isEmpty) Right(()) else Left(errors.toList)
   }
-  private def checkType(graph: SchemaGraph, t: SchemaType, errors: mutable.ListBuffer[SchemaError]): Unit =
+  private def shapeRoleName(role: Option[Role]): Option[String] = role.collect {
+    case Role.StandardMultimodal => "standard-multimodal"
+    case Role.TaskUpdate         => "task-update"
+  }
+
+  /**
+   * The shape roles belong to a type, never to a field, a case or a union
+   * branch.
+   */
+  private def checkMetadata(metadata: MetadataEnvelope, errors: mutable.ListBuffer[SchemaError]): Unit =
+    shapeRoleName(metadata.role).foreach(role => errors += MisplacedRole(role))
+
+  private def checkTypeRole(graph: SchemaGraph, t: SchemaType, errors: mutable.ListBuffer[SchemaError]): Unit =
+    shapeRoleName(t.metadata.role).foreach { role =>
+      // An unresolvable reference is reported by the reference check itself.
+      RefResolution.resolveRef(graph, t).foreach { _ =>
+        RoleShape.check(graph, t).foreach(reason => errors += RoleShapeMismatch(role, reason))
+      }
+    }
+
+  private def checkType(graph: SchemaGraph, t: SchemaType, errors: mutable.ListBuffer[SchemaError]): Unit = {
+    checkTypeRole(graph, t, errors)
     t.body match {
       case RefType(id) =>
         RefResolution.resolveRef(graph, t).left.foreach {
@@ -140,9 +167,13 @@ object WellFormedness {
           case RefResolutionError.RecursiveRef(x) => errors += RecursiveAlias(x)
         }
       case RecordType(fields) =>
-        dup(fields.map(_.name), DuplicateFieldName, errors); fields.foreach(f => checkType(graph, f.body, errors))
+        dup(fields.map(_.name), DuplicateFieldName, errors);
+        fields.foreach { f =>
+          checkMetadata(f.metadata, errors); checkType(graph, f.body, errors)
+        }
       case VariantType(cases) =>
         if (cases.isEmpty) errors += EmptyVariant; dup(cases.map(_.name), DuplicateVariantCase, errors);
+        cases.foreach(c => checkMetadata(c.metadata, errors))
         cases.flatMap(_.payload).foreach(checkType(graph, _, errors))
       case EnumType(cases)     => if (cases.isEmpty) errors += EmptyEnum; dup(cases, DuplicateEnumCase, errors)
       case FlagsType(names)    => if (names.isEmpty) errors += EmptyFlags; dup(names, DuplicateFlagName, errors)
@@ -174,6 +205,7 @@ object WellFormedness {
       case F32Type(r)    => checkNum(r, F32, errors); case F64Type(r) => checkNum(r, F64, errors)
       case _             => ()
     }
+  }
   private def dup(xs: List[String], mk: String => SchemaError, e: mutable.ListBuffer[SchemaError]): Unit = {
     val s = mutable.Set.empty[String]; xs.foreach(x => if (!s.add(x)) e += mk(x))
   }
@@ -254,7 +286,7 @@ object WellFormedness {
   } catch { case _: Throwable => None }
   private def validateUnion(g: SchemaGraph, bs: List[UnionBranch], e: mutable.ListBuffer[SchemaError]): Unit = {
     if (bs.isEmpty) e += EmptyUnion; dup(bs.map(_.tag), DuplicateUnionTag, e);
-    bs.foreach { b => checkBranch(g, b, e); checkType(g, b.body, e) };
+    bs.foreach { b => checkMetadata(b.metadata, e); checkBranch(g, b, e); checkType(g, b.body, e) };
     for (i <- bs.indices; j <- i + 1 until bs.length)
       classifyDiscriminatorPair(bs(i).discriminator, bs(j).discriminator) match {
         case DiscriminatorPairClassification.Reject(reason) =>

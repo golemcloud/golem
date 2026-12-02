@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use crate::services::oplog::retention::OplogRetention;
 
 impl Debug for PrimaryOplogService {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -69,30 +70,32 @@ impl PrimaryOplogService {
         }
     }
 
-    fn oplog_key(agent_id: &AgentId) -> String {
-        agent_id.to_redis_key()
+    fn oplog_key(owned_agent_id: &OwnedAgentId) -> String {
+        owned_agent_id.storage_key()
     }
 
-    fn staged_oplog_key(agent_id: &AgentId, stage_id: uuid::Uuid) -> String {
-        format!("{}#{stage_id}", Self::oplog_key(agent_id))
+    fn staged_oplog_key(owned_agent_id: &OwnedAgentId, stage_id: uuid::Uuid) -> String {
+        format!("{}#{stage_id}", Self::oplog_key(owned_agent_id))
     }
 
-    pub(super) fn namespace(agent_id: &AgentId, agent_mode: AgentMode) -> IndexedStorageNamespace {
+    pub(super) fn namespace(
+        owned_agent_id: &OwnedAgentId,
+        agent_mode: AgentMode,
+    ) -> IndexedStorageNamespace {
         IndexedStorageNamespace::OpLog {
-            agent_id: agent_id.clone(),
+            owned_agent_id: owned_agent_id.clone(),
             agent_mode,
         }
     }
 
-    fn staged_namespace(agent_id: &AgentId, agent_mode: AgentMode) -> IndexedStorageNamespace {
+    fn staged_namespace(
+        owned_agent_id: &OwnedAgentId,
+        agent_mode: AgentMode,
+    ) -> IndexedStorageNamespace {
         IndexedStorageNamespace::StagedOpLog {
-            agent_id: agent_id.clone(),
+            owned_agent_id: owned_agent_id.clone(),
             agent_mode,
         }
-    }
-
-    pub fn key_prefix(component_id: &ComponentId) -> String {
-        component_id.0.to_string()
     }
 
     async fn append_initial_entry(
@@ -104,9 +107,9 @@ impl PrimaryOplogService {
         entry: &OplogEntry,
         shard_epoch: Option<ShardEpoch>,
     ) {
-        let key = Self::oplog_key(&owned_agent_id.agent_id);
+        let key = Self::oplog_key(owned_agent_id);
         let namespace = IndexedStorageNamespace::OpLog {
-            agent_id: owned_agent_id.agent_id(),
+            owned_agent_id: owned_agent_id.clone(),
             agent_mode,
         };
         let value = Bytes::from(
@@ -150,7 +153,7 @@ impl PrimaryOplogService {
     ) -> Result<Arc<dyn Oplog>, WorkerExecutorError> {
         record_oplog_call("open");
 
-        let key = Self::oplog_key(&owned_agent_id.agent_id);
+        let key = Self::oplog_key(owned_agent_id);
         let max_operations_before_commit = match agent_mode {
             AgentMode::Durable => self.max_operations_before_commit,
             AgentMode::Ephemeral => self.max_operations_before_commit_ephemeral,
@@ -175,7 +178,6 @@ impl PrimaryOplogService {
                     reconcile_last_index,
                     owned_agent_id.clone(),
                     agent_mode,
-                    initial_worker_metadata.created_by,
                     initial_worker_metadata.fingerprint,
                     self.stream_session_index(),
                 ),
@@ -188,55 +190,70 @@ impl PrimaryOplogService {
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
         retry_config: &RetryConfig,
-    ) -> OplogIndex {
-        Self::try_get_last_index_from_storage(
-            indexed_storage,
-            owned_agent_id,
-            agent_mode,
-            retry_config,
-        )
+    ) -> Result<OplogIndex, OplogReadError> {
+        let key = Self::oplog_key(owned_agent_id);
+        retry_primary_read(retry_config, "get_last_index", &key, || {
+            Self::read_last_index(
+                indexed_storage,
+                Self::namespace(owned_agent_id, agent_mode),
+                &key,
+            )
+        })
         .await
-        .unwrap_or_else(|error| panic!("{error}"))
     }
 
-    async fn try_get_last_index_from_storage(
-        indexed_storage: &(dyn IndexedStorage + Send + Sync),
+    async fn read_exists(
+        &self,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
-        retry_config: &RetryConfig,
-    ) -> Result<OplogIndex, String> {
-        let key = Self::oplog_key(&owned_agent_id.agent_id);
-        let agent_id = owned_agent_id.agent_id();
-        Ok(OplogIndex::from_u64(
-            retry_storage_op_result(retry_config, "get_last_index", &key, || {
-                let ns = IndexedStorageNamespace::OpLog {
-                    agent_id: agent_id.clone(),
-                    agent_mode,
-                };
-                let key = key.clone();
-                async move {
-                    indexed_storage
-                        .with_entity("oplog", "get_last_index", "entry")
-                        .last_id(ns, &key)
-                        .await
-                }
-            })
-            .await?
-            .unwrap_or_default(),
-        ))
+        op_name: &'static str,
+        api_name: &'static str,
+    ) -> Result<bool, UnreadableOplog> {
+        let key = Self::oplog_key(owned_agent_id);
+        let indexed_storage = self.indexed_storage.as_ref();
+        let key_ref = key.as_str();
+        retry_primary_read(&self.retry_config, op_name, &key, || {
+            let namespace = Self::namespace(owned_agent_id, agent_mode);
+            async move {
+                indexed_storage
+                    .with("oplog", api_name)
+                    .exists(namespace, key_ref)
+                    .await
+            }
+        })
+        .await
+        .map_err(|error| UnreadableOplog::new(&owned_agent_id.agent_id, error))
     }
 
-    pub fn get_agent_id_from_key(key: &str, component_id: &ComponentId) -> AgentId {
-        let redis_prefix = format!("{}:", component_id.0);
-        if key.starts_with(&redis_prefix) {
-            let agent_name = &key[redis_prefix.len()..];
-            AgentId {
-                agent_id: agent_name.to_string(),
-                component_id: *component_id,
-            }
-        } else {
-            panic!("Failed to get worker id from indexed storage key: {key}")
-        }
+    async fn read_last_index(
+        indexed_storage: &(dyn IndexedStorage + Send + Sync),
+        namespace: IndexedStorageNamespace,
+        key: &str,
+    ) -> Result<OplogIndex, IndexedStorageError> {
+        let last_id = indexed_storage
+            .with_entity("oplog", "get_last_index", "entry")
+            .last_id(namespace, key)
+            .await?;
+        Ok(OplogIndex::from_u64(last_id.unwrap_or_default()))
+    }
+
+    /// The agents of the storage keys that a scan of the environment returned. A key that is no
+    /// storage key of an agent of the environment is skipped.
+    pub fn owned_agent_ids_of_keys(
+        environment_id: &EnvironmentId,
+        keys: Vec<String>,
+    ) -> Vec<OwnedAgentId> {
+        keys.into_iter()
+            .filter_map(|key| match OwnedAgentId::from_storage_key(&key) {
+                Some(owned_agent_id) if owned_agent_id.environment_id == *environment_id => {
+                    Some(owned_agent_id)
+                }
+                _ => {
+                    warn!("Skipping an oplog key that is no agent of {environment_id}: {key}");
+                    None
+                }
+            })
+            .collect()
     }
 
     pub(super) async fn upload_raw_payload(
@@ -319,6 +336,7 @@ impl PrimaryOplogService {
 }
 
 #[async_trait]
+#[golem_async_trait::region_simple]
 impl OplogService for PrimaryOplogService {
     async fn lock_lifecycle(&self, agent_id: &AgentId) -> OplogLifecycleGuard {
         self.oplogs.lock_lifecycle(agent_id).await
@@ -351,8 +369,8 @@ impl OplogService for PrimaryOplogService {
         if agent_mode != AgentMode::Durable {
             return Err("Only durable agents can have staged oplogs".into());
         }
-        let key = Self::staged_oplog_key(&owned_agent_id.agent_id, stage_id);
-        let namespace = Self::staged_namespace(&owned_agent_id.agent_id, agent_mode);
+        let key = Self::staged_oplog_key(owned_agent_id, stage_id);
+        let namespace = Self::staged_namespace(owned_agent_id, agent_mode);
         Ok(Arc::new(PrimaryOplog::new(
             // A stage is hidden and has exactly one writer, so it asserts no epoch and can never
             // be fenced: it is published into the target only once it is fully committed.
@@ -370,7 +388,6 @@ impl OplogService for PrimaryOplogService {
             OplogIndex::NONE,
             owned_agent_id.clone(),
             agent_mode,
-            initial_worker_metadata.created_by,
             initial_worker_metadata.fingerprint,
             None,
             Box::new(|| {}),
@@ -384,13 +401,10 @@ impl OplogService for PrimaryOplogService {
         stage_id: uuid::Uuid,
     ) -> Result<bool, String> {
         record_oplog_call("staged_exists");
-        let key = Self::staged_oplog_key(&owned_agent_id.agent_id, stage_id);
+        let key = Self::staged_oplog_key(owned_agent_id, stage_id);
         self.indexed_storage
             .with("oplog", "staged_exists")
-            .exists(
-                Self::staged_namespace(&owned_agent_id.agent_id, agent_mode),
-                &key,
-            )
+            .exists(Self::staged_namespace(owned_agent_id, agent_mode), &key)
             .await
             .map_err(|error| format!("Failed checking staged oplog {key}: {error}"))
     }
@@ -407,18 +421,18 @@ impl OplogService for PrimaryOplogService {
         if agent_mode != AgentMode::Durable {
             return Err("Only durable agents can publish staged oplogs".into());
         }
-        let stage_key = Self::staged_oplog_key(&owned_agent_id.agent_id, stage_id);
-        let target_key = Self::oplog_key(&owned_agent_id.agent_id);
+        let stage_key = Self::staged_oplog_key(owned_agent_id, stage_id);
+        let target_key = Self::oplog_key(owned_agent_id);
         self.indexed_storage
             .with("oplog", "publish_staged")
             .move_if_absent(
                 IndexedStorageNamespace::StagedOpLog {
-                    agent_id: owned_agent_id.agent_id.clone(),
+                    owned_agent_id: owned_agent_id.clone(),
                     agent_mode,
                 },
                 &stage_key,
                 IndexedStorageNamespace::OpLog {
-                    agent_id: owned_agent_id.agent_id.clone(),
+                    owned_agent_id: owned_agent_id.clone(),
                     agent_mode,
                 },
                 &target_key,
@@ -435,13 +449,10 @@ impl OplogService for PrimaryOplogService {
         stage_id: uuid::Uuid,
     ) -> Result<(), String> {
         record_oplog_call("discard_staged");
-        let key = Self::staged_oplog_key(&owned_agent_id.agent_id, stage_id);
+        let key = Self::staged_oplog_key(owned_agent_id, stage_id);
         self.indexed_storage
             .with("oplog", "discard_staged")
-            .delete(
-                Self::staged_namespace(&owned_agent_id.agent_id, agent_mode),
-                &key,
-            )
+            .delete(Self::staged_namespace(owned_agent_id, agent_mode), &key)
             .await
             .map_err(|error| format!("Failed discarding staged oplog {key}: {error}"))
     }
@@ -460,7 +471,7 @@ impl OplogService for PrimaryOplogService {
         record_oplog_call("create");
         lifecycle.assert_agent(&owned_agent_id.agent_id);
 
-        let key = Self::oplog_key(&owned_agent_id.agent_id);
+        let key = Self::oplog_key(owned_agent_id);
 
         // The record goes in before the existence probe and the first entry. A probe taken before
         // the claim can miss a `Create` that an executor at an older epoch lands in between, and
@@ -472,7 +483,7 @@ impl OplogService for PrimaryOplogService {
                 record_owning_epoch(
                     &*self.indexed_storage,
                     &self.retry_config,
-                    Self::namespace(&owned_agent_id.agent_id, agent_mode),
+                    Self::namespace(owned_agent_id, agent_mode),
                     &owned_agent_id.agent_id,
                     &key,
                     epoch,
@@ -483,21 +494,11 @@ impl OplogService for PrimaryOplogService {
         };
 
         if fence_at_create.is_none() {
-            let already_exists: bool = {
-                let is = self.indexed_storage.clone();
-                let agent_id = owned_agent_id.agent_id();
-                let key = key.clone();
-                retry_storage_op(&self.retry_config, "create_exists", &key, || {
-                    let is = is.clone();
-                    let ns = IndexedStorageNamespace::OpLog {
-                        agent_id: agent_id.clone(),
-                        agent_mode,
-                    };
-                    let key = key.clone();
-                    async move { is.with("oplog", "create").exists(ns, &key).await }
-                })
+            // A failed probe fails the create before the initial entry is written.
+            let already_exists = self
+                .read_exists(owned_agent_id, agent_mode, "create_exists", "create")
                 .await
-            };
+                .map_err(WorkerExecutorError::from)?;
 
             if already_exists {
                 panic!("oplog for worker {owned_agent_id} already exists in indexed storage")
@@ -546,13 +547,13 @@ impl OplogService for PrimaryOplogService {
         // the existence probe performed by `create` is skipped: the initial
         // entry is appended directly without any prior read. The epoch record still goes in
         // first - a fresh agent id does not mean a fresh shard.
-        let key = Self::oplog_key(&owned_agent_id.agent_id);
+        let key = Self::oplog_key(owned_agent_id);
         let fence_at_create = match shard_epoch {
             Some(epoch) => {
                 record_owning_epoch(
                     &*self.indexed_storage,
                     &self.retry_config,
-                    Self::namespace(&owned_agent_id.agent_id, agent_mode),
+                    Self::namespace(owned_agent_id, agent_mode),
                     &owned_agent_id.agent_id,
                     &key,
                     epoch,
@@ -621,28 +622,14 @@ impl OplogService for PrimaryOplogService {
         agent_mode: AgentMode,
     ) -> Result<OplogIndex, UnreadableOplog> {
         record_oplog_call("get_last_index");
-        Ok(Self::get_last_index_from_storage(
-            &*self.indexed_storage,
-            owned_agent_id,
-            agent_mode,
-            &self.retry_config,
-        )
-        .await)
-    }
-
-    async fn try_get_last_index(
-        &self,
-        owned_agent_id: &OwnedAgentId,
-        agent_mode: AgentMode,
-    ) -> Result<OplogIndex, String> {
-        record_oplog_call("get_last_index");
-        Self::try_get_last_index_from_storage(
+        Self::get_last_index_from_storage(
             &*self.indexed_storage,
             owned_agent_id,
             agent_mode,
             &self.retry_config,
         )
         .await
+        .map_err(|error| UnreadableOplog::new(&owned_agent_id.agent_id, error))
     }
 
     async fn assert_owning_epoch(
@@ -652,11 +639,11 @@ impl OplogService for PrimaryOplogService {
         expected_epoch: ShardEpoch,
     ) -> Result<(), OplogError> {
         record_oplog_call("assert_owning_epoch");
-        let key = Self::oplog_key(&owned_agent_id.agent_id);
+        let key = Self::oplog_key(owned_agent_id);
         match record_owning_epoch(
             self.indexed_storage.as_ref(),
             &self.retry_config,
-            Self::namespace(&owned_agent_id.agent_id, agent_mode),
+            Self::namespace(owned_agent_id, agent_mode),
             &owned_agent_id.agent_id,
             &key,
             expected_epoch,
@@ -666,6 +653,14 @@ impl OplogService for PrimaryOplogService {
             None => Ok(()),
             Some(fence) => Err(OplogError::Fenced(fence)),
         }
+    }
+
+    async fn retention(
+        &self,
+        _owned_agent_id: &OwnedAgentId,
+        _agent_mode: AgentMode,
+    ) -> Result<OplogRetention, UnreadableOplog> {
+        Ok(OplogRetention::FULL)
     }
 
     async fn delete(
@@ -679,15 +674,15 @@ impl OplogService for PrimaryOplogService {
         lifecycle.assert_agent(&owned_agent_id.agent_id);
 
         let is = self.indexed_storage.clone();
-        let agent_id = owned_agent_id.agent_id();
-        let key = Self::oplog_key(&owned_agent_id.agent_id);
+        let ns_owner = owned_agent_id.clone();
+        let key = Self::oplog_key(owned_agent_id);
         // The entries and the epoch record go in one step, and only while the record is still
         // this executor's: a delete that outlived the agent's shard is refused like a write, and
         // leaves the new owner's oplog alone.
         let outcome = retry_maintenance_storage_op(&self.retry_config, "delete", &key, || {
             let is = is.clone();
             let ns = IndexedStorageNamespace::OpLog {
-                agent_id: agent_id.clone(),
+                owned_agent_id: ns_owner.clone(),
                 agent_mode,
             };
             let key = key.clone();
@@ -700,7 +695,7 @@ impl OplogService for PrimaryOplogService {
         match outcome {
             Ok(()) => Ok(()),
             Err(error @ IndexedStorageError::Fenced { .. }) => {
-                let fence = OplogFence::refused(agent_id, error);
+                let fence = OplogFence::refused(owned_agent_id.agent_id, error);
                 warn!(
                     agent_id = %owned_agent_id,
                     expected_epoch = fence.expected_epoch.0,
@@ -710,7 +705,7 @@ impl OplogService for PrimaryOplogService {
                 Err(OplogError::Fenced(fence))
             }
             Err(other) => Err(OplogError::Maintenance(format!(
-                "Failed to delete primary oplog for {agent_id}: {other}"
+                "Failed to delete primary oplog for {owned_agent_id}: {other}"
             ))),
         }
     }
@@ -744,26 +739,20 @@ impl OplogService for PrimaryOplogService {
             return Ok(BTreeMap::new());
         };
 
-        Ok({
-            let is = self.indexed_storage.clone();
-            let agent_id = owned_agent_id.agent_id();
-            let key = Self::oplog_key(&owned_agent_id.agent_id);
-            let start: u64 = idx.into();
-            let end: u64 = end.into();
-            retry_storage_op(&self.retry_config, "read", &key, || {
-                let is = is.clone();
-                let ns = IndexedStorageNamespace::OpLog {
-                    agent_id: agent_id.clone(),
-                    agent_mode,
-                };
-                let key = key.clone();
-                async move { read_persisted_oplog_entries(is, ns, key, start, end).await }
-            })
-            .await
-            .into_iter()
-            .map(|(k, v): (u64, OplogEntry)| (OplogIndex::from_u64(k), v))
-            .collect()
-        })
+        Ok(read_persisted_oplog_entries(
+            self.indexed_storage.clone(),
+            &self.retry_config,
+            "read",
+            Self::namespace(owned_agent_id, agent_mode),
+            &Self::oplog_key(owned_agent_id),
+            idx.into(),
+            end.into(),
+        )
+        .await
+        .map_err(|error| UnreadableOplog::new(&owned_agent_id.agent_id, error))?
+        .into_iter()
+        .map(|(k, v)| (OplogIndex::from_u64(k), v))
+        .collect())
     }
 
     async fn exists(
@@ -771,44 +760,19 @@ impl OplogService for PrimaryOplogService {
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
     ) -> Result<bool, UnreadableOplog> {
-        Ok(self
-            .try_exists(owned_agent_id, agent_mode)
-            .await
-            .unwrap_or_else(|error| panic!("{error}")))
-    }
-
-    async fn try_exists(
-        &self,
-        owned_agent_id: &OwnedAgentId,
-        agent_mode: AgentMode,
-    ) -> Result<bool, String> {
         record_oplog_call("exists");
-
-        Ok({
-            let is = self.indexed_storage.clone();
-            let agent_id = owned_agent_id.agent_id();
-            let key = Self::oplog_key(&owned_agent_id.agent_id);
-            retry_storage_op_result(&self.retry_config, "exists", &key, || {
-                let is = is.clone();
-                let ns = IndexedStorageNamespace::OpLog {
-                    agent_id: agent_id.clone(),
-                    agent_mode,
-                };
-                let key = key.clone();
-                async move { is.with("oplog", "exists").exists(ns, &key).await }
-            })
-            .await?
-        })
+        self.read_exists(owned_agent_id, agent_mode, "exists", "exists")
+            .await
     }
 
-    async fn scan_for_component(
+    async fn scan_for_type(
         &self,
         environment_id: &EnvironmentId,
-        component_id: &ComponentId,
+        type_id: TypeId,
         modes: Option<AgentMode>,
         cursor: ScanCursor,
         count: u64,
-    ) -> Result<(ScanCursor, Vec<OwnedAgentId>), WorkerExecutorError> {
+    ) -> Result<ScanPage, WorkerExecutorError> {
         record_oplog_call("scan");
 
         let state = decode_scan_cursor(&cursor, modes)?;
@@ -821,7 +785,7 @@ impl OplogService for PrimaryOplogService {
 
         let (next_resume, keys) = {
             let is = self.indexed_storage.clone();
-            let prefix = Self::key_prefix(component_id);
+            let prefix = OwnedAgentId::type_storage_key_prefix(*environment_id, type_id);
             let resume = state.resume.clone();
             retry_scan_storage_op(&self.retry_config, "scan", &prefix, || {
                 let is = is.clone();
@@ -843,16 +807,15 @@ impl OplogService for PrimaryOplogService {
             .await?
         };
 
-        let next_cursor = next_scan_cursor(state, modes, next_resume)?;
-        let owned_agent_ids = keys
-            .into_iter()
-            .map(|key| OwnedAgentId {
-                agent_id: Self::get_agent_id_from_key(&key, component_id),
-                environment_id: *environment_id,
-            })
-            .collect();
+        let cursor = next_scan_cursor(state, modes, next_resume)?;
+        let examined_keys = keys.len() as u64;
+        let agent_ids = Self::owned_agent_ids_of_keys(environment_id, keys);
 
-        Ok((next_cursor, owned_agent_ids))
+        Ok(ScanPage {
+            cursor,
+            agent_ids,
+            examined_keys,
+        })
     }
 
     async fn upload_raw_payload(

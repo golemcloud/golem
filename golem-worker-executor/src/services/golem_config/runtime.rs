@@ -20,7 +20,7 @@ use golem_common::model::{
 };
 use serde::{Deserialize, Serialize};
 use std::fmt::Write;
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::time::Duration;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -36,8 +36,8 @@ pub struct Limits {
     #[serde(with = "humantime_serde")]
     pub epoch_interval: Duration,
     pub epoch_ticks: u64,
-    pub max_oplog_query_pages_size: usize,
-    pub max_oplog_search_scan_size: usize,
+    /// Maximum number of entries in one oplog query page.
+    pub max_oplog_query_pages_size: NonZeroUsize,
     /// Maximum encoded size of one oplog query page. A page always holds at least one entry.
     pub max_oplog_query_page_bytes: usize,
     /// Oplog query pages omit entries whose encoded size is larger than this. The oplog entry
@@ -46,6 +46,19 @@ pub struct Limits {
     /// Maximum number of oplog entry reads that hold a full entry in memory at the same time.
     /// Further reads wait for a running read to end.
     pub max_concurrent_oplog_entry_reads: usize,
+    /// Bounds the work of one oplog search or agent listing call. An advanced setting.
+    pub scan_budget: ScanBudget,
+    /// The number of keys that an agent listing asks one storage scan for. The storage takes it as
+    /// a hint and can return more or fewer keys, so a batch is not truncated:
+    /// the listing charges the keys the scan examined and checks its scan budget between scans.
+    /// The budget can therefore overshoot by one batch, in keys and in time. An advanced setting.
+    pub agent_scan_batch_size: NonZeroU64,
+    /// The number of scanning calls that one page of an agent listing makes at most. Each call of
+    /// a page scans at most `ceil(scan_budget.entries / agent_page_calls)` keys, so the calls of a
+    /// page together scan about one scan budget of keys. The share is fixed by the configuration,
+    /// not by what earlier calls scanned, so where a page ends does not depend on how many agents
+    /// the caller may not see. An advanced setting.
+    pub agent_page_calls: NonZeroU64,
     pub max_invocation_context_stack_depth: usize,
     /// Maximum accepted payload bytes in each completion-buffered tool attachment direction.
     pub max_tool_attachment_bytes: usize,
@@ -57,6 +70,15 @@ pub struct Limits {
     /// Maximum time to drain active tail work after a guest export returns.
     #[serde(with = "humantime_serde")]
     pub tail_work_settle_timeout: Duration,
+    /// Maximum number of invocations of one agent that run at the same time. An invocation runs
+    /// from its start until it returns its result; further invocations wait as pending, in
+    /// arrival order. A serial agent runs one at a time whatever the bound.
+    pub max_running_invocations_per_agent: NonZeroUsize,
+    /// Maximum time a `golem:file-lock` acquire waits for another Store of the agent to release
+    /// the lock. The acquire then fails with `timeout`, which an embedded database reports as
+    /// busy.
+    #[serde(with = "humantime_serde")]
+    pub file_lock_wait_timeout: Duration,
 }
 
 impl SafeDisplay for Limits {
@@ -108,11 +130,6 @@ impl SafeDisplay for Limits {
         );
         let _ = writeln!(
             &mut result,
-            "max oplog search scan size: {}",
-            self.max_oplog_search_scan_size
-        );
-        let _ = writeln!(
-            &mut result,
             "max oplog query page bytes: {}",
             self.max_oplog_query_page_bytes
         );
@@ -126,6 +143,18 @@ impl SafeDisplay for Limits {
             "max concurrent oplog entry reads: {}",
             self.max_concurrent_oplog_entry_reads
         );
+        let _ = writeln!(
+            &mut result,
+            "scan budget entries: {}",
+            self.scan_budget.entries
+        );
+        let _ = writeln!(&mut result, "scan budget time: {:?}", self.scan_budget.time);
+        let _ = writeln!(
+            &mut result,
+            "agent scan batch size: {}",
+            self.agent_scan_batch_size
+        );
+        let _ = writeln!(&mut result, "agent page calls: {}", self.agent_page_calls);
         let _ = writeln!(
             &mut result,
             "max invocation context stack depth: {}",
@@ -146,8 +175,58 @@ impl SafeDisplay for Limits {
             "tail work settle timeout: {:?}",
             self.tail_work_settle_timeout
         );
+        let _ = writeln!(
+            &mut result,
+            "max running invocations per agent: {}",
+            self.max_running_invocations_per_agent
+        );
+        let _ = writeln!(
+            &mut result,
+            "file lock wait timeout: {:?}",
+            self.file_lock_wait_timeout
+        );
 
         result
+    }
+}
+
+/// Bounds the work of one oplog search or agent listing call. A call that scans many oplog
+/// entries or agents for few matches returns a partial page with a cursor when the budget is
+/// spent, and the caller continues with the cursor. A call always scans at least one chunk, so
+/// every call makes progress.
+///
+/// The bound is soft: a call checks the budget between chunks and does not cut a chunk, so it can
+/// scan one chunk more than the budget. An agent listing asks the storage for at most the
+/// remaining budget, but the storage can return more keys.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct ScanBudget {
+    /// The number of oplog entries, or of agent keys, after which a call stops scanning. A call
+    /// can overshoot it by one storage batch.
+    pub entries: NonZeroU64,
+    /// The time after which a call stops scanning at the end of its current chunk.
+    #[serde(with = "humantime_serde")]
+    pub time: Duration,
+}
+
+impl ScanBudget {
+    /// The number of items a call that scanned `scanned` items may still scan.
+    pub fn remaining_entries(&self, scanned: u64) -> u64 {
+        self.entries.get().saturating_sub(scanned)
+    }
+
+    /// Whether a call that has run for `elapsed` and scanned `scanned` items has spent the
+    /// budget.
+    pub fn is_spent(&self, scanned: u64, elapsed: Duration) -> bool {
+        scanned >= self.entries.get() || elapsed >= self.time
+    }
+}
+
+impl Default for ScanBudget {
+    fn default() -> Self {
+        Self {
+            entries: NonZeroU64::new(100_000).unwrap(),
+            time: Duration::from_secs(5),
+        }
     }
 }
 
@@ -526,15 +605,19 @@ impl Default for Limits {
             ephemeral_fuel_overdraft_multiplier: 100,
             epoch_interval: Duration::from_millis(10),
             epoch_ticks: 1,
-            max_oplog_query_pages_size: 100,
-            max_oplog_search_scan_size: 10_000,
+            max_oplog_query_pages_size: NonZeroUsize::new(100).unwrap(),
             max_oplog_query_page_bytes: 8 * 1024 * 1024,
             max_inline_oplog_entry_size: 1024 * 1024,
             max_concurrent_oplog_entry_reads: 4,
+            scan_budget: ScanBudget::default(),
+            agent_scan_batch_size: NonZeroU64::new(100).unwrap(),
+            agent_page_calls: NonZeroU64::new(10).unwrap(),
             max_invocation_context_stack_depth: 1024,
             max_tool_attachment_bytes: 16 * 1024 * 1024,
             max_invocation_duration: None,
             tail_work_settle_timeout: Duration::from_secs(30),
+            max_running_invocations_per_agent: NonZeroUsize::new(32).unwrap(),
+            file_lock_wait_timeout: Duration::from_secs(5),
         }
     }
 }

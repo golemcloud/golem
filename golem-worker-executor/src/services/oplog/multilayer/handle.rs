@@ -19,7 +19,6 @@ impl MultiLayerOplog {
     pub async fn new(
         owned_agent_id: OwnedAgentId,
         agent_mode: AgentMode,
-        account_id: AccountId,
         primary: Arc<dyn Oplog>,
         multi_layer_oplog_service: MultiLayerOplogService,
         close: Box<dyn FnOnce() + Send + Sync>,
@@ -46,11 +45,7 @@ impl MultiLayerOplog {
                 }
             };
             if i != (multi_layer_oplog_service.lower.len().get() - 1) {
-                let instrumented = Arc::new(InstrumentedOplogArchive::new(
-                    raw,
-                    account_id,
-                    owned_agent_id.environment_id(),
-                ));
+                let instrumented = Arc::new(InstrumentedOplogArchive::new(raw));
                 lower.push(Arc::new(
                     WrappedOplogArchive::new(
                         i,
@@ -63,11 +58,7 @@ impl MultiLayerOplog {
                     .await,
                 ));
             } else {
-                lower.push(Arc::new(InstrumentedOplogArchive::new(
-                    raw,
-                    account_id,
-                    owned_agent_id.environment_id(),
-                )));
+                lower.push(Arc::new(InstrumentedOplogArchive::new(raw)));
             }
         }
         let lower = NEVec::try_from_vec(lower).expect("At least one lower layer is required");
@@ -104,10 +95,8 @@ impl MultiLayerOplog {
             close_fn: Mutex::new(Some(close)),
         });
         let result_oplog: Arc<dyn Oplog> = result.clone();
-        multi_layer_oplog_service.register_transfer(
-            result.owned_agent_id.agent_id.clone(),
-            &result.transfer_fiber,
-        );
+        multi_layer_oplog_service
+            .register_transfer(result.owned_agent_id.agent_id, &result.transfer_fiber);
         let (start_tx, start_rx) = tokio::sync::oneshot::channel();
         let transfer_service = multi_layer_oplog_service.clone();
         let transfer_fiber = tokio::spawn(async move {
@@ -420,16 +409,17 @@ impl Debug for MultiLayerOplog {
 }
 
 #[async_trait]
+#[golem_async_trait::region_simple]
 impl Oplog for MultiLayerOplog {
     fn executor_shutdown_handle(&self) -> crate::services::oplog::OplogShutdownHandle {
         let retired = self.retired.clone();
         let service = self.multi_layer_oplog_service.clone();
-        let agent_id = self.owned_agent_id.agent_id.clone();
+        let agent_id = self.owned_agent_id.agent_id;
         let transfer_fiber = self.transfer_fiber.clone();
         let inner = self.primary.executor_shutdown_handle();
         let close_retired = retired.clone();
         let close_service = service.clone();
-        let close_agent_id = agent_id.clone();
+        let close_agent_id = agent_id;
         let close_transfer_fiber = transfer_fiber.clone();
         let close_inner = inner.clone();
         let closed = self.closed();
@@ -443,7 +433,7 @@ impl Oplog for MultiLayerOplog {
             move || {
                 let retired = close_retired.clone();
                 let service = close_service.clone();
-                let agent_id = close_agent_id.clone();
+                let agent_id = close_agent_id;
                 let transfer_fiber = close_transfer_fiber.clone();
                 let closed = closed.clone();
                 let inner = close_inner.clone();

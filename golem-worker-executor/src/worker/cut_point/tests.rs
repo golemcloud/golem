@@ -12,10 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use golem_common::model::InvocationId;
+
 use super::*;
 use golem_common::model::Timestamp;
 use golem_common::model::card::{AccountCardHolder, CardHolder, CardId};
-use golem_common::model::component::{ComponentId, ComponentRevision};
+use golem_common::model::component::ComponentRevision;
 use golem_common::model::durable_stream::{
     DURABLE_STREAM_FORMAT_VERSION, StreamConsumerDeletingRecord, StreamSessionRecord,
 };
@@ -88,10 +90,7 @@ fn stream_entry() -> OplogEntry {
             StreamConsumerDeletingRecord {
                 format_version: DURABLE_STREAM_FORMAT_VERSION,
                 consumer_environment_id: EnvironmentId(Uuid::from_u128(1)),
-                consumer: AgentId {
-                    component_id: ComponentId(Uuid::from_u128(2)),
-                    agent_id: "consumer".to_string(),
-                },
+                consumer: AgentId::from_parts(7, 1),
                 consumer_fingerprint: AgentFingerprint(Uuid::from_u128(3)),
                 deleting_at_millis: 100,
             },
@@ -117,6 +116,7 @@ fn snapshot_assisted_update(revision: u64) -> UpdateDescription {
         snapshot_index: idx(2),
         snapshot_revision: ComponentRevision::new(revision - 1).unwrap(),
         filesystem_snapshot: None,
+        snapshot_bootstrap: None,
     }
 }
 
@@ -124,7 +124,14 @@ fn snapshot_assisted_update(revision: u64) -> UpdateDescription {
 fn successful_snapshot_update_boundary_is_validated() {
     let update = snapshot_update(2);
     let entries = BTreeMap::from([
-        (idx(3), OplogEntry::pending_update(update.clone(), None)),
+        (
+            idx(3),
+            OplogEntry::pending_update(
+                update.clone(),
+                None,
+                Box::new(golem_common::model::caller::Caller::anonymous()),
+            ),
+        ),
         (
             idx(5),
             OplogEntry::successful_update(
@@ -132,6 +139,7 @@ fn successful_snapshot_update_boundary_is_validated() {
                 100,
                 None,
                 Default::default(),
+                None,
                 None,
             ),
         ),
@@ -165,7 +173,14 @@ fn successful_snapshot_update_boundary_is_validated() {
 fn failed_snapshot_update_boundary_is_rejected() {
     let update = snapshot_update(2);
     let entries = BTreeMap::from([
-        (idx(3), OplogEntry::pending_update(update.clone(), None)),
+        (
+            idx(3),
+            OplogEntry::pending_update(
+                update.clone(),
+                None,
+                Box::new(golem_common::model::caller::Caller::anonymous()),
+            ),
+        ),
         (
             idx(5),
             OplogEntry::failed_update(
@@ -173,6 +188,8 @@ fn failed_snapshot_update_boundary_is_rejected() {
                 Some("failed".to_string()),
                 None,
                 None,
+                None,
+                golem_common::model::oplog::UpdateFailureClass::Other,
                 None,
             ),
         ),
@@ -196,6 +213,7 @@ fn assisted_update_outcome_can_be_removed_while_request_is_retained() {
             None,
             Default::default(),
             None,
+            None,
         ),
         OplogEntry::failed_update(
             ComponentRevision::new(2).unwrap(),
@@ -203,12 +221,18 @@ fn assisted_update_outcome_can_be_removed_while_request_is_retained() {
             None,
             None,
             None,
+            golem_common::model::oplog::UpdateFailureClass::Other,
+            None,
         ),
     ] {
         let entries = BTreeMap::from([
             (
                 idx(3),
-                OplogEntry::pending_update(snapshot_assisted_update(2), None),
+                OplogEntry::pending_update(
+                    snapshot_assisted_update(2),
+                    None,
+                    Box::new(golem_common::model::caller::Caller::anonymous()),
+                ),
             ),
             (idx(5), outcome),
         ]);
@@ -222,7 +246,14 @@ fn assisted_update_outcome_can_be_removed_while_request_is_retained() {
 #[test]
 fn unapplied_snapshot_update_can_be_fully_removed_or_retained() {
     let update = snapshot_update(2);
-    let entries = BTreeMap::from([(idx(3), OplogEntry::pending_update(update, None))]);
+    let entries = BTreeMap::from([(
+        idx(3),
+        OplogEntry::pending_update(
+            update,
+            None,
+            Box::new(golem_common::model::caller::Caller::anonymous()),
+        ),
+    )]);
 
     assert_eq!(
         validate_snapshot_update_boundaries(&entries, idx(2), &DeletedRegions::new()),
@@ -241,7 +272,14 @@ fn automatic_and_deleted_snapshot_updates_do_not_grant_an_exception() {
         target_revision: ComponentRevision::new(3).unwrap(),
     };
     let entries = BTreeMap::from([
-        (idx(2), OplogEntry::pending_update(snapshot.clone(), None)),
+        (
+            idx(2),
+            OplogEntry::pending_update(
+                snapshot.clone(),
+                None,
+                Box::new(golem_common::model::caller::Caller::anonymous()),
+            ),
+        ),
         (
             idx(3),
             OplogEntry::successful_update(
@@ -250,9 +288,17 @@ fn automatic_and_deleted_snapshot_updates_do_not_grant_an_exception() {
                 None,
                 Default::default(),
                 None,
+                None,
             ),
         ),
-        (idx(5), OplogEntry::pending_update(automatic.clone(), None)),
+        (
+            idx(5),
+            OplogEntry::pending_update(
+                automatic.clone(),
+                None,
+                Box::new(golem_common::model::caller::Caller::anonymous()),
+            ),
+        ),
         (
             idx(6),
             OplogEntry::successful_update(
@@ -260,6 +306,7 @@ fn automatic_and_deleted_snapshot_updates_do_not_grant_an_exception() {
                 100,
                 None,
                 Default::default(),
+                None,
                 None,
             ),
         ),
@@ -280,9 +327,16 @@ fn a_cut_between_a_manual_admission_and_its_failure_without_a_pending_update_is_
             OplogEntry::PendingAgentInvocation {
                 timestamp: Timestamp::now_utc(),
                 not_before: None,
-                idempotency_key: golem_common::model::IdempotencyKey::fresh(),
+                invocation_id: InvocationId(Uuid::new_v4()),
+                operation: Box::new(
+                    golem_common::model::InvocationRequestOperation::ManualUpdate {
+                        target_revision,
+                    },
+                ),
                 payload: golem_common::model::oplog::OplogPayload::Inline(Box::new(
-                    golem_common::model::AgentInvocationPayload::ManualUpdate { target_revision },
+                    golem_common::model::StoredAgentInvocationPayload::ManualUpdate {
+                        requester: golem_common::model::caller::Caller::anonymous(),
+                    },
                 )),
                 trace_id: golem_common::model::invocation_context::TraceId::generate(),
                 trace_states: Vec::new(),
@@ -291,7 +345,15 @@ fn a_cut_between_a_manual_admission_and_its_failure_without_a_pending_update_is_
         ),
         (
             idx(3),
-            OplogEntry::failed_update(target_revision, None, None, Some(idx(2)), None),
+            OplogEntry::failed_update(
+                target_revision,
+                None,
+                None,
+                Some(idx(2)),
+                None,
+                golem_common::model::oplog::UpdateFailureClass::Other,
+                None,
+            ),
         ),
     ]);
 
@@ -309,10 +371,15 @@ fn a_manual_admission_does_not_change_the_boundaries_of_a_snapshot_based_update(
     let admission = OplogEntry::PendingAgentInvocation {
         timestamp: Timestamp::now_utc(),
         not_before: None,
-        idempotency_key: golem_common::model::IdempotencyKey::fresh(),
-        payload: OplogPayload::Inline(Box::new(
-            golem_common::model::AgentInvocationPayload::ManualUpdate {
+        invocation_id: InvocationId(Uuid::new_v4()),
+        operation: Box::new(
+            golem_common::model::InvocationRequestOperation::ManualUpdate {
                 target_revision: *update.target_revision(),
+            },
+        ),
+        payload: OplogPayload::Inline(Box::new(
+            golem_common::model::StoredAgentInvocationPayload::ManualUpdate {
+                requester: golem_common::model::caller::Caller::anonymous(),
             },
         )),
         trace_id: golem_common::model::invocation_context::TraceId::generate(),
@@ -322,7 +389,11 @@ fn a_manual_admission_does_not_change_the_boundaries_of_a_snapshot_based_update(
     let without = BTreeMap::from([
         (
             idx(3),
-            OplogEntry::pending_update(update.clone(), Some(idx(2))),
+            OplogEntry::pending_update(
+                update.clone(),
+                Some(idx(2)),
+                Box::new(golem_common::model::caller::Caller::anonymous()),
+            ),
         ),
         (
             idx(5),
@@ -331,6 +402,7 @@ fn a_manual_admission_does_not_change_the_boundaries_of_a_snapshot_based_update(
                 100,
                 None,
                 Default::default(),
+                None,
                 None,
             ),
         ),
@@ -368,17 +440,98 @@ fn a_failure_whose_attempt_index_names_an_update_behind_the_head_ends_nothing() 
             None,
             Some(idx(attempt)),
             None,
+            golem_common::model::oplog::UpdateFailureClass::Other,
+            None,
         )
     };
     let entries = BTreeMap::from([
-        (idx(2), OplogEntry::pending_update(automatic, None)),
-        (idx(3), OplogEntry::pending_update(manual, None)),
+        (
+            idx(2),
+            OplogEntry::pending_update(
+                automatic,
+                None,
+                Box::new(golem_common::model::caller::Caller::anonymous()),
+            ),
+        ),
+        (
+            idx(3),
+            OplogEntry::pending_update(
+                manual,
+                None,
+                Box::new(golem_common::model::caller::Caller::anonymous()),
+            ),
+        ),
         (idx(4), failure(3, 3)),
         (idx(5), failure(2, 2)),
     ]);
 
     assert_eq!(
         validate_snapshot_update_boundaries(&entries, idx(3), &DeletedRegions::new()),
+        Ok(())
+    );
+}
+
+/// A cut that retains a restore point must retain its whole bootstrap range; a cut that drops
+/// the restore point, or a revert that deleted it, does not constrain its range.
+#[test]
+fn a_cut_that_retains_a_restore_point_retains_its_bootstrap_range() {
+    let range = |from: u64, to: u64| OplogRegion::from_range(from..=to);
+    let successful = OplogEntry::successful_update(
+        ComponentRevision::new(2).unwrap(),
+        100,
+        None,
+        Default::default(),
+        None,
+        Some(range(4, 6)),
+    );
+    let mut description = snapshot_assisted_update(2);
+    if let UpdateDescription::SnapshotAssistedAutomatic {
+        snapshot_bootstrap, ..
+    } = &mut description
+    {
+        *snapshot_bootstrap = Some(range(2, 3));
+    }
+    let strategy = OplogEntry::pending_update(
+        description,
+        None,
+        Box::new(golem_common::model::caller::Caller::anonymous()),
+    );
+    assert_eq!(bootstrap_range_named_by(&successful), Some(&range(4, 6)));
+    assert_eq!(bootstrap_range_named_by(&strategy), Some(&range(2, 3)));
+    assert_eq!(
+        bootstrap_range_named_by(&OplogEntry::pending_update(
+            snapshot_update(2),
+            None,
+            Box::new(golem_common::model::caller::Caller::anonymous())
+        )),
+        None
+    );
+
+    let named = range(4, 6);
+    let check = |point: u64, named: &OplogRegion, cut: u64, deleted: &DeletedRegions| {
+        validate_restore_point_ranges([(idx(point), named)], idx(cut), deleted)
+    };
+    let dropped = |point: u64, named: &OplogRegion| {
+        Err(RevertUpdateBoundaryError::DroppedBootstrapRange {
+            restore_point_index: idx(point),
+            bootstrap: named.clone(),
+        })
+    };
+    let none = DeletedRegions::new();
+
+    assert_eq!(check(10, &named, 10, &none), Ok(()));
+    assert_eq!(check(10, &named, 9, &none), Ok(()));
+    assert_eq!(
+        check(10, &range(4, 12), 10, &none),
+        dropped(10, &range(4, 12))
+    );
+    assert_eq!(check(10, &range(4, 11), 11, &none), Ok(()));
+    // A range that contains a deleted region is replayed around it.
+    assert_eq!(check(10, &named, 12, &deleted(vec![(5, 5)])), Ok(()));
+    assert_eq!(check(10, &named, 12, &deleted(vec![(2, 4)])), Ok(()));
+    // A deleted restore point does not constrain the cut.
+    assert_eq!(
+        check(10, &range(4, 12), 11, &deleted(vec![(9, 10)])),
         Ok(())
     );
 }
@@ -583,5 +736,82 @@ async fn first_spanning_construct_is_reported() {
             begin_index: idx(2),
             reference_index: idx(5),
         })
+    );
+}
+
+/// The cut of a count-based revert, from a walk that reads only the entries that `retention`
+/// keeps. A read below the start fails with its index.
+async fn cut_before(
+    entries: &HashMap<u64, OplogEntry>,
+    retention: OplogRetention,
+    last: u64,
+    number_of_invocations: u64,
+) -> Result<Option<u64>, OplogIndex> {
+    cut_before_last_invocations(
+        |i: OplogIndex| {
+            let entry = retention
+                .retains(i)
+                .then(|| {
+                    entries
+                        .get(&u64::from(i))
+                        .cloned()
+                        .unwrap_or_else(|| OplogEntry::grow_memory(0))
+                })
+                .ok_or(i);
+            async move { entry }
+        },
+        retention,
+        idx(last),
+        number_of_invocations,
+    )
+    .await
+    .map(|cut| cut.map(u64::from))
+}
+
+/// The revert walk counts the invocations back to the retained start and reads no entry below
+/// it. A `Revert` whose dropped region begins below the start ends the walk.
+#[test]
+async fn the_revert_walk_counts_invocations_back_to_the_retained_start() {
+    use crate::services::oplog::retention::test_oplog::{at, invocation_started};
+
+    let entries: HashMap<u64, OplogEntry> = [(2, invocation_started()), (4, invocation_started())]
+        .into_iter()
+        .collect();
+    assert_eq!(
+        cut_before(&entries, OplogRetention::FULL, 5, 2).await,
+        Ok(Some(1))
+    );
+    assert_eq!(
+        cut_before(&entries, OplogRetention::FULL, 5, 3).await,
+        Ok(None)
+    );
+    assert_eq!(cut_before(&entries, at(2), 5, 2).await, Ok(Some(1)));
+    assert_eq!(cut_before(&entries, at(3), 5, 1).await, Ok(Some(3)));
+    assert_eq!(cut_before(&entries, at(3), 5, 2).await, Ok(None));
+    assert_eq!(cut_before(&entries, at(4), 5, 1).await, Ok(Some(3)));
+    assert_eq!(cut_before(&entries, at(5), 5, 1).await, Ok(None));
+    assert_eq!(cut_before(&entries, at(6), 5, 1).await, Ok(None));
+    assert_eq!(cut_before(&entries, at(12), 10, 1).await, Ok(None));
+
+    let reverted: HashMap<u64, OplogEntry> = [
+        (4, invocation_started()),
+        (6, OplogEntry::revert(OplogRegion::from_range(2..=5))),
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(
+        cut_before(&reverted, OplogRetention::FULL, 6, 1).await,
+        Ok(None)
+    );
+    assert_eq!(cut_before(&reverted, at(3), 6, 1).await, Ok(None));
+    let reverted_after_the_start: HashMap<u64, OplogEntry> = [
+        (4, invocation_started()),
+        (6, OplogEntry::revert(OplogRegion::from_range(5..=5))),
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(
+        cut_before(&reverted_after_the_start, at(3), 6, 1).await,
+        Ok(Some(3))
     );
 }

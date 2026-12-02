@@ -13,18 +13,16 @@
 // limitations under the License.
 
 use super::{
-    AcceptedToolCall, AgentEntity, Arc, AttachmentController, ByteStreamFailure,
-    DeferredAdmissionCleanup, EntityBodyOutcome, EntityCallMode, EntityInvocationDescriptor,
-    EntityInvocationDurability, FailedRetainedEntityResources, HasActiveAgents,
-    HostResponseEntityInvocation, IncompleteLiveRepairBeforeBody, InterruptKind,
+    AcceptedToolCall, AgentEntity, Arc, AttachmentController, ByteStreamFailure, EntityBodyOutcome,
+    EntityInvocationDescriptor, EntityInvocationDurability, FailedRetainedEntityResources,
+    HasActiveAgents, HostResponseEntityInvocation, IncompleteLiveRepairBeforeBody, InterruptKind,
     InvocationExecutionMode, Mutex, OwnedToolEndpoints, RecordedEntityTerminal,
     SerializableEntityBodyExecution, SerializableToolOperationTerminal, SerializableToolRpcError,
-    SessionError, ToolAttachmentCounterparty, ToolBodyStdin, ToolCaller, ToolExecution,
-    ToolInvokeResponse, ToolOutputWriterEntry, ToolSidecarBody, ToolSidecarInvocation, WorkerCtx,
-    WorkerExecutorError, anyhow, attachment, decode_tool_terminal, encode_tool_terminal,
-    invoke_native_tool, oneshot, operation, publish_output_completions,
-    resource_exhausted_after_body, resource_exhausted_terminal, resource_exhausted_without_body,
-    streams, terminal_from_response,
+    SessionError, ToolBodyStdin, ToolCaller, ToolExecution, ToolInvokeResponse,
+    ToolOutputWriterEntry, ToolSidecarBody, ToolSidecarInvocation, WorkerCtx, WorkerExecutorError,
+    anyhow, attachment, decode_tool_terminal, encode_tool_terminal, invoke_native_tool, oneshot,
+    operation, publish_output_completions, resource_exhausted_after_body,
+    resource_exhausted_terminal, resource_exhausted_without_body, streams, terminal_from_response,
 };
 #[cfg(test)]
 use super::{SkippedToolAttachmentEndpoints, ToolStdinEntry};
@@ -44,11 +42,15 @@ pub(super) fn skipped_attachment_failure(
     terminal: &SerializableToolOperationTerminal,
 ) -> ByteStreamFailure {
     match &terminal.result {
-        Err(SerializableToolRpcError::ResourceExhausted(_)) => ByteStreamFailure::ResourceExhausted,
-        Err(SerializableToolRpcError::Cancelled) => ByteStreamFailure::Cancelled,
-        Err(SerializableToolRpcError::RemoteInternalError(details))
-            if terminal.body_execution == SerializableEntityBodyExecution::Trapped =>
-        {
+        golem_common::model::oplog::payload::types::RecordedToolResult::Inline(Err(
+            SerializableToolRpcError::ResourceExhausted(_),
+        )) => ByteStreamFailure::ResourceExhausted,
+        golem_common::model::oplog::payload::types::RecordedToolResult::Inline(Err(
+            SerializableToolRpcError::Cancelled,
+        )) => ByteStreamFailure::Cancelled,
+        golem_common::model::oplog::payload::types::RecordedToolResult::Inline(Err(
+            SerializableToolRpcError::RemoteInternalError(details),
+        )) if terminal.body_execution == SerializableEntityBodyExecution::Trapped => {
             ByteStreamFailure::Failed(details.clone())
         }
         _ => ByteStreamFailure::Failed("tool body was skipped during replay".to_string()),
@@ -207,41 +209,12 @@ pub(super) fn publish_no_body_terminals(
 
 pub(super) fn settle_resource_exhausted_admission(
     operation: &operation::OwnerToolOperation,
-    filesystem: golem_common::model::entity::FilesystemCapability,
-    deferred_admission: &Arc<operation::DeferredAdmissionTable>,
-    deferred_cleanup: &mut Option<DeferredAdmissionCleanup>,
-    parent: &crate::worker::owner_lane::OwnerInvocationId,
-    start: golem_common::model::oplog::OplogIndex,
-    call_mode: EntityCallMode,
 ) -> anyhow::Result<()> {
-    if !operation.settle_without_body(operation::BodyAdmissionState::Staging) {
+    if !operation.settle_without_body() {
         return Err(anyhow!(
             "tool invocation was fenced before resource-exhausted no-body admission"
         ));
     }
-    if filesystem == golem_common::model::entity::FilesystemCapability::Incapable {
-        return Ok(());
-    }
-    if !deferred_admission.settle_staging(
-        parent,
-        start,
-        operation::DeferredAdmissionReadiness::SettledWithoutBody,
-    ) {
-        return Err(anyhow!(
-            "tool invocation lost its deferred no-body admission"
-        ));
-    }
-    if call_mode == EntityCallMode::Synchronous
-        && !deferred_admission.remove_settled_without_body(parent, start)
-    {
-        return Err(anyhow!(
-            "synchronous tool invocation lost its no-body admission"
-        ));
-    }
-    deferred_cleanup
-        .as_mut()
-        .expect("capable call must own deferred admission")
-        .disarm();
     Ok(())
 }
 
@@ -363,8 +336,6 @@ pub(super) async fn execute_recorded_skipped_tool_call<Ctx>(
     operation: operation::OwnerToolOperation,
     endpoints: OwnedToolEndpoints,
     recorded: RecordedEntityTerminal,
-    deferred_admission_inserted: bool,
-    deferred_cleanup: &mut Option<DeferredAdmissionCleanup>,
 ) -> anyhow::Result<ToolInvokeResponse>
 where
     Ctx: WorkerCtx,
@@ -393,28 +364,10 @@ where
             .as_ref()
             .map(ToolOutputWriterEntry::controller),
     );
-    if !operation.settle_without_body(operation::BodyAdmissionState::Staging) {
+    if !operation.settle_without_body() {
         return Err(anyhow!(
             "tool invocation was fenced before recorded no-body replay"
         ));
-    }
-    if deferred_admission_inserted {
-        let parent = durability.parent().clone();
-        let start = durability.scope().invocation_id().start_index();
-        let settled = accessor.execution.deferred_tool_admission().settle_staging(
-            &parent,
-            start,
-            operation::DeferredAdmissionReadiness::SettledWithoutBody,
-        );
-        if !settled {
-            return Err(anyhow!(
-                "recorded no-body replay lost its deferred admission"
-            ));
-        }
-        deferred_cleanup
-            .as_mut()
-            .expect("eager deferred admission must own cleanup")
-            .disarm();
     }
     let outcome = match recorded {
         RecordedEntityTerminal::Completed(response) => {
@@ -500,108 +453,8 @@ where
     Ok(response)
 }
 
-impl DeferredAdmissionCleanup {
-    pub(super) fn disarm(&mut self) {
-        self.start = None;
-    }
-}
-
-impl Drop for DeferredAdmissionCleanup {
-    fn drop(&mut self) {
-        if let Some(start) = self.start.take() {
-            self.table.remove(&self.parent, start);
-        }
-    }
-}
-
+/// Settles a tool operation whose body has not started as cancelled.
 pub(super) async fn cancel_tool_before_body<Ctx>(
-    accessor: &ToolCaller<Ctx>,
-    durability: EntityInvocationDurability,
-    operation: operation::OwnerToolOperation,
-    deferred_admission: &Arc<operation::DeferredAdmissionTable>,
-    deferred_cleanup: &mut Option<DeferredAdmissionCleanup>,
-    parent: &crate::worker::owner_lane::OwnerInvocationId,
-    start: golem_common::model::oplog::OplogIndex,
-    admission: operation::BodyAdmissionState,
-    stdin: Option<&AttachmentController>,
-    stdout: Option<&AttachmentController>,
-    stderr: Option<&AttachmentController>,
-) -> anyhow::Result<ToolInvokeResponse>
-where
-    Ctx: WorkerCtx,
-{
-    let _reconstruction = durability.historical_reconstruction_hold();
-    let expected_readiness = match admission {
-        operation::BodyAdmissionState::Staging => operation::DeferredAdmissionReadiness::Staging,
-        operation::BodyAdmissionState::Ready => operation::DeferredAdmissionReadiness::Ready,
-        _ => unreachable!("no-body cancellation requires deferred admission"),
-    };
-    if !deferred_admission.settle_operation_without_body(
-        parent,
-        start,
-        expected_readiness,
-        &operation,
-        admission,
-    ) {
-        if operation.admission_if_active() == Some(operation::BodyAdmissionState::Registered) {
-            deferred_cleanup
-                .as_mut()
-                .expect("capable call must own deferred admission")
-                .disarm();
-            return cancel_registered_tool_before_body(
-                accessor, durability, operation, stdin, stdout, stderr,
-            )
-            .await;
-        }
-        return Err(anyhow!(
-            "cancelled tool invocation lost its deferred admission"
-        ));
-    }
-    deferred_cleanup
-        .as_mut()
-        .expect("capable call must own deferred admission")
-        .disarm();
-    if !operation.begin_cancel() {
-        return Err(anyhow!(
-            "tool invocation lost cancellation terminal arbitration"
-        ));
-    }
-    let outcome = durability
-        .cancel_without_body_owned(&accessor.settlement)
-        .await;
-    operation
-        .resolve_cancel(
-            if matches!(
-                &outcome,
-                Ok(crate::durable_host::entity::EntityInvocationDurabilityOutcome::Cancelled(_, _))
-            ) {
-                TerminalResolution::Committed
-            } else {
-                TerminalResolution::RolledBack
-            },
-        )
-        .await?;
-    let outcome = outcome?;
-    complete_owner_attachment_terminals(
-        accessor,
-        &operation,
-        start,
-        [stdin, stdout, stderr],
-        ByteStreamFailure::Cancelled,
-    )
-    .await?;
-    publish_no_body_terminals(stdin, stdout, stderr);
-    let response = match outcome {
-        crate::durable_host::entity::EntityInvocationDurabilityOutcome::Completed(response, _)
-        | crate::durable_host::entity::EntityInvocationDurabilityOutcome::Cancelled(response, _) => {
-            decode_tool_terminal(*response)?
-        }
-    };
-    operation.settle().await?;
-    Ok(response)
-}
-
-pub(super) async fn cancel_registered_tool_before_body<Ctx>(
     accessor: &ToolCaller<Ctx>,
     durability: EntityInvocationDurability,
     operation: operation::OwnerToolOperation,
@@ -614,6 +467,11 @@ where
 {
     let start = durability.scope().invocation_id().start_index();
     let _reconstruction = durability.historical_reconstruction_hold();
+    if !operation.settle_without_body() {
+        return Err(anyhow!(
+            "tool invocation was fenced before pre-dispatch cancellation"
+        ));
+    }
     if !operation.begin_cancel() {
         return Err(anyhow!(
             "tool invocation lost cancellation terminal arbitration"
@@ -658,6 +516,7 @@ pub(super) async fn execute_accepted_tool_call<Ctx>(
     accessor: &ToolCaller<Ctx>,
     accepted: AcceptedToolCall,
     endpoints: OwnedToolEndpoints,
+    input_recordings: Vec<tokio_util::task::task_tracker::TaskTrackerToken>,
     execution: Option<&ToolExecution>,
     mut completed_supervisor_started: Option<oneshot::Sender<()>>,
 ) -> anyhow::Result<ToolInvokeResponse>
@@ -691,6 +550,7 @@ where
         accessor,
         accepted,
         endpoints,
+        input_recordings,
         execution,
         failed_resources.clone(),
         inner_supervisor_started,
@@ -795,7 +655,7 @@ where
                         active_agent.fence_entity_bodies(winner).await;
                     } else {
                         operations.close_failed_attachments();
-                        operations.drain_owner_failure_lanes().await;
+                        operations.remove_owner_failure_operations();
                     }
                     let settlement = match failed_resources {
                         Some(resources) => resources.resources.settle_after_parent_end().await,
@@ -844,6 +704,7 @@ pub(super) async fn execute_accepted_tool_call_inner<Ctx>(
     accessor: &ToolCaller<Ctx>,
     accepted: AcceptedToolCall,
     endpoints: OwnedToolEndpoints,
+    input_recordings: Vec<tokio_util::task::task_tracker::TaskTrackerToken>,
     execution: Option<&ToolExecution>,
     failed_resources: Arc<Mutex<Option<FailedRetainedEntityResources>>>,
     mut completed_supervisor_started: Option<oneshot::Sender<()>>,
@@ -855,35 +716,17 @@ where
         mut durability,
         operation,
         stdin: _,
-        deferred_admission_inserted,
-        mut incapable_lane_ticket,
-        attachment_counterparty,
+        mut graph_registration,
     } = accepted;
-    let parent = durability.parent().clone();
     let start = durability.scope().invocation_id().start_index();
-    let filesystem = durability.scope().activation().filesystem();
     let call_mode = durability.call_mode();
-    let mut eager_deferred_cleanup = deferred_admission_inserted.then(|| {
-        let table = accessor.execution.deferred_tool_admission();
-        DeferredAdmissionCleanup {
-            table,
-            parent: parent.clone(),
-            start: Some(start),
-        }
-    });
     if let Some(recorded) = durability
         .recorded_terminal_owned(&accessor.settlement)
         .await?
     {
         if recorded_tool_body_is_skipped(&recorded)? {
             return execute_recorded_skipped_tool_call(
-                accessor,
-                durability,
-                operation,
-                endpoints,
-                recorded,
-                deferred_admission_inserted,
-                &mut eager_deferred_cleanup,
+                accessor, durability, operation, endpoints, recorded,
             )
             .await;
         }
@@ -898,6 +741,17 @@ where
             operation.install_recorded_admission_refusal(refusal, terminal_index);
         }
     }
+    // Accepted live input must record independently of the child's body:
+    // the parent may finish while the body still waits for parent preparation.
+    let staged_input = if input_recordings.is_empty() {
+        None
+    } else {
+        let session = streams::session(&accessor.primary, durability.scope()).await?;
+        let context = operation.context();
+        let input = streams::materialize_input(&session, accessor.revision, &context.input).await?;
+        Some((session, input))
+    };
+    drop(input_recordings);
     let replaying_incomplete = durability.scope().mode()
         == golem_common::model::entity::InvocationExecutionMode::ReplayingIncomplete;
     let pre_body_live_admission_cancelled = match durability
@@ -927,9 +781,6 @@ where
     let owner_id = accessor.primary.owned_agent_id().clone();
     let owner_component_metadata = accessor.metadata.clone();
     let owner_execution = accessor.execution.clone();
-    let lane = owner_execution.lane();
-    let owner_operations = owner_execution.tool_operations();
-    let deferred_admission = owner_execution.deferred_tool_admission();
     let stdin_controller = stdin.as_ref().and_then(ToolBodyStdin::controller);
     let stdout_controller = stdout.as_ref().map(ToolOutputWriterEntry::controller);
     let stderr_controller = stderr.as_ref().map(ToolOutputWriterEntry::controller);
@@ -939,39 +790,12 @@ where
     let stderr_completion_only = stderr
         .as_ref()
         .is_some_and(ToolOutputWriterEntry::completion_only);
-    // Guest counterparties need the same owner lane as a capable body. Session journals
-    // progress independently, so their streams stay live while the body owns the lane.
-    let stage_attachments = filesystem
-        == golem_common::model::entity::FilesystemCapability::Capable
-        && attachment_counterparty == ToolAttachmentCounterparty::Guest;
-    let mut deferred_cleanup =
-        if filesystem == golem_common::model::entity::FilesystemCapability::Capable {
-            if !deferred_admission_inserted && !deferred_admission.insert(parent.clone(), start) {
-                return Err(anyhow!(
-                    "capable tool operation was already registered for deferred admission"
-                ));
-            }
-            eager_deferred_cleanup.take().or_else(|| {
-                Some(DeferredAdmissionCleanup {
-                    table: deferred_admission.clone(),
-                    parent: parent.clone(),
-                    start: Some(start),
-                })
-            })
-        } else {
-            None
-        };
 
-    if pre_body_live_admission_cancelled {
+    if pre_body_live_admission_cancelled || execution.is_some_and(ToolExecution::is_cancelled) {
         return Box::pin(cancel_tool_before_body(
             accessor,
             durability,
             operation,
-            &deferred_admission,
-            &mut deferred_cleanup,
-            &parent,
-            start,
-            operation::BodyAdmissionState::Staging,
             stdin_controller.as_ref(),
             stdout_controller.as_ref(),
             stderr_controller.as_ref(),
@@ -979,38 +803,11 @@ where
         .await;
     }
 
-    if filesystem == golem_common::model::entity::FilesystemCapability::Incapable
-        && execution.is_some_and(ToolExecution::is_cancelled)
-    {
-        if !operation.settle_without_body(operation::BodyAdmissionState::Staging) {
-            return Err(anyhow!(
-                "tool invocation was fenced before pre-dispatch cancellation"
-            ));
-        }
-        return cancel_registered_tool_before_body(
-            accessor,
-            durability,
-            operation,
-            stdin_controller.as_ref(),
-            stdout_controller.as_ref(),
-            stderr_controller.as_ref(),
-        )
-        .await;
-    }
-
     if execution_mode == InvocationExecutionMode::Live {
         match operation.activate_live_attachment_memory_accounting().await {
             operation::ToolLiveAdmissionOutcome::Admitted => {}
             operation::ToolLiveAdmissionOutcome::ResourceExhausted => {
-                settle_resource_exhausted_admission(
-                    &operation,
-                    filesystem,
-                    &deferred_admission,
-                    &mut deferred_cleanup,
-                    &parent,
-                    start,
-                    call_mode,
-                )?;
+                settle_resource_exhausted_admission(&operation)?;
                 return complete_resource_exhausted_without_body(
                     accessor,
                     durability,
@@ -1022,28 +819,7 @@ where
                 .await;
             }
             operation::ToolLiveAdmissionOutcome::Cancelled => {
-                if filesystem == golem_common::model::entity::FilesystemCapability::Capable {
-                    return Box::pin(cancel_tool_before_body(
-                        accessor,
-                        durability,
-                        operation,
-                        &deferred_admission,
-                        &mut deferred_cleanup,
-                        &parent,
-                        start,
-                        operation::BodyAdmissionState::Staging,
-                        stdin_controller.as_ref(),
-                        stdout_controller.as_ref(),
-                        stderr_controller.as_ref(),
-                    ))
-                    .await;
-                }
-                if !operation.settle_without_body(operation::BodyAdmissionState::Staging) {
-                    return Err(anyhow!(
-                        "tool invocation was fenced before pre-dispatch cancellation"
-                    ));
-                }
-                return Box::pin(cancel_registered_tool_before_body(
+                return Box::pin(cancel_tool_before_body(
                     accessor,
                     durability,
                     operation,
@@ -1062,229 +838,24 @@ where
     }
 
     if let Some(stdin) = &stdin_controller {
-        if stage_attachments {
-            stdin.configure_completion();
-        } else {
-            stdin.configure_live();
-        }
+        stdin.configure_live();
     }
     if let Some(stdout) = &stdout_controller {
-        if stage_attachments || stdout_completion_only {
+        if stdout_completion_only {
             stdout.configure_completion();
         } else {
             stdout.configure_live();
         }
     }
     if let Some(stderr) = &stderr_controller {
-        if stage_attachments || stderr_completion_only {
+        if stderr_completion_only {
             stderr.configure_completion();
         } else {
             stderr.configure_live();
         }
     }
-    match filesystem {
-        golem_common::model::entity::FilesystemCapability::Incapable => {
-            if !operation.start_body_without_lane() {
-                return Err(anyhow!("tool invocation was fenced before dispatch"));
-            }
-        }
-        golem_common::model::entity::FilesystemCapability::Capable => {
-            if execution.is_some_and(ToolExecution::is_cancelled) {
-                return cancel_tool_before_body(
-                    accessor,
-                    durability,
-                    operation,
-                    &deferred_admission,
-                    &mut deferred_cleanup,
-                    &parent,
-                    start,
-                    operation::BodyAdmissionState::Staging,
-                    stdin_controller.as_ref(),
-                    stdout_controller.as_ref(),
-                    stderr_controller.as_ref(),
-                )
-                .await;
-            }
-            if stage_attachments && let Some(stdin) = &stdin_controller {
-                let stdin_observer = stdin.observer();
-                let terminal = match execution {
-                    Some(execution) => {
-                        tokio::select! {
-                            terminal = stdin_observer.wait_terminal() => terminal,
-                            _ = execution.cancelled() => {
-                                return cancel_tool_before_body(
-                                    accessor,
-                                    durability,
-                                    operation,
-                                    &deferred_admission,
-                                    &mut deferred_cleanup,
-                                    &parent,
-                                    start,
-                                    operation::BodyAdmissionState::Staging,
-                                    stdin_controller.as_ref(),
-                                    stdout_controller.as_ref(),
-                                    stderr_controller.as_ref(),
-                                ).await;
-                            }
-                        }
-                    }
-                    None => stdin_observer.wait_terminal().await,
-                };
-                if execution.is_some_and(ToolExecution::is_cancelled) {
-                    return cancel_tool_before_body(
-                        accessor,
-                        durability,
-                        operation,
-                        &deferred_admission,
-                        &mut deferred_cleanup,
-                        &parent,
-                        start,
-                        operation::BodyAdmissionState::Staging,
-                        stdin_controller.as_ref(),
-                        stdout_controller.as_ref(),
-                        stderr_controller.as_ref(),
-                    )
-                    .await;
-                }
-                let host_resource_exhausted = stdin
-                    .observer()
-                    .terminal_snapshot()
-                    .is_some_and(|terminal| terminal.host_resource_exhausted);
-                if host_resource_exhausted {
-                    settle_resource_exhausted_admission(
-                        &operation,
-                        filesystem,
-                        &deferred_admission,
-                        &mut deferred_cleanup,
-                        &parent,
-                        start,
-                        call_mode,
-                    )?;
-                    return complete_resource_exhausted_without_body(
-                        accessor,
-                        durability,
-                        operation,
-                        stdin_controller.as_ref(),
-                        stdout_controller.as_ref(),
-                        stderr_controller.as_ref(),
-                    )
-                    .await;
-                }
-                tracing::debug!(
-                    terminal = ?attachment::terminal_metadata(&terminal),
-                    "Capable tool stdin staging reached its terminal"
-                );
-                stdin.publish_completion();
-            }
-            if !operation.mark_body_ready()
-                || !deferred_admission.settle_staging(
-                    &parent,
-                    start,
-                    operation::DeferredAdmissionReadiness::Ready,
-                )
-            {
-                return Err(anyhow!(
-                    "tool invocation was fenced before lane registration"
-                ));
-            }
-            if call_mode == EntityCallMode::Synchronous {
-                deferred_admission
-                    .wait_and_register_cohort(
-                        &parent,
-                        operation::DeferredAdmissionCohort::ResultAwait(start),
-                        &[start],
-                        &owner_operations,
-                        &lane,
-                    )
-                    .await?;
-                deferred_cleanup
-                    .as_mut()
-                    .expect("capable call must own deferred admission")
-                    .disarm();
-            } else {
-                if execution.is_none() {
-                    return Err(anyhow!(
-                        "detached capable tool operation has no execution owner"
-                    ));
-                }
-                let execution = execution.expect("validated detached execution owner");
-                let registered = tokio::select! {
-                    registered = operation.wait_until_registered() => registered,
-                    _ = execution.cancelled() => {
-                        return if operation.admission_if_active()
-                            == Some(operation::BodyAdmissionState::Ready)
-                        {
-                            cancel_tool_before_body(
-                                accessor,
-                                durability,
-                                operation,
-                                &deferred_admission,
-                                &mut deferred_cleanup,
-                                &parent,
-                                start,
-                                operation::BodyAdmissionState::Ready,
-                                stdin_controller.as_ref(),
-                                stdout_controller.as_ref(),
-                                stderr_controller.as_ref(),
-                            ).await
-                        } else {
-                            deferred_cleanup
-                                .as_mut()
-                                .expect("capable call must own deferred admission")
-                                .disarm();
-                            cancel_registered_tool_before_body(
-                                accessor,
-                                durability,
-                                operation,
-                                stdin_controller.as_ref(),
-                                stdout_controller.as_ref(),
-                                stderr_controller.as_ref(),
-                            ).await
-                        };
-                    }
-                };
-                if !registered {
-                    return Err(anyhow!("tool invocation was fenced before registration"));
-                }
-                deferred_cleanup
-                    .as_mut()
-                    .expect("capable call must own deferred admission")
-                    .disarm();
-            }
-            let acquired = match execution {
-                Some(execution) => {
-                    tokio::select! {
-                        biased;
-                        _ = execution.cancelled() => {
-                            return cancel_registered_tool_before_body(
-                                accessor,
-                                durability,
-                                operation,
-                                stdin_controller.as_ref(),
-                                stdout_controller.as_ref(),
-                                stderr_controller.as_ref(),
-                            ).await;
-                        }
-                        acquired = operation.acquire_registered_body() => acquired?,
-                    }
-                }
-                None => operation.acquire_registered_body().await?,
-            };
-            if !acquired {
-                return Err(anyhow!("tool invocation was fenced before lane grant"));
-            }
-            if execution.is_some_and(ToolExecution::is_cancelled) {
-                return cancel_registered_tool_before_body(
-                    accessor,
-                    durability,
-                    operation,
-                    stdin_controller.as_ref(),
-                    stdout_controller.as_ref(),
-                    stderr_controller.as_ref(),
-                )
-                .await;
-            }
-        }
+    if !operation.start_body() {
+        return Err(anyhow!("tool invocation was fenced before dispatch"));
     }
 
     let active_agent = active_agents
@@ -1306,21 +877,27 @@ where
     };
     let EntityInvocationDescriptor::Tool(descriptor) = &context.descriptor;
     let scope = durability.scope().clone();
-    let result_streams = streams::session(&active_agent.primary(), &scope).await?;
     let caller_revision = accessor.revision;
     let has_input_streams =
         crate::durable_host::schema_value_stream::contains_stream(context.input.value());
-    let input =
-        streams::materialize_input(&result_streams, caller_revision, &context.input).await?;
+    let (result_streams, input) = match staged_input {
+        Some(staged) => staged,
+        None => {
+            let session = streams::session(&active_agent.primary(), &scope).await?;
+            let input =
+                streams::materialize_input(&session, caller_revision, &context.input).await?;
+            (session, input)
+        }
+    };
     let sidecar = ToolSidecarInvocation {
-        tool_name: tool_name.to_string(),
+        tool_name,
         position,
         command_path: descriptor.command_path.clone(),
         input,
         stdin,
         stdout,
         stderr,
-        principal: context.principal.clone(),
+        caller: context.caller.clone(),
         output_contract: descriptor.output_contract.clone(),
         result_streams: result_streams.clone(),
     };
@@ -1442,79 +1019,43 @@ where
             result.map(EntityBodyOutcome::Completed)
         }
     };
+    let Some(graph_registration) = graph_registration.take() else {
+        return Err(anyhow!("tool body has no place in the owner's call graph"));
+    };
     let body = match scope.activation().source() {
-        golem_common::model::entity::EntityActivationSource::Component { .. } => {
-            let invoke = ToolSidecarBody {
-                invocation: sidecar,
-                operation: operation_for_body,
-                cancellation,
-            };
-            match filesystem {
-                golem_common::model::entity::FilesystemCapability::Incapable => active_agent
-                    .start_registered_entity_invocation(
-                        scope,
-                        owner_component_metadata,
-                        call_mode,
-                        incapable_lane_ticket
-                            .take()
-                            .expect("incapable tool body must own its admission ticket"),
-                        invoke,
-                        finalize,
-                    ),
-                golem_common::model::entity::FilesystemCapability::Capable => active_agent
-                    .start_pre_acquired_entity_invocation(
-                        scope,
-                        owner_component_metadata,
-                        call_mode,
-                        invoke,
-                        finalize,
-                    ),
-            }
-        }
+        golem_common::model::entity::EntityActivationSource::Component { .. } => active_agent
+            .start_registered_entity_invocation(
+                scope,
+                owner_component_metadata,
+                call_mode,
+                graph_registration,
+                ToolSidecarBody {
+                    invocation: sidecar,
+                    operation: operation_for_body,
+                    cancellation,
+                },
+                finalize,
+            ),
         golem_common::model::entity::EntityActivationSource::Host { .. } => {
             let worker = active_agent.primary();
-            match filesystem {
-                golem_common::model::entity::FilesystemCapability::Incapable => active_agent
-                    .start_registered_native_entity_invocation(
+            active_agent.start_registered_native_entity_invocation(
+                scope,
+                call_mode,
+                graph_registration,
+                move |scope, registration, runner_abort| {
+                    Box::pin(invoke_native_tool(
+                        worker,
+                        owner_component_metadata,
                         scope,
-                        call_mode,
-                        incapable_lane_ticket
-                            .take()
-                            .expect("incapable native tool body must own its admission ticket"),
-                        move |scope, registration, runner_abort| {
-                            Box::pin(invoke_native_tool(
-                                worker,
-                                owner_component_metadata,
-                                scope,
-                                registration,
-                                sidecar,
-                                operation_for_body,
-                                cancellation,
-                                runner_abort,
-                            ))
-                        },
-                        finalize,
-                    ),
-                golem_common::model::entity::FilesystemCapability::Capable => active_agent
-                    .start_native_entity_invocation(
-                        None,
-                        scope,
-                        call_mode,
-                        move |scope, registration, runner_abort| {
-                            Box::pin(invoke_native_tool(
-                                worker,
-                                owner_component_metadata,
-                                scope,
-                                registration,
-                                sidecar,
-                                operation_for_body,
-                                cancellation,
-                                runner_abort,
-                            ))
-                        },
-                        finalize,
-                    ),
-            }
+                        registration,
+                        sidecar,
+                        operation_for_body,
+                        cancellation,
+                        runner_abort,
+                    ))
+                },
+                finalize,
+            )
         }
     };
     let body = match body {
@@ -1637,15 +1178,16 @@ where
                     .map_err(SessionError::into_trap)?;
             }
             publish_output_completions(
-                stage_attachments,
                 stdout_completion_only,
                 stderr_completion_only,
                 stdout_controller.as_ref(),
                 stderr_controller.as_ref(),
             );
-            let response =
-                streams::restore_response(&result_streams, decode_tool_terminal(*response)?)
-                    .await?;
+            let response = streams::restore_response(
+                &result_streams,
+                terminal_from_response(&response)?.result.clone(),
+            )
+            .await?;
             operation.settle().await?;
             Ok(response)
         }
@@ -1711,7 +1253,12 @@ where
                     .is_some()
             {
                 result_streams
-                    .fail("tool invocation was cancelled".to_string())
+                    .fail(
+                        golem_common::model::durable_stream::SessionFailure::Interrupted(
+                            InterruptKind::EntityCancellation,
+                        ),
+                        "tool invocation was cancelled".to_string(),
+                    )
                     .await
                     .map_err(SessionError::into_trap)?;
             }
@@ -1725,7 +1272,6 @@ where
                 );
             } else {
                 publish_output_completions(
-                    stage_attachments,
                     stdout_completion_only,
                     stderr_completion_only,
                     stdout_controller.as_ref(),

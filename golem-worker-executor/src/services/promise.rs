@@ -18,7 +18,7 @@ use crate::services::component;
 use crate::services::golem_config;
 use crate::services::oplog;
 use crate::services::worker;
-use crate::services::worker_activator::WorkerActivator;
+use crate::services::worker_activator::{ExactExistingDelivery, WorkerActivator};
 use crate::services::{
     HasComponentService, HasConfig, HasOplogService, HasWorkerService, UsesAllDeps,
 };
@@ -29,11 +29,11 @@ use crate::worker::status::calculate_last_known_status_with_checkpoint;
 use crate::workerctx::WorkerCtx;
 use async_trait::async_trait;
 use desert_rust::BinaryCodec;
+use futures::future::BoxFuture;
 
-use golem_common::model::agent::Principal;
-use golem_common::model::invocation_context::InvocationContextStack;
+use golem_common::model::environment::EnvironmentId;
 use golem_common::model::oplog::OplogIndex;
-use golem_common::model::{AgentId, AgentStatus, OwnedAgentId, PromiseId};
+use golem_common::model::{AgentFingerprint, AgentStatus, OwnedAgentId, PromiseId};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use std::collections::HashMap;
 #[cfg(test)]
@@ -168,23 +168,35 @@ pub trait PromiseService: Send + Sync {
     /// poll and complete for a given promise must be called on the same
     async fn create(
         &self,
-        agent_id: &AgentId,
+        owned_agent_id: &OwnedAgentId,
+        fingerprint: AgentFingerprint,
         oplog_idx: OplogIndex,
     ) -> Result<PromiseId, WorkerExecutorError>;
 
-    async fn poll(&self, promise_id: PromiseId) -> Result<PromiseHandle, WorkerExecutorError>;
+    /// Promise IDs carry no environment, so every operation on an existing promise takes the
+    /// environment of the agent that created it.
+    async fn poll(
+        &self,
+        environment_id: EnvironmentId,
+        promise_id: PromiseId,
+    ) -> Result<PromiseHandle, WorkerExecutorError>;
 
     /// Completes a promise with the given payload.
     /// If the promise was not completed before, it returns true. If the promise was completed before, it returns false.
     async fn complete(
         &self,
+        environment_id: EnvironmentId,
         promise_id: PromiseId,
         data: Vec<u8>,
     ) -> Result<bool, WorkerExecutorError>;
 
-    /// Persists completion and notifies registered handles without activating an agent.
+    /// Persists completion and notifies registered handles without activating an agent. The
+    /// caller excludes a concurrent removal of the agent's promises: `complete` through
+    /// `PromiseWorkerAccess::run_excluding_removal`, scheduled completion through the agent's
+    /// oplog lifecycle guard, which deletion holds too.
     async fn complete_without_wakeup(
         &self,
+        environment_id: EnvironmentId,
         promise_id: PromiseId,
         data: Vec<u8>,
     ) -> Result<bool, WorkerExecutorError>;
@@ -219,31 +231,45 @@ impl LazyPromiseService {
 }
 
 #[async_trait]
+#[golem_async_trait::region_simple]
 impl PromiseService for LazyPromiseService {
     async fn create(
         &self,
-        agent_id: &AgentId,
+        owned_agent_id: &OwnedAgentId,
+        fingerprint: AgentFingerprint,
         oplog_idx: OplogIndex,
     ) -> Result<PromiseId, WorkerExecutorError> {
         self.implementation()
             .await
-            .create(agent_id, oplog_idx)
+            .create(owned_agent_id, fingerprint, oplog_idx)
             .await
     }
 
-    async fn poll(&self, promise_id: PromiseId) -> Result<PromiseHandle, WorkerExecutorError> {
-        self.implementation().await.poll(promise_id).await
+    async fn poll(
+        &self,
+        environment_id: EnvironmentId,
+        promise_id: PromiseId,
+    ) -> Result<PromiseHandle, WorkerExecutorError> {
+        self.implementation()
+            .await
+            .poll(environment_id, promise_id)
+            .await
     }
 
     async fn complete(
         &self,
+        environment_id: EnvironmentId,
         promise_id: PromiseId,
         data: Vec<u8>,
     ) -> Result<bool, WorkerExecutorError> {
         crate::metrics::promises::record_promise_data_size(data.len());
         let start = std::time::Instant::now();
 
-        let result = self.implementation().await.complete(promise_id, data).await;
+        let result = self
+            .implementation()
+            .await
+            .complete(environment_id, promise_id, data)
+            .await;
 
         let outcome = match &result {
             Ok(true) => "fulfilled",
@@ -257,6 +283,7 @@ impl PromiseService for LazyPromiseService {
 
     async fn complete_without_wakeup(
         &self,
+        environment_id: EnvironmentId,
         promise_id: PromiseId,
         data: Vec<u8>,
     ) -> Result<bool, WorkerExecutorError> {
@@ -265,7 +292,7 @@ impl PromiseService for LazyPromiseService {
         let result = self
             .implementation()
             .await
-            .complete_without_wakeup(promise_id, data)
+            .complete_without_wakeup(environment_id, promise_id, data)
             .await;
         let outcome = match &result {
             Ok(true) => "fulfilled",
@@ -282,7 +309,7 @@ impl PromiseService for LazyPromiseService {
 }
 
 struct PromiseRegistry {
-    handles: HashMap<PromiseId, Weak<PromiseHandleInner>>,
+    handles: HashMap<(EnvironmentId, PromiseId), Weak<PromiseHandleInner>>,
 }
 
 impl PromiseRegistry {
@@ -292,7 +319,7 @@ impl PromiseRegistry {
         }
     }
 
-    fn get(&mut self, id: &PromiseId) -> Option<PromiseHandle> {
+    fn get(&mut self, id: &(EnvironmentId, PromiseId)) -> Option<PromiseHandle> {
         if let Some(weak) = self.handles.get(id)
             && let Some(inner) = weak.upgrade()
         {
@@ -301,7 +328,7 @@ impl PromiseRegistry {
         None
     }
 
-    fn get_or_insert(&mut self, id: &PromiseId) -> PromiseHandle {
+    fn get_or_insert(&mut self, id: &(EnvironmentId, PromiseId)) -> PromiseHandle {
         self.get(id).unwrap_or_else(|| {
             let handle = PromiseHandle::new();
             self.handles.insert(id.clone(), handle.downgrade());
@@ -319,12 +346,22 @@ impl PromiseRegistry {
 /// `All -> LazyPromiseService -> DefaultPromiseService -> All`.
 #[async_trait]
 pub trait PromiseWorkerAccess: Send + Sync {
-    /// Activates the worker that owns the given promise if it is in a
-    /// state that requires activation (Interrupted, Running, Suspended, Retrying).
+    /// Activates the incarnation that created the given promise if it is in a state that
+    /// requires activation (Interrupted, Running, Suspended, Retrying). Never creates an agent:
+    /// a missing agent or another incarnation is left alone.
     async fn activate_worker_if_needed(
         &self,
+        environment_id: EnvironmentId,
         promise_id: &PromiseId,
     ) -> Result<(), WorkerExecutorError>;
+
+    /// Runs `operation`, which checks and writes one of the agent's promises, while no removal of
+    /// the agent's state runs on this executor (`WorkerService::run_excluding_removal`).
+    async fn run_excluding_removal<'a>(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        operation: BoxFuture<'a, Result<bool, WorkerExecutorError>>,
+    ) -> Result<bool, WorkerExecutorError>;
 }
 
 pub struct DefaultPromiseService {
@@ -345,14 +382,16 @@ impl DefaultPromiseService {
         }
     }
 
-    async fn exists(&self, promise_id: &PromiseId) -> Result<bool, WorkerExecutorError> {
+    async fn exists(
+        &self,
+        environment_id: EnvironmentId,
+        promise_id: &PromiseId,
+    ) -> Result<bool, WorkerExecutorError> {
         self.key_value_storage
             .with("promise", "complete")
             .exists(
-                KeyValueStorageNamespace::Promise {
-                    agent_id: Arc::new(promise_id.agent_id.clone()),
-                },
-                &get_promise_redis_key(promise_id),
+                promise_namespace(environment_id, promise_id),
+                &promise_key(environment_id, promise_id),
             )
             .await
             .map_err(|err| {
@@ -364,16 +403,15 @@ impl DefaultPromiseService {
 
     async fn completed_data(
         &self,
+        environment_id: EnvironmentId,
         promise_id: &PromiseId,
     ) -> Result<Option<Vec<u8>>, WorkerExecutorError> {
         let state = self
             .key_value_storage
             .with_entity("promise", "get-completed", "promise")
             .get(
-                KeyValueStorageNamespace::Promise {
-                    agent_id: Arc::new(promise_id.agent_id.clone()),
-                },
-                &get_promise_result_redis_key(promise_id),
+                promise_namespace(environment_id, promise_id),
+                &promise_result_key(environment_id, promise_id),
             )
             .await
             .map_err(|err| {
@@ -390,25 +428,27 @@ impl DefaultPromiseService {
 }
 
 #[async_trait]
+#[golem_async_trait::region_simple]
 impl PromiseService for DefaultPromiseService {
     async fn create(
         &self,
-        agent_id: &AgentId,
+        owned_agent_id: &OwnedAgentId,
+        fingerprint: AgentFingerprint,
         oplog_idx: OplogIndex,
     ) -> Result<PromiseId, WorkerExecutorError> {
+        let environment_id = owned_agent_id.environment_id;
         let promise_id = PromiseId {
-            agent_id: agent_id.clone(),
+            agent_id: owned_agent_id.agent_id,
+            fingerprint,
             oplog_idx,
         };
         debug!("Created promise {promise_id}");
 
-        let key = get_promise_redis_key(&promise_id);
+        let key = promise_key(environment_id, &promise_id);
         self.key_value_storage
             .with_entity("promise", "create", "promise")
             .set_if_not_exists(
-                KeyValueStorageNamespace::Promise {
-                    agent_id: Arc::new(agent_id.clone()),
-                },
+                promise_namespace(environment_id, &promise_id),
                 &key,
                 &RedisPromiseState::Pending,
             )
@@ -425,15 +465,20 @@ impl PromiseService for DefaultPromiseService {
         Ok(promise_id)
     }
 
-    async fn poll(&self, promise_id: PromiseId) -> Result<PromiseHandle, WorkerExecutorError> {
+    async fn poll(
+        &self,
+        environment_id: EnvironmentId,
+        promise_id: PromiseId,
+    ) -> Result<PromiseHandle, WorkerExecutorError> {
+        let registry_key = (environment_id, promise_id.clone());
         // Fast path: a registered handle whose state is known to reflect storage.
-        if let Some(handle) = self.registry.lock().await.get(&promise_id)
+        if let Some(handle) = self.registry.lock().await.get(&registry_key)
             && handle.is_hydrated()
         {
             return Ok(handle);
         }
 
-        if !self.exists(&promise_id).await? {
+        if !self.exists(environment_id, &promise_id).await? {
             return Err(WorkerExecutorError::PromiseNotFound { promise_id });
         }
 
@@ -450,10 +495,10 @@ impl PromiseService for DefaultPromiseService {
         // already durable when the read failed would never reach its waiter.
         let handle = {
             let mut reg = self.registry.lock().await;
-            reg.get_or_insert(&promise_id)
+            reg.get_or_insert(&registry_key)
         };
 
-        if let Some(data) = self.completed_data(&promise_id).await? {
+        if let Some(data) = self.completed_data(environment_id, &promise_id).await? {
             let _ = handle.complete(data).await;
         }
         handle.mark_hydrated();
@@ -463,28 +508,38 @@ impl PromiseService for DefaultPromiseService {
 
     async fn complete(
         &self,
+        environment_id: EnvironmentId,
         promise_id: PromiseId,
         data: Vec<u8>,
     ) -> Result<bool, WorkerExecutorError> {
+        // Agent deletion removes the deleted incarnation's promises while it excludes this
+        // operation. The existence check and the write therefore both precede that removal, which
+        // then removes the row too, or both follow it and find no promise. Activation runs after
+        // the exclusion ends.
         let written = self
-            .complete_without_wakeup(promise_id.clone(), data)
+            .worker_access
+            .run_excluding_removal(
+                &OwnedAgentId::new(environment_id, &promise_id.agent_id),
+                self.complete_without_wakeup(environment_id, promise_id.clone(), data),
+            )
             .await?;
         // Retry activation even for duplicate completions: persistence may have succeeded before
         // an earlier activation failed.
         self.worker_access
-            .activate_worker_if_needed(&promise_id)
+            .activate_worker_if_needed(environment_id, &promise_id)
             .await?;
         Ok(written)
     }
 
     async fn complete_without_wakeup(
         &self,
+        environment_id: EnvironmentId,
         promise_id: PromiseId,
         data: Vec<u8>,
     ) -> Result<bool, WorkerExecutorError> {
-        let key = get_promise_result_redis_key(&promise_id);
+        let key = promise_result_key(environment_id, &promise_id);
 
-        if !self.exists(&promise_id).await? {
+        if !self.exists(environment_id, &promise_id).await? {
             return Err(WorkerExecutorError::PromiseNotFound { promise_id });
         };
 
@@ -492,9 +547,7 @@ impl PromiseService for DefaultPromiseService {
             .key_value_storage
             .with_entity("promise", "complete", "promise")
             .set_if_not_exists(
-                KeyValueStorageNamespace::Promise {
-                    agent_id: Arc::new(promise_id.agent_id.clone()),
-                },
+                promise_namespace(environment_id, &promise_id),
                 &key,
                 &RedisPromiseState::Complete(data.clone()),
             )
@@ -511,11 +564,11 @@ impl PromiseService for DefaultPromiseService {
         } else {
             // A duplicate must wake waiters with the payload stored by the
             // original completion, not its own payload.
-            self.completed_data(&promise_id).await?
+            self.completed_data(environment_id, &promise_id).await?
         };
         let handle = {
             let mut reg = self.registry.lock().await;
-            reg.get(&promise_id)
+            reg.get(&(environment_id, promise_id.clone()))
         };
         if let (Some(handle), Some(data)) = (handle, completed_data) {
             let _ = handle.complete(data).await;
@@ -603,34 +656,29 @@ impl HasWorkerService for StatusDeps {
 impl<Ctx: WorkerCtx> PromiseWorkerAccess for DefaultPromiseWorkerAccess<Ctx> {
     async fn activate_worker_if_needed(
         &self,
+        environment_id: EnvironmentId,
         promise_id: &PromiseId,
     ) -> Result<(), WorkerExecutorError> {
-        let agent_id = promise_id.agent_id.clone();
+        let owned_agent_id = OwnedAgentId::new(environment_id, &promise_id.agent_id);
 
-        let component_metadata = self
-            .component_service
-            .get_metadata(agent_id.component_id, None)
-            .await?;
-
-        let owned_agent_id = OwnedAgentId {
-            environment_id: component_metadata.environment_id,
-            agent_id,
-        };
-
-        // Check if worker is active first, otherwise fall back to stored metadata
+        // Check if worker is active first, otherwise fall back to stored metadata. Only the
+        // incarnation that created the promise is activated; a deleted or re-created agent is not.
         let metadata = if let Some(worker) = self.active_agents.try_get(&owned_agent_id).await {
-            crate::worker::Worker::get_latest_metadata(worker.all(), &owned_agent_id)
-                .await?
-                .ok_or_else(|| {
-                    WorkerExecutorError::runtime(
-                        "worker disappeared while activating worker for promise",
-                    )
-                })?
+            if worker.get_initial_worker_metadata().fingerprint != promise_id.fingerprint {
+                return Ok(());
+            }
+            match crate::worker::Worker::get_latest_metadata(worker.all(), &owned_agent_id).await? {
+                Some(metadata) => metadata,
+                None => return Ok(()),
+            }
         } else if let Some(worker::GetWorkerMetadataResult {
             mut initial_worker_metadata,
             last_known_status,
         }) = self.worker_service.get(&owned_agent_id).await?
         {
+            if initial_worker_metadata.fingerprint != promise_id.fingerprint {
+                return Ok(());
+            }
             let status_deps = StatusDeps {
                 oplog_service: self.oplog_service.clone(),
                 config: self.config.clone(),
@@ -638,7 +686,7 @@ impl<Ctx: WorkerCtx> PromiseWorkerAccess for DefaultPromiseWorkerAccess<Ctx> {
                 worker_service: self.worker_service.clone(),
             };
             let agent_mode = initial_worker_metadata.agent_mode;
-            let last_known_status = calculate_last_known_status_with_checkpoint(
+            let Some(last_known_status) = calculate_last_known_status_with_checkpoint(
                 &status_deps,
                 &owned_agent_id,
                 initial_worker_metadata.fingerprint,
@@ -647,51 +695,82 @@ impl<Ctx: WorkerCtx> PromiseWorkerAccess for DefaultPromiseWorkerAccess<Ctx> {
             )
             .await
             .map_err(WorkerExecutorError::from)?
-            .ok_or_else(|| {
-                WorkerExecutorError::runtime(
-                    "worker oplog disappeared while activating worker for promise",
-                )
-            })?;
+            else {
+                return Ok(());
+            };
             initial_worker_metadata.last_known_status = last_known_status;
             initial_worker_metadata
         } else {
-            return Err(WorkerExecutorError::worker_not_found(
-                owned_agent_id.agent_id(),
-            ));
+            return Ok(());
         };
+
+        if metadata.fingerprint != promise_id.fingerprint {
+            return Ok(());
+        }
 
         let should_activate = match &metadata.last_known_status.status {
             AgentStatus::Interrupted
             | AgentStatus::Running
             | AgentStatus::Suspended
             | AgentStatus::Retrying => true,
-            AgentStatus::Exited | AgentStatus::Failed | AgentStatus::Idle => false,
+            AgentStatus::Exited
+            | AgentStatus::Failed
+            | AgentStatus::Idle
+            | AgentStatus::Sandboxed => false,
         };
 
         if should_activate {
+            // Never creates: an agent deleted or re-created since the check above is left alone.
             self.worker_activator
-                .get_or_create_running(
+                .enqueue_exact_existing(
                     &owned_agent_id,
-                    None,
-                    Vec::new(),
-                    None,
-                    None,
-                    &InvocationContextStack::fresh(),
-                    Principal::anonymous(),
+                    promise_id.fingerprint,
+                    ExactExistingDelivery::Resume,
                 )
                 .await?;
         }
 
         Ok(())
     }
+
+    async fn run_excluding_removal<'a>(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        operation: BoxFuture<'a, Result<bool, WorkerExecutorError>>,
+    ) -> Result<bool, WorkerExecutorError> {
+        self.worker_service
+            .run_excluding_removal(&owned_agent_id.agent_id, operation)
+            .await
+    }
 }
 
-fn get_promise_redis_key(promise_id: &PromiseId) -> String {
-    promise_id.to_redis_key()
+/// The storage namespace of the promises of one agent incarnation.
+pub fn promise_namespace_of(
+    owned_agent_id: &OwnedAgentId,
+    fingerprint: AgentFingerprint,
+) -> KeyValueStorageNamespace {
+    KeyValueStorageNamespace::Promise {
+        owned_agent_id: owned_agent_id.clone(),
+        fingerprint,
+    }
 }
 
-fn get_promise_result_redis_key(promise_id: &PromiseId) -> String {
-    format!("{}:completed", promise_id.to_redis_key())
+fn promise_namespace(
+    environment_id: EnvironmentId,
+    promise_id: &PromiseId,
+) -> KeyValueStorageNamespace {
+    promise_namespace_of(
+        &OwnedAgentId::new(environment_id, &promise_id.agent_id),
+        promise_id.fingerprint,
+    )
+}
+
+fn promise_key(environment_id: EnvironmentId, promise_id: &PromiseId) -> String {
+    promise_id.storage_key(environment_id)
+}
+
+fn promise_result_key(environment_id: EnvironmentId, promise_id: &PromiseId) -> String {
+    format!("{}:completed", promise_id.storage_key(environment_id))
 }
 
 #[derive(Debug, Eq, PartialEq, BinaryCodec)]
@@ -728,21 +807,28 @@ impl PromiseServiceMock {
 
 #[cfg(test)]
 #[async_trait]
+#[golem_async_trait::region_simple]
 impl PromiseService for PromiseServiceMock {
     async fn create(
         &self,
-        _agent_id: &AgentId,
+        _owned_agent_id: &OwnedAgentId,
+        _fingerprint: AgentFingerprint,
         _oplog_idx: OplogIndex,
     ) -> Result<PromiseId, WorkerExecutorError> {
         unimplemented!()
     }
 
-    async fn poll(&self, _promise_id: PromiseId) -> Result<PromiseHandle, WorkerExecutorError> {
+    async fn poll(
+        &self,
+        _environment_id: EnvironmentId,
+        _promise_id: PromiseId,
+    ) -> Result<PromiseHandle, WorkerExecutorError> {
         unimplemented!()
     }
 
     async fn complete(
         &self,
+        _environment_id: EnvironmentId,
         promise_id: PromiseId,
         _data: Vec<u8>,
     ) -> Result<bool, WorkerExecutorError> {
@@ -752,10 +838,11 @@ impl PromiseService for PromiseServiceMock {
 
     async fn complete_without_wakeup(
         &self,
+        environment_id: EnvironmentId,
         promise_id: PromiseId,
         data: Vec<u8>,
     ) -> Result<bool, WorkerExecutorError> {
-        self.complete(promise_id, data).await
+        self.complete(environment_id, promise_id, data).await
     }
 
     async fn cleanup(&self) {}
@@ -769,7 +856,7 @@ mod tests {
         FaultInjectingKeyValueStorage, KeyValueStorageFaults,
     };
     use crate::storage::keyvalue::memory::InMemoryKeyValueStorage;
-    use golem_common::base_model::component::ComponentId;
+    use golem_common::model::AgentId;
     use proptest::prelude::*;
     use std::sync::Arc;
     use test_r::test;
@@ -784,18 +871,29 @@ mod tests {
     impl PromiseWorkerAccess for NoopPromiseWorkerAccess {
         async fn activate_worker_if_needed(
             &self,
+            _environment_id: EnvironmentId,
             _promise_id: &PromiseId,
         ) -> Result<(), WorkerExecutorError> {
             Ok(())
         }
+
+        async fn run_excluding_removal<'a>(
+            &self,
+            _owned_agent_id: &OwnedAgentId,
+            operation: futures::future::BoxFuture<'a, Result<bool, WorkerExecutorError>>,
+        ) -> Result<bool, WorkerExecutorError> {
+            operation.await
+        }
+    }
+
+    fn environment_id() -> EnvironmentId {
+        EnvironmentId(Uuid::from_u128(1))
     }
 
     fn promise_id() -> PromiseId {
         PromiseId {
-            agent_id: AgentId {
-                component_id: ComponentId(Uuid::new_v4()),
-                agent_id: "promise-test".to_string(),
-            },
+            agent_id: AgentId::from_parts(7, Uuid::new_v4().as_u128() >> 38),
+            fingerprint: AgentFingerprint::new(),
             oplog_idx: OplogIndex::from_u64(1),
         }
     }
@@ -808,7 +906,11 @@ mod tests {
         );
         let expected_id = promise_id();
         let id = service
-            .create(&expected_id.agent_id, expected_id.oplog_idx)
+            .create(
+                &OwnedAgentId::new(environment_id(), &expected_id.agent_id),
+                expected_id.fingerprint,
+                expected_id.oplog_idx,
+            )
             .await
             .unwrap();
 
@@ -816,18 +918,30 @@ mod tests {
         assert!(service.registry.lock().await.handles.is_empty());
 
         let payload = vec![3, 17, 42];
-        assert!(service.complete(id.clone(), payload.clone()).await.unwrap());
+        assert!(
+            service
+                .complete(environment_id(), id.clone(), payload.clone())
+                .await
+                .unwrap()
+        );
         assert!(service.registry.lock().await.handles.is_empty());
 
-        let handle = service.poll(id.clone()).await.unwrap();
+        let handle = service.poll(environment_id(), id.clone()).await.unwrap();
         assert_eq!(handle.get().await, Some(payload));
-        let second_handle = service.poll(id.clone()).await.unwrap();
+        let second_handle = service.poll(environment_id(), id.clone()).await.unwrap();
         assert!(Arc::ptr_eq(&handle.inner, &second_handle.inner));
 
         let weak = handle.downgrade();
         drop(handle);
         service.cleanup().await;
-        assert!(service.registry.lock().await.get(&id).is_some());
+        assert!(
+            service
+                .registry
+                .lock()
+                .await
+                .get(&(environment_id(), id.clone()))
+                .is_some()
+        );
 
         drop(second_handle);
         assert!(weak.upgrade().is_none());
@@ -835,13 +949,88 @@ mod tests {
         assert!(service.registry.lock().await.handles.is_empty());
     }
 
+    /// A re-created agent keeps its agent ID and starts its oplog again, so its promises reuse
+    /// the oplog indexes of the deleted incarnation. Only the fingerprint tells them apart.
+    #[test]
+    async fn promises_of_two_incarnations_or_environments_are_separate() {
+        let storage = Arc::new(InMemoryKeyValueStorage::new());
+        let service =
+            DefaultPromiseService::new(storage.clone(), Arc::new(NoopPromiseWorkerAccess));
+        let current = promise_id();
+        let deleted = PromiseId {
+            fingerprint: AgentFingerprint::new(),
+            ..current.clone()
+        };
+        assert_ne!(
+            promise_namespace(environment_id(), &current),
+            promise_namespace(environment_id(), &deleted)
+        );
+
+        let current = service
+            .create(
+                &OwnedAgentId::new(environment_id(), &current.agent_id),
+                current.fingerprint,
+                current.oplog_idx,
+            )
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            service.poll(environment_id(), deleted.clone()).await,
+            Err(WorkerExecutorError::PromiseNotFound { .. })
+        ));
+        let other_environment = EnvironmentId(Uuid::from_u128(2));
+        assert!(matches!(
+            service.poll(other_environment, current.clone()).await,
+            Err(WorkerExecutorError::PromiseNotFound { .. })
+        ));
+        assert!(matches!(
+            service
+                .complete(other_environment, current.clone(), vec![1])
+                .await,
+            Err(WorkerExecutorError::PromiseNotFound { .. })
+        ));
+        assert!(matches!(
+            service
+                .complete(environment_id(), deleted.clone(), vec![1])
+                .await,
+            Err(WorkerExecutorError::PromiseNotFound { .. })
+        ));
+        assert!(
+            storage
+                .keys(
+                    "test",
+                    "test",
+                    promise_namespace(environment_id(), &deleted)
+                )
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        let handle = service
+            .poll(environment_id(), current.clone())
+            .await
+            .unwrap();
+        assert!(!handle.is_ready().await);
+        assert!(
+            service
+                .complete(environment_id(), current, vec![2])
+                .await
+                .unwrap()
+        );
+        assert_eq!(handle.get().await, Some(vec![2]));
+    }
+
     #[test]
     async fn local_completion_updates_handle_before_returning() {
         let promise_id = promise_id();
         let mut registry = PromiseRegistry::new();
-        let handle = registry.get_or_insert(&promise_id);
+        let handle = registry.get_or_insert(&(environment_id(), promise_id.clone()));
 
-        let completion_handle = registry.get(&promise_id).unwrap();
+        let completion_handle = registry
+            .get(&(environment_id(), promise_id.clone()))
+            .unwrap();
         let _ = completion_handle.complete(vec![1]).await;
 
         assert_eq!(handle.get().await, Some(vec![1]));
@@ -864,11 +1053,28 @@ mod tests {
             DefaultPromiseService::new(storage.clone(), Arc::new(NoopPromiseWorkerAccess));
         let service_b = DefaultPromiseService::new(storage, Arc::new(NoopPromiseWorkerAccess));
         let id = promise_id();
-        let id = service_a.create(&id.agent_id, id.oplog_idx).await.unwrap();
-        let handle = service_b.poll(id.clone()).await.unwrap();
+        let id = service_a
+            .create(
+                &OwnedAgentId::new(environment_id(), &id.agent_id),
+                id.fingerprint,
+                id.oplog_idx,
+            )
+            .await
+            .unwrap();
+        let handle = service_b.poll(environment_id(), id.clone()).await.unwrap();
 
-        assert!(service_a.complete(id.clone(), vec![1]).await.unwrap());
-        assert!(!service_b.complete(id, vec![2]).await.unwrap());
+        assert!(
+            service_a
+                .complete(environment_id(), id.clone(), vec![1])
+                .await
+                .unwrap()
+        );
+        assert!(
+            !service_b
+                .complete(environment_id(), id, vec![2])
+                .await
+                .unwrap()
+        );
         assert_eq!(handle.get().await, Some(vec![1]));
     }
 
@@ -878,9 +1084,18 @@ mod tests {
     impl PromiseWorkerAccess for RefusePromiseActivation {
         async fn activate_worker_if_needed(
             &self,
+            _environment_id: EnvironmentId,
             _promise_id: &PromiseId,
         ) -> Result<(), WorkerExecutorError> {
             Err(WorkerExecutorError::runtime("activation refused"))
+        }
+
+        async fn run_excluding_removal<'a>(
+            &self,
+            _owned_agent_id: &OwnedAgentId,
+            operation: futures::future::BoxFuture<'a, Result<bool, WorkerExecutorError>>,
+        ) -> Result<bool, WorkerExecutorError> {
+            operation.await
         }
     }
 
@@ -891,12 +1106,19 @@ mod tests {
             DefaultPromiseService::new(storage.clone(), Arc::new(RefusePromiseActivation));
         let service_b = DefaultPromiseService::new(storage, Arc::new(RefusePromiseActivation));
         let id = promise_id();
-        let id = service_a.create(&id.agent_id, id.oplog_idx).await.unwrap();
-        let handle_a = service_a.poll(id.clone()).await.unwrap();
-        let handle_b = service_b.poll(id.clone()).await.unwrap();
+        let id = service_a
+            .create(
+                &OwnedAgentId::new(environment_id(), &id.agent_id),
+                id.fingerprint,
+                id.oplog_idx,
+            )
+            .await
+            .unwrap();
+        let handle_a = service_a.poll(environment_id(), id.clone()).await.unwrap();
+        let handle_b = service_b.poll(environment_id(), id.clone()).await.unwrap();
         assert!(
             service_a
-                .complete_without_wakeup(id.clone(), vec![1])
+                .complete_without_wakeup(environment_id(), id.clone(), vec![1])
                 .await
                 .unwrap()
         );
@@ -907,7 +1129,7 @@ mod tests {
         assert!(futures::FutureExt::now_or_never(waiting.as_mut()).is_none());
         assert!(
             !service_b
-                .complete_without_wakeup(id.clone(), vec![2])
+                .complete_without_wakeup(environment_id(), id.clone(), vec![2])
                 .await
                 .unwrap()
         );
@@ -916,7 +1138,12 @@ mod tests {
             .unwrap();
         assert_eq!(handle_b.get().await, Some(vec![1]));
         // Ordinary completion still propagates activation failures, including on duplicates.
-        assert!(service_b.complete(id, vec![3]).await.is_err());
+        assert!(
+            service_b
+                .complete(environment_id(), id, vec![3])
+                .await
+                .is_err()
+        );
         assert_eq!(handle_b.get().await, Some(vec![1]));
     }
 
@@ -940,8 +1167,20 @@ mod tests {
         let completer = DefaultPromiseService::new(storage, Arc::new(NoopPromiseWorkerAccess));
 
         let id = promise_id();
-        let id = service.create(&id.agent_id, id.oplog_idx).await.unwrap();
-        assert!(completer.complete(id.clone(), vec![1]).await.unwrap());
+        let id = service
+            .create(
+                &OwnedAgentId::new(environment_id(), &id.agent_id),
+                id.fingerprint,
+                id.oplog_idx,
+            )
+            .await
+            .unwrap();
+        assert!(
+            completer
+                .complete(environment_id(), id.clone(), vec![1])
+                .await
+                .unwrap()
+        );
 
         // The first poll registers the handle, then pauses in its result read, which will fail.
         let gate = faults.gate_next(
@@ -951,12 +1190,12 @@ mod tests {
         let first = tokio::spawn({
             let service = service.clone();
             let id = id.clone();
-            async move { service.poll(id).await }
+            async move { service.poll(environment_id(), id).await }
         });
         gate.entered().await;
 
         // The second poll finds the registered handle. It must not stop there.
-        let second = service.poll(id.clone()).await.unwrap();
+        let second = service.poll(environment_id(), id.clone()).await.unwrap();
         assert!(
             second.is_ready().await,
             "a poll that found an unhydrated handle returned it without reading storage"
@@ -966,7 +1205,7 @@ mod tests {
         assert!(first.await.unwrap().is_err());
 
         // And the failure left nothing behind that a later poll would trust.
-        let third = service.poll(id).await.unwrap();
+        let third = service.poll(environment_id(), id).await.unwrap();
         assert_eq!(third.get().await, Some(vec![1]));
     }
 

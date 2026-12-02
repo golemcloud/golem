@@ -13,10 +13,9 @@
 // limitations under the License.
 
 use super::{
-    AttachmentController, BodyAdmissionState, LiveAttachmentPreparationRollback, OperationState,
-    OplogIndex, OwnerToolOperation, SerializableToolAdmissionRefusal,
-    ToolAttachmentAdmissionRejection, ToolLiveAdmissionOutcome, ToolLiveAdmissionState,
-    ToolOperationWinner, WorkerExecutorError,
+    AttachmentController, LiveAttachmentPreparationRollback, OperationState, OplogIndex,
+    OwnerToolOperation, SerializableToolAdmissionRefusal, ToolAttachmentAdmissionRejection,
+    ToolLiveAdmissionOutcome, ToolLiveAdmissionState, ToolOperationWinner, WorkerExecutorError,
 };
 
 impl LiveAttachmentPreparationRollback {
@@ -220,7 +219,7 @@ impl OwnerToolOperation {
         boundary: &SerializableToolAdmissionRefusal,
     ) -> Result<(), WorkerExecutorError> {
         let mut changes = self.subscribe();
-        let Some((expected, _)) = self.expected_admission_refusal() else {
+        let Some((expected, expected_index)) = self.expected_admission_refusal() else {
             return Ok(());
         };
         let disposal = self.expected_disposal_refusal().is_some();
@@ -238,6 +237,7 @@ impl OwnerToolOperation {
                 }
                 _ => {
                     return Err(WorkerExecutorError::unexpected_oplog_entry(
+                        expected_index,
                         "recorded tool admission refusal",
                         "tool settled before its recorded refusal was observed",
                     ));
@@ -350,26 +350,12 @@ impl OwnerToolOperation {
         }
     }
 
-    pub(crate) fn admission_if_active(&self) -> Option<BodyAdmissionState> {
-        self.owner
-            .state
-            .lock()
-            .unwrap()
-            .operations
-            .get(&self.id)
-            .map(|operation| operation.state.admission())
+    pub(crate) fn settle_without_body(&self) -> bool {
+        self.transition_admission(OperationState::settle_without_body)
     }
 
-    pub(crate) fn settle_without_body(&self, expected: BodyAdmissionState) -> bool {
-        self.transition_admission(|state| state.settle_without_body(expected))
-    }
-
-    pub(crate) fn mark_body_ready(&self) -> bool {
-        self.transition_admission(OperationState::mark_body_ready)
-    }
-
-    pub(crate) fn start_body_without_lane(&self) -> bool {
-        self.transition_admission(OperationState::start_body_without_lane)
+    pub(crate) fn start_body(&self) -> bool {
+        self.transition_admission(OperationState::start_body)
     }
 
     fn transition_admission(&self, transition: impl FnOnce(&mut OperationState) -> bool) -> bool {

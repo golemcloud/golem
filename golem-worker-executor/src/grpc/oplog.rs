@@ -16,25 +16,41 @@ use super::{
     GetOplogEntryRequest, GetOplogEntryResponse, GetOplogRequest, GetOplogResponse, HasAll,
     HasComponentService, HasOplogService, HasWorkerService, OplogIndex, OwnedSemaphorePermit,
     PublicOplogPageLimits, SearchOplogRequest, SearchOplogResponse, Status, Stream, UsesAllDeps,
-    WorkerCtx, WorkerExecutorError, WorkerExecutorImpl, extract_owned_agent_id,
-    find_component_revision_at, get_public_oplog_entry, get_public_oplog_page, golem, min,
-    search_public_oplog_page,
+    WorkerCtx, WorkerExecutorError, WorkerExecutorImpl, check_oplog_cursor_query,
+    extract_owned_agent_id, get_public_oplog_entry, get_public_oplog_page,
+    get_public_oplog_range_page, golem, min, oplog_page_cursor, oplog_page_start,
+    oplog_range_allowance, search_public_oplog_page,
 };
 use crate::model::public_oplog::PublicOplogSearchQuery;
+use golem_common::base_model::caller::ClaimVisibility;
 use golem_common::model::Timestamp;
+use golem_common::model::lucene::Query;
 
 impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 'static>
     WorkerExecutorImpl<Ctx, Svcs>
 {
     /// Limits of an oplog page that this executor returns to a remote caller. They keep the
-    /// page below the gRPC message size limit; `GetOplogEntry` returns the omitted entries.
-    fn oplog_query_limits(&self, requested_count: u64) -> PublicOplogPageLimits {
+    /// page below the gRPC message size limit; `GetOplogEntry` returns the omitted entries. A
+    /// page of no entries is refused: its cursor would point to where it started, and a caller
+    /// that follows cursors would never end.
+    fn oplog_query_limits(
+        &self,
+        requested_count: u64,
+    ) -> Result<PublicOplogPageLimits, WorkerExecutorError> {
+        if requested_count == 0 {
+            return Err(WorkerExecutorError::invalid_request(
+                "the count of an oplog page must be at least 1",
+            ));
+        }
         let limits = &self.services.config().limits;
-        PublicOplogPageLimits {
-            count: min(requested_count as usize, limits.max_oplog_query_pages_size),
+        Ok(PublicOplogPageLimits {
+            count: min(
+                requested_count as usize,
+                limits.max_oplog_query_pages_size.get(),
+            ),
             max_bytes: limits.max_oplog_query_page_bytes,
             max_entry_bytes: limits.max_inline_oplog_entry_size,
-        }
+        })
     }
 
     pub(super) async fn get_oplog_internal(
@@ -44,6 +60,8 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         let owned_agent_id =
             extract_owned_agent_id(&request, |r| &r.agent_id, |r| &r.environment_id)?;
         self.ensure_worker_belongs_to_this_executor(&owned_agent_id)?;
+        let cursor = request.cursor.map(Into::into);
+        check_oplog_cursor_query(&owned_agent_id, cursor.as_ref(), None)?;
 
         let component_service = self.component_service();
         let identity = self
@@ -58,65 +76,81 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         let agent_mode = identity.agent_mode;
         let agent_type_name = &identity.create_parameters().agent_type_name;
 
-        let chunk = match request.cursor {
-            Some(cursor) => {
-                let current_component_revision =
-                    cursor.current_component_revision.try_into().map_err(|e| {
-                        WorkerExecutorError::invalid_request(format!(
-                            "failed converting component_revision: {e}"
-                        ))
-                    })?;
+        let limits = self.oplog_query_limits(request.count)?;
+        let claims = ClaimVisibility::from_protobuf(request.claims)
+            .map_err(WorkerExecutorError::invalid_request)?;
+        let retention = self
+            .oplog_service()
+            .retention(&owned_agent_id, agent_mode)
+            .await?;
+        if let Some(to) = request.to_oplog_index {
+            let allowance = oplog_range_allowance(
+                request.scan_allowance.map(Into::into),
+                self.services.config().limits.scan_budget,
+            );
+            let page = get_public_oplog_range_page(
+                component_service,
+                self.oplog_service(),
+                &owned_agent_id,
+                agent_mode,
+                retention,
+                identity.create_parameters().component_id,
+                identity.create_parameters().owner_kind,
+                agent_type_name.as_ref(),
+                cursor,
+                request.from_oplog_index.map(OplogIndex::from_u64),
+                OplogIndex::from_u64(to),
+                limits,
+                allowance,
+                claims,
+            )
+            .await?;
+            return Ok(GetOplogResponse {
+                result: Some(
+                    golem::workerexecutor::v1::get_oplog_response::Result::Success(
+                        golem::workerexecutor::v1::GetOplogSuccessResponse {
+                            entries: page.entries,
+                            next: page.next.map(Into::into),
+                            first_index_in_chunk: page.first_index_in_chunk.into(),
+                            last_index: page.last_index.into(),
+                            scan: Some(page.scan.into()),
+                        },
+                    ),
+                ),
+            });
+        }
+        let (start, start_component_revision) = oplog_page_start(
+            self.oplog_service(),
+            &owned_agent_id,
+            agent_mode,
+            retention,
+            cursor,
+            request.from_oplog_index.map(OplogIndex::from_u64),
+        )
+        .await?;
+        let chunk = get_public_oplog_page(
+            component_service,
+            self.oplog_service(),
+            &owned_agent_id,
+            agent_mode,
+            retention,
+            identity.create_parameters().component_id,
+            identity.create_parameters().owner_kind,
+            agent_type_name.as_ref(),
+            start_component_revision,
+            start,
+            limits,
+            claims,
+        )
+        .await?;
 
-                get_public_oplog_page(
-                    component_service.clone(),
-                    self.oplog_service(),
-                    &owned_agent_id,
-                    agent_mode,
-                    identity.create_parameters().component_id,
-                    identity.create_parameters().owner_kind,
-                    agent_type_name.as_ref(),
-                    current_component_revision,
-                    OplogIndex::from_u64(cursor.next_oplog_index),
-                    self.oplog_query_limits(request.count),
-                )
-                .await
-                .map_err(WorkerExecutorError::unknown)?
-            }
-            None => {
-                let start = OplogIndex::from_u64(request.from_oplog_index);
-                let initial_component_revision = find_component_revision_at(
-                    self.oplog_service(),
-                    &owned_agent_id,
-                    agent_mode,
-                    start,
-                )
-                .await?;
-
-                get_public_oplog_page(
-                    component_service.clone(),
-                    self.oplog_service(),
-                    &owned_agent_id,
-                    agent_mode,
-                    identity.create_parameters().component_id,
-                    identity.create_parameters().owner_kind,
-                    agent_type_name.as_ref(),
-                    initial_component_revision,
-                    start,
-                    self.oplog_query_limits(request.count),
-                )
-                .await
-                .map_err(WorkerExecutorError::unknown)?
-            }
-        };
-
-        let next = if chunk.entries.is_empty() {
-            None
-        } else {
-            Some(golem::worker::OplogCursor {
-                next_oplog_index: chunk.next_oplog_index.into(),
-                current_component_revision: chunk.current_component_revision.into(),
-            })
-        };
+        let next = oplog_page_cursor(
+            chunk.next_oplog_index,
+            chunk.current_component_revision,
+            chunk.last_index,
+            None,
+        )
+        .map(Into::into);
 
         Ok(GetOplogResponse {
             result: Some(
@@ -126,6 +160,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                         next,
                         first_index_in_chunk: chunk.first_index_in_chunk.into(),
                         last_index: chunk.last_index.into(),
+                        scan: None,
                     },
                 ),
             ),
@@ -175,6 +210,8 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             agent_type_name.as_ref(),
             OplogIndex::from_u64(request.oplog_index),
             component_revision,
+            ClaimVisibility::from_protobuf(request.claims)
+                .map_err(WorkerExecutorError::invalid_request)?,
         )
         .await?;
         let entry: golem::worker::OplogEntryWithIndex =
@@ -190,6 +227,32 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             extract_owned_agent_id(&request, |r| &r.agent_id, |r| &r.environment_id)?;
 
         self.ensure_worker_belongs_to_this_executor(&owned_agent_id)?;
+        let cursor = request.cursor.map(Into::into);
+        let query_key = serde_json::to_string(&(
+            &request.query,
+            request.from_timestamp_millis,
+            request.to_timestamp_millis,
+        ))
+        .expect("oplog search parameters serialize");
+        check_oplog_cursor_query(&owned_agent_id, cursor.as_ref(), Some(&query_key))?;
+        if request
+            .from_timestamp_millis
+            .zip(request.to_timestamp_millis)
+            .is_some_and(|(from, to)| from > to)
+        {
+            return Err(WorkerExecutorError::invalid_request(
+                "oplog search 'from' must not be later than 'to'",
+            ));
+        }
+        let text = (!request.query.trim().is_empty())
+            .then(|| Query::parse(&request.query))
+            .transpose()
+            .map_err(WorkerExecutorError::unknown)?;
+        let query = PublicOplogSearchQuery {
+            text: text.as_ref(),
+            from: request.from_timestamp_millis.map(Timestamp::from),
+            to: request.to_timestamp_millis.map(Timestamp::from),
+        };
 
         let component_service = self.component_service();
         let identity = self
@@ -201,90 +264,49 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                     "agent {owned_agent_id} does not exist"
                 ))
             })?;
-        if request.count == 0 {
-            return Err(WorkerExecutorError::invalid_request(
-                "oplog search count must be greater than zero",
-            ));
-        }
-        if request
-            .from_timestamp_millis
-            .zip(request.to_timestamp_millis)
-            .is_some_and(|(from, to)| from > to)
-        {
-            return Err(WorkerExecutorError::invalid_request(
-                "oplog search 'from' must not be later than 'to'",
-            ));
-        }
-        let query = PublicOplogSearchQuery {
-            text: request.text.as_deref(),
-            from: request.from_timestamp_millis.map(Timestamp::from),
-            to: request.to_timestamp_millis.map(Timestamp::from),
-        };
         let agent_mode = identity.agent_mode;
         let agent_type_name = &identity.create_parameters().agent_type_name;
 
-        let chunk = match request.cursor {
-            Some(cursor) => {
-                let current_component_revision =
-                    cursor.current_component_revision.try_into().map_err(|e| {
-                        WorkerExecutorError::invalid_request(format!(
-                            "failed converting component_revision: {e}"
-                        ))
-                    })?;
+        let limits = self.oplog_query_limits(request.count)?;
+        let retention = self
+            .oplog_service()
+            .retention(&owned_agent_id, agent_mode)
+            .await?;
+        let (start, start_component_revision) = oplog_page_start(
+            self.oplog_service(),
+            &owned_agent_id,
+            agent_mode,
+            retention,
+            cursor,
+            None,
+        )
+        .await?;
+        let chunk = search_public_oplog_page(
+            component_service,
+            self.oplog_service(),
+            &owned_agent_id,
+            agent_mode,
+            retention,
+            identity.create_parameters().component_id,
+            identity.create_parameters().owner_kind,
+            agent_type_name.as_ref(),
+            start_component_revision,
+            start,
+            limits,
+            query,
+            self.services.config().limits.scan_budget,
+            ClaimVisibility::from_protobuf(request.claims)
+                .map_err(WorkerExecutorError::invalid_request)?,
+        )
+        .await?;
 
-                search_public_oplog_page(
-                    component_service.clone(),
-                    self.oplog_service(),
-                    &owned_agent_id,
-                    agent_mode,
-                    identity.create_parameters().component_id,
-                    identity.create_parameters().owner_kind,
-                    agent_type_name.as_ref(),
-                    current_component_revision,
-                    OplogIndex::from_u64(cursor.next_oplog_index),
-                    self.oplog_query_limits(request.count),
-                    self.services.config().limits.max_oplog_search_scan_size,
-                    query,
-                )
-                .await
-                .map_err(WorkerExecutorError::unknown)?
-            }
-            None => {
-                let start = OplogIndex::INITIAL;
-                let initial_component_revision = find_component_revision_at(
-                    self.oplog_service(),
-                    &owned_agent_id,
-                    agent_mode,
-                    start,
-                )
-                .await?;
-                search_public_oplog_page(
-                    component_service.clone(),
-                    self.oplog_service(),
-                    &owned_agent_id,
-                    agent_mode,
-                    identity.create_parameters().component_id,
-                    identity.create_parameters().owner_kind,
-                    agent_type_name.as_ref(),
-                    initial_component_revision,
-                    start,
-                    self.oplog_query_limits(request.count),
-                    self.services.config().limits.max_oplog_search_scan_size,
-                    query,
-                )
-                .await
-                .map_err(WorkerExecutorError::unknown)?
-            }
-        };
-
-        let next = if chunk.next_oplog_index <= chunk.last_index {
-            Some(golem::worker::OplogCursor {
-                next_oplog_index: chunk.next_oplog_index.into(),
-                current_component_revision: chunk.current_component_revision.into(),
-            })
-        } else {
-            None
-        };
+        let next = oplog_page_cursor(
+            chunk.next_oplog_index,
+            chunk.current_component_revision,
+            chunk.last_index,
+            Some(&query_key),
+        )
+        .map(Into::into);
 
         Ok(SearchOplogResponse {
             result: Some(

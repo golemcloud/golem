@@ -16,9 +16,9 @@ use super::interruptible_receive;
 use crate::durable_host::durability::{DurableCallTrapContext, mark_durable_call_trap_context};
 use crate::model::TrapType;
 use crate::workerctx::default::Context;
+use golem_common::model::InterruptKind;
 use golem_common::model::agent::AgentMode;
 use golem_common::model::{OplogIndex, Timestamp};
-use golem_service_base::error::worker_executor::InterruptKind;
 use std::future::{pending, poll_fn, ready};
 use std::task::Poll;
 use test_r::{test, timeout};
@@ -30,7 +30,7 @@ fn assert_interrupt(result: wasmtime::Result<SocketResult<Vec<u8>>>, expected: I
         error.root_cause().downcast_ref::<InterruptKind>(),
         Some(&expected)
     );
-    // run_read_access's invoke_access driver abandons the Start with this marker.
+    // The durable-call driver abandons the Start with this marker.
     // Classification must still see the original typed cause, never a socket error value.
     let marked = mark_durable_call_trap_context(
         error.into(),

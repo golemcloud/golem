@@ -20,8 +20,10 @@
 //     wasi:config@0.2.0-draft
 //     wasi:logging
 //     golem:websocket@1.5.0
+//     golem:network@0.1.0
 //     wasi:http@0.3.0
 //     golem:agent-guest
+//     golem:file-lock@0.1.0
 //     wasi:io@0.2.6
 //     wasi:clocks@0.2.6
 //     wasi:filesystem@0.2.6
@@ -33,6 +35,7 @@
 package golem_agent_common
 
 import (
+	"github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_core_http"
 	"github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_core_types"
 	witTypes "go.bytecodealliance.org/pkg/wit/types"
 )
@@ -43,7 +46,17 @@ type TypedSchemaValue = golem_core_types.TypedSchemaValue
 type MetadataEnvelope = golem_core_types.MetadataEnvelope
 type AgentId = golem_core_types.AgentId
 type AccountId = golem_core_types.AccountId
-type ComponentId = golem_core_types.ComponentId
+type EnvironmentId = golem_core_types.EnvironmentId
+type Uuid = golem_core_types.Uuid
+type Datetime = golem_core_types.Datetime
+type HttpRouteMode = golem_core_http.HttpRouteMode
+type DurableStreamRouteOptions = golem_core_http.DurableStreamRouteOptions
+type ConcreteHttpMethod = golem_core_http.HttpMethod
+type NeutralPathSegment = golem_core_http.PathSegment
+type HeaderVariable = golem_core_http.HeaderVariable
+type QueryVariable = golem_core_http.QueryVariable
+type FileMapping = golem_core_http.FileMapping
+type FileResponseHeader = golem_core_http.FileResponseHeader
 type Duration = uint64
 
 const (
@@ -53,6 +66,26 @@ const (
 
 type AgentMode = uint8
 
+// One skill listed on the agent type's A2A Agent Card.
+type A2aSkill struct {
+	Id          string
+	Name        string
+	Description witTypes.Option[string]
+	Tags        []string
+	Examples    []string
+}
+
+// The A2A handler declaration of an agent type.
+type A2aDetails struct {
+	// Name of the method that handles A2A messages.
+	Handler string
+	// Media types the handler accepts. Empty when not declared.
+	Accepts []string
+	// Media types the handler produces. Empty when not declared.
+	Produces []string
+	Skills   []A2aSkill
+}
+
 const (
 	AgentTypeKindRegular    uint8 = 0
 	AgentTypeKindHttpRouter uint8 = 1
@@ -61,14 +94,7 @@ const (
 type AgentTypeKind = uint8
 
 const (
-	AutoInjectedKindPrincipal uint8 = 0
-)
-
-type AutoInjectedKind = uint8
-
-const (
 	FieldSourceUserSupplied uint8 = 0
-	FieldSourceAutoInjected uint8 = 1
 )
 
 type FieldSource struct {
@@ -80,18 +106,8 @@ func (self FieldSource) Tag() uint8 {
 	return self.tag
 }
 
-func (self FieldSource) AutoInjected() AutoInjectedKind {
-	if self.tag != FieldSourceAutoInjected {
-		panic("tag mismatch")
-	}
-	return self.value.(AutoInjectedKind)
-}
-
 func MakeFieldSourceUserSupplied() FieldSource {
 	return FieldSource{FieldSourceUserSupplied, nil}
-}
-func MakeFieldSourceAutoInjected(value AutoInjectedKind) FieldSource {
-	return FieldSource{FieldSourceAutoInjected, value}
 }
 
 type NamedField struct {
@@ -190,96 +206,45 @@ func MakeCachePolicyTtl(value uint64) CachePolicy {
 }
 
 type ReadOnlyConfig struct {
-	CachePolicy   CachePolicy
-	UsesPrincipal bool
+	CachePolicy CachePolicy
 }
 
-type PhantomIdBindingDetails struct {
-	Name     string
-	Optional bool
+type AgentIdBindingDetails struct {
+	Name string
 }
 
 const (
-	PhantomIdBindingPath  uint8 = 0
-	PhantomIdBindingQuery uint8 = 1
+	AgentIdBindingPath  uint8 = 0
+	AgentIdBindingQuery uint8 = 1
 )
 
-type PhantomIdBinding struct {
+type AgentIdBinding struct {
 	tag   uint8
 	value any
 }
 
-func (self PhantomIdBinding) Tag() uint8 {
+func (self AgentIdBinding) Tag() uint8 {
 	return self.tag
 }
 
-func (self PhantomIdBinding) Path() PhantomIdBindingDetails {
-	if self.tag != PhantomIdBindingPath {
+func (self AgentIdBinding) Path() AgentIdBindingDetails {
+	if self.tag != AgentIdBindingPath {
 		panic("tag mismatch")
 	}
-	return self.value.(PhantomIdBindingDetails)
+	return self.value.(AgentIdBindingDetails)
 }
-func (self PhantomIdBinding) Query() PhantomIdBindingDetails {
-	if self.tag != PhantomIdBindingQuery {
+func (self AgentIdBinding) Query() AgentIdBindingDetails {
+	if self.tag != AgentIdBindingQuery {
 		panic("tag mismatch")
 	}
-	return self.value.(PhantomIdBindingDetails)
+	return self.value.(AgentIdBindingDetails)
 }
 
-func MakePhantomIdBindingPath(value PhantomIdBindingDetails) PhantomIdBinding {
-	return PhantomIdBinding{PhantomIdBindingPath, value}
+func MakeAgentIdBindingPath(value AgentIdBindingDetails) AgentIdBinding {
+	return AgentIdBinding{AgentIdBindingPath, value}
 }
-func MakePhantomIdBindingQuery(value PhantomIdBindingDetails) PhantomIdBinding {
-	return PhantomIdBinding{PhantomIdBindingQuery, value}
-}
-
-type FileResponseHeader struct {
-	Name  string
-	Value string
-}
-
-type ExactFileMapping struct {
-	PublicPath []string
-	FilePath   string
-}
-
-type SubtreeFileMapping struct {
-	PublicPrefix   []string
-	FilesystemRoot string
-}
-
-const (
-	FileMappingExact   uint8 = 0
-	FileMappingSubtree uint8 = 1
-)
-
-type FileMapping struct {
-	tag   uint8
-	value any
-}
-
-func (self FileMapping) Tag() uint8 {
-	return self.tag
-}
-
-func (self FileMapping) Exact() ExactFileMapping {
-	if self.tag != FileMappingExact {
-		panic("tag mismatch")
-	}
-	return self.value.(ExactFileMapping)
-}
-func (self FileMapping) Subtree() SubtreeFileMapping {
-	if self.tag != FileMappingSubtree {
-		panic("tag mismatch")
-	}
-	return self.value.(SubtreeFileMapping)
-}
-
-func MakeFileMappingExact(value ExactFileMapping) FileMapping {
-	return FileMapping{FileMappingExact, value}
-}
-func MakeFileMappingSubtree(value SubtreeFileMapping) FileMapping {
-	return FileMapping{FileMappingSubtree, value}
+func MakeAgentIdBindingQuery(value AgentIdBindingDetails) AgentIdBinding {
+	return AgentIdBinding{AgentIdBindingQuery, value}
 }
 
 type CorsOptions struct {
@@ -287,70 +252,8 @@ type CorsOptions struct {
 }
 
 const (
-	DurableStreamSlotSourceInput  uint8 = 0
-	DurableStreamSlotSourceOutput uint8 = 1
-)
-
-type DurableStreamSlotSource struct {
-	tag   uint8
-	value any
-}
-
-func (self DurableStreamSlotSource) Tag() uint8 {
-	return self.tag
-}
-
-func (self DurableStreamSlotSource) Input() string {
-	if self.tag != DurableStreamSlotSourceInput {
-		panic("tag mismatch")
-	}
-	return self.value.(string)
-}
-func (self DurableStreamSlotSource) Output() string {
-	if self.tag != DurableStreamSlotSourceOutput {
-		panic("tag mismatch")
-	}
-	return self.value.(string)
-}
-
-func MakeDurableStreamSlotSourceInput(value string) DurableStreamSlotSource {
-	return DurableStreamSlotSource{DurableStreamSlotSourceInput, value}
-}
-func MakeDurableStreamSlotSourceOutput(value string) DurableStreamSlotSource {
-	return DurableStreamSlotSource{DurableStreamSlotSourceOutput, value}
-}
-
-type DurableStreamSlotOptions struct {
-	Source      DurableStreamSlotSource
-	Name        witTypes.Option[string]
-	ContentType witTypes.Option[string]
-}
-
-type DurableStreamRouteLoadOptions struct {
-	MaxConcurrentReadersPerStream       witTypes.Option[uint32]
-	MaxAppendRequestsPerSecondPerStream witTypes.Option[uint32]
-}
-
-type DurableStreamRouteOptions struct {
-	Slots                 []DurableStreamSlotOptions
-	AllowExternalWrites   witTypes.Option[bool]
-	AllowStreamDelete     witTypes.Option[bool]
-	AllowInvocationDelete witTypes.Option[bool]
-	Load                  witTypes.Option[DurableStreamRouteLoadOptions]
-}
-
-const (
-	HttpMethodGet     uint8 = 0
-	HttpMethodHead    uint8 = 1
-	HttpMethodPost    uint8 = 2
-	HttpMethodPut     uint8 = 3
-	HttpMethodDelete  uint8 = 4
-	HttpMethodConnect uint8 = 5
-	HttpMethodOptions uint8 = 6
-	HttpMethodTrace   uint8 = 7
-	HttpMethodPatch   uint8 = 8
-	HttpMethodCustom  uint8 = 9
-	HttpMethodAny     uint8 = 10
+	HttpMethodMethod uint8 = 0
+	HttpMethodAny    uint8 = 1
 )
 
 type HttpMethod struct {
@@ -362,42 +265,15 @@ func (self HttpMethod) Tag() uint8 {
 	return self.tag
 }
 
-func (self HttpMethod) Custom() string {
-	if self.tag != HttpMethodCustom {
+func (self HttpMethod) Method() golem_core_http.HttpMethod {
+	if self.tag != HttpMethodMethod {
 		panic("tag mismatch")
 	}
-	return self.value.(string)
+	return self.value.(golem_core_http.HttpMethod)
 }
 
-func MakeHttpMethodGet() HttpMethod {
-	return HttpMethod{HttpMethodGet, nil}
-}
-func MakeHttpMethodHead() HttpMethod {
-	return HttpMethod{HttpMethodHead, nil}
-}
-func MakeHttpMethodPost() HttpMethod {
-	return HttpMethod{HttpMethodPost, nil}
-}
-func MakeHttpMethodPut() HttpMethod {
-	return HttpMethod{HttpMethodPut, nil}
-}
-func MakeHttpMethodDelete() HttpMethod {
-	return HttpMethod{HttpMethodDelete, nil}
-}
-func MakeHttpMethodConnect() HttpMethod {
-	return HttpMethod{HttpMethodConnect, nil}
-}
-func MakeHttpMethodOptions() HttpMethod {
-	return HttpMethod{HttpMethodOptions, nil}
-}
-func MakeHttpMethodTrace() HttpMethod {
-	return HttpMethod{HttpMethodTrace, nil}
-}
-func MakeHttpMethodPatch() HttpMethod {
-	return HttpMethod{HttpMethodPatch, nil}
-}
-func MakeHttpMethodCustom(value string) HttpMethod {
-	return HttpMethod{HttpMethodCustom, value}
+func MakeHttpMethodMethod(value golem_core_http.HttpMethod) HttpMethod {
+	return HttpMethod{HttpMethodMethod, value}
 }
 func MakeHttpMethodAny() HttpMethod {
 	return HttpMethod{HttpMethodAny, nil}
@@ -410,16 +286,9 @@ const (
 
 type SystemVariable = uint8
 
-type PathVariable struct {
-	VariableName string
-}
-
 const (
-	PathSegmentLiteral        uint8 = 0
+	PathSegmentSegment        uint8 = 0
 	PathSegmentSystemVariable uint8 = 1
-	PathSegmentPathVariable   uint8 = 2
-	// only allowed as the last segment
-	PathSegmentRemainingPathVariable uint8 = 3
 )
 
 type PathSegment struct {
@@ -431,11 +300,11 @@ func (self PathSegment) Tag() uint8 {
 	return self.tag
 }
 
-func (self PathSegment) Literal() string {
-	if self.tag != PathSegmentLiteral {
+func (self PathSegment) Segment() golem_core_http.PathSegment {
+	if self.tag != PathSegmentSegment {
 		panic("tag mismatch")
 	}
-	return self.value.(string)
+	return self.value.(golem_core_http.PathSegment)
 }
 func (self PathSegment) SystemVariable() SystemVariable {
 	if self.tag != PathSegmentSystemVariable {
@@ -443,40 +312,12 @@ func (self PathSegment) SystemVariable() SystemVariable {
 	}
 	return self.value.(SystemVariable)
 }
-func (self PathSegment) PathVariable() PathVariable {
-	if self.tag != PathSegmentPathVariable {
-		panic("tag mismatch")
-	}
-	return self.value.(PathVariable)
-}
-func (self PathSegment) RemainingPathVariable() PathVariable {
-	if self.tag != PathSegmentRemainingPathVariable {
-		panic("tag mismatch")
-	}
-	return self.value.(PathVariable)
-}
 
-func MakePathSegmentLiteral(value string) PathSegment {
-	return PathSegment{PathSegmentLiteral, value}
+func MakePathSegmentSegment(value golem_core_http.PathSegment) PathSegment {
+	return PathSegment{PathSegmentSegment, value}
 }
 func MakePathSegmentSystemVariable(value SystemVariable) PathSegment {
 	return PathSegment{PathSegmentSystemVariable, value}
-}
-func MakePathSegmentPathVariable(value PathVariable) PathSegment {
-	return PathSegment{PathSegmentPathVariable, value}
-}
-func MakePathSegmentRemainingPathVariable(value PathVariable) PathSegment {
-	return PathSegment{PathSegmentRemainingPathVariable, value}
-}
-
-type HeaderVariable struct {
-	HeaderName   string
-	VariableName string
-}
-
-type QueryVariable struct {
-	QueryParamName string
-	VariableName   string
 }
 
 type AuthDetails struct {
@@ -487,13 +328,14 @@ type HttpMountDetails struct {
 	PathPrefix         []PathSegment
 	AuthDetails        witTypes.Option[AuthDetails]
 	PhantomAgent       bool
-	PhantomIdBinding   witTypes.Option[PhantomIdBinding]
+	AgentIdBinding     witTypes.Option[AgentIdBinding]
+	CreateRoute        witTypes.Option[[]PathSegment]
 	CorsOptions        CorsOptions
 	WebhookSuffix      []PathSegment
-	StaticBindings     []FileMapping
-	FilesystemBindings []FileMapping
+	StaticBindings     []golem_core_http.FileMapping
+	FilesystemBindings []golem_core_http.FileMapping
 	// Additional response headers for files served by static-bindings or filesystem-bindings.
-	FileResponseHeaders []FileResponseHeader
+	FileResponseHeaders []golem_core_http.FileResponseHeader
 	// The name of a parameterless router method that returns the OpenAPI document as a string.
 	OpenapiProviderMethod witTypes.Option[string]
 }
@@ -501,11 +343,12 @@ type HttpMountDetails struct {
 type HttpEndpointDetails struct {
 	HttpMethod     HttpMethod
 	PathSuffix     []PathSegment
-	HeaderVars     []HeaderVariable
-	QueryVars      []QueryVariable
+	HeaderVars     []golem_core_http.HeaderVariable
+	QueryVars      []golem_core_http.QueryVariable
 	AuthDetails    witTypes.Option[AuthDetails]
 	CorsOptions    CorsOptions
-	DurableStreams witTypes.Option[DurableStreamRouteOptions]
+	Mode           witTypes.Option[golem_core_http.HttpRouteMode]
+	DurableStreams witTypes.Option[golem_core_http.DurableStreamRouteOptions]
 }
 
 type AgentMethod struct {
@@ -518,34 +361,61 @@ type AgentMethod struct {
 	ReadOnly     witTypes.Option[ReadOnlyConfig]
 }
 
-type OidcPrincipal struct {
-	Sub               string
-	Issuer            string
-	Email             witTypes.Option[string]
-	Name              witTypes.Option[string]
-	EmailVerified     witTypes.Option[bool]
-	GivenName         witTypes.Option[string]
-	FamilyName        witTypes.Option[string]
-	Picture           witTypes.Option[string]
-	PreferredUsername witTypes.Option[string]
-	Claims            string
+// The (issuer, subject) pair of one principal. A reference is data: holding one grants
+// nothing. Two references name the same principal exactly when both strings are equal,
+// byte for byte.
+type PrincipalRef struct {
+	Issuer  string
+	Subject string
 }
 
-type AgentPrincipal struct {
-	AgentId golem_core_types.AgentId
-}
-
-type GolemUserPrincipal struct {
-	AccountId golem_core_types.AccountId
+// A user, authenticated by a sign-in provider: the provider's pair.
+type UserPrincipal struct {
+	Pair PrincipalRef
+	// The verified claims, as the JSON object that Golem received.
+	Claims          string
+	AuthenticatedAt golem_core_types.Datetime
 }
 
 const (
-	PrincipalOidc      uint8 = 0
-	PrincipalAgent     uint8 = 1
-	PrincipalGolemUser uint8 = 2
-	PrincipalAnonymous uint8 = 3
+	AccountAuthenticationApiToken       uint8 = 0
+	AccountAuthenticationBootstrapToken uint8 = 1
+	AccountAuthenticationSignIn         uint8 = 2
 )
 
+type AccountAuthentication = uint8
+
+// An account: (Golem issuer, "account:<account-id>").
+type AccountPrincipal struct {
+	Pair           PrincipalRef
+	AccountId      golem_core_types.AccountId
+	Authentication AccountAuthentication
+}
+
+// An agent: (Golem issuer, "agent:<agent-id>/<fingerprint>").
+type AgentPrincipal struct {
+	Pair          PrincipalRef
+	AgentId       golem_core_types.AgentId
+	AgentType     string
+	EnvironmentId golem_core_types.EnvironmentId
+}
+
+// A tool: (Golem issuer, "tool:<environment-id>/<tool-name>").
+type ToolPrincipal struct {
+	Pair          PrincipalRef
+	EnvironmentId golem_core_types.EnvironmentId
+	ToolName      string
+}
+
+const (
+	PrincipalUser      uint8 = 0
+	PrincipalAccount   uint8 = 1
+	PrincipalAgent     uint8 = 2
+	PrincipalTool      uint8 = 3
+	PrincipalAnonymous uint8 = 4
+)
+
+// One identity, as Golem verified it. Every kind except anonymous has a pair.
 type Principal struct {
 	tag   uint8
 	value any
@@ -555,11 +425,17 @@ func (self Principal) Tag() uint8 {
 	return self.tag
 }
 
-func (self Principal) Oidc() OidcPrincipal {
-	if self.tag != PrincipalOidc {
+func (self Principal) User() UserPrincipal {
+	if self.tag != PrincipalUser {
 		panic("tag mismatch")
 	}
-	return self.value.(OidcPrincipal)
+	return self.value.(UserPrincipal)
+}
+func (self Principal) Account() AccountPrincipal {
+	if self.tag != PrincipalAccount {
+		panic("tag mismatch")
+	}
+	return self.value.(AccountPrincipal)
 }
 func (self Principal) Agent() AgentPrincipal {
 	if self.tag != PrincipalAgent {
@@ -567,24 +443,43 @@ func (self Principal) Agent() AgentPrincipal {
 	}
 	return self.value.(AgentPrincipal)
 }
-func (self Principal) GolemUser() GolemUserPrincipal {
-	if self.tag != PrincipalGolemUser {
+func (self Principal) Tool() ToolPrincipal {
+	if self.tag != PrincipalTool {
 		panic("tag mismatch")
 	}
-	return self.value.(GolemUserPrincipal)
+	return self.value.(ToolPrincipal)
 }
 
-func MakePrincipalOidc(value OidcPrincipal) Principal {
-	return Principal{PrincipalOidc, value}
+func MakePrincipalUser(value UserPrincipal) Principal {
+	return Principal{PrincipalUser, value}
+}
+func MakePrincipalAccount(value AccountPrincipal) Principal {
+	return Principal{PrincipalAccount, value}
 }
 func MakePrincipalAgent(value AgentPrincipal) Principal {
 	return Principal{PrincipalAgent, value}
 }
-func MakePrincipalGolemUser(value GolemUserPrincipal) Principal {
-	return Principal{PrincipalGolemUser, value}
+func MakePrincipalTool(value ToolPrincipal) Principal {
+	return Principal{PrincipalTool, value}
 }
 func MakePrincipalAnonymous() Principal {
 	return Principal{PrincipalAnonymous, nil}
+}
+
+// A token that the request presented, and the reference of its maker. It never holds the
+// token's value.
+type TokenProvenance struct {
+	Id    golem_core_types.Uuid
+	Maker witTypes.Option[PrincipalRef]
+}
+
+// The principals that caused an invocation, and the tokens presented at the entry point.
+type Caller struct {
+	// The principal at the root of the call tree.
+	Original Principal
+	// The principal that made this call.
+	Immediate Principal
+	Tokens    []TokenProvenance
 }
 
 type AgentConstructor struct {
@@ -701,15 +596,19 @@ type AgentType struct {
 	Methods        []AgentMethod
 	Dependencies   []AgentDependency
 	Mode           AgentMode
-	HttpMount      witTypes.Option[HttpMountDetails]
-	Snapshotting   Snapshotting
-	Config         []AgentConfigDeclaration
+	// Whether the agent starts an invocation only while it is idle. A serial agent runs one
+	// invocation at a time; a non-serial agent admits invocations while others wait.
+	Serial       bool
+	HttpMount    witTypes.Option[HttpMountDetails]
+	Snapshotting Snapshotting
+	Config       []AgentConfigDeclaration
+	// The agent type's A2A handler. Present only when the type declares one.
+	A2a witTypes.Option[A2aDetails]
 }
 
-// Associates an agent type with a component that implements it
+// An agent type deployed in the current environment
 type RegisteredAgentType struct {
-	AgentType     AgentType
-	ImplementedBy golem_core_types.ComponentId
+	AgentType AgentType
 }
 
 type TypedAgentConfigValue struct {

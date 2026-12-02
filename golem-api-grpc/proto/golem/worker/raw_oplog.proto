@@ -14,12 +14,13 @@ import "golem/schema/schema.proto";
 import "golem/worker/retry_policy.proto";
 import "golem/worker/worker_error.proto";
 import "golem/worker/worker_id.proto";
+import "google/protobuf/empty.proto";
 import "google/protobuf/timestamp.proto";
 
 // An oplog entry in its raw/internal representation.
 message RawOplogEntry {
-  reserved 8, 12, 13, 21;
-  reserved "no_op", "begin_atomic_region", "end_atomic_region", "filesystem_storage_usage_update";
+  reserved 8, 9, 12, 13, 21;
+  reserved "no_op", "jump", "begin_atomic_region", "end_atomic_region", "filesystem_storage_usage_update";
 
   google.protobuf.Timestamp timestamp = 1;
   optional uint64 entity_parent_start_index = 3;
@@ -27,9 +28,11 @@ message RawOplogEntry {
     RawCreateParameters create = 2;
     RawAgentInvocationStartedParameters agent_invocation_started = 4;
     RawAgentInvocationFinishedParameters agent_invocation_finished = 5;
+    RawAgentInvocationFailedParameters agent_invocation_failed = 70;
+    RawAgentInvocationSettledParameters agent_invocation_settled = 72;
+    RawAgentInvocationReturnedParameters agent_invocation_returned = 73;
     RawTimestampOnly suspend = 6;
     RawErrorParameters error = 7;
-    RawJumpParameters jump = 9;
     RawTimestampOnly interrupted = 10;
     RawTimestampOnly exited = 11;
     RawPendingAgentInvocationParameters pending_agent_invocation = 16;
@@ -72,8 +75,7 @@ message RawOplogEntry {
     RawCardTransferConfirmedParameters card_transfer_confirmed = 58;
     RawDurableStreamRecordParameters stream_registered = 59;
     RawDurableStreamRecordParameters stream_items = 60;
-    RawDurableStreamRecordParameters stream_end = 61;
-    RawDurableStreamRecordParameters stream_cancel = 62;
+    RawDurableStreamRecordParameters stream_terminal = 61;
     RawDurableStreamRecordParameters stream_session = 63;
     RawTimestampOnly resumed = 64;
     RawTimestampOnly recovery_succeeded = 65;
@@ -81,7 +83,15 @@ message RawOplogEntry {
     RawToolAttachmentReadParameters tool_attachment_read = 67;
     RawToolAttachmentControlParameters tool_attachment_control = 68;
     RawSpanClosedParameters span_closed = 69;
+    RawMemorySizeReconciledParameters memory_size_reconciled = 71;
+    RawFilesystemOrderingPointParameters filesystem_ordering_point = 74;
+    RawSecretStandInCreatedParameters secret_stand_in_created = 75;
   }
+}
+
+message RawSecretStandInCreatedParameters {
+  google.protobuf.Timestamp timestamp = 1;
+  bytes mapping = 2;
 }
 
 // Empty message used for timestamp-only oplog variants.
@@ -138,6 +148,7 @@ message RawSnapshotAssistedAutomaticUpdate {
   uint64 snapshot_index = 4;
   uint64 snapshot_revision = 5;
   optional string filesystem_snapshot = 6;
+  optional RawOplogRegion snapshot_bootstrap = 7;
 }
 
 message RawSnapshotBasedUpdate {
@@ -170,15 +181,36 @@ message RawCreateParameters {
   optional AgentId parent = 6;
   uint64 component_size = 7;
   uint64 initial_total_linear_memory_size = 8;
-  repeated golem.component.EnvironmentPluginGrantId initial_active_plugins = 9;
+  repeated golem.component.PluginInstallationId initial_active_plugins = 9;
   repeated bytes local_agent_config = 10;
-  optional golem.common.UUID original_phantom_id = 11;
   optional golem.common.UUID instance_id = 12;
   golem.component.AgentMode agent_mode = 13;
   OwnerKind owner_kind = 14;
   golem.component.ComponentId component_id = 15;
   optional string agent_type_name = 16;
   optional string canonical_key = 17;
+  RawCreateRequest create_request = 18;
+  optional string constructor_parameters = 19;
+  bool never_live = 20;
+  optional bytes standalone_tool = 21;
+}
+
+enum RawCreateRequestKind {
+  RAW_CREATE_REQUEST_KIND_GET_OR_CREATE = 0;
+  RAW_CREATE_REQUEST_KIND_EXCLUSIVE = 1;
+  RAW_CREATE_REQUEST_KIND_UNKEYED = 2;
+  RAW_CREATE_REQUEST_KIND_FORK = 3;
+}
+
+message RawCreateRequest {
+  RawCreateRequestKind kind = 1;
+  optional IdempotencyKey idempotency_key = 2;
+  reserved 3;
+  reserved "principal";
+  golem.component.Caller caller = 7;
+  string trace_id = 4;
+  repeated string trace_states = 5;
+  repeated RawSpanData invocation_context = 6;
 }
 
 message RawStartParameters {
@@ -261,13 +293,37 @@ message RawCompletionDeliveredParameters {
   uint64 start_index = 1;
 }
 
+message RawFilesystemOrderingPointParameters {
+  uint64 anchor = 1;
+  uint64 point = 2;
+}
+
 message RawAgentInvocationStartedParameters {
-  IdempotencyKey idempotency_key = 1;
+  golem.common.UUID invocation_id = 1;
   RawOplogPayload payload = 2;
   string trace_id = 3;
   repeated string trace_states = 4;
   repeated RawSpanData invocation_context = 5;
   RawInvocationWalletPin wallet_pin = 6;
+  RawInvocationRequestOperation operation = 7;
+}
+
+// What a request runs. The payload of its entry is stored without it.
+message RawInvocationRequestOperation {
+  oneof operation {
+    uint64 manual_update_target_revision = 1;
+    google.protobuf.Empty agent_initialization = 2;
+    string agent_method = 3;
+    RawExternalToolOperation external_tool = 4;
+    google.protobuf.Empty load_snapshot = 5;
+    google.protobuf.Empty save_snapshot = 6;
+    google.protobuf.Empty process_oplog_entries = 7;
+  }
+}
+
+message RawExternalToolOperation {
+  string tool_name = 1;
+  repeated string command_path = 2;
 }
 
 message RawInvocationWalletPin {
@@ -276,11 +332,39 @@ message RawInvocationWalletPin {
   optional golem.common.UUID scope_card_id = 3;
 }
 
+message RawFinishedResult {
+  oneof result {
+    RawOplogPayload payload = 1;
+    uint64 returned = 2;
+  }
+}
+
+message RawAgentInvocationReturnedParameters {
+  golem.common.UUID invocation_id = 1;
+  RawOplogPayload result = 2;
+  optional string method_name = 3;
+  uint64 component_revision = 4;
+}
+
 message RawAgentInvocationFinishedParameters {
-  RawOplogPayload result = 1;
+  RawFinishedResult result = 1;
   int64 consumed_fuel = 2;
   uint64 component_revision = 3;
   optional string method_name = 4;
+  golem.common.UUID invocation_id = 5;
+  bool awaits_settlement = 6;
+}
+
+message RawAgentInvocationFailedParameters {
+  golem.common.UUID invocation_id = 1;
+  AgentError error = 2;
+  uint64 start_index = 3;
+  bool awaits_settlement = 4;
+}
+
+message RawAgentInvocationSettledParameters {
+  golem.common.UUID invocation_id = 1;
+  int64 consumed_fuel = 2;
 }
 
 message RawErrorParameters {
@@ -291,32 +375,35 @@ message RawErrorParameters {
   uint64 retry_from = 2;
   optional bytes retry_policy_state = 4;
   OplogErrorKind kind = 5;
-}
-
-message RawJumpParameters {
-  RawOplogRegion jump = 1;
+  optional golem.common.UUID invocation_id = 6;
+  google.protobuf.Timestamp retry_at = 7;
+  optional uint64 retrying_start_index = 8;
 }
 
 message RawPendingAgentInvocationParameters {
-  IdempotencyKey idempotency_key = 1;
+  golem.common.UUID invocation_id = 1;
   RawOplogPayload payload = 2;
   string trace_id = 3;
   repeated string trace_states = 4;
   repeated RawSpanData invocation_context = 5;
   google.protobuf.Timestamp not_before = 6;
+  RawInvocationRequestOperation operation = 7;
 }
 
 message RawPendingUpdateParameters {
   RawUpdateDescription description = 1;
   optional uint64 update_attempt_index = 2;
+  // Who requested the update. Required: an entry without it does not decode.
+  golem.component.Caller requester = 3;
 }
 
 message RawSuccessfulUpdateParameters {
   uint64 target_revision = 1;
   uint64 new_component_size = 2;
-  repeated golem.component.EnvironmentPluginGrantId new_active_plugins = 3;
+  repeated golem.component.PluginInstallationId new_active_plugins = 3;
   optional uint64 new_total_linear_memory_size = 4;
   optional RawSnapshotAssistedUpdateDetails snapshot_assisted_details = 5;
+  optional RawOplogRegion bootstrap = 6;
 }
 
 message RawSnapshotAssistedUpdateDetails {
@@ -332,6 +419,8 @@ message RawFailedUpdateParameters {
   optional RawFailedSnapshotAssistedUpdateDetails snapshot_assisted_details = 3;
   optional uint64 update_attempt_index = 4;
   optional RawSnapshotFault snapshot_fault = 5;
+  UpdateFailureClass failure_class = 6;
+  optional ReplayDivergence divergence = 7;
 }
 
 // Whether a failed update is about the record that the update selected.
@@ -351,6 +440,10 @@ message RawFailedSnapshotAssistedUpdateDetails {
 
 message RawGrowMemoryParameters {
   uint64 delta = 1;
+}
+
+message RawMemorySizeReconciledParameters {
+  uint64 bytes = 1;
 }
 
 message RawResourceTypeId {
@@ -377,11 +470,11 @@ message RawLogParameters {
 }
 
 message RawActivatePluginParameters {
-  golem.component.EnvironmentPluginGrantId plugin_grant_id = 1;
+  golem.component.PluginInstallationId installation_id = 1;
 }
 
 message RawDeactivatePluginParameters {
-  golem.component.EnvironmentPluginGrantId plugin_grant_id = 1;
+  golem.component.PluginInstallationId installation_id = 1;
 }
 
 message RawRevertParameters {
@@ -389,7 +482,7 @@ message RawRevertParameters {
 }
 
 message RawCancelPendingInvocationParameters {
-  IdempotencyKey idempotency_key = 1;
+  golem.common.UUID invocation_id = 1;
 }
 
 message RawBeginRemoteTransactionParameters {
@@ -407,6 +500,7 @@ message RawSnapshotParameters {
   repeated bytes active_cards = 3;
   uint64 wallet_generation = 4;
   optional string filesystem_snapshot = 5;
+  optional RawOplogRegion bootstrap = 6;
 }
 
 message RawSnapshotConfirmedParameters {
@@ -419,19 +513,23 @@ message RawSpanClosedParameters {
 }
 
 message RawOplogProcessorCheckpointParameters {
-  golem.component.EnvironmentPluginGrantId plugin_grant_id = 1;
+  golem.component.PluginInstallationId installation_id = 1;
   AgentId target_agent_id = 2;
   uint64 confirmed_up_to = 3;
   uint64 sending_up_to = 4;
   uint64 last_batch_start = 5;
+  optional bytes delivery = 6;
+  uint64 source_component_revision = 7;
 }
 
 message RawSetRetryPolicyParameters {
   golem.worker.retry.NamedRetryPolicy policy = 1;
+  optional DurableInvocationId invocation_id = 2;
 }
 
 message RawRemoveRetryPolicyParameters {
   string name = 1;
+  optional DurableInvocationId invocation_id = 2;
 }
 
 message RawCardRevokedParameters {
@@ -582,20 +680,26 @@ message RawDurableStreamEventSummary {
   enum Kind {
     REGISTERED = 0;
     ITEMS = 1;
-    END = 2;
-    CANCELLED = 3;
+    TERMINAL_FINISHED = 2;
+    TERMINAL_CONSUMER_CANCELLED = 3;
     SESSION_RESULT = 4;
     SESSION_FINISHED = 5;
     SESSION_CANCELLATION = 6;
     SESSION_EXPIRED = 7;
+    TERMINAL_FAILED = 8;
   }
   enum Outcome {
     SUCCESS = 0;
     ERROR = 1;
   }
+  enum TerminalOrigin {
+    SOURCE = 0;
+    CONTROL = 1;
+  }
   Kind kind = 1;
   optional uint64 item_count = 2;
   optional Outcome outcome = 3;
+  optional TerminalOrigin terminal_origin = 4;
 }
 
 message RawOplogEntryWithIndex {

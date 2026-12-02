@@ -20,16 +20,17 @@ use base64::Engine;
 use desert_rust::BinaryCodec;
 use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::agent::{
-    AgentFileContentHash, AgentMode, AgentTypeName, FileMapping, FileResponseHeader, HttpMethod,
-    ReadOnlyConfig,
+    AgentFileContentHash, AgentMode, AgentTypeName, HttpMethod, ReadOnlyConfig,
 };
 use golem_common::model::component::{ComponentId, ComponentRevision};
 use golem_common::model::deployment::DeploymentRevision;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::security_scheme::{Provider, SecuritySchemeId, SecuritySchemeName};
 use golem_common::model::security_scheme::{SecuritySchemeLogin, SecuritySchemeRevision};
-use golem_common::model::{AgentId, OplogIndex, PromiseId};
+use golem_common::model::{AgentFingerprint, AgentId, OplogIndex, PromiseId};
 use golem_common::schema::{InputSchema, MetadataEnvelope, OutputSchema, SchemaGraph, SchemaType};
+pub use golem_schema::http::HttpRouteMode as AgentRouteMode;
+use golem_schema::http::{FileMapping, FileResponseHeader};
 use hmac::{Hmac, Mac};
 use openidconnect::{ClientId, ClientSecret, RedirectUrl, Scope};
 use sha2::Sha256;
@@ -179,13 +180,27 @@ pub enum QueryOrHeaderType {
     Option {
         name: Option<String>,
         owner: Option<String>,
-        inner: Box<PathSegmentType>,
+        inner: Box<QueryOrHeaderType>,
     },
     List {
         name: Option<String>,
         owner: Option<String>,
         inner: Box<PathSegmentType>,
     },
+    Map {
+        key: PathSegmentType,
+        value: PathSegmentType,
+    },
+}
+
+impl QueryOrHeaderType {
+    pub fn is_map(&self) -> bool {
+        match self {
+            Self::Map { .. } => true,
+            Self::Option { inner, .. } => inner.is_map(),
+            _ => false,
+        }
+    }
 }
 
 impl From<QueryOrHeaderType> for SchemaType {
@@ -194,11 +209,16 @@ impl From<QueryOrHeaderType> for SchemaType {
         match value {
             QueryOrHeaderType::Primitive(inner) => (&inner).into(),
             QueryOrHeaderType::Option { inner, .. } => SchemaType::Option {
-                inner: Box::new(SchemaType::from(&*inner)),
+                inner: Box::new(SchemaType::from(*inner)),
                 metadata,
             },
             QueryOrHeaderType::List { inner, .. } => SchemaType::List {
                 element: Box::new(SchemaType::from(&*inner)),
+                metadata,
+            },
+            QueryOrHeaderType::Map { key, value } => SchemaType::Map {
+                key: Box::new(SchemaType::from(&key)),
+                value: Box::new(SchemaType::from(&value)),
                 metadata,
             },
         }
@@ -213,12 +233,16 @@ impl TryFrom<SchemaType> for QueryOrHeaderType {
             SchemaType::Option { inner, .. } => Ok(Self::Option {
                 name: None,
                 owner: None,
-                inner: Box::new(PathSegmentType::try_from(*inner)?),
+                inner: Box::new(Self::try_from(*inner)?),
             }),
             SchemaType::List { element, .. } => Ok(Self::List {
                 name: None,
                 owner: None,
                 inner: Box::new(PathSegmentType::try_from(*element)?),
+            }),
+            SchemaType::Map { key, value, .. } => Ok(Self::Map {
+                key: PathSegmentType::try_from(*key)?,
+                value: PathSegmentType::try_from(*value)?,
             }),
             other => Ok(Self::Primitive(
                 PathSegmentType::try_from(other)
@@ -249,6 +273,28 @@ pub struct CompiledInputSchema {
 }
 
 impl CompiledInputSchema {
+    /// The record of the user-supplied input fields, in declaration order. Auto-injected fields
+    /// are left out, so a value of this record is what a caller supplies.
+    pub fn user_supplied_record(&self) -> SchemaType {
+        SchemaType::record(
+            self.input_schema
+                .fields()
+                .iter()
+                .filter(|field| {
+                    matches!(
+                        field.source,
+                        golem_common::schema::FieldSource::UserSupplied
+                    )
+                })
+                .map(|field| golem_common::schema::NamedFieldType {
+                    name: field.name.clone(),
+                    body: field.schema.clone(),
+                    metadata: field.metadata.clone(),
+                })
+                .collect(),
+        )
+    }
+
     fn validate(&self) -> Result<(), String> {
         let expected = SchemaType::record(
             self.input_schema
@@ -397,14 +443,9 @@ impl RouteMatch {
     }
 
     pub fn validate(&self, path: &[PathSegment], behavior: &RouteBehaviour) -> Result<(), String> {
-        let mount_behavior = matches!(
-            behavior,
-            RouteBehaviour::HttpRouter(_) | RouteBehaviour::AgentFilesystem(_)
-        );
+        let mount_behavior = matches!(behavior, RouteBehaviour::Mount(_));
         if matches!(self, Self::MountPrefix) != mount_behavior {
-            return Err(
-                "MountPrefix must be paired with HttpRouter or AgentFilesystem behavior".into(),
-            );
+            return Err("MountPrefix must be paired with Mount behavior".into());
         }
         if let Self::Method {
             method,
@@ -421,88 +462,132 @@ impl RouteMatch {
         {
             return Err("MountPrefix cannot contain a catch-all".into());
         }
-        match behavior {
-            RouteBehaviour::HttpRouter(router) => {
-                router.constructor_input.validate()?;
-                for method in router
-                    .handler
-                    .iter()
-                    .chain(router.openapi_provider_method.iter())
-                {
-                    method.input.validate()?;
-                    method.output.validate()?;
+        if let RouteBehaviour::CallAgent(call) = behavior {
+            call.constructor_input.validate()?;
+            call.method_input.validate()?;
+            call.expected_agent_response.validate()?;
+            call.agent_selection
+                .validate(path, &call.constructor_parameters)?;
+            if let AgentSelection::Query { name } = &call.agent_selection
+                && call.method_parameters.iter().any(|parameter| matches!(parameter,
+                    MethodParameter::Query { query_parameter_name, .. } if query_parameter_name == name))
+            {
+                return Err("Agent ID query cannot also bind a method parameter".into());
+            }
+        }
+        if let RouteBehaviour::CreateAgent(create) = behavior {
+            if !matches!(
+                self,
+                Self::Method {
+                    method: HttpMethod::Method(golem_schema::http::HttpMethod::Post(_)),
+                    ..
                 }
-                if path
-                    .iter()
-                    .any(|segment| !matches!(segment, PathSegment::Literal { .. }))
-                {
-                    return Err("HttpRouter mount must be literal".into());
+            ) || path
+                .iter()
+                .any(|segment| !matches!(segment, PathSegment::Literal { .. }))
+            {
+                return Err("CreateAgent requires an exact literal POST route".into());
+            }
+            create.agent.validate(&create.location)?;
+            let captures = capture_count(&create.location);
+            match &create.agent.agent_selection {
+                AgentSelection::Path { index } if captures == 1 && usize::from(*index) == 0 => {}
+                AgentSelection::Query { .. } if captures == 0 => {}
+                _ => return Err("CreateAgent location must bind only the agent ID".into()),
+            }
+            if create
+                .location
+                .iter()
+                .any(|segment| matches!(segment, PathSegment::CatchAll { .. }))
+            {
+                return Err("CreateAgent location cannot contain a catch-all".into());
+            }
+        }
+        if let RouteBehaviour::Mount(mount) = behavior {
+            mount.files.agent().validate(path)?;
+            for target in mount.handler.iter().chain(mount.openapi_provider.iter()) {
+                let MountTarget::AgentMethod(target) = target;
+                target.agent.validate(path)?;
+                if !matches!(target.agent.agent_selection, AgentSelection::Key) {
+                    return Err("Router methods require Key selection".into());
                 }
-                if router
-                    .handler
-                    .iter()
-                    .chain(router.openapi_provider_method.iter())
-                    .any(|method| method.method_name.is_empty())
-                {
-                    return Err("Router method name must not be empty".into());
+                target.method.input.validate()?;
+                target.method.output.validate()?;
+                if target.method.method_name.is_empty() {
+                    return Err("Mount method name must not be empty".into());
                 }
-                if let (Some(handler), Some(provider)) =
-                    (&router.handler, &router.openapi_provider_method)
-                    && handler.method_name == provider.method_name
+            }
+            if let (Some(handler), Some(provider)) = (&mount.handler, &mount.openapi_provider) {
+                let (MountTarget::AgentMethod(handler), MountTarget::AgentMethod(provider)) =
+                    (handler, provider);
+                if handler.agent.component_id == provider.agent.component_id
+                    && handler.agent.agent_type == provider.agent.agent_type
+                    && handler.method.method_name == provider.method.method_name
                 {
-                    return Err("Router handler and provider must be distinct methods".into());
+                    return Err("Mount handler and provider must be distinct methods".into());
                 }
-                FileMapping::validate_list(&router.static_bindings)?;
-                golem_common::schema::agent::http::validate_file_response_headers(
-                    &router.file_response_headers,
-                    !router.static_bindings.is_empty(),
-                )
-                .map_err(|error| error.to_string())?;
-                let mut paths = BTreeSet::new();
-                for entry in &router.file_index {
-                    let path = entry
-                        .path
-                        .strip_prefix('/')
-                        .ok_or("Router file path must be absolute")?;
-                    if path.chars().any(char::is_control)
-                        || path.split('/').any(|part| {
-                            part.is_empty() || part == "." || part == ".." || part.contains('\\')
-                        })
+            }
+            FileMapping::validate_list(&mount.file_bindings)?;
+            golem_common::schema::agent::http::validate_file_response_headers(
+                &mount.file_response_headers,
+                !mount.file_bindings.is_empty(),
+            )
+            .map_err(|error| error.to_string())?;
+            match &mount.files {
+                MountFileSource::Router { file_index, .. } => {
+                    if !matches!(mount.files.agent().agent_selection, AgentSelection::Key) {
+                        return Err("HttpRouter mount requires Key selection".into());
+                    }
+                    if path
+                        .iter()
+                        .any(|segment| !matches!(segment, PathSegment::Literal { .. }))
                     {
-                        return Err("Router file path must be canonical and name a file".into());
+                        return Err("HttpRouter mount must be literal".into());
                     }
-                    if !paths.insert(&entry.path) {
-                        return Err("Duplicate router file index path".into());
+                    let mut paths = BTreeSet::new();
+                    for entry in file_index {
+                        let path = entry
+                            .path
+                            .strip_prefix('/')
+                            .ok_or("Router file path must be absolute")?;
+                        if path.chars().any(char::is_control)
+                            || path.split('/').any(|part| {
+                                part.is_empty()
+                                    || part == "."
+                                    || part == ".."
+                                    || part.contains('\\')
+                            })
+                        {
+                            return Err("Router file path must be canonical and name a file".into());
+                        }
+                        if !paths.insert(&entry.path) {
+                            return Err("Duplicate router file index path".into());
+                        }
+                    }
+                }
+                MountFileSource::Live { agent } => {
+                    if matches!(agent.agent_selection, AgentSelection::Fresh) {
+                        return Err("Filesystem mount cannot use Fresh selection".into());
+                    }
+                    let captures = path
+                        .iter()
+                        .filter(|segment| matches!(segment, PathSegment::Variable { .. }))
+                        .count();
+                    let mut bound = BTreeSet::new();
+                    for ConstructorParameter::Path {
+                        path_segment_index, ..
+                    } in &agent.constructor_parameters
+                    {
+                        let index: usize = (*path_segment_index).into();
+                        if index >= captures || !bound.insert(index) {
+                            return Err(
+                        "Filesystem constructor parameters must bind distinct mount captures"
+                            .into(),
+                    );
+                        }
                     }
                 }
             }
-            RouteBehaviour::AgentFilesystem(filesystem) => {
-                filesystem.constructor_input.validate()?;
-                FileMapping::validate_list(&filesystem.filesystem_bindings)?;
-                golem_common::schema::agent::http::validate_file_response_headers(
-                    &filesystem.file_response_headers,
-                    !filesystem.filesystem_bindings.is_empty(),
-                )
-                .map_err(|error| error.to_string())?;
-                let captures = path
-                    .iter()
-                    .filter(|segment| matches!(segment, PathSegment::Variable { .. }))
-                    .count();
-                let mut bound = BTreeSet::new();
-                for ConstructorParameter::Path {
-                    path_segment_index, ..
-                } in &filesystem.constructor_parameters
-                {
-                    let index: usize = (*path_segment_index).into();
-                    if index >= captures || !bound.insert(index) {
-                        return Err(
-                            "Filesystem constructor parameters must bind distinct mount captures"
-                                .into(),
-                        );
-                    }
-                }
-            }
-            _ => {}
         }
         Ok(())
     }
@@ -516,22 +601,79 @@ pub enum RouteBehaviour {
     CorsPreflight(CorsPreflightBehaviour),
     WebhookCallback(WebhookCallbackBehaviour),
     OpenApiSpec(OpenApiSpecBehaviour),
-    HttpRouter(HttpRouterBehaviour),
-    AgentFilesystem(AgentFilesystemBehaviour),
+    Mount(MountBehaviour),
+    CreateAgent(CreateAgentBehaviour),
 }
 
 #[derive(Debug, BinaryCodec)]
 #[desert(evolution())]
-pub struct HttpRouterBehaviour {
+pub struct CreateAgentBehaviour {
+    pub agent: MountAgent,
+    /// Full compiled mount path used to render the created agent's Location.
+    pub location: Vec<PathSegment>,
+}
+
+#[derive(Debug, BinaryCodec)]
+#[desert(evolution())]
+pub struct MountBehaviour {
+    pub handler: Option<MountTarget>,
+    pub openapi_provider: Option<MountTarget>,
+    pub files: MountFileSource,
+    pub file_bindings: Vec<FileMapping>,
+    pub file_response_headers: Vec<FileResponseHeader>,
+}
+
+#[derive(Debug, BinaryCodec)]
+#[desert(evolution())]
+pub enum MountTarget {
+    AgentMethod(MountAgentMethod),
+}
+
+#[derive(Debug, BinaryCodec)]
+#[desert(evolution())]
+pub struct MountAgentMethod {
+    pub agent: MountAgent,
+    pub method: RouterMethod,
+}
+
+#[derive(Debug, Clone, BinaryCodec)]
+#[desert(evolution())]
+pub struct MountAgent {
     pub component_id: ComponentId,
+    /// Revision at which the mount policy was selected, not a required executor version.
     pub component_revision: ComponentRevision,
     pub agent_type: AgentTypeName,
     pub constructor_input: CompiledInputSchema,
-    pub handler: Option<RouterMethod>,
-    pub openapi_provider_method: Option<RouterMethod>,
-    pub static_bindings: Vec<FileMapping>,
-    pub file_index: Vec<RouterFileIndexEntry>,
-    pub file_response_headers: Vec<FileResponseHeader>,
+    pub constructor_parameters: Vec<ConstructorParameter>,
+    pub agent_selection: AgentSelection,
+}
+
+impl MountAgent {
+    fn validate(&self, path: &[PathSegment]) -> Result<(), String> {
+        self.constructor_input.validate()?;
+        self.agent_selection
+            .validate(path, &self.constructor_parameters)
+    }
+}
+
+#[derive(Debug, BinaryCodec)]
+#[desert(evolution())]
+pub enum MountFileSource {
+    Router {
+        agent: MountAgent,
+        file_index: Vec<RouterFileIndexEntry>,
+    },
+    Live {
+        agent: MountAgent,
+    },
+}
+
+impl MountFileSource {
+    pub fn agent(&self) -> &MountAgent {
+        match self {
+            Self::Router { agent, .. } | Self::Live { agent } => agent,
+        }
+    }
 }
 
 #[derive(Debug, BinaryCodec)]
@@ -551,19 +693,6 @@ pub struct RouterFileIndexEntry {
     pub size: u64,
 }
 
-#[derive(Debug, BinaryCodec)]
-#[desert(evolution())]
-pub struct AgentFilesystemBehaviour {
-    pub component_id: ComponentId,
-    /// Revision at which the exposure policy was selected, not a required executor version.
-    pub component_revision: ComponentRevision,
-    pub agent_type: AgentTypeName,
-    pub constructor_input: CompiledInputSchema,
-    pub constructor_parameters: Vec<ConstructorParameter>,
-    pub filesystem_bindings: Vec<FileMapping>,
-    pub file_response_headers: Vec<FileResponseHeader>,
-}
-
 #[derive(Debug, Clone, BinaryCodec)]
 #[desert(evolution())]
 pub struct CallAgentBehaviour {
@@ -580,7 +709,7 @@ pub struct CallAgentBehaviour {
     /// parameters.
     pub constructor_input: CompiledInputSchema,
     pub constructor_parameters: Vec<ConstructorParameter>,
-    pub phantom_selection: PhantomSelection,
+    pub agent_selection: AgentSelection,
     pub method_name: String,
     /// Self-contained schema of the agent method input. Used by the runtime to
     /// reconstruct the full positional `SchemaValue::Record` from the bound
@@ -601,22 +730,75 @@ pub struct CallAgentBehaviour {
 
 #[derive(Debug, Clone, PartialEq, Eq, BinaryCodec)]
 #[desert(evolution())]
-pub enum PhantomSelection {
-    Policy { phantom: bool },
-    Original,
-    Path { index: SafeIndex },
-    Query { name: String, optional: bool },
+pub enum AgentSelection {
+    Key,
+    Fresh,
+    /// Zero-based capture index, not the segment's position in the full path.
+    Path {
+        index: SafeIndex,
+    },
+    Query {
+        name: String,
+    },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, BinaryCodec)]
-pub enum AgentRouteMode {
-    Rest,
-    DurableStreams,
+fn capture_count(path: &[PathSegment]) -> usize {
+    path.iter()
+        .filter(|segment| !matches!(segment, PathSegment::Literal { .. }))
+        .count()
+}
+
+impl AgentSelection {
+    fn validate(
+        &self,
+        path: &[PathSegment],
+        parameters: &[ConstructorParameter],
+    ) -> Result<(), String> {
+        let captures = capture_count(path);
+        match self {
+            Self::Key | Self::Fresh => {
+                let mut bound = BTreeSet::new();
+                for ConstructorParameter::Path {
+                    path_segment_index, ..
+                } in parameters
+                {
+                    let index = usize::from(*path_segment_index);
+                    if index >= captures || !bound.insert(index) {
+                        return Err(
+                            "Constructor parameters must bind distinct path captures".into()
+                        );
+                    }
+                }
+            }
+            Self::Path { index } => {
+                if !parameters.is_empty() || usize::from(*index) >= captures {
+                    return Err(
+                        "Agent ID path requires a valid capture and no constructor parameters"
+                            .into(),
+                    );
+                }
+            }
+            Self::Query { name } => {
+                if !parameters.is_empty()
+                    || name.is_empty()
+                    || name.trim() != name
+                    || name.chars().any(char::is_control)
+                {
+                    return Err(
+                        "Agent ID query requires a valid name and no constructor parameters".into(),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, BinaryCodec)]
 #[desert(evolution())]
 pub struct DurableStreamRoutePolicy {
+    /// The original base route ID, shared by every endpoint in this route family.
+    pub family_id: RouteId,
     pub slots: Vec<DurableStreamSlot>,
     pub allow_external_writes: bool,
     pub allow_stream_delete: bool,
@@ -809,58 +991,66 @@ impl OriginPattern {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash, BinaryCodec)]
-/// PromiseId (-component-id) to be base64-url encoded and used as the final segment in a webhook callback.
-/// Includes a checksum that can be used to verify that the webhook was indeed created by the worker executor and
-/// for the correct component_id.
+/// A PromiseId, base64-url encoded as the final segment of a webhook callback URL.
+/// Includes a checksum that verifies that the worker executor created the webhook for an agent
+/// of the route's environment. The checksum covers the agent's fingerprint, so a webhook of a
+/// deleted agent does not complete a promise of the agent re-created with the same ID.
 pub struct AgentWebhookId {
-    pub agent_name: String,
+    pub agent_id: AgentId,
+    pub fingerprint: AgentFingerprint,
     pub oplog_idx: OplogIndex,
     pub checksum: [u8; 32],
 }
 
 impl AgentWebhookId {
-    pub fn from_promise_id(promise_id: &PromiseId, hmac_key: &[u8]) -> Self {
-        let mut mac = Hmac::<Sha256>::new_from_slice(hmac_key).unwrap();
-
-        mac.update(b"agent-webhook-id:v1");
-        let promise_id_bytes = desert_rust::serialize_to_byte_vec(&promise_id)
-            .expect("PromiseId serialization must not fail");
-        mac.update(&promise_id_bytes);
-
-        let checksum = mac.finalize().into_bytes().into();
+    pub fn from_promise_id(
+        environment_id: EnvironmentId,
+        promise_id: &PromiseId,
+        hmac_key: &[u8],
+    ) -> Self {
         Self {
-            agent_name: promise_id.agent_id.agent_id.clone(),
+            agent_id: promise_id.agent_id,
+            fingerprint: promise_id.fingerprint,
             oplog_idx: promise_id.oplog_idx,
-            checksum,
+            checksum: Self::checksum(environment_id, promise_id, hmac_key),
         }
     }
 
-    pub fn into_promise_id(self, component_id: ComponentId) -> PromiseId {
+    pub fn into_promise_id(self) -> PromiseId {
         PromiseId {
-            agent_id: AgentId {
-                component_id,
-                agent_id: self.agent_name,
-            },
+            agent_id: self.agent_id,
+            fingerprint: self.fingerprint,
             oplog_idx: self.oplog_idx,
         }
     }
 
-    pub fn verify_checksum(&self, component_id: ComponentId, hmac_key: &[u8]) -> bool {
-        let mut mac = Hmac::<Sha256>::new_from_slice(hmac_key).unwrap();
+    /// Whether the worker executor created this webhook for an agent of `environment_id`.
+    pub fn verify_checksum(&self, environment_id: EnvironmentId, hmac_key: &[u8]) -> bool {
+        let promise_id = self.clone().into_promise_id();
+        Self::mac(environment_id, &promise_id, hmac_key)
+            .verify_slice(&self.checksum)
+            .is_ok()
+    }
 
-        mac.update(b"agent-webhook-id:v1");
-        let promise_id = PromiseId {
-            agent_id: AgentId {
-                component_id,
-                agent_id: self.agent_name.clone(),
-            },
-            oplog_idx: self.oplog_idx,
-        };
-        let promise_id_bytes = desert_rust::serialize_to_byte_vec(&promise_id)
+    fn checksum(
+        environment_id: EnvironmentId,
+        promise_id: &PromiseId,
+        hmac_key: &[u8],
+    ) -> [u8; 32] {
+        Self::mac(environment_id, promise_id, hmac_key)
+            .finalize()
+            .into_bytes()
+            .into()
+    }
+
+    fn mac(environment_id: EnvironmentId, promise_id: &PromiseId, hmac_key: &[u8]) -> Hmac<Sha256> {
+        let mut mac = Hmac::<Sha256>::new_from_slice(hmac_key).unwrap();
+        mac.update(b"agent-webhook-id:v2");
+        mac.update(environment_id.0.as_bytes());
+        let promise_id_bytes = desert_rust::serialize_to_byte_vec(promise_id)
             .expect("PromiseId serialization must not fail");
         mac.update(&promise_id_bytes);
-
-        mac.verify_slice(&self.checksum).is_ok()
+        mac
     }
 
     pub fn to_base64_url(&self) -> String {
@@ -894,8 +1084,36 @@ mod tests {
     }
 
     #[test]
+    fn webhook_id_checksum_covers_the_fingerprint() {
+        let hmac_key = b"webhook-test-key";
+        let environment_id = EnvironmentId(uuid::Uuid::from_u128(1));
+        let promise_id = PromiseId {
+            agent_id: "00000007-0000-8000-8000-000000000001".parse().unwrap(),
+            fingerprint: AgentFingerprint(uuid::Uuid::from_u128(2)),
+            oplog_idx: OplogIndex::from_u64(7),
+        };
+        let webhook_id = AgentWebhookId::from_promise_id(environment_id, &promise_id, hmac_key);
+
+        let decoded = AgentWebhookId::from_base64_url(&webhook_id.to_base64_url()).unwrap();
+        assert!(decoded.verify_checksum(environment_id, hmac_key));
+        assert_eq!(decoded.into_promise_id(), promise_id);
+
+        let mut of_new_incarnation = webhook_id.clone();
+        of_new_incarnation.fingerprint = AgentFingerprint(uuid::Uuid::from_u128(3));
+        assert!(!of_new_incarnation.verify_checksum(environment_id, hmac_key));
+
+        let other_environment = EnvironmentId(uuid::Uuid::from_u128(4));
+        assert!(!webhook_id.verify_checksum(other_environment, hmac_key));
+
+        let mut of_other_agent = webhook_id.clone();
+        of_other_agent.agent_id = "00000007-0000-8000-8000-000000000002".parse().unwrap();
+        assert!(!of_other_agent.verify_checksum(environment_id, hmac_key));
+    }
+
+    #[test]
     fn durable_stream_policy_resolves_public_and_canonical_slot_names() {
         let policy = DurableStreamRoutePolicy {
+            family_id: 37,
             slots: vec![
                 DurableStreamSlot {
                     canonical_name: "input".into(),

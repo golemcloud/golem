@@ -14,21 +14,22 @@
 
 use super::{
     AccountEmail, AgentPermissionMonomorphizationContext, BTreeSet, Card, CardId,
-    CardResourcePattern, CardVerb, DateTime, DecidedScopeParent, DelegationCard, DelegationSurface,
+    CardResourcePattern, CardVerb, DecidedScopeParent, DelegationCard, DelegationSurface,
     DerivedGrantSets, DurabilityHost, DurableWorkerCtx, EffectiveSurface,
     GolemPermissionsDeriveDecision, GolemPermissionsDeriveFromWalletDecision,
-    GolemPermissionsDerivePersist, GolemPermissionsDeriveScopeDecision, IdempotencyKey,
-    PermissionCardEntry, PermissionCardHandleRep, PermissionPattern, PersistentDerivationSource,
-    PolymorphicCard, PolymorphicPermissionPattern, Resource, ScopeCard, ScopeDerivationParent,
-    SerializablePermissionError, StoredCard, Utc, WalletDerivationParent, WorkerCtx,
+    GolemPermissionsDerivePersist, GolemPermissionsDeriveScopeDecision, PermissionCardEntry,
+    PermissionCardHandleRep, PermissionPattern, PersistentDerivationSource, PolymorphicCard,
+    PolymorphicPermissionPattern, Resource, ScopeCard, ScopeDerivationParent,
+    SerializablePermissionError, StoredCard, WalletDerivationParent, WorkerCtx,
     WorkerExecutorError, agent_delegation_surface_from_wallet, anyhow,
     caller_monomorphization_context, derive_expires_at, durable_now, ensure_card_permission,
     ensure_card_permission_in_surface, handle_card_id, monomorphize_card_for_agent,
     normalize_tool_grants, parse_polymorphic_permission_fields, permission_card_envelope,
-    permission_card_scope_card, permission_card_snapshot, permission_error_from_algebra,
-    permission_error_from_parse, permission_error_from_serializable,
+    permission_card_scope_card, permission_card_scope_lineage_of_child, permission_card_snapshot,
+    permission_error_from_algebra, permission_error_from_parse, permission_error_from_serializable,
     permission_error_to_serializable, permissions_derive, permissions_types, persist_runtime_card,
-    record_card_decision, resolve_permission_card, resolve_permission_card_handle,
+    record_card_decision, refuse_cut_off_scope_card, resolve_permission_card,
+    resolve_permission_card_handle, wallet_permission_error_from_algebra,
     worker_error_to_permission_error,
 };
 
@@ -65,8 +66,8 @@ impl DerivedGrantSets {
         self,
         card_id: CardId,
         parent_id: CardId,
-        created_at: DateTime<Utc>,
-        expires_at: Option<DateTime<Utc>>,
+        created_at: jiff::Timestamp,
+        expires_at: Option<jiff::Timestamp>,
     ) -> StoredCard {
         match self.as_concrete() {
             Some(grants) => StoredCard::Concrete(Card {
@@ -275,19 +276,30 @@ pub(super) fn decide_scope_derivation_parent<Ctx: WorkerCtx>(
     ctx: &mut DurableWorkerCtx<Ctx>,
     wallet: &[StoredCard],
     handle: &Resource<PermissionCardHandleRep>,
-    invocation_key: &IdempotencyKey,
+    invocation_key: &golem_common::model::InvocationId,
 ) -> DecidedScopeParent {
     match permission_card_scope_card(ctx, handle) {
         Err(error) => DecidedScopeParent::Refused(permission_error_to_serializable(
             worker_error_to_permission_error(error),
         )),
         Ok(Some((card, owner_invocation_key))) => {
-            if owner_invocation_key.as_ref() == Some(invocation_key) {
-                DecidedScopeParent::Scope(card)
-            } else {
+            if owner_invocation_key.as_ref() != Some(invocation_key) {
                 DecidedScopeParent::Refused(SerializablePermissionError::NotPermitted(
                     "scope-card parent is not valid in this invocation".to_string(),
                 ))
+            } else if let Err(error) = permission_card_scope_lineage_of_child(ctx, handle)
+                .map_err(|error| format!("invalid permission-card handle: {error}"))
+                .and_then(|lineage| {
+                    refuse_cut_off_scope_card(
+                        card.scope_card_id,
+                        &lineage,
+                        ctx.state.authority().cut_off_scope_card(),
+                    )
+                })
+            {
+                DecidedScopeParent::Refused(SerializablePermissionError::NotPermitted(error))
+            } else {
+                DecidedScopeParent::Scope(card)
             }
         }
         Ok(None) => {
@@ -315,8 +327,9 @@ pub(super) async fn resolve_scope_derivation_parents<Ctx: WorkerCtx>(
 ) -> anyhow::Result<Result<Vec<ScopeDerivationParent>, permissions_types::PermissionError>> {
     if decided.len() != handles.len() {
         return Err(WorkerExecutorError::unexpected_oplog_entry(
-            format!("a derive-scope decision for {} parents", handles.len()),
+            ctx.state.replay_state.last_replayed_index(),
             format!("a derive-scope decision for {} parents", decided.len()),
+            format!("a derive-scope decision for {} parents", handles.len()),
         )
         .into());
     }
@@ -361,7 +374,7 @@ pub(super) fn select_wallet_derivation_parent(
             &envelope.upper_positive,
             &envelope.upper_negative,
         )
-        .map_err(permission_error_from_algebra)?
+        .map_err(wallet_permission_error_from_algebra)?
     {
         WalletDerivationParent::Single(parent_id) => parent_id,
         WalletDerivationParent::MultipleRequired => {
@@ -418,10 +431,10 @@ pub(super) fn ensure_persistent_derivation_repair_authority(
 pub(super) async fn persist_derived_card<Ctx: WorkerCtx>(
     ctx: &mut DurableWorkerCtx<Ctx>,
     parent_id: CardId,
-    parent_expires_at: Option<DateTime<Utc>>,
+    parent_expires_at: Option<jiff::Timestamp>,
     grants: DerivedGrantSets,
-    created_at: DateTime<Utc>,
-    expires_at: Option<DateTime<Utc>>,
+    created_at: jiff::Timestamp,
+    expires_at: Option<jiff::Timestamp>,
     source: PersistentDerivationSource,
 ) -> anyhow::Result<Result<permissions_types::PersistentCard, permissions_types::PermissionError>> {
     let created = match persist_runtime_card::<Ctx, GolemPermissionsDerivePersist, _, _, _>(
@@ -431,7 +444,7 @@ pub(super) async fn persist_derived_card<Ctx: WorkerCtx>(
         parent_expires_at,
         move |ctx| {
             ensure_persistent_derivation_repair_authority(
-                &ctx.state.agent_effective_surface,
+                ctx.state.authority().effective_surface(),
                 &ctx.state.created_by_email,
                 parent_id,
                 source,
@@ -671,6 +684,13 @@ impl<Ctx: WorkerCtx> permissions_derive::Host for DurableWorkerCtx<Ctx> {
         {
             return Ok(Err(error));
         }
+        // An unusable parent handle is refused by the decision below.
+        let lineage = parents
+            .iter()
+            .flat_map(|parent| {
+                permission_card_scope_lineage_of_child(self, parent).unwrap_or_default()
+            })
+            .collect::<BTreeSet<_>>();
         let card_ids = parents
             .iter()
             .filter_map(|parent| handle_card_id(self, parent))
@@ -722,7 +742,7 @@ impl<Ctx: WorkerCtx> permissions_derive::Host for DurableWorkerCtx<Ctx> {
                 &upper_positive,
                 &upper_negative,
             )?;
-            let ordinal = self.state.scope_card_mint_ordinal;
+            let ordinal = self.state.invocation_state().scope_card_mint_ordinal;
             let next_ordinal = ordinal.checked_add(1).ok_or_else(|| {
                 permissions_types::PermissionError::NotPermitted(
                     "scope-card mint ordinal exhausted".to_string(),
@@ -738,12 +758,12 @@ impl<Ctx: WorkerCtx> permissions_derive::Host for DurableWorkerCtx<Ctx> {
         };
         let root_card_ids = card.root_card_ids.clone();
         let handle = self.table().push(PermissionCardHandleRep::new(
-            PermissionCardEntry::from_scope(card, invocation_key),
+            PermissionCardEntry::from_scope(card, invocation_key, lineage),
         ))?;
         self.state
-            .invocation_scope_handles
-            .insert(handle.rep(), root_card_ids);
-        self.state.scope_card_mint_ordinal = next_ordinal;
+            .authority_mut()
+            .hold_scope_handle(handle.rep(), root_card_ids);
+        self.state.invocation_state_mut().scope_card_mint_ordinal = next_ordinal;
         Ok(Ok(handle))
     }
 }

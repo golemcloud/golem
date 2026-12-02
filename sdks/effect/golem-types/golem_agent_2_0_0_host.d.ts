@@ -11,109 +11,134 @@ declare module 'golem:agent/host@2.0.0' {
    */
   export function getAgentType(agentTypeName: string): RegisteredAgentType | undefined;
   /**
-   * Gets the registered agent type used by an existing agent, identified by its agent ID.
+   * Gets the deployed agent type that the type tag of an agent ID names. Returns `none`
+   * when no deployed agent type has that tag.
    */
-  export function getAgentTypeByAgentId(agentId: string): RegisteredAgentType | undefined;
-  /**
-   * Constructs a string agent-id from the agent type and its constructor parameters
-   * and an optional phantom ID.
-   * `input` is a value tree whose root encodes the constructor's parameter list.
-   * @throws AgentError
-   */
-  export function makeAgentId(agentTypeName: string, input: SchemaValueTree, phantomId: Uuid | undefined): string;
-  /**
-   * Parses an agent-id (created by `make-agent-id`) into an agent type name and its constructor parameters
-   * and an optional phantom ID.
-   * The constructor parameters are returned as a self-contained typed value
-   * (graph + value tree) so the receiver can interpret them without an
-   * external schema registry.
-   * @throws AgentError
-   */
-  export function parseAgentId(agentId: string): [string, TypedSchemaValue, Uuid | undefined];
+  export function getAgentTypeByAgentId(agentId: AgentId): RegisteredAgentType | undefined;
   /**
    * @throws WebhookError
    */
   export function createWebhook(promiseId: PromiseId): string;
+  /**
+   * Gets the ID of the keyed agent of the given type and constructor parameters, or
+   * `none` when no such agent exists. Never creates the agent.
+   * `input` is a value tree whose root encodes the constructor's parameter list.
+   * @throws RpcError
+   */
+  export function lookupAgentId(agentTypeName: string, input: SchemaValueTree): AgentId | undefined;
   /**
    * @throws ConfigValueError
    */
   export function getConfigValue(key: string[], expected: SchemaGraph): SchemaValueTree;
   export class WasmRpc {
     /**
-     * Creates an RPC client connecting to the given target agent.
+     * Creates an RPC client connecting to the keyed agent of the given type and
+     * constructor parameters.
+     * For durable targets, creates the target if missing and returns after successful
+     * initialization. An initialized target is reused without rerunning its constructor.
+     * Use `bind-self` to schedule on self from inside an unfinished constructor.
+     * For ephemeral targets, each invocation runs on a new one-shot instance.
      * `constructor` is a value tree whose root encodes the target agent
-     * constructor's parameter list. This fail-fast form traps if the client
-     * cannot be created and is intended for statically generated clients.
-     */
-    constructor(agentTypeName: string, constructor: SchemaValueTree, phantomId: Uuid | undefined, agentConfig: TypedAgentConfigValue[]);
-    /**
-     * Creates an RPC client connecting to the given target agent.
-     * `constructor` is a value tree whose root encodes the target agent
-     * constructor's parameter list. This fallible form returns an RPC error
-     * if the client cannot be created and is intended for reflective and
-     * other dynamic clients.
+     * constructor's parameter list.
      * @throws RpcError
      */
-    static create(agentTypeName: string, constructor: SchemaValueTree, phantomId: Uuid | undefined, agentConfig: TypedAgentConfigValue[]): WasmRpc;
+    static upsert(agentTypeName: string, constructor: SchemaValueTree): WasmRpc;
+    /**
+     * Creates an RPC client connecting to the existing agent with the given ID. Never
+     * creates the agent. Fails with `not-found` when no agent of the given type has the ID.
+     * @throws RpcError
+     */
+    static getById(agentTypeName: string, agentId: AgentId): WasmRpc;
+    /**
+     * Creates a durable agent of the given type, and returns after its successful
+     * initialization. The creation is durable: replay returns the same agent.
+     * `constructor` is a value tree whose root encodes the target agent
+     * constructor's parameter list.
+     * @throws RpcError
+     */
+    static create(agentTypeName: string, constructor: SchemaValueTree, options: CreateOptions): Promise<Created>;
+    /**
+     * The ID of the agent this client connects to. On a client of `upsert` it creates the
+     * agent when it is missing, without invoking a method.
+     * @throws RpcError
+     */
+    agentId(): Promise<AgentId>;
+    /**
+     * Binds the current durable agent incarnation without creating it or waiting
+     * for its constructor to finish.
+     * Use this to schedule work on self from inside the constructor. The agent's
+     * identity already exists then, but initialization is still in progress.
+     * Normal RPC client construction reuses an initialized agent without running
+     * its constructor again, but waits if initialization is still in progress.
+     * Calling it on self from the constructor would therefore deadlock.
+     * Binding does not make awaited self-calls reentrant. Scheduled work runs
+     * after construction finishes. Method calls still require method authority.
+     * Typed clients must validate the returned agent type. The returned ID and
+     * connection preserve the recorded incarnation during replay.
+     * @throws RpcError
+     */
+    static bindSelf(): [AgentId, WasmRpc];
     /**
      * Invokes a remote method with the given parameters, and awaits the result.
      * `input` encodes the method's parameter list. The returned result is
      * `none` for a `unit` output and `some(value)` for a `single` output.
+     * Calls run concurrently with other calls of the same agent. Dropping an unfinished
+     * call withdraws the invocation on a best-effort basis while it has not started.
      * @throws RpcError
      */
-    invokeAndAwait(methodName: string, input: SchemaValueTree, scopeCard: PermissionCard | undefined): InvocationResultWithMetadata;
+    invokeAndAwait(methodName: string, input: SchemaValueTree, scopeCard: PermissionCard | undefined): Promise<InvocationResultWithMetadata>;
     /**
-     * Triggers the invocation of a remote method with the given parameters,
-     * and returns its final identity immediately.
-     * Scope lending is not supported: `scope-card` must be `none`.
+     * Triggers the invocation of a remote method with the given parameters, and returns
+     * its handle once the target has durably accepted it, without waiting for its result.
      * @throws RpcError
      */
-    invoke(methodName: string, input: SchemaValueTree, scopeCard: PermissionCard | undefined): InvocationMetadata;
+    trigger(methodName: string, input: SchemaValueTree): Promise<Invocation>;
     /**
-     * Invokes a remote method with the given parameters, and returns a `future-invoke-result` value which can
-     * be polled for the result together with the final invocation identity.
-     * With this function it is possible to call multiple (different) agents simultaneously.
-     */
-    asyncInvokeAndAwait(methodName: string, input: SchemaValueTree, scopeCard: PermissionCard | undefined): AsyncInvocationWithMetadata;
-    /**
-     * Schedules an invocation for later and returns its final identity.
-     * Scope lending is not supported: `scope-card` must be `none`.
+     * Schedules an invocation of a remote method for the given time, and returns its
+     * handle once the target has durably accepted it. The returned handle can cancel the
+     * invocation until it starts.
      * @throws RpcError
      */
-    scheduleInvocation(scheduledTime: Datetime, methodName: string, input: SchemaValueTree, scopeCard: PermissionCard | undefined): ScheduledInvocationReceipt;
-    /**
-     * Schedules an invocation for later and returns its final identity and
-     * cancellation capability. Call cancel on the returned resource to
-     * cancel the invocation before the scheduled time.
-     * Scope lending is not supported: `scope-card` must be `none`.
-     * @throws RpcError
-     */
-    scheduleCancelableInvocation(scheduledTime: Datetime, methodName: string, input: SchemaValueTree, scopeCard: PermissionCard | undefined): CancelableScheduledInvocationReceipt;
+    schedule(scheduledTime: Datetime, methodName: string, input: SchemaValueTree): Promise<Invocation>;
   }
-  export class FutureInvokeResult {
+  export class Invocation {
     /**
-     * Awaits the result of the invocation.
+     * Rebuilds the handle of the invocation with the given ID. Makes no remote call.
+     */
+    static get(id: InvocationId): Invocation;
+    /**
+     * The ID of the invocation
+     */
+    id(): InvocationId;
+    /**
+     * The current lifecycle state of the invocation. Fails with `not-found` when its
+     * agent or the invocation no longer exists.
      * @throws RpcError
      */
-    get(): Promise<SchemaValueTree | undefined>;
+    status(): Promise<InvocationStatus>;
     /**
-     * Best-effort attempt to cancel the remote invocation by idempotency key.
-     * If the invocation has already started or completed, this is a no-op.
+     * Awaits the result of the invocation, without starting, resuming or resubmitting it.
+     * The result is `none` for a `unit` output and `some(value)` for a `single` output.
+     * Fails with `cancelled` when the invocation was cancelled before it started.
+     * @throws RpcError
      */
-    cancel(): void;
-  }
-  export class CancellationToken {
+    await_(): Promise<SchemaValueTree | undefined>;
     /**
-     * Cancel the scheduled invocation
+     * Withdraws the invocation if it has not started yet, and returns `true`.
+     * Returns `false` when the invocation already finished or was already cancelled,
+     * and fails with `cannot-cancel-running` when it is running. A cancel that the
+     * host sends again after a crash or a transient failure, before its first answer
+     * was recorded, returns `false` when that first attempt withdrew the invocation.
+     * @throws RpcError
      */
-    cancel(): void;
+    cancel(): Promise<boolean>;
   }
-  export type Uuid = golemCore200Types.Uuid;
+  export type AgentId = golemCore200Types.AgentId;
   export type PromiseId = golemCore200Types.PromiseId;
   export type SchemaGraph = golemCore200Types.SchemaGraph;
   export type SchemaValueTree = golemCore200Types.SchemaValueTree;
-  export type TypedSchemaValue = golemCore200Types.TypedSchemaValue;
   export type PermissionCard = golemCore200Types.PermissionCard;
+  export type InvocationId = golemCore200Types.InvocationId;
   export type Datetime = wasiClocks030SystemClock.Instant;
   export type AgentError = golemAgent200Common.AgentError;
   export type AgentType = golemAgent200Common.AgentType;
@@ -164,14 +189,46 @@ declare module 'golem:agent/host@2.0.0' {
   {
     tag: 'remote-agent-error'
     val: AgentError
+  } |
+  /**
+   * A keyed create found an agent that already has the key, or the agent at the ID
+   * that a key derives has another key
+   */
+  {
+    tag: 'conflict'
+    val: string
+  } |
+  /** The awaited invocation was cancelled before it started */
+  {
+    tag: 'cancelled'
+    val: string
+  } |
+  /** A cancellation found the invocation already running */
+  {
+    tag: 'cannot-cancel-running'
+    val: string
+  };
+  /**
+   * Options of `wasm-rpc.create`
+   */
+  export type CreateOptions = {
+    /**
+     * Creates the keyed agent of the constructor parameters, and fails with `conflict`
+     * when it already exists. Otherwise the new agent has no key and a new ID.
+     */
+    keyed: boolean;
+    /** Overrides of the agent type's local configuration values */
+    agentConfig: TypedAgentConfigValue[];
+    /** Environment variables added to the ones the manifest defines */
+    env: [string, string][];
   };
   /**
    * Final identity allocated for one remote invocation. For an ephemeral
-   * target, `agent-id` contains the generated one-shot phantom ID.
+   * target, `agent-id` is the ID of the one-shot instance that ran it.
    */
   export type InvocationMetadata = {
-    agentId: string;
-    idempotencyKey: string;
+    agentId: AgentId;
+    invocationId: InvocationId;
   };
   /**
    * Result of an awaited invocation together with its final identity.
@@ -181,24 +238,15 @@ declare module 'golem:agent/host@2.0.0' {
     result?: SchemaValueTree;
   };
   /**
-   * Receipt returned when an invocation has been scheduled.
+   * The lifecycle state of an accepted invocation
    */
-  export type ScheduledInvocationReceipt = {
-    metadata: InvocationMetadata;
-  };
+  export type InvocationStatus = "pending" | "scheduled" | "running" | "waiting" | "retrying" | "interrupted" | "completed" | "failed" | "cancelled" | "background-failed";
   /**
-   * Asynchronous invocation handle together with its final identity.
+   * An agent created by `wasm-rpc.create`
    */
-  export type AsyncInvocationWithMetadata = {
-    metadata: InvocationMetadata;
-    future: FutureInvokeResult;
-  };
-  /**
-   * Receipt for a scheduled invocation that can still be cancelled.
-   */
-  export type CancelableScheduledInvocationReceipt = {
-    metadata: InvocationMetadata;
-    cancellationToken: CancellationToken;
+  export type Created = {
+    client: WasmRpc;
+    agentId: AgentId;
   };
   /**
    * Get the current value of the config key.

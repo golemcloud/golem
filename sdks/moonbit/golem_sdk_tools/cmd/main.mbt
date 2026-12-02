@@ -265,6 +265,11 @@ fn run_agents(project_root : String, component_dir : String) -> Unit raise {
             ("golemcloud/golem_sdk/interface/golem/core/types", "@types"),
           )
         }
+        if middleware_formatted.contains("@coreHttp.") {
+          required_pkg_imports.push(
+            ("golemcloud/golem_sdk/interface/golem/core/http", "@coreHttp"),
+          )
+        }
         required_pkg_imports.push(
           ("golemcloud/golem_sdk/interface/golem/tool/common", "@toolCommon"),
         )
@@ -300,6 +305,11 @@ fn run_agents(project_root : String, component_dir : String) -> Unit raise {
       required_pkg_imports.push(("golemcloud/golem_sdk/tool", "@tool"))
       required_pkg_imports.push(("golemcloud/golem_sdk/schema", "@schema"))
       required_pkg_imports.push(("golemcloud/golem_sdk/schema_model", "@model"))
+      if tool_formatted.contains("@coreHttp.") {
+        required_pkg_imports.push(
+          ("golemcloud/golem_sdk/interface/golem/core/http", "@coreHttp"),
+        )
+      }
       required_pkg_imports.push(
         ("golemcloud/golem_sdk/interface/golem/core/types", "@types"),
       )
@@ -378,6 +388,9 @@ fn run_agents(project_root : String, component_dir : String) -> Unit raise {
       )
       required_pkg_imports.push(
         ("golemcloud/golem_sdk/interface/golem/core/types", "@types"),
+      )
+      required_pkg_imports.push(
+        ("golemcloud/golem_sdk/interface/golem/core/http", "@coreHttp"),
       )
       required_pkg_imports.push(("golemcloud/golem_sdk/rpc", "@rpc"))
       required_pkg_imports.push(
@@ -599,7 +612,9 @@ fn run_reexports(sdk_path : String, target_dir : String) -> Unit raise {
   entries.sort_by((left, right) => left.compare(right))
   let fns : Array[@lib.FnSignature] = []
   for entry in entries {
-    if entry.has_suffix(".mbt") {
+    // Both backend implementations expose the same canonical ABI signatures.
+    // Read the wasm implementation once, not its GC-specific copy as well.
+    if entry.has_suffix(".mbt") && !entry.has_suffix("_gc.mbt") {
       let content = @fs.read_file_to_string("\{gen_dir}/\{entry}")
       let file_fns = @lib.parse_mbt_source(content)
       for fn_ in file_fns {

@@ -24,6 +24,7 @@ use golem_cli::model::local_observability::{
     LocalMetricSeriesRequest, LocalMetricSeriesResponse, LocalMetricSource, LocalMetricTemporality,
     LocalObservabilityCapability, LocalObservabilityStatus,
 };
+use golem_registry_service::services::builtin_plugin_provisioner::BUILTIN_OTLP_EXPORTER_VERSION;
 use poem::http::{HeaderValue, StatusCode, header};
 use poem::{Body, Request, Response, Route};
 use prometheus::Registry;
@@ -59,7 +60,6 @@ const MAX_DASHBOARD_POINTS: u16 = 240;
 const MAX_DASHBOARD_SERIES: usize = 6;
 const MAX_EVENT_QUANTILE_POINTS: u64 = 100_000;
 const EXPORTER_NAME: &str = "golem-otlp-exporter";
-const EXPORTER_VERSION: &str = "1.5.7";
 
 #[derive(Clone, Debug)]
 enum RuntimeState {
@@ -186,7 +186,7 @@ impl LocalObservability {
             status,
             message,
             exporter_name: EXPORTER_NAME.to_string(),
-            exporter_version: EXPORTER_VERSION.to_string(),
+            exporter_version: BUILTIN_OTLP_EXPORTER_VERSION.to_string(),
             sample_interval_seconds: SAMPLE_INTERVAL.as_secs(),
             retention_days: RETENTION_AGE.as_secs() / (24 * 60 * 60),
             retention_bytes: RETENTION_BYTES,
@@ -3479,7 +3479,7 @@ mod tests {
     }
 
     #[test]
-    async fn private_routes_require_the_exact_bearer_token() {
+    async fn capability_requires_auth_and_reports_the_builtin_exporter() {
         let service = Arc::new(LocalObservability {
             db_path: PathBuf::from("unused.db"),
             pool: None,
@@ -3506,11 +3506,18 @@ mod tests {
             .send()
             .await
             .assert_status(StatusCode::UNAUTHORIZED);
-        client
+        let response = client
             .get(LOCAL_OBSERVABILITY_CAPABILITY_PATH)
             .header(header::AUTHORIZATION, "Bearer expected-token")
             .send()
+            .await;
+        response.assert_status_is_ok();
+        response
+            .json()
             .await
-            .assert_status_is_ok();
+            .value()
+            .object()
+            .get("exporterVersion")
+            .assert_string(BUILTIN_OTLP_EXPORTER_VERSION);
     }
 }

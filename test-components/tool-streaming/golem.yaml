@@ -32,11 +32,14 @@ components:
   golem-it:tool-streaming-rust-middleware:
     dir: rust-middleware
     templates: rust, rust-test-component
-  golem:rate-limit-middleware:
-    dir: ../rate-limit-middleware
+  golem-it:tool-streaming-rate-limit-middleware:
+    dir: rate-limit-middleware
     templates: rust, rust-test-component
 
 tools:
+  middleware:
+    nested-trap-isolation:
+      component: golem-it:tool-streaming-rust-provider
   streaming: {}
   capable-streaming: {}
   typed-output-stream: {}
@@ -51,6 +54,22 @@ tools:
     component: golem-it:tool-streaming-rust-provider
   wallet-mutation:
     component: golem-it:tool-streaming-rust-provider
+  artifact:
+    component: golem-it:tool-streaming-rust-provider
+  middleware-probe:
+    component: golem-it:tool-streaming-rust-provider
+  permissions:
+    component: golem-it:tool-streaming-rust-provider
+  quota:
+    component: golem-it:tool-streaming-rust-provider
+  return-boundary-probe:
+    component: golem-it:tool-streaming-rust-provider
+  secret:
+    component: golem-it:tool-streaming-rust-provider
+  typed:
+    component: golem-it:tool-streaming-rust-provider
+  typed-input-stream:
+    component: golem-it:tool-streaming-rust-provider
 
 agents:
   ToolStreamingCaller:
@@ -60,6 +79,9 @@ agents:
       typed-output-stream: {}
       clock-race: {}
       matrix-core: {}
+  ConcurrentStreamingCaller:
+    tools:
+      streaming: {}
   RustResourceToolStreamingCaller:
     tools:
       matrix-resource: {}

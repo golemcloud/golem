@@ -1,6 +1,7 @@
 use crate::services::active_agents::ActiveAgents;
 use crate::services::component::ComponentService;
 use crate::services::golem_config::GolemConfig;
+use crate::services::golem_config::{Limits, ScanBudget};
 use crate::services::oplog::OplogService;
 use crate::services::worker::WorkerService;
 use crate::services::{
@@ -10,32 +11,18 @@ use crate::worker::Worker;
 use crate::worker::status::calculate_last_known_status_with_checkpoint;
 use crate::workerctx::WorkerCtx;
 use async_trait::async_trait;
-use golem_common::base_model::worker_filter::{
-    AgentAndFilter, AgentModeFilter, AgentNotFilter, AgentOrFilter, FilterComparator,
-};
+use golem_common::base_model::worker_filter::{AgentAndFilter, AgentModeFilter, FilterComparator};
 use golem_common::model::agent::AgentMode;
-use golem_common::model::component::ComponentId;
 use golem_common::model::environment::EnvironmentId;
+use golem_common::model::type_id::TypeId;
 use golem_common::model::{AgentFilter, AgentMetadata, AgentStatus, ScanCursor};
+use golem_common::model::{PageScanGrant, PageScanRequest};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
+use std::num::NonZeroU64;
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::time::Instant;
 use tracing::{Instrument, info, warn};
-
-/// Returns `true` if `filter` contains any `Mode(...)` reference at any depth.
-fn contains_mode(filter: &AgentFilter) -> bool {
-    match filter {
-        AgentFilter::Mode(_) => true,
-        AgentFilter::And(AgentAndFilter { filters })
-        | AgentFilter::Or(AgentOrFilter { filters }) => filters.iter().any(contains_mode),
-        AgentFilter::Not(AgentNotFilter { filter }) => contains_mode(filter),
-        AgentFilter::Name(_)
-        | AgentFilter::Status(_)
-        | AgentFilter::Revision(_)
-        | AgentFilter::CreatedAt(_)
-        | AgentFilter::Env(_)
-        | AgentFilter::Config(_) => false,
-    }
-}
 
 /// Derives the `modes` argument for `OplogService::scan_for_component` from the
 /// optional user-supplied `AgentFilter`.
@@ -69,7 +56,7 @@ pub(crate) fn modes_from_filter(filter: &Option<AgentFilter>) -> Option<AgentMod
 
     // If the filter doesn't reference Mode at all, the default applies even
     // when other constraints (name, status, ...) are present.
-    if !contains_mode(filter) {
+    if !filter.mentions_mode() {
         return Some(AgentMode::Durable);
     }
 
@@ -100,13 +87,13 @@ pub(crate) fn modes_from_filter(filter: &Option<AgentFilter>) -> Option<AgentMod
                     // Non-Mode child: must not hide a Mode reference inside,
                     // otherwise narrowing the scan could drop valid matches.
                     other => {
-                        if contains_mode(other) {
+                        if other.mentions_mode() {
                             return None;
                         }
                     }
                 }
             }
-            // `contains_mode(filter)` was true above and every nested-Mode case
+            // `filter.mentions_mode()` was true above and every nested-Mode case
             // has already short-circuited, so a top-level Mode(Equal, ..) must
             // have been captured.
             mode_eq.map(Some).unwrap_or(None)
@@ -119,7 +106,8 @@ pub(crate) fn modes_from_filter(filter: &Option<AgentFilter>) -> Option<AgentMod
 pub trait RunningWorkerEnumerationService: Send + Sync {
     async fn get(
         &self,
-        component_id: &ComponentId,
+        environment_id: &EnvironmentId,
+        type_id: TypeId,
         filter: Option<AgentFilter>,
     ) -> Result<Vec<AgentMetadata>, WorkerExecutorError>;
 }
@@ -130,12 +118,14 @@ pub struct RunningWorkerEnumerationServiceDefault<Ctx: WorkerCtx> {
 }
 
 #[async_trait]
+#[golem_async_trait::region_simple]
 impl<Ctx: WorkerCtx> RunningWorkerEnumerationService
     for RunningWorkerEnumerationServiceDefault<Ctx>
 {
     async fn get(
         &self,
-        component_id: &ComponentId,
+        environment_id: &EnvironmentId,
+        type_id: TypeId,
         filter: Option<AgentFilter>,
     ) -> Result<Vec<AgentMetadata>, WorkerExecutorError> {
         info!(
@@ -157,8 +147,9 @@ impl<Ctx: WorkerCtx> RunningWorkerEnumerationService
             else {
                 continue;
             };
-            if metadata.component_id == *component_id
-                && (metadata.last_known_status.status == AgentStatus::Running)
+            if metadata.environment_id == *environment_id
+                && metadata.agent_id.type_id() == Some(type_id)
+                && (metadata.last_known_status.reported_status() == AgentStatus::Running)
                 && filter.clone().is_none_or(|f| f.matches(&metadata))
             {
                 workers.push(metadata);
@@ -180,12 +171,43 @@ pub trait WorkerEnumerationService: Send + Sync {
     async fn get(
         &self,
         environment_id: &EnvironmentId,
-        component_id: &ComponentId,
+        type_id: TypeId,
         filter: Option<AgentFilter>,
         cursor: ScanCursor,
         count: u64,
         precise: bool,
-    ) -> Result<(Option<ScanCursor>, Vec<AgentMetadata>), WorkerExecutorError>;
+        page_scan: Option<PageScanRequest>,
+    ) -> Result<AgentListing, WorkerExecutorError>;
+}
+
+/// One call of an agent listing: the cursor of the next call, the listed agents, and, for a call
+/// of a listing page, what the executor granted it.
+#[derive(Debug, Default)]
+pub struct AgentListing {
+    pub cursor: Option<ScanCursor>,
+    pub agents: Vec<AgentMetadata>,
+    pub page_scan: Option<PageScanGrant>,
+}
+
+/// The scan budget and the grant of a call of an agent listing page. The call scans at most the
+/// configured share of a page, `ceil(scan_budget.entries / agent_page_calls)` keys, and the
+/// configured scan time, each clamped to what the request asks for. The grant holds only these
+/// values and the configured number of page calls, so it does not depend on what the scan
+/// examines.
+pub fn page_scan_grant(limits: &Limits, request: PageScanRequest) -> (ScanBudget, PageScanGrant) {
+    let calls = limits.agent_page_calls.get();
+    let share = limits.scan_budget.entries.get().div_ceil(calls);
+    let configured_millis = u64::try_from(limits.scan_budget.time.as_millis()).unwrap_or(u64::MAX);
+    let grant = PageScanGrant {
+        calls,
+        keys: request.keys.min(share),
+        millis: request.millis.min(configured_millis),
+    };
+    let budget = ScanBudget {
+        entries: NonZeroU64::new(grant.keys).unwrap_or(NonZeroU64::MIN),
+        time: Duration::from_millis(grant.millis),
+    };
+    (budget, grant)
 }
 
 fn validate_agent_enumeration_count(count: u64) -> Result<(), WorkerExecutorError> {
@@ -225,22 +247,22 @@ impl DefaultWorkerEnumerationService {
     async fn get_internal(
         &self,
         environment_id: &EnvironmentId,
-        component_id: &ComponentId,
+        type_id: TypeId,
         filter: Option<AgentFilter>,
         cursor: ScanCursor,
         count: u64,
         precise: bool,
-    ) -> Result<(Option<ScanCursor>, Vec<AgentMetadata>), WorkerExecutorError> {
+    ) -> Result<(Option<ScanCursor>, Vec<AgentMetadata>, u64), WorkerExecutorError> {
         let mut workers: Vec<AgentMetadata> = vec![];
 
         let modes = modes_from_filter(&filter);
-        let (new_cursor, keys) = self
+        let page = self
             .oplog_service
-            .scan_for_component(environment_id, component_id, modes, cursor, count)
-            .instrument(tracing::info_span!("scan_for_component"))
+            .scan_for_type(environment_id, type_id, modes, cursor, count)
+            .instrument(tracing::info_span!("scan_for_type"))
             .await?;
 
-        for owned_agent_id in keys {
+        for owned_agent_id in page.agent_ids {
             // An agent whose oplog failed for good has no metadata to list: it is left out, and
             // every other agent is listed. A storage that did not answer fails the listing, which
             // the caller can retry.
@@ -276,7 +298,13 @@ impl DefaultWorkerEnumerationService {
                         // so it is listed as failed.
                         Err(error @ WorkerExecutorError::OplogFailed { .. }) => {
                             warn!(agent_id = %owned_agent_id, error = %error, "Listing an agent with an unreadable oplog as failed");
-                            let mut status = cached_status.unwrap_or_default();
+                            // The initial metadata carries the never-live mark from `Create`.
+                            let mut status = cached_status.unwrap_or_else(|| {
+                                worker_metadata
+                                    .initial_worker_metadata
+                                    .last_known_status
+                                    .clone()
+                            });
                             status.status = AgentStatus::Failed;
                             status
                         }
@@ -292,8 +320,15 @@ impl DefaultWorkerEnumerationService {
                         ..worker_metadata.initial_worker_metadata
                     }
                 } else {
+                    let last_known_status =
+                        worker_metadata.last_known_status.unwrap_or_else(|| {
+                            worker_metadata
+                                .initial_worker_metadata
+                                .last_known_status
+                                .clone()
+                        });
                     AgentMetadata {
-                        last_known_status: worker_metadata.last_known_status.unwrap_or_default(),
+                        last_known_status,
                         ..worker_metadata.initial_worker_metadata
                     }
                 };
@@ -304,7 +339,7 @@ impl DefaultWorkerEnumerationService {
             }
         }
 
-        Ok((new_cursor.into_option(), workers))
+        Ok((page.cursor.into_option(), workers, page.examined_keys))
     }
 }
 
@@ -333,21 +368,31 @@ impl HasComponentService for DefaultWorkerEnumerationService {
 }
 
 #[async_trait]
+#[golem_async_trait::region_simple]
 impl WorkerEnumerationService for DefaultWorkerEnumerationService {
     async fn get(
         &self,
         environment_id: &EnvironmentId,
-        component_id: &ComponentId,
+        type_id: TypeId,
         filter: Option<AgentFilter>,
         cursor: ScanCursor,
         count: u64,
         precise: bool,
-    ) -> Result<(Option<ScanCursor>, Vec<AgentMetadata>), WorkerExecutorError> {
+        page_scan: Option<PageScanRequest>,
+    ) -> Result<AgentListing, WorkerExecutorError> {
         validate_agent_enumeration_count(count)?;
+        let limits = &self.golem_config.limits;
+        let (budget, page_scan) = match page_scan {
+            Some(request) => {
+                let (budget, grant) = page_scan_grant(limits, request);
+                (budget, Some(grant))
+            }
+            None => (limits.scan_budget, None),
+        };
 
         info!(
             environment_id = %environment_id,
-            component_id = %component_id,
+            type_id = type_id.get(),
             filter = filter
                 .clone()
                 .map(|f| f.to_string())
@@ -357,29 +402,47 @@ impl WorkerEnumerationService for DefaultWorkerEnumerationService {
             precise = %precise,
             "Enumerating workers"
         );
-        let mut new_cursor: Option<ScanCursor> = Some(cursor);
+        let batch_size = self.golem_config.limits.agent_scan_batch_size.get();
+        let started = Instant::now();
+        let mut scanned = 0u64;
+        let mut new_cursor = cursor;
         let mut workers: Vec<AgentMetadata> = vec![];
 
-        while new_cursor.is_some() && (workers.len() as u64) < count {
-            let new_count = count - (workers.len() as u64);
+        loop {
+            let batch = (count - workers.len() as u64)
+                .min(budget.remaining_entries(scanned))
+                .min(batch_size);
 
-            let (next_cursor, workers_page) = self
+            let (next_cursor, workers_page, batch_scanned) = self
                 .get_internal(
                     environment_id,
-                    component_id,
+                    type_id,
                     filter.clone(),
-                    new_cursor.unwrap_or_default(),
-                    new_count,
+                    new_cursor,
+                    batch,
                     precise,
                 )
                 .await?;
 
             workers.extend(workers_page);
+            scanned += batch_scanned;
 
-            new_cursor = next_cursor;
+            match next_cursor {
+                Some(next_cursor)
+                    if (workers.len() as u64) < count
+                        && !budget.is_spent(scanned, started.elapsed()) =>
+                {
+                    new_cursor = next_cursor;
+                }
+                next_cursor => {
+                    return Ok(AgentListing {
+                        cursor: next_cursor,
+                        agents: workers,
+                        page_scan,
+                    });
+                }
+            }
         }
-
-        Ok((new_cursor, workers))
     }
 }
 
@@ -424,7 +487,7 @@ mod tests {
 
     #[test]
     fn and_with_no_mode_constraint_defaults_to_durable() {
-        let f = AgentFilter::new_and(vec![AgentFilter::new_name(
+        let f = AgentFilter::new_and(vec![AgentFilter::new_key(
             StringFilterComparator::Equal,
             "x".to_string(),
         )]);
@@ -434,7 +497,7 @@ mod tests {
     #[test]
     fn and_with_single_mode_equal_uses_it() {
         let f = AgentFilter::new_and(vec![
-            AgentFilter::new_name(StringFilterComparator::Equal, "x".to_string()),
+            AgentFilter::new_key(StringFilterComparator::Equal, "x".to_string()),
             AgentFilter::new_mode(FilterComparator::Equal, AgentMode::Ephemeral),
         ]);
         assert_eq!(modes_from_filter(&Some(f)), Some(AgentMode::Ephemeral));
@@ -489,12 +552,12 @@ mod tests {
 
     #[test]
     fn and_with_nested_or_containing_mode_returns_none() {
-        // And([ Or([ Mode(Equal, Ephemeral), Name(Equal, "x") ]) ])
+        // And([ Or([ Mode(Equal, Ephemeral), Key(Equal, "x") ]) ])
         // The Or can be satisfied by Ephemeral agents, so we must not narrow
         // the scan to Durable just because there's no top-level Mode child.
         let f = AgentFilter::new_and(vec![AgentFilter::new_or(vec![
             AgentFilter::new_mode(FilterComparator::Equal, AgentMode::Ephemeral),
-            AgentFilter::new_name(StringFilterComparator::Equal, "x".to_string()),
+            AgentFilter::new_key(StringFilterComparator::Equal, "x".to_string()),
         ])]);
         assert_eq!(modes_from_filter(&Some(f)), None);
     }
@@ -515,32 +578,32 @@ mod tests {
             AgentFilter::new_mode(FilterComparator::Equal, AgentMode::Durable),
             AgentFilter::new_or(vec![
                 AgentFilter::new_mode(FilterComparator::Equal, AgentMode::Ephemeral),
-                AgentFilter::new_name(StringFilterComparator::Equal, "x".to_string()),
+                AgentFilter::new_key(StringFilterComparator::Equal, "x".to_string()),
             ]),
         ]);
         assert_eq!(modes_from_filter(&Some(f)), None);
     }
 
     #[test]
-    fn name_only_filter_defaults_to_durable() {
+    fn key_only_filter_defaults_to_durable() {
         // A filter that doesn't reference Mode at all defaults to Durable,
         // matching the no-filter behaviour.
-        let f = AgentFilter::new_name(StringFilterComparator::Equal, "x".to_string());
+        let f = AgentFilter::new_key(StringFilterComparator::Equal, "x".to_string());
         assert_eq!(modes_from_filter(&Some(f)), Some(AgentMode::Durable));
     }
 
     #[test]
     fn or_without_mode_defaults_to_durable() {
         let f = AgentFilter::new_or(vec![
-            AgentFilter::new_name(StringFilterComparator::Equal, "a".to_string()),
-            AgentFilter::new_name(StringFilterComparator::Equal, "b".to_string()),
+            AgentFilter::new_key(StringFilterComparator::Equal, "a".to_string()),
+            AgentFilter::new_key(StringFilterComparator::Equal, "b".to_string()),
         ]);
         assert_eq!(modes_from_filter(&Some(f)), Some(AgentMode::Durable));
     }
 
     #[test]
     fn not_without_mode_defaults_to_durable() {
-        let f = AgentFilter::new_not(AgentFilter::new_name(
+        let f = AgentFilter::new_not(AgentFilter::new_key(
             StringFilterComparator::Equal,
             "x".to_string(),
         ));

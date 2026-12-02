@@ -22,7 +22,7 @@ use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::application::ApplicationId;
 use golem_common::model::application::ApplicationName;
 use golem_common::model::component::ComponentId;
-use golem_common::model::component::{ComponentName, ComponentRevision};
+use golem_common::model::component::{ComponentName, ComponentPackageMetadata, ComponentRevision};
 use golem_common::model::component_metadata::ComponentMetadata;
 use golem_common::model::deployment::DeploymentPlanComponentEntry;
 use golem_common::model::diff::{self, Hashable};
@@ -31,7 +31,9 @@ use golem_service_base::model::component::Component;
 use golem_service_base::repo::Blob;
 use golem_service_base::repo::NumericU64;
 use golem_service_base::repo::RepoError;
+use golem_service_base::repo::SqlDateTime;
 use sqlx::FromRow;
+use sqlx::types::Json;
 use std::fmt::Debug;
 use uuid::Uuid;
 
@@ -88,6 +90,7 @@ pub struct ComponentRevisionRecord {
     pub metadata: Blob<ComponentMetadata>,
     pub object_store_key: String,
     pub binary_hash: SqlBlake3Hash, // NOTE: expected to be provided by service-layer
+    pub package_metadata: Option<Json<ComponentPackageMetadata>>,
 }
 
 impl ComponentRevisionRecord {
@@ -110,6 +113,7 @@ impl ComponentRevisionRecord {
         component_size: u64,
         metadata: ComponentMetadata,
         wasm_hash: diff::Hash,
+        package_metadata: Option<ComponentPackageMetadata>,
         object_store_key: String,
         actor: AccountId,
     ) -> Self {
@@ -125,6 +129,7 @@ impl ComponentRevisionRecord {
             metadata: Blob::new(metadata),
             object_store_key,
             binary_hash: wasm_hash.into(),
+            package_metadata: package_metadata.map(Json),
         }
     }
 
@@ -141,6 +146,7 @@ impl ComponentRevisionRecord {
             audit: DeletableRevisionAuditFields::new(actor.0),
             object_store_key: value.object_store_key,
             binary_hash: value.wasm_hash.into(),
+            package_metadata: value.package_metadata.map(Json),
         }
     }
 
@@ -158,6 +164,7 @@ impl ComponentRevisionRecord {
             metadata: Blob::new(ComponentMetadata::default()),
             object_store_key: "".to_string(),
             binary_hash: SqlBlake3Hash::empty(),
+            package_metadata: None,
         };
         value.update_hash()?;
         Ok(value)
@@ -203,13 +210,14 @@ impl ComponentRevisionRecord {
                     )
                 })
                 .collect(),
-            plugins_by_grant_id: provision
+            plugins_by_installation_name: provision
                 .plugins
                 .iter()
                 .map(|plugin| {
                     (
-                        plugin.environment_plugin_grant_id.0,
+                        plugin.installation_name.clone(),
                         diff::PluginInstallation {
+                            installation_name: plugin.installation_name.clone(),
                             priority: plugin.priority.0,
                             name: plugin.plugin_name.clone(),
                             version: plugin.plugin_version.clone(),
@@ -268,13 +276,14 @@ impl ComponentRevisionRecord {
                                     )
                                 })
                                 .collect(),
-                            plugins_by_grant_id: config
+                            plugins_by_installation_name: config
                                 .plugins
                                 .iter()
                                 .map(|plugin| {
                                     (
-                                        plugin.environment_plugin_grant_id.0,
+                                        plugin.installation_name.clone(),
                                         diff::PluginInstallation {
+                                            installation_name: plugin.installation_name.clone(),
                                             priority: plugin.priority.0,
                                             name: plugin.plugin_name.clone(),
                                             version: plugin.plugin_version.clone(),
@@ -332,14 +341,15 @@ impl ComponentRevisionRecord {
                                 )
                             })
                             .collect(),
-                        plugins_by_grant_id: metadata
+                        plugins_by_installation_name: metadata
                             .provision
                             .plugins
                             .iter()
                             .map(|plugin| {
                                 (
-                                    plugin.environment_plugin_grant_id.0,
+                                    plugin.installation_name.clone(),
                                     diff::PluginInstallation {
+                                        installation_name: plugin.installation_name.clone(),
                                         priority: plugin.priority.0,
                                         name: plugin.plugin_name.clone(),
                                         version: plugin.plugin_version.clone(),
@@ -370,6 +380,17 @@ impl ComponentRevisionRecord {
 
         Ok(diff::Component {
             wasm_hash: self.binary_hash.into(),
+            package_metadata: self
+                .package_metadata
+                .as_ref()
+                .map(|metadata| metadata.0.clone()),
+            agent_types: self
+                .metadata
+                .value()
+                .agent_types()
+                .iter()
+                .map(|agent_type| (agent_type.type_name.0.clone(), agent_type.clone().into()))
+                .collect(),
             component_config,
             agent_type_provision_configs,
             tool_deployment_configs,
@@ -400,14 +421,15 @@ impl ComponentRevisionRecord {
                                     )
                                 })
                                 .collect(),
-                            plugins_by_grant_id: metadata
+                            plugins_by_installation_name: metadata
                                 .provision
                                 .plugins
                                 .iter()
                                 .map(|plugin| {
                                     (
-                                        plugin.environment_plugin_grant_id.0,
+                                        plugin.installation_name.clone(),
                                         diff::PluginInstallation {
+                                            installation_name: plugin.installation_name.clone(),
                                             priority: plugin.priority.0,
                                             name: plugin.plugin_name.clone(),
                                             version: plugin.plugin_version.clone(),
@@ -466,6 +488,14 @@ pub struct ComponentAuthExtRevisionRecord {
     pub environment_security_overrides: bool,
 }
 
+#[derive(Debug, Clone, FromRow, PartialEq)]
+pub struct ComponentExactRevisionRecord {
+    #[sqlx(flatten)]
+    pub record: ComponentAuthExtRevisionRecord,
+    pub component_deleted_at: Option<SqlDateTime>,
+    pub latest_deletion_revision: Option<i64>,
+}
+
 impl ComponentAuthExtRevisionRecord {
     pub fn try_into_model(self) -> Result<Component, RepoError> {
         let Self {
@@ -512,6 +542,7 @@ impl ComponentExtRevisionRecord {
             created_at: self.revision.audit.created_at.into(),
             object_store_key: self.revision.object_store_key,
             wasm_hash: self.revision.binary_hash.into(),
+            package_metadata: self.revision.package_metadata.map(|metadata| metadata.0),
             hash: self.revision.hash.into(),
         })
     }

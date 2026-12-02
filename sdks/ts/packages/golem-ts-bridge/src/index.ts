@@ -16,7 +16,91 @@ import WebSocket, { type RawData } from 'ws';
 
 export { Datetime } from './datetime';
 
-export type PhantomId = string;
+// Count arrays and objects within one JSON leaf, not its schema/wire envelope.
+const MAX_JSON_DEPTH = 127;
+
+export type JsonValue =
+  | null
+  | boolean
+  | number
+  | string
+  | JsonValue[]
+  | { [key: string]: JsonValue };
+
+export function assertJsonValue(value: unknown): asserts value is JsonValue {
+  stringifyJsonValue(value);
+}
+
+/** Serialize data properties without evaluating getters or serialization hooks. */
+export function stringifyJsonValue(value: unknown): string {
+  const ancestors = new Set<object>();
+  function visit(value: unknown): string {
+    if (typeof value === 'string' && /[\uD800-\uDFFF]/u.test(value))
+      throw new TypeError('JSON strings cannot contain unpaired surrogates');
+    if (value === null || typeof value === 'string' || typeof value === 'boolean')
+      return JSON.stringify(value);
+    if (typeof value === 'number' && Number.isFinite(value)) return JSON.stringify(value);
+    if (typeof value !== 'object' || value === null) throw new TypeError('Expected a JSON value');
+    if (ancestors.size >= MAX_JSON_DEPTH)
+      throw new RangeError(`JSON nesting exceeds maximum depth of ${MAX_JSON_DEPTH}`);
+    if ('toJSON' in value && !Object.prototype.hasOwnProperty.call(value, 'toJSON'))
+      throw new TypeError('JSON values cannot inherit serialization hooks');
+    if (ancestors.has(value)) throw new TypeError('JSON values cannot contain cycles');
+    const array = Array.isArray(value);
+    const prototype = Object.getPrototypeOf(value);
+    if (array && prototype !== Array.prototype)
+      throw new TypeError('JSON arrays must have the standard array prototype');
+    if (!array && prototype !== Object.prototype && prototype !== null)
+      throw new TypeError('JSON objects must be plain objects');
+    ancestors.add(value);
+    try {
+      const length = array ? Object.getOwnPropertyDescriptor(value, 'length')!.value : 0;
+      const keys = Reflect.ownKeys(value).filter((key) => !(array && key === 'length'));
+      if (array && keys.length !== length)
+        throw new TypeError('JSON arrays must be dense and have no extra properties');
+      const parts: string[] = [];
+      for (const key of keys) {
+        if (
+          typeof key !== 'string' ||
+          (array && (!/^(0|[1-9][0-9]*)$/.test(key) || Number(key) >= length))
+        )
+          throw new TypeError('JSON values cannot contain symbol keys or extra array properties');
+        const descriptor = Object.getOwnPropertyDescriptor(value, key)!;
+        if (!descriptor.enumerable || !('value' in descriptor))
+          throw new TypeError('JSON properties must be enumerable data properties');
+        const encoded = visit(descriptor.value);
+        if (array) parts[Number(key)] = encoded;
+        else parts.push(`${visit(key)}:${encoded}`);
+      }
+      return array ? `[${parts.join(',')}]` : `{${parts.join(',')}}`;
+    } finally {
+      ancestors.delete(value);
+    }
+  }
+  return visit(value);
+}
+
+export function parseJsonValue(text: string): JsonValue {
+  if (typeof text !== 'string') throw new TypeError('JSON wire values must contain text');
+  // Check the text before duplicate members can be discarded by JSON.parse.
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (const char of text) {
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (char === '\\') escaped = true;
+      else if (char === '"') inString = false;
+    } else if (char === '"') inString = true;
+    else if (char === '[' || char === '{') {
+      if (++depth > MAX_JSON_DEPTH)
+        throw new RangeError(`JSON nesting exceeds maximum depth of ${MAX_JSON_DEPTH}`);
+    } else if (char === ']' || char === '}') depth = Math.max(0, depth - 1);
+  }
+  const value: unknown = JSON.parse(text);
+  assertJsonValue(value);
+  return value;
+}
 
 export type GolemServer =
   | { type: 'local' }
@@ -198,6 +282,8 @@ export interface MetadataEnvelope {
   deprecated?: string;
   role?:
     | { tag: 'multimodal' }
+    | { tag: 'standard-multimodal' }
+    | { tag: 'task-update' }
     | { tag: 'unstructured-text' }
     | { tag: 'unstructured-binary' }
     | { tag: 'other'; val: string };
@@ -237,6 +323,7 @@ export type SchemaTypeBody =
   | { tag: 'f64'; restrictions?: NumericRestrictions }
   | { tag: 'char' }
   | { tag: 'string' }
+  | { tag: 'json' }
   | { tag: 'record'; fields: NamedFieldType[] }
   | { tag: 'variant'; cases: VariantCaseType[] }
   | { tag: 'enum'; cases: string[] }
@@ -284,12 +371,15 @@ export function schemaType(
   return { body, metadata };
 }
 
+export type PublicAgentTarget =
+  | { kind: 'key'; constructorParameters: PublicValue }
+  | { kind: 'id'; agentId: AgentId; expectedFingerprint?: AgentFingerprint };
+
 export interface StreamingInvocationDescriptor {
   application: string;
   environment: string;
   agentType: string;
-  constructorParameters: PublicValue;
-  phantomId?: string;
+  target: PublicAgentTarget;
   config: Array<{ path: string[]; value: PublicValue }>;
   method: string;
   idempotencyKey?: string;
@@ -342,6 +432,7 @@ export type SchemaValue =
   | { kind: 'f64'; value: SchemaFloat }
   | { kind: 'char'; value: string }
   | { kind: 'string'; value: string }
+  | { kind: 'json'; value: string }
   | { kind: 'record'; value: { fields: SchemaValue[] } }
   | { kind: 'variant'; value: { case: number; payload?: SchemaValue } }
   | { kind: 'enum'; value: { case: number } }
@@ -374,17 +465,23 @@ export interface TypedSchemaValue {
 
 export type AgentInvocationMode = 'await' | 'schedule';
 
+/**
+ * Invokes a method of an agent of `agentTypeName`. It names the agent by exactly one of `agentId`
+ * or `parameters`: with `parameters`, a durable agent is upserted, and an ephemeral invocation
+ * runs on an instance of its own.
+ */
 export interface AgentInvocationRequest {
   appName: ApplicationName;
   envName: EnvironmentName;
   agentTypeName: AgentTypeName;
-  parameters: SchemaValue;
-  phantomId?: PhantomId;
-  config?: AgentConfigEntry[];
+  agentId?: AgentId;
+  parameters?: SchemaValue;
   methodName: string;
   methodParameters: SchemaValue;
   mode: AgentInvocationMode;
   scheduleAt?: string; // ISO 8601 datetime
+  /** Fails the invocation when the agent is missing or is another incarnation of it. */
+  expectedFingerprint?: AgentFingerprint;
   idempotencyKey?: IdempotencyKey;
 }
 
@@ -414,23 +511,39 @@ export interface AgentConfigEntry {
   value: PublicValue;
 }
 
-export interface CreateAgentRequest {
+/** The agent type `agentTypeName` in the environment `envName` of the application `appName`. */
+export interface AgentTypeRequest {
   appName: ApplicationName;
   envName: EnvironmentName;
   agentTypeName: AgentTypeName;
+}
+
+/** The constructor parameters of a keyed agent of `agentTypeName`. */
+export interface AgentKeyRequest extends AgentTypeRequest {
   parameters: SchemaValue;
-  phantomId?: PhantomId;
+}
+
+export interface CreateAgentRequest extends AgentKeyRequest {
+  /**
+   * Creates the keyed agent of `parameters`, which fails with 409 when that key is current.
+   * Without it, each create makes a new agent with a new ID.
+   */
+  keyed?: boolean;
+  /** Overrides of the agent type's local configuration values. */
   config?: AgentConfigEntry[];
+  /** Environment variables added to the ones the manifest defines. */
+  env?: Record<string, string>;
 }
 
-export interface AgentId {
-  componentId: string;
-  agentId: string;
-}
+/** The ID of an agent: the text form of its UUID. */
+export type AgentId = string;
 
-export interface CreateAgentResponse {
+/** Identifies one incarnation of an agent: the text form of its UUID. */
+export type AgentFingerprint = string;
+
+export interface AgentReference {
   agentId: AgentId;
-  componentRevision: number;
+  agentFingerprint: AgentFingerprint;
 }
 
 export interface GolemAgentErrorDetails {
@@ -442,15 +555,33 @@ export type GolemErrorBody =
   | { code: string; error: string; agentError?: GolemAgentErrorDetails }
   | { code: string; errors: string[] };
 
+/** The REST operation that a {@link GolemServiceError} reports. */
+export type GolemServiceOperation =
+  | 'resolveEnvironment'
+  | 'createAgent'
+  | 'upsertAgent'
+  | 'lookupAgent'
+  | 'getAgent'
+  | 'invokeAgent';
+
+const GOLEM_SERVICE_ACTIONS: Record<GolemServiceOperation, string> = {
+  resolveEnvironment: 'Environment resolution',
+  createAgent: 'Agent creation',
+  upsertAgent: 'Agent upsert',
+  lookupAgent: 'Agent lookup',
+  getAgent: 'Agent retrieval',
+  invokeAgent: 'Agent invocation',
+};
+
 export class GolemServiceError extends Error {
-  readonly operation: 'createAgent' | 'invokeAgent';
+  readonly operation: GolemServiceOperation;
   readonly status: number;
   readonly statusText: string;
   readonly bodyText?: string;
   readonly body?: GolemErrorBody;
 
   constructor(params: {
-    operation: 'createAgent' | 'invokeAgent';
+    operation: GolemServiceOperation;
     status: number;
     statusText: string;
     bodyText?: string;
@@ -474,14 +605,24 @@ export class GolemServiceError extends Error {
   }
 }
 
+/** A keyed create found a current agent with the same key. */
+export class GolemConflictError extends GolemServiceError {
+  readonly _tag = 'GolemConflictError';
+
+  constructor(params: ConstructorParameters<typeof GolemServiceError>[0]) {
+    super(params);
+    Object.defineProperty(this, 'name', { value: 'GolemConflictError', configurable: true });
+  }
+}
+
 function formatGolemServiceErrorMessage(params: {
-  operation: 'createAgent' | 'invokeAgent';
+  operation: GolemServiceOperation;
   status: number;
   statusText: string;
   bodyText?: string;
   body?: GolemErrorBody;
 }): string {
-  const action = params.operation === 'createAgent' ? 'Agent creation' : 'Agent invocation';
+  const action = GOLEM_SERVICE_ACTIONS[params.operation];
   const status = [params.status, params.statusText].filter(Boolean).join(' ');
   const lines = [`${action} failed: ${status}`];
 
@@ -575,11 +716,13 @@ function trimEmptyLines(lines: string[]): string[] {
 }
 
 async function throwGolemServiceError(
-  operation: 'createAgent' | 'invokeAgent',
+  operation: GolemServiceOperation,
   response: Response,
 ): Promise<never> {
   const bodyText = await response.text().catch(() => undefined);
-  throw new GolemServiceError({
+  const ErrorType =
+    operation === 'createAgent' && response.status === 409 ? GolemConflictError : GolemServiceError;
+  throw new ErrorType({
     operation,
     status: response.status,
     statusText: response.statusText,
@@ -771,47 +914,192 @@ function restoreJsonIntegers(
   );
 }
 
+function serverEndpoint(server: GolemServer): { baseUrl: string; token: string } {
+  switch (server.type) {
+    case 'local':
+      return { baseUrl: 'http://localhost:9881', token: LOCAL_WELL_KNOWN_TOKEN };
+    case 'cloud':
+      return { baseUrl: 'https://release.api.golem.cloud', token: server.token };
+    case 'custom':
+      return { baseUrl: server.url, token: server.token };
+  }
+}
+
+function restHeaders(token: string): Record<string, string> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (token) headers['Authorization'] = `Bearer ${token}`;
+  return headers;
+}
+
+const environmentIds = new Map<string, string>();
+
+/**
+ * Resolves the ID of the environment `envName` of the application `appName` in the account of the
+ * server token. A successful resolution is cached for the server, token and names.
+ */
+async function resolveEnvironmentId(
+  server: GolemServer,
+  appName: ApplicationName,
+  envName: EnvironmentName,
+  signal?: AbortSignal,
+): Promise<string> {
+  const { baseUrl, token } = serverEndpoint(server);
+  const key = JSON.stringify([baseUrl, token, appName, envName]);
+  const cached = environmentIds.get(key);
+  if (cached !== undefined) return cached;
+  const resolved = await fetchEnvironmentId(baseUrl, token, appName, envName, signal);
+  environmentIds.set(key, resolved);
+  return resolved;
+}
+
+async function fetchEnvironmentId(
+  baseUrl: string,
+  token: string,
+  appName: ApplicationName,
+  envName: EnvironmentName,
+  signal?: AbortSignal,
+): Promise<string> {
+  const headers = restHeaders(token);
+  const query = new URLSearchParams({ app_name: appName, env_name: envName });
+  const [tokenResponse, environmentsResponse] = await Promise.all([
+    fetch(`${baseUrl}/v1/me/token`, { headers, signal }),
+    fetch(`${baseUrl}/v1/me/visible-environments?${query}`, { headers, signal }),
+  ]);
+  if (!tokenResponse.ok) await throwGolemServiceError('resolveEnvironment', tokenResponse);
+  if (!environmentsResponse.ok)
+    await throwGolemServiceError('resolveEnvironment', environmentsResponse);
+  const tokenAnswer: unknown = await tokenResponse.json();
+  const environmentsAnswer: unknown = await environmentsResponse.json();
+  const accountId = isRecord(tokenAnswer) ? tokenAnswer['accountId'] : undefined;
+  const values = isRecord(environmentsAnswer) ? environmentsAnswer['values'] : undefined;
+  if (typeof accountId !== 'string' || !Array.isArray(values))
+    throw new Error('The environment lookup answer does not decode');
+  const match = values.find(
+    (candidate: unknown) =>
+      isRecord(candidate) &&
+      isRecord(candidate['account']) &&
+      isRecord(candidate['application']) &&
+      isRecord(candidate['environment']) &&
+      candidate['account']['id'] === accountId &&
+      candidate['application']['name'] === appName &&
+      candidate['environment']['name'] === envName &&
+      typeof candidate['environment']['id'] === 'string',
+  ) as { environment: { id: string } } | undefined;
+  if (match === undefined)
+    throw new Error(
+      `Environment '${envName}' of application '${appName}' does not exist in the account of the token`,
+    );
+  return match.environment.id;
+}
+
+async function agentTypeUrl(
+  server: GolemServer,
+  request: { appName: ApplicationName; envName: EnvironmentName; agentTypeName: AgentTypeName },
+  suffix: string,
+  signal?: AbortSignal,
+): Promise<{ url: string; token: string }> {
+  const { baseUrl, token } = serverEndpoint(server);
+  const environmentId = await resolveEnvironmentId(
+    server,
+    request.appName,
+    request.envName,
+    signal,
+  );
+  return {
+    url: `${baseUrl}/v1/runtime/envs/${environmentId}/agent-types/${encodeURIComponent(request.agentTypeName)}/${suffix}`,
+    token,
+  };
+}
+
+/**
+ * Creates an agent and resolves after its initialization. A keyed create rejects with a 409
+ * {@link GolemConflictError} when the keyed agent of the parameters exists.
+ */
 export async function createAgent(
   server: GolemServer,
   request: CreateAgentRequest,
-): Promise<CreateAgentResponse> {
-  let baseUrl: string;
-  let token: string;
-
-  switch (server.type) {
-    case 'local':
-      baseUrl = 'http://localhost:9881';
-      token = LOCAL_WELL_KNOWN_TOKEN;
-      break;
-    case 'cloud':
-      baseUrl = 'https://release.api.golem.cloud';
-      token = server.token;
-      break;
-    case 'custom':
-      baseUrl = server.url;
-      token = server.token;
-      break;
-  }
-
-  const headers: HeadersInit = {
-    'Content-Type': 'application/json',
-  };
-
-  if (token) {
-    headers['Authorization'] = `Bearer ${token}`;
-  }
-
-  const rawResponse = await fetch(`${baseUrl}/v1/agents/create-agent`, {
+): Promise<AgentReference> {
+  const { url, token } = await agentTypeUrl(server, request, 'agents');
+  const response = await fetch(url, {
     method: 'POST',
-    headers,
-    body: restJson(request),
+    headers: restHeaders(token),
+    body: restJson({
+      parameters: request.parameters,
+      config: request.config ?? [],
+      env: request.env ?? {},
+      keyed: request.keyed ?? false,
+    }),
   });
+  if (!response.ok) await throwGolemServiceError('createAgent', response);
+  return (await response.json()) as AgentReference;
+}
 
-  if (!rawResponse.ok) {
-    await throwGolemServiceError('createAgent', rawResponse);
+/** Returns the keyed agent of the parameters, and creates it when it is missing. */
+export async function upsertAgent(
+  server: GolemServer,
+  request: AgentKeyRequest,
+): Promise<AgentReference> {
+  const { url, token } = await agentTypeUrl(server, request, 'agents/upsert');
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: restHeaders(token),
+    body: restJson({ parameters: request.parameters }),
+  });
+  if (!response.ok) await throwGolemServiceError('upsertAgent', response);
+  return (await response.json()) as AgentReference;
+}
+
+/**
+ * Returns the keyed agent of the parameters, or `undefined` when the server answers 404. It never
+ * creates the agent.
+ */
+export async function lookupAgent(
+  server: GolemServer,
+  request: AgentKeyRequest,
+): Promise<AgentReference | undefined> {
+  const { url, token } = await agentTypeUrl(server, request, 'agents/lookup');
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: restHeaders(token),
+    body: restJson({ parameters: request.parameters }),
+  });
+  if (response.status === 404) return undefined;
+  if (!response.ok) await throwGolemServiceError('lookupAgent', response);
+  return (await response.json()) as AgentReference;
+}
+
+/**
+ * Returns the existing agent with the ID, with its current fingerprint. It never creates the
+ * agent. An unknown ID, or the ID of an agent whose type is not `agentTypeName`, rejects with a
+ * 404 {@link GolemServiceError}.
+ */
+export async function getAgent(
+  server: GolemServer,
+  request: AgentTypeRequest,
+  agentId: AgentId,
+): Promise<AgentReference> {
+  const { baseUrl, token } = serverEndpoint(server);
+  const environmentId = await resolveEnvironmentId(server, request.appName, request.envName);
+  const response = await fetch(
+    `${baseUrl}/v1/runtime/envs/${environmentId}/agents/${encodeURIComponent(agentId)}`,
+    { headers: restHeaders(token) },
+  );
+  if (!response.ok) await throwGolemServiceError('getAgent', response);
+  const metadata = (await response.json()) as {
+    agentId: AgentId;
+    agentTypeName?: AgentTypeName;
+    fingerprint: AgentFingerprint;
+  };
+  if (metadata.agentTypeName !== request.agentTypeName) {
+    const error = `Agent ${agentId} is not of the agent type '${request.agentTypeName}'`;
+    throw new GolemServiceError({
+      operation: 'getAgent',
+      status: 404,
+      statusText: 'Not Found',
+      body: { code: 'AGENT_NOT_FOUND', error },
+    });
   }
-
-  return await (rawResponse.json() as Promise<CreateAgentResponse>);
+  return { agentId: metadata.agentId, agentFingerprint: metadata.fingerprint };
 }
 
 function throwIfAborted(signal?: AbortSignal): void {
@@ -834,34 +1122,10 @@ export async function invokeAgent(
 ): Promise<AgentInvocationResult> {
   throwIfAborted(signal);
 
-  let baseUrl: string;
-  let token: string;
-
-  switch (server.type) {
-    case 'local':
-      baseUrl = 'http://localhost:9881';
-      token = LOCAL_WELL_KNOWN_TOKEN;
-      break;
-    case 'cloud':
-      baseUrl = 'https://release.api.golem.cloud';
-      token = server.token;
-      break;
-    case 'custom':
-      baseUrl = server.url;
-      token = server.token;
-      break;
-  }
-
-  const headers: HeadersInit = {
-    'Content-Type': 'application/json',
-  };
-
-  if (token) {
-    headers['Authorization'] = `Bearer ${token}`;
-  }
-
-  if (request.idempotencyKey) {
-    headers['Idempotency-Key'] = request.idempotencyKey!;
+  if ((request.agentId === undefined) === (request.parameters === undefined)) {
+    throw new TypeError(
+      'An agent invocation names its agent by exactly one of agentId or parameters',
+    );
   }
 
   if (aroundInvokeHook) {
@@ -871,10 +1135,26 @@ export async function invokeAgent(
   throwIfAborted(signal);
 
   try {
-    const rawResponse = await fetch(`${baseUrl}/v1/agents/invoke-agent`, {
+    const { url, token } = await agentTypeUrl(server, request, 'invoke', signal);
+    throwIfAborted(signal);
+
+    const headers = restHeaders(token);
+    if (request.idempotencyKey) {
+      headers['Idempotency-Key'] = request.idempotencyKey;
+    }
+
+    const rawResponse = await fetch(url, {
       method: 'POST',
       headers,
-      body: restJson(request),
+      body: restJson({
+        agentId: request.agentId,
+        parameters: request.parameters,
+        method: request.methodName,
+        methodParameters: request.methodParameters,
+        mode: request.mode,
+        scheduleAt: request.scheduleAt,
+        expectedFingerprint: request.expectedFingerprint,
+      }),
       signal,
     });
 
@@ -1451,23 +1731,39 @@ export function decodeFlags<T extends Record<string, boolean>>(
 }
 
 const STREAM_SUBPROTOCOL = 'golem.agent-invocation.v1';
-const STREAM_ENDPOINT = '/v1/agents/invoke-agent-session';
+
+export type StreamOutcome =
+  | { kind: 'finished' }
+  | { kind: 'failed'; error: StreamError }
+  | { kind: 'consumer-cancelled'; details?: string | null };
+
+export type StreamError =
+  | { kind: 'failed'; value: { graph: unknown; value: PublicValue } }
+  | { kind: 'trapped' | 'interrupted' | 'resource-exhausted'; message: string }
+  | { kind: 'cancelled' | 'abandoned' };
 
 export class StreamingProtocolError extends Error {
+  /** The agent's stderr output, present when an agent failure caused the error. */
+  readonly stderr?: string;
+
   constructor(
     readonly code: string,
     message: string,
+    stderr?: string,
+    readonly outcome?: StreamOutcome,
   ) {
     super(message);
     this.name = 'StreamingProtocolError';
+    if (stderr !== undefined) this.stderr = stderr;
   }
 }
 
 /**
  * A streaming call that could not reach the server within its reconnect window. `lastCause` is
  * the last failure: a `StreamingProtocolError` for a refused upgrade (`handshake-failed`) or a
- * retryable rejection, or an `Error` for a connection failure or a start or resume the server
- * never answered.
+ * retryable rejection, a `GolemServiceError` for an HTTP 429 or 5xx answer to the environment
+ * resolution, or an `Error` for a connection failure or a start or resume the server never
+ * answered.
  */
 export class StreamingUnreachableError extends Error {
   constructor(
@@ -1478,6 +1774,11 @@ export class StreamingUnreachableError extends Error {
     super(`${endpoint} was unreachable for ${reconnectWindowMs} ms: ${lastCause.message}`);
     this.name = 'StreamingUnreachableError';
   }
+}
+
+/** Whether an HTTP status answered within a connection attempt is retried like a failed one. */
+function isRetryableConnectionStatus(status: number): boolean {
+  return status === 429 || status >= 500;
 }
 
 class RetryableStreamingConnectionError extends Error {
@@ -1638,6 +1939,8 @@ class PublicValueValidator {
       case 'char':
       case 'string':
         return payload;
+      case 'json':
+        return parseJsonValue(payload as string);
       case 'f32':
         if (typeof payload !== 'number')
           this.fail(
@@ -1753,34 +2056,34 @@ class PublicValueValidator {
         this.add(1);
         return payload;
       case 's8':
-        this.integer(body, payload, -128, 127, 1, 'signed');
+        this.integer(payload, -128, 127, 1);
         return payload;
       case 's16':
-        this.integer(body, payload, -32768, 32767, 2, 'signed');
+        this.integer(payload, -32768, 32767, 2);
         return payload;
       case 's32':
-        this.integer(body, payload, -2147483648, 2147483647, 4, 'signed');
+        this.integer(payload, -2147483648, 2147483647, 4);
         return payload;
       case 'u8':
-        this.integer(body, payload, 0, 255, 1, 'unsigned');
+        this.integer(payload, 0, 255, 1);
         return payload;
       case 'u16':
-        this.integer(body, payload, 0, 65535, 2, 'unsigned');
+        this.integer(payload, 0, 65535, 2);
         return payload;
       case 'u32':
-        this.integer(body, payload, 0, 4294967295, 4, 'unsigned');
+        this.integer(payload, 0, 4294967295, 4);
         return payload;
       case 's64':
-        this.decimalInteger(body, payload, true);
+        this.decimalInteger(payload, true);
         return payload;
       case 'u64':
-        this.decimalInteger(body, payload, false);
+        this.decimalInteger(payload, false);
         return payload;
       case 'f32':
-        this.float(body, payload, true);
+        this.float(payload, true);
         return;
       case 'f64':
-        this.float(body, payload, false);
+        this.float(payload, false);
         return;
       case 'char': {
         if (typeof payload !== 'string' || [...payload].length !== 1)
@@ -1794,6 +2097,19 @@ class PublicValueValidator {
         if (typeof payload !== 'string') this.mismatch('string');
         this.string(payload);
         return payload;
+      case 'json': {
+        if (typeof payload !== 'string') this.mismatch('JSON text');
+        this.string(payload);
+        try {
+          const parsed = parseJsonValue(payload);
+          return application ? parsed : undefined;
+        } catch (error) {
+          this.fail(
+            'validation-error',
+            error instanceof RangeError ? error.message : 'invalid JSON value',
+          );
+        }
+      }
       case 'record': {
         const input = publicObject(payload, 'record payload');
         if (Object.keys(input).length !== 1 || input.fields === undefined)
@@ -1908,24 +2224,15 @@ class PublicValueValidator {
         return;
       }
       case 'text':
-        this.text(body.restrictions, payload);
+        this.text(payload);
         return;
       case 'binary':
-        this.binary(body.restrictions, payload);
+        this.binary(payload);
         return;
       case 'path': {
         const input = publicObject(payload, 'path payload');
         publicExactMembers(input, new Set(['path']), 'path payload');
         const path = publicString(input.path, 'path');
-        if (path.length === 0) this.fail('validation-error', 'path must be non-empty');
-        const parts = path.split('/');
-        const name = parts[parts.length - 1] ?? path;
-        const index = name.lastIndexOf('.');
-        if (index >= 0 && index < name.length - 1 && body.spec.allowedExtensions) {
-          const extension = name.slice(index + 1);
-          if (!body.spec.allowedExtensions.includes(extension))
-            this.fail('validation-error', 'path extension is not allowed');
-        }
         this.string(path);
         return;
       }
@@ -1933,7 +2240,7 @@ class PublicValueValidator {
         {
           const input = publicObject(payload, 'URL payload');
           publicExactMembers(input, new Set(['url']), 'URL payload');
-          this.url(body.restrictions, input.url);
+          this.url(input.url);
         }
         return;
       case 'uuid': {
@@ -2071,38 +2378,25 @@ class PublicValueValidator {
     values.forEach((item) => this.value(type, item, depth + 1));
   }
 
-  private integer(
-    body: { restrictions?: NumericRestrictions },
-    value: unknown,
-    min: number,
-    max: number,
-    width: number,
-    family: 'signed' | 'unsigned',
-  ): void {
+  private integer(value: unknown, min: number, max: number, width: number): void {
     if (typeof value !== 'number' || !Number.isInteger(value) || value < min || value > max)
       this.fail('validation-error', 'integer is out of range');
-    this.numeric(body.restrictions, family, BigInt(value));
     this.add(width);
   }
 
-  private decimalInteger(
-    body: { restrictions?: NumericRestrictions },
-    value: unknown,
-    signed: boolean,
-  ): void {
+  private decimalInteger(value: unknown, signed: boolean): void {
     if (typeof value !== 'string')
       this.fail('malformed-message', '64-bit integer payload must be a decimal string');
-    const parsed = publicDecimal(
+    publicDecimal(
       value,
       signed,
       signed ? -(1n << 63n) : 0n,
       signed ? (1n << 63n) - 1n : (1n << 64n) - 1n,
     );
-    this.numeric(body.restrictions, signed ? 'signed' : 'unsigned', parsed);
     this.add(8);
   }
 
-  private float(body: { restrictions?: NumericRestrictions }, value: unknown, f32: boolean): void {
+  private float(value: unknown, f32: boolean): void {
     let number: number;
     if (typeof value === 'number') {
       number = value;
@@ -2124,64 +2418,20 @@ class PublicValueValidator {
             ? Number.POSITIVE_INFINITY
             : Number.NEGATIVE_INFINITY;
     }
-    if (Number.isFinite(number)) this.numeric(body.restrictions, 'float', number);
-    else if (body.restrictions?.min || body.restrictions?.max)
-      this.fail('validation-error', 'exceptional float does not satisfy numeric restrictions');
     this.add(f32 ? 4 : 8);
   }
 
-  private numeric(
-    restrictions: NumericRestrictions | undefined,
-    family: 'signed' | 'unsigned' | 'float',
-    value: bigint | number,
-  ): void {
-    if (!restrictions) return;
-    const compare = (bound: NumericBound): number => {
-      if (family === 'float') {
-        if (bound.tag !== 'float-bits')
-          this.fail('validation-error', 'numeric bound family does not match schema');
-        const bytes = Buffer.allocUnsafe(8);
-        bytes.writeBigUInt64BE(BigInt.asUintN(64, bound.val));
-        const decoded = bytes.readDoubleBE();
-        return (value as number) < decoded ? -1 : (value as number) > decoded ? 1 : 0;
-      }
-      if (bound.tag !== family)
-        this.fail('validation-error', 'numeric bound family does not match schema');
-      return (value as bigint) < bound.val ? -1 : (value as bigint) > bound.val ? 1 : 0;
-    };
-    if (restrictions.min && compare(restrictions.min) < 0)
-      this.fail('validation-error', 'number is below schema minimum');
-    if (restrictions.max && compare(restrictions.max) > 0)
-      this.fail('validation-error', 'number is above schema maximum');
-  }
-
-  private text(restrictions: TextRestrictions, value: unknown): void {
+  private text(value: unknown): void {
     const input = publicObject(value, 'text');
     publicExactOptionalMembers(input, new Set(['text']), new Set(['language']), 'text');
     const text = publicString(input.text, 'text body');
     const language =
       input.language === undefined ? undefined : publicString(input.language, 'language');
-    if (language !== undefined && !/^[A-Za-z]{1,8}(?:-[A-Za-z0-9]{1,8})*$/u.test(language))
-      this.fail('validation-error', 'invalid BCP-47 language tag');
-    if (
-      language !== undefined &&
-      restrictions.languages &&
-      restrictions.languages.length > 0 &&
-      !restrictions.languages.includes(language)
-    )
-      this.fail('validation-error', 'text language is not allowed');
-    const length = [...text].length;
-    if (restrictions.minLength !== undefined && length < restrictions.minLength)
-      this.fail('validation-error', 'text is shorter than schema minimum');
-    if (restrictions.maxLength !== undefined && length > restrictions.maxLength)
-      this.fail('validation-error', 'text is longer than schema maximum');
-    if (restrictions.regex !== undefined && !new RegExp(restrictions.regex, 'u').test(text))
-      this.fail('validation-error', 'text does not match schema regex');
     this.string(text);
     if (language !== undefined) this.string(language);
   }
 
-  private binary(restrictions: BinaryRestrictions, value: unknown): void {
+  private binary(value: unknown): void {
     const input = publicObject(value, 'binary');
     publicExactOptionalMembers(input, new Set(['bytes']), new Set(['mimeType']), 'binary');
     const bytes = publicArray(input.bytes, 'binary bytes');
@@ -2195,49 +2445,26 @@ class PublicValueValidator {
       input.mimeType === undefined ? undefined : publicString(input.mimeType, 'MIME type');
     if (mime !== undefined && !/^[A-Za-z0-9!#$&^_.+\-]+\/[A-Za-z0-9!#$&^_.+\-]+$/u.test(mime))
       this.fail('validation-error', 'invalid MIME type');
-    if (
-      mime !== undefined &&
-      restrictions.mimeTypes &&
-      restrictions.mimeTypes.length > 0 &&
-      !restrictions.mimeTypes.includes(mime)
-    )
-      this.fail('validation-error', 'binary MIME type is not allowed');
-    if (restrictions.minBytes !== undefined && bytes.length < restrictions.minBytes)
-      this.fail('validation-error', 'binary is shorter than schema minimum');
-    if (restrictions.maxBytes !== undefined && bytes.length > restrictions.maxBytes)
-      this.fail('validation-error', 'binary is longer than schema maximum');
     this.add(bytes.length);
     if (mime !== undefined) this.string(mime);
   }
 
-  private url(restrictions: UrlRestrictions, value: unknown): void {
+  private url(value: unknown): void {
     const raw = publicString(value, 'URL');
     if (raw.length === 0 || /[\u0000-\u0020\u007f]/u.test(raw))
       this.fail('validation-error', 'invalid URL');
-    let parsed: URL;
     try {
-      parsed = new URL(raw);
+      new URL(raw);
     } catch {
       this.fail('validation-error', 'invalid URL');
     }
-    const scheme = parsed.protocol.slice(0, -1);
-    if (restrictions.allowedSchemes?.every((item) => item.toLowerCase() !== scheme.toLowerCase()))
-      this.fail('validation-error', 'URL scheme is not allowed');
-    if (
-      restrictions.allowedHosts &&
-      (parsed.hostname.length === 0 ||
-        restrictions.allowedHosts.every(
-          (item) => item.toLowerCase() !== parsed.hostname.toLowerCase(),
-        ))
-    )
-      this.fail('validation-error', 'URL host is not allowed');
     this.string(raw);
   }
 
   private quantity(spec: QuantitySpec, value: unknown): void {
     const input = publicObject(value, 'quantity');
     publicExactMembers(input, new Set(['mantissa', 'scale', 'unit']), 'quantity');
-    const mantissa = publicDecimal(input.mantissa, true, -(1n << 63n), (1n << 63n) - 1n);
+    publicDecimal(input.mantissa, true, -(1n << 63n), (1n << 63n) - 1n);
     if (
       typeof input.scale !== 'number' ||
       !Number.isInteger(input.scale) ||
@@ -2248,11 +2475,6 @@ class PublicValueValidator {
     const unit = publicString(input.unit, 'quantity unit');
     const allowed = spec.allowedSuffixes.length === 0 ? [spec.baseUnit] : spec.allowedSuffixes;
     if (!allowed.includes(unit)) this.fail('validation-error', 'quantity unit is not allowed');
-    const current: QuantityValue = { mantissa, scale: input.scale, unit };
-    if (spec.min && !publicQuantityLe(spec.min, current))
-      this.fail('validation-error', 'quantity is below schema minimum');
-    if (spec.max && !publicQuantityLe(current, spec.max))
-      this.fail('validation-error', 'quantity is above schema maximum');
     this.add(12);
     this.string(unit);
   }
@@ -2465,6 +2687,7 @@ function schemaTypeFromWire(value: unknown): SchemaType {
     case 'bool':
     case 'char':
     case 'string':
+    case 'json':
     case 'uuid':
     case 'datetime':
     case 'duration':
@@ -2740,7 +2963,13 @@ function schemaMetadataFromWire(value: unknown): MetadataEnvelope {
       new Set(tag === 'other' ? ['value'] : []),
       'schema role',
     );
-    if (tag === 'multimodal' || tag === 'unstructured-text' || tag === 'unstructured-binary')
+    if (
+      tag === 'multimodal' ||
+      tag === 'standard-multimodal' ||
+      tag === 'task-update' ||
+      tag === 'unstructured-text' ||
+      tag === 'unstructured-binary'
+    )
       role = { tag };
     else if (tag === 'other') role = { tag, val: publicString(wire.value, 'schema role value') };
     else throw new StreamingProtocolError('validation-error', `unknown schema role '${tag}'`);
@@ -2945,27 +3174,6 @@ function publicDecimal(value: unknown, signed: boolean, min: bigint, max: bigint
   return parsed;
 }
 
-function publicQuantityLe(left: QuantityValue, right: QuantityValue): boolean {
-  const common = Math.max(left.scale, right.scale);
-  const leftShift = common - left.scale;
-  const rightShift = common - right.scale;
-  if (leftShift > 38 || rightShift > 38)
-    throw new StreamingProtocolError(
-      'validation-error',
-      'Public value codec: quantity comparison overflows',
-    );
-  const leftValue = left.mantissa * 10n ** BigInt(leftShift);
-  const rightValue = right.mantissa * 10n ** BigInt(rightShift);
-  const min = -(1n << 127n);
-  const max = (1n << 127n) - 1n;
-  if (leftValue < min || leftValue > max || rightValue < min || rightValue > max)
-    throw new StreamingProtocolError(
-      'validation-error',
-      'Public value codec: quantity comparison overflows',
-    );
-  return leftValue <= rightValue;
-}
-
 function validPublicDatetime(value: string): boolean {
   const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?Z$/u.exec(value);
   if (!match) return false;
@@ -3027,9 +3235,11 @@ type InputState = {
   channel?: number;
   sequence: bigint;
   terminal: boolean;
-  cancelReason?: 'source-unavailable';
   wireKind: 'json' | 'u8' | 'binary';
   bufferedPull?: Promise<IteratorResult<unknown>>;
+  // Owns a byte reservation while the preceding packed range waits for ACK.
+  bufferedFailure?: PendingInput;
+  pumping?: boolean;
   naturalEnd?: boolean;
   pending?: PendingInput;
 };
@@ -3239,6 +3449,99 @@ function object(value: unknown, required: string[], optional: string[] = []): Re
   return value;
 }
 
+function streamOutcome(value: unknown): StreamOutcome {
+  const outcome = object(value, ['kind'], ['error', 'details']);
+  switch (outcome.kind) {
+    case 'finished':
+      object(outcome, ['kind']);
+      break;
+    case 'consumer-cancelled':
+      object(outcome, ['kind'], ['details']);
+      if (outcome.details != null && typeof outcome.details !== 'string')
+        throw new StreamingProtocolError('malformed-message', 'invalid cancellation details');
+      break;
+    case 'failed': {
+      object(outcome, ['kind', 'error']);
+      const error = object(outcome.error, ['kind'], ['value', 'message']);
+      switch (error.kind) {
+        case 'failed': {
+          object(error, ['kind', 'value']);
+          const typed = object(error.value, ['graph', 'value']);
+          new PublicValueValidator(schemaGraphFromWire(typed.graph), 'none').validate(typed.value);
+          break;
+        }
+        case 'trapped':
+        case 'interrupted':
+        case 'resource-exhausted':
+          object(error, ['kind', 'message']);
+          if (typeof error.message !== 'string')
+            throw new StreamingProtocolError('malformed-message', 'invalid stream error message');
+          break;
+        case 'cancelled':
+        case 'abandoned':
+          object(error, ['kind']);
+          break;
+        default:
+          throw new StreamingProtocolError('malformed-message', 'unknown stream error');
+      }
+      break;
+    }
+    default:
+      throw new StreamingProtocolError('malformed-message', 'unknown stream outcome');
+  }
+  return outcome as StreamOutcome;
+}
+
+/**
+ * The error of an input that the server ended. A failed input end is at an item that the
+ * caller sent, so the call fails with it; a consumer cancellation only stops the input.
+ */
+function inputEndFailure(
+  outcome: StreamOutcome,
+  sequence: string,
+): StreamingProtocolError | undefined {
+  if (outcome.kind !== 'failed') return undefined;
+  const detail =
+    'message' in outcome.error ? outcome.error.message : `input stream ${outcome.error.kind}`;
+  return new StreamingProtocolError(
+    outcome.error.kind,
+    `the server ended the input at item ${sequence}: ${detail}`,
+    undefined,
+    outcome,
+  );
+}
+
+/** Validates a v1 terminal frame without applying attachment state. */
+export function decodeStreamSessionEnd(value: unknown): {
+  version: 1;
+  type: 'stream-end';
+  channel: number;
+  direction: 'input' | 'output';
+  sequence: string;
+  outcome: StreamOutcome;
+  cursorToken?: string | null;
+} {
+  const frame = object(
+    value,
+    ['version', 'type', 'channel', 'direction', 'sequence', 'outcome'],
+    ['cursorToken'],
+  );
+  if (typeof frame.version !== 'number')
+    throw new StreamingProtocolError('malformed-message', 'invalid stream terminal version');
+  if (frame.version !== 1)
+    throw new StreamingProtocolError('unsupported-version', 'unsupported stream terminal version');
+  if (frame.type !== 'stream-end' || !['input', 'output'].includes(frame.direction))
+    throw new StreamingProtocolError(
+      'malformed-message',
+      'invalid stream terminal direction or type',
+    );
+  validateChannel(frame.channel);
+  decimal(frame.sequence, 'sequence');
+  streamOutcome(frame.outcome);
+  if (frame.cursorToken != null) validateOpaqueToken(frame.cursorToken, 'cursor token');
+  return frame as ReturnType<typeof decodeStreamSessionEnd>;
+}
+
 function decimal(value: unknown, field: string): bigint {
   if (typeof value !== 'string' || !/^(?:0|[1-9]\d*)$/u.test(value))
     throw new StreamingProtocolError(
@@ -3371,19 +3674,24 @@ class OutputStream<T> implements AgentStream<T> {
     });
   }
 
-  finish(cursor?: { token: string; sequence: bigint }, deliveredSequence?: bigint): void {
+  finish(
+    bytes: number,
+    cursor?: { token: string; sequence: bigint },
+    deliveredSequence?: bigint,
+  ): void {
     this.protocolTerminal = true;
-    if (!this.consumerDropped) this.enqueue({ done: true, cursor, deliveredSequence, bytes: 1 });
+    if (!this.consumerDropped) this.enqueue({ done: true, cursor, deliveredSequence, bytes });
   }
 
   fail(
     error: unknown,
+    bytes: number,
     cursor?: { token: string; sequence: bigint },
     deliveredSequence?: bigint,
   ): void {
     if (this.protocolTerminal) return;
     this.protocolTerminal = true;
-    if (!this.consumerDropped) this.enqueue({ error, cursor, deliveredSequence, bytes: 1 });
+    if (!this.consumerDropped) this.enqueue({ error, cursor, deliveredSequence, bytes });
   }
 
   abort(error: unknown): void {
@@ -3496,10 +3804,12 @@ class OutputStream<T> implements AgentStream<T> {
 class StreamingSession {
   private socket?: WebSocket;
   private accepted = false;
+  private executionReady = false;
   private everAccepted = false;
   private pendingResume = false;
   private resumeOperation: 'resume' | 'takeover' = 'resume';
   private sessionToken?: string;
+  private acceptedInvocation?: { agentId: AgentId; idempotencyKey: string };
   private attemptId = crypto.randomUUID();
   private idempotencyKey = '';
   private pendingOperation = '';
@@ -3523,6 +3833,7 @@ class StreamingSession {
   private outputCancelReasons = new Map<string, 'consumer-drop'>();
   private startParameters?: PublicValue;
   private readonly server: GolemServer;
+  private environmentId?: string;
   private reconnectWindowMs?: number;
   /** When the session last made progress: its start, or when it lost a stable connection. */
   private progressAt = Date.now();
@@ -3576,14 +3887,6 @@ class StreamingSession {
         if (typeof value !== 'string' || value.length === 0)
           throw new StreamingProtocolError('validation-error', `invalid ${name}`);
       }
-      if (
-        this.descriptor.phantomId !== undefined &&
-        (typeof this.descriptor.phantomId !== 'string' ||
-          !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(
-            this.descriptor.phantomId,
-          ))
-      )
-        throw new StreamingProtocolError('validation-error', 'invalid phantom id');
       this.idempotencyKey = this.descriptor.idempotencyKey ?? crypto.randomUUID();
       if (
         typeof this.idempotencyKey !== 'string' ||
@@ -3642,11 +3945,8 @@ class StreamingSession {
         application: this.descriptor.application,
         environment: this.descriptor.environment,
         agentType: this.descriptor.agentType,
-        constructorParameters: this.descriptor.constructorParameters,
+        target: this.descriptor.target,
         method: this.descriptor.method,
-        ...(this.descriptor.phantomId === undefined
-          ? {}
-          : { phantomId: this.descriptor.phantomId }),
       },
       config: this.descriptor.config,
       methodParameters: this.startParameters,
@@ -3677,12 +3977,50 @@ class StreamingSession {
           ? 'https://release.api.golem.cloud'
           : this.server.url;
     const token = this.server.type === 'local' ? LOCAL_WELL_KNOWN_TOKEN : this.server.token;
-    const url = new URL(STREAM_ENDPOINT, base);
+    const url = new URL(
+      this.environmentId === undefined
+        ? '/'
+        : `/v1/runtime/envs/${this.environmentId}/invoke-agent-session`,
+      base,
+    );
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
     return { url: url.toString(), token };
   }
 
-  private connect(timeoutMs: number): Promise<void> {
+  private async connect(timeoutMs: number): Promise<void> {
+    this.environmentId ??= await this.resolveEnvironment(timeoutMs);
+    return this.openSocket(timeoutMs);
+  }
+
+  /**
+   * Resolves the environment of the descriptor within one connection attempt. A network failure,
+   * a timeout, and an HTTP 429 or 5xx answer are retryable; any other answer of the server that
+   * names no environment is final.
+   */
+  private async resolveEnvironment(timeoutMs: number): Promise<string> {
+    const timeout = AbortSignal.timeout(timeoutMs);
+    try {
+      return await resolveEnvironmentId(
+        this.server,
+        this.descriptor.application,
+        this.descriptor.environment,
+        this.signal ? AbortSignal.any([timeout, this.signal]) : timeout,
+      );
+    } catch (error) {
+      throwIfAborted(this.signal);
+      if (timeout.aborted)
+        throw new RetryableStreamingConnectionError(
+          new Error(`no environment resolution within ${timeoutMs} ms`),
+          true,
+        );
+      if (error instanceof TypeError) throw new RetryableStreamingConnectionError(error);
+      if (error instanceof GolemServiceError && isRetryableConnectionStatus(error.status))
+        throw new RetryableStreamingConnectionError(error);
+      throw error;
+    }
+  }
+
+  private openSocket(timeoutMs: number): Promise<void> {
     const { url, token } = this.endpoint();
     return new Promise((resolve, reject) => {
       let operationSent = false;
@@ -3755,7 +4093,7 @@ class StreamingSession {
           `WebSocket upgrade failed with HTTP ${status ?? 'error'}`,
         );
         rejectOnce(
-          status !== undefined && (status === 429 || status >= 500)
+          status !== undefined && isRetryableConnectionStatus(status)
             ? new RetryableStreamingConnectionError(failure)
             : failure,
         );
@@ -3809,8 +4147,8 @@ class StreamingSession {
         await this.connect(timeoutMs);
         return;
       } catch (error) {
-        if (!(error instanceof RetryableStreamingConnectionError) || this.signal?.aborted)
-          throw error;
+        throwIfAborted(this.signal);
+        if (!(error instanceof RetryableStreamingConnectionError)) throw error;
         // An attempt cut short by the end of the window keeps the earlier cause.
         const cutShort = timeoutMs < CONNECT_ATTEMPT_TIMEOUT_MS && error.timedOut;
         this.attemptFailed(cutShort ? (this.lastFailure ?? error.failure) : error.failure);
@@ -3904,32 +4242,57 @@ class StreamingSession {
         'message received after invocation finish',
       );
     switch (message.type) {
-      case 'invocationAccepted': {
-        if (this.accepted)
+      case 'invocationAccepted':
+      case 'invocationReady': {
+        const ready = message.type === 'invocationReady';
+        if (this.accepted && !ready)
           throw new StreamingProtocolError('protocol-error', 'duplicate invocation acceptance');
-        object(message, [
-          'version',
-          'type',
-          'attemptId',
-          'idempotencyKey',
-          'mappings',
-          'sessionToken',
-        ]);
+        if (ready && (!this.accepted || this.executionReady))
+          throw new StreamingProtocolError('protocol-error', 'unexpected invocation readiness');
+        object(
+          message,
+          ['version', 'type', 'attemptId', 'agentId', 'idempotencyKey', 'mappings', 'sessionToken'],
+          ['invocationId'],
+        );
         if (message.attemptId !== this.attemptId)
           throw new StreamingProtocolError('protocol-error', 'unexpected attempt acceptance');
-        if (message.idempotencyKey !== this.idempotencyKey)
-          throw new StreamingProtocolError('protocol-error', 'unexpected invocation identity');
+        if (
+          typeof message.agentId !== 'string' ||
+          !HYPHENATED_UUID.test(message.agentId) ||
+          typeof message.idempotencyKey !== 'string' ||
+          message.idempotencyKey.length === 0
+        )
+          throw new StreamingProtocolError(
+            'malformed-message',
+            'invalid accepted invocation identity',
+          );
+        const agentId: AgentId = message.agentId;
+        if (
+          this.acceptedInvocation &&
+          (this.acceptedInvocation.agentId !== agentId ||
+            this.acceptedInvocation.idempotencyKey !== message.idempotencyKey)
+        )
+          throw new StreamingProtocolError(
+            'protocol-error',
+            'accepted invocation identity changed',
+          );
         validateOpaqueToken(message.sessionToken, 'session token');
-        this.install(message.mappings, true);
+        this.install(message.mappings, ready || message.mappings.length !== 0);
+        this.acceptedInvocation = { agentId, idempotencyKey: message.idempotencyKey };
         this.sessionToken = message.sessionToken;
         this.accepted = true;
+        this.executionReady = ready || message.mappings.length !== 0;
         this.everAccepted = true;
         this.pendingResume = false;
         this.acceptedAt = Date.now();
         break;
       }
       case 'invocationRejected': {
-        object(message, ['version', 'type', 'code', 'message', 'retryable'], ['attemptId']);
+        object(
+          message,
+          ['version', 'type', 'code', 'message', 'retryable'],
+          ['attemptId', 'stderr'],
+        );
         if (
           (message.attemptId !== undefined && message.attemptId !== this.attemptId) ||
           (this.everAccepted && message.attemptId === undefined)
@@ -3938,10 +4301,11 @@ class StreamingSession {
         if (
           typeof message.code !== 'string' ||
           typeof message.message !== 'string' ||
-          typeof message.retryable !== 'boolean'
+          typeof message.retryable !== 'boolean' ||
+          (message.stderr !== undefined && typeof message.stderr !== 'string')
         )
           throw new StreamingProtocolError('malformed-message', 'invalid invocation rejection');
-        const rejection = new StreamingProtocolError(message.code, message.message);
+        const rejection = new StreamingProtocolError(message.code, message.message, message.stderr);
         if (message.code === 'invalid-attachment-state') {
           if (
             this.everAccepted &&
@@ -4019,48 +4383,52 @@ class StreamingSession {
         );
         break;
       }
-      case 'outputStreamEnd': {
-        object(message, ['version', 'type', 'channel', 'outcome', 'sequence'], ['cursorToken']);
+      case 'stream-end': {
+        const terminal = decodeStreamSessionEnd(message);
+        if (terminal.direction === 'input') {
+          this.cancelChannel(terminal.channel);
+          const failure = inputEndFailure(terminal.outcome, terminal.sequence);
+          if (failure) {
+            this.fail(failure);
+            this.socket?.close(1000);
+          }
+          break;
+        }
         const output = this.outputByChannel(message.channel);
         const sequence = decimal(message.sequence, 'sequence');
         const deliveredSequence = output.stream.accept(sequence, 0n);
-        if (!isRecord(message.outcome) || typeof message.outcome.kind !== 'string')
-          throw new StreamingProtocolError('malformed-message', 'invalid output outcome');
+        const outcome = terminal.outcome;
         let failure: StreamingProtocolError | undefined;
-        if (message.outcome.kind === 'ok') object(message.outcome, ['kind']);
-        else if (message.outcome.kind === 'error') {
-          object(message.outcome, ['kind', 'code', 'message']);
-          if (
-            typeof message.outcome.code !== 'string' ||
-            typeof message.outcome.message !== 'string'
-          )
-            throw new StreamingProtocolError('malformed-message', 'invalid output error');
-          failure = new StreamingProtocolError(message.outcome.code, message.outcome.message);
-        } else if (message.outcome.kind === 'cancelled') {
-          object(message.outcome, ['kind', 'reason']);
-          if (typeof message.outcome.reason !== 'string')
-            throw new StreamingProtocolError('malformed-message', 'invalid cancellation reason');
-          failure = new StreamingProtocolError('cancelled', message.outcome.reason);
-        } else throw new StreamingProtocolError('malformed-message', 'invalid output outcome');
+        if (outcome.kind === 'consumer-cancelled')
+          failure = new StreamingProtocolError(
+            'consumer-cancelled',
+            outcome.details ?? 'output consumer cancelled',
+            undefined,
+            outcome,
+          );
+        else if (outcome.kind === 'failed')
+          failure = new StreamingProtocolError(
+            outcome.error.kind,
+            'message' in outcome.error
+              ? outcome.error.message
+              : `output stream ${outcome.error.kind}`,
+            undefined,
+            outcome,
+          );
         const cursor =
-          message.cursorToken !== undefined
+          message.cursorToken != null
             ? (validateOpaqueToken(message.cursorToken, 'cursor token'),
               {
                 token: message.cursorToken as string,
                 sequence,
               })
             : undefined;
-        if (failure === undefined) output.stream.finish(cursor, deliveredSequence);
-        else output.stream.fail(failure, cursor, deliveredSequence);
+        const bytes = Buffer.byteLength(text);
+        if (failure === undefined) output.stream.finish(bytes, cursor, deliveredSequence);
+        else output.stream.fail(failure, bytes, cursor, deliveredSequence);
         this.outputCancelReasons.delete(output.token);
         break;
       }
-      case 'streamCancel':
-        object(message, ['version', 'type', 'channel', 'reason']);
-        if (typeof message.reason !== 'string')
-          throw new StreamingProtocolError('malformed-message', 'invalid cancellation reason');
-        this.cancelChannel(message.channel);
-        break;
       case 'attachmentRevoked':
         object(message, ['version', 'type', 'reason']);
         if (message.reason !== 'replaced')
@@ -4072,10 +4440,11 @@ class StreamingSession {
         if (!isRecord(message.outcome) || typeof message.outcome.kind !== 'string')
           throw new StreamingProtocolError('malformed-message', 'invalid invocation outcome');
         if (message.outcome.kind === 'failure') {
-          object(message.outcome, ['kind', 'code', 'message']);
+          object(message.outcome, ['kind', 'code', 'message'], ['stderr']);
           if (
             typeof message.outcome.code !== 'string' ||
-            typeof message.outcome.message !== 'string'
+            typeof message.outcome.message !== 'string' ||
+            (message.outcome.stderr !== undefined && typeof message.outcome.stderr !== 'string')
           )
             throw new StreamingProtocolError('malformed-message', 'invalid invocation failure');
           if ([...this.outputs.values()].some((output) => !output.isTerminal()))
@@ -4083,7 +4452,13 @@ class StreamingSession {
               'protocol-error',
               'invocation failure preceded output terminal',
             );
-          this.finish(new StreamingProtocolError(message.outcome.code, message.outcome.message));
+          this.finish(
+            new StreamingProtocolError(
+              message.outcome.code,
+              message.outcome.message,
+              message.outcome.stderr,
+            ),
+          );
         } else if (message.outcome.kind !== 'success')
           throw new StreamingProtocolError('malformed-message', 'invalid invocation outcome');
         else {
@@ -4170,6 +4545,7 @@ class StreamingSession {
   }
 
   private install(mappings: any[], complete = false): void {
+    let serverFailure: StreamingProtocolError | undefined;
     if (!Array.isArray(mappings) || mappings.length > 4096)
       throw new StreamingProtocolError('malformed-message', 'invalid stream mappings');
     const messageChannels = new Set<number>();
@@ -4183,6 +4559,7 @@ class StreamingSession {
       input?: InputState;
       highWater?: bigint;
       terminal?: boolean;
+      endedByServer?: boolean;
     }> = [];
     for (const mapping of mappings) {
       object(
@@ -4239,6 +4616,7 @@ class StreamingSession {
       let input: InputState | undefined;
       let highWater: bigint | undefined;
       let terminal: boolean | undefined;
+      let endedByServer = false;
       if (mapping.direction === 'input') {
         const provisionalInput =
           mapping.provisionalRef === undefined
@@ -4258,12 +4636,24 @@ class StreamingSession {
           )
         )
           throw new StreamingProtocolError('stream-conflict', 'input stream was rebound');
-        object(mapping.inputHighWater, ['sequence', 'terminal']);
+        object(mapping.inputHighWater, ['sequence', 'terminal'], ['outcome']);
         highWater = decimal(mapping.inputHighWater.sequence, 'sequence');
         terminal = mapping.inputHighWater.terminal;
         if (typeof terminal !== 'boolean')
           throw new StreamingProtocolError('stream-conflict', 'invalid input high-water');
-        this.validateInputReconcile(input, highWater, terminal);
+        if (mapping.inputHighWater.outcome !== undefined) {
+          if (!terminal)
+            throw new StreamingProtocolError(
+              'stream-conflict',
+              'open input high-water has an outcome',
+            );
+          serverFailure ??= inputEndFailure(
+            streamOutcome(mapping.inputHighWater.outcome),
+            mapping.inputHighWater.sequence,
+          );
+          // The server ended the input, so local items it did not accept are discarded.
+          endedByServer = true;
+        } else this.validateInputReconcile(input, highWater, terminal);
       } else if (mapping.provisionalRef !== undefined) {
         throw new StreamingProtocolError('stream-conflict', 'output mapping has provisional input');
       }
@@ -4275,6 +4665,7 @@ class StreamingSession {
         input,
         highWater,
         terminal,
+        endedByServer,
       });
     }
     if (new Set([...this.stableMappings.keys(), ...messageTokens]).size > 4096)
@@ -4314,82 +4705,108 @@ class StreamingSession {
         this.ensureOutput(mapping.token);
         const reason = this.outputCancelReasons.get(mapping.token);
         if (reason)
-          this.send({ version: 1, type: 'streamCancel', channel: mapping.channel, reason });
+          this.send({
+            version: 1,
+            type: 'stream-end',
+            direction: 'output',
+            sequence: '0',
+            channel: mapping.channel,
+            outcome: { kind: 'consumer-cancelled', details: reason },
+          });
       } else {
         const input = mapping.input as InputState;
         this.inputTokens.set(mapping.token, input);
         input.channel = mapping.channel;
+        if (mapping.endedByServer) {
+          this.stopInput(input);
+          continue;
+        }
         this.reconcileInput(input, mapping.highWater as bigint, mapping.terminal as boolean);
-        if (mapping.terminal) input.cancelReason = undefined;
-        else if (input.cancelReason)
-          this.send({
-            version: 1,
-            type: 'streamCancel',
-            channel: mapping.channel,
-            reason: input.cancelReason,
-          });
-        else if (input.pending) this.socket?.send(input.pending.render(mapping.channel));
+        if (input.pending) this.socket?.send(input.pending.render(mapping.channel));
         else pumps.add(input);
       }
     }
     pumps.forEach((input) => void this.pump(input));
+    // The server ended an input at an item that the caller sent before this connection.
+    if (serverFailure) {
+      this.fail(serverFailure);
+      this.socket?.close(1000);
+    }
   }
 
   private async pump(input: InputState): Promise<void> {
-    if (input.terminal || input.cancelReason || input.channel === undefined || input.pending)
-      return;
+    if (input.terminal || input.pumping || input.channel === undefined || input.pending) return;
+    input.pumping = true;
     try {
-      const next = input.naturalEnd
-        ? ({ done: true } as IteratorResult<unknown>)
-        : await this.pull(input);
-      const pending = next.done
-        ? this.terminalInput(input.sequence)
-        : input.wireKind === 'u8'
-          ? await this.packedU8Input(input, next.value)
-          : input.wireKind === 'binary'
-            ? this.binaryInput(input, next.value)
-            : this.jsonInput(input, next.value);
-      const channel = input.channel;
-      const message = pending.render(channel ?? 4294967295);
-      const bytes = Buffer.byteLength(message);
-      if (bytes > MAX_LOGICAL_VALUE_BYTES)
-        throw new StreamingProtocolError(
-          'resource-exhausted',
-          'input logical value limit exceeded',
-        );
-      if (this.pendingInputBytes + bytes > MAX_QUEUE_BYTES)
-        throw new StreamingProtocolError(
-          'resource-exhausted',
-          'unacknowledged input limit exceeded',
-        );
-      pending.bytes = bytes;
-      input.pending = pending;
-      this.pendingInputBytes += bytes;
-      if (channel !== undefined) this.socket?.send(pending.render(channel));
+      const next =
+        input.bufferedFailure || input.naturalEnd
+          ? ({ done: true } as IteratorResult<unknown>)
+          : await this.pull(input);
+      if (input.terminal) return;
+      const pending =
+        input.bufferedFailure ??
+        (next.done
+          ? this.terminalInput(input.sequence)
+          : input.wireKind === 'u8'
+            ? await this.packedU8Input(input, next.value)
+            : input.wireKind === 'binary'
+              ? this.binaryInput(input, next.value)
+              : this.jsonInput(input, next.value));
+      if (input.terminal) return;
+      this.retainInput(input, pending);
     } catch (error) {
+      if (input.terminal) return;
       if (error instanceof StreamingProtocolError) {
         this.fail(error);
         this.socket?.close(1002);
         return;
       }
-      input.cancelReason = 'source-unavailable';
-      if (input.channel !== undefined)
-        this.send({
-          version: 1,
-          type: 'streamCancel',
-          channel: input.channel,
-          reason: input.cancelReason,
-        });
+      const pending = this.failedInput(input.sequence, error);
+      try {
+        this.retainInput(input, pending);
+      } catch (failure) {
+        this.fail(failure);
+        this.socket?.close(1002);
+      }
+    } finally {
+      input.pumping = false;
     }
   }
 
-  private pull(input: InputState): Promise<IteratorResult<unknown>> {
+  private retainInput(input: InputState, pending: PendingInput): void {
+    if (input.bufferedFailure === pending) input.bufferedFailure = undefined;
+    else this.reserveInput(pending);
+    input.pending = pending;
+    if (input.channel !== undefined) this.socket?.send(pending.render(input.channel));
+  }
+
+  private reserveInput(pending: PendingInput): void {
+    // Reserve enough for any channel assigned on resume.
+    const bytes = Buffer.byteLength(pending.render(4294967295));
+    if (bytes > MAX_LOGICAL_VALUE_BYTES)
+      throw new StreamingProtocolError('resource-exhausted', 'input logical value limit exceeded');
+    if (this.pendingInputBytes + bytes > MAX_QUEUE_BYTES)
+      throw new StreamingProtocolError('resource-exhausted', 'unacknowledged input limit exceeded');
+    pending.bytes = bytes;
+    this.pendingInputBytes += bytes;
+  }
+
+  private async pull(input: InputState): Promise<IteratorResult<unknown>> {
     const pending = input.bufferedPull;
     if (pending) {
-      input.bufferedPull = undefined;
-      return pending;
+      const next = await pending;
+      if (input.bufferedPull === pending) input.bufferedPull = undefined;
+      return next;
     }
-    return input.source.next();
+    return this.sourceNext(input);
+  }
+
+  private async sourceNext(input: InputState): Promise<IteratorResult<unknown>> {
+    try {
+      return await input.source.next();
+    } catch (error) {
+      throw new Error(error instanceof Error ? error.message : String(error));
+    }
   }
 
   private jsonInput(input: InputState, value: unknown): PendingInput {
@@ -4450,18 +4867,31 @@ class StreamingSession {
 
   private async packedU8Input(input: InputState, first: unknown): Promise<PendingInput> {
     const bytes = [this.nativeU8(input.encode(first))];
-    while (bytes.length < 1024 * 1024) {
-      const pull = input.source.next();
+    while (bytes.length < 1024 * 1024 && !input.terminal) {
+      const sequence = input.sequence + BigInt(bytes.length);
+      const pull: Promise<IteratorResult<unknown>> = this.sourceNext(input).catch((error) => {
+        if (input.terminal || input.bufferedPull !== pull) return { done: true, value: undefined };
+        input.bufferedPull = undefined;
+        try {
+          const failure = this.failedInput(sequence, error);
+          this.reserveInput(failure);
+          input.bufferedFailure = failure;
+        } catch (failure) {
+          this.fail(failure);
+          this.socket?.close(1002);
+        }
+        return { done: true, value: undefined };
+      });
+      input.bufferedPull = pull;
       const next = await Promise.race([
         pull.then((value) => ({ kind: 'value' as const, value })),
         new Promise<{ kind: 'timeout' }>((resolve) =>
           setTimeout(() => resolve({ kind: 'timeout' }), 1),
         ),
       ]);
-      if (next.kind === 'timeout') {
-        input.bufferedPull = pull;
-        break;
-      }
+      if (next.kind === 'timeout') break;
+      if (input.bufferedPull === pull) input.bufferedPull = undefined;
+      if (input.bufferedFailure) break;
       if (next.value.done) {
         input.naturalEnd = true;
         break;
@@ -4469,6 +4899,16 @@ class StreamingSession {
       bytes.push(this.nativeU8(input.encode(next.value.value)));
     }
     return this.packedU8Range(input.sequence, Buffer.from(bytes));
+  }
+
+  private failedInput(sequence: bigint, error: unknown): PendingInput {
+    return this.terminalInput(sequence, {
+      kind: 'failed',
+      error: {
+        kind: 'interrupted',
+        message: error instanceof Error ? error.message : String(error),
+      },
+    });
   }
 
   private packedU8Range(sequence: bigint, payload: Buffer): PendingInput {
@@ -4485,7 +4925,10 @@ class StreamingSession {
     };
   }
 
-  private terminalInput(sequence: bigint): PendingInput {
+  private terminalInput(
+    sequence: bigint,
+    outcome: StreamOutcome = { kind: 'finished' },
+  ): PendingInput {
     return {
       sequence,
       itemCount: 0n,
@@ -4494,9 +4937,11 @@ class StreamingSession {
       render: (channel) =>
         canonicalJson({
           version: 1,
-          type: 'inputStreamEnd',
+          type: 'stream-end',
+          direction: 'input',
           channel,
           sequence: sequence.toString(),
+          outcome,
         }),
     };
   }
@@ -4536,10 +4981,7 @@ class StreamingSession {
       throw new StreamingProtocolError('invalid-sequence', 'input high-water moved backwards');
     const pending = input.pending;
     if (!pending) {
-      if (
-        highWater !== input.sequence ||
-        (terminal !== input.terminal && !(terminal && input.cancelReason !== undefined))
-      )
+      if (highWater !== input.sequence || terminal !== input.terminal)
         throw new StreamingProtocolError(
           'invalid-sequence',
           'input high-water conflicts with local state',
@@ -4564,13 +5006,7 @@ class StreamingSession {
   private reconcileInput(input: InputState, highWater: bigint, terminal: boolean): void {
     this.validateInputReconcile(input, highWater, terminal);
     const pending = input.pending;
-    if (!pending) {
-      if (terminal && input.cancelReason) {
-        input.cancelReason = undefined;
-        input.terminal = true;
-      }
-      return;
-    }
+    if (!pending) return;
     const end = pending.sequence + pending.itemCount;
     if (pending.terminal) {
       if (highWater !== pending.sequence || !terminal) return;
@@ -4623,7 +5059,14 @@ class StreamingSession {
           this.outputCancelReasons.set(token, 'consumer-drop');
           const channel = [...this.channels].find(([, value]) => value.token === token)?.[0];
           if (channel !== undefined)
-            this.send({ version: 1, type: 'streamCancel', channel, reason: 'consumer-drop' });
+            this.send({
+              version: 1,
+              type: 'stream-end',
+              channel,
+              direction: 'output',
+              sequence: '0',
+              outcome: { kind: 'consumer-cancelled', details: 'consumer-drop' },
+            });
         },
         (cursor, deliveredSequence) => {
           const previous = (stream as any).__delivered as
@@ -4674,7 +5117,14 @@ class StreamingSession {
           this.outputCancelReasons.set(token, 'consumer-drop');
           const channel = [...this.channels].find(([, value]) => value.token === token)?.[0];
           if (channel !== undefined)
-            this.send({ version: 1, type: 'streamCancel', channel, reason: 'consumer-drop' });
+            this.send({
+              version: 1,
+              type: 'stream-end',
+              channel,
+              direction: 'output',
+              sequence: '0',
+              outcome: { kind: 'consumer-cancelled', details: 'consumer-drop' },
+            });
         },
         (cursor, deliveredSequence) => {
           const previous = (stream as any).__delivered as
@@ -4762,6 +5212,7 @@ class StreamingSession {
         });
       }
       this.accepted = false;
+      this.executionReady = false;
       await this.connectRetry();
     } catch (error) {
       this.fail(error);
@@ -4784,10 +5235,18 @@ class StreamingSession {
         'invalid-channel',
         'cancellation referenced an unknown input',
       );
-    void input.source.return?.();
-    this.clearPendingInput(input);
-    input.cancelReason = undefined;
+    this.stopInput(input);
+  }
+  private stopInput(input: InputState): void {
     input.terminal = true;
+    this.clearBufferedInput(input);
+    this.clearPendingInput(input);
+    void input.source.return?.();
+  }
+  private clearBufferedInput(input: InputState): void {
+    input.bufferedPull = undefined;
+    if (input.bufferedFailure) this.pendingInputBytes -= input.bufferedFailure.bytes;
+    input.bufferedFailure = undefined;
   }
   private clearPendingInput(input: InputState): void {
     if (input.pending) this.pendingInputBytes -= input.pending.bytes;
@@ -4813,9 +5272,11 @@ class StreamingSession {
   }
   private releaseInputs(): void {
     for (const input of this.inputs.values()) {
-      if (!input.terminal) void input.source.return?.();
-      this.clearPendingInput(input);
+      const terminal = input.terminal;
       input.terminal = true;
+      this.clearBufferedInput(input);
+      this.clearPendingInput(input);
+      if (!terminal) void input.source.return?.();
     }
   }
 }

@@ -14,33 +14,46 @@
 
 use crate::Tracing;
 use crate::durability::assert_snapshot_recovery_loaded;
+use crate::instance_layer::{
+    activation, initialize_entity, invoke_entity_method, middleware_activation,
+    owner_component_metadata, run_synchronous_entity_invocation,
+};
 use crate::tool_discovery::deployment_state;
 use async_trait::async_trait;
-use chrono::Utc;
+
 use golem_common::base_model::oplog::QueuedCardEvent;
-use golem_common::model::agent::AgentTypeName;
 use golem_common::model::agent::{AgentConfigEntryDto, RevertToOplogIndex, RevertWorkerTarget};
+use golem_common::model::agent::{AgentTypeName, ParsedAgentKey};
 use golem_common::model::agent_secret::{
-    AgentSecretId, AgentSecretRevision, CanonicalAgentSecretPath,
+    AgentSecretId, AgentSecretReadMode, AgentSecretRevision, AgentSecretRevisionSelector,
+    CanonicalAgentSecretPath,
 };
 use golem_common::model::card::{
     Card, CardId, CardManagedBy, CardManagedByRuntimeDerived, PolymorphicCard,
     PolymorphicPermissionPattern, StoredCard, parse_permission_fields,
     parse_polymorphic_permission,
 };
-use golem_common::model::component::ComponentId;
+use golem_common::model::component::{ComponentDto, ComponentId};
+use golem_common::model::entity::{
+    AgentEntity, ExecutableTarget, FilesystemCapability, ToolMiddlewareName,
+};
 use golem_common::model::oplog::host_functions::HostFunctionName;
+use golem_common::model::oplog::payload::types::{PublicSecretDisguised, SecretEgressError};
 use golem_common::model::oplog::types::{SerializableP3SocketErrorCode, SerializableRpcError};
 use golem_common::model::oplog::{
-    HostRequestGolemRpcActivate, HostResponse, HostResponseFileSystemStat,
-    HostResponseGolemRpcActivate, HostResponseKVUnit, HostResponseP3FileSystemStat,
-    HostResponseP3FileSystemWriteAdmission, HostResponseP3SocketsConnect,
+    HostRequest, HostRequestGolemRpcCreate, HostResponse, HostResponseFileSystemStat,
+    HostResponseGolemRpcCreate, HostResponseKVUnit, HostResponseP3FileSystemStat,
+    HostResponseP3FileSystemWriteAdmission, HostResponseP3SocketsTcpConnect,
     HostResponsePermissionCheck, OplogEntry, OplogIndex, PublicOplogEntry,
     PublicOplogEntryWithIndex, PublicQueuedCardEvent,
 };
-use golem_common::model::{AgentId, AgentStatus, IdempotencyKey, PendingCardEventRef, PromiseId};
+use golem_common::model::tool::ToolName;
+use golem_common::model::{
+    AgentId, AgentInvocationResult, AgentStatus, IdempotencyKey, OwnedAgentId, PendingCardEventRef,
+    PromiseId,
+};
 use golem_common::schema::{FromSchema, SchemaGraph, SchemaType, SchemaValue};
-use golem_common::{agent_id, data_value};
+use golem_common::{agent_key, data_value};
 use golem_schema::model::CardId as SchemaCardId;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::agent_secret::AgentSecret;
@@ -52,6 +65,8 @@ use golem_worker_executor::services::card::{
     CardRevokeResult, CardService, CardState, RuntimeCardCreation,
 };
 use golem_worker_executor::services::golem_config::SnapshotPolicy;
+use golem_worker_executor::services::oplog::OplogOps;
+use golem_worker_executor::workerctx::WorkerCtx;
 use golem_worker_executor_test_utils::agent_deployments_service::TestEnvironmentStateService;
 use golem_worker_executor_test_utils::{
     LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides, TestWorkerExecutor,
@@ -157,7 +172,7 @@ fn is_not_permitted(error: &str) -> bool {
 }
 
 #[derive(Default)]
-struct ScopeCardAuthority {
+pub(crate) struct ScopeCardAuthority {
     revoked: AtomicBool,
     check_cards_count: AtomicUsize,
     create_card_count: AtomicUsize,
@@ -258,7 +273,7 @@ impl ScopeCardAuthority {
         self.root_card().map(|card| card.card_id())
     }
 
-    fn add_card(&self, card: StoredCard) {
+    pub(crate) fn add_card(&self, card: StoredCard) {
         self.additional_cards
             .write()
             .expect("additional-card lock poisoned")
@@ -442,13 +457,13 @@ impl ScopeCardAuthority {
     }
 }
 
-struct ScopeCardService {
-    authority: Arc<ScopeCardAuthority>,
+pub(crate) struct ScopeCardService {
+    pub(crate) authority: Arc<ScopeCardAuthority>,
 }
 
 fn card_is_expired(card: &StoredCard) -> bool {
     card.expires_at()
-        .is_some_and(|expires_at| expires_at <= Utc::now())
+        .is_some_and(|expires_at| expires_at <= jiff::Timestamp::now())
 }
 
 /// Decrements `counter` if it is positive, and returns whether it was.
@@ -605,10 +620,10 @@ async fn start_scope_card_executor(
     .await
 }
 
-fn configure_scope_card_root(
+pub(crate) fn configure_scope_card_root(
     authority: &ScopeCardAuthority,
     component: &golem_common::model::component::ComponentDto,
-    agent_id: &golem_common::model::agent::ParsedAgentId,
+    agent_id: &golem_common::model::agent::ParsedAgentKey,
 ) -> anyhow::Result<CardId> {
     let card = component
         .metadata
@@ -626,7 +641,7 @@ fn configure_scope_card_root(
 async fn assert_scope_absent(
     executor: &TestWorkerExecutor,
     component: &golem_common::model::component::ComponentDto,
-    target: &golem_common::model::agent::ParsedAgentId,
+    target: &golem_common::model::agent::ParsedAgentKey,
     scope_card_id: SchemaCardId,
 ) -> anyhow::Result<()> {
     let present = executor
@@ -640,7 +655,7 @@ async fn assert_scope_absent(
 #[test]
 #[timeout("2m")]
 #[tracing::instrument]
-async fn scope_cards_are_delivered_by_both_await_variants_and_removed_at_end(
+async fn scope_cards_are_delivered_by_awaited_rpc_and_removed_at_end(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
@@ -660,9 +675,9 @@ async fn scope_cards_are_delivered_by_both_await_variants_and_removed_at_end(
         })
         .store()
         .await?;
-    let caller = agent_id!("ScopeCardAgent", "await-caller");
+    let caller = agent_key!("ScopeCardAgent", "await-caller");
     let target_name = "await-target";
-    let target = agent_id!("ScopeCardAgent", target_name);
+    let target = agent_key!("ScopeCardAgent", target_name);
     configure_scope_card_root(&authority, &component, &caller)?;
     let caller_worker = executor.start_agent(&component.id, caller.clone()).await?;
     let target_worker = executor.start_agent(&component.id, target.clone()).await?;
@@ -682,22 +697,507 @@ async fn scope_cards_are_delivered_by_both_await_variants_and_removed_at_end(
     );
     assert_scope_absent(&executor, &component, &target, scope_card_id).await?;
 
-    let (present, parent_matches, inspect_matches, scope_card_id) = executor
+    executor.check_oplog_is_queryable(&caller_worker).await?;
+    executor.check_oplog_is_queryable(&target_worker).await?;
+    Ok(())
+}
+
+/// The export's return cuts off the lent scope card: a call the callee makes before it returns
+/// lists the card, and background work that runs right after `task.return` no longer does. The
+/// recorded history replays after a real executor restart, and a new invocation on the
+/// reconstructed agent is cut off the same way.
+#[test]
+#[timeout("3m")]
+#[tracing::instrument]
+async fn lent_scope_card_is_cut_off_at_the_callee_export_return_live_and_after_restart(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let authority = Arc::new(ScopeCardAuthority::default());
+    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, host_api_tests)
+        .update_agent_provision_config("ScopeCardAgent", |config| {
+            config
+                .initial_permissions
+                .lower_bound
+                .positive
+                .extend(scope_card_initial_permissions());
+        })
+        .store()
+        .await?;
+    let caller = agent_key!("ScopeCardAgent", "return-cut-off-caller");
+    let target_name = "return-cut-off-target";
+    let target = agent_key!("ScopeCardAgent", target_name);
+    configure_scope_card_root(&authority, &component, &caller)?;
+    executor.start_agent(&component.id, caller.clone()).await?;
+    let target_worker = executor.start_agent(&component.id, target.clone()).await?;
+
+    let before_return = executor
         .invoke_and_await_agent(
             &component,
             &caller,
-            "async_invoke_and_await_scope",
+            "lend_scope_around_return",
             data_value!(target_name),
         )
         .await?
-        .into_typed::<(bool, bool, bool, SchemaCardId)>()?;
-    assert_eq!(
-        (present, parent_matches, inspect_matches),
-        (true, true, true)
+        .into_typed::<Option<SchemaCardId>>()?;
+    assert!(
+        before_return.is_some(),
+        "a call made before the export returned must list the lent scope card"
     );
-    assert_scope_absent(&executor, &component, &target, scope_card_id).await?;
+    let after_return = executor
+        .invoke_and_await_agent(
+            &component,
+            &target,
+            "lent_scope_observations_after_return",
+            data_value!(),
+        )
+        .await?
+        .into_typed::<Vec<Option<SchemaCardId>>>()?;
+    assert_eq!(
+        after_return,
+        vec![None],
+        "background work after the export returned must not list the lent scope card"
+    );
 
-    executor.check_oplog_is_queryable(&caller_worker).await?;
+    drop(executor);
+    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+
+    let replayed = executor
+        .invoke_and_await_agent(
+            &component,
+            &target,
+            "lent_scope_observations_after_return",
+            data_value!(),
+        )
+        .await?
+        .into_typed::<Vec<Option<SchemaCardId>>>()?;
+    assert_eq!(
+        replayed,
+        vec![None],
+        "replay reproduces the recorded cut-off"
+    );
+
+    let before_return = executor
+        .invoke_and_await_agent(
+            &component,
+            &caller,
+            "lend_scope_around_return",
+            data_value!(target_name),
+        )
+        .await?
+        .into_typed::<Option<SchemaCardId>>()?;
+    assert!(
+        before_return.is_some(),
+        "after the restart, a call made before the export returned must list the lent scope card"
+    );
+    let after_return = executor
+        .invoke_and_await_agent(
+            &component,
+            &target,
+            "lent_scope_observations_after_return",
+            data_value!(),
+        )
+        .await?
+        .into_typed::<Vec<Option<SchemaCardId>>>()?;
+    assert_eq!(
+        after_return,
+        vec![None, None],
+        "after the restart, background work after the export returned must not list the lent \
+         scope card"
+    );
+
+    executor.check_oplog_is_queryable(&target_worker).await?;
+    Ok(())
+}
+
+/// After the export's return, background work can neither lend the lent scope card through a
+/// handle it obtained before the return, nor lend a card derived from it, nor derive from it. A
+/// scope card derived from the callee's own wallet stays usable. The checks replay after a real
+/// executor restart and hold again for a new invocation on the reconstructed agent.
+#[test]
+#[timeout("3m")]
+#[tracing::instrument]
+async fn lent_scope_card_handles_are_refused_after_the_callee_export_return_live_and_after_restart(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let authority = Arc::new(ScopeCardAuthority::default());
+    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, host_api_tests)
+        .update_agent_provision_config("ScopeCardAgent", |config| {
+            config
+                .initial_permissions
+                .lower_bound
+                .positive
+                .extend(scope_card_initial_permissions());
+        })
+        .store()
+        .await?;
+    let caller = agent_key!("ScopeCardAgent", "handle-cut-off-caller");
+    let target_name = "handle-cut-off-target";
+    let target = agent_key!("ScopeCardAgent", target_name);
+    let witness_name = "handle-cut-off-witness";
+    configure_scope_card_root(&authority, &component, &caller)?;
+    executor.start_agent(&component.id, caller.clone()).await?;
+    let target_worker = executor.start_agent(&component.id, target.clone()).await?;
+
+    let lend = async |executor: &TestWorkerExecutor| -> anyhow::Result<Vec<(String, bool)>> {
+        executor
+            .invoke_and_await_agent(
+                &component,
+                &caller,
+                "lend_scope_for_handle_use",
+                data_value!(target_name, witness_name),
+            )
+            .await?
+            .into_typed::<Vec<(String, bool)>>()
+    };
+    let checks_after_return =
+        async |executor: &TestWorkerExecutor| -> anyhow::Result<Vec<Vec<(String, bool)>>> {
+            executor
+                .invoke_and_await_agent(
+                    &component,
+                    &target,
+                    "lent_scope_handle_checks_after_return",
+                    data_value!(),
+                )
+                .await?
+                .into_typed::<Vec<Vec<(String, bool)>>>()
+        };
+    let assert_all_hold = |checks: &[(String, bool)], when: &str| {
+        let failed = checks
+            .iter()
+            .filter(|(_, holds)| !holds)
+            .map(|(check, _)| check.as_str())
+            .collect::<Vec<_>>();
+        assert!(!checks.is_empty(), "{when}: no checks were made");
+        assert!(failed.is_empty(), "{when}: failed checks: {failed:?}");
+    };
+
+    assert_all_hold(&lend(&executor).await?, "before the return");
+    let after_return = checks_after_return(&executor).await?;
+    assert_eq!(after_return.len(), 1);
+    assert_all_hold(&after_return[0], "after the return");
+
+    drop(executor);
+    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+
+    let replayed = checks_after_return(&executor).await?;
+    assert_eq!(
+        replayed, after_return,
+        "replay reproduces the recorded checks"
+    );
+
+    assert_all_hold(
+        &lend(&executor).await?,
+        "before the return, after the restart",
+    );
+    let after_return = checks_after_return(&executor).await?;
+    assert_eq!(after_return.len(), 2);
+    assert_all_hold(&after_return[1], "after the return, after the restart");
+
+    executor.check_oplog_is_queryable(&target_worker).await?;
+    Ok(())
+}
+
+/// The checks that `SharedScopeAgent::scope_checks` returns: the holder's, each other
+/// invocation's, and those of the holder's background work after its return.
+type SharedScopeChecks = (
+    Vec<(String, bool)>,
+    Vec<Vec<(String, bool)>>,
+    Vec<(String, bool)>,
+);
+
+/// The card gate on an agent that is not serial: invocation A keeps the handle of the scope card
+/// lent to it in the shared agent value. A can use it before and after an await and in its
+/// background work until its return. Invocation B, which runs while A waits, is refused through
+/// the same handle, and so is every invocation after A's return and A's own background work after
+/// it. A real executor restart while A waits replays the same decisions, and a restart after the
+/// end replays them again.
+#[test]
+#[timeout("3m")]
+#[tracing::instrument]
+async fn a_lent_scope_card_is_refused_to_other_invocations_of_a_non_serial_agent(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let authority = Arc::new(ScopeCardAuthority::default());
+    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, host_api_tests)
+        .update_agent_provision_config("ScopeCardAgent", |config| {
+            config
+                .initial_permissions
+                .lower_bound
+                .positive
+                .extend(scope_card_initial_permissions());
+        })
+        .update_agent_provision_config("SharedScopeAgent", |config| {
+            config
+                .initial_permissions
+                .lower_bound
+                .positive
+                .extend(scope_card_initial_permissions());
+        })
+        .store()
+        .await?;
+    let caller = agent_key!("ScopeCardAgent", "card-gate-caller");
+    let witness_name = "card-gate-witness";
+    let witness = agent_key!("ScopeCardAgent", witness_name);
+    let target_name = "card-gate-target";
+    let target = agent_key!("SharedScopeAgent", target_name);
+    configure_scope_card_root(&authority, &component, &caller)?;
+    executor.start_agent(&component.id, caller.clone()).await?;
+    executor.start_agent(&component.id, witness.clone()).await?;
+    let target_worker = executor.start_agent(&component.id, target.clone()).await?;
+
+    let invoke_target = async |executor: &TestWorkerExecutor,
+                               method: &str,
+                               params: golem_common::schema::TypedSchemaValue|
+           -> anyhow::Result<golem_test_framework::dsl::AgentResult> {
+        executor
+            .invoke_and_await_agent(&component, &target, method, params)
+            .await
+    };
+    let use_held_scope = async |executor: &TestWorkerExecutor| -> anyhow::Result<()> {
+        let checks = invoke_target(executor, "use_held_scope", data_value!(witness_name))
+            .await?
+            .into_typed::<Vec<(String, bool)>>()?;
+        assert!(
+            checks.iter().all(|(_, holds)| *holds),
+            "another invocation used the held card: {checks:?}"
+        );
+        Ok(())
+    };
+    let scope_checks = async |executor: &TestWorkerExecutor| -> anyhow::Result<SharedScopeChecks> {
+        invoke_target(executor, "scope_checks", data_value!())
+            .await?
+            .into_typed::<SharedScopeChecks>()
+    };
+    const POLL_TIMEOUT: Duration = Duration::from_secs(20);
+    const POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+    let release = invoke_target(&executor, "create_release", data_value!())
+        .await?
+        .into_typed::<PromiseId>()?;
+    executor
+        .invoke_agent(
+            &component,
+            &caller,
+            "lend_scope_to_shared",
+            data_value!(target_name, witness_name, release.clone()),
+        )
+        .await?;
+    let deadline = tokio::time::Instant::now() + POLL_TIMEOUT;
+    while !invoke_target(&executor, "holds_lent_scope", data_value!())
+        .await?
+        .into_typed::<bool>()?
+    {
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "the shared agent never received the lent card"
+        );
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+
+    use_held_scope(&executor).await?;
+
+    drop(executor);
+    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    use_held_scope(&executor).await?;
+    executor
+        .complete_promise(&executor.context.default_environment_id, &release, vec![1])
+        .await?;
+    let deadline = tokio::time::Instant::now() + POLL_TIMEOUT;
+    let checks = loop {
+        let checks = scope_checks(&executor).await?;
+        if !checks.2.is_empty() {
+            break checks;
+        }
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "the holder's background work never ran after its return: {checks:?}"
+        );
+        tokio::time::sleep(POLL_INTERVAL).await;
+    };
+    use_held_scope(&executor).await?;
+
+    let (holder, _, after_return) = &checks;
+    assert_eq!(
+        holder
+            .iter()
+            .map(|(check, _)| check.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "lending the lent card before an await is permitted",
+            "lending the lent card after an await is permitted",
+            "lending the lent card in background work before the return is permitted",
+        ]
+    );
+    assert!(
+        holder.iter().all(|(_, holds)| *holds),
+        "the holder could not use its lent card before its return: {holder:?}"
+    );
+    assert!(
+        after_return.iter().all(|(_, holds)| *holds),
+        "the holder's background work used the lent card after the return: {after_return:?}"
+    );
+    let checks = scope_checks(&executor).await?;
+    assert_eq!(checks.1.len(), 3, "each use of the held card is recorded");
+
+    drop(executor);
+    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    assert_eq!(
+        scope_checks(&executor).await?,
+        checks,
+        "replay reproduces the recorded decisions"
+    );
+    executor.check_oplog_is_queryable(&target_worker).await?;
+    Ok(())
+}
+
+/// A crash during the drain, while the export's return hides the lent scope card, must not drop
+/// the roots of the still-installed card. The lent card has a root that expires. After a real
+/// executor restart, replay reaches its tail in background work that runs after the cut-off,
+/// before the root expires. The background work then stays resident in an awaited call until
+/// the root expired, and makes a card call. Only the roots that the replay finish kept let that
+/// card call's boundary revoke the expired root.
+#[test]
+#[timeout("3m")]
+#[tracing::instrument]
+async fn hidden_scope_card_roots_survive_replay_finished_during_the_drain(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let authority = Arc::new(ScopeCardAuthority::default());
+    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, host_api_tests)
+        .update_agent_provision_config("ScopeCardAgent", |config| {
+            config
+                .initial_permissions
+                .lower_bound
+                .positive
+                .extend(scope_card_initial_permissions());
+        })
+        .store()
+        .await?;
+    let caller = agent_key!("ScopeCardAgent", "drain-roots-caller");
+    let target_name = "drain-roots-target";
+    let target = agent_key!("ScopeCardAgent", target_name);
+    let witness_name = "drain-roots-witness";
+    let witness = agent_key!("ScopeCardAgent", witness_name);
+    let root_card = configure_scope_card_root(&authority, &component, &caller)?;
+    let caller_worker = executor.start_agent(&component.id, caller.clone()).await?;
+    let target_worker = executor.start_agent(&component.id, target.clone()).await?;
+    let witness_worker = executor.start_agent(&component.id, witness.clone()).await?;
+
+    // Whole seconds, so the expiry survives any timestamp encoding unchanged.
+    let now = jiff::Timestamp::from_second(jiff::Timestamp::now().as_second())
+        .expect("the current time is a valid timestamp");
+    let root_expiry = now + jiff::SignedDuration::from_secs(40);
+    let expiring_root = concrete_inspect_card(root_card, Some(root_expiry));
+    let expiring_root_id = expiring_root.card_id();
+    authority.add_card(expiring_root.clone());
+    executor
+        .queue_card_install(&caller_worker.agent_id, expiring_root)
+        .await?;
+
+    let witness_release = executor
+        .invoke_and_await_agent(
+            &component,
+            &witness,
+            "create_release_promise",
+            data_value!(),
+        )
+        .await?
+        .into_typed::<PromiseId>()?;
+    let release = executor
+        .invoke_and_await_agent(
+            &component,
+            &caller,
+            "lend_scope_held_through_drain",
+            data_value!(
+                target_name,
+                witness_name,
+                witness_release.clone(),
+                (
+                    root_expiry.as_second(),
+                    root_expiry.subsec_nanosecond() as u32
+                )
+            ),
+        )
+        .await?
+        .into_typed::<PromiseId>()?;
+    executor
+        .wait_for_status(
+            &target_worker,
+            AgentStatus::Suspended,
+            Duration::from_secs(10),
+        )
+        .await?;
+
+    drop(executor);
+    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    executor
+        .complete_promise(&executor.context.default_environment_id, &release, vec![1])
+        .await?;
+    // The witness suspends only after the callee's replay finished and its
+    // background work called `await_release`.
+    executor
+        .wait_for_status(
+            &witness_worker,
+            AgentStatus::Suspended,
+            Duration::from_secs(15),
+        )
+        .await?;
+    let until_expiry = Duration::try_from(root_expiry - jiff::Timestamp::now()).map_err(|_| {
+        anyhow::anyhow!("the root expired before the callee's replay finished; the test cannot run")
+    })?;
+    tokio::time::sleep(until_expiry + Duration::from_secs(1)).await;
+    executor
+        .complete_promise(
+            &executor.context.default_environment_id,
+            &witness_release,
+            vec![1],
+        )
+        .await?;
+    // Queued behind the drain, so it runs after the drain ended.
+    executor
+        .invoke_and_await_agent(
+            &component,
+            &target,
+            "lent_scope_observations_after_return",
+            data_value!(),
+        )
+        .await?;
+
+    let target_oplog = executor
+        .get_oplog(&target_worker, OplogIndex::INITIAL)
+        .await?;
+    assert!(
+        target_oplog.iter().any(|entry| matches!(
+            &entry.entry,
+            PublicOplogEntry::CardRevokedCascade(params)
+                if params.revoked_card_ids.contains(&expiring_root_id)
+        )),
+        "the callee must revoke the expired root of the hidden scope card"
+    );
     executor.check_oplog_is_queryable(&target_worker).await?;
     Ok(())
 }
@@ -730,11 +1230,11 @@ async fn lent_scope_card_is_listed_only_to_a_callee_that_may_inspect_cards(
         })
         .store()
         .await?;
-    let caller = agent_id!("ScopeCardAgent", "lent-env-caller");
+    let caller = agent_key!("ScopeCardAgent", "lent-env-caller");
     let sealed_target_name = "sealed-target";
-    let sealed_target = agent_id!("SealedScopeAgent", sealed_target_name);
+    let sealed_target = agent_key!("SealedScopeAgent", sealed_target_name);
     let inspecting_target_name = "inspecting-target";
-    let inspecting_target = agent_id!("ScopeCardAgent", inspecting_target_name);
+    let inspecting_target = agent_key!("ScopeCardAgent", inspecting_target_name);
     configure_scope_card_root(&authority, &component, &caller)?;
     executor.start_agent(&component.id, caller.clone()).await?;
     let sealed_worker = executor
@@ -810,9 +1310,9 @@ async fn scope_card_revoked_at_the_wallet_boundary_is_not_listed_to_an_inspectin
         })
         .store()
         .await?;
-    let caller = agent_id!("ScopeCardAgent", "revoked-lent-caller");
+    let caller = agent_key!("ScopeCardAgent", "revoked-lent-caller");
     let target_name = "revoked-lent-target";
-    let target = agent_id!("SealedScopeAgent", target_name);
+    let target = agent_key!("SealedScopeAgent", target_name);
     let root_card_id = configure_scope_card_root(&authority, &component, &caller)?;
     // The callee may inspect cards through its own card, which the revocation
     // of the scope card's root does not touch.
@@ -852,7 +1352,7 @@ async fn scope_card_revoked_at_the_wallet_boundary_is_not_listed_to_an_inspectin
         gate.release();
     };
     let (queued, ()) = tokio::join!(
-        executor.queue_card_revocation(&target_worker, root_card_id),
+        executor.queue_card_revocation(&target_worker.agent_id, root_card_id),
         release
     );
     queued?;
@@ -924,12 +1424,12 @@ struct RecordedWalletReads {
 impl RecordedWalletReads {
     fn find(
         entries: &std::collections::BTreeMap<OplogIndex, OplogEntry>,
-        key: &IdempotencyKey,
+        key: &golem_common::model::InvocationId,
         read: WalletRead,
     ) -> Option<Self> {
         let started = entries.iter().find_map(|(index, entry)| {
             matches!(entry,
-                OplogEntry::AgentInvocationStarted { idempotency_key, .. } if idempotency_key == key
+                OplogEntry::AgentInvocationStarted { invocation_id: idempotency_key, .. } if idempotency_key == key
             )
             .then_some(*index)
         })?;
@@ -1009,13 +1509,13 @@ async fn wallet_reads_survive_reconstruction(
         .component_dep(&context.default_environment_id, host_api_tests)
         .store()
         .await?;
-    let caller = agent_id!("ScopeCardAgent", agent_name);
+    let caller = agent_key!("ScopeCardAgent", agent_name);
     let root_card_id = configure_scope_card_root(&authority, &component, &caller)?;
     let worker = executor.start_agent(&component.id, caller.clone()).await?;
     let extra = registry_test_card();
     let extra_id = extra.card_id();
     authority.add_card(extra.clone());
-    executor.queue_card_install(&worker, extra).await?;
+    executor.queue_card_install(&worker.agent_id, extra).await?;
     assert_eq!(
         executor
             .invoke_and_await_agent(&component, &caller, "wallet_card_count", data_value!())
@@ -1053,10 +1553,16 @@ async fn wallet_reads_survive_reconstruction(
     );
 
     let owner = executor
-        .active_agent(&OwnedAgentId::new(context.default_environment_id, &worker))
+        .active_agent(&OwnedAgentId::new(
+            context.default_environment_id,
+            &worker.agent_id,
+        ))
         .await
         .ok_or_else(|| anyhow::anyhow!("the reconstructed agent is not active"))?;
     let key = IdempotencyKey::fresh();
+    let stored_key = executor
+        .external_invocation_key(&worker.agent_id, &key, read.method())
+        .await?;
     let wallet_ids = vec![root_card_id, extra_id];
     let mut gate = authority.gate_check_cards(wallet_ids.clone());
     let live_call = executor.invoke_and_await_agent_with_key(
@@ -1071,7 +1577,7 @@ async fn wallet_reads_survive_reconstruction(
         for _ in 0..64 {
             gate.entered().await?;
             let entries = read_whole_oplog(&owner).await;
-            in_paused_read = RecordedWalletReads::find(&entries, &key, read)
+            in_paused_read = RecordedWalletReads::find(&entries, &stored_key, read)
                 .is_some_and(|recorded| recorded.completed_reads() == paused_read - 1);
             if in_paused_read {
                 break;
@@ -1141,7 +1647,7 @@ async fn wallet_reads_survive_reconstruction(
         "reconstruction must keep the guest's observations"
     );
 
-    let recorded = RecordedWalletReads::find(&entries, &key, read)
+    let recorded = RecordedWalletReads::find(&entries, &stored_key, read)
         .ok_or_else(|| anyhow::anyhow!("the invocation was not started"))?;
     let finished = recorded
         .finished
@@ -1371,7 +1877,7 @@ fn concrete_card_granting(parent: CardId, verb: &str) -> StoredCard {
         lower_negative: Vec::new(),
         upper_positive: Vec::new(),
         upper_negative: Vec::new(),
-        created_at: Utc::now(),
+        created_at: jiff::Timestamp::now(),
         expires_at: None,
         system_card: false,
         managed_by: None,
@@ -1384,7 +1890,8 @@ fn concrete_card_granting(parent: CardId, verb: &str) -> StoredCard {
 /// The live run applies the event at the second call only, so the two calls return different
 /// outcomes. Then a new executor reconstructs the agent, which must keep both outcomes: replay
 /// commits the entry before the first call and publishes every card event up to the next
-/// recorded entry, so a first decision that records nothing would observe the event.
+/// recorded entry, so a first decision that records nothing would observe the event. Each
+/// recorded decision names the invocation that made it, and replay accepts it for that invocation.
 async fn card_decisions_survive_reconstruction(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
@@ -1408,29 +1915,33 @@ async fn card_decisions_survive_reconstruction(
         })
         .store()
         .await?;
-    let caller = agent_id!("ScopeCardAgent", agent_name);
+    let caller = agent_key!("ScopeCardAgent", agent_name);
     let root_card_id = configure_scope_card_root(&authority, &component, &caller)?;
     let worker = executor.start_agent(&component.id, caller.clone()).await?;
-    let target = agent_id!("ScopeCardAgent", format!("{agent_name}-target"));
+    let target = agent_key!("ScopeCardAgent", format!("{agent_name}-target"));
+    // An installation reaches only an existing agent, so the target exists before the call.
+    let target_worker = executor.start_agent(&component.id, target.clone()).await?;
 
     let owner = executor
-        .active_agent(&OwnedAgentId::new(context.default_environment_id, &worker))
+        .active_agent(&OwnedAgentId::new(
+            context.default_environment_id,
+            &worker.agent_id,
+        ))
         .await
         .ok_or_else(|| anyhow::anyhow!("the agent is not active"))?;
     let key = IdempotencyKey::fresh();
+    let stored_key = executor
+        .external_invocation_key(&worker.agent_id, &key, "remember_card_decisions_around_gap")
+        .await?;
     let mut gap = executor
-        .gate_after_next_append(&worker, is_card_decision_gap_marker)
+        .gate_after_next_append(&worker.agent_id, is_card_decision_gap_marker)
         .await;
     let live_call = executor.invoke_and_await_agent_with_key(
         &component,
         &caller,
         &key,
         "remember_card_decisions_around_gap",
-        data_value!(
-            decision.operation().to_string(),
-            component.id,
-            target.to_string()
-        ),
+        data_value!(decision.operation().to_string(), target_worker.agent_id),
     );
     let change_wallet_in_gap = async {
         tokio::time::timeout(Duration::from_secs(60), gap.entered()).await?;
@@ -1444,7 +1955,7 @@ async fn card_decisions_survive_reconstruction(
             Some(verb) => {
                 let card = concrete_card_granting(root_card_id, verb);
                 authority.add_card(card.clone());
-                executor.queue_card_install(&worker, card).await?;
+                executor.queue_card_install(&worker.agent_id, card).await?;
             }
         }
         drop(gap);
@@ -1459,6 +1970,31 @@ async fn card_decisions_survive_reconstruction(
     );
 
     let entries = read_whole_oplog(&owner).await;
+    let recorded = RecordedCardDecisions::find(&entries, &stored_key, decision)
+        .ok_or_else(|| anyhow::anyhow!("the invocation was not started"))?;
+    let oplog = owner.execution().oplog();
+    for start in &recorded.decisions {
+        let Some(OplogEntry::Start {
+            request: Some(request),
+            ..
+        }) = entries.get(start)
+        else {
+            anyhow::bail!("the decision at {start} has no request");
+        };
+        let request = oplog
+            .download_payload(request.clone())
+            .await
+            .map_err(anyhow::Error::msg)?;
+        let HostRequest::PermissionCardDecision(request) = request else {
+            anyhow::bail!("the decision at {start} has request {request:?}");
+        };
+        assert_eq!(
+            request.invocation_id,
+            Some(stored_key),
+            "the decision at {start} must name the invocation that made it"
+        );
+    }
+    drop(oplog);
     drop(owner);
     drop(executor);
 
@@ -1477,8 +2013,6 @@ async fn card_decisions_survive_reconstruction(
         "reconstruction must keep the outcome of each decision"
     );
 
-    let recorded = RecordedCardDecisions::find(&entries, &key, decision)
-        .ok_or_else(|| anyhow::anyhow!("the invocation was not started"))?;
     let marker = recorded
         .marker
         .ok_or_else(|| anyhow::anyhow!("the gap marker was not logged"))?;
@@ -1523,12 +2057,12 @@ struct RecordedCardDecisions {
 impl RecordedCardDecisions {
     fn find(
         entries: &std::collections::BTreeMap<OplogIndex, OplogEntry>,
-        key: &IdempotencyKey,
+        key: &golem_common::model::InvocationId,
         decision: CardDecision,
     ) -> Option<Self> {
         let started = entries.iter().find_map(|(index, entry)| {
             matches!(entry,
-                OplogEntry::AgentInvocationStarted { idempotency_key, .. } if idempotency_key == key
+                OplogEntry::AgentInvocationStarted { invocation_id: idempotency_key, .. } if idempotency_key == key
             )
             .then_some(*index)
         })?;
@@ -1652,7 +2186,7 @@ async fn an_install_denial_keeps_its_outcome_after_a_later_grant_on_reconstructi
 }
 
 /// A concrete card derived from `parent` that grants card inspection.
-fn concrete_inspect_card(parent: CardId, expires_at: Option<chrono::DateTime<Utc>>) -> StoredCard {
+fn concrete_inspect_card(parent: CardId, expires_at: Option<jiff::Timestamp>) -> StoredCard {
     StoredCard::Concrete(Card {
         card_id: CardId::new(),
         parent_ids: vec![parent],
@@ -1663,7 +2197,7 @@ fn concrete_inspect_card(parent: CardId, expires_at: Option<chrono::DateTime<Utc
         lower_negative: Vec::new(),
         upper_positive: Vec::new(),
         upper_negative: Vec::new(),
-        created_at: Utc::now(),
+        created_at: jiff::Timestamp::now(),
         expires_at,
         system_card: false,
         managed_by: None,
@@ -1713,9 +2247,9 @@ async fn self_wallet_labels_concrete_template_and_lent_scope_cards(
         })
         .store()
         .await?;
-    let caller = agent_id!("ScopeCardAgent", "labelled-wallet-caller");
+    let caller = agent_key!("ScopeCardAgent", "labelled-wallet-caller");
     let target_name = "labelled-wallet-target";
-    let target = agent_id!("ScopeCardAgent", target_name);
+    let target = agent_key!("ScopeCardAgent", target_name);
     let root_card = configure_scope_card_root(&authority, &component, &caller)?;
     let root_card_id = SchemaCardId::from(root_card.0);
     let caller_worker = executor.start_agent(&component.id, caller.clone()).await?;
@@ -1725,7 +2259,7 @@ async fn self_wallet_labels_concrete_template_and_lent_scope_cards(
     let concrete_card_id = SchemaCardId::from(concrete_card.card_id().0);
     authority.add_card(concrete_card.clone());
     executor
-        .queue_card_install(&caller_worker, concrete_card)
+        .queue_card_install(&caller_worker.agent_id, concrete_card)
         .await?;
 
     // The initial card is a template card; the installed card is concrete.
@@ -1794,9 +2328,9 @@ async fn scope_card_reports_the_earliest_root_expiry_to_its_deriver_and_callee(
         })
         .store()
         .await?;
-    let caller = agent_id!("ScopeCardAgent", "expiring-scope-caller");
+    let caller = agent_key!("ScopeCardAgent", "expiring-scope-caller");
     let target_name = "expiring-scope-target";
-    let target = agent_id!("ScopeCardAgent", target_name);
+    let target = agent_key!("ScopeCardAgent", target_name);
     let root_card = configure_scope_card_root(&authority, &component, &caller)?;
     let caller_worker = executor.start_agent(&component.id, caller.clone()).await?;
     executor.start_agent(&component.id, target.clone()).await?;
@@ -1806,26 +2340,33 @@ async fn scope_card_reports_the_earliest_root_expiry_to_its_deriver_and_callee(
     // does not expire. Only the minimum gives one hour: the first, the last
     // and the latest expiring parent all differ from it.
     // Whole seconds, so the expiry survives any timestamp encoding unchanged.
-    let now = chrono::DateTime::from_timestamp(Utc::now().timestamp(), 0)
+    let now = jiff::Timestamp::new(jiff::Timestamp::now().as_second(), 0)
         .expect("the current time is a valid timestamp");
-    let earliest_expiry = now + chrono::Duration::hours(1);
+    let earliest_expiry = now + jiff::SignedDuration::from_hours(1);
     let parent_expiries = [
-        now + chrono::Duration::hours(2),
+        now + jiff::SignedDuration::from_hours(2),
         earliest_expiry,
-        now + chrono::Duration::hours(3),
+        now + jiff::SignedDuration::from_hours(3),
     ];
     for expires_at in parent_expiries {
         let card = concrete_inspect_card(root_card, Some(expires_at));
         authority.add_card(card.clone());
-        executor.queue_card_install(&caller_worker, card).await?;
+        executor
+            .queue_card_install(&caller_worker.agent_id, card)
+            .await?;
     }
     let parent_expiries = parent_expiries
         .iter()
-        .map(|expires_at| (expires_at.timestamp(), expires_at.timestamp_subsec_nanos()))
+        .map(|expires_at| {
+            (
+                expires_at.as_second(),
+                expires_at.subsec_nanosecond() as u32,
+            )
+        })
         .collect::<Vec<_>>();
     let expected = Some((
-        earliest_expiry.timestamp(),
-        earliest_expiry.timestamp_subsec_nanos(),
+        earliest_expiry.as_second(),
+        earliest_expiry.subsec_nanosecond() as u32,
     ));
 
     let (earliest, scope_expiry, (listed, callee_expiry)) = executor
@@ -1863,7 +2404,7 @@ async fn scope_card_reports_the_earliest_root_expiry_to_its_deriver_and_callee(
 #[test]
 #[timeout("2m")]
 #[tracing::instrument]
-async fn scope_cards_reject_non_await_and_persistent_arguments(
+async fn scope_cards_reject_persistent_arguments(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
@@ -1883,20 +2424,9 @@ async fn scope_cards_reject_non_await_and_persistent_arguments(
         })
         .store()
         .await?;
-    let caller = agent_id!("ScopeCardAgent", "rejection-caller");
+    let caller = agent_key!("ScopeCardAgent", "rejection-caller");
     configure_scope_card_root(&authority, &component, &caller)?;
     executor.start_agent(&component.id, caller.clone()).await?;
-
-    let invoke_denied = executor
-        .invoke_and_await_agent(
-            &component,
-            &caller,
-            "invoke_scope_is_denied",
-            data_value!("rejection-target"),
-        )
-        .await?
-        .into_typed::<bool>()?;
-    assert!(invoke_denied, "fire-and-forget scope card should be denied");
 
     let persistent_denied = executor
         .invoke_and_await_agent(
@@ -1912,20 +2442,6 @@ async fn scope_cards_reject_non_await_and_persistent_arguments(
         "a persistent card must not be accepted as the scope-card argument"
     );
 
-    let persistent_async_denied = executor
-        .invoke_and_await_agent(
-            &component,
-            &caller,
-            "persistent_async_scope_is_denied",
-            data_value!("rejection-target"),
-        )
-        .await?
-        .into_typed::<bool>()?;
-    assert!(
-        persistent_async_denied,
-        "async-invoke-and-await must deny a persistent scope-card argument without trapping"
-    );
-
     drop(executor);
     let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
     let wallet_cards = executor
@@ -1934,31 +2450,8 @@ async fn scope_cards_reject_non_await_and_persistent_arguments(
         .into_typed::<u32>()?;
     assert!(
         wallet_cards > 0,
-        "the caller must recover by replaying the recorded async scope-card denial"
+        "the caller must recover by replaying the recorded scope-card denial"
     );
-
-    for (method, caller_name) in [
-        ("schedule_scope", "schedule-caller"),
-        ("schedule_cancelable_scope", "cancelable-schedule-caller"),
-    ] {
-        let schedule_caller = agent_id!("ScopeCardAgent", caller_name);
-        executor
-            .start_agent(&component.id, schedule_caller.clone())
-            .await?;
-        let error = executor
-            .invoke_and_await_agent(
-                &component,
-                &schedule_caller,
-                method,
-                data_value!("rejection-target"),
-            )
-            .await
-            .expect_err("scheduled scope-card invocation should fail");
-        assert!(
-            error.to_string().contains("does not accept scope cards"),
-            "unexpected {method} error: {error:#}"
-        );
-    }
 
     Ok(())
 }
@@ -1986,9 +2479,9 @@ async fn scope_card_revocation_removes_authority_at_the_next_boundary(
         })
         .store()
         .await?;
-    let caller = agent_id!("ScopeCardAgent", "revocation-caller");
+    let caller = agent_key!("ScopeCardAgent", "revocation-caller");
     let target_name = "revocation-target";
-    let target = agent_id!("ScopeCardAgent", target_name);
+    let target = agent_key!("ScopeCardAgent", target_name);
     let root_card_id = configure_scope_card_root(&authority, &component, &caller)?;
     let target_worker = executor.start_agent(&component.id, target.clone()).await?;
     executor.start_agent(&component.id, caller.clone()).await?;
@@ -2016,7 +2509,9 @@ async fn scope_card_revocation_removes_authority_at_the_next_boundary(
         )
         .await?;
     authority.revoke();
-    executor.complete_promise(&release, vec![1]).await?;
+    executor
+        .complete_promise(&executor.context.default_environment_id, &release, vec![1])
+        .await?;
 
     let (before, after, scope_card_id) = executor
         .invoke_and_await_agent_with_key(
@@ -2065,9 +2560,9 @@ async fn scope_card_delivery_and_cleanup_survive_crash_replay(
         })
         .store()
         .await?;
-    let caller = agent_id!("ScopeCardAgent", "replay-caller");
+    let caller = agent_key!("ScopeCardAgent", "replay-caller");
     let target_name = "replay-target";
-    let target = agent_id!("ScopeCardAgent", target_name);
+    let target = agent_key!("ScopeCardAgent", target_name);
     configure_scope_card_root(&authority, &component, &caller)?;
     let caller_worker = executor.start_agent(&component.id, caller.clone()).await?;
     let target_worker = executor.start_agent(&component.id, target.clone()).await?;
@@ -2097,31 +2592,30 @@ async fn scope_card_delivery_and_cleanup_survive_crash_replay(
     let caller_oplog = executor
         .get_oplog(&caller_worker, OplogIndex::INITIAL)
         .await?;
-    let activation_start = caller_oplog
+    let creation_start = caller_oplog
         .iter()
         .find_map(|entry| match &entry.entry {
             PublicOplogEntry::Start(params)
-                if params.function_name == "golem::rpc::wasm-rpc::activate" =>
+                if params.function_name == "golem::rpc::wasm-rpc::upsert" =>
             {
                 Some(entry.oplog_index)
             }
             _ => None,
         })
-        .expect("the first admitted RPC call must durably record target activation");
-    let activation_response = caller_oplog
+        .expect("the first admitted RPC call must durably record target creation");
+    let creation_response = caller_oplog
         .iter()
         .find_map(|entry| match &entry.entry {
-            PublicOplogEntry::End(params) if params.start_index == activation_start => {
+            PublicOplogEntry::End(params) if params.start_index == creation_start => {
                 params.response.clone()
             }
             _ => None,
         })
-        .expect("the activation decision must complete before RPC dispatch");
-    let activation_response =
-        HostResponseGolemRpcActivate::from_value(activation_response.value())?;
-    let persisted_fingerprint = activation_response
+        .expect("the creation decision must complete before RPC dispatch");
+    let creation_response = HostResponseGolemRpcCreate::from_value(creation_response.value())?;
+    let persisted_fingerprint = creation_response
         .result
-        .expect("the admitted activation must persist its target fingerprint");
+        .expect("the admitted creation must persist its target fingerprint");
     assert!(!persisted_fingerprint.0.is_nil());
     executor.check_oplog_is_queryable(&caller_worker).await?;
     executor.check_oplog_is_queryable(&target_worker).await?;
@@ -2135,7 +2629,9 @@ async fn scope_card_delivery_and_cleanup_survive_crash_replay(
             Duration::from_secs(10),
         )
         .await?;
-    executor.complete_promise(&release, vec![1]).await?;
+    executor
+        .complete_promise(&executor.context.default_environment_id, &release, vec![1])
+        .await?;
     let (before, after, scope_card_id) = executor
         .invoke_and_await_agent_with_key(
             &component,
@@ -2163,8 +2659,8 @@ async fn scope_card_delivery_and_cleanup_survive_crash_replay(
         })
         .expect("the admitted RPC call must have a durable invocation Start");
     assert!(
-        activation_start < invocation_start,
-        "target activation must be durable before the invocation Start"
+        creation_start < invocation_start,
+        "target creation must be durable before the invocation Start"
     );
     assert_eq!(
         replayed_caller_oplog
@@ -2172,14 +2668,209 @@ async fn scope_card_delivery_and_cleanup_survive_crash_replay(
             .filter(|entry| matches!(
                 &entry.entry,
                 PublicOplogEntry::Start(params)
-                    if params.function_name == "golem::rpc::wasm-rpc::activate"
+                    if params.function_name == "golem::rpc::wasm-rpc::upsert"
             ))
             .count(),
         1,
-        "restart must replay the recorded activation and validate its fingerprint without appending a duplicate"
+        "restart must replay the recorded creation and validate its fingerprint without appending a duplicate"
     );
     executor.check_oplog_is_queryable(&caller_worker).await?;
     executor.check_oplog_is_queryable(&target_worker).await?;
+    Ok(())
+}
+
+#[test]
+#[timeout("2m")]
+async fn outbound_rpc_create_requires_whole_agent_authority_for_the_concrete_child(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    for resource in ["*", "get_self_uri"] {
+        let context = TestContext::new(last_unique_id);
+        let authority = Arc::new(ScopeCardAuthority::default());
+        let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+        let allowed_child = crate::agent::keyed_agent_id(
+            context.default_environment_id,
+            &agent_key!("GolemHostApi", "allowed-child"),
+        );
+        let component = executor
+            .component_dep(&context.default_environment_id, host_api_tests)
+            .unique()
+            .without_default_host_permissions("GolemHostApi")
+            .update_agent_provision_config("GolemHostApi", |config| {
+                config
+                    .initial_permissions
+                    .lower_bound
+                    .positive
+                    .retain(|permission| {
+                        !matches!(permission, PolymorphicPermissionPattern::Agent(_))
+                    });
+                config.initial_permissions.lower_bound.positive.extend([
+                    parse_polymorphic_permission("agent(?agent) @ * : view : *")
+                        .expect("valid self-view permission"),
+                    parse_polymorphic_permission(&format!(
+                        "agent(?component/{}) @ * : invoke : {resource}",
+                        allowed_child.agent_id
+                    ))
+                    .expect("valid concrete-child invocation permission"),
+                ]);
+            })
+            .store()
+            .await?;
+        let caller = agent_key!("GolemHostApi", "concrete-create-caller");
+        configure_scope_card_root(&authority, &component, &caller)?;
+        executor.start_agent(&component.id, caller.clone()).await?;
+        for name in ["allowed-child", "other-child"] {
+            let child = crate::agent::keyed_agent_id(
+                component.environment_id,
+                &agent_key!("GolemHostApi", name),
+            );
+            let result = executor
+                .invoke_and_await_agent(
+                    &component,
+                    &caller,
+                    "outbound_agent_rpc_invoke_and_await_result",
+                    data_value!("GolemHostApi", name, "get_self_uri"),
+                )
+                .await?
+                .into_typed::<Result<(), String>>()?;
+            let allowed = resource == "*" && name == "allowed-child";
+            if allowed {
+                assert_eq!(result, Ok(()));
+                assert!(executor.get_worker_metadata_opt(&child).await?.is_some());
+                let history = executor.stored_oplog(&child.agent_id).await;
+                assert_eq!(
+                    history
+                        .iter()
+                        .filter(|entry| matches!(entry, OplogEntry::AgentInvocationStarted { .. }))
+                        .count(),
+                    2,
+                    "one constructor and one method must execute"
+                );
+            } else {
+                assert!(
+                    result.as_ref().is_err_and(|error| error.contains("Denied")),
+                    "resource={resource}, child={name}: {result:?}"
+                );
+                assert!(executor.get_worker_metadata_opt(&child).await?.is_none());
+            }
+        }
+        executor.shutdown_and_wait_for_invocation_loops().await?;
+    }
+    Ok(())
+}
+
+/// Calls an unkeyed and a keyed `GolemHostApi` agent over RPC from a caller whose card grants
+/// agent invocation only through `type_grant`, and returns both results.
+async fn rpc_with_only_a_type_invoke_grant(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    host_api_tests: &PrecompiledComponent,
+    type_grant: Option<&str>,
+) -> anyhow::Result<(Result<(), String>, Result<(), String>)> {
+    let context = TestContext::new(last_unique_id);
+    let authority = Arc::new(ScopeCardAuthority::default());
+    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let type_grant = type_grant
+        .map(|grant| parse_polymorphic_permission(grant).expect("valid type invoke grant"));
+    let component = executor
+        .component_dep(&context.default_environment_id, host_api_tests)
+        .without_default_host_permissions("GolemHostApi")
+        .update_agent_provision_config("GolemHostApi", |config| {
+            let positive = &mut config.initial_permissions.lower_bound.positive;
+            positive
+                .retain(|permission| !matches!(permission, PolymorphicPermissionPattern::Agent(_)));
+            positive.push(
+                parse_polymorphic_permission("agent(?agent) @ * : view : *")
+                    .expect("valid self-view permission"),
+            );
+            positive.extend(type_grant);
+        })
+        .store()
+        .await?;
+    let caller = agent_key!("GolemHostApi", "type-grant-rpc-caller");
+    configure_scope_card_root(&authority, &component, &caller)?;
+    executor.start_agent(&component.id, caller.clone()).await?;
+    let unkeyed_target = executor
+        .create_unkeyed_agent(
+            &component.id,
+            None,
+            agent_key!("GolemHostApi", "type-grant-rpc-target"),
+            HashMap::new(),
+        )
+        .await?;
+
+    let unkeyed = executor
+        .invoke_and_await_agent(
+            &component,
+            &caller,
+            "outbound_agent_rpc_invoke_by_id_and_await_result",
+            data_value!("GolemHostApi", unkeyed_target.agent_id.0, "get_self_uri"),
+        )
+        .await?
+        .into_typed::<Result<(), String>>()?;
+    let keyed = executor
+        .invoke_and_await_agent(
+            &component,
+            &caller,
+            "outbound_agent_rpc_invoke_and_await_result",
+            data_value!("GolemHostApi", "type-grant-rpc-target", "get_self_uri"),
+        )
+        .await?
+        .into_typed::<Result<(), String>>()?;
+    executor.shutdown_and_wait_for_invocation_loops().await?;
+    Ok((unkeyed, keyed))
+}
+
+/// Guards the type-name match of `Type(*)` owners: an unkeyed agent of the type is covered like
+/// a keyed one.
+#[test]
+#[timeout("2m")]
+#[tracing::instrument]
+async fn type_wildcard_invoke_grant_covers_unkeyed_and_keyed_rpc_targets(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let (unkeyed, keyed) = rpc_with_only_a_type_invoke_grant(
+        last_unique_id,
+        deps,
+        host_api_tests,
+        Some("agent(?component/GolemHostApi(*)) @ * : invoke : *"),
+    )
+    .await?;
+    assert_eq!(
+        unkeyed,
+        Ok(()),
+        "a GolemHostApi(*) grant must reach an unkeyed agent"
+    );
+    assert_eq!(
+        keyed,
+        Ok(()),
+        "a GolemHostApi(*) grant must reach a keyed agent"
+    );
+    Ok(())
+}
+
+#[test]
+#[timeout("2m")]
+#[tracing::instrument]
+async fn unkeyed_rpc_target_is_denied_without_an_invoke_grant(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let (unkeyed, keyed) =
+        rpc_with_only_a_type_invoke_grant(last_unique_id, deps, host_api_tests, None).await?;
+    for (target, result) in [("unkeyed", unkeyed), ("keyed", keyed)] {
+        assert!(
+            result.as_ref().is_err_and(|error| error.contains("Denied")),
+            "RPC to a {target} agent without an invoke grant must be denied, got {result:?}"
+        );
+    }
     Ok(())
 }
 
@@ -2211,12 +2902,9 @@ async fn outbound_rpc_denial_replays_without_activating_the_target(
         })
         .store()
         .await?;
-    let caller = agent_id!("GolemHostApi", "durable-rpc-denial-caller");
-    let target = agent_id!("GolemHostApi", "durable-rpc-denial-target");
-    let target_id = golem_common::base_model::AgentId {
-        component_id: component.id,
-        agent_id: target.to_string(),
-    };
+    let caller = agent_key!("GolemHostApi", "durable-rpc-denial-caller");
+    let target = agent_key!("GolemHostApi", "durable-rpc-denial-target");
+    let target_id = crate::agent::keyed_agent_id(component.environment_id, &target);
     configure_scope_card_root(&authority, &component, &caller)?;
     let caller_worker = executor.start_agent(&component.id, caller.clone()).await?;
     let invocation_key = IdempotencyKey::fresh();
@@ -2241,48 +2929,42 @@ async fn outbound_rpc_denial_replays_without_activating_the_target(
             .get_worker_metadata_opt(&target_id)
             .await?
             .is_none(),
-        "authorization denial must occur before target activation"
+        "authorization denial must occur before target creation"
     );
 
     let caller_oplog = executor
         .get_oplog(&caller_worker, OplogIndex::INITIAL)
         .await?;
-    let activation_starts: Vec<_> = caller_oplog
+    let creation_starts: Vec<_> = caller_oplog
         .iter()
         .filter_map(|entry| match &entry.entry {
             PublicOplogEntry::Start(params)
-                if params.function_name == "golem::rpc::wasm-rpc::activate" =>
+                if params.function_name == "golem::rpc::wasm-rpc::upsert" =>
             {
                 Some((entry.oplog_index, params.request.clone()))
             }
             _ => None,
         })
         .collect();
-    assert_eq!(activation_starts.len(), 1);
-    let (activation_start, activation_request) = &activation_starts[0];
-    let activation_request = activation_request
+    assert_eq!(creation_starts.len(), 1);
+    let (creation_start, creation_request) = &creation_starts[0];
+    let creation_request = creation_request
         .as_ref()
-        .expect("activation Start must persist its authorization decision");
-    let activation_request = HostRequestGolemRpcActivate::from_value(activation_request.value())?;
-    assert_eq!(activation_request.remote_agent_id, target_id);
-    assert_eq!(activation_request.method_name, "get_self_uri");
-    assert!(matches!(
-        activation_request.decision,
-        Err(SerializableRpcError::Denied { .. })
-    ));
-    let activation_response = caller_oplog
+        .expect("creation Start must persist its target");
+    let creation_request = HostRequestGolemRpcCreate::from_value(creation_request.value())?;
+    assert_eq!(creation_request.remote_agent_id, target_id.agent_id);
+    let creation_response = caller_oplog
         .iter()
         .find_map(|entry| match &entry.entry {
-            PublicOplogEntry::End(params) if params.start_index == *activation_start => {
+            PublicOplogEntry::End(params) if params.start_index == *creation_start => {
                 params.response.clone()
             }
             _ => None,
         })
-        .expect("activation denial must have a durable End response");
-    let activation_response =
-        HostResponseGolemRpcActivate::from_value(activation_response.value())?;
+        .expect("creation denial must have a durable End response");
+    let creation_response = HostResponseGolemRpcCreate::from_value(creation_response.value())?;
     assert!(matches!(
-        activation_response.result,
+        creation_response.result,
         Err(SerializableRpcError::Denied { .. })
     ));
     assert!(
@@ -2291,7 +2973,7 @@ async fn outbound_rpc_denial_replays_without_activating_the_target(
             PublicOplogEntry::Start(params)
                 if params.function_name == "golem::rpc::wasm-rpc::invoke_and_await"
         )),
-        "a denied activation must not open the invocation durable call"
+        "a denied creation must not open the invocation durable call"
     );
     drop(executor);
 
@@ -2324,11 +3006,11 @@ async fn outbound_rpc_denial_replays_without_activating_the_target(
             .filter(|entry| matches!(
                 &entry.entry,
                 PublicOplogEntry::Start(params)
-                    if params.function_name == "golem::rpc::wasm-rpc::activate"
+                    if params.function_name == "golem::rpc::wasm-rpc::upsert"
             ))
             .count(),
         1,
-        "replay must consume the recorded denial without appending another activation decision"
+        "replay must consume the recorded denial without appending another creation decision"
     );
     Ok(())
 }
@@ -2356,7 +3038,7 @@ async fn queued_wallet_revocation_updates_cached_authorization_at_boundary(
         })
         .store()
         .await?;
-    let caller = agent_id!("ScopeCardAgent", "wallet-revocation-caller");
+    let caller = agent_key!("ScopeCardAgent", "wallet-revocation-caller");
     let root_card_id = configure_scope_card_root(&authority, &component, &caller)?;
     let caller_worker = executor.start_agent(&component.id, caller.clone()).await?;
 
@@ -2376,7 +3058,7 @@ async fn queued_wallet_revocation_updates_cached_authorization_at_boundary(
 
     authority.revoke();
     executor
-        .queue_card_revocation(&caller_worker, root_card_id)
+        .queue_card_revocation(&caller_worker.agent_id, root_card_id)
         .await?;
 
     let denial = executor
@@ -2394,10 +3076,9 @@ async fn queued_wallet_revocation_updates_cached_authorization_at_boundary(
         "unexpected wallet derivation denial: {denial}"
     );
 
-    drop(caller_worker);
     drop(executor);
     let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
-    let caller_worker = executor.start_agent(&component.id, caller.clone()).await?;
+    let caller_worker = crate::agent::keyed_agent_id(component.environment_id, &caller);
     let replayed_denial = executor
         .invoke_and_await_agent(
             &component,
@@ -2451,14 +3132,14 @@ async fn revoke_does_not_use_authority_revoked_before_its_boundary(
         })
         .store()
         .await?;
-    let caller = agent_id!("ScopeCardAgent", "stale-revoke-authority-caller");
+    let caller = agent_key!("ScopeCardAgent", "stale-revoke-authority-caller");
     let authority_card_id = configure_scope_card_root(&authority, &component, &caller)?;
     let caller_worker = executor.start_agent(&component.id, caller.clone()).await?;
     let target_card = registry_test_card();
     let target_card_id = target_card.card_id();
     authority.add_card(target_card.clone());
     executor
-        .queue_card_install(&caller_worker, target_card)
+        .queue_card_install(&caller_worker.agent_id, target_card)
         .await?;
     let release = executor
         .invoke_and_await_agent(&component, &caller, "create_release_promise", data_value!())
@@ -2487,9 +3168,11 @@ async fn revoke_does_not_use_authority_revoked_before_its_boundary(
     authority.reset_check_cards_count();
     authority.revoke();
     executor
-        .queue_card_revocation(&caller_worker, authority_card_id)
+        .queue_card_revocation(&caller_worker.agent_id, authority_card_id)
         .await?;
-    executor.complete_promise(&release, vec![1]).await?;
+    executor
+        .complete_promise(&executor.context.default_environment_id, &release, vec![1])
+        .await?;
 
     assert!(
         executor
@@ -2561,13 +3244,17 @@ async fn ephemeral_guest_revoke_publishes_its_cascade_before_the_revoke_complete
         })
         .store()
         .await?;
-    let logical_agent = agent_id!("EphemeralScopeCardAgent", "guest-revoke-publication");
+    let logical_agent = agent_key!("EphemeralScopeCardAgent", "guest-revoke-publication");
     let root_card_id = configure_scope_card_root(&authority, &component, &logical_agent)?;
     let key = IdempotencyKey::fresh();
-    let agent = logical_agent
-        .with_ephemeral_invocation_phantom(&key)
-        .map_err(anyhow::Error::msg)?;
-    let worker = AgentId::from_agent_id(component.id, &agent).map_err(anyhow::Error::msg)?;
+    let agent = logical_agent;
+    let worker = crate::agent::ephemeral_agent_id(
+        &executor,
+        component.environment_id,
+        &agent,
+        &key,
+        "revoke_card_by_id",
+    );
 
     let is_pending_root_revocation = |pending: &PendingCardEventRef| {
         matches!(
@@ -2585,7 +3272,7 @@ async fn ephemeral_guest_revoke_publishes_its_cascade_before_the_revoke_complete
         data_value!(SchemaCardId::from(root_card_id.0)),
     );
     let executor = &executor;
-    let worker = &worker;
+    let worker = &worker.agent_id;
     // Owning the gate handles releases both paused calls when the observation ends early.
     let observation = async move {
         // The registry revocation of the root card reaches the agent while its own revoke of the
@@ -2651,18 +3338,20 @@ async fn queued_wallet_revocation_precedes_the_next_accessor_start(
         })
         .store()
         .await?;
-    let caller = agent_id!("ScopeCardAgent", "accessor-revocation-caller");
+    let caller = agent_key!("ScopeCardAgent", "accessor-revocation-caller");
     let root_card_id = configure_scope_card_root(&authority, &component, &caller)?;
     let caller_worker = executor.start_agent(&component.id, caller.clone()).await?;
     let release = executor
         .invoke_and_await_agent(&component, &caller, "create_release_promise", data_value!())
         .await?
         .into_typed::<PromiseId>()?;
-    executor.complete_promise(&release, vec![1]).await?;
+    executor
+        .complete_promise(&executor.context.default_environment_id, &release, vec![1])
+        .await?;
 
     authority.revoke();
     executor
-        .queue_card_revocation(&caller_worker, root_card_id)
+        .queue_card_revocation(&caller_worker.agent_id, root_card_id)
         .await?;
     assert!(
         executor
@@ -2736,22 +3425,24 @@ async fn accessor_boundary_preserves_install_before_revoke_order(
         })
         .store()
         .await?;
-    let caller = agent_id!("ScopeCardAgent", "accessor-install-revoke-order");
+    let caller = agent_key!("ScopeCardAgent", "accessor-install-revoke-order");
     configure_scope_card_root(&authority, &component, &caller)?;
     let caller_worker = executor.start_agent(&component.id, caller.clone()).await?;
     let release = executor
         .invoke_and_await_agent(&component, &caller, "create_release_promise", data_value!())
         .await?
         .into_typed::<PromiseId>()?;
-    executor.complete_promise(&release, vec![1]).await?;
+    executor
+        .complete_promise(&executor.context.default_environment_id, &release, vec![1])
+        .await?;
 
     let root_card = authority.root_card().expect("root card must be configured");
     let root_card_id = root_card.card_id();
     executor
-        .queue_card_install(&caller_worker, root_card)
+        .queue_card_install(&caller_worker.agent_id, root_card)
         .await?;
     executor
-        .queue_card_revocation(&caller_worker, root_card_id)
+        .queue_card_revocation(&caller_worker.agent_id, root_card_id)
         .await?;
 
     assert!(
@@ -2795,7 +3486,7 @@ async fn runtime_card_audit_recovers_after_unrelated_committed_hint(
         })
         .store()
         .await?;
-    let caller = agent_id!("ScopeCardAgent", "audit-recovery-after-hint");
+    let caller = agent_key!("ScopeCardAgent", "audit-recovery-after-hint");
     configure_scope_card_root(&authority, &component, &caller)?;
     let worker = executor.start_agent(&component.id, caller.clone()).await?;
     let release = executor
@@ -2803,7 +3494,7 @@ async fn runtime_card_audit_recovers_after_unrelated_committed_hint(
         .await?
         .into_typed::<PromiseId>()?;
     let key = IdempotencyKey::fresh();
-    let mut gate = executor.gate_next_call_end(&worker, true).await;
+    let mut gate = executor.gate_next_call_end(&worker.agent_id, true).await;
     executor
         .invoke_agent_with_key(
             &component,
@@ -2824,7 +3515,7 @@ async fn runtime_card_audit_recovers_after_unrelated_committed_hint(
         }) {
             break start;
         }
-        let next = executor.gate_next_call_end(&worker, true).await;
+        let next = executor.gate_next_call_end(&worker.agent_id, true).await;
         drop(gate);
         gate = next;
     };
@@ -2858,7 +3549,9 @@ async fn runtime_card_audit_recovers_after_unrelated_committed_hint(
     drop(executor);
 
     let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
-    executor.complete_promise(&release, vec![1]).await?;
+    executor
+        .complete_promise(&executor.context.default_environment_id, &release, vec![1])
+        .await?;
     executor
         .invoke_and_await_agent_with_key(
             &component,
@@ -2928,7 +3621,7 @@ async fn replayed_wallet_authorization_uses_pinned_cards_until_live_transition(
         })
         .store()
         .await?;
-    let caller = agent_id!("ScopeCardAgent", "wallet-replay-caller");
+    let caller = agent_key!("ScopeCardAgent", "wallet-replay-caller");
     configure_scope_card_root(&authority, &component, &caller)?;
     let caller_worker = executor.start_agent(&component.id, caller.clone()).await?;
     let release = executor
@@ -2959,7 +3652,9 @@ async fn replayed_wallet_authorization_uses_pinned_cards_until_live_transition(
     authority.revoke();
     let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
     authority.reset_check_cards_count();
-    executor.complete_promise(&release, vec![1]).await?;
+    executor
+        .complete_promise(&executor.context.default_environment_id, &release, vec![1])
+        .await?;
     let _derived_card_id = executor
         .invoke_and_await_agent_with_key(&component, &caller, &key, "derive_before_promise", params)
         .await?
@@ -3074,7 +3769,7 @@ async fn tool_card_derivations_freeze_aliases_across_reconstruction(
         component.revision,
         Some(state(1, "path")),
     );
-    let caller = agent_id!("ScopeCardAgent", "tool-cards");
+    let caller = agent_key!("ScopeCardAgent", "tool-cards");
     configure_scope_card_root(&authority, &component, &caller)?;
     let worker = executor.start_agent(&component.id, caller.clone()).await?;
     let release = executor
@@ -3114,7 +3809,9 @@ async fn tool_card_derivations_freeze_aliases_across_reconstruction(
         Some(state(2, "output")),
     );
     let executor = start_with_overrides(deps, &context, overrides).await?;
-    executor.complete_promise(&release, vec![1]).await?;
+    executor
+        .complete_promise(&executor.context.default_environment_id, &release, vec![1])
+        .await?;
     let resources = executor
         .invoke_and_await_agent_with_key(
             &component,
@@ -3172,9 +3869,9 @@ async fn repeated_authorization_does_not_revalidate_wallet_or_scope_roots(
         })
         .store()
         .await?;
-    let caller = agent_id!("ScopeCardAgent", "authorization-cost-caller");
+    let caller = agent_key!("ScopeCardAgent", "authorization-cost-caller");
     let target_name = "authorization-cost-target";
-    let target = agent_id!("ScopeCardAgent", target_name);
+    let target = agent_key!("ScopeCardAgent", target_name);
     configure_scope_card_root(&authority, &component, &caller)?;
     executor.start_agent(&component.id, caller.clone()).await?;
     executor.start_agent(&component.id, target).await?;
@@ -3261,7 +3958,7 @@ async fn p3_tcp_default_denial_is_durable_and_does_not_reach_the_backend(
         .without_default_host_permissions("Networking")
         .store()
         .await?;
-    let caller = agent_id!("Networking", "permission-denial");
+    let caller = agent_key!("Networking", "permission-denial");
     configure_scope_card_root(&authority, &component, &caller)?;
     let caller_worker = executor.start_agent(&component.id, caller.clone()).await?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -3314,8 +4011,9 @@ async fn p3_tcp_default_denial_is_durable_and_does_not_reach_the_backend(
             _ => None,
         })
         .expect("denial must have a durable connect End response");
-    let expected_response: HostResponse = HostResponseP3SocketsConnect {
+    let expected_response: HostResponse = HostResponseP3SocketsTcpConnect {
         result: Err(SerializableP3SocketErrorCode::AccessDenied),
+        closed: false,
     }
     .into();
     assert_eq!(
@@ -3383,7 +4081,7 @@ async fn p3_tcp_denial_survives_recovery_before_start_and_before_end(
     });
 
     for retain_start in [false, true] {
-        let caller = agent_id!(
+        let caller = agent_key!(
             "Networking",
             format!("denied-connect-prefix-{retain_start}")
         );
@@ -3508,7 +4206,7 @@ async fn p3_tcp_denial_survives_recovery_before_start_and_before_end(
             })
             .expect("recovery must complete the denied connect");
         assert_eq!(
-            HostResponseP3SocketsConnect::from_value(response.value())?.result,
+            HostResponseP3SocketsTcpConnect::from_value(response.value())?.result,
             Err(SerializableP3SocketErrorCode::AccessDenied),
             "the unfinished invocation must recover with a guest-visible denial"
         );
@@ -3534,7 +4232,7 @@ async fn p2_tcp_connect_denial_is_recorded_and_does_not_reach_the_backend_on_rep
         .without_default_host_permissions("Networking")
         .store()
         .await?;
-    let caller = agent_id!("Networking", "p2-tcp-permission-denial");
+    let caller = agent_key!("Networking", "p2-tcp-permission-denial");
     configure_scope_card_root(&authority, &component, &caller)?;
     let caller_worker = executor.start_agent(&component.id, caller.clone()).await?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -3647,7 +4345,7 @@ async fn p2_udp_denials_survive_reconstruction(
         .without_default_host_permissions("Networking")
         .store()
         .await?;
-    let caller = agent_id!("Networking", "udp-permission-replay");
+    let caller = agent_key!("Networking", "udp-permission-replay");
     configure_scope_card_root(&authority, &component, &caller)?;
     let worker = executor.start_agent(&component.id, caller.clone()).await?;
     let receiver = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
@@ -3747,7 +4445,7 @@ async fn p3_tcp_replay_keeps_an_admitted_result_after_revocation_and_denies_new_
         })
         .store()
         .await?;
-    let caller = agent_id!("Networking", "permission-replay");
+    let caller = agent_key!("Networking", "permission-replay");
     let root_card_id = configure_scope_card_root(&authority, &component, &caller)?;
     let caller_worker = executor.start_agent(&component.id, caller.clone()).await?;
     let invocation_key = IdempotencyKey::fresh();
@@ -3841,9 +4539,9 @@ async fn p3_tcp_expiration_is_enforced_at_the_first_due_live_boundary(
         .without_default_host_permissions("Networking")
         .store()
         .await?;
-    let caller = agent_id!("Networking", "permission-expiration");
+    let caller = agent_key!("Networking", "permission-expiration");
     configure_scope_card_root(&authority, &component, &caller)?;
-    let expiration = Utc::now() + chrono::Duration::seconds(30);
+    let expiration = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(30);
     let caller_worker = executor.start_agent(&component.id, caller.clone()).await?;
     let expiring_card = StoredCard::Polymorphic(PolymorphicCard {
         card_id: CardId::new(),
@@ -3852,13 +4550,13 @@ async fn p3_tcp_expiration_is_enforced_at_the_first_due_live_boundary(
         lower_negative: Vec::new(),
         upper_positive: Vec::new(),
         upper_negative: Vec::new(),
-        created_at: Utc::now(),
+        created_at: jiff::Timestamp::now(),
         expires_at: Some(expiration),
         system_card: false,
     });
     authority.add_card(expiring_card.clone());
     executor
-        .queue_card_install(&caller_worker, expiring_card)
+        .queue_card_install(&caller_worker.agent_id, expiring_card)
         .await?;
 
     let first = executor
@@ -3868,7 +4566,12 @@ async fn p3_tcp_expiration_is_enforced_at_the_first_due_live_boundary(
     assert_eq!(first, Ok("authorized".to_string()));
     assert_eq!(connection_count.load(Ordering::SeqCst), 1);
 
-    tokio::time::sleep((expiration - Utc::now()).to_std().unwrap_or_default()).await;
+    tokio::time::sleep(
+        (expiration - jiff::Timestamp::now())
+            .try_into()
+            .unwrap_or_default(),
+    )
+    .await;
     let denied = executor
         .invoke_and_await_agent(&component, &caller, "tcp_collect_p3", data_value!(port))
         .await?
@@ -3919,7 +4622,7 @@ async fn filesystem_admitted_write_stream_survives_revocation_and_crash_replay(
         })
         .store()
         .await?;
-    let agent_id = agent_id!("FileSystem", "admitted-stream-replay");
+    let agent_id = agent_key!("FileSystem", "admitted-stream-replay");
     configure_scope_card_root(&authority, &component, &agent_id)?;
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
@@ -3953,7 +4656,9 @@ async fn filesystem_admitted_write_stream_survives_revocation_and_crash_replay(
     authority.revoke();
     let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
     authority.reset_check_cards_count();
-    executor.complete_promise(&release, vec![1]).await?;
+    executor
+        .complete_promise(&executor.context.default_environment_id, &release, vec![1])
+        .await?;
     let replayed = executor
         .invoke_and_await_agent_with_key(&component, &agent_id, &key, "write_after_promise", params)
         .await?
@@ -4023,7 +4728,7 @@ async fn cache_vacancy_admission_survives_revocation_and_denies_new_work(
         })
         .store()
         .await?;
-    let agent = agent_id!("KeyValue", "admitted-cache-vacancy");
+    let agent = agent_key!("KeyValue", "admitted-cache-vacancy");
     let root_card_id = configure_scope_card_root(&authority, &component, &agent)?;
     let worker_id = executor.start_agent(&component.id, agent.clone()).await?;
     let release = executor
@@ -4047,9 +4752,11 @@ async fn cache_vacancy_admission_survives_revocation_and_denies_new_work(
         .await?;
     authority.revoke();
     executor
-        .queue_card_revocation(&worker_id, root_card_id)
+        .queue_card_revocation(&worker_id.agent_id, root_card_id)
         .await?;
-    executor.complete_promise(&release, vec![1]).await?;
+    executor
+        .complete_promise(&executor.context.default_environment_id, &release, vec![1])
+        .await?;
 
     let admitted = executor
         .invoke_and_await_agent_with_key(
@@ -4106,7 +4813,7 @@ async fn blob_read_stream_admission_survives_revocation_and_denies_new_work(
         })
         .store()
         .await?;
-    let agent = agent_id!("BlobStore", "admitted-blob-read-stream");
+    let agent = agent_key!("BlobStore", "admitted-blob-read-stream");
     let root_card_id = configure_scope_card_root(&authority, &component, &agent)?;
     let worker_id = executor.start_agent(&component.id, agent.clone()).await?;
     assert_eq!(
@@ -4155,9 +4862,11 @@ async fn blob_read_stream_admission_survives_revocation_and_denies_new_work(
         .await?;
     authority.revoke();
     executor
-        .queue_card_revocation(&worker_id, root_card_id)
+        .queue_card_revocation(&worker_id.agent_id, root_card_id)
         .await?;
-    executor.complete_promise(&release, vec![1]).await?;
+    executor
+        .complete_promise(&executor.context.default_environment_id, &release, vec![1])
+        .await?;
 
     let admitted = executor
         .invoke_and_await_agent_with_key(
@@ -4211,7 +4920,7 @@ async fn filesystem_rename_preflights_both_paths_before_mutating_source(
         })
         .store()
         .await?;
-    let agent_id = agent_id!("FileSystem", "rename-preflight");
+    let agent_id = agent_key!("FileSystem", "rename-preflight");
     configure_scope_card_root(&authority, &component, &agent_id)?;
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
@@ -4301,7 +5010,7 @@ async fn every_protected_p2_and_p3_filesystem_import_enforces_permissions(
         .without_default_host_permissions("FileSystem")
         .store()
         .await?;
-    let agent = agent_id!("FileSystem", "every-protected-filesystem-import");
+    let agent = agent_key!("FileSystem", "every-protected-filesystem-import");
     configure_scope_card_root(&authority, &component, &agent)?;
     executor.start_agent(&component.id, agent.clone()).await?;
 
@@ -4355,7 +5064,7 @@ async fn every_protected_p2_and_p3_filesystem_import_enforces_permissions(
         })
         .store()
         .await?;
-    let list_agent = agent_id!("FileSystem", "open-list-denied");
+    let list_agent = agent_key!("FileSystem", "open-list-denied");
     configure_scope_card_root(&authority, &list_component, &list_agent)?;
     executor
         .start_agent(&list_component.id, list_agent.clone())
@@ -4406,7 +5115,7 @@ async fn denied_filesystem_imports_are_recorded_and_replayed_after_restart(
         })
         .store()
         .await?;
-    let agent = agent_id!("FileSystem", "denials-replay-after-restart");
+    let agent = agent_key!("FileSystem", "denials-replay-after-restart");
     configure_scope_card_root(&authority, &component, &agent)?;
     let worker_id = executor.start_agent(&component.id, agent.clone()).await?;
 
@@ -4554,7 +5263,7 @@ async fn recovery_completes_a_denied_call_without_its_end_as_denied(
         })
         .store()
         .await?;
-    let agent = agent_id!("KeyValue", "denied-call-without-end");
+    let agent = agent_key!("KeyValue", "denied-call-without-end");
     configure_scope_card_root(&authority, &component, &agent)?;
     let worker_id = executor.start_agent(&component.id, agent.clone()).await?;
 
@@ -4675,7 +5384,7 @@ fn is_not_permitted_error<T, E: std::fmt::Debug>(result: Result<T, E>) -> bool {
 
 async fn root_names(
     executor: &TestWorkerExecutor,
-    worker_id: &AgentId,
+    worker_id: &OwnedAgentId,
 ) -> anyhow::Result<BTreeSet<String>> {
     Ok(executor
         .get_file_system_node(worker_id, "/")
@@ -4714,7 +5423,7 @@ async fn p2_read_stream_requires_read_capability(
         })
         .store()
         .await?;
-    let agent = agent_id!("FileSystem", "p2-read-capabilities");
+    let agent = agent_key!("FileSystem", "p2-read-capabilities");
     configure_scope_card_root(&authority, &component, &agent)?;
     executor.start_agent(&component.id, agent.clone()).await?;
     let result = executor
@@ -4767,7 +5476,7 @@ async fn mutable_directory_requires_delete_policy_but_not_write_policy(
             .store()
             .await?;
         for preview in ["probe_p2", "probe_p3"] {
-            let agent = agent_id!("FileSystem", format!("mutable-{allow_delete}-{preview}"));
+            let agent = agent_key!("FileSystem", format!("mutable-{allow_delete}-{preview}"));
             configure_scope_card_root(&authority, &component, &agent)?;
             let worker = executor.start_agent(&component.id, agent.clone()).await?;
             let write = executor
@@ -4848,7 +5557,7 @@ async fn filesystem_permissions_isolate_resource_owners(
         })?
         .store()
         .await?;
-    let agent = agent_id!("FileSystem", "owner-isolation");
+    let agent = agent_key!("FileSystem", "owner-isolation");
     configure_scope_card_root(&authority, &component, &agent)?;
     let worker = executor.start_agent(&component.id, agent.clone()).await?;
 
@@ -4929,7 +5638,7 @@ async fn concurrent_p3_operations_authorize_independently_before_backend_access(
         })
         .store()
         .await?;
-    let agent = agent_id!("Networking", "concurrent-permissions");
+    let agent = agent_key!("Networking", "concurrent-permissions");
     configure_scope_card_root(&authority, &component, &agent)?;
     executor.start_agent(&component.id, agent.clone()).await?;
 
@@ -4979,7 +5688,7 @@ async fn every_protected_network_http_and_websocket_import_enforces_permissions(
         .store()
         .await?;
 
-    let networking = agent_id!("Networking", "every-protected-network-import");
+    let networking = agent_key!("Networking", "every-protected-network-import");
     configure_scope_card_root(&authority, &component, &networking)?;
     executor
         .start_agent(&component.id, networking.clone())
@@ -5049,7 +5758,7 @@ async fn every_protected_network_http_and_websocket_import_enforces_permissions(
         );
     }
 
-    let http = agent_id!("RawWasiHttp", "every-protected-http-import");
+    let http = agent_key!("RawWasiHttp", "every-protected-http-import");
     configure_scope_card_root(&authority, &component, &http)?;
     executor.start_agent(&component.id, http.clone()).await?;
     let p3_http_denied = executor
@@ -5068,7 +5777,7 @@ async fn every_protected_network_http_and_websocket_import_enforces_permissions(
         "P3 HTTP send must return HttpRequestDenied, got {p3_http_denied:?}"
     );
 
-    let websocket = agent_id!("WebsocketTest", "every-protected-websocket-import");
+    let websocket = agent_key!("WebsocketTest", "every-protected-websocket-import");
     configure_scope_card_root(&authority, &component, &websocket)?;
     executor
         .start_agent(&component.id, websocket.clone())
@@ -5106,6 +5815,8 @@ async fn every_protected_storage_config_and_secret_import_enforces_permissions(
     let environment_state_service = Arc::new(TestEnvironmentStateService::default());
     let secret_path = CanonicalAgentSecretPath(vec!["secretPath".to_string()]);
     environment_state_service.set_agent_secret(AgentSecret {
+        owner: golem_common::model::agent_secret::AgentSecretOwner::Environment,
+        destinations: vec![],
         environment_id: context.default_environment_id,
         revision: AgentSecretRevision::INITIAL,
         path: secret_path,
@@ -5151,7 +5862,7 @@ async fn every_protected_storage_config_and_secret_import_enforces_permissions(
         .store()
         .await?;
 
-    let key_value = agent_id!("KeyValue", "every-protected-keyvalue-import");
+    let key_value = agent_key!("KeyValue", "every-protected-keyvalue-import");
     configure_scope_card_root(&authority, &component, &key_value)?;
     executor
         .start_agent(&component.id, key_value.clone())
@@ -5211,7 +5922,7 @@ async fn every_protected_storage_config_and_secret_import_enforces_permissions(
         })
         .store()
         .await?;
-    let partial_kv = agent_id!("KeyValue", "keyvalue-batch-preflight");
+    let partial_kv = agent_key!("KeyValue", "keyvalue-batch-preflight");
     configure_scope_card_root(&authority, &partial_kv_component, &partial_kv)?;
     executor
         .start_agent(&partial_kv_component.id, partial_kv.clone())
@@ -5249,7 +5960,7 @@ async fn every_protected_storage_config_and_secret_import_enforces_permissions(
         "the admitted key must not be written when another batch key is denied"
     );
 
-    let blobstore = agent_id!("BlobStore", "every-protected-blobstore-import");
+    let blobstore = agent_key!("BlobStore", "every-protected-blobstore-import");
     configure_scope_card_root(&authority, &component, &blobstore)?;
     executor
         .start_agent(&component.id, blobstore.clone())
@@ -5294,7 +6005,7 @@ async fn every_protected_storage_config_and_secret_import_enforces_permissions(
         })
         .store()
         .await?;
-    let write_agent = agent_id!("BlobStore", "blob-container-read-list-denied");
+    let write_agent = agent_key!("BlobStore", "blob-container-read-list-denied");
     configure_scope_card_root(&authority, &write_component, &write_agent)?;
     executor
         .start_agent(&write_component.id, write_agent.clone())
@@ -5342,7 +6053,7 @@ async fn every_protected_storage_config_and_secret_import_enforces_permissions(
         })
         .store()
         .await?;
-    let read_agent = agent_id!("BlobStore", "blob-container-write-delete-denied");
+    let read_agent = agent_key!("BlobStore", "blob-container-write-delete-denied");
     configure_scope_card_root(&authority, &read_component, &read_agent)?;
     executor
         .start_agent(&read_component.id, read_agent.clone())
@@ -5379,7 +6090,7 @@ async fn every_protected_storage_config_and_secret_import_enforces_permissions(
         })
         .store()
         .await?;
-    let seeded_blob = agent_id!("BlobStore", "blob-delete-batch-preflight-seed");
+    let seeded_blob = agent_key!("BlobStore", "blob-delete-batch-preflight-seed");
     configure_scope_card_root(&authority, &seeded_blob_component, &seeded_blob)?;
     executor
         .start_agent(&seeded_blob_component.id, seeded_blob.clone())
@@ -5424,7 +6135,7 @@ async fn every_protected_storage_config_and_secret_import_enforces_permissions(
         })
         .store()
         .await?;
-    let partial_blob = agent_id!("BlobStore", "blob-delete-batch-preflight");
+    let partial_blob = agent_key!("BlobStore", "blob-delete-batch-preflight");
     configure_scope_card_root(&authority, &partial_blob_component, &partial_blob)?;
     executor
         .start_agent(&partial_blob_component.id, partial_blob.clone())
@@ -5464,7 +6175,7 @@ async fn every_protected_storage_config_and_secret_import_enforces_permissions(
         );
     }
 
-    let config = agent_id!("WasiConfig", "every-protected-config-import");
+    let config = agent_key!("WasiConfig", "every-protected-config-import");
     configure_scope_card_root(&authority, &component, &config)?;
     executor.start_agent(&component.id, config.clone()).await?;
     let get_denied = executor
@@ -5491,7 +6202,7 @@ async fn every_protected_storage_config_and_secret_import_enforces_permissions(
         })
         .store()
         .await?;
-    let secret = agent_id!("SecretHandleAgent", "every-protected-secret-import");
+    let secret = agent_key!("SecretHandleAgent", "every-protected-secret-import");
     configure_scope_card_root(&authority, &secret_component, &secret)?;
     executor
         .start_agent(&secret_component.id, secret.clone())
@@ -5516,6 +6227,348 @@ async fn every_protected_storage_config_and_secret_import_enforces_permissions(
         .await?
         .into_typed::<Result<String, String>>()?;
     assert!(reveal_denied.is_err(), "secret reveal must be denied");
+    Ok(())
+}
+
+/// Starts an agent whose grant reads only index 3 of its own oplog, for the tests of
+/// `enrich-oplog-entries`.
+async fn start_oplog_enrichment_grant_agent(
+    executor: &TestWorkerExecutor,
+    authority: &ScopeCardAuthority,
+    context: &TestContext,
+    host_api_tests: &PrecompiledComponent,
+    agent_name: &str,
+) -> anyhow::Result<(
+    golem_common::model::component::ComponentDto,
+    golem_common::model::agent::ParsedAgentKey,
+    OwnedAgentId,
+)> {
+    let component = executor
+        .component_dep(&context.default_environment_id, host_api_tests)
+        .name(agent_name)
+        .without_default_host_permissions("GolemHostApi")
+        .try_update_agent_provision_config("GolemHostApi", |config| {
+            for grant in [
+                "agent(?agent) @ * : view : *",
+                "oplog(?agent) @ * : read : start=3:end=3",
+            ] {
+                config
+                    .initial_permissions
+                    .lower_bound
+                    .positive
+                    .push(parse_polymorphic_permission(grant)?);
+            }
+            Ok::<_, golem_common::model::card::CardParseError>(())
+        })?
+        .store()
+        .await?;
+    let agent = agent_key!("GolemHostApi", agent_name);
+    configure_scope_card_root(authority, &component, &agent)?;
+    let worker = executor.start_agent(&component.id, agent.clone()).await?;
+    Ok((component, agent, worker))
+}
+
+#[test]
+#[timeout("2m")]
+async fn guest_oplog_search_stops_at_the_granted_window(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let authority = Arc::new(ScopeCardAuthority::default());
+    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, host_api_tests)
+        .without_default_host_permissions("GolemHostApi")
+        .try_update_agent_provision_config("GolemHostApi", |config| {
+            config
+                .initial_permissions
+                .lower_bound
+                .positive
+                .push(parse_polymorphic_permission(
+                    "oplog(?env/*/*) @ * : read : start=1:end=100",
+                )?);
+            Ok::<_, golem_common::model::card::CardParseError>(())
+        })?
+        .store()
+        .await?;
+    let agent = agent_key!("GolemHostApi", "oplog-search-window");
+    configure_scope_card_root(&authority, &component, &agent)?;
+    let worker = executor.start_agent(&component.id, agent.clone()).await?;
+    let target_agent = agent_key!("GolemHostApi", "oplog-search-target");
+    configure_scope_card_root(&authority, &component, &target_agent)?;
+    let target = executor
+        .start_agent(&component.id, target_agent.clone())
+        .await?;
+
+    let tip = executor.get_oplog_last_index(&target).await?;
+    assert!(tip < 100);
+    for index in (tip + 1)..=101 {
+        let entry = OplogEntry::Log {
+            timestamp: golem_common::model::Timestamp::now_utc(),
+            parent_start_index: None,
+            level: golem_common::model::oplog::LogLevel::Stderr,
+            context: String::new(),
+            message: match index {
+                100 => "windowmarker",
+                101 => "windowmarker nextmarker",
+                _ => "filler",
+            }
+            .to_string(),
+            trace_context: None,
+        };
+        let added = executor
+            .add_and_commit_oplog_entry(&target.agent_id(), entry)
+            .await?;
+        assert_eq!(added.as_u64(), index);
+    }
+
+    // Seeded Log entries mark the target Running. Complete an invocation so restart leaves it
+    // idle; with no kept search, this method returns without reading the target's oplog.
+    let unopened = executor
+        .invoke_and_await_agent(
+            &component,
+            &target_agent,
+            "continue_kept_oplog_search",
+            data_value!(1u64),
+        )
+        .await?
+        .into_typed::<Result<Vec<u64>, String>>()?;
+    assert_eq!(
+        unopened,
+        Err("open_kept_oplog_search must be called first".to_string())
+    );
+    executor
+        .wait_for_status(&target, AgentStatus::Idle, Duration::from_secs(10))
+        .await?;
+
+    // Use fresh read counters so the old executor's asynchronous status flush (which also
+    // reads the oplog to catch up its invocation-result index) cannot count as a search read.
+    executor.shutdown_and_wait_for_invocation_loops().await?;
+    drop(executor);
+    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+
+    let reads = executor.oplog_service_call_count(&target.agent_id(), "service_read_exact");
+    let found = executor
+        .invoke_and_await_agent(
+            &component,
+            &agent,
+            "search_oplog_result",
+            data_value!(target.agent_id(), "windowmarker"),
+        )
+        .await?
+        .into_typed::<Result<Option<Vec<u64>>, String>>()?
+        .map_err(anyhow::Error::msg)?;
+    assert_eq!(found, Some(vec![100]));
+    assert_eq!(
+        executor.oplog_service_call_count(&target.agent_id(), "service_read_exact"),
+        reads + 1
+    );
+
+    // Lose the End after scanning an empty window, so the executor must scan again on repair.
+    let (entered, release) = executor.gate_next_oplog_function_end(
+        &worker.agent_id(),
+        HostFunctionName::GolemApiSearchOplogNext,
+        true,
+    );
+    let invocation = executor.invoke_and_await_agent(
+        &component,
+        &agent,
+        "search_oplog_result",
+        data_value!(target.agent_id(), "nextmarker"),
+    );
+    let lose_end = async {
+        entered.await.expect("the search must reach its End");
+        release.send(()).expect("the End must still be waiting");
+    };
+    let (empty, ()) = tokio::join!(invocation, lose_end);
+    assert_eq!(
+        empty?.into_typed::<Result<Option<Vec<u64>>, String>>()?,
+        Ok(Some(vec![]))
+    );
+    assert_eq!(
+        executor.oplog_service_call_count(&target.agent_id(), "service_read_exact"),
+        reads + 3
+    );
+
+    let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    let searches = oplog
+        .iter()
+        .filter(|entry| matches!(&entry.entry, PublicOplogEntry::Start(start) if start.function_name == "golem::api::search-oplog::get-next"))
+        .map(|entry| entry.oplog_index)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        searches.len(),
+        2,
+        "repair must reuse the second search's Start"
+    );
+    let repaired_ends = oplog.iter().filter(|entry| match &entry.entry {
+        PublicOplogEntry::End(end) => end.start_index == searches[1],
+        _ => false,
+    });
+    assert_eq!(repaired_ends.count(), 1);
+
+    executor.shutdown_and_wait_for_invocation_loops().await?;
+    drop(executor);
+    let executor = start_scope_card_executor(deps, &context, authority).await?;
+    let denied = executor
+        .invoke_and_await_agent(
+            &component,
+            &agent,
+            "continue_kept_oplog_search",
+            data_value!(1u64),
+        )
+        .await?
+        .into_typed::<Result<Vec<u64>, String>>()?;
+    assert_eq!(denied, Err("OplogReadError::PermissionDenied".to_string()));
+    assert_eq!(
+        executor.oplog_service_call_count(&target.agent_id(), "service_read_exact"),
+        0
+    );
+
+    let new_search = executor
+        .invoke_and_await_agent(
+            &component,
+            &agent,
+            "search_oplog_result",
+            data_value!(target.agent_id(), "windowmarker"),
+        )
+        .await?
+        .into_typed::<Result<Option<Vec<u64>>, String>>()?;
+    assert_eq!(new_search, Ok(Some(vec![100])));
+    Ok(())
+}
+
+/// `enrich-oplog-entries` reads the recorded `Start` at the divergence index of a raw failed
+/// update, which the guest supplies, so the oplog grant must cover that index as well as the
+/// index of the entry. A grant for the entry's index alone refuses a forged divergence outside it.
+#[test]
+#[timeout("2m")]
+#[tracing::instrument]
+async fn oplog_enrichment_requires_the_grant_for_the_divergence_index(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let authority = Arc::new(ScopeCardAuthority::default());
+    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let (component, agent, _worker) = start_oplog_enrichment_grant_agent(
+        &executor,
+        &authority,
+        &context,
+        host_api_tests,
+        "oplog-enrichment-divergence-grant",
+    )
+    .await?;
+
+    for (divergence_index, granted) in [(None, true), (Some(3u64), true), (Some(1u64), false)] {
+        let enriched = executor
+            .invoke_and_await_agent(
+                &component,
+                &agent,
+                "enrich_forged_failed_update_result",
+                data_value!(3u64, divergence_index),
+            )
+            .await?
+            .into_typed::<Result<(), String>>()?;
+        assert_eq!(
+            enriched.is_ok(),
+            granted,
+            "divergence index {divergence_index:?}: {enriched:?}"
+        );
+    }
+    Ok(())
+}
+
+/// The repair of an incomplete `enrich-oplog-entries` call reads the entries of the current guest
+/// arguments, which an updated guest can change after the recorded `Start` was authorized. So the
+/// repair checks the grant for its read set again: an allowed `Start` whose `End` was lost repairs
+/// to a denial once the grant is revoked, and repairs to the enriched entries while it holds.
+#[test]
+#[timeout("2m")]
+#[tracing::instrument]
+async fn an_incomplete_oplog_enrichment_checks_the_grant_again_when_repaired(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let authority = Arc::new(ScopeCardAuthority::default());
+    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let (component, agent, worker) = start_oplog_enrichment_grant_agent(
+        &executor,
+        &authority,
+        &context,
+        host_api_tests,
+        "incomplete-oplog-enrichment-grant",
+    )
+    .await?;
+
+    for revoke in [false, true] {
+        // Lose the End of an allowed call, so that the retry repairs it from its Start alone.
+        let (entered, release) = executor.gate_next_oplog_function_end(
+            &worker.agent_id,
+            HostFunctionName::GolemApiEnrichOplogEntries,
+            true,
+        );
+        let invocation = executor.invoke_and_await_agent(
+            &component,
+            &agent,
+            "enrich_forged_failed_update_result",
+            data_value!(3u64, Some(3u64)),
+        );
+        let lose_end = async {
+            entered.await.expect("the enrichment must reach its End");
+            if revoke {
+                authority.revoke();
+            }
+            release.send(()).expect("the End must still be waiting");
+        };
+        let (enriched, ()) = tokio::join!(invocation, lose_end);
+        let enriched = enriched?.into_typed::<Result<(), String>>()?;
+        if revoke {
+            assert!(
+                enriched
+                    .as_ref()
+                    .is_err_and(|error| error.contains("permission denied")),
+                "the repair must check the revoked grant, got {enriched:?}"
+            );
+        } else {
+            assert_eq!(enriched, Ok(()), "the repair of a granted read must enrich");
+        }
+    }
+
+    let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    let starts = oplog
+        .iter()
+        .filter_map(|entry| match &entry.entry {
+            PublicOplogEntry::Start(start)
+                if start.function_name == "golem::api::oplog::enrich-oplog-entries" =>
+            {
+                Some((entry.oplog_index, start.denial.is_some()))
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        starts.iter().map(|(_, denied)| *denied).collect::<Vec<_>>(),
+        vec![false, false],
+        "each call must keep its allowed Start, and its retry must repair it: {starts:?}"
+    );
+    for (start_index, _) in starts {
+        assert!(
+            oplog.iter().any(|entry| matches!(
+                &entry.entry,
+                PublicOplogEntry::End(end) if end.start_index == start_index
+            )),
+            "the repair must complete the Start at {start_index}"
+        );
+    }
     Ok(())
 }
 
@@ -5567,7 +6620,7 @@ async fn every_protected_rdbms_agent_rpc_tool_and_oplog_import_enforces_permissi
         .store()
         .await?;
 
-    let rdbms = agent_id!("RelationalDatabases", "every-protected-rdbms-import");
+    let rdbms = agent_key!("RelationalDatabases", "every-protected-rdbms-import");
     configure_scope_card_root(&authority, &component, &rdbms)?;
     executor.start_agent(&component.id, rdbms.clone()).await?;
     for (method, address) in [
@@ -5607,24 +6660,18 @@ async fn every_protected_rdbms_agent_rpc_tool_and_oplog_import_enforces_permissi
         }
     }
 
-    let caller = agent_id!("GolemHostApi", "every-protected-agent-import");
+    let caller = agent_key!("GolemHostApi", "every-protected-agent-import");
     configure_scope_card_root(&authority, &component, &caller)?;
     executor.start_agent(&component.id, caller.clone()).await?;
-    let target = agent_id!("GolemHostApi", "protected-target");
-    let target_id = golem_common::base_model::AgentId {
-        component_id: component.id,
-        agent_id: target.to_string(),
-    };
-    let caller_id = golem_common::base_model::AgentId {
-        component_id: component.id,
-        agent_id: caller.to_string(),
-    };
+    let target = agent_key!("GolemHostApi", "protected-target");
+    let target_id = crate::agent::keyed_agent_id(component.environment_id, &target).agent_id;
+    let caller_id = crate::agent::keyed_agent_id(component.environment_id, &caller).agent_id;
     let denied_agents = executor
         .invoke_and_await_agent(
             &component,
             &caller,
             "get_agents_next_result",
-            data_value!(component.id),
+            data_value!("GolemHostApi"),
         )
         .await?
         .into_typed::<Result<u64, String>>()?;
@@ -5638,20 +6685,21 @@ async fn every_protected_rdbms_agent_rpc_tool_and_oplog_import_enforces_permissi
         )
         .await?
         .into_typed::<Result<String, String>>()?;
-    assert_eq!(denied_self, Ok(caller.to_string()));
-    let denied_strict = executor
+    assert_eq!(denied_self, Ok(caller_id.to_string()));
+    let denied_lookup = executor
         .invoke_and_await_agent(
             &component,
             &caller,
-            "resolve_agent_id_strict_result",
-            data_value!("every-protected-agent-imports", target.to_string()),
+            "lookup_agent_id_result",
+            data_value!("GolemHostApi", "protected-target"),
         )
         .await?
         .into_typed::<Result<bool, String>>()?;
-    assert_eq!(
-        denied_strict,
-        Ok(false),
-        "legacy strict agent resolution must map denial to none"
+    assert!(
+        denied_lookup
+            .as_ref()
+            .is_err_and(|error| error.contains("Denied")),
+        "agent ID lookup must return a typed denial, got {denied_lookup:?}"
     );
     let denied_metadata = executor
         .invoke_and_await_agent(
@@ -5674,10 +6722,7 @@ async fn every_protected_rdbms_agent_rpc_tool_and_oplog_import_enforces_permissi
     assert!(denied_self_fork.is_err(), "self fork must be denied");
     for (method, params) in [
         ("update_agent_result", data_value!(target_id.clone(), 1u64)),
-        (
-            "fork_agent_result",
-            data_value!(caller_id.clone(), target_id.clone(), 0u64),
-        ),
+        ("fork_agent_result", data_value!(caller_id.clone(), 0u64)),
         ("revert_agent_result", data_value!(target_id.clone(), 0u64)),
     ] {
         let denied = executor
@@ -5687,18 +6732,26 @@ async fn every_protected_rdbms_agent_rpc_tool_and_oplog_import_enforces_permissi
         assert!(denied.is_err(), "agent operation {method} must be denied");
     }
 
-    for method in ["read_oplog_result", "search_oplog_result"] {
-        let params = if method == "read_oplog_result" {
-            data_value!(target_id.clone())
-        } else {
-            data_value!(target_id.clone(), "payload")
-        };
-        let denied = executor
-            .invoke_and_await_agent(&component, &caller, method, params)
-            .await?
-            .into_typed::<Result<(), String>>()?;
-        assert!(denied.is_err(), "oplog operation {method} must be denied");
-    }
+    let denied_read = executor
+        .invoke_and_await_agent(
+            &component,
+            &caller,
+            "read_oplog_result",
+            data_value!(target_id.clone()),
+        )
+        .await?
+        .into_typed::<Result<(), String>>()?;
+    assert!(denied_read.is_err(), "oplog read must be denied");
+    let denied_search = executor
+        .invoke_and_await_agent(
+            &component,
+            &caller,
+            "search_oplog_result",
+            data_value!(target_id, "payload"),
+        )
+        .await?
+        .into_typed::<Result<Option<Vec<u64>>, String>>()?;
+    assert!(denied_search.is_err(), "oplog search must be denied");
     let denied_config = executor
         .invoke_and_await_agent(
             &component,
@@ -5725,11 +6778,8 @@ async fn every_protected_rdbms_agent_rpc_tool_and_oplog_import_enforces_permissi
     assert!(denied_webhook.is_err(), "webhook creation must be denied");
 
     for method in [
-        "outbound_agent_rpc_invoke_result",
-        "outbound_agent_rpc_async_invoke_and_await_result",
+        "outbound_agent_rpc_trigger_result",
         "outbound_agent_rpc_invoke_and_await_result",
-        "outbound_agent_rpc_schedule_result",
-        "outbound_agent_rpc_schedule_cancelable_result",
     ] {
         let denied = executor
             .invoke_and_await_agent(
@@ -5745,6 +6795,19 @@ async fn every_protected_rdbms_agent_rpc_tool_and_oplog_import_enforces_permissi
             "agent RPC {method} must return RpcError::Denied, got {denied:?}"
         );
     }
+    let denied = executor
+        .invoke_and_await_agent(
+            &component,
+            &caller,
+            "outbound_agent_rpc_schedule_result",
+            data_value!("GolemHostApi", "protected-target", "get_self_uri"),
+        )
+        .await?
+        .into_typed::<Result<String, String>>()?;
+    assert!(
+        denied.as_ref().is_err_and(|error| error.contains("Denied")),
+        "agent RPC outbound_agent_rpc_schedule_result must return RpcError::Denied, got {denied:?}"
+    );
 
     let tool_component_id = ComponentId::new();
     let tool_name = "every-protected-tool";
@@ -5885,7 +6948,7 @@ async fn rdbms_migrations_use_table_grants_and_unanalyzed_sql_requires_explicit_
                 })?
                 .store()
                 .await?;
-        let agent = agent_id!("RelationalDatabases", case);
+        let agent = agent_key!("RelationalDatabases", case);
         configure_scope_card_root(&authority, &component, &agent)?;
         executor.start_agent(&component.id, agent.clone()).await?;
         let table = format!(
@@ -6139,7 +7202,7 @@ async fn rdbms_default_schema_ignores_search_path_and_temporary_tables(
         })?
         .store()
         .await?;
-    let agent = agent_id!("RelationalDatabases", "default-schema");
+    let agent = agent_key!("RelationalDatabases", "default-schema");
     configure_scope_card_root(&authority, &component, &agent)?;
     executor
         .start_agent_with(
@@ -6462,7 +7525,7 @@ async fn rdbms_explicit_expression_dispatch_requires_broad_authority(
             })?
             .store()
             .await?;
-        let agent = agent_id!("RelationalDatabases", case);
+        let agent = agent_key!("RelationalDatabases", case);
         configure_scope_card_root(&authority, &component, &agent)?;
         executor.start_agent(&component.id, agent.clone()).await?;
         for operation in ["connection-query", "connection-query-stream"] {
@@ -6627,7 +7690,7 @@ async fn every_protected_rdbms_transaction_import_enforces_permissions(
         })?
         .store()
         .await?;
-    let agent = agent_id!(
+    let agent = agent_key!(
         "RelationalDatabases",
         "every-protected-rdbms-transaction-import"
     );
@@ -6685,7 +7748,8 @@ async fn every_protected_rdbms_transaction_import_enforces_permissions(
         .zip(functions)
         {
             // Lose the denial's End and reconstruct from its immutable Start alone.
-            let (entered, release) = executor.gate_next_oplog_function_end(&worker, function, true);
+            let (entered, release) =
+                executor.gate_next_oplog_function_end(&worker.agent_id, function, true);
             let args = data_value!(operation, address.clone(), statement);
             let invocation = executor.invoke_and_await_agent(&component, &agent, method, args);
             let fail_end = async {
@@ -6757,7 +7821,7 @@ async fn blobstore_authorization_preserves_valid_utf8_container_names(
         .component_dep(&context.default_environment_id, host_api_tests)
         .store()
         .await?;
-    let agent = agent_id!("BlobStore", "utf8-container-name");
+    let agent = agent_key!("BlobStore", "utf8-container-name");
     configure_scope_card_root(&authority, &component, &agent)?;
     executor.start_agent(&component.id, agent.clone()).await?;
 
@@ -6869,7 +7933,7 @@ async fn remaining_host_facing_permission_classes_allow_their_backends(
         .store()
         .await?;
 
-    let environment = agent_id!("Environment", "allowed-environment");
+    let environment = agent_key!("Environment", "allowed-environment");
     configure_scope_card_root(&authority, &component, &environment)?;
     executor
         .start_agent(&component.id, environment.clone())
@@ -6888,7 +7952,7 @@ async fn remaining_host_facing_permission_classes_allow_their_backends(
         assert!(visible.iter().all(|(name, _)| name != "DENIED_ENV"));
     }
 
-    let key_value = agent_id!("KeyValue", "allowed-key-value");
+    let key_value = agent_key!("KeyValue", "allowed-key-value");
     configure_scope_card_root(&authority, &component, &key_value)?;
     executor
         .start_agent(&component.id, key_value.clone())
@@ -6918,7 +7982,7 @@ async fn remaining_host_facing_permission_classes_allow_their_backends(
         Ok(Some(vec![1, 2, 3]))
     );
 
-    let config = agent_id!("WasiConfig", "allowed-config");
+    let config = agent_key!("WasiConfig", "allowed-config");
     configure_scope_card_root(&authority, &component, &config)?;
     executor.start_agent(&component.id, config.clone()).await?;
     assert_eq!(
@@ -6929,7 +7993,7 @@ async fn remaining_host_facing_permission_classes_allow_their_backends(
         Ok(Some("visible".to_string()))
     );
 
-    let host = agent_id!("GolemHostApi", "allowed-oplog-and-tool");
+    let host = agent_key!("GolemHostApi", "allowed-oplog-and-tool");
     configure_scope_card_root(&authority, &component, &host)?;
     executor.start_agent(&component.id, host.clone()).await?;
     assert_eq!(
@@ -7042,7 +8106,7 @@ async fn protected_host_families_return_typed_default_denials(
         .store()
         .await?;
 
-    let key_value = agent_id!("KeyValue", "typed-denial-kv");
+    let key_value = agent_key!("KeyValue", "typed-denial-kv");
     configure_scope_card_root(&authority, &component, &key_value)?;
     executor
         .start_agent(&component.id, key_value.clone())
@@ -7071,7 +8135,7 @@ async fn protected_host_families_return_typed_default_denials(
         "cache KV denial must be a typed error"
     );
 
-    let blobstore = agent_id!("BlobStore", "typed-denial-blob");
+    let blobstore = agent_key!("BlobStore", "typed-denial-blob");
     configure_scope_card_root(&authority, &component, &blobstore)?;
     executor
         .start_agent(&component.id, blobstore.clone())
@@ -7087,7 +8151,7 @@ async fn protected_host_families_return_typed_default_denials(
         .into_typed::<Result<bool, String>>()?;
     assert!(blob_denied.is_err(), "blob denial must be a typed error");
 
-    let config = agent_id!("WasiConfig", "typed-denial-config");
+    let config = agent_key!("WasiConfig", "typed-denial-config");
     configure_scope_card_root(&authority, &component, &config)?;
     executor.start_agent(&component.id, config.clone()).await?;
     let config_denied = executor
@@ -7099,7 +8163,7 @@ async fn protected_host_families_return_typed_default_denials(
         "config denial must be a typed error"
     );
 
-    let environment = agent_id!("Environment", "filtered-environment");
+    let environment = agent_key!("Environment", "filtered-environment");
     configure_scope_card_root(&authority, &component, &environment)?;
     executor
         .start_agent(&component.id, environment.clone())
@@ -7113,7 +8177,7 @@ async fn protected_host_families_return_typed_default_denials(
         assert!(visible.iter().all(|(name, _)| name != "PRIVATE_ENV"));
     }
 
-    let networking = agent_id!("Networking", "typed-denial-network");
+    let networking = agent_key!("Networking", "typed-denial-network");
     configure_scope_card_root(&authority, &component, &networking)?;
     executor
         .start_agent(&component.id, networking.clone())
@@ -7139,7 +8203,7 @@ async fn protected_host_families_return_typed_default_denials(
         .into_typed::<Result<(), String>>()?;
     assert!(udp_denied.is_err(), "UDP denial must be a typed error");
 
-    let http = agent_id!("RawWasiHttp", "typed-denial-http");
+    let http = agent_key!("RawWasiHttp", "typed-denial-http");
     configure_scope_card_root(&authority, &component, &http)?;
     executor.start_agent(&component.id, http.clone()).await?;
     let http_denied = executor
@@ -7153,7 +8217,7 @@ async fn protected_host_families_return_typed_default_denials(
         .into_typed::<Result<u16, String>>()?;
     assert!(http_denied.is_err(), "HTTP denial must be a typed error");
 
-    let websocket = agent_id!("WebsocketTest", "typed-denial-websocket");
+    let websocket = agent_key!("WebsocketTest", "typed-denial-websocket");
     configure_scope_card_root(&authority, &component, &websocket)?;
     executor
         .start_agent(&component.id, websocket.clone())
@@ -7172,7 +8236,7 @@ async fn protected_host_families_return_typed_default_denials(
         "WebSocket denial must be a typed error"
     );
 
-    let rdbms = agent_id!("RelationalDatabases", "typed-denial-rdbms");
+    let rdbms = agent_key!("RelationalDatabases", "typed-denial-rdbms");
     configure_scope_card_root(&authority, &component, &rdbms)?;
     executor.start_agent(&component.id, rdbms.clone()).await?;
     let rdbms_denied = executor
@@ -7221,14 +8285,14 @@ async fn protected_host_families_return_typed_default_denials(
         "Ignite denial must be a typed error"
     );
 
-    let rpc = agent_id!("GolemHostApi", "typed-denial-rpc");
+    let rpc = agent_key!("GolemHostApi", "typed-denial-rpc");
     configure_scope_card_root(&authority, &component, &rpc)?;
     executor.start_agent(&component.id, rpc.clone()).await?;
     let rpc_denied = executor
         .invoke_and_await_agent(
             &component,
             &rpc,
-            "outbound_agent_rpc_invoke_result",
+            "outbound_agent_rpc_trigger_result",
             data_value!("ScopeCardAgent", "never-started", "wallet_card_count"),
         )
         .await?
@@ -7300,16 +8364,24 @@ async fn denied_tool_invocation_does_not_start_the_tool_component(
             &[(tool_name, tool_component_id, true)],
         )),
     );
-    let agent = agent_id!("GolemHostApi", "denied-tool-invocation");
+    let agent = agent_key!("GolemHostApi", "denied-tool-invocation");
     configure_scope_card_root(&authority, &component, &agent)?;
     executor.start_agent(&component.id, agent.clone()).await?;
 
-    assert!(
+    // An owner of a component tool has no agent type, so the executor's active agents are
+    // searched for one that runs the tool component.
+    let tool_owner_count = || async {
         executor
-            .get_running_workers_metadata(&tool_component_id, None)
-            .await?
-            .is_empty()
-    );
+            .active_agents()
+            .snapshot()
+            .await
+            .into_iter()
+            .filter(|(_, worker)| {
+                worker.get_initial_worker_metadata().component_id == tool_component_id
+            })
+            .count()
+    };
+    assert_eq!(tool_owner_count().await, 0);
     let denied = executor
         .invoke_and_await_agent(
             &component,
@@ -7323,11 +8395,9 @@ async fn denied_tool_invocation_does_not_start_the_tool_component(
         denied.as_ref().is_err_and(|error| error.contains("Denied")),
         "unexpected tool invocation result: {denied:?}"
     );
-    assert!(
-        executor
-            .get_running_workers_metadata(&tool_component_id, None)
-            .await?
-            .is_empty(),
+    assert_eq!(
+        tool_owner_count().await,
+        0,
         "denied tool invocation must not activate the tool component"
     );
     assert_eq!(authority.check_cards_count(), 1);
@@ -7349,6 +8419,8 @@ async fn secret_reveal_authorizes_before_secret_revision_lookup(
     let secret_path = CanonicalAgentSecretPath(vec!["secretPath".to_string()]);
     let secret_value = "secret-value-that-must-not-leak";
     environment_state_service.set_agent_secret(AgentSecret {
+        owner: golem_common::model::agent_secret::AgentSecretOwner::Environment,
+        destinations: vec![],
         id: AgentSecretId::new(),
         environment_id: context.default_environment_id,
         path: secret_path,
@@ -7356,23 +8428,19 @@ async fn secret_reveal_authorizes_before_secret_revision_lookup(
         secret_type: SchemaGraph::anonymous(SchemaType::string()),
         secret_value: Some(SchemaValue::String(secret_value.to_string())),
     });
-    let executor = start_with_overrides(
-        deps,
-        &context,
-        TestExecutorOverrides {
-            create_card_service: Some(Arc::new({
-                let authority = authority.clone();
-                move || {
-                    Arc::new(ScopeCardService {
-                        authority: authority.clone(),
-                    })
-                }
-            })),
-            environment_state_service: Some(environment_state_service.clone()),
-            ..Default::default()
-        },
-    )
-    .await?;
+    let make_overrides = || TestExecutorOverrides {
+        create_card_service: Some(Arc::new({
+            let authority = authority.clone();
+            move || {
+                Arc::new(ScopeCardService {
+                    authority: authority.clone(),
+                })
+            }
+        })),
+        environment_state_service: Some(environment_state_service.clone()),
+        ..Default::default()
+    };
+    let executor = start_with_overrides(deps, &context, make_overrides()).await?;
 
     let denied_component = executor
         .component_dep(&context.default_environment_id, agent_sdk_rust)
@@ -7387,7 +8455,7 @@ async fn secret_reveal_authorizes_before_secret_revision_lookup(
         })
         .store()
         .await?;
-    let denied_agent = agent_id!("SecretHandleAgent", "denied-secret-reveal");
+    let denied_agent = agent_key!("SecretHandleAgent", "denied-secret-reveal");
     configure_scope_card_root(&authority, &denied_component, &denied_agent)?;
     executor
         .start_agent(&denied_component.id, denied_agent.clone())
@@ -7429,9 +8497,9 @@ async fn secret_reveal_authorizes_before_secret_revision_lookup(
         })
         .store()
         .await?;
-    let allowed_agent = agent_id!("SecretHandleAgent", "allowed-secret-reveal");
+    let allowed_agent = agent_key!("SecretHandleAgent", "allowed-secret-reveal");
     configure_scope_card_root(&authority, &allowed_component, &allowed_agent)?;
-    executor
+    let allowed_id = executor
         .start_agent(&allowed_component.id, allowed_agent.clone())
         .await?;
     authority.reset_check_cards_count();
@@ -7452,6 +8520,97 @@ async fn secret_reveal_authorizes_before_secret_revision_lookup(
         "stable secret authorization must not refresh card authority"
     );
     assert_eq!(environment_state_service.agent_secret_revision_calls(), 1);
+
+    // An infrastructure outage may reconstruct authority, but must not record a denial.
+    let lookups_before = environment_state_service.environment_owner_calls();
+    environment_state_service.fail_next_environment_owner_lookups(1);
+    let retried = executor
+        .invoke_and_await_agent(
+            &allowed_component,
+            &allowed_agent,
+            "reveal_secret_result",
+            data_value!(),
+        )
+        .await?
+        .into_typed::<Result<String, String>>()?;
+    assert_eq!(retried, Ok(secret_value.to_string()));
+    assert!(environment_state_service.environment_owner_calls() >= lookups_before + 2);
+
+    let reveal_start = executor
+        .get_oplog(&allowed_id, OplogIndex::INITIAL)
+        .await?
+        .into_iter()
+        .rev()
+        .find_map(|entry| match entry.entry {
+            PublicOplogEntry::Start(start)
+                if start.function_name == HostFunctionName::GolemSecretsReveal.to_string() =>
+            {
+                Some(entry.oplog_index)
+            }
+            _ => None,
+        })
+        .ok_or_else(|| anyhow::anyhow!("successful reveal has no durable Start"))?;
+    executor
+        .revert(
+            &allowed_id,
+            RevertWorkerTarget::RevertToOplogIndex(RevertToOplogIndex {
+                last_oplog_index: reveal_start,
+            }),
+        )
+        .await?;
+    drop(executor);
+    environment_state_service.fail_next_environment_owner_lookups(1);
+    let executor = start_with_overrides(deps, &context, make_overrides()).await?;
+    let repaired = executor
+        .invoke_and_await_agent(
+            &allowed_component,
+            &allowed_agent,
+            "secret_id_result",
+            data_value!(),
+        )
+        .await?
+        .into_typed::<Result<String, String>>()?;
+    assert!(
+        repaired.is_ok(),
+        "incomplete reveal must recover: {repaired:?}"
+    );
+    let repaired_end = executor
+        .get_oplog(&allowed_id, reveal_start)
+        .await?
+        .into_iter()
+        .find_map(|entry| match entry.entry {
+            PublicOplogEntry::End(end) if end.start_index == reveal_start => end.response,
+            _ => None,
+        })
+        .ok_or_else(|| anyhow::anyhow!("recovery did not finish the reveal"))?;
+    let repaired_end = golem_common::model::oplog::payload::HostResponseSecretRevealed::from_value(
+        repaired_end.value(),
+    )?;
+    assert!(
+        repaired_end.result.is_ok(),
+        "outage was recorded as a denial"
+    );
+
+    let fetches_before = environment_state_service.agent_secret_revision_calls();
+    environment_state_service.remove_environment_owner(context.default_environment_id);
+    let absent = executor
+        .invoke_and_await_agent(
+            &allowed_component,
+            &allowed_agent,
+            "reveal_secret_result",
+            data_value!(),
+        )
+        .await?
+        .into_typed::<Result<String, String>>()?;
+    assert!(
+        absent
+            .as_ref()
+            .is_err_and(|error| error.contains("Unavailable"))
+    );
+    assert_eq!(
+        environment_state_service.agent_secret_revision_calls(),
+        fetches_before
+    );
     Ok(())
 }
 
@@ -7469,6 +8628,8 @@ async fn capabilities_round_trip_between_agents_and_codec_rejects_reuse(
     let environment_state_service = Arc::new(TestEnvironmentStateService::default());
     let secret_value = "capability-rpc-secret";
     environment_state_service.set_agent_secret(AgentSecret {
+        owner: golem_common::model::agent_secret::AgentSecretOwner::Environment,
+        destinations: vec![],
         id: AgentSecretId::new(),
         environment_id: context.default_environment_id,
         path: CanonicalAgentSecretPath(vec!["secretPath".to_string()]),
@@ -7506,7 +8667,7 @@ async fn capabilities_round_trip_between_agents_and_codec_rejects_reuse(
         .store()
         .await?;
 
-    let sender = agent_id!("CapabilityRpcSender", "capability-round-trip");
+    let sender = agent_key!("CapabilityRpcSender", "capability-round-trip");
     configure_scope_card_root(&authority, &component, &sender)?;
     executor.start_agent(&component.id, sender.clone()).await?;
     let observations = executor
@@ -7551,7 +8712,7 @@ async fn capabilities_round_trip_between_agents_and_codec_rejects_reuse(
         "unexpected refusal of a template card: {mismatched_kind_error}"
     );
 
-    let codec_sender = agent_id!("CapabilityRpcSender", "capability-codec-rejections");
+    let codec_sender = agent_key!("CapabilityRpcSender", "capability-codec-rejections");
     configure_scope_card_root(&authority, &component, &codec_sender)?;
     executor
         .start_agent(&component.id, codec_sender.clone())
@@ -7593,7 +8754,10 @@ async fn snapshot_restores_admitted_secret_handle_without_reauthorization(
     let authority = Arc::new(ScopeCardAuthority::default());
     let environment_state_service = Arc::new(TestEnvironmentStateService::default());
     let secret_value = "snapshot-secret-value";
+    let secret_digest = "c9eed3660ac3700afe55aea22b486bf7e3cad726b90778ce4428f9bb472b8490";
     environment_state_service.set_agent_secret(AgentSecret {
+        owner: golem_common::model::agent_secret::AgentSecretOwner::Environment,
+        destinations: vec![],
         id: AgentSecretId::new(),
         environment_id: context.default_environment_id,
         path: CanonicalAgentSecretPath(vec!["secretPath".to_string()]),
@@ -7630,23 +8794,33 @@ async fn snapshot_restores_admitted_secret_handle_without_reauthorization(
         })
         .store()
         .await?;
-    let agent = agent_id!("SecretHandleAgent", "snapshot-secret-handle");
+    let agent = agent_key!("SecretHandleAgent", "snapshot-secret-handle");
     configure_scope_card_root(&authority, &component, &agent)?;
     let worker_id = executor.start_agent(&component.id, agent.clone()).await?;
     authority.reset_check_cards_count();
 
     let before_restart = executor
-        .invoke_and_await_agent(&component, &agent, "reveal_secret_result", data_value!())
+        .invoke_and_await_agent(&component, &agent, "reveal_secret_digest", data_value!())
         .await?
         .into_typed::<Result<String, String>>()?;
-    assert_eq!(before_restart, Ok(secret_value.to_string()));
+    assert_eq!(before_restart, Ok(secret_digest.to_string()));
+    let owners_before_restart = environment_state_service.environment_owner_calls();
+    assert!(owners_before_restart > 0);
     assert_eq!(
         authority.check_cards_count(),
         0,
         "stable secret authorization must not refresh card authority"
     );
     assert_eq!(environment_state_service.agent_secret_revision_calls(), 1);
+    assert_eq!(
+        environment_state_service.agent_secret_revision_lookups(),
+        vec![(
+            AgentSecretRevisionSelector::Current,
+            AgentSecretReadMode::Live,
+        )],
+    );
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    assert!(!serde_json::to_string(&oplog)?.contains(secret_value));
     let constructor_snapshot = oplog
         .iter()
         .find(|entry| matches!(entry.entry, PublicOplogEntry::Snapshot(_)))
@@ -7657,7 +8831,7 @@ async fn snapshot_restores_admitted_secret_handle_without_reauthorization(
         crate::hot_update::wait_for_snapshot_after(&executor, &worker_id, constructor_snapshot)
             .await?;
     executor
-        .reject_automatic_snapshots(&worker_id, [reveal_snapshot])
+        .reject_automatic_snapshots(&worker_id.agent_id, [reveal_snapshot])
         .await?;
 
     drop(executor);
@@ -7665,12 +8839,17 @@ async fn snapshot_restores_admitted_secret_handle_without_reauthorization(
     let mut events = executor.capture_output(&worker_id).await?;
     authority.reset_check_cards_count();
     let after_restart = executor
-        .invoke_and_await_agent(&component, &agent, "reveal_secret_result", data_value!())
+        .invoke_and_await_agent(&component, &agent, "reveal_secret_digest", data_value!())
         .await?
         .into_typed::<Result<String, String>>()?;
     assert_snapshot_recovery_loaded(&mut events).await;
 
-    assert_eq!(after_restart, Ok(secret_value.to_string()));
+    assert_eq!(after_restart, Ok(secret_digest.to_string()));
+    assert_eq!(
+        environment_state_service.environment_owner_calls(),
+        owners_before_restart + 1,
+        "completed reveal replay must not resolve current environment ownership",
+    );
     assert_eq!(
         authority.check_cards_count(),
         1,
@@ -7681,6 +8860,1451 @@ async fn snapshot_restores_admitted_secret_handle_without_reauthorization(
         3,
         "replay must re-materialize the pinned secret without reauthorizing the reveal"
     );
+    let pinned = AgentSecretRevisionSelector::Fixed(AgentSecretRevision::INITIAL);
+    assert_eq!(
+        environment_state_service.agent_secret_revision_lookups(),
+        vec![
+            (
+                AgentSecretRevisionSelector::Current,
+                AgentSecretReadMode::Live
+            ),
+            (pinned, AgentSecretReadMode::Historical),
+            (
+                AgentSecretRevisionSelector::Current,
+                AgentSecretReadMode::Live
+            ),
+        ],
+        "the persisted success uses Historical; each new reveal uses Live",
+    );
+    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    assert!(!serde_json::to_string(&oplog)?.contains(secret_value));
+    Ok(())
+}
+
+#[test]
+#[timeout("3m")]
+async fn one_secret_handle_selects_each_live_revision_and_replays_recorded_revisions(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] wasm: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let environments = Arc::new(TestEnvironmentStateService::default());
+    let mut secret = AgentSecret {
+        owner: golem_common::model::agent_secret::AgentSecretOwner::Environment,
+        destinations: vec![],
+        id: AgentSecretId::new(),
+        environment_id: context.default_environment_id,
+        path: CanonicalAgentSecretPath(vec!["secretPath".into()]),
+        revision: AgentSecretRevision::INITIAL,
+        secret_type: SchemaGraph::anonymous(SchemaType::string()),
+        secret_value: Some(SchemaValue::String("first-revision".into())),
+    };
+    environments.set_agent_secret(secret.clone());
+    let overrides = TestExecutorOverrides {
+        environment_state_service: Some(environments.clone()),
+        configure: Some(Arc::new(|config| {
+            config.oplog.default_snapshotting = SnapshotPolicy::Disabled;
+        })),
+        ..Default::default()
+    };
+    let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, wasm)
+        .store()
+        .await?;
+    let agent = agent_key!("SecretHandleAgent", "revision-rotation");
+    let worker = executor.start_agent(&component.id, agent.clone()).await?;
+    let metadata = executor
+        .invoke_and_await_agent(&component, &agent, "secret_metadata_result", data_value!())
+        .await?
+        .into_typed::<Result<String, String>>()?;
+    assert!(metadata.unwrap().contains("version: None"));
+    let identity = executor
+        .invoke_and_await_agent(&component, &agent, "secret_id_result", data_value!())
+        .await?
+        .into_typed::<Result<String, String>>()?;
+    let release = executor
+        .invoke_and_await_agent(
+            &component,
+            &agent,
+            "disguise_cancellation_promise",
+            data_value!(),
+        )
+        .await?
+        .into_typed::<PromiseId>()?;
+    let key = IdempotencyKey::fresh();
+    let input = data_value!(release.clone());
+    executor
+        .invoke_agent_with_key(
+            &component,
+            &agent,
+            &key,
+            "reveal_across_rotation",
+            input.clone(),
+        )
+        .await?;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+            if history.iter().any(|entry| match &entry.entry {
+                PublicOplogEntry::End(end) => end
+                    .response
+                    .as_ref()
+                    .and_then(|response| {
+                        golem_common::model::oplog::payload::HostResponseSecretRevealed::from_value(
+                            response.value(),
+                        )
+                        .ok()
+                    })
+                    .is_some_and(|response| response.result.is_ok()),
+                _ => false,
+            }) {
+                break anyhow::Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    executor
+        .wait_for_status(&worker, AgentStatus::Suspended, Duration::from_secs(20))
+        .await?;
+
+    secret.revision = secret.revision.next()?;
+    secret.secret_value = Some(SchemaValue::String("second-revision".into()));
+    environments.set_agent_secret(secret.clone());
+    executor
+        .complete_promise(&worker.environment_id, &release, vec![1])
+        .await?;
+    let result = executor
+        .invoke_and_await_agent_with_key(&component, &agent, &key, "reveal_across_rotation", input)
+        .await?
+        .into_typed::<Vec<Result<String, String>>>()?;
+    assert_eq!(
+        result,
+        vec![Ok("first-revision".into()), Ok("second-revision".into())]
+    );
+
+    secret.revision = secret.revision.next()?;
+    secret.secret_value = Some(SchemaValue::String("third-revision".into()));
+    environments.set_agent_secret(secret);
+    let before_restart = environments.agent_secret_revision_lookups().len();
+    drop(executor);
+    let executor = start_with_overrides(deps, &context, overrides).await?;
+    let fresh = executor
+        .invoke_and_await_agent(&component, &agent, "reveal_secret_result", data_value!())
+        .await?
+        .into_typed::<Result<String, String>>()?;
+    assert_eq!(fresh, Ok("third-revision".into()));
+    let restored_identity = executor
+        .invoke_and_await_agent(&component, &agent, "secret_id_result", data_value!())
+        .await?
+        .into_typed::<Result<String, String>>()?;
+    assert_eq!(
+        identity, restored_identity,
+        "rotation must not change the held secret identity"
+    );
+    let metadata = executor
+        .invoke_and_await_agent(&component, &agent, "secret_metadata_result", data_value!())
+        .await?
+        .into_typed::<Result<String, String>>()?;
+    assert!(metadata.unwrap().contains("version: None"));
+    assert_eq!(
+        &environments.agent_secret_revision_lookups()[before_restart..],
+        &[
+            (
+                AgentSecretRevisionSelector::Fixed(AgentSecretRevision::INITIAL),
+                AgentSecretReadMode::Historical
+            ),
+            (
+                AgentSecretRevisionSelector::Fixed(AgentSecretRevision::INITIAL.next()?),
+                AgentSecretReadMode::Historical
+            ),
+            (
+                AgentSecretRevisionSelector::Current,
+                AgentSecretReadMode::Live
+            ),
+        ],
+        "completed reveals re-materialize their own revisions, not today's current value"
+    );
+    let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    let revisions = history
+        .iter()
+        .filter_map(|entry| match &entry.entry {
+            PublicOplogEntry::End(end) => end
+                .response
+                .as_ref()
+                .and_then(|response| {
+                    golem_common::model::oplog::payload::HostResponseSecretRevealed::from_value(
+                        response.value(),
+                    )
+                    .ok()
+                })
+                .and_then(|response| response.result.ok()),
+            _ => None,
+        })
+        .map(AgentSecretRevision::get)
+        .collect::<Vec<_>>();
+    assert_eq!(revisions, vec![0, 1, 2]);
+    Ok(())
+}
+
+struct SecretDisguiseFixture {
+    context: TestContext,
+    authority: Arc<ScopeCardAuthority>,
+    environments: Arc<TestEnvironmentStateService>,
+    snapshots: SnapshotPolicy,
+    executor: TestWorkerExecutor,
+    component: ComponentDto,
+    agent: ParsedAgentKey,
+    worker: OwnedAgentId,
+}
+
+impl SecretDisguiseFixture {
+    fn overrides(
+        authority: Arc<ScopeCardAuthority>,
+        environments: Arc<TestEnvironmentStateService>,
+        snapshots: SnapshotPolicy,
+    ) -> TestExecutorOverrides {
+        TestExecutorOverrides {
+            configure: Some(Arc::new(move |config| {
+                config.oplog.default_snapshotting = snapshots.clone();
+                config.oplog.max_operations_before_commit = u64::MAX;
+                config.agent_status_flush.enabled = false;
+            })),
+            create_card_service: Some(Arc::new(move || {
+                Arc::new(ScopeCardService {
+                    authority: authority.clone(),
+                })
+            })),
+            environment_state_service: Some(environments),
+            ..Default::default()
+        }
+    }
+
+    async fn new(
+        last_unique_id: &LastUniqueId,
+        deps: &WorkerExecutorTestDependencies,
+        wasm: &PrecompiledComponent,
+        snapshots: SnapshotPolicy,
+    ) -> anyhow::Result<Self> {
+        let context = TestContext::new(last_unique_id);
+        let authority = Arc::new(ScopeCardAuthority::default());
+        let environments = Arc::new(TestEnvironmentStateService::default());
+        environments.set_agent_secret(AgentSecret {
+            owner: golem_common::model::agent_secret::AgentSecretOwner::Environment,
+            destinations: vec![],
+            id: AgentSecretId::new(),
+            environment_id: context.default_environment_id,
+            path: CanonicalAgentSecretPath(vec!["secretPath".into()]),
+            revision: AgentSecretRevision::INITIAL,
+            secret_type: SchemaGraph::anonymous(SchemaType::string()),
+            secret_value: Some(SchemaValue::String("never-disguised-plaintext".into())),
+        });
+        let executor = crate::fork::start_with_local_resume_and(
+            deps,
+            &context,
+            Self::overrides(authority.clone(), environments.clone(), snapshots.clone()),
+        )
+        .await?;
+        let component = executor
+            .component_dep(&context.default_environment_id, wasm)
+            .unique()
+            .without_default_host_permissions("SecretHandleAgent")
+            .update_agent_provision_config("SecretHandleAgent", |config| {
+                config
+                    .initial_permissions
+                    .lower_bound
+                    .positive
+                    .extend([config_permission("*"), secret_permission("hold", "*")]);
+            })
+            .store()
+            .await?;
+        let agent = agent_key!("SecretHandleAgent", "disguise-recovery");
+        configure_scope_card_root(&authority, &component, &agent)?;
+        let worker = executor.start_agent(&component.id, agent.clone()).await?;
+        Ok(Self {
+            context,
+            authority,
+            environments,
+            snapshots,
+            executor,
+            component,
+            agent,
+            worker,
+        })
+    }
+
+    async fn restart(self, deps: &WorkerExecutorTestDependencies) -> anyhow::Result<Self> {
+        let Self {
+            context,
+            authority,
+            environments,
+            snapshots,
+            executor,
+            component,
+            agent,
+            worker,
+        } = self;
+        drop(executor);
+        let executor = crate::fork::start_with_local_resume_and(
+            deps,
+            &context,
+            Self::overrides(authority.clone(), environments.clone(), snapshots.clone()),
+        )
+        .await?;
+        Ok(Self {
+            context,
+            authority,
+            environments,
+            snapshots,
+            executor,
+            component,
+            agent,
+            worker,
+        })
+    }
+
+    async fn disguise(&self, count: u32) -> anyhow::Result<Vec<String>> {
+        self.executor
+            .invoke_and_await_agent(
+                &self.component,
+                &self.agent,
+                "disguise_secret_results",
+                data_value!(count),
+            )
+            .await?
+            .into_typed::<Vec<Result<String, String>>>()?
+            .into_iter()
+            .map(|result| result.map_err(anyhow::Error::msg))
+            .collect()
+    }
+
+    async fn assert_history(&self, mapping_count: usize) -> anyhow::Result<()> {
+        self.executor
+            .wait_for_status(&self.worker, AgentStatus::Idle, Duration::from_secs(20))
+            .await?;
+        let entries = self.executor.stored_oplog(&self.worker.agent_id).await;
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|entry| matches!(entry, OplogEntry::SecretStandInCreated { .. }))
+                .count(),
+            mapping_count
+        );
+        for (position, entry) in entries.iter().enumerate() {
+            if matches!(
+                entry,
+                OplogEntry::Start {
+                    function_name: HostFunctionName::GolemSecretsDisguise,
+                    ..
+                }
+            ) {
+                let index = OplogIndex::from_u64(position as u64 + 1);
+                assert_eq!(entries.iter().filter(|entry| matches!(entry, OplogEntry::End { start_index, .. } if *start_index == index)).count(), 1, "every settled disguise Start has one End");
+            }
+        }
+        assert_eq!(
+            self.environments.agent_secret_revision_calls(),
+            0,
+            "disguise checks hold without fetching secret material"
+        );
+        Ok(())
+    }
+}
+
+#[test]
+#[timeout("3m")]
+async fn secret_disguise_refuses_tool_and_middleware_guests_without_using_owner_authority(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] wasm: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture =
+        SecretDisguiseFixture::new(last_unique_id, deps, wasm, SnapshotPolicy::Disabled).await?;
+    let token = fixture.disguise(1).await?.remove(0);
+    fixture.assert_history(1).await?;
+    let active = fixture
+        .executor
+        .active_agent(&fixture.worker)
+        .await
+        .unwrap();
+    let metadata =
+        owner_component_metadata(&active, fixture.component.id, fixture.component.revision).await?;
+    let executable = ExecutableTarget::new(fixture.component.id, fixture.component.revision);
+    let tool = ToolName::try_from("disguise-probe").unwrap();
+    let middleware = ToolMiddlewareName::try_from("disguise-probe").unwrap();
+    let occurrences = [
+        (
+            AgentEntity::Tool(tool.clone()),
+            activation(
+                executable.clone(),
+                "test:disguise-probe",
+                fixture.agent.agent_type.clone(),
+                tool,
+                fixture.context.account_id,
+                FilesystemCapability::Incapable,
+            ),
+        ),
+        (
+            AgentEntity::ToolMiddleware(middleware.clone()),
+            middleware_activation(executable, middleware),
+        ),
+    ];
+    for (entity, activation) in occurrences {
+        let environments = fixture.environments.clone();
+        let result = run_synchronous_entity_invocation(
+            &active,
+            metadata.clone(),
+            &fixture.worker,
+            &entity,
+            Arc::new(activation),
+            move |instance, store, caller| {
+                Box::pin(async move {
+                    let agent = store.data().parsed_agent_id().unwrap();
+                    initialize_entity(instance, store, &agent, caller.clone()).await?;
+                    let lookups = environments.environment_owner_calls();
+                    let result = invoke_entity_method(
+                        instance,
+                        store,
+                        &agent,
+                        caller,
+                        "disguise_secret_results",
+                        data_value!(1_u32).value().clone(),
+                    )
+                    .await?;
+                    assert_eq!(environments.environment_owner_calls(), lookups);
+                    Ok(result)
+                })
+            },
+        )
+        .await?;
+        let AgentInvocationResult::AgentMethod { output } = result else {
+            panic!("entity guest did not return a method result: {result:?}");
+        };
+        let results = Vec::<Result<String, String>>::from_value(&output)?;
+        assert_eq!(results.len(), 1);
+        assert!(results[0].is_err(), "entity guest must observe refusal");
+    }
+    assert_eq!(fixture.disguise(1).await?, vec![token]);
+    fixture.assert_history(1).await?;
+    let history = fixture
+        .executor
+        .get_oplog(&fixture.worker, OplogIndex::INITIAL)
+        .await?;
+    let refusals = history
+        .iter()
+        .filter_map(|entry| match &entry.entry {
+            PublicOplogEntry::End(end) => end.response.as_ref(),
+            _ => None,
+        })
+        .filter_map(|response| PublicSecretDisguised::from_value(response.value()).ok())
+        .filter_map(|response| response.result.err())
+        .collect::<Vec<_>>();
+    assert_eq!(refusals, vec![SecretEgressError::UnsupportedInvocation; 2]);
+    Ok(())
+}
+
+#[test]
+#[timeout("3m")]
+async fn secret_disguise_creator_cancellation_keeps_the_commit_owned_until_settlement(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] wasm: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    for with_waiter in [false, true] {
+        let fixture =
+            SecretDisguiseFixture::new(last_unique_id, deps, wasm, SnapshotPolicy::Disabled)
+                .await?;
+        let release = fixture
+            .executor
+            .invoke_and_await_agent(
+                &fixture.component,
+                &fixture.agent,
+                "disguise_cancellation_promise",
+                data_value!(),
+            )
+            .await?
+            .into_typed::<PromiseId>()?;
+        let mut events = fixture.executor.capture_output(&fixture.worker).await?;
+        let mut commit = fixture
+            .executor
+            .gate_before_next_oplog_commit(&fixture.worker.agent_id, |entry| {
+                matches!(entry, OplogEntry::SecretStandInCreated { .. })
+            })
+            .await;
+        let mut calling = Box::pin(fixture.executor.invoke_and_await_agent(
+            &fixture.component,
+            &fixture.agent,
+            "disguise_cancel_creator",
+            data_value!(release.clone(), with_waiter),
+        ));
+        tokio::select! {
+            _ = commit.entered() => {}
+            result = &mut calling => panic!("disguise finished before its commit: {result:?}"),
+        }
+        let mut completing = Box::pin(fixture.executor.complete_promise(
+            &fixture.component.environment_id,
+            &release,
+            vec![1],
+        ));
+        let canceled = async {
+            loop {
+                let event = events.recv().await.expect("guest event stream stays open");
+                if let Ok(golem_common::model::AgentEvent::StdOut { bytes, .. }) =
+                    golem_common::model::AgentEvent::try_from(event)
+                    && String::from_utf8_lossy(&bytes).contains("disguise creator canceled")
+                {
+                    break;
+                }
+            }
+        };
+        tokio::pin!(canceled);
+        let mut completion_finished = false;
+        tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::select! {
+                _ = &mut canceled => {}
+                result = &mut completing => {
+                    result?;
+                    completion_finished = true;
+                    (&mut canceled).await;
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        if with_waiter {
+            assert!(
+                futures::poll!(&mut calling).is_pending(),
+                "a follower must not observe an uncommitted token"
+            );
+        }
+        commit.release();
+        if !completion_finished {
+            (&mut completing).await?;
+        }
+        drop(completing);
+        let (canceled, follower) = calling
+            .await?
+            .into_typed::<(bool, Option<Result<String, String>>)>()?;
+        assert!(canceled, "the real guest dropped its initiating future");
+        if with_waiter {
+            assert_eq!(follower, Some(Ok(fixture.disguise(1).await?.remove(0))));
+        } else {
+            assert_eq!(follower, None);
+        }
+        fixture
+            .executor
+            .wait_for_status(&fixture.worker, AgentStatus::Idle, Duration::from_secs(20))
+            .await?;
+        let entries = fixture
+            .executor
+            .stored_oplog(&fixture.worker.agent_id)
+            .await;
+        let mapping_index = entries
+            .iter()
+            .position(|entry| matches!(entry, OplogEntry::SecretStandInCreated { .. }))
+            .unwrap();
+        let settlement_index = entries
+            .iter()
+            .rposition(|entry| matches!(entry, OplogEntry::AgentInvocationSettled { .. }))
+            .unwrap();
+        assert!(
+            mapping_index < settlement_index,
+            "the Store-owned mint is part of the invocation drain"
+        );
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|entry| matches!(entry, OplogEntry::SecretStandInCreated { .. }))
+                .count(),
+            1
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|entry| matches!(entry, OplogEntry::Cancelled { .. }))
+        );
+        let token = fixture.disguise(1).await?.remove(0);
+        let fixture = fixture.restart(deps).await?;
+        assert_eq!(fixture.disguise(1).await?, vec![token]);
+    }
+    Ok(())
+}
+
+#[test]
+#[timeout("3m")]
+async fn secret_disguise_concurrent_commit_precedes_observation_and_survives_restart(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] wasm: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture =
+        SecretDisguiseFixture::new(last_unique_id, deps, wasm, SnapshotPolicy::Disabled).await?;
+    let mut events = fixture.executor.capture_output(&fixture.worker).await?;
+    let mut commit = fixture
+        .executor
+        .gate_before_next_oplog_commit(&fixture.worker.agent_id, |entry| {
+            matches!(entry, OplogEntry::SecretStandInCreated { .. })
+        })
+        .await;
+    let mut disguising = Box::pin(fixture.disguise(3));
+    tokio::select! {
+        _ = commit.entered() => {}
+        result = &mut disguising => panic!("disguise returned before its mapping commit: {result:?}"),
+    }
+    assert!(futures::poll!(&mut disguising).is_pending());
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while let Some(event) = events.recv().await {
+                if let Ok(golem_common::model::AgentEvent::StdOut { bytes, .. }) =
+                    golem_common::model::AgentEvent::try_from(event)
+                    && String::from_utf8_lossy(&bytes).contains("disguise call completed")
+                {
+                    return;
+                }
+            }
+            panic!("guest event stream ended while its commit was blocked");
+        })
+        .await
+        .is_err(),
+        "no individual call may complete before the shared mapping commit"
+    );
+    assert!(
+        !fixture
+            .executor
+            .stored_oplog(&fixture.worker.agent_id)
+            .await
+            .iter()
+            .any(|entry| matches!(entry, OplogEntry::SecretStandInCreated { .. }))
+    );
+    commit.release();
+    let tokens = disguising.await?;
+    assert_eq!(tokens.len(), 3);
+    assert!(
+        tokens.iter().all(|token| token == &tokens[0]),
+        "concurrent authorized calls share one committed token"
+    );
+    fixture.assert_history(1).await?;
+    let owner_lookups = fixture.environments.environment_owner_calls();
+    let fixture = fixture.restart(deps).await?;
+    let saved = fixture
+        .executor
+        .invoke_and_await_agent(
+            &fixture.component,
+            &fixture.agent,
+            "saved_secret_stand_in",
+            data_value!(),
+        )
+        .await?
+        .into_typed::<Option<String>>()?;
+    assert_eq!(saved, Some(tokens[0].clone()));
+    assert_eq!(
+        fixture.environments.environment_owner_calls(),
+        owner_lookups,
+        "completed disguise replay performs no current authority lookup"
+    );
+    assert_eq!(fixture.disguise(1).await?, vec![tokens[0].clone()]);
+    fixture.assert_history(1).await?;
+    fixture
+        .executor
+        .queue_card_revocation(
+            &fixture.worker.agent_id,
+            fixture.authority.root_card_id().expect("fixture root card"),
+        )
+        .await?;
+    let refused = fixture
+        .disguise(1)
+        .await
+        .expect_err("live reuse must check hold again");
+    assert!(refused.to_string().contains("HoldDenied"));
+    fixture.assert_history(1).await?;
+    Ok(())
+}
+
+#[test]
+#[timeout("3m")]
+async fn secret_disguise_snapshot_callbacks_refuse_mints_and_reuse_committed_tokens(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] wasm: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = SecretDisguiseFixture::new(
+        last_unique_id,
+        deps,
+        wasm,
+        SnapshotPolicy::EveryNInvocation { count: 1 },
+    )
+    .await?;
+    let initial = crate::hot_update::wait_for_snapshot_after(
+        &fixture.executor,
+        &fixture.worker,
+        OplogIndex::INITIAL,
+    )
+    .await?;
+    fixture
+        .executor
+        .invoke_and_await_agent(
+            &fixture.component,
+            &fixture.agent,
+            "check_disguise_during_snapshots",
+            data_value!(),
+        )
+        .await?;
+    crate::hot_update::wait_for_snapshot_after(&fixture.executor, &fixture.worker, initial).await?;
+    fixture.assert_history(0).await?;
+    let fixture = fixture.restart(deps).await?;
+    let mut events = fixture.executor.capture_output(&fixture.worker).await?;
+    let saved = fixture
+        .executor
+        .invoke_and_await_agent(
+            &fixture.component,
+            &fixture.agent,
+            "saved_secret_stand_in",
+            data_value!(),
+        )
+        .await?
+        .into_typed::<Option<String>>()?;
+    assert_eq!(saved, None);
+    assert_snapshot_recovery_loaded(&mut events).await;
+    fixture.assert_history(0).await?;
+    let token = fixture.disguise(1).await?.remove(0);
+    let mint_index = fixture
+        .executor
+        .stored_oplog(&fixture.worker.agent_id)
+        .await
+        .iter()
+        .position(|entry| matches!(entry, OplogEntry::SecretStandInCreated { .. }))
+        .map(|position| OplogIndex::from_u64(position as u64 + 1))
+        .unwrap();
+    crate::hot_update::wait_for_snapshot_after(&fixture.executor, &fixture.worker, mint_index)
+        .await?;
+    let fixture = fixture.restart(deps).await?;
+    let mut events = fixture.executor.capture_output(&fixture.worker).await?;
+    let saved = fixture
+        .executor
+        .invoke_and_await_agent(
+            &fixture.component,
+            &fixture.agent,
+            "saved_secret_stand_in",
+            data_value!(),
+        )
+        .await?
+        .into_typed::<Option<String>>()?;
+    assert_eq!(saved, Some(token.clone()));
+    assert_snapshot_recovery_loaded(&mut events).await;
+    assert_eq!(fixture.disguise(1).await?, vec![token]);
+    fixture.assert_history(1).await?;
+    Ok(())
+}
+
+#[test]
+#[timeout("3m")]
+async fn secret_disguise_snapshot_and_retained_suffix_preserve_the_mapping(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] wasm: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    for restore_before_mint in [false, true] {
+        let fixture = SecretDisguiseFixture::new(
+            last_unique_id,
+            deps,
+            wasm,
+            SnapshotPolicy::EveryNInvocation { count: 1 },
+        )
+        .await?;
+        let initial_snapshot = crate::hot_update::wait_for_snapshot_after(
+            &fixture.executor,
+            &fixture.worker,
+            OplogIndex::INITIAL,
+        )
+        .await?;
+        let token = fixture.disguise(1).await?.remove(0);
+        let mint_snapshot = crate::hot_update::wait_for_snapshot_after(
+            &fixture.executor,
+            &fixture.worker,
+            initial_snapshot,
+        )
+        .await?;
+        if restore_before_mint {
+            fixture
+                .executor
+                .reject_automatic_snapshots(&fixture.worker.agent_id, [mint_snapshot])
+                .await?;
+        }
+        let fixture = fixture.restart(deps).await?;
+        let mut events = fixture.executor.capture_output(&fixture.worker).await?;
+        let saved = fixture
+            .executor
+            .invoke_and_await_agent(
+                &fixture.component,
+                &fixture.agent,
+                "saved_secret_stand_in",
+                data_value!(),
+            )
+            .await?
+            .into_typed::<Option<String>>()?;
+        assert_snapshot_recovery_loaded(&mut events).await;
+        assert_eq!(
+            saved,
+            Some(token.clone()),
+            "snapshot memory or its replayed suffix restores the observed token"
+        );
+        assert_eq!(fixture.disguise(1).await?, vec![token]);
+        fixture.assert_history(1).await?;
+    }
+    Ok(())
+}
+
+#[test]
+#[timeout("3m")]
+async fn secret_disguise_repairs_a_lost_end_using_the_committed_mapping(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] wasm: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture =
+        SecretDisguiseFixture::new(last_unique_id, deps, wasm, SnapshotPolicy::Disabled).await?;
+    let (entered, release) = fixture.executor.gate_next_oplog_function_end(
+        &fixture.worker.agent_id,
+        HostFunctionName::GolemSecretsDisguise,
+        true,
+    );
+    let invocation = fixture.disguise(3);
+    let lose_end = async {
+        entered
+            .await
+            .expect("disguise reaches its End after committing the mapping");
+        let mappings = fixture
+            .executor
+            .stored_oplog(&fixture.worker.agent_id)
+            .await
+            .into_iter()
+            .filter_map(|entry| match entry {
+                OplogEntry::SecretStandInCreated { mapping, .. } => Some(mapping),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(mappings.len(), 1);
+        let token = mappings[0].stand_in.clone();
+        release.send(()).expect("the unrecorded End is still gated");
+        token
+    };
+    let (tokens, committed_token) = tokio::join!(invocation, lose_end);
+    assert_eq!(
+        tokens?,
+        vec![committed_token; 3],
+        "repair must not mint a second token after the committed hint"
+    );
+    fixture.assert_history(1).await?;
+    Ok(())
+}
+
+#[test]
+#[timeout("3m")]
+async fn secret_disguise_restart_before_hint_commit_discards_the_pending_token(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] wasm: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture =
+        SecretDisguiseFixture::new(last_unique_id, deps, wasm, SnapshotPolicy::Disabled).await?;
+    let mut gate = fixture
+        .executor
+        .gate_before_next_oplog_commit(&fixture.worker.agent_id, |entry| {
+            matches!(entry, OplogEntry::SecretStandInCreated { .. })
+        })
+        .await;
+    let key = IdempotencyKey::fresh();
+    fixture
+        .executor
+        .invoke_agent_with_key(
+            &fixture.component,
+            &fixture.agent,
+            &key,
+            "disguise_secret_results",
+            data_value!(3u32),
+        )
+        .await?;
+    gate.entered().await;
+    let OplogEntry::SecretStandInCreated { mapping, .. } = gate.entry() else {
+        panic!("expected a pending mapping hint");
+    };
+    assert!(
+        !fixture
+            .executor
+            .stored_oplog(&fixture.worker.agent_id)
+            .await
+            .iter()
+            .any(|entry| matches!(entry, OplogEntry::SecretStandInCreated { .. }))
+    );
+    gate.abort();
+    let stopped = fixture
+        .executor
+        .shutdown_and_wait_for_invocation_loops()
+        .await
+        .expect_err("the injected pre-commit storage failure stops the status actor");
+    assert!(
+        stopped
+            .to_string()
+            .contains("test checkpoint abandoned at executor shutdown"),
+        "unexpected shutdown failure: {stopped:#}"
+    );
+    drop(gate);
+    let fixture = fixture.restart(deps).await?;
+    let results = fixture
+        .executor
+        .invoke_and_await_agent_with_key(
+            &fixture.component,
+            &fixture.agent,
+            &key,
+            "disguise_secret_results",
+            data_value!(3u32),
+        )
+        .await?
+        .into_typed::<Vec<Result<String, String>>>()?;
+    assert_eq!(results.len(), 3);
+    let token = results[0].as_ref().unwrap();
+    assert_ne!(
+        token, &mapping.stand_in,
+        "the uncommitted reservation was discarded with its Store"
+    );
+    assert_eq!(results, vec![Ok(token.clone()); 3]);
+    fixture.assert_history(1).await?;
+    Ok(())
+}
+
+#[test]
+#[timeout("3m")]
+async fn secret_disguise_read_only_refuses_mint_but_reuses_a_committed_mapping(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] wasm: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture =
+        SecretDisguiseFixture::new(last_unique_id, deps, wasm, SnapshotPolicy::Disabled).await?;
+    let read_only = async || {
+        fixture
+            .executor
+            .invoke_and_await_agent(
+                &fixture.component,
+                &fixture.agent,
+                "disguise_secret_read_only",
+                data_value!(),
+            )
+            .await?
+            .into_typed::<Vec<Result<String, String>>>()
+    };
+    let refused = read_only().await?;
+    assert_eq!(refused.len(), 1);
+    assert!(
+        refused[0]
+            .as_ref()
+            .unwrap_err()
+            .contains("StandInUnavailable")
+    );
+    fixture.assert_history(0).await?;
+    let token = fixture.disguise(1).await?.remove(0);
+    assert_eq!(read_only().await?, vec![Ok(token)]);
+    fixture.assert_history(1).await?;
+    Ok(())
+}
+
+#[test]
+#[timeout("3m")]
+async fn secret_disguise_committed_end_replays_before_completion_delivery(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] wasm: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture =
+        SecretDisguiseFixture::new(last_unique_id, deps, wasm, SnapshotPolicy::Disabled).await?;
+    fixture
+        .executor
+        .invoke_and_await_agent(
+            &fixture.component,
+            &fixture.agent,
+            "saved_secret_stand_in",
+            data_value!(),
+        )
+        .await?;
+    let mut gate = fixture
+        .executor
+        .gate_next_call_end(&fixture.worker.agent_id, true)
+        .await;
+    let key = IdempotencyKey::fresh();
+    fixture
+        .executor
+        .invoke_agent_with_key(
+            &fixture.component,
+            &fixture.agent,
+            &key,
+            "disguise_secret_results",
+            data_value!(1u32),
+        )
+        .await?;
+    gate.entered().await;
+    let start = gate.start_index();
+    let entries = fixture
+        .executor
+        .stored_oplog(&fixture.worker.agent_id)
+        .await;
+    assert!(matches!(
+        &entries[start.as_u64() as usize - 1],
+        OplogEntry::Start {
+            function_name: HostFunctionName::GolemSecretsDisguise,
+            ..
+        }
+    ));
+    assert!(entries.iter().any(
+        |entry| matches!(entry, OplogEntry::End { start_index, .. } if *start_index == start)
+    ));
+    assert!(!entries.iter().any(|entry| matches!(entry, OplogEntry::CompletionDelivered { start_index, .. } if *start_index == start)));
+    let token = entries
+        .iter()
+        .find_map(|entry| match entry {
+            OplogEntry::SecretStandInCreated { mapping, .. } => Some(mapping.stand_in.clone()),
+            _ => None,
+        })
+        .expect("the mapping is committed before End");
+    let owner_lookups = fixture.environments.environment_owner_calls();
+    gate.abort();
+    fixture
+        .executor
+        .shutdown_and_wait_for_invocation_loops()
+        .await?;
+    drop(gate);
+    let fixture = fixture.restart(deps).await?;
+    let result = fixture
+        .executor
+        .invoke_and_await_agent_with_key(
+            &fixture.component,
+            &fixture.agent,
+            &key,
+            "disguise_secret_results",
+            data_value!(1u32),
+        )
+        .await?
+        .into_typed::<Vec<Result<String, String>>>()?;
+    assert_eq!(result, vec![Ok(token)]);
+    assert_eq!(
+        fixture.environments.environment_owner_calls(),
+        owner_lookups,
+        "an End without delivery replays its recorded decision"
+    );
+    fixture.assert_history(1).await?;
+    Ok(())
+}
+
+#[test]
+#[timeout("3m")]
+async fn secret_disguise_refused_commit_publishes_no_token_or_success(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] wasm: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture =
+        SecretDisguiseFixture::new(last_unique_id, deps, wasm, SnapshotPolicy::Disabled).await?;
+    let mut commit = fixture
+        .executor
+        .gate_before_next_oplog_commit(&fixture.worker.agent_id, |entry| {
+            matches!(entry, OplogEntry::SecretStandInCreated { .. })
+        })
+        .await;
+    let mut disguising = Box::pin(fixture.disguise(3));
+    tokio::select! {
+        _ = commit.entered() => {}
+        result = &mut disguising => panic!("disguise escaped its uncommitted hint: {result:?}"),
+    }
+    assert!(futures::poll!(&mut disguising).is_pending());
+    golem_worker_executor_test_utils::take_agent_oplog_over_at_epoch(
+        deps,
+        &fixture.context,
+        &fixture.worker,
+        1,
+    )
+    .await?;
+    commit.release();
+    let error = tokio::time::timeout(Duration::from_secs(20), disguising)
+        .await?
+        .expect_err("a refused mapping commit must not return a token");
+    let error = format!("{error:#}");
+    assert!(
+        error.contains("ShardingNotReady") || error.contains("Sharding not ready"),
+        "{error}"
+    );
+    let entries = fixture
+        .executor
+        .stored_oplog(&fixture.worker.agent_id)
+        .await;
+    assert!(
+        !entries
+            .iter()
+            .any(|entry| matches!(entry, OplogEntry::SecretStandInCreated { .. })),
+        "the refused mapping is not recoverable"
+    );
+    assert_eq!(fixture.environments.agent_secret_revision_calls(), 0);
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while fixture.executor.worker_is_cached(&fixture.worker).await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    let assigned = fixture
+        .executor
+        .client
+        .clone()
+        .assign_shards(
+            golem_api_grpc::proto::golem::workerexecutor::v1::AssignShardsRequest {
+                shard_epochs: vec![
+                    golem_api_grpc::proto::golem::shardmanager::ShardEpochEntry {
+                        shard_id: Some(golem_api_grpc::proto::golem::shardmanager::ShardId {
+                            value: 0,
+                        }),
+                        epoch: 1,
+                    },
+                ],
+                number_of_shards: 1,
+                revision: 1,
+                incarnation_id: "5eed0000-0000-4000-8000-000000000001".into(),
+                executor_count: 1,
+            },
+        )
+        .await?
+        .into_inner();
+    assert!(matches!(assigned.result, Some(golem_api_grpc::proto::golem::workerexecutor::v1::assign_shards_response::Result::Success(_))), "{assigned:?}");
+    let recovered = fixture.disguise(3).await?;
+    assert_eq!(recovered, vec![recovered[0].clone(); 3]);
+    fixture.assert_history(1).await?;
+    Ok(())
+}
+
+#[test]
+#[timeout("5m")]
+async fn secret_disguise_fork_keeps_historical_holder_and_mints_a_fork_token(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] wasm: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    for snapshots in [false, true] {
+        let fixture = SecretDisguiseFixture::new(
+            last_unique_id,
+            deps,
+            wasm,
+            if snapshots {
+                SnapshotPolicy::EveryNInvocation { count: 1 }
+            } else {
+                SnapshotPolicy::Disabled
+            },
+        )
+        .await?;
+        let source_token = fixture.disguise(1).await?.remove(0);
+        fixture.assert_history(1).await?;
+        if snapshots {
+            let hint = fixture
+                .executor
+                .stored_oplog(&fixture.worker.agent_id)
+                .await
+                .iter()
+                .position(|entry| matches!(entry, OplogEntry::SecretStandInCreated { .. }))
+                .unwrap();
+            crate::hot_update::wait_for_snapshot_after(
+                &fixture.executor,
+                &fixture.worker,
+                OplogIndex::from_u64(hint as u64 + 1),
+            )
+            .await?;
+        }
+        let cutoff = fixture.executor.oplog_max_index(&fixture.worker).await?;
+        let fork = fixture
+            .executor
+            .fork_worker(&fixture.worker, cutoff)
+            .await?;
+        let mut events = fixture.executor.capture_output(&fork).await?;
+        let historical = crate::agent::invoke_and_await_agent_by_id(
+            &fixture.executor,
+            &fixture.component,
+            &fork,
+            None,
+            "saved_secret_stand_in",
+            data_value!(),
+        )
+        .await?
+        .into_typed::<Option<String>>()?;
+        assert_eq!(
+            historical,
+            Some(source_token.clone()),
+            "copied completed calls deliver the source token without request divergence"
+        );
+        if snapshots {
+            assert_snapshot_recovery_loaded(&mut events).await;
+        }
+        let fresh = crate::agent::invoke_and_await_agent_by_id(
+            &fixture.executor,
+            &fixture.component,
+            &fork,
+            None,
+            "disguise_secret_results",
+            data_value!(1u32),
+        )
+        .await?
+        .into_typed::<Vec<Result<String, String>>>()?;
+        let fresh = fresh
+            .into_iter()
+            .next()
+            .unwrap()
+            .map_err(anyhow::Error::msg)?;
+        assert_ne!(
+            fresh, source_token,
+            "a live fork disguise cannot reuse its source holder's token"
+        );
+        fixture
+            .executor
+            .wait_for_status(&fork, AgentStatus::Idle, Duration::from_secs(20))
+            .await?;
+        let mappings = fixture
+            .executor
+            .stored_oplog(&fork.agent_id)
+            .await
+            .into_iter()
+            .filter_map(|entry| match entry {
+                OplogEntry::SecretStandInCreated { mapping, .. } => Some(mapping),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(mappings.len(), 2);
+        assert_eq!(mappings[0].holder, fixture.worker.agent_id);
+        assert_eq!(mappings[0].stand_in, source_token);
+        assert_eq!(mappings[1].holder, fork.agent_id);
+        assert_eq!(mappings[1].stand_in, fresh);
+        assert_eq!(
+            mappings[0].identity, mappings[1].identity,
+            "forking changes the holder, not the secret owner"
+        );
+        let fixture = fixture.restart(deps).await?;
+        let (checked, completed) = tokio::sync::oneshot::channel();
+        let environments = fixture.environments.clone();
+        fixture.executor.probe_next_instance_preparation(
+        &fork.agent_id,
+        |_| Box::pin(async { Ok(()) }),
+        move |store| Box::pin(async move {
+            use golem_worker_executor::durable_host::{
+                DurableWorkerCtxView, SecretEgressOperation, SecretEgressResolution,
+                SecretEgressSource, resolve_secret,
+            };
+            use golem_common::model::oplog::payload::types::SecretEgressError;
+
+            store.run_concurrent(async move |accessor| {
+                let accessor = accessor.with_getter(|ctx| ctx.durable_ctx_mut());
+                let owners_before = environments.environment_owner_calls();
+                for token in [source_token, format!("golem_secret_{}", "00".repeat(32)), "not-a-token".into()] {
+                    assert_eq!(
+                        resolve_secret(&accessor, SecretEgressSource::StandIn(&token), SecretEgressOperation::<()>::Disguise).await?,
+                        Err(SecretEgressError::StandInUnavailable),
+                        "a reconstructed live fork must refuse inherited, forged and malformed tokens"
+                    );
+                    assert_eq!(
+                        resolve_secret(&accessor, SecretEgressSource::StandIn(&token), SecretEgressOperation::HostClient {
+                            destination: golem_common::model::card::network_target::http_target("https://api.example.com").unwrap().into(),
+                            location: (),
+                        }).await?,
+                        Err(SecretEgressError::StandInUnavailable),
+                    );
+                }
+                assert_eq!(environments.environment_owner_calls(), owners_before,
+                    "token refusal precedes owner lookup for both operations");
+                assert_eq!(
+                    resolve_secret(&accessor, SecretEgressSource::StandIn(&fresh), SecretEgressOperation::<()>::Disguise).await?,
+                    Ok(SecretEgressResolution::Disguise),
+                    "the fork's newly authorized token resolves after another real restart"
+                );
+                assert_eq!(environments.environment_owner_calls(), owners_before + 1);
+                Ok::<_, WorkerExecutorError>(())
+            }).await.map_err(|error| WorkerExecutorError::runtime(format!("fork resolver probe failed: {error}")))??;
+            checked.send(()).unwrap();
+            Ok(())
+        }),
+    );
+        crate::agent::invoke_and_await_agent_by_id(
+            &fixture.executor,
+            &fixture.component,
+            &fork,
+            None,
+            "saved_secret_stand_in",
+            data_value!(),
+        )
+        .await?;
+        tokio::time::timeout(Duration::from_secs(10), completed)
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!("fork reconstruction did not run the armed resolver probe")
+            })??;
+        assert_eq!(fixture.environments.agent_secret_revision_calls(), 0);
+    }
+    Ok(())
+}
+
+#[test]
+#[timeout("3m")]
+async fn secret_disguise_revert_before_mint_forgets_the_old_mapping(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] wasm: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture =
+        SecretDisguiseFixture::new(last_unique_id, deps, wasm, SnapshotPolicy::Disabled).await?;
+    fixture
+        .executor
+        .invoke_and_await_agent(
+            &fixture.component,
+            &fixture.agent,
+            "saved_secret_stand_in",
+            data_value!(),
+        )
+        .await?;
+    fixture.assert_history(0).await?;
+    let before_mint = fixture.executor.oplog_max_index(&fixture.worker).await?;
+    let original = fixture.disguise(1).await?.remove(0);
+    fixture.assert_history(1).await?;
+    fixture
+        .executor
+        .revert(
+            &fixture.worker,
+            RevertWorkerTarget::RevertToOplogIndex(RevertToOplogIndex {
+                last_oplog_index: before_mint,
+            }),
+        )
+        .await?;
+    let fixture = fixture.restart(deps).await?;
+    let replacement = fixture.disguise(1).await?.remove(0);
+    assert_ne!(
+        replacement, original,
+        "a reverted mapping must not seed the reconstructed Store"
+    );
+    assert_eq!(fixture.disguise(1).await?, vec![replacement]);
+    fixture.assert_history(2).await?;
+    Ok(())
+}
+
+#[test]
+#[timeout("3m")]
+async fn secret_disguise_public_history_redacts_tokens_and_retained_hint_repairs_the_call(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] wasm: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture =
+        SecretDisguiseFixture::new(last_unique_id, deps, wasm, SnapshotPolicy::Disabled).await?;
+    let token = fixture.disguise(1).await?.remove(0);
+    fixture.assert_history(1).await?;
+    let fixture = fixture.restart(deps).await?;
+    fixture
+        .executor
+        .invoke_and_await_agent(
+            &fixture.component,
+            &fixture.agent,
+            "saved_secret_stand_in",
+            data_value!(),
+        )
+        .await?;
+    let history = fixture
+        .executor
+        .get_oplog(&fixture.worker, OplogIndex::INITIAL)
+        .await?;
+    let starts = history
+        .iter()
+        .filter_map(|entry| match &entry.entry {
+            PublicOplogEntry::Start(start)
+                if start.function_name == "golem::secrets::disguise::disguise" =>
+            {
+                Some(entry.oplog_index)
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(starts.len(), 1);
+    let direct = history
+        .iter()
+        .filter(|entry| match &entry.entry {
+            PublicOplogEntry::SecretStandInCreated(_) => true,
+            PublicOplogEntry::End(end) => starts.contains(&end.start_index),
+            _ => false,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(direct.len(), 2);
+    let rendered = serde_json::to_string(&direct)?;
+    assert!(!rendered.contains(&token));
+    assert!(rendered.contains("‹secret secretPath›"));
+    assert!(!serde_json::to_string(&history)?.contains("never-disguised-plaintext"));
+    for query in [
+        "secretstandincreated",
+        "secret-stand-in-created",
+        "secret:secretPath",
+    ] {
+        let found = fixture
+            .executor
+            .search_oplog(&fixture.worker, query)
+            .await?;
+        assert!(
+            found
+                .iter()
+                .any(|entry| matches!(entry.entry, PublicOplogEntry::SecretStandInCreated(_)))
+        );
+        assert!(!serde_json::to_string(&found)?.contains(&token));
+    }
+    // The fixture deliberately returns the token as ordinary guest data. Only the dedicated
+    // hint and host result are redacted; general string scanning belongs to the transport.
+    let token_matches = fixture
+        .executor
+        .search_oplog(&fixture.worker, &token)
+        .await?;
+    assert!(token_matches.iter().all(|found| {
+        !direct
+            .iter()
+            .any(|entry| entry.oplog_index == found.oplog_index)
+    }));
+    let hint = history
+        .iter()
+        .find(|entry| matches!(entry.entry, PublicOplogEntry::SecretStandInCreated(_)))
+        .unwrap()
+        .oplog_index;
+    fixture
+        .executor
+        .revert(
+            &fixture.worker,
+            RevertWorkerTarget::RevertToOplogIndex(RevertToOplogIndex {
+                last_oplog_index: hint,
+            }),
+        )
+        .await?;
+    let fixture = fixture.restart(deps).await?;
+    assert_eq!(fixture.disguise(1).await?, vec![token]);
+    let mappings = fixture
+        .executor
+        .stored_oplog(&fixture.worker.agent_id)
+        .await
+        .into_iter()
+        .filter(|entry| matches!(entry, OplogEntry::SecretStandInCreated { .. }))
+        .count();
+    assert_eq!(
+        mappings, 1,
+        "the retained hint repairs the incomplete call without reminting"
+    );
+    assert_eq!(fixture.environments.agent_secret_revision_calls(), 0);
     Ok(())
 }
 
@@ -7714,9 +10338,9 @@ async fn golem_host_agent_operations_are_typed_default_deny_and_allow_when_grant
         })
         .store()
         .await?;
-    let denied_agent = agent_id!("GolemHostApi", "host-operation-denied");
+    let denied_agent = agent_key!("GolemHostApi", "host-operation-denied");
     configure_scope_card_root(&authority, &denied_component, &denied_agent)?;
-    executor
+    let denied_agent_id = executor
         .start_agent(&denied_component.id, denied_agent.clone())
         .await?;
 
@@ -7725,7 +10349,7 @@ async fn golem_host_agent_operations_are_typed_default_deny_and_allow_when_grant
             &denied_component,
             &denied_agent,
             "get_agents_next_result",
-            data_value!(denied_component.id),
+            data_value!("GolemHostApi"),
         )
         .await?
         .into_typed::<Result<u64, String>>()?;
@@ -7742,23 +10366,28 @@ async fn golem_host_agent_operations_are_typed_default_deny_and_allow_when_grant
         )
         .await?
         .into_typed::<Result<String, String>>()?;
-    assert_eq!(denied_self_metadata, Ok(denied_agent.to_string()));
-    let denied_strict = executor
+    assert_eq!(
+        denied_self_metadata,
+        Ok(denied_agent_id.agent_id.to_string())
+    );
+    let denied_lookup = executor
         .invoke_and_await_agent(
             &denied_component,
             &denied_agent,
-            "resolve_agent_id_strict_result",
-            data_value!("gated-host-api-denied", "GolemHostApi(\"other\")"),
+            "lookup_agent_id_result",
+            data_value!("GolemHostApi", "other"),
         )
         .await?
         .into_typed::<Result<bool, String>>()?;
-    assert_eq!(
-        denied_strict,
-        Ok(false),
-        "legacy strict resolution must map denial to none"
+    assert!(
+        denied_lookup
+            .as_ref()
+            .is_err_and(|error| error.contains("Denied")),
+        "agent ID lookup must return a typed denial, got {denied_lookup:?}"
     );
+    let agent_type = AgentTypeName("GolemHostApi".to_string());
     let workers_before_denied_fork = executor
-        .get_running_workers_metadata(&denied_component.id, None)
+        .get_running_workers_metadata(&denied_component.environment_id, &agent_type, None)
         .await?
         .len();
     let denied_fork = executor
@@ -7773,7 +10402,7 @@ async fn golem_host_agent_operations_are_typed_default_deny_and_allow_when_grant
     assert!(denied_fork.is_err(), "fork must return a typed denial");
     assert_eq!(
         executor
-            .get_running_workers_metadata(&denied_component.id, None)
+            .get_running_workers_metadata(&denied_component.environment_id, &agent_type, None)
             .await?
             .len(),
         workers_before_denied_fork,
@@ -7800,9 +10429,9 @@ async fn golem_host_agent_operations_are_typed_default_deny_and_allow_when_grant
         })?
         .store()
         .await?;
-    let allowed_agent = agent_id!("GolemHostApi", "host-operation-allowed");
+    let allowed_agent = agent_key!("GolemHostApi", "host-operation-allowed");
     configure_scope_card_root(&authority, &allowed_component, &allowed_agent)?;
-    executor
+    let allowed_agent_id = executor
         .start_agent(&allowed_component.id, allowed_agent.clone())
         .await?;
 
@@ -7812,7 +10441,7 @@ async fn golem_host_agent_operations_are_typed_default_deny_and_allow_when_grant
                 &allowed_component,
                 &allowed_agent,
                 "get_agents_next_result",
-                data_value!(allowed_component.id),
+                data_value!("GolemHostApi"),
             )
             .await?
             .into_typed::<Result<u64, String>>()?
@@ -7828,19 +10457,19 @@ async fn golem_host_agent_operations_are_typed_default_deny_and_allow_when_grant
             )
             .await?
             .into_typed::<Result<String, String>>()?,
-        Ok(allowed_agent.to_string())
+        Ok(allowed_agent_id.agent_id.to_string())
     );
     assert_eq!(
         executor
             .invoke_and_await_agent(
                 &allowed_component,
                 &allowed_agent,
-                "resolve_agent_id_strict_result",
-                data_value!("gated-host-api-allowed", allowed_agent.to_string()),
+                "lookup_agent_id_result",
+                data_value!("GolemHostApi", "host-operation-allowed"),
             )
             .await?
             .into_typed::<Result<bool, String>>()?,
-        Ok(false)
+        Ok(true)
     );
     let allowed_fork = executor
         .invoke_and_await_agent(
@@ -7874,7 +10503,7 @@ async fn assert_environment_observes_revocation_at_the_next_host_boundary(
         .without_default_host_permissions("Environment")
         .store()
         .await?;
-    let agent = agent_id!(
+    let agent = agent_key!(
         "Environment",
         if p3 {
             "p3-revocation-boundary"
@@ -7905,9 +10534,11 @@ async fn assert_environment_observes_revocation_at_the_next_host_boundary(
         .await?;
     authority.revoke();
     executor
-        .queue_card_revocation(&worker, root_card_id)
+        .queue_card_revocation(&worker.agent_id, root_card_id)
         .await?;
-    executor.complete_promise(&release, vec![1]).await?;
+    executor
+        .complete_promise(&executor.context.default_environment_id, &release, vec![1])
+        .await?;
 
     let environment = executor
         .invoke_and_await_agent_with_key(
@@ -7922,9 +10553,8 @@ async fn assert_environment_observes_revocation_at_the_next_host_boundary(
         .map_err(anyhow::Error::msg)?;
     for metadata_name in [
         "GOLEM_AGENT_ID",
+        "GOLEM_AGENT_KEY",
         "GOLEM_AGENT_TYPE",
-        "GOLEM_WORKER_NAME",
-        "GOLEM_COMPONENT_ID",
         "GOLEM_COMPONENT_REVISION",
     ] {
         assert!(
@@ -7974,7 +10604,7 @@ async fn assert_environment_replay_uses_the_recorded_filtered_result(
         .without_default_host_permissions("Environment")
         .store()
         .await?;
-    let agent = agent_id!(
+    let agent = agent_key!(
         "Environment",
         if p3 {
             "p3-environment-replay"
@@ -8008,7 +10638,9 @@ async fn assert_environment_replay_uses_the_recorded_filtered_result(
     drop(executor);
 
     let executor = start_scope_card_executor(deps, &context, authority).await?;
-    executor.complete_promise(&release, vec![1]).await?;
+    executor
+        .complete_promise(&executor.context.default_environment_id, &release, vec![1])
+        .await?;
     let environment = executor
         .invoke_and_await_agent_with_key(
             &component,
@@ -8022,9 +10654,8 @@ async fn assert_environment_replay_uses_the_recorded_filtered_result(
         .map_err(anyhow::Error::msg)?;
     for metadata_name in [
         "GOLEM_AGENT_ID",
+        "GOLEM_AGENT_KEY",
         "GOLEM_AGENT_TYPE",
-        "GOLEM_WORKER_NAME",
-        "GOLEM_COMPONENT_ID",
         "GOLEM_COMPONENT_REVISION",
     ] {
         assert!(
@@ -8035,7 +10666,7 @@ async fn assert_environment_replay_uses_the_recorded_filtered_result(
     assert!(
         environment
             .iter()
-            .any(|(name, value)| { name == "GOLEM_AGENT_ID" && value == &agent.to_string() }),
+            .any(|(name, value)| name == "GOLEM_AGENT_ID" && value == &worker.agent_id.to_string()),
         "replay must return the expected GOLEM_AGENT_ID value"
     );
     Ok(())
@@ -8066,7 +10697,10 @@ async fn p2_and_p3_environment_replay_uses_the_recorded_filtered_result(
     .await
 }
 
+mod dns_records;
 mod moonbit;
+mod socket_policy;
+mod unreadable_card_replay;
 
 const CARD_LIVENESS_FUNCTION: &str = "golem::permissions::types::card-liveness";
 
@@ -8078,8 +10712,8 @@ async fn start_card_handle_agent(
     agent_name: &str,
 ) -> anyhow::Result<(
     golem_common::model::component::ComponentDto,
-    golem_common::model::agent::ParsedAgentId,
-    AgentId,
+    golem_common::model::agent::ParsedAgentKey,
+    OwnedAgentId,
 )> {
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
@@ -8091,7 +10725,7 @@ async fn start_card_handle_agent(
         })
         .store()
         .await?;
-    let agent = agent_id!("ScopeCardAgent", agent_name);
+    let agent = agent_key!("ScopeCardAgent", agent_name);
     configure_scope_card_root(authority, &component, &agent)?;
     let worker = executor.start_agent(&component.id, agent.clone()).await?;
     Ok((component, agent, worker))
@@ -8100,7 +10734,7 @@ async fn start_card_handle_agent(
 async fn use_kept_child(
     executor: &TestWorkerExecutor,
     component: &golem_common::model::component::ComponentDto,
-    agent: &golem_common::model::agent::ParsedAgentId,
+    agent: &golem_common::model::agent::ParsedAgentKey,
 ) -> anyhow::Result<Vec<String>> {
     executor
         .invoke_and_await_agent(component, agent, "use_kept_child", data_value!())
@@ -8177,13 +10811,16 @@ async fn cached_child_handle_reports_its_self_revoked_card_before_and_after_repl
         "the recreated handle must keep reporting its revoked card after replay"
     );
 
-    let target = agent_id!("ScopeCardAgent", "self-revoked-handle-target");
+    let target = crate::agent::keyed_agent_id(
+        component.environment_id,
+        &agent_key!("ScopeCardAgent", "self-revoked-handle-target"),
+    );
     let install = executor
         .invoke_and_await_agent(
             &component,
             &holder,
             "install_kept_child",
-            data_value!(component.id, target.to_string()),
+            data_value!(target.agent_id),
         )
         .await?
         .into_typed::<String>()?;
@@ -8229,7 +10866,7 @@ async fn received_card_replays_its_recorded_liveness_after_an_external_revocatio
     )
     .await?;
     let receiver_name = "received-card-receiver";
-    let receiver = agent_id!("ScopeCardAgent", receiver_name);
+    let receiver = agent_key!("ScopeCardAgent", receiver_name);
     let receiver_worker = executor
         .start_agent(&component.id, receiver.clone())
         .await?;
@@ -8438,7 +11075,8 @@ async fn derive_from_a_card_that_expires_before_its_creation_records_card_expire
     );
     let expire_during_creation = async {
         create_gate.entered().await?;
-        let remaining = (child_expires_at - Utc::now()).to_std().unwrap_or_default();
+        let remaining =
+            Duration::try_from(child_expires_at - jiff::Timestamp::now()).unwrap_or_default();
         tokio::time::sleep(remaining + Duration::from_millis(500)).await;
         create_gate.release();
         Ok::<_, anyhow::Error>(())
@@ -8469,8 +11107,6 @@ async fn a_refused_repair_that_fails_after_revoking_its_card_settles_with_card_r
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use golem_common::model::OwnedAgentId;
-
     let context = TestContext::new(last_unique_id);
     let authority = Arc::new(ScopeCardAuthority::default());
     let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
@@ -8490,7 +11126,9 @@ async fn a_refused_repair_that_fails_after_revoking_its_card_settles_with_card_r
     let parent = unparented_card("inspect");
     let parent_id = parent.card_id();
     authority.add_card(parent.clone());
-    executor.queue_card_install(&holder_worker, parent).await?;
+    executor
+        .queue_card_install(&holder_worker.agent_id, parent)
+        .await?;
     assert!(
         executor
             .invoke_and_await_agent(
@@ -8503,10 +11141,7 @@ async fn a_refused_repair_that_fails_after_revoking_its_card_settles_with_card_r
             .into_typed::<bool>()?
     );
     let owner = executor
-        .active_agent(&OwnedAgentId::new(
-            context.default_environment_id,
-            &holder_worker,
-        ))
+        .active_agent(&holder_worker)
         .await
         .ok_or_else(|| anyhow::anyhow!("the holder is not active"))?;
     let created_before = authority.create_card_count.load(Ordering::SeqCst);
@@ -8539,7 +11174,7 @@ async fn a_refused_repair_that_fails_after_revoking_its_card_settles_with_card_r
         let derive_authority = unparented_card("derive");
         authority.add_card(derive_authority.clone());
         executor
-            .queue_card_install(&holder_worker, derive_authority)
+            .queue_card_install(&holder_worker.agent_id, derive_authority)
             .await?;
         revoke_gate.release();
         Ok::<_, anyhow::Error>(())
@@ -8596,7 +11231,7 @@ fn unparented_card(verb: &str) -> StoredCard {
         lower_negative: Vec::new(),
         upper_positive: Vec::new(),
         upper_negative: Vec::new(),
-        created_at: Utc::now(),
+        created_at: jiff::Timestamp::now(),
         expires_at: None,
         system_card: false,
         managed_by: None,
@@ -8678,8 +11313,8 @@ async fn derived_templates_bind_to_the_install_target_and_survive_reconstruction
         })
         .store()
         .await?;
-    let caller = agent_id!("ScopeCardAgent", "template-deriver");
-    let target = agent_id!("ScopeCardAgent", "template-recipient");
+    let caller = agent_key!("ScopeCardAgent", "template-deriver");
+    let target = agent_key!("ScopeCardAgent", "template-recipient");
     configure_scope_card_root(&authority, &component, &caller)?;
     let caller_worker = executor.start_agent(&component.id, caller.clone()).await?;
     let target_worker = executor.start_agent(&component.id, target.clone()).await?;
@@ -8692,7 +11327,7 @@ async fn derived_templates_bind_to_the_install_target_and_survive_reconstruction
                 &caller,
                 &key,
                 "derive_and_install_template",
-                data_value!(component.id, target.to_string(), source.to_string()),
+                data_value!(target_worker.agent_id, source.to_string()),
             )
             .await?
             .into_typed::<(SchemaCardId, SchemaCardId, Vec<(String, bool)>)>()?;
@@ -8718,11 +11353,11 @@ async fn derived_templates_bind_to_the_install_target_and_survive_reconstruction
             .expect("installation creates a concrete child of the derived template");
         assert_eq!(parents, &vec![template_id.clone()]);
         assert!(
-            owner.ends_with(&target.to_string()),
+            owner.ends_with(&format!("/{}", target_worker.agent_id)),
             "slot did not bind to B: {owner}"
         );
         assert!(
-            !owner.ends_with(&caller.to_string()),
+            !owner.ends_with(&format!("/{}", caller_worker.agent_id)),
             "slot bound to caller A"
         );
     }
@@ -8752,7 +11387,7 @@ async fn derived_templates_bind_to_the_install_target_and_survive_reconstruction
                 &caller,
                 &key,
                 "derive_and_install_template",
-                data_value!(component.id, target.to_string(), source),
+                data_value!(target_worker.agent_id, source),
             )
             .await?
             .into_typed::<(SchemaCardId, SchemaCardId, Vec<(String, bool)>)>()?;
@@ -8825,17 +11460,17 @@ async fn template_transfer_repaired_after_its_derived_child_reuses_the_child(
         })
         .store()
         .await?;
-    let caller = agent_id!("ScopeCardAgent", "repaired-template-deriver");
-    let target = agent_id!("ScopeCardAgent", "repaired-template-recipient");
+    let caller = agent_key!("ScopeCardAgent", "repaired-template-deriver");
+    let target = agent_key!("ScopeCardAgent", "repaired-template-recipient");
     configure_scope_card_root(&authority, &component, &caller)?;
     let caller_worker = executor.start_agent(&component.id, caller.clone()).await?;
-    executor.start_agent(&component.id, target.clone()).await?;
+    let target_worker = executor.start_agent(&component.id, target.clone()).await?;
 
     // The transfer commits the CardDerived of its installed child, and the crash comes before
     // its queued retry payload is appended.
     let key = IdempotencyKey::fresh();
     let mut gate = executor
-        .gate_next_source_transfer_queued_append(&caller_worker)
+        .gate_next_source_transfer_queued_append(&caller_worker.agent_id)
         .await;
     executor
         .invoke_agent_with_key(
@@ -8843,7 +11478,7 @@ async fn template_transfer_repaired_after_its_derived_child_reuses_the_child(
             &caller,
             &key,
             "derive_and_install_template",
-            data_value!(component.id, target.to_string(), "template".to_string()),
+            data_value!(target_worker.agent_id, "template".to_string()),
         )
         .await?;
     tokio::time::timeout(Duration::from_secs(30), gate.entered()).await?;
@@ -8861,7 +11496,7 @@ async fn template_transfer_repaired_after_its_derived_child_reuses_the_child(
             &caller,
             &key,
             "derive_and_install_template",
-            data_value!(component.id, target.to_string(), "template".to_string()),
+            data_value!(target_worker.agent_id, "template".to_string()),
         )
         .await?
         .into_typed::<(SchemaCardId, SchemaCardId, Vec<(String, bool)>)>()?;
@@ -8905,5 +11540,94 @@ async fn template_transfer_repaired_after_its_derived_child_reuses_the_child(
         .await?
         .into_typed::<Vec<(SchemaCardId, Vec<SchemaCardId>, String)>>()?;
     assert_eq!(installed.len(), 1);
+    Ok(())
+}
+
+/// A type-wide owner grant matches the agent's type from its `Create` entry, never from its ID or
+/// its key: it covers an agent of the type created without a key and a fork of it, and a grant
+/// for another type covers neither.
+#[test]
+#[timeout("2m")]
+#[tracing::instrument]
+async fn a_type_wide_grant_covers_an_unkeyed_agent_and_its_fork_and_no_other_type(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let authority = Arc::new(ScopeCardAuthority::default());
+    let card_authority = authority.clone();
+    let executor = crate::fork::start_with_local_resume_and(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            create_card_service: Some(Arc::new(move || {
+                Arc::new(ScopeCardService {
+                    authority: card_authority.clone(),
+                })
+            })),
+            ..TestExecutorOverrides::agent_sockets_enabled()
+        },
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, host_api_tests)
+        .without_default_host_permissions("FileSystem")
+        .try_update_agent_provision_config("FileSystem", |config| {
+            for grant in [
+                "filesystem(?component/FileSystem(*)) @ * : write : /typed.txt",
+                "filesystem(?component/GolemHostApi(*)) @ * : write : /other-type.txt",
+            ] {
+                config
+                    .initial_permissions
+                    .lower_bound
+                    .positive
+                    .push(parse_polymorphic_permission(grant)?);
+            }
+            Ok::<_, golem_common::model::card::CardParseError>(())
+        })?
+        .store()
+        .await?;
+    let constructor = agent_key!("FileSystem", "type-wide");
+    configure_scope_card_root(&authority, &component, &constructor)?;
+    let unkeyed = crate::agent::create_unkeyed_agent(&executor, &component, &constructor).await?;
+    let write = async |agent: &OwnedAgentId, path: &str| -> anyhow::Result<Result<(), String>> {
+        crate::agent::invoke_and_await_agent_by_id(
+            &executor,
+            &component,
+            agent,
+            None,
+            "write_file",
+            data_value!(path, "written"),
+        )
+        .await?
+        .into_typed::<Result<(), String>>()
+    };
+
+    assert_eq!(write(&unkeyed, "/typed.txt").await?, Ok(()));
+    let cutoff = executor.oplog_max_index(&unkeyed).await?;
+    let fork = executor.fork_worker(&unkeyed, cutoff).await?;
+    assert_eq!(
+        executor.get_worker_metadata(&fork).await?.canonical_key,
+        None
+    );
+    for agent in [&unkeyed, &fork] {
+        assert_eq!(write(agent, "/typed.txt").await?, Ok(()), "{agent}");
+        let denied = write(agent, "/other-type.txt").await?;
+        assert!(
+            denied
+                .as_ref()
+                .is_err_and(|error| error.contains("not permitted")),
+            "{agent}: {denied:?}"
+        );
+        assert!(
+            executor
+                .get_file_contents(agent, "/other-type.txt")
+                .await
+                .is_err(),
+            "{agent}"
+        );
+    }
     Ok(())
 }

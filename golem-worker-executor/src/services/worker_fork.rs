@@ -37,7 +37,7 @@ use crate::services::agent_filesystem_snapshots::{
 };
 use crate::services::events::Events;
 use crate::services::oplog::plugin::OplogProcessorPlugin;
-use crate::services::oplog::{CommitLevel, Oplog, OplogOps, OplogServiceOps, UnreadableOplog};
+use crate::services::oplog::{CommitLevel, Oplog, OplogOps, UnreadableOplog};
 use crate::services::resource_limits::ResourceLimits;
 use crate::services::rpc::Rpc;
 use crate::services::shard::ShardService;
@@ -56,9 +56,7 @@ use crate::services::{
 use crate::services::{HasAgentFilesystemSnapshots, HasRdbmsService, HasWorkerForkService, rdbms};
 use crate::worker::start_outcome;
 use crate::worker::status::calculate_last_known_status_with_checkpoint;
-use crate::worker::status::update_queue::{
-    ManualAdmission, UpdateQueue, UpdateStep, manual_update_target_revision_of,
-};
+use crate::worker::status::update_queue::{ManualAdmission, UpdateQueue, UpdateStep};
 use crate::workerctx::WorkerCtx;
 use async_trait::async_trait;
 use futures::{FutureExt, StreamExt as _, TryStreamExt as _};
@@ -66,21 +64,23 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::{
     ForkStreamSlotRequest, ForkStreamSlotResponse,
 };
 use golem_common::base_model::oplog::QueuedCardEvent;
-use golem_common::base_model::regions::DeletedRegionsBuilder;
+use golem_common::base_model::regions::{DeletedRegionsBuilder, OplogRegion};
 use golem_common::model::account::AccountId;
 use golem_common::model::agent::{AgentMode, OwnerKind};
 use golem_common::model::card::{AgentCardHolder, CardHolder};
 use golem_common::model::component::ComponentRevision;
-use golem_common::model::durable_stream::StreamSessionRecord;
+use golem_common::model::durable_stream::{
+    StreamSessionRecord, StreamTerminal, StreamTerminalAuthor,
+};
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::oplog::{
-    DurableInvocationId, DurableStreamEventSummary, FilesystemSnapshotName, OplogEntry, OplogIndex,
-    OplogIndexRange,
+    CreateRequest, DurableInvocationId, DurableStreamEventSummary, FilesystemSnapshotName,
+    OplogEntry, OplogIndex, OplogIndexRange,
 };
 use golem_common::model::{
-    AgentFingerprint, AgentMetadata, PendingUpdateKind, PendingUpdateRef, Timestamp,
+    AgentFingerprint, AgentMetadata, InvocationId, PendingUpdateKind, PendingUpdateRef, Timestamp,
 };
-use golem_common::model::{AgentId, IdempotencyKey, OwnedAgentId};
+use golem_common::model::{AgentId, OwnedAgentId};
 use golem_common::read_only_lock;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::auth::AuthCtx;
@@ -89,6 +89,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::runtime::Handle;
 use uuid::Uuid;
 use wasmtime_wasi_http::HttpConnectionPool;
+
+/// The owner fields of the source's fork call `Start`, including its parent. The copied `Start`
+/// in the target repeats them, so the target's replay claims it under the same identity and owner
+/// as the source's, also when an entity body made the call.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, desert_rust::BinaryCodec)]
+pub struct ForkCallOwner {
+    pub parent_start_index: Option<OplogIndex>,
+    pub invocation_id: Option<DurableInvocationId>,
+    pub observational_owner: Option<OplogIndex>,
+}
 
 #[async_trait]
 pub trait WorkerForkService: Send + Sync {
@@ -101,6 +111,8 @@ pub trait WorkerForkService: Send + Sync {
         target_agent_id: &AgentId,
         oplog_index_cut_off: OplogIndex,
         auth_ctx: &AuthCtx,
+        fork_request: CreateRequest,
+        expected_fingerprint: Option<AgentFingerprint>,
     ) -> Result<(), WorkerExecutorError>;
 
     // TODO: this should be restricted to targets within the same component
@@ -110,10 +122,9 @@ pub trait WorkerForkService: Send + Sync {
         source_agent_id: &OwnedAgentId,
         target_agent_id: &AgentId,
         oplog_index_cut_off: OplogIndex,
-        copied_scope_start: Option<OplogIndex>,
-        invocation_id: Option<DurableInvocationId>,
-        forked_phantom_id: Uuid,
+        owner: ForkCallOwner,
         auth_ctx: &AuthCtx,
+        fork_request: CreateRequest,
     ) -> Result<(), WorkerExecutorError>;
 }
 
@@ -529,29 +540,7 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
         target_agent_id: &AgentId,
         oplog_index_cut_off: OplogIndex,
     ) -> Result<(OwnedAgentId, OwnedAgentId), WorkerExecutorError> {
-        OwnerKind::ComponentAgent
-            .validate_instance_name(&target_agent_id.agent_id)
-            .map_err(WorkerExecutorError::invalid_request)?;
-        let second_index = OplogIndex::INITIAL.next();
-
-        if oplog_index_cut_off < second_index {
-            return Err(WorkerExecutorError::invalid_request(
-                "oplog_index_cut_off must be at least 2",
-            ));
-        }
-
         let owned_target_agent_id = OwnedAgentId::new(environment_id, target_agent_id);
-
-        if source_agent_id == target_agent_id {
-            return Err(WorkerExecutorError::worker_already_exists(
-                target_agent_id.clone(),
-            ));
-        }
-        if source_agent_id.component_id != target_agent_id.component_id {
-            return Err(WorkerExecutorError::invalid_request(
-                "Source and target must belong to the same component",
-            ));
-        }
 
         // ADMISSION: this is the only ownership check on the
         // fork path and it rejects rather than routing, so a fork started after
@@ -564,12 +553,35 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
             .worker_service
             .get(&owned_source_agent_id)
             .await?
-            .ok_or(WorkerExecutorError::worker_not_found(
-                source_agent_id.clone(),
-            ))?;
+            .ok_or(WorkerExecutorError::worker_not_found(*source_agent_id))?;
         if source_metadata.initial_worker_metadata.owner_kind != OwnerKind::ComponentAgent {
+            if matches!(
+                source_metadata.initial_worker_metadata.owner_kind,
+                OwnerKind::StandaloneTool | OwnerKind::EphemeralExternalTool
+            ) {
+                return Err(WorkerExecutorError::NotAnAgent {
+                    agent_id: *source_agent_id,
+                });
+            }
             return Err(WorkerExecutorError::invalid_request(
                 "Only component-agent owners can be forked",
+            ));
+        }
+
+        if oplog_index_cut_off < OplogIndex::INITIAL.next() {
+            return Err(WorkerExecutorError::invalid_request(
+                "oplog_index_cut_off must be at least 2",
+            ));
+        }
+        if source_agent_id == target_agent_id {
+            return Err(WorkerExecutorError::worker_already_exists(*target_agent_id));
+        }
+        OwnerKind::ComponentAgent
+            .validate_agent_id(target_agent_id)
+            .map_err(WorkerExecutorError::invalid_request)?;
+        if source_agent_id.type_id() != target_agent_id.type_id() {
+            return Err(WorkerExecutorError::invalid_request(
+                "Source and target must have the same agent type",
             ));
         }
 
@@ -591,6 +603,7 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
         )>,
         max_copied_bytes: Option<u64>,
         export: Option<&export::Candidate>,
+        fork_request: &CreateRequest,
     ) -> Result<
         (
             Arc<dyn Oplog>,
@@ -619,7 +632,7 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
             )
             .await?;
 
-        let target_agent_id = owned_target_agent_id.agent_id.clone();
+        let target_agent_id = owned_target_agent_id.agent_id;
         let environment_id = owned_target_agent_id.environment_id;
 
         let source = self
@@ -664,10 +677,11 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
         // preserves the source's `created_by`), and that resource consumption
         // is attributed to the component owner, not the caller.
         let target_worker_metadata = AgentMetadata {
-            agent_id: target_agent_id.clone(),
+            agent_id: target_agent_id,
             component_id: initial_source_worker_metadata.component_id,
             agent_type_name: initial_source_worker_metadata.agent_type_name.clone(),
             canonical_key: None,
+            constructor_parameters: initial_source_worker_metadata.constructor_parameters,
             owner_kind: initial_source_worker_metadata.owner_kind,
             created_by: initial_source_worker_metadata.created_by,
             created_by_email: initial_source_worker_metadata.created_by_email,
@@ -677,9 +691,10 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
             created_at: Timestamp::now_utc(),
             parent: None,
             last_known_status: initial_source_worker_metadata.last_known_status.clone(),
-            original_phantom_id: initial_source_worker_metadata.original_phantom_id,
             fingerprint: AgentFingerprint(instance_id),
             agent_mode,
+            create_request: fork_request.clone(),
+            standalone_tool: None,
         };
 
         let source_oplog = self
@@ -703,6 +718,12 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
                 None,
             )
             .await?;
+        // The fork copies the source history from index 1 and keeps its indexes, so it needs the
+        // whole source history. The fork refuses a source oplog whose retained start is after
+        // index 1.
+        source_oplog
+            .retention()
+            .check_agent_from(&owned_source_agent_id.agent_id, OplogIndex::INITIAL)?;
         let source_oplog = Ctx::wrap_oplog(
             owned_source_agent_id.clone(),
             source_oplog,
@@ -779,15 +800,20 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
         fork_cut.export = export.map(|candidate| candidate.export.clone());
 
         let initial_oplog_entry = read_source(OplogIndex::INITIAL).await?;
-        let initial_size = golem_common::serialization::serialize(&initial_oplog_entry)
-            .map_err(WorkerExecutorError::runtime)?
-            .len() as u64;
 
         // Update the oplog initial entry with the new worker
-        let target_initial_oplog_entry =
-            Self::update_agent_id(initial_oplog_entry, &target_agent_id, instance_id).ok_or(
-                WorkerExecutorError::unknown("Failed to update worker id in oplog entry"),
-            )?;
+        let target_initial_oplog_entry = Self::update_agent_id(
+            initial_oplog_entry,
+            &target_agent_id,
+            instance_id,
+            fork_request.clone(),
+        )
+        .ok_or(WorkerExecutorError::unknown(
+            "Failed to update worker id in oplog entry",
+        ))?;
+        let initial_size = golem_common::serialization::serialize(&target_initial_oplog_entry)
+            .map_err(WorkerExecutorError::runtime)?
+            .len() as u64;
 
         let new_oplog = self
             .oplog_service
@@ -805,38 +831,50 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
 
         // Track unmatched work so the fork can cancel unrelated queued invocations and
         // updates. Export forks retain their selected invocation and its constructor.
-        let mut pending_invocation_keys: Vec<(IdempotencyKey, OplogIndex)> = Vec::new();
+        let mut pending_invocation_keys: Vec<(InvocationId, OplogIndex)> = Vec::new();
         // The entries that the update queue reads, kept from the copy, so the fold over them
         // after the copy, when the deleted regions are known, reads no entry again.
         let mut update_entries: Vec<(OplogIndex, KeptUpdateEntry)> = Vec::new();
+        // The bootstrap ranges that the copied restore points name.
+        let mut restore_points: Vec<(OplogIndex, OplogRegion)> = Vec::new();
         let mut deleted_regions_builder = DeletedRegionsBuilder::new();
         let mut copied_bytes = initial_size;
         let external_payload_bytes = Arc::new(AtomicU64::new(0));
 
         for oplog_index in oplog_range {
+            let source_entry = read_source(oplog_index).await?;
             let mut entry = rewrite_forked_oplog_entry(
-                read_source(oplog_index).await?,
-                &owned_source_agent_id.agent_id,
-                &owned_target_agent_id.agent_id,
+                source_entry,
+                &owned_source_agent_id,
+                &owned_target_agent_id,
             );
             copied_bytes = copied_bytes.saturating_add(
                 golem_common::serialization::serialize(&entry)
                     .map_err(WorkerExecutorError::runtime)?
                     .len() as u64,
             );
-            payload::copy_entry_payloads(&mut entry, |payload_id, md5_hash| {
-                let new_oplog = &new_oplog;
-                let source = &owned_source_agent_id;
-                let external_payload_bytes = external_payload_bytes.clone();
-                async move {
-                    let bytes = self
-                        .oplog_service
-                        .download_raw_payload(source, agent_mode, payload_id, md5_hash)
-                        .await?;
-                    external_payload_bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
-                    new_oplog.upload_raw_payload(bytes).await
-                }
-            })
+            payload::copy_entry_payloads(
+                &mut entry,
+                oplog_index,
+                &(
+                    self.oplog_service.as_ref(),
+                    &owned_source_agent_id,
+                    agent_mode,
+                ),
+                |payload_id, md5_hash| {
+                    let new_oplog = &new_oplog;
+                    let source = &owned_source_agent_id;
+                    let external_payload_bytes = external_payload_bytes.clone();
+                    async move {
+                        let bytes = self
+                            .oplog_service
+                            .download_raw_payload(source, agent_mode, payload_id, md5_hash)
+                            .await?;
+                        external_payload_bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                        new_oplog.upload_raw_payload(bytes).await
+                    }
+                },
+            )
             .await
             .map_err(|error| {
                 WorkerExecutorError::runtime(format!(
@@ -875,30 +913,36 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
             if let OplogEntry::Revert { dropped_region, .. } = &entry {
                 deleted_regions_builder.add(dropped_region.clone());
             }
+            if let Some(range) = crate::worker::cut_point::bootstrap_range_named_by(&entry) {
+                restore_points.push((oplog_index, range.clone()));
+            }
 
             // For pending invocations, deleted regions don't matter - both inputs
             // and outputs in deleted regions are still accounted for (see calculate_pending_invocations).
             // A manual update invocation has no idempotency key in the status; its failed update
             // from `ForkUpdates` cancels it.
             let manual_update = match &entry {
-                OplogEntry::PendingAgentInvocation { payload, .. } => {
-                    manual_update_target_revision_of(payload)
+                OplogEntry::PendingAgentInvocation { operation, .. } => {
+                    operation.manual_update_target()
                 }
                 _ => None,
             };
             match &entry {
                 OplogEntry::PendingAgentInvocation {
-                    idempotency_key, ..
+                    invocation_id: idempotency_key,
+                    ..
                 } if manual_update.is_none() => {
-                    pending_invocation_keys.push((idempotency_key.clone(), oplog_index));
+                    pending_invocation_keys.push((*idempotency_key, oplog_index));
                 }
                 OplogEntry::AgentInvocationStarted {
-                    idempotency_key, ..
+                    invocation_id: idempotency_key,
+                    ..
                 } => {
                     pending_invocation_keys.retain(|(key, _)| key != idempotency_key);
                 }
                 OplogEntry::CancelPendingInvocation {
-                    idempotency_key, ..
+                    invocation_id: idempotency_key,
+                    ..
                 } => {
                     pending_invocation_keys.retain(|(key, _)| key != idempotency_key);
                 }
@@ -912,6 +956,16 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
         // The update queue pairs the update entries as the status fold does: entries in a
         // deleted region change only the manual update admissions.
         let deleted_regions = deleted_regions_builder.build();
+        crate::worker::cut_point::validate_restore_point_ranges(
+            restore_points.iter().map(|(index, range)| (*index, range)),
+            oplog_index_cut_off,
+            &deleted_regions,
+        )
+        .map_err(|error| {
+            WorkerExecutorError::invalid_request(format!(
+                "Cannot fork worker at oplog index {oplog_index_cut_off}: {error}"
+            ))
+        })?;
         let (cancellations, baseline) = update_entries
             .into_iter()
             .fold(ForkUpdates::default(), |updates, (oplog_index, entry)| {
@@ -945,15 +999,10 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
                 if idempotency_key == candidate.source_invocation.idempotency_key {
                     continue;
                 }
-                if let OplogEntry::PendingAgentInvocation { payload, .. } =
+                if let OplogEntry::PendingAgentInvocation { operation, .. } =
                     read_source(pending_index).await?
-                    && matches!(
-                        self.oplog_service
-                            .download_payload(&owned_source_agent_id, agent_mode, payload)
-                            .await
-                            .map_err(WorkerExecutorError::runtime)?,
-                        golem_common::model::AgentInvocationPayload::AgentInitialization { .. }
-                    )
+                    && *operation
+                        == golem_common::model::InvocationRequestOperation::AgentInitialization
                 {
                     continue;
                 }
@@ -962,7 +1011,7 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
             new_oplog
                 .add(OplogEntry::CancelPendingInvocation {
                     timestamp: now,
-                    idempotency_key,
+                    invocation_id: idempotency_key,
                 })
                 .await?;
         }
@@ -991,7 +1040,7 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
             let producer = DurableStreamStore::load(
                 new_oplog.clone(),
                 environment_id,
-                target_agent_id.clone(),
+                target_agent_id,
                 AgentFingerprint(instance_id),
                 None,
             )
@@ -1013,7 +1062,10 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
                     &mapping.handle.source_invocation,
                     mapping.handle.stream_id,
                     candidate.initial.clone(),
-                    candidate.export.closed,
+                    candidate
+                        .export
+                        .closed
+                        .then_some((StreamTerminalAuthor::Protocol, StreamTerminal::Finished)),
                     None,
                 )
                 .await
@@ -1043,8 +1095,10 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
         source: &OwnedAgentId,
         target_agent_id: &AgentId,
         cut: OplogIndex,
-        guest_result: Option<(Option<OplogIndex>, Option<DurableInvocationId>, Uuid)>,
+        guest_result: Option<ForkCallOwner>,
         auth_ctx: &AuthCtx,
+        fork_request: CreateRequest,
+        expected_fingerprint: Option<AgentFingerprint>,
     ) -> Result<(), WorkerExecutorError> {
         self.validate_worker_forking(
             source.environment_id,
@@ -1057,8 +1111,11 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
             .worker_service
             .get(source)
             .await?
-            .ok_or_else(|| WorkerExecutorError::worker_not_found(source.agent_id.clone()))?
+            .ok_or_else(|| WorkerExecutorError::worker_not_found(source.agent_id))?
             .initial_worker_metadata;
+        if expected_fingerprint.is_some_and(|expected| expected != source_metadata.fingerprint) {
+            return Err(WorkerExecutorError::worker_not_found(source.agent_id));
+        }
         let hash =
             publication::request_hash(source, source_metadata.fingerprint, cut, None, guest_result)
                 .map_err(WorkerExecutorError::runtime)?;
@@ -1087,6 +1144,7 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
                     source_metadata.fingerprint,
                     hash,
                     guest_result,
+                    &fork_request,
                 )
                 .await?;
             }
@@ -1094,10 +1152,10 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
         // Resume can fail after publication, so retries reconcile the immutable marker and
         // retry this operation without replacing the fork or appending a second synthetic result.
         self.worker_proxy
-            .resume(target_agent_id, true, auth_ctx)
+            .resume(&target, true, auth_ctx)
             .await
             .map_err(|error| {
-                WorkerExecutorError::failed_to_resume_worker(target_agent_id.clone(), error.into())
+                WorkerExecutorError::failed_to_resume_worker(*target_agent_id, error.into())
             })
     }
 
@@ -1115,7 +1173,8 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
         cut: OplogIndex,
         source_fingerprint: AgentFingerprint,
         hash: [u8; 32],
-        guest_result: Option<(Option<OplogIndex>, Option<DurableInvocationId>, Uuid)>,
+        guest_result: Option<ForkCallOwner>,
+        fork_request: &CreateRequest,
     ) -> Result<(), WorkerExecutorError> {
         let reconcile =
             || publication::existing_fork(self.oplog_service.as_ref(), target, cut, hash);
@@ -1133,11 +1192,11 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
                     None,
                     None,
                     None,
+                    fork_request,
                 )
                 .await?;
-            if let Some((scope, invocation_id, phantom)) = guest_result {
-                publication::write_guest_result(oplog.as_ref(), scope, invocation_id, phantom)
-                    .await?;
+            if let Some(owner) = guest_result {
+                publication::write_guest_result(oplog.as_ref(), owner, &target.agent_id).await?;
             }
             oplog.commit(CommitLevel::Always).await?;
             let last = oplog.current_oplog_index().await;
@@ -1200,19 +1259,23 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
         result
     }
 
+    /// Rewrites the source's Create entry for the fork target. The target records the fork
+    /// request, not the request that created the source.
     pub fn update_agent_id(
         entry: OplogEntry,
         agent_id: &AgentId,
         instance_id: Uuid,
+        fork_request: CreateRequest,
     ) -> Option<OplogEntry> {
         match entry {
             OplogEntry::Create {
                 timestamp,
                 mut parameters,
             } => {
-                parameters.agent_id = agent_id.clone();
+                parameters.agent_id = *agent_id;
                 parameters.instance_id = instance_id;
                 parameters.canonical_key = None;
+                parameters.create_request = fork_request;
                 Some(OplogEntry::Create {
                     timestamp,
                     parameters,
@@ -1225,25 +1288,30 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
 
 fn rewrite_forked_agent_holder(
     holder: &mut CardHolder,
-    source_agent_id: &AgentId,
-    target_agent_id: &AgentId,
+    source_agent_id: &OwnedAgentId,
+    target_agent_id: &OwnedAgentId,
 ) {
-    if matches!(holder, CardHolder::Agent(holder) if holder.agent_id == *source_agent_id) {
+    if matches!(holder, CardHolder::Agent(holder)
+        if holder.environment_id == source_agent_id.environment_id
+            && holder.agent_id == source_agent_id.agent_id)
+    {
         *holder = CardHolder::Agent(AgentCardHolder {
-            agent_id: target_agent_id.clone(),
+            environment_id: target_agent_id.environment_id,
+            agent_id: target_agent_id.agent_id,
         });
     }
 }
 
 fn rewrite_forked_oplog_entry(
     mut entry: OplogEntry,
-    source_agent_id: &AgentId,
-    target_agent_id: &AgentId,
+    source_agent_id: &OwnedAgentId,
+    target_agent_id: &OwnedAgentId,
 ) -> OplogEntry {
     match &mut entry {
         OplogEntry::AgentInvocationStarted { wallet_pin, .. } => {
             wallet_pin.wallet_token.wallet_id_hash = CardHolder::Agent(AgentCardHolder {
-                agent_id: target_agent_id.clone(),
+                environment_id: target_agent_id.environment_id,
+                agent_id: target_agent_id.agent_id,
             })
             .wallet_id_hash();
         }
@@ -1281,6 +1349,7 @@ fn rewrite_forked_oplog_entry(
 }
 
 #[async_trait]
+#[golem_async_trait::region_simple]
 impl<Ctx: WorkerCtx> WorkerForkService for DefaultWorkerFork<Ctx> {
     async fn fork_stream_slot(&self, request: ForkStreamSlotRequest) -> ForkStreamSlotResponse {
         export::fork(self, request).await
@@ -1293,6 +1362,8 @@ impl<Ctx: WorkerCtx> WorkerForkService for DefaultWorkerFork<Ctx> {
         target_agent_id: &AgentId,
         oplog_index_cut_off: OplogIndex,
         auth_ctx: &AuthCtx,
+        fork_request: CreateRequest,
+        expected_fingerprint: Option<AgentFingerprint>,
     ) -> Result<(), WorkerExecutorError> {
         self.perform_fork(
             fork_account_id,
@@ -1301,6 +1372,8 @@ impl<Ctx: WorkerCtx> WorkerForkService for DefaultWorkerFork<Ctx> {
             oplog_index_cut_off,
             None,
             auth_ctx,
+            fork_request,
+            expected_fingerprint,
         )
         .await
     }
@@ -1311,18 +1384,28 @@ impl<Ctx: WorkerCtx> WorkerForkService for DefaultWorkerFork<Ctx> {
         source_agent_id: &OwnedAgentId,
         target_agent_id: &AgentId,
         oplog_index_cut_off: OplogIndex,
-        copied_scope_start: Option<OplogIndex>,
-        invocation_id: Option<DurableInvocationId>,
-        forked_phantom_id: Uuid,
+        owner: ForkCallOwner,
         auth_ctx: &AuthCtx,
+        fork_request: CreateRequest,
     ) -> Result<(), WorkerExecutorError> {
+        // The fork call's Start follows its parent and the cut is the entry before that Start,
+        // so the copied prefix holds the parent the copy repeats.
+        if let Some(parent) = owner.parent_start_index
+            && parent > oplog_index_cut_off
+        {
+            return Err(WorkerExecutorError::runtime(format!(
+                "the fork call's parent {parent} lies after the cut {oplog_index_cut_off}"
+            )));
+        }
         self.perform_fork(
             fork_account_id,
             source_agent_id,
             target_agent_id,
             oplog_index_cut_off,
-            Some((copied_scope_start, invocation_id, forked_phantom_id)),
+            Some(owner),
             auth_ctx,
+            fork_request,
+            None,
         )
         .await
     }
@@ -1339,9 +1422,8 @@ pub(crate) struct ForkUpdates {
 
 impl ForkUpdates {
     /// The entry that [`ForkUpdates::after_kept`] reads for `entry`: an update entry as it is,
-    /// and the admission of a manual update invocation, whose target `manual_update` gives, so the
-    /// fold does not decode the payload again. `None` for every other entry, which leaves the
-    /// updates unchanged.
+    /// and the admission of a manual update invocation, whose target `manual_update` gives.
+    /// `None` for every other entry, which leaves the updates unchanged.
     pub(crate) fn update_entry(
         entry: OplogEntry,
         manual_update: Option<ComponentRevision>,
@@ -1436,6 +1518,7 @@ impl ForkUpdates {
                         admission.target_revision,
                         admission.index,
                         CANCELLED_BY_FORK.into(),
+                        golem_common::model::oplog::UpdateFailureClass::Other,
                     )
                 })),
             self.baseline,
@@ -1461,36 +1544,58 @@ const CANCELLED_BY_FORK: &str = "cancelled by fork";
 
 #[cfg(test)]
 mod tests {
+    use golem_common::model::{IdempotencyKey, InvocationId};
+    use uuid::Uuid;
+    fn test_invocation_id(value: String) -> InvocationId {
+        InvocationId(Uuid::new_v5(&Uuid::NAMESPACE_OID, value.as_bytes()))
+    }
+
     use super::*;
     use golem_common::base_model::component::ComponentRevision;
-    use golem_common::model::agent::Principal;
+    use golem_common::model::caller::Caller;
     use golem_common::model::card::{CardId, InvocationWalletPin, WalletVersionToken};
     use golem_common::model::component::ComponentId;
     use golem_common::model::invocation_context::TraceId;
     use golem_common::model::oplog::{OplogPayload, UpdateDescription};
-    use golem_common::model::{AgentInvocationPayload, IdempotencyKey};
+    use golem_common::model::{InvocationRequestOperation, StoredAgentInvocationPayload};
     use golem_common::schema::SchemaValue;
     use std::collections::HashSet;
     use test_r::test;
 
     fn agent_id(name: &str) -> AgentId {
-        AgentId {
-            component_id: ComponentId(Uuid::new_v4()),
-            agent_id: name.to_string(),
-        }
+        crate::test_agent_id(name)
+    }
+
+    fn owned_agent_id(name: &str) -> OwnedAgentId {
+        OwnedAgentId::new(
+            golem_common::model::environment::EnvironmentId(Uuid::from_u128(1)),
+            &agent_id(name),
+        )
+    }
+
+    fn holder(owned_agent_id: &OwnedAgentId) -> CardHolder {
+        CardHolder::Agent(AgentCardHolder {
+            environment_id: owned_agent_id.environment_id,
+            agent_id: owned_agent_id.agent_id,
+        })
     }
 
     #[test]
     fn fork_rewrites_invocation_wallet_identity() {
-        let source = agent_id("source");
-        let target = agent_id("target");
+        let source = owned_agent_id("source");
+        let target = owned_agent_id("target");
         let entry = OplogEntry::AgentInvocationStarted {
             timestamp: Timestamp::now_utc(),
-            idempotency_key: IdempotencyKey::new("fork-wallet-pin".to_string()),
-            payload: OplogPayload::Inline(Box::new(AgentInvocationPayload::AgentMethod {
+            invocation_id: test_invocation_id("fork-wallet-pin".to_string()),
+            operation: Box::new(InvocationRequestOperation::AgentMethod {
                 method_name: "test".to_string(),
-                input: SchemaValue::Record { fields: Vec::new() },
-                principal: Principal::anonymous(),
+            }),
+            payload: OplogPayload::Inline(Box::new(StoredAgentInvocationPayload::AgentMethod {
+                input: SchemaValue::Record { fields: Vec::new() }
+                    .try_into()
+                    .unwrap(),
+                allow_streams: false,
+                caller: Caller::anonymous(),
                 scope_card: None,
             })),
             trace_id: TraceId::generate(),
@@ -1498,10 +1603,7 @@ mod tests {
             invocation_context: Vec::new(),
             wallet_pin: Box::new(InvocationWalletPin {
                 wallet_token: WalletVersionToken {
-                    wallet_id_hash: CardHolder::Agent(AgentCardHolder {
-                        agent_id: source.clone(),
-                    })
-                    .wallet_id_hash(),
+                    wallet_id_hash: holder(&source).wallet_id_hash(),
                     generation: 7,
                 },
                 pinned_card_ids: Vec::new(),
@@ -1512,28 +1614,85 @@ mod tests {
         match rewrite_forked_oplog_entry(entry, &source, &target) {
             OplogEntry::AgentInvocationStarted { wallet_pin, .. } => assert_eq!(
                 wallet_pin.wallet_token.wallet_id_hash,
-                CardHolder::Agent(AgentCardHolder { agent_id: target }).wallet_id_hash()
+                holder(&target).wallet_id_hash()
             ),
             other => panic!("expected pinned invocation start, got {other:?}"),
         }
     }
 
     #[test]
-    fn fork_rewrites_only_local_transfer_holders() {
+    fn fork_target_create_records_the_fork_request_not_the_source_request() {
+        use golem_common::model::account::AccountId;
+        use golem_common::model::agent::{AgentMode, OwnerKind};
+        use golem_common::model::environment::EnvironmentId;
+        use golem_common::model::invocation_context::InvocationContextStack;
+        use golem_common::model::oplog::{CreateParameters, CreateRequestKind};
+
         let source = agent_id("source");
         let target = agent_id("target");
-        let remote = agent_id("remote");
+        let source_request = CreateRequest::new(
+            CreateRequestKind::Exclusive,
+            Some(IdempotencyKey::new("source-create".to_string())),
+            Caller::anonymous(),
+            &InvocationContextStack::fresh_rounded(),
+        );
+        let fork_request = CreateRequest::new(
+            CreateRequestKind::Fork,
+            None,
+            crate::test_callers::agent_caller(agent_id("forker")),
+            &InvocationContextStack::fresh_rounded(),
+        );
+        let entry = OplogEntry::create(Box::new(CreateParameters {
+            standalone_tool: None,
+            agent_id: source,
+            component_id: ComponentId(Uuid::from_u128(2)),
+            agent_type_name: None,
+            canonical_key: None,
+            owner_kind: OwnerKind::ComponentAgent,
+            agent_mode: AgentMode::Durable,
+            component_revision: ComponentRevision::INITIAL,
+            env: vec![],
+            environment_id: EnvironmentId::new(),
+            created_by: AccountId::new(),
+            parent: None,
+            component_size: 100,
+            initial_total_linear_memory_size: 100,
+            initial_active_plugins: HashSet::new(),
+            local_agent_config: vec![],
+            constructor_parameters: None,
+            instance_id: Uuid::new_v4(),
+            create_request: source_request,
+            never_live: false,
+        }));
+        let instance_id = Uuid::new_v4();
+
+        match DefaultWorkerFork::<crate::workerctx::default::Context>::update_agent_id(
+            entry,
+            &target,
+            instance_id,
+            fork_request.clone(),
+        ) {
+            Some(OplogEntry::Create { parameters, .. }) => {
+                assert_eq!(parameters.agent_id, target);
+                assert_eq!(parameters.instance_id, instance_id);
+                assert_eq!(parameters.create_request, fork_request);
+            }
+            other => panic!("expected a Create entry, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fork_rewrites_only_local_transfer_holders() {
+        let source = owned_agent_id("source");
+        let target = owned_agent_id("target");
+        let remote = owned_agent_id("remote");
         let entry = OplogEntry::CardTransferStarted {
             timestamp: Timestamp::now_utc(),
             entity_parent_start_index: None,
             transfer_id: Uuid::new_v4(),
             card_id: CardId::new(),
-            source_holder: CardHolder::Agent(AgentCardHolder {
-                agent_id: source.clone(),
-            }),
-            target_holder: CardHolder::Agent(AgentCardHolder {
-                agent_id: remote.clone(),
-            }),
+            source_holder: holder(&source),
+            target_holder: holder(&remote),
             source_wallet_generation: 8,
         };
 
@@ -1543,14 +1702,8 @@ mod tests {
                 target_holder,
                 ..
             } => {
-                assert_eq!(
-                    source_holder,
-                    CardHolder::Agent(AgentCardHolder { agent_id: target })
-                );
-                assert_eq!(
-                    target_holder,
-                    CardHolder::Agent(AgentCardHolder { agent_id: remote })
-                );
+                assert_eq!(source_holder, holder(&target));
+                assert_eq!(target_holder, holder(&remote));
             }
             other => panic!("expected transfer start, got {other:?}"),
         }
@@ -1570,6 +1723,7 @@ mod tests {
                 target_revision: revision(target),
             },
             None,
+            Box::new(golem_common::model::caller::Caller::anonymous()),
         )
     }
 
@@ -1587,8 +1741,10 @@ mod tests {
                 snapshot_index: index(snapshot),
                 snapshot_revision: revision(1),
                 filesystem_snapshot: name,
+                snapshot_bootstrap: None,
             },
             Some(index(admission)),
+            Box::new(golem_common::model::caller::Caller::anonymous()),
         )
     }
 
@@ -1601,6 +1757,7 @@ mod tests {
                 filesystem_snapshot: name,
             },
             None,
+            Box::new(golem_common::model::caller::Caller::anonymous()),
         )
     }
 
@@ -1608,9 +1765,12 @@ mod tests {
         OplogEntry::PendingAgentInvocation {
             timestamp: Timestamp::now_utc(),
             not_before: None,
-            idempotency_key: IdempotencyKey::fresh(),
-            payload: OplogPayload::Inline(Box::new(AgentInvocationPayload::ManualUpdate {
+            invocation_id: InvocationId(Uuid::new_v4()),
+            operation: Box::new(InvocationRequestOperation::ManualUpdate {
                 target_revision: revision(target),
+            }),
+            payload: OplogPayload::Inline(Box::new(StoredAgentInvocationPayload::ManualUpdate {
+                requester: golem_common::model::caller::Caller::anonymous(),
             })),
             trace_id: TraceId::generate(),
             trace_states: Vec::new(),
@@ -1619,7 +1779,7 @@ mod tests {
     }
 
     fn succeeded(target: u64) -> OplogEntry {
-        OplogEntry::successful_update(revision(target), 10, None, HashSet::new(), None)
+        OplogEntry::successful_update(revision(target), 10, None, HashSet::new(), None, None)
     }
 
     /// The updates of the prefix `entries` from oplog index 2, with the regions in `deleted`.
@@ -1679,7 +1839,15 @@ mod tests {
         let (cancelled, _) = fork_updates(
             &[
                 automatic_admission(2),
-                OplogEntry::failed_update(revision(2), None, None, Some(index(3)), None),
+                OplogEntry::failed_update(
+                    revision(2),
+                    None,
+                    None,
+                    Some(index(3)),
+                    None,
+                    golem_common::model::oplog::UpdateFailureClass::Other,
+                    None,
+                ),
             ],
             &[],
         );
@@ -1778,8 +1946,11 @@ mod tests {
         let invocation = OplogEntry::PendingAgentInvocation {
             timestamp: Timestamp::now_utc(),
             not_before: None,
-            idempotency_key: IdempotencyKey::fresh(),
-            payload: OplogPayload::Inline(Box::new(AgentInvocationPayload::SaveSnapshot)),
+            invocation_id: InvocationId(Uuid::new_v4()),
+            operation: Box::new(InvocationRequestOperation::SaveSnapshot),
+            payload: OplogPayload::Inline(Box::new(StoredAgentInvocationPayload::SaveSnapshot {
+                caller: golem_common::model::caller::Caller::anonymous(),
+            })),
             trace_id: TraceId::generate(),
             trace_states: Vec::new(),
             invocation_context: Vec::new(),
@@ -1797,11 +1968,20 @@ mod tests {
                     filesystem_snapshot: None,
                 },
                 Some(index(4)),
+                Box::new(golem_common::model::caller::Caller::anonymous()),
             ),
             invocation,
             succeeded(3),
             manual_invocation(5),
-            OplogEntry::failed_update(revision(5), None, None, Some(index(9)), None),
+            OplogEntry::failed_update(
+                revision(5),
+                None,
+                None,
+                Some(index(9)),
+                None,
+                golem_common::model::oplog::UpdateFailureClass::Other,
+                None,
+            ),
             manual_pending_update(6, Some(FilesystemSnapshotName::update())),
             manual_invocation(7),
         ];
@@ -1812,8 +1992,8 @@ mod tests {
                 .fold(ForkUpdates::default(), |updates, (position, entry)| {
                     let at = position as u64 + 2;
                     let manual_update = match entry {
-                        OplogEntry::PendingAgentInvocation { payload, .. } => {
-                            manual_update_target_revision_of(payload)
+                        OplogEntry::PendingAgentInvocation { operation, .. } => {
+                            operation.manual_update_target()
                         }
                         _ => None,
                     };
@@ -1850,11 +2030,14 @@ mod tests {
         let stored = OplogEntry::PendingAgentInvocation {
             timestamp: Timestamp::now_utc(),
             not_before: None,
-            idempotency_key: IdempotencyKey::fresh(),
+            invocation_id: InvocationId(Uuid::new_v4()),
+            operation: Box::new(InvocationRequestOperation::ManualUpdate {
+                target_revision: revision(4),
+            }),
             payload: OplogPayload::SerializedInline {
                 bytes: golem_common::serialization::serialize(
-                    &AgentInvocationPayload::ManualUpdate {
-                        target_revision: revision(4),
+                    &StoredAgentInvocationPayload::ManualUpdate {
+                        requester: golem_common::model::caller::Caller::anonymous(),
                     },
                 )
                 .unwrap(),
@@ -1904,6 +2087,7 @@ mod tests {
                         filesystem_snapshot: None,
                     },
                     Some(index(2)),
+                    Box::new(golem_common::model::caller::Caller::anonymous()),
                 ),
             ],
             &[],

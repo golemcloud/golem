@@ -30,12 +30,13 @@
 // `runtime.ts` next to the codecs.
 
 import {
-  DurableStreamRouteOptions as WitDurableStreamRouteOptions,
   HttpEndpointDetails,
   HttpMethod,
   HttpMountDetails,
   PathSegment as WitPathSegment,
 } from 'golem:agent/common@2.0.0';
+import { DurableStreamRouteOptions as WitDurableStreamRouteOptions } from 'golem:core/http@2.0.0';
+import type { CommandHttp, ToolHttpMount } from 'golem:tool/common@0.1.0';
 import { parsePath } from './internal/http/path';
 import { parseQuery } from './internal/http/query';
 import {
@@ -85,18 +86,21 @@ export type {
 export type PathSegment = WitPathSegment;
 
 /** Build a literal path segment, e.g. `http.literal('counters')`. */
-export const literal = (value: string): PathSegment => ({ tag: 'literal', val: value });
+export const literal = (value: string): PathSegment => ({
+  tag: 'segment',
+  val: { tag: 'literal', val: value },
+});
 
 /** Build a path-variable segment, e.g. `http.pathVar('name')` → `{name}`. */
 export const pathVar = (variableName: string): PathSegment => ({
-  tag: 'path-variable',
-  val: { variableName },
+  tag: 'segment',
+  val: { tag: 'path-variable', val: { variableName } },
 });
 
 /** Build a catch-all (remaining-path) variable segment; only valid last. */
 export const restVar = (variableName: string): PathSegment => ({
-  tag: 'remaining-path-variable',
-  val: { variableName },
+  tag: 'segment',
+  val: { tag: 'remaining-path-variable', val: { variableName } },
 });
 
 /** `{agent-type}` — runtime-injected by the host. */
@@ -108,28 +112,17 @@ export const agentVersion = (): PathSegment => ({ tag: 'system-variable', val: '
 /** A path: either a `{var}`-template string or an array of segment builders. */
 export type PathInput = string | readonly PathSegment[];
 
-/** Explicit phantom UUID selection. Omission of an optional selector selects the original. */
-export type PhantomIdSpec<N extends string = string> =
-  | { readonly source: 'path'; readonly name: N; readonly optional: boolean }
-  | { readonly source: 'query'; readonly name: N; readonly optional: boolean };
+/** Select an existing agent by its required ID, independently of its constructor. */
+export type AgentIdSpec<N extends string = string> =
+  | { readonly source: 'path'; readonly name: N }
+  | { readonly source: 'query'; readonly name: N };
 
-/** Select an exact phantom UUID scoped to this agent's constructor. */
-export const phantomId = {
-  path: <const N extends string>(name: N, options?: { readonly optional?: boolean }) =>
-    ({
-      source: 'path',
-      name,
-      optional: options?.optional === undefined ? false : options.optional,
-    }) as const,
-  query: <const N extends string>(name: N, options?: { readonly optional?: boolean }) =>
-    ({
-      source: 'query',
-      name,
-      optional: options?.optional === undefined ? false : options.optional,
-    }) as const,
+export const agentId = {
+  path: <const N extends string>(name: N) => ({ source: 'path', name }) as const,
+  query: <const N extends string>(name: N) => ({ source: 'query', name }) as const,
 };
 
-type PhantomPathName<S> = S extends { readonly source: 'path'; readonly name: infer N } ? N : never;
+type AgentPathName<S> = S extends { readonly source: 'path'; readonly name: infer N } ? N : never;
 
 /** A method input or output value exposed as a named durable stream. */
 export interface DurableStreamSlotOptions {
@@ -148,11 +141,10 @@ export interface DurableStreamRouteLoadOptions {
 /** Durable stream metadata attached to an HTTP endpoint. */
 export interface DurableStreamRouteOptions {
   readonly slots: readonly DurableStreamSlotOptions[];
-  readonly allowExternalWrites?: boolean;
-  readonly allowStreamDelete?: boolean;
-  readonly allowInvocationDelete?: boolean;
   readonly load?: DurableStreamRouteLoadOptions;
 }
+
+export type HttpRouteMode = 'durableStreams' | 'plain' | 'sse' | 'webSocket';
 
 function resolvePath(path: PathInput, entityName: string): PathSegment[] {
   if (typeof path !== 'string') return [...path];
@@ -183,8 +175,8 @@ export type HttpVerb =
   | { readonly custom: string };
 
 function verbToWit(v: HttpVerb): HttpMethod {
-  if (typeof v !== 'string') return { tag: 'custom', val: v.custom };
-  return { tag: v };
+  if (typeof v !== 'string') return { tag: 'method', val: { tag: 'custom', val: v.custom } };
+  return { tag: 'method', val: { tag: v } };
 }
 
 // ---------------------------------------------------------------------------
@@ -207,10 +199,10 @@ declare const endpointBoundBrand: unique symbol;
 declare const endpointHeaderNamesBrand: unique symbol;
 
 /**
- * Whether an endpoint's HTTP verb permits a request body. `get` / `head` are
+ * Whether an endpoint's HTTP verb permits a request body. `get` / `head` / `del` are
  * `"bodyless"`; every other verb (and `custom`) is `"bodyful"`. Used as a
- * phantom on {@link HttpEndpointSpec} so `method({...})` can statically reject a
- * bodyless endpoint whose bindings do not cover every method parameter.
+ * phantom on {@link HttpEndpointSpec} so `method({...})` can check the types of
+ * inputs implicitly bound from the query string.
  */
 export type EndpointKind = 'bodyless' | 'bodyful';
 
@@ -237,7 +229,9 @@ export interface HttpMountSpec<
   readonly cors?: readonly string[];
   /** Mark this agent as a phantom agent (fresh instance per request). */
   readonly phantomAgent?: boolean;
-  readonly phantomId?: PhantomIdSpec;
+  readonly agentId?: AgentIdSpec;
+  /** Full exact POST path for creating an unkeyed agent. Only valid with agentId. */
+  readonly create?: PathInput;
   /** Ordered live file mappings, only for durable non-phantom agents. */
   readonly exposeFiles?: readonly FileExposure[];
   /** Response headers applied by the host when serving exposed files. */
@@ -293,6 +287,9 @@ export interface HttpEndpointSpec<
   readonly cors?: readonly string[];
   /** Durable streams exposed by this endpoint. Omit to use platform defaults. */
   readonly durableStreams?: DurableStreamRouteOptions;
+  readonly mode?: HttpRouteMode;
+  readonly routeId?: string;
+  readonly responseHeaders?: FileResponseHeaders;
 }
 
 // ---------------------------------------------------------------------------
@@ -338,6 +335,9 @@ export interface EndpointOptsFor<
   readonly cors?: readonly string[];
   /** Durable streams exposed by this endpoint. Omit to use platform defaults. */
   readonly durableStreams?: DurableStreamRouteOptions;
+  readonly mode?: HttpRouteMode;
+  readonly routeId?: string;
+  readonly responseHeaders?: FileResponseHeaders;
 }
 
 /** Escape-hatch (segment-array) form options: maps un-parameterised. */
@@ -392,8 +392,9 @@ export const head = verbShorthand('head') as unknown as VerbFactory<'bodyless'>;
 export const post = verbShorthand('post') as unknown as VerbFactory<'bodyful'>;
 /** Shorthand for `{ method: 'put', path, ...opts }`. Bodyful. */
 export const put = verbShorthand('put') as unknown as VerbFactory<'bodyful'>;
-/** Shorthand for `{ method: 'delete', path, ...opts }`. Bodyful. */
-export const del = verbShorthand('delete') as unknown as VerbFactory<'bodyful'>;
+/** Shorthand for `{ method: 'delete', path, ...opts }`. Bodyless. */
+export const del = verbShorthand('delete') as unknown as VerbFactory<'bodyless'>;
+export { del as delete };
 /** Shorthand for `{ method: 'patch', path, ...opts }`. Bodyful. */
 export const patch = verbShorthand('patch') as unknown as VerbFactory<'bodyful'>;
 /** Shorthand for `{ method: 'options', path, ...opts }`. Bodyful. */
@@ -428,7 +429,8 @@ export const custom = ((
 /** Options accepted by {@link mount}. */
 export interface MountOptionsFor<
   W extends string = string,
-  S extends PhantomIdSpec = PhantomIdSpec,
+  S extends AgentIdSpec = AgentIdSpec,
+  C extends string = string,
 > {
   /** When `true`, the host treats every endpoint as authentication-required. */
   readonly auth?: boolean;
@@ -436,7 +438,8 @@ export interface MountOptionsFor<
   readonly cors?: readonly string[];
   /** Mark this agent as a phantom agent (one fresh instance per HTTP request). */
   readonly phantomAgent?: boolean;
-  readonly phantomId?: S;
+  readonly agentId?: S;
+  readonly create?: ValidMountPath<C>;
   /** Ordered live file mappings, only for durable non-phantom agents. */
   readonly exposeFiles?: readonly FileExposure[];
   /** Response headers applied by the host when serving exposed files. */
@@ -451,22 +454,44 @@ export interface MountOptionsFor<
 }
 
 /** Escape-hatch (segment-array) form options for {@link mount}. */
-type MountSugarOpts = MountOptionsFor<string> & { readonly webhookSuffix?: PathInput };
+type MountSugarOpts = Omit<MountOptionsFor<string>, 'webhookSuffix' | 'create'> & {
+  readonly webhookSuffix?: PathInput;
+  readonly create?: PathInput;
+};
 
 /** Overloaded factory shape for {@link mount}. */
 export interface MountFactory {
-  <const P extends string, const W extends string = string, const S extends PhantomIdSpec = never>(
+  <const P extends string, const W extends string = string>(
     path: ValidMountPath<P>,
-    opts?: MountOptionsFor<W, S> &
-      (string extends P
-        ? unknown
-        : Exclude<PhantomPathName<S>, Exclude<PathVarsOf<P>, SystemVariableName>> extends never
-          ? unknown
-          : Invalid<'phantom path selector must name a mount capture'>),
+    opts?: MountOptionsFor<W> & { readonly agentId?: never; readonly create?: never },
   ): HttpMountSpec<
-    Exclude<PathVarsOf<P>, SystemVariableName | PhantomPathName<S>>,
+    Exclude<PathVarsOf<P>, SystemVariableName>,
     Exclude<PathVarsOf<W>, SystemVariableName>
   >;
+  <
+    const P extends string,
+    const S extends AgentIdSpec,
+    const W extends string = string,
+    const C extends string = string,
+  >(
+    path: ValidMountPath<P>,
+    opts: MountOptionsFor<W, S, C> & {
+      readonly agentId: S;
+      readonly phantomAgent?: false;
+    } & (Exclude<PathVarsOf<C>, SystemVariableName> extends never
+        ? unknown
+        : Invalid<'create path cannot contain captures'>) &
+      (string extends P
+        ? unknown
+        : Exclude<AgentPathName<S>, Exclude<PathVarsOf<P>, SystemVariableName>> extends never
+          ? unknown
+          : Invalid<'agent ID path selector must name a mount capture'>) &
+      (string extends P
+        ? unknown
+        : Exclude<PathVarsOf<P>, SystemVariableName | AgentPathName<S>> extends never
+          ? unknown
+          : Invalid<'agent ID mount cannot bind constructor captures'>),
+  ): HttpMountSpec<string, Exclude<PathVarsOf<W>, SystemVariableName>>;
   (path: readonly PathSegment[], opts?: MountSugarOpts): HttpMountSpec;
 }
 
@@ -479,6 +504,59 @@ export interface MountFactory {
  */
 export const mount = ((path: PathInput, opts: MountSugarOpts = {}): HttpMountSpec =>
   ({ path, ...opts }) as HttpMountSpec) as unknown as MountFactory;
+
+/** A command group suffix that publishes no endpoint. */
+export interface HttpPrefixSpec {
+  readonly prefix: PathInput;
+}
+
+/** Declare the HTTP suffix inherited by a command group's descendants. */
+export const prefix = (path: PathInput): HttpPrefixSpec => ({ prefix: path });
+
+function toolPath(path: readonly PathSegment[]): ToolHttpMount['pathPrefix'] {
+  return path.map((segment) => {
+    if (segment.tag !== 'segment')
+      throw new TypeError('Tool paths cannot use agent system variables');
+    return segment.val;
+  });
+}
+
+/** Compile a tool mount using the shared path grammar. */
+export function compileToolMount(spec: HttpMountSpec): ToolHttpMount {
+  if (Object.keys(spec).some((key) => key !== 'path')) {
+    throw new TypeError('Tool mounts declare only a path; admission belongs to the export');
+  }
+  return { pathPrefix: toolPath(resolvePath(spec.path, 'tool mount')) };
+}
+
+/** Compile a command endpoint or prefix with neutral HTTP route types. */
+export function compileToolHttp(spec: HttpEndpointSpec | HttpPrefixSpec): CommandHttp {
+  if ('prefix' in spec) {
+    return {
+      tag: 'prefix',
+      val: { pathSuffix: toolPath(resolvePath(spec.prefix, 'tool prefix')) },
+    };
+  }
+  if (spec.auth !== undefined || spec.cors !== undefined) {
+    throw new TypeError('Tool endpoint admission and CORS belong to the export');
+  }
+  const endpoint = compileEndpoint({ ...spec, routeId: undefined, responseHeaders: undefined });
+  if (endpoint.httpMethod.tag !== 'method')
+    throw new TypeError('Tools require a concrete HTTP method');
+  return {
+    tag: 'endpoint',
+    val: {
+      routeId: spec.routeId,
+      httpMethod: endpoint.httpMethod.val,
+      pathSuffix: toolPath(endpoint.pathSuffix),
+      queryVars: endpoint.queryVars,
+      headerVars: endpoint.headerVars,
+      responseHeaders: compileFileResponseHeaders(spec.responseHeaders),
+      mode: endpoint.mode,
+      durableStreams: endpoint.durableStreams,
+    },
+  };
+}
 
 // ---------------------------------------------------------------------------
 // Pipeable-free combinators — additive copies (input never mutated).
@@ -513,12 +591,13 @@ export function compileMount(spec: HttpMountSpec): HttpMountDetails {
     pathPrefix,
     authDetails: spec.auth ? { required: true } : { required: false },
     phantomAgent: spec.phantomAgent ?? false,
-    phantomIdBinding: spec.phantomId
+    agentIdBinding: spec.agentId
       ? {
-          tag: spec.phantomId.source,
-          val: { name: spec.phantomId.name, optional: spec.phantomId.optional },
+          tag: spec.agentId.source,
+          val: { name: spec.agentId.name },
         }
       : undefined,
+    createRoute: spec.create === undefined ? undefined : resolvePath(spec.create, 'create route'),
     corsOptions: { allowedPatterns: spec.cors ? [...spec.cors] : [] },
     webhookSuffix: spec.webhookSuffix ? resolvePath(spec.webhookSuffix, 'webhook suffix') : [],
     staticBindings: [],
@@ -555,6 +634,18 @@ function resolveEndpointPath(
 
 /** Compile a single {@link HttpEndpointSpec} to a WIT `http-endpoint-details`. */
 export function compileEndpoint(spec: HttpEndpointSpec): HttpEndpointDetails {
+  if (spec.routeId !== undefined || spec.responseHeaders !== undefined) {
+    throw new TypeError('routeId and responseHeaders are tool endpoint options');
+  }
+  if (
+    spec.mode !== undefined &&
+    spec.mode !== 'durableStreams' &&
+    spec.mode !== 'plain' &&
+    spec.mode !== 'sse' &&
+    spec.mode !== 'webSocket'
+  ) {
+    throw new TypeError('mode must be durableStreams, plain, sse, or webSocket');
+  }
   const { pathSuffix, inlineQuery } = resolveEndpointPath(spec.path, 'endpoint');
 
   const explicitQuery = spec.query
@@ -578,6 +669,12 @@ export function compileEndpoint(spec: HttpEndpointSpec): HttpEndpointDetails {
     queryVars: [...inlineQuery, ...explicitQuery],
     authDetails: spec.auth === undefined ? undefined : { required: spec.auth },
     corsOptions: { allowedPatterns: spec.cors ? [...spec.cors] : [] },
+    mode:
+      spec.mode === 'durableStreams'
+        ? 'durable-streams'
+        : spec.mode === 'webSocket'
+          ? 'web-socket'
+          : spec.mode,
     durableStreams:
       spec.durableStreams === undefined
         ? undefined
@@ -590,17 +687,6 @@ function compileDurableStreamRouteOptions(
 ): WitDurableStreamRouteOptions {
   if (!options || !Array.isArray(options.slots)) {
     throw new TypeError('durableStreams.slots must be an array');
-  }
-
-  const optionalBooleans = [
-    ['allowExternalWrites', options.allowExternalWrites],
-    ['allowStreamDelete', options.allowStreamDelete],
-    ['allowInvocationDelete', options.allowInvocationDelete],
-  ] as const;
-  for (const [name, value] of optionalBooleans) {
-    if (value !== undefined && typeof value !== 'boolean') {
-      throw new TypeError(`durableStreams.${name} must be a boolean`);
-    }
   }
 
   if (options.load !== undefined) {
@@ -634,9 +720,6 @@ function compileDurableStreamRouteOptions(
         contentType: slot.contentType,
       };
     }),
-    allowExternalWrites: options.allowExternalWrites,
-    allowStreamDelete: options.allowStreamDelete,
-    allowInvocationDelete: options.allowInvocationDelete,
     load:
       options.load === undefined
         ? undefined
@@ -651,8 +734,11 @@ function compileDurableStreamRouteOptions(
 export function pathVariableNames(segments: readonly PathSegment[]): Set<string> {
   const names = new Set<string>();
   for (const s of segments) {
-    if (s.tag === 'path-variable' || s.tag === 'remaining-path-variable') {
-      names.add(s.val.variableName);
+    if (
+      s.tag === 'segment' &&
+      (s.val.tag === 'path-variable' || s.val.tag === 'remaining-path-variable')
+    ) {
+      names.add(s.val.val.variableName);
     }
   }
   return names;

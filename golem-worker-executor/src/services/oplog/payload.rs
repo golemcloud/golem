@@ -115,10 +115,15 @@ pub struct OrderedOplogStart {
 }
 
 pub enum DurableStreamOplogRecord {
+    InvocationReturned {
+        invocation_id: golem_common::model::InvocationId,
+        value: golem_common::model::oplog::ReturnedValue,
+        method_name: Option<String>,
+        component_revision: golem_common::model::component::ComponentRevision,
+    },
     Registered(Option<OplogIndex>, Box<StreamRegisteredRecord>),
     Items(Option<OplogIndex>, StreamItemsRecord),
-    End(Option<OplogIndex>, StreamEndRecord),
-    Cancel(Option<OplogIndex>, StreamCancelRecord),
+    Terminal(Option<OplogIndex>, StreamTerminalRecord),
     Session(Option<OplogIndex>, Box<StreamSessionRecord>),
     InlineEntry(OplogEntry),
 }
@@ -126,10 +131,10 @@ pub enum DurableStreamOplogRecord {
 impl DurableStreamOplogRecord {
     pub(super) fn serialize(&self) -> Result<Vec<u8>, String> {
         match self {
+            Self::InvocationReturned { value, .. } => serialize(value),
             Self::Registered(_, record) => serialize(record),
             Self::Items(_, record) => serialize(record),
-            Self::End(_, record) => serialize(record),
-            Self::Cancel(_, record) => serialize(record),
+            Self::Terminal(_, record) => serialize(record),
             Self::Session(_, record) => serialize(record),
             Self::InlineEntry(_) => Ok(Vec::new()),
         }
@@ -137,6 +142,17 @@ impl DurableStreamOplogRecord {
 
     pub(super) fn into_entry(self, raw: RawOplogPayload) -> Result<OplogEntry, String> {
         match self {
+            Self::InvocationReturned {
+                invocation_id,
+                value,
+                method_name,
+                component_revision,
+            } => Ok(OplogEntry::agent_invocation_returned(
+                invocation_id,
+                raw.into_payload_with_cache(Arc::new(value))?,
+                method_name,
+                component_revision,
+            )),
             Self::Registered(entity_parent_start_index, record) => {
                 Ok(OplogEntry::stream_registered(
                     entity_parent_start_index,
@@ -152,19 +168,14 @@ impl DurableStreamOplogRecord {
                     Some(summary),
                 ))
             }
-            Self::End(entity_parent_start_index, record) => {
-                let summary = DurableStreamEventSummary::end(&record);
-                Ok(OplogEntry::stream_end(
+            Self::Terminal(entity_parent_start_index, record) => {
+                let summary = DurableStreamEventSummary::terminal(&record);
+                Ok(OplogEntry::stream_terminal(
                     entity_parent_start_index,
                     raw.into_payload_with_cache(Arc::new(record))?,
                     Some(summary),
                 ))
             }
-            Self::Cancel(entity_parent_start_index, record) => Ok(OplogEntry::stream_cancel(
-                entity_parent_start_index,
-                raw.into_payload_with_cache(Arc::new(record))?,
-                Some(DurableStreamEventSummary::Cancelled),
-            )),
             Self::Session(entity_parent_start_index, record) => {
                 let summary = DurableStreamEventSummary::session(&record);
                 Ok(OplogEntry::stream_session(
@@ -179,6 +190,17 @@ impl DurableStreamOplogRecord {
 
     pub fn into_inline_entry(self) -> OplogEntry {
         match self {
+            Self::InvocationReturned {
+                invocation_id,
+                value,
+                method_name,
+                component_revision,
+            } => OplogEntry::agent_invocation_returned(
+                invocation_id,
+                OplogPayload::Inline(Box::new(value)),
+                method_name,
+                component_revision,
+            ),
             Self::Registered(entity_parent_start_index, record) => OplogEntry::stream_registered(
                 entity_parent_start_index,
                 OplogPayload::Inline(record),
@@ -192,19 +214,14 @@ impl DurableStreamOplogRecord {
                     Some(summary),
                 )
             }
-            Self::End(entity_parent_start_index, record) => {
-                let summary = DurableStreamEventSummary::end(&record);
-                OplogEntry::stream_end(
+            Self::Terminal(entity_parent_start_index, record) => {
+                let summary = DurableStreamEventSummary::terminal(&record);
+                OplogEntry::stream_terminal(
                     entity_parent_start_index,
                     OplogPayload::Inline(Box::new(record)),
                     Some(summary),
                 )
             }
-            Self::Cancel(entity_parent_start_index, record) => OplogEntry::stream_cancel(
-                entity_parent_start_index,
-                OplogPayload::Inline(Box::new(record)),
-                Some(DurableStreamEventSummary::Cancelled),
-            ),
             Self::Session(entity_parent_start_index, record) => {
                 let summary = DurableStreamEventSummary::session(&record);
                 OplogEntry::stream_session(

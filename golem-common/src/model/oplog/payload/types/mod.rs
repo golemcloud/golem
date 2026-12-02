@@ -18,9 +18,12 @@ use std::ops::Bound;
 
 use bigdecimal::BigDecimal;
 use bit_vec::BitVec;
-use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use desert_rust::BinaryCodec;
 use golem_schema::schema::wit::wire::ValueNodeIndex as NodeIndex;
+use jiff::{
+    Timestamp,
+    civil::{Date, DateTime, Time},
+};
 use mac_address::MacAddress;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -28,7 +31,8 @@ use wasmtime_wasi::p2::bindings::sockets::network::ErrorCode as SocketErrorCode;
 
 use crate::base_model::TransactionId;
 use crate::base_model::durable_stream::{
-    StreamBindingRecord, StreamCancelRole, StreamConsumerObservation, StreamRegistrationInvocation,
+    SessionStreamRole, StreamBindingRecord, StreamConsumerObservation, StreamEndpointSide,
+    StreamRegistrationInvocation,
 };
 use crate::base_model::oplog::attachment::{ToolAttachmentId, ToolAttachmentTerminal};
 pub use crate::base_model::tool::{
@@ -105,8 +109,39 @@ pub struct SecretRevealAudit {
 #[desert(evolution())]
 pub enum SecretRevealError {
     Unavailable(String),
-    VersionNotFound(u64),
     Internal(String),
+}
+
+/// Value-free refusals of secret egress operations. Infrastructure failures are not refusals.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    BinaryCodec,
+    golem_schema_derive::IntoSchema,
+    golem_schema_derive::FromSchema,
+    thiserror::Error,
+)]
+#[desert(evolution())]
+pub enum SecretEgressError {
+    #[error("secret egress is unavailable for this invocation")]
+    UnsupportedInvocation,
+    #[error("principal-secret authorization is unavailable")]
+    UnsupportedOwner,
+    #[error("invalid secret handle")]
+    InvalidHandle,
+    #[error("secret hold permission denied")]
+    HoldDenied,
+    #[error("secret egress network permission denied")]
+    NetworkDenied,
+    #[error("secret is unavailable")]
+    Unavailable,
+    #[error("secret destination rejected")]
+    DestinationRejected,
+    #[error("secret stand-in is unavailable for this holder")]
+    StandInUnavailable,
 }
 
 #[derive(
@@ -238,9 +273,30 @@ pub struct SerializableDateTime {
     golem_schema_derive::FromSchema,
 )]
 #[desert(evolution())]
-pub struct SerializableFileTimes {
+pub struct SerializableFileStat {
+    pub kind: SerializableFileKind,
+    pub link_count: u64,
+    pub size: u64,
     pub data_access_timestamp: Option<SerializableDateTime>,
     pub data_modification_timestamp: Option<SerializableDateTime>,
+}
+
+/// The kind of a node in an agent's filesystem.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    BinaryCodec,
+    golem_schema_derive::IntoSchema,
+    golem_schema_derive::FromSchema,
+)]
+#[desert(evolution())]
+pub enum SerializableFileKind {
+    RegularFile,
+    Directory,
+    SymbolicLink,
 }
 
 #[derive(
@@ -343,6 +399,43 @@ pub enum SerializableSocketError {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SerializableSocketErrorCode(SocketErrorCode);
+
+/// The error of a P2 TCP stream operation. A trap is never recorded.
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    BinaryCodec,
+    golem_schema_derive::IntoSchema,
+    golem_schema_derive::FromSchema,
+)]
+#[desert(evolution())]
+pub enum SerializableTcpStreamError {
+    Closed,
+    LastOperationFailed(SerializableTcpStreamFailure),
+}
+
+/// The failure of a P2 TCP stream operation, kept so that replay gives the guest the same error,
+/// with the same `network-error-code`.
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    BinaryCodec,
+    golem_schema_derive::IntoSchema,
+    golem_schema_derive::FromSchema,
+)]
+#[desert(evolution())]
+pub struct SerializableTcpStreamFailure {
+    /// The errno of an I/O error that the OS reported.
+    pub os_error: Option<i32>,
+    /// The socket error code of an I/O error without an errno, or the socket error code that a
+    /// native P2 TCP stream failed with; `None` if the error is neither.
+    pub code: Option<SerializableSocketErrorCode>,
+    pub message: String,
+}
 
 #[derive(
     Debug,
@@ -623,6 +716,22 @@ pub enum SerializableP3HttpBodyChunk {
     Cancelled,
 }
 
+/// The result of one canonical write to an HTTP request body or trailers future.
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    BinaryCodec,
+    golem_schema_derive::IntoSchema,
+    golem_schema_derive::FromSchema,
+)]
+#[desert(evolution())]
+pub enum SerializableP3HttpWriteOutcome {
+    Completed(u64),
+    Dropped(u64),
+    Cancelled(u64),
+}
+
 /// One persisted unit of a P3 HTTP *outgoing request* body stream.
 ///
 /// The request body produced by the guest is recorded frame-by-frame as
@@ -697,6 +806,8 @@ pub enum SerializableP3TcpChunk {
 )]
 pub struct AgentMetadataForGuests {
     pub agent_id: AgentId,
+    pub agent_type_name: Option<crate::model::agent::AgentTypeName>,
+    pub fingerprint: crate::model::AgentFingerprint,
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
     pub config: BTreeMap<String, String>,
@@ -704,22 +815,6 @@ pub struct AgentMetadataForGuests {
     pub component_revision: ComponentRevision,
     pub retry_count: u64,
     pub environment_id: EnvironmentId,
-}
-
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Eq,
-    BinaryCodec,
-    golem_schema_derive::IntoSchema,
-    golem_schema_derive::FromSchema,
-)]
-#[desert(evolution())]
-pub enum SerializableStreamError {
-    Closed,
-    LastOperationFailed(String),
-    Trap(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, BinaryCodec)]
@@ -773,6 +868,25 @@ pub struct SerializableP3UdpDatagram {
     pub remote_address: SerializableP3IpSocketAddress,
 }
 
+/// How a P3 UDP call changed the local endpoint of its socket.
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    BinaryCodec,
+    golem_schema_derive::IntoSchema,
+    golem_schema_derive::FromSchema,
+)]
+#[desert(evolution())]
+pub enum SerializableP3UdpEndpoint {
+    /// The local address of the socket changed to this address: an implicit bind, or the
+    /// interface address that a connect selected for a wildcard bind.
+    Bound(SerializableP3IpSocketAddress),
+    /// The socket could not get its recorded local address back after recovery.
+    Lost,
+}
+
 #[derive(
     Debug,
     Clone,
@@ -790,6 +904,133 @@ pub enum SerializableP3IpNameLookupError {
     TemporaryResolverFailure,
     PermanentResolverFailure,
     Other(Option<String>),
+}
+
+/// The record type of a `golem:network/dns` lookup.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    BinaryCodec,
+    golem_schema_derive::IntoSchema,
+    golem_schema_derive::FromSchema,
+)]
+#[desert(evolution())]
+pub enum SerializableDnsRecordType {
+    A,
+    Aaaa,
+    Cname,
+    Mx,
+    Ns,
+    Ptr,
+    Srv,
+    Txt,
+    Caa,
+    Soa,
+    Naptr,
+}
+
+/// One record of a `golem:network/dns` answer.
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    BinaryCodec,
+    golem_schema_derive::IntoSchema,
+    golem_schema_derive::FromSchema,
+)]
+#[desert(evolution())]
+pub struct SerializableDnsRecord {
+    pub ttl: u32,
+    pub data: SerializableDnsRecordData,
+}
+
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    BinaryCodec,
+    golem_schema_derive::IntoSchema,
+    golem_schema_derive::FromSchema,
+)]
+#[desert(evolution())]
+pub enum SerializableDnsRecordData {
+    A(SerializableIpAddress),
+    Aaaa(SerializableIpAddress),
+    Cname(String),
+    Mx {
+        preference: u16,
+        exchange: String,
+    },
+    Ns(String),
+    Ptr(String),
+    Srv {
+        priority: u16,
+        weight: u16,
+        port: u16,
+        target: String,
+    },
+    Txt(Vec<Vec<u8>>),
+    Caa {
+        issuer_critical: bool,
+        tag: String,
+        value: Vec<u8>,
+    },
+    Soa {
+        mname: String,
+        rname: String,
+        serial: u32,
+        refresh: u32,
+        retry: u32,
+        expire: u32,
+        minimum: u32,
+    },
+    Naptr {
+        order: u16,
+        preference: u16,
+        flags: String,
+        services: String,
+        regexp: String,
+        replacement: String,
+    },
+}
+
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    BinaryCodec,
+    golem_schema_derive::IntoSchema,
+    golem_schema_derive::FromSchema,
+)]
+#[desert(evolution())]
+pub enum SerializableDnsError {
+    AccessDenied,
+    InvalidName,
+    NameNotFound,
+    NoData,
+    TemporaryResolverFailure,
+    PermanentResolverFailure,
+}
+
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    BinaryCodec,
+    golem_schema_derive::IntoSchema,
+    golem_schema_derive::FromSchema,
+)]
+#[desert(evolution())]
+pub enum SerializableFileLockError {
+    Cycle,
+    Timeout,
 }
 
 #[derive(
@@ -829,41 +1070,6 @@ pub enum SerializableP3SocketErrorCode {
     golem_schema_derive::FromSchema,
 )]
 #[desert(evolution())]
-pub enum SerializableInvokeResult {
-    Failed(String),
-    FailedClassified {
-        kind: SerializableHostFailureKind,
-        message: String,
-    },
-    Pending,
-    Completed(Result<SchemaValue, SerializableRpcError>),
-}
-
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    BinaryCodec,
-    golem_schema_derive::IntoSchema,
-    golem_schema_derive::FromSchema,
-)]
-#[desert(evolution())]
-pub enum SerializableHostFailureKind {
-    Transient,
-    Permanent,
-}
-
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    BinaryCodec,
-    golem_schema_derive::IntoSchema,
-    golem_schema_derive::FromSchema,
-)]
-#[desert(evolution())]
 pub enum SerializableRpcError {
     ProtocolError {
         details: String,
@@ -880,6 +1086,42 @@ pub enum SerializableRpcError {
     RemoteAgentError {
         error: Box<crate::model::agent::AgentError>,
     },
+    Conflict {
+        details: String,
+    },
+    /// The awaited invocation was cancelled before it started.
+    Cancelled {
+        details: String,
+    },
+    /// A cancellation found the invocation already running.
+    CannotCancelRunning {
+        details: String,
+    },
+}
+
+/// The lifecycle state of an accepted invocation, as `invocation.status` observed it.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    BinaryCodec,
+    golem_schema_derive::IntoSchema,
+    golem_schema_derive::FromSchema,
+)]
+#[desert(evolution())]
+pub enum SerializableInvocationStatus {
+    Pending,
+    Scheduled,
+    Running,
+    Waiting,
+    Retrying,
+    Interrupted,
+    Completed,
+    Failed,
+    Cancelled,
+    BackgroundFailed,
 }
 
 #[derive(
@@ -925,6 +1167,64 @@ pub struct SerializableToolStructuredResult {
     pub result: Option<SerializableToolResultValue>,
 }
 
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    BinaryCodec,
+    golem_schema_derive::IntoSchema,
+    golem_schema_derive::FromSchema,
+)]
+#[desert(evolution())]
+pub struct RemoteResultReference {
+    pub index: crate::model::OplogIndex,
+    pub session_key: StreamRegistrationInvocation,
+}
+
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    BinaryCodec,
+    golem_schema_derive::IntoSchema,
+    golem_schema_derive::FromSchema,
+)]
+#[desert(evolution())]
+pub enum RecordedRpcResult {
+    Inline(Result<SchemaValue, SerializableRpcError>),
+    Remote(RemoteResultReference),
+}
+
+#[derive(Debug, Clone, PartialEq, golem_schema_derive::FromSchema)]
+pub struct PublicRpcResponse {
+    pub result: Result<SchemaValue, SerializableRpcError>,
+}
+
+#[derive(
+    Debug, Clone, PartialEq, golem_schema_derive::IntoSchema, golem_schema_derive::FromSchema,
+)]
+pub struct PublicSecretDisguised {
+    pub result: Result<String, SecretEgressError>,
+}
+
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    BinaryCodec,
+    golem_schema_derive::IntoSchema,
+    golem_schema_derive::FromSchema,
+)]
+#[desert(evolution())]
+pub enum RecordedToolResult {
+    Inline(Result<SerializableToolStructuredResult, SerializableToolRpcError>),
+    Remote {
+        reference: RemoteResultReference,
+        graph: crate::schema::SchemaGraph,
+        custom_error: Option<String>,
+    },
+}
+
 /// Schema-native terminal of the generic tool entity invocation. Stdout is deliberately absent:
 /// attachment events and their terminal are owned by the live operation rather than the oplog
 /// response.
@@ -938,6 +1238,14 @@ pub struct SerializableToolStructuredResult {
 )]
 #[desert(evolution())]
 pub struct SerializableToolOperationTerminal {
+    pub body_execution: SerializableEntityBodyExecution,
+    pub result: RecordedToolResult,
+    pub admission_refusal: Option<SerializableToolAdmissionRefusal>,
+}
+
+/// The public oplog projects result references to stripped values.
+#[derive(Debug, Clone, PartialEq, golem_schema_derive::FromSchema)]
+pub struct PublicToolOperationTerminal {
     pub body_execution: SerializableEntityBodyExecution,
     pub result: Result<SerializableToolStructuredResult, SerializableToolRpcError>,
     pub admission_refusal: Option<SerializableToolAdmissionRefusal>,
@@ -981,7 +1289,8 @@ pub enum SerializableToolAdmissionRefusal {
     BeforeDurableInputDisposal {
         session: StreamRegistrationInvocation,
         binding: Box<StreamBindingRecord>,
-        role: StreamCancelRole,
+        direction: SessionStreamRole,
+        side: StreamEndpointSide,
     },
 }
 
@@ -1064,19 +1373,6 @@ pub enum SerializableWebsocketError {
     Closed(Option<SerializableWebsocketCloseInfo>),
     Other(String),
     SessionLost,
-}
-
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    BinaryCodec,
-    golem_schema_derive::IntoSchema,
-    golem_schema_derive::FromSchema,
-)]
-#[desert(evolution())]
-pub struct SerializableScheduleId {
-    pub id: Uuid,
 }
 
 #[derive(
@@ -1172,11 +1468,11 @@ pub enum SerializableDbValueNode {
     Float(f32),
     Double(f64),
     Decimal(BigDecimal),
-    Date(NaiveDate),
-    Datetimetz(DateTime<Utc>),
-    Timestamp(NaiveDateTime),
-    Timestamptz(DateTime<Utc>),
-    Time(chrono::NaiveTime),
+    Date(Date),
+    Datetimetz(Timestamp),
+    Timestamp(DateTime),
+    Timestamptz(Timestamp),
+    Time(Time),
     Timetz(TimeTz),
     Interval(Interval),
     Year(u16),
@@ -1206,9 +1502,9 @@ pub enum SerializableDbValueNode {
     Int4range(ValuesRange<i32>),
     Int8range(ValuesRange<i64>),
     Numrange(ValuesRange<BigDecimal>),
-    Tsrange(ValuesRange<NaiveDateTime>),
-    Tstzrange(ValuesRange<DateTime<Utc>>),
-    Daterange(ValuesRange<NaiveDate>),
+    Tsrange(ValuesRange<DateTime>),
+    Tstzrange(ValuesRange<Timestamp>),
+    Daterange(ValuesRange<Date>),
     Money(i64),
     Oid(u32),
     Enumeration(Enumeration),
@@ -1266,7 +1562,7 @@ pub struct Interval {
 )]
 #[desert(evolution())]
 pub struct TimeTz {
-    pub time: chrono::NaiveTime,
+    pub time: Time,
     pub offset: i32,
 }
 

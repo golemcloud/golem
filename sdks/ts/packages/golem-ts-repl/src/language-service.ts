@@ -324,7 +324,7 @@ export class LanguageService {
   ): Array<{ name: string; signature: string }> | undefined {
     if (!isValidIdentifier(agentTypeName)) return;
 
-    const constructorMethod = this.getAgentTypePrimaryFactoryMethodName(agentTypeName);
+    const constructorMethod = 'upsert';
 
     // Use Awaited<> to unwrap Promise if constructor method is async
     const sourceText =
@@ -373,7 +373,7 @@ export class LanguageService {
   getAgentTypePrimaryFactoryMethodSignature(agentTypeName: string): string | undefined {
     if (!isValidIdentifier(agentTypeName)) return;
 
-    const constructorMethod = this.getAgentTypePrimaryFactoryMethodName(agentTypeName);
+    const constructorMethod = 'upsert';
 
     const sourceText =
       this.snippetImports + `const __agentType = ${agentTypeName};\n` + 'void __agentType;\n';
@@ -410,10 +410,6 @@ export class LanguageService {
       .join(', ');
 
     return `${agentTypeName}.${constructorMethod}(${parameters})`;
-  }
-
-  private getAgentTypePrimaryFactoryMethodName(agentTypeName: string): 'get' | 'newPhantom' {
-    return this.config.agents[agentTypeName]?.mode === 'ephemeral' ? 'newPhantom' : 'get';
   }
 
   private getSnippetPlaceholderCompletions(
@@ -629,12 +625,7 @@ function getAccessEndingAt(
   return best;
 }
 
-const REMOTE_METHOD_OPERATIONS = new Set([
-  'abortable',
-  'trigger',
-  'schedule',
-  'scheduleCancelable',
-]);
+const REMOTE_METHOD_OPERATIONS = new Set(['abortable', 'trigger', 'schedule']);
 
 function getRemoteMethodAccessFromTarget(
   target: tsm.Node,
@@ -1578,15 +1569,12 @@ function getRemoteMethodExpansion(
   );
   const scheduleArgs = joinParameterTexts(scheduleAtText, argsText);
   const abortableArgs = joinParameterTexts(abortSignalText, argsText);
-  const cancellationTokenText =
-    getRemoteMethodFunctionReturn(type, 'scheduleCancelable', checker, node) ?? 'CancellationToken';
 
   const lines = [
     `(${argsText}): Promise<${returnText}>;`,
     `abortable: (${abortableArgs}) => Promise<${returnText}>;`,
     `trigger: (${argsText}) => void;`,
     `schedule: (${scheduleArgs}) => void;`,
-    `scheduleCancelable: (${scheduleArgs}) => ${cancellationTokenText};`,
   ];
 
   return lines.map((line) => line.replace(/\(\)/g, '()')).join('\n');
@@ -1694,21 +1682,6 @@ function getRemoteMethodFunctionParam(
       )
     : fallbackType;
   return `${parameterName}: ${paramType}`;
-}
-
-function getRemoteMethodFunctionReturn(
-  type: tsm.Type,
-  propertyName: string,
-  checker: tsm.TypeChecker,
-  location: tsm.Node,
-): string | undefined {
-  const signature = getRemoteMethodFunctionSignature(type, propertyName, checker, location);
-  const returnType = signature?.getReturnType();
-  if (!returnType) return;
-
-  return stripImportTypePrefix(
-    checker.getTypeText(returnType, location, ts.TypeFormatFlags.NoTruncation),
-  );
 }
 
 function getRemoteMethodFunctionSignature(

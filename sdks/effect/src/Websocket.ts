@@ -281,7 +281,10 @@ export const isSessionLost = (
  */
 export interface ConnectOptions {
   /**
-   * Reconstruction behavior after recovery. Absence uses the host default.
+   * Reconstruction behavior after recovery. Absence sends no policy, so the host default
+   * `report-connection-loss` applies: after reconstruction the next operation fails with a
+   * `SessionLost` cause (see {@link isSessionLost}). Choose `reconnect-automatically` only when
+   * the peer accepts a new session in place of the lost one.
    * @since 1.6.0
    * @category models
    */
@@ -299,7 +302,7 @@ export interface Writer extends Socket.Writer {
 /** An Effect socket with Golem's compatibility helpers. */
 export interface GolemSocket extends Omit<Socket.Socket, "writer"> {
   readonly writer: Effect.Effect<Writer, never, Scope.Scope>
-  readonly runString: <A, E, R>(
+  readonly runString: <A = void, E = never, R = never>(
     handler: (chunk: string) => Effect.Effect<A, E, R> | void,
   ) => Effect.Effect<void, Socket.SocketError | E, Scope.Scope | R>
 }

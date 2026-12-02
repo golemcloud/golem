@@ -22,11 +22,11 @@ import {
   AgentConstructor,
   AgentDependency,
   AgentError,
+  A2aDetails,
   AgentMethod,
   AgentType,
   InputSchema,
   OutputSchema,
-  Principal as HostPrincipal,
   Snapshotting,
 } from 'golem:agent/common@2.0.0';
 import { Result } from 'golem:agent/host@2.0.0';
@@ -37,6 +37,8 @@ import {
   mergeGraphDefs,
   resolveShapeType,
   SchemaGraph,
+  SchemaType,
+  schemaContainsStream,
   schemaShapesMatch,
   schemaValueFromWit,
   schemaValueToWit,
@@ -45,10 +47,11 @@ import {
 import { AgentClassName } from './agentClassName';
 import { AgentTypeRegistry } from './internal/registry/agentTypeRegistry';
 import { AgentInitiatorRegistry } from './internal/registry/agentInitiatorRegistry';
-import { getRawSelfAgentId } from './host/hostapi';
+import { getSelfAgentId } from './host/hostapi';
 import { createCustomError, invalidInput, invalidMethod } from './internal/agentError';
-import { sdkPrincipalFromHost } from './principal';
-import { ParsedAgentId } from './agentId';
+import type { InvocationContext } from './caller';
+import { assertNotLiveValue } from './liveValues';
+import type { AgentId } from './agentId';
 import { isSqliteResource, restoreDatabases, takeDatabases } from './internal/databaseSnapshot';
 import { MultipartPart } from './internal/multipart';
 import type { SnapshotTransport } from './internal/resolvedAgent';
@@ -63,6 +66,7 @@ import { compileSchema } from './schema/adapter';
 import { SchemaCodec, SchemaValueWriter, invocationSchemaValueReader } from './schema/codec';
 import { StandardSchemaV1 } from './schema/standardSchema';
 import type {
+  A2aSpec,
   AgentImplementation,
   AgentMetadataSpec,
   IdRecord,
@@ -93,7 +97,7 @@ import {
   CachePolicy,
 } from 'golem:agent/common@2.0.0';
 
-const reservedStateFields = new Set(['config', 'getId', 'getPhantomId', 'getPrincipal']);
+const reservedStateFields = new Set(['config', 'getId']);
 
 /**
  * Resolve a method's `readOnly` option to the WIT `read-only-config`, or
@@ -103,7 +107,6 @@ const reservedStateFields = new Set(['config', 'getId', 'getPhantomId', 'getPrin
  */
 function resolveReadOnly(
   readOnly: boolean | ReadOnlyOption | undefined,
-  usesPrincipal: boolean,
 ): ReadOnlyConfig | undefined {
   if (!readOnly) return undefined;
   const opt: ReadOnlyOption = readOnly === true ? {} : readOnly;
@@ -116,7 +119,7 @@ function resolveReadOnly(
   } else {
     cachePolicy = { tag: 'ttl', val: cache.ttlNanos };
   }
-  return { cachePolicy, usesPrincipal };
+  return { cachePolicy };
 }
 
 /** A named parameter and its compiled codec, in declaration order. */
@@ -141,12 +144,12 @@ export interface AgentRuntime {
   name: string;
   className: AgentClassName;
   agentType: AgentType;
-  readId(input: SchemaValueTree, principal: HostPrincipal): Record<string, unknown>;
+  readId(input: SchemaValueTree): Record<string, unknown>;
   runtimeMethods: Map<
     string,
     {
       hasInput: boolean;
-      read(input: SchemaValueTree, principal: HostPrincipal): unknown;
+      read(input: SchemaValueTree): unknown;
       write(value: unknown): Promise<SchemaValueTree | undefined>;
     }
   >;
@@ -302,12 +305,10 @@ export function registerAgentType(
 
 function compileNamedInputReader(
   codecs: NamedCodec[],
-): (input: SchemaValueTree, principal: HostPrincipal) => Record<string, unknown> {
-  const expected = codecs.filter((c) => c.codec.autoInjected !== 'principal').length;
-  const direct = codecs.every(
-    (c) => c.codec.autoInjected === 'principal' || c.codec.invocationDirect,
-  );
-  return (input, principal) => {
+): (input: SchemaValueTree) => Record<string, unknown> {
+  const expected = codecs.length;
+  const direct = codecs.every((c) => c.codec.invocationDirect);
+  return (input) => {
     // Unexpected resources retain the ordinary lifting and cleanup boundary.
     if (
       direct &&
@@ -328,9 +329,7 @@ function compileNamedInputReader(
         return Object.fromEntries(
           codecs.map(({ name, codec }) => [
             name,
-            codec.autoInjected === 'principal'
-              ? sdkPrincipalFromHost(principal)
-              : codec.invocationDirect!.read(reader, fields[index++]),
+            codec.invocationDirect!.read(reader, fields[index++]),
           ]),
         );
       });
@@ -340,12 +339,7 @@ function compileNamedInputReader(
       throw new TypeError(`expected a record with ${expected} user-supplied fields`);
     let index = 0;
     return Object.fromEntries(
-      codecs.map(({ name, codec }) => [
-        name,
-        codec.autoInjected === 'principal'
-          ? sdkPrincipalFromHost(principal)
-          : codec.fromValue(value.fields[index++]),
-      ]),
+      codecs.map(({ name, codec }) => [name, codec.fromValue(value.fields[index++])]),
     );
   };
 }
@@ -429,27 +423,60 @@ function validateHttpConsistency(
   const mountVars = httpMount ? pathVariableNames(httpMount.pathPrefix) : new Set<string>();
 
   if (httpMount) {
-    const selector = httpMount.phantomIdBinding;
+    const selector = httpMount.agentIdBinding;
+    if (httpMount.createRoute !== undefined) {
+      if (!selector) throw new Error('Create routes require an agent ID binding');
+      if (pathVariableNames(httpMount.createRoute).size) {
+        throw new Error('Create routes cannot contain captures');
+      }
+      if (
+        httpMount.createRoute.some(
+          (segment) =>
+            segment.tag === 'segment' &&
+            segment.val.tag === 'literal' &&
+            (!segment.val.val ||
+              segment.val.val === '.' ||
+              segment.val.val === '..' ||
+              /[\x00-\x1f\x7f/\\]/.test(segment.val.val)),
+        )
+      ) {
+        throw new Error('Create routes require valid literal or system segments');
+      }
+    }
     if (selector) {
       const { name: selectorName } = selector.val;
-      if (!selectorName) {
-        throw new Error('Phantom selector must have a nonempty name');
+      if (
+        typeof selectorName !== 'string' ||
+        !selectorName ||
+        !['path', 'query'].includes(selector.tag)
+      ) {
+        throw new Error('Agent ID binding must have a valid source and nonempty name');
       }
-      if (typeof selector.val.optional !== 'boolean') {
-        throw new Error('Phantom selector optionality must be a boolean');
+      if (httpMount.phantomAgent) {
+        throw new Error('Agent ID binding cannot use phantomAgent');
       }
       if (selector.tag === 'path') {
         if (
-          idNames.has(selectorName) ||
           httpMount.pathPrefix.filter(
-            (s) => s.tag === 'path-variable' && s.val.variableName === selectorName,
+            (s) =>
+              s.tag === 'segment' &&
+              s.val.tag === 'path-variable' &&
+              s.val.val.variableName === selectorName,
           ).length !== 1
         ) {
-          throw new Error(
-            'Phantom path selector must name exactly one mount capture, not an id field',
-          );
+          throw new Error('Agent ID path selector must name exactly one mount capture');
         }
         mountVars.delete(selectorName);
+      }
+      if (
+        mountVars.size ||
+        httpMount.pathPrefix.some(
+          (segment) => segment.tag === 'segment' && segment.val.tag === 'remaining-path-variable',
+        )
+      ) {
+        throw new Error(
+          'Agent ID binding cannot mix constructor captures: ' + [...mountVars].join(', '),
+        );
       }
       for (const mc of methodCodecs.values()) {
         for (const ep of mc.httpEndpoints) {
@@ -457,12 +484,16 @@ function validateHttpConsistency(
             (selector.tag === 'query' &&
               ep.queryVars.some((q) => q.queryParamName === selectorName)) ||
             (selector.tag === 'path' && pathVariableNames(ep.pathSuffix).has(selectorName)) ||
-            (ep.durableStreams &&
+            ((ep.mode ??
+              (mc.inputCodecs.some((input) => schemaContainsStream(input.codec.graph)) ||
+              (mc.output.tag === 'single' && schemaContainsStream(mc.output.codec.graph))
+                ? 'durable-streams'
+                : 'plain')) === 'durable-streams' &&
               selector.tag === 'query' &&
               ['offset', 'cursor', 'live'].includes(selectorName))
           ) {
             throw new Error(
-              'Phantom selector conflicts with an endpoint binding or durable-stream control',
+              'Agent ID binding conflicts with an endpoint binding or durable-stream control',
             );
           }
         }
@@ -497,7 +528,67 @@ function validateHttpConsistency(
       for (const h of ep.headerVars) {
         assertEndpointVar(name, mc.name, h.variableName, 'header', inputNames, mountVars);
       }
+      const explicitQuery = new Set(ep.queryVars.map((q) => q.variableName));
+      const bound = new Set([
+        ...pathVariableNames(ep.pathSuffix),
+        ...explicitQuery,
+        ...ep.headerVars.map((h) => h.variableName),
+      ]);
+      const implicitQuery =
+        ep.httpMethod.tag === 'method' && ['get', 'head', 'delete'].includes(ep.httpMethod.val.tag);
+      for (const input of mc.inputCodecs) {
+        if (!explicitQuery.has(input.name) && !(implicitQuery && !bound.has(input.name))) continue;
+        // Stream resource slots are classified by the registry's route compiler.
+        const shape = resolveShapeType(input.codec.graph, input.codec.graph.root);
+        if (!explicitQuery.has(input.name) && shape?.tag === 'stream') continue;
+        if (
+          httpMount.agentIdBinding?.tag === 'query' &&
+          !bound.has(input.name) &&
+          input.name === httpMount.agentIdBinding.val.name
+        ) {
+          throw new Error('Agent ID binding conflicts with an implicit query input');
+        }
+        if (!isQueryShape(input.codec.graph, input.codec.graph.root)) {
+          throw new Error(
+            `Agent "${name}" method "${mc.name}" input "${input.name}" cannot bind from query: expected a scalar, scalar list, scalar map, or outer option`,
+          );
+        }
+      }
     }
+  }
+}
+
+function isQueryShape(graph: SchemaGraph, type: SchemaType, collections = true): boolean {
+  const shape = resolveShapeType(graph, type);
+  if (!shape) return false;
+  switch (shape.tag) {
+    case 'bool':
+    case 's8':
+    case 's16':
+    case 's32':
+    case 's64':
+    case 'u8':
+    case 'u16':
+    case 'u32':
+    case 'u64':
+    case 'f32':
+    case 'f64':
+    case 'char':
+    case 'string':
+    case 'enum':
+      return true;
+    case 'option':
+      return collections && isQueryShape(graph, shape.element);
+    case 'list':
+      return collections && isQueryShape(graph, shape.element, false);
+    case 'map':
+      return (
+        collections &&
+        isQueryShape(graph, shape.key, false) &&
+        isQueryShape(graph, shape.value, false)
+      );
+    default:
+      return false;
   }
 }
 
@@ -535,17 +626,13 @@ function assembleAgentType(
 
   const encoder = new GraphEncoder(mergeGraphDefs(graphs));
 
-  // A bare `s.principal()` parameter is auto-injected from the caller (the host
-  // supplies the `Principal`, so it carries NO wire field); every other parameter
-  // is user-supplied. Matches the base SDK's `auto-injected(principal)` source.
+  // Every parameter is supplied by the caller. The invocation context reaches a handler
+  // out of band and is not part of the input schema.
   const encodeInput = (codecs: NamedCodec[]): InputSchema => ({
     tag: 'parameters',
     val: codecs.map((c) => ({
       name: c.name,
-      source:
-        c.codec.autoInjected === 'principal'
-          ? { tag: 'auto-injected', val: 'principal' }
-          : { tag: 'user-supplied' },
+      source: { tag: 'user-supplied' },
       schema: encoder.encodeType(c.codec.graph.root),
       metadata: emptyMetadata(),
     })),
@@ -553,17 +640,20 @@ function assembleAgentType(
 
   const constructorInput = encodeInput(idCodecs);
 
+  if (metadata.serial === false) {
+    throw new Error(
+      `Agent "${name}": non-serial agents are not supported yet; remove serial: false`,
+    );
+  }
+
   // Compile the HTTP mount (if any), then validate mount + endpoint variable
   // consistency against the id record / method inputs (registry-free checks;
   // the decorator-era validators are param-registry coupled and unusable here).
   const router = metadata.router ? compileRouterMount(metadata.router) : undefined;
   const httpMount: HttpMountDetails | undefined =
     router?.mount ?? (metadata.http ? compileHttpMount(name, metadata.http) : undefined);
-  if (
-    httpMount?.phantomIdBinding &&
-    (metadata.mode === 'ephemeral' || router || httpMount.filesystemBindings.length)
-  ) {
-    throw new Error('Phantom selectors require a regular durable mount without file exposure');
+  if (httpMount?.agentIdBinding && (metadata.mode === 'ephemeral' || router)) {
+    throw new Error('Agent ID bindings require a regular durable mount');
   }
   if (router) {
     if (
@@ -591,7 +681,6 @@ function assembleAgentType(
         if (
           mc.inputCodecs.length !== 1 ||
           mc.inputCodecs[0].name !== 'request' ||
-          mc.inputCodecs[0].codec.autoInjected !== undefined ||
           mc.output.tag !== 'single' ||
           !schemaShapesMatch(
             mc.inputCodecs[0].codec.graph,
@@ -625,43 +714,48 @@ function assembleAgentType(
   }
   if (httpMount?.filesystemBindings.length) {
     const captures = httpMount.pathPrefix.flatMap((segment) =>
-      segment.tag === 'path-variable' ? [segment.val.variableName] : [],
+      segment.tag === 'segment' && segment.val.tag === 'path-variable'
+        ? [segment.val.val.variableName]
+        : [],
     );
     if (
       router ||
       metadata.mode === 'ephemeral' ||
       httpMount.phantomAgent ||
-      httpMount.pathPrefix.some((segment) => segment.tag === 'remaining-path-variable') ||
+      httpMount.pathPrefix.some(
+        (segment) => segment.tag === 'segment' && segment.val.tag === 'remaining-path-variable',
+      ) ||
       httpMount.pathPrefix.some(
         (segment) =>
-          segment.tag === 'literal' &&
-          (!segment.val ||
-            segment.val === '.' ||
-            segment.val === '..' ||
-            /[\x00-\x1f\x7f/\\]/.test(segment.val)),
+          segment.tag === 'segment' &&
+          segment.val.tag === 'literal' &&
+          (!segment.val.val ||
+            segment.val.val === '.' ||
+            segment.val.val === '..' ||
+            /[\x00-\x1f\x7f/\\]/.test(segment.val.val)),
       ) ||
-      captures.length !== idCodecs.length ||
-      idCodecs.some(
-        (c) =>
-          c.codec.autoInjected !== undefined ||
-          captures.filter((v) => v === c.name).length !== 1 ||
-          ![
-            'string',
-            'char',
-            'bool',
-            'enum',
-            'u8',
-            'u16',
-            'u32',
-            'u64',
-            's8',
-            's16',
-            's32',
-            's64',
-            'f32',
-            'f64',
-          ].includes(resolveShapeType(c.codec.graph, c.codec.graph.root)?.tag ?? ''),
-      )
+      (!httpMount.agentIdBinding &&
+        (captures.length !== idCodecs.length ||
+          idCodecs.some(
+            (c) =>
+              captures.filter((v) => v === c.name).length !== 1 ||
+              ![
+                'string',
+                'char',
+                'bool',
+                'enum',
+                'u8',
+                'u16',
+                'u32',
+                'u64',
+                's8',
+                's16',
+                's32',
+                's64',
+                'f32',
+                'f64',
+              ].includes(resolveShapeType(c.codec.graph, c.codec.graph.root)?.tag ?? ''),
+          )))
     ) {
       throw new Error(
         'File exposure requires a durable non-phantom agent with every constructor parameter bound exactly once in the mount',
@@ -669,6 +763,7 @@ function assembleAgentType(
     }
   }
   validateHttpConsistency(name, httpMount, idCodecs, methodCodecs);
+  const a2a = metadata.a2a ? compileA2a(name, metadata.a2a, methodCodecs) : undefined;
 
   const methods: AgentMethod[] = [];
   for (const mc of methodCodecs.values()) {
@@ -681,10 +776,7 @@ function assembleAgentType(
       description: mc.meta.description ?? '',
       promptHint: mc.meta.promptHint,
       httpEndpoint: mc.httpEndpoints,
-      readOnly: resolveReadOnly(
-        mc.meta.readOnly,
-        mc.inputCodecs.some(({ codec }) => codec.autoInjected === 'principal'),
-      ),
+      readOnly: resolveReadOnly(mc.meta.readOnly),
       inputSchema: encodeInput(mc.inputCodecs),
       outputSchema,
     });
@@ -714,12 +806,52 @@ function assembleAgentType(
     methods,
     dependencies: resolveDependencies(name, metadata.dependencies ?? []),
     mode: metadata.mode ?? 'durable',
+    serial: true,
     httpMount,
     snapshotting: toWitSnapshotting(metadata.snapshotting),
     config: configDeclarations.map((d) => ({
       source: d.source,
       path: d.path,
       valueType: encoder.encodeType(d.graph.root),
+    })),
+    a2a,
+  };
+}
+
+/**
+ * Check what the SDK sees of an A2A handler: the method exists and takes one
+ * `s.multimodal()` input. The host checks the rest of the handler's shape when
+ * the component is deployed.
+ */
+function compileA2a(
+  name: string,
+  spec: A2aSpec,
+  methodCodecs: Map<string, MethodCodec>,
+): A2aDetails {
+  const method = methodCodecs.get(spec.handler);
+  if (method === undefined) {
+    throw new Error(
+      `Agent "${name}" declares A2A handler "${spec.handler}", but it has no method with that name`,
+    );
+  }
+  if (
+    method.inputCodecs.length !== 1 ||
+    method.inputCodecs[0].codec.graph.root.metadata.role?.tag !== 'standard-multimodal'
+  ) {
+    throw new Error(
+      `Agent "${name}" A2A handler "${spec.handler}" must take exactly one s.multimodal() input`,
+    );
+  }
+  return {
+    handler: spec.handler,
+    accepts: [...(spec.accepts ?? [])],
+    produces: [...(spec.produces ?? [])],
+    skills: (spec.skills ?? []).map((skill) => ({
+      id: skill.id,
+      name: skill.name,
+      description: skill.description,
+      tags: [...(skill.tags ?? [])],
+      examples: [...(skill.examples ?? [])],
     })),
   };
 }
@@ -732,7 +864,7 @@ function assembleAgentType(
 class ResolvedAgentImpl {
   constructor(
     private readonly reg: AgentRuntime,
-    /** The handler `this`: state fields + `getId`/`getPhantomId` helpers. */
+    /** The handler `this`: state fields and the `getId` helper. */
     private readonly instance: Record<string, unknown>,
     private readonly methods: Record<string, (...args: unknown[]) => unknown>,
     /** Optional user-supplied snapshot serializer (`implement({ snapshot })`). */
@@ -748,14 +880,14 @@ class ResolvedAgentImpl {
     return this.reg.agentType;
   }
 
-  getId(): ParsedAgentId {
-    return getRawSelfAgentId();
+  getId(): AgentId {
+    return getSelfAgentId();
   }
 
   async invoke(
     methodName: string,
     methodArgs: SchemaValueTree,
-    principal: HostPrincipal,
+    ctx: InvocationContext,
   ): Promise<Result<SchemaValueTree | undefined, AgentError>> {
     const mc = this.reg.runtimeMethods.get(methodName);
     if (!mc) {
@@ -774,7 +906,7 @@ class ResolvedAgentImpl {
 
     let args: unknown;
     try {
-      args = await mc.read(methodArgs, principal);
+      args = await mc.read(methodArgs);
     } catch (e) {
       return {
         tag: 'err',
@@ -786,14 +918,13 @@ class ResolvedAgentImpl {
 
     let result: unknown;
     try {
-      result = !mc.hasInput
-        ? await handler.call(this.instance)
-        : await handler.call(this.instance, args);
+      result = await handler.call(this.instance, mc.hasInput ? args : {}, ctx);
     } catch (e) {
       return { tag: 'err', val: createCustomError(errorMessage(e)) };
     }
 
     try {
+      assertNotLiveValue(result);
       return { tag: 'ok', val: await mc.write(result) };
     } catch (e) {
       return {
@@ -808,7 +939,7 @@ class ResolvedAgentImpl {
   //  - typed  (`snapshotting: { state }`): JSON of ONLY the schema-validated state
   //           fields of `this`, plus a `db:<field>` part per in-memory SQLite
   //           database and the location of each file-backed database.
-  // The principal/version envelope is added by the guest (`src/index.ts`).
+  // The version envelope is added by the guest (`src/index.ts`).
   async saveSnapshot(): Promise<SnapshotTransport> {
     if (this.reg.multipartSnapshotSchema) {
       const saved = await this.customSnapshot!.save!.call(this.instance);
@@ -910,6 +1041,17 @@ async function validateSnapshotState(
   return restored;
 }
 
+/** Adds the invocation's `caller` to a context record without reading it before it is used. */
+function withCaller<T extends object>(
+  ctx: InvocationContext,
+  fields: T,
+): T & Pick<InvocationContext, 'caller'> {
+  return Object.defineProperty({ ...fields }, 'caller', {
+    enumerable: true,
+    get: () => ctx.caller,
+  }) as T & Pick<InvocationContext, 'caller'>;
+}
+
 /** Register the agent's initiator. On `initiate`, decode id, run `init`, wire handlers. */
 export function registerAgentInitiator(
   reg: AgentRuntime,
@@ -926,16 +1068,13 @@ export function registerAgentInitiator(
   }
   const resolveContext = (
     constructorInput: SchemaValueTree | { readonly tag: 'record'; readonly fields: readonly [] },
-    principal: HostPrincipal,
   ):
     | { tag: 'err'; val: AgentError }
     | {
         tag: 'ok';
         val: {
           idRecord: Record<string, unknown>;
-          agentId: ParsedAgentId;
-          phantomId: ReturnType<ParsedAgentId['parsedWire']>[2];
-          sdkPrincipal: ReturnType<typeof sdkPrincipalFromHost>;
+          agentId: AgentId;
           config: ReturnType<typeof buildConfigAccessor>;
         };
       } => {
@@ -945,7 +1084,7 @@ export function registerAgentInitiator(
         'valueNodes' in constructorInput
           ? constructorInput
           : { valueNodes: [{ tag: 'record-value' as const, val: [] }], root: 0 };
-      idRecord = reg.readId(wireInput, principal);
+      idRecord = reg.readId(wireInput);
     } catch (e) {
       return {
         tag: 'err',
@@ -955,17 +1094,7 @@ export function registerAgentInitiator(
       };
     }
 
-    const agentId = getRawSelfAgentId();
-    if (!agentId.value.startsWith(reg.name)) {
-      return {
-        tag: 'err',
-        val: createCustomError(
-          `Expected the container name to start with "${reg.name}", got "${agentId.value}"`,
-        ),
-      };
-    }
-    const [, , phantomId] = agentId.parsedWire();
-    const sdkPrincipal = sdkPrincipalFromHost(principal);
+    const agentId = getSelfAgentId();
 
     // Fresh-reading config accessor; shared by `init` (via context) and the
     // handler `this`. Each getter re-fetches on access (config may change
@@ -974,7 +1103,7 @@ export function registerAgentInitiator(
 
     return {
       tag: 'ok',
-      val: { idRecord, agentId, phantomId, sdkPrincipal, config },
+      val: { idRecord, agentId, config },
     };
   };
 
@@ -982,7 +1111,7 @@ export function registerAgentInitiator(
     state: object,
     context: Extract<ReturnType<typeof resolveContext>, { tag: 'ok' }>['val'],
   ): ResolvedAgentImpl => {
-    const { sdkPrincipal, config } = context;
+    const { config } = context;
     const instance: Record<string, unknown> = { ...(state as Record<string, unknown>) };
     for (const key of Object.keys(instance)) {
       if (reservedStateFields.has(key)) {
@@ -992,9 +1121,7 @@ export function registerAgentInitiator(
         );
       }
     }
-    instance.getId = getRawSelfAgentId;
-    instance.getPhantomId = () => getRawSelfAgentId().parsedWire()[2];
-    instance.getPrincipal = () => sdkPrincipal;
+    instance.getId = getSelfAgentId;
     instance.config = config;
     return new ResolvedAgentImpl(
       reg,
@@ -1005,22 +1132,22 @@ export function registerAgentInitiator(
   };
 
   AgentInitiatorRegistry.register(reg.className, {
-    async initiate(constructorInput: SchemaValueTree, principal: HostPrincipal) {
-      const resolved = resolveContext(constructorInput, principal);
+    async initiate(constructorInput: SchemaValueTree, ctx: InvocationContext) {
+      const resolved = resolveContext(constructorInput);
       if (resolved.tag === 'err') return resolved;
-      const { idRecord, phantomId, sdkPrincipal, config } = resolved.val;
+      const { idRecord, config } = resolved.val;
 
       // `init` may be synchronous or async (return a Promise); awaiting a plain
       // value is a no-op, so both forms work. The guest `initialize`/load-snapshot
       // paths await the initiate result.
       let state: object;
       try {
-        state = await impl.init({
-          id: idRecord as never,
-          principal: sdkPrincipal,
-          phantomId,
-          config,
-        });
+        state = await impl.init(
+          withCaller(ctx, {
+            id: idRecord as never,
+            config,
+          }),
+        );
         return {
           tag: 'ok',
           val: complete(state, resolved.val) as never,
@@ -1032,10 +1159,10 @@ export function registerAgentInitiator(
         };
       }
     },
-    async loadSnapshot(constructorInput, principal, bytes, mimeType, databases, parts = new Map()) {
-      const resolved = resolveContext(constructorInput, principal);
+    async loadSnapshot(constructorInput, ctx, bytes, mimeType, databases, parts = new Map()) {
+      const resolved = resolveContext(constructorInput);
       if (resolved.tag === 'err') return resolved;
-      const { idRecord, phantomId, sdkPrincipal, config } = resolved.val;
+      const { idRecord, config } = resolved.val;
       let state: object;
       try {
         if (reg.multipartSnapshotSchema) {
@@ -1059,13 +1186,11 @@ export function registerAgentInitiator(
           ).load;
           state = await load(
             { state: savedState, parts },
-            {
+            withCaller(ctx, {
               id: idRecord as never,
               agentId: resolved.val.agentId,
-              principal: sdkPrincipal,
-              phantomId,
               config,
-            },
+            }),
           );
         } else {
           if (parts.size > 0) {
@@ -1079,13 +1204,14 @@ export function registerAgentInitiator(
               AgentImplementation<IdRecord, MethodsRecord, ConfigSpec, object, boolean>['snapshot']
             >;
             const load = snapshot.load;
-            state = await load(bytes, {
-              id: idRecord as never,
-              agentId: resolved.val.agentId,
-              principal: sdkPrincipal,
-              phantomId,
-              config,
-            });
+            state = await load(
+              bytes,
+              withCaller(ctx, {
+                id: idRecord as never,
+                agentId: resolved.val.agentId,
+                config,
+              }),
+            );
           } else if (reg.snapshotStateSchema) {
             state = await validateSnapshotState(
               reg.snapshotStateSchema,

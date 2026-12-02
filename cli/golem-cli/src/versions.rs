@@ -44,10 +44,11 @@ pub mod build_tool {
 // The Go toolchain the CLI builds Go components with.
 //
 // Go components need a Go runtime patched with `runtime.wasiOnIdle` (async
-// components deadlock without it) and `runtime.wasiIdleTimer` (Go timers fire
+// components deadlock without it) and `runtime.wasiIdleWait` (Go timers fire
 // while a component waits on the host, with the async runtime fork below) and,
 // for durable replay, without the goroutine scheduling-latency sampler, whose
-// clock reads depend on execution history. Golem maintains that toolchain as a fork of Go and releases the
+// clock reads depend on execution history, and with goroutine-local host
+// context and runtime domains, which `durability.Run` needs. Golem maintains that toolchain as a fork of Go and releases the
 // bootstrap trees componentize-go expects; the CLI installs the pinned release
 // into componentize-go's own toolchain directory and puts it on PATH for every
 // Go command, so builds never depend on which Go the developer has installed.
@@ -57,7 +58,7 @@ pub mod build_tool {
 // downloaded archive against these hashes before it unpacks it.
 pub mod go_toolchain {
     pub const REPO: &str = "golemcloud/go";
-    pub const TAG: &str = "go1.27.1-golem.4";
+    pub const TAG: &str = "go1.27.1-golem.6";
 
     /// The bootstrap archive the release publishes for each platform, as Go's
     /// os and arch, with its sha256 (the release's `.sha256` assets).
@@ -65,27 +66,27 @@ pub mod go_toolchain {
         (
             "linux",
             "amd64",
-            "ce4606c4e2999d0325ec503a4e0d4ebd7c9ce64a5c56c5e486a2f599bc7fdd25",
+            "c179447b00aa0a444ac811e710d734de3b09f7302aac6ebffe8c15a0a1d5c338",
         ),
         (
             "linux",
             "arm64",
-            "d858db87053150ed80693445dbdf2c092c8eb53c132c3ea285e393b781a1bdbc",
+            "e9f2cfeab35c7388863dbf94e66f387e9f2953702ef987c4ff650d6baeeb748b",
         ),
         (
             "darwin",
             "amd64",
-            "6209b04a7a1ce12aa1e0c2f777dfc0632fc48357adfeb57983874da6092544ce",
+            "21de094ce4d0bf3f5f0cd50ef1d6c12cd0c8243596da046ea83c416b8eb69fae",
         ),
         (
             "darwin",
             "arm64",
-            "a4b59a191a216d584d03d3b32cfb2aaf1f00e26976f0a0230611282e2b3c0d9c",
+            "2fcd5d593968a4d91ac7a6ba571559cb30183d2b8297982014f92468cae16d53",
         ),
         (
             "windows",
             "amd64",
-            "8aef86fdd0b5073307bedf3752b8551b89f932f84f6721f5baa14c9525eed093",
+            "9b494024acc44f171281124a2a35aa9fadc4e3be0aac6c09f4a842542a1d614c",
         ),
     ];
 }
@@ -103,7 +104,7 @@ pub mod go_dep {
     // component replaces the upstream module with it, since a `replace` in the
     // SDK's own go.mod does not reach the components that depend on it.
     pub const GO_PKG_MODULE: &str = "go.bytecodealliance.org/pkg";
-    pub const GO_PKG_FORK: &str = "github.com/golemcloud/go-pkg v0.2.3-golem.1";
+    pub const GO_PKG_FORK: &str = "github.com/golemcloud/go-pkg v0.2.3-golem.2";
 }
 
 pub mod effect_dep {
@@ -130,6 +131,9 @@ pub mod rust_dep {
     pub const LOG: &str = "0.4.29";
     pub const SERDE: &str = "1";
     pub const SERDE_JSON: &str = "1";
+    pub const WIT_BINDGEN_GIT: &str = env!("GOLEM_RUST_WIT_BINDGEN_GIT");
+    pub const WIT_BINDGEN_REV: &str = env!("GOLEM_RUST_WIT_BINDGEN_REV");
+    pub const WIT_BINDGEN_VERSION: &str = env!("GOLEM_RUST_WIT_BINDGEN_VERSION");
 }
 
 pub mod scala_dep {

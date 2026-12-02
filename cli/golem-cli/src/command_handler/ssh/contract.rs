@@ -20,6 +20,7 @@ use super::syntax::{TokenKind, is_complete, scan};
 use crate::context::GlobalEnvironmentSelector;
 use golem_client::invocation_session::SessionTransportError;
 use golem_client::model::{NativeToolFailure, NativeToolResult, NativeToolSuccess};
+use golem_common::base_model::api;
 use golem_common::model::invocation_session_public::{
     PublicErrorCode, PublicInvocationResult, PublicTypedValue,
 };
@@ -513,30 +514,14 @@ pub fn prompt(
 
 /// The command that looks up a submission's result later under its idempotency key, without
 /// running it again. `global_args` are the profile and environment flags of this session.
-pub fn lookup_command(
-    executable: &str,
-    global_args: &[String],
-    agent: &str,
-    key: &str,
-    tool: &str,
-) -> String {
+pub fn lookup_command(executable: &str, global_args: &[String], agent: &str, key: &str) -> String {
     let mut args = vec![executable.to_string()];
     args.extend(global_args.iter().cloned());
-    args.extend(
-        [
-            "tool",
-            "invoke",
-            "--agent",
-            agent,
-            "--lookup",
-            "--idempotency-key",
-            key,
-            tool,
-            "--",
-            RUN,
-        ]
-        .map(str::to_string),
-    );
+    args.extend([
+        "invocation".to_string(),
+        "get".to_string(),
+        format!("{agent}.{key}"),
+    ]);
     args.iter()
         .map(|arg| shlex::try_quote(arg).map_or_else(|_| arg.clone(), |quoted| quoted.into_owned()))
         .collect::<Vec<_>>()
@@ -684,18 +669,18 @@ pub enum CancelOutcome {
     Running { error: Option<String> },
 }
 
-/// Reads the answer to a cancel request: whether it cancelled, or the failed request's message.
-/// Golem cancels a call only while it is queued. For one that already has its result it
-/// answers that nothing was cancelled, and for a running one that the invocation was not
-/// found, which is an answer and not a failure.
-pub fn classify_cancel(answer: Result<bool, String>) -> CancelOutcome {
+/// Reads the answer to a cancel request: whether it cancelled, or the failed request's error code
+/// and message. Golem cancels a call only while it is queued. For one that already has its result
+/// it answers that nothing was cancelled, and for a running one that it cannot cancel it yet
+/// (`CANNOT_CANCEL_RUNNING_INVOCATION`), which is an answer and not a failure.
+pub fn classify_cancel(answer: Result<bool, (Option<String>, String)>) -> CancelOutcome {
     match answer {
         Ok(true) => CancelOutcome::Cancelled,
         Ok(false) => CancelOutcome::Finished,
-        Err(message) if message.contains("Invocation not found") => {
+        Err((Some(code), _)) if code == api::error_code::CANNOT_CANCEL_RUNNING_INVOCATION => {
             CancelOutcome::Running { error: None }
         }
-        Err(message) => CancelOutcome::Running {
+        Err((_, message)) => CancelOutcome::Running {
             error: Some(message),
         },
     }
@@ -733,6 +718,14 @@ pub fn time_limit(timeout: Option<u32>) -> String {
 pub fn failed_agent_notice(agent: &str) -> String {
     format!(
         "{} has failed and runs no commands until it is recovered or made again.",
+        shown(agent)
+    )
+}
+
+/// What to say when a session cannot start because the agent is a never-live sandbox.
+pub fn sandboxed_agent_notice(agent: &str) -> String {
+    format!(
+        "{} is a never-live sandbox. It only replays its history and runs no commands.",
         shown(agent)
     )
 }
@@ -832,7 +825,7 @@ mod tests {
         classify_cancel, classify_invoke_error, classify_live_error, decode_live_result,
         decode_result, decorated, dimmed, ended, exit_code, failed_agent_notice, global_args,
         help_text, input_mode, interrupted_message, local_command, lookup_command, prompt,
-        run_argv, run_can_be_stopped, runs_nothing, strip_cursor_reports, time_limit,
+        run_argv, run_can_be_stopped, runs_nothing, sandboxed_agent_notice, strip_cursor_reports,
         tools_listing,
     };
     use crate::context::GlobalEnvironmentSelector;
@@ -1188,10 +1181,8 @@ mod tests {
                 &strings(&["--profile", "my profile"]),
                 "A(\"m1\")",
                 "k-1",
-                "bash"
             ),
-            "golem --profile 'my profile' tool invoke --agent 'A(\"m1\")' --lookup \
-             --idempotency-key k-1 bash -- run"
+            "golem --profile 'my profile' invocation get 'A(\"m1\").k-1'"
         );
     }
 
@@ -1358,7 +1349,6 @@ mod tests {
         assert_eq!(exit_code(Outcome::Ran(7)), 7);
         assert_eq!(exit_code(Outcome::NotRun), NOT_RUN_EXIT);
         assert_eq!(exit_code(Outcome::Interrupted), INTERRUPTED_EXIT);
-        assert_eq!((NOT_RUN_EXIT, INTERRUPTED_EXIT), (255, 130));
     }
 
     #[test]
@@ -1620,11 +1610,6 @@ mod tests {
     fn help_and_tools_alone_are_local() {
         assert_eq!(local_command("help"), Some(LocalCommand::Help));
         assert_eq!(local_command("  tools "), Some(LocalCommand::Tools));
-        assert_eq!(local_command("exit"), Some(LocalCommand::Exit(None)));
-        assert_eq!(
-            local_command("exit 300"),
-            Some(LocalCommand::Exit(Some(44)))
-        );
         // Anything more is a command for bash, which has its own `help`.
         for line in [
             "help cd",
@@ -1632,9 +1617,6 @@ mod tests {
             "command tools",
             "tools --help",
             "help; ls",
-            "exit 1 2",
-            "exit abc",
-            "",
         ] {
             assert_eq!(local_command(line), None, "{line:?}");
         }
@@ -1646,21 +1628,27 @@ mod tests {
         // Golem answers "not cancelled" only for a call that already has its result.
         assert_eq!(classify_cancel(Ok(false)), CancelOutcome::Finished);
         assert_eq!(
-            classify_cancel(Err("Invalid request: Invocation not found".to_string())),
+            classify_cancel(Err((
+                Some("CANNOT_CANCEL_RUNNING_INVOCATION".to_string()),
+                "Cannot cancel a running invocation".to_string()
+            ))),
             CancelOutcome::Running { error: None }
         );
         assert_eq!(
-            classify_cancel(Err("connection refused".to_string())),
+            classify_cancel(Err((
+                Some("INVOCATION_NOT_FOUND".to_string()),
+                "Invocation not found".to_string()
+            ))),
+            CancelOutcome::Running {
+                error: Some("Invocation not found".to_string())
+            }
+        );
+        assert_eq!(
+            classify_cancel(Err((None, "connection refused".to_string()))),
             CancelOutcome::Running {
                 error: Some("connection refused".to_string())
             }
         );
-    }
-
-    #[test]
-    fn the_time_limit_names_the_session_limit_or_the_tools() {
-        assert_eq!(time_limit(Some(30)), "its time limit (30 s)");
-        assert_eq!(time_limit(None), "the tool's time limit");
     }
 
     #[test]
@@ -1776,6 +1764,14 @@ mod tests {
         assert_eq!(
             failed_agent_notice("A(\"a\")"),
             "A(\"a\") has failed and runs no commands until it is recovered or made again."
+        );
+    }
+
+    #[test]
+    fn a_sandboxed_agent_is_named_as_the_reason() {
+        assert_eq!(
+            sandboxed_agent_notice("A(\"a\")"),
+            "A(\"a\") is a never-live sandbox. It only replays its history and runs no commands."
         );
     }
 

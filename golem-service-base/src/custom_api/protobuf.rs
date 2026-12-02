@@ -18,11 +18,11 @@ use super::{
 use super::{CorsOptions, SecuritySchemeDetails};
 use super::{PathSegment, PathSegmentType, RequestBodySchema, RouteBehaviour};
 use crate::custom_api::{
-    AgentFilesystemBehaviour, AgentRouteMode, CallAgentBehaviour, CompiledInputSchema,
-    CompiledOutputSchema, CompiledSchema, ConstructorParameter, CorsPreflightBehaviour,
-    CorsPreflightMethodPolicy, DurableStreamRepresentation, DurableStreamRouteLoadPolicy,
-    DurableStreamRoutePolicy, DurableStreamSlot, DurableStreamSlotDirection, HttpRouterBehaviour,
-    MethodParameter, OriginPattern, PhantomSelection, QueryOrHeaderType, RouteMatch,
+    AgentSelection, CallAgentBehaviour, CompiledInputSchema, CompiledOutputSchema, CompiledSchema,
+    ConstructorParameter, CorsPreflightBehaviour, CorsPreflightMethodPolicy, CreateAgentBehaviour,
+    DurableStreamRepresentation, DurableStreamRouteLoadPolicy, DurableStreamRoutePolicy,
+    DurableStreamSlot, DurableStreamSlotDirection, MethodParameter, MountAgent, MountAgentMethod,
+    MountBehaviour, MountFileSource, MountTarget, OriginPattern, QueryOrHeaderType, RouteMatch,
     RouterFileIndexEntry, RouterMethod, SecuritySchemeRouteSecurity,
     SessionFromHeaderRouteSecurity, WebhookCallbackBehaviour,
 };
@@ -233,17 +233,7 @@ impl TryFrom<proto::golem::customapi::RouteBehaviour> for RouteBehaviour {
                     .durable_streams
                     .map(TryInto::try_into)
                     .transpose()?,
-                route_mode: match proto::golem::customapi::route_behaviour::AgentRouteMode::try_from(
-                    call_agent.route_mode,
-                ) {
-                    Ok(proto::golem::customapi::route_behaviour::AgentRouteMode::Rest) => {
-                        AgentRouteMode::Rest
-                    }
-                    Ok(
-                        proto::golem::customapi::route_behaviour::AgentRouteMode::DurableStreams,
-                    ) => AgentRouteMode::DurableStreams,
-                    _ => return Err("Invalid or missing agent route mode".into()),
-                },
+                route_mode: call_agent.route_mode.try_into()?,
                 component_id: call_agent
                     .component_id
                     .ok_or("Missing component_id")?
@@ -262,9 +252,9 @@ impl TryFrom<proto::golem::customapi::RouteBehaviour> for RouteBehaviour {
                     .into_iter()
                     .map(TryInto::try_into)
                     .collect::<Result<_, _>>()?,
-                phantom_selection: call_agent
-                    .phantom_selection
-                    .ok_or("Missing phantom_selection")?
+                agent_selection: call_agent
+                    .agent_selection
+                    .ok_or("Missing agent_selection")?
                     .try_into()?,
                 method_name: call_agent.method_name,
                 method_input: call_agent
@@ -344,63 +334,148 @@ impl TryFrom<proto::golem::customapi::RouteBehaviour> for RouteBehaviour {
                     scheme,
                 }))
             }
-            Kind::HttpRouter(value) => Ok(RouteBehaviour::HttpRouter(HttpRouterBehaviour {
-                component_id: value
-                    .component_id
-                    .ok_or("Missing component_id")?
-                    .try_into()?,
-                component_revision: value.component_revision.try_into()?,
-                agent_type: AgentTypeName(value.agent_type),
-                constructor_input: value
-                    .constructor_input
-                    .ok_or("Missing constructor_input")?
-                    .try_into()?,
-                handler: value.handler.map(TryInto::try_into).transpose()?,
-                openapi_provider_method: value
-                    .openapi_provider_method
-                    .map(TryInto::try_into)
-                    .transpose()?,
-                static_bindings: value
-                    .static_bindings
+            Kind::CreateAgent(value) => Ok(RouteBehaviour::CreateAgent(CreateAgentBehaviour {
+                agent: value.agent.ok_or("Missing create agent")?.try_into()?,
+                location: value
+                    .location
                     .into_iter()
                     .map(TryInto::try_into)
                     .collect::<Result<_, _>>()?,
-                file_index: decode_file_index(value.file_index)?,
+            })),
+            Kind::Mount(value) => Ok(RouteBehaviour::Mount(MountBehaviour {
+                handler: value.handler.map(TryInto::try_into).transpose()?,
+                openapi_provider: value.openapi_provider.map(TryInto::try_into).transpose()?,
+                files: value.files.ok_or("Missing mount files")?.try_into()?,
+                file_bindings: value
+                    .file_bindings
+                    .into_iter()
+                    .map(TryInto::try_into)
+                    .collect::<Result<_, _>>()?,
                 file_response_headers: value
                     .file_response_headers
                     .into_iter()
                     .map(Into::into)
                     .collect(),
             })),
-            Kind::AgentFilesystem(value) => {
-                Ok(RouteBehaviour::AgentFilesystem(AgentFilesystemBehaviour {
-                    component_id: value
-                        .component_id
-                        .ok_or("Missing component_id")?
-                        .try_into()?,
-                    component_revision: value.component_revision.try_into()?,
-                    agent_type: AgentTypeName(value.agent_type),
-                    constructor_input: value
-                        .constructor_input
-                        .ok_or("Missing constructor_input")?
-                        .try_into()?,
-                    constructor_parameters: value
-                        .constructor_parameters
+        }
+    }
+}
+
+impl TryFrom<proto::golem::customapi::route_behaviour::MountAgent> for MountAgent {
+    type Error = String;
+
+    fn try_from(
+        value: proto::golem::customapi::route_behaviour::MountAgent,
+    ) -> Result<Self, Self::Error> {
+        Ok(Self {
+            component_id: value
+                .component_id
+                .ok_or("Missing component_id")?
+                .try_into()?,
+            component_revision: value.component_revision.try_into()?,
+            agent_type: AgentTypeName(value.agent_type),
+            agent_selection: value
+                .agent_selection
+                .ok_or("Missing mount agent_selection")?
+                .try_into()?,
+            constructor_input: value
+                .constructor_input
+                .ok_or("Missing constructor_input")?
+                .try_into()?,
+            constructor_parameters: value
+                .constructor_parameters
+                .into_iter()
+                .map(TryInto::try_into)
+                .collect::<Result<_, _>>()?,
+        })
+    }
+}
+
+impl From<MountAgent> for proto::golem::customapi::route_behaviour::MountAgent {
+    fn from(value: MountAgent) -> Self {
+        Self {
+            component_id: Some(value.component_id.into()),
+            component_revision: value.component_revision.into(),
+            agent_type: value.agent_type.0,
+            agent_selection: Some(value.agent_selection.into()),
+            constructor_input: Some(value.constructor_input.into()),
+            constructor_parameters: value
+                .constructor_parameters
+                .into_iter()
+                .map(Into::into)
+                .collect(),
+        }
+    }
+}
+
+impl TryFrom<proto::golem::customapi::route_behaviour::MountTarget> for MountTarget {
+    type Error = String;
+
+    fn try_from(
+        value: proto::golem::customapi::route_behaviour::MountTarget,
+    ) -> Result<Self, Self::Error> {
+        use proto::golem::customapi::route_behaviour::mount_target::Kind;
+        match value.kind.ok_or("Missing MountTarget.kind")? {
+            Kind::AgentMethod(value) => Ok(Self::AgentMethod(MountAgentMethod {
+                agent: value.agent.ok_or("Missing target agent")?.try_into()?,
+                method: value.method.ok_or("Missing target method")?.try_into()?,
+            })),
+        }
+    }
+}
+
+impl From<MountTarget> for proto::golem::customapi::route_behaviour::MountTarget {
+    fn from(value: MountTarget) -> Self {
+        use proto::golem::customapi::route_behaviour::{MountAgentMethod, mount_target::Kind};
+        let MountTarget::AgentMethod(value) = value;
+        Self {
+            kind: Some(Kind::AgentMethod(MountAgentMethod {
+                agent: Some(value.agent.into()),
+                method: Some(value.method.into()),
+            })),
+        }
+    }
+}
+
+impl TryFrom<proto::golem::customapi::route_behaviour::MountFileSource> for MountFileSource {
+    type Error = String;
+
+    fn try_from(
+        value: proto::golem::customapi::route_behaviour::MountFileSource,
+    ) -> Result<Self, Self::Error> {
+        use proto::golem::customapi::route_behaviour::mount_file_source::Kind;
+        match value.kind.ok_or("Missing MountFileSource.kind")? {
+            Kind::Router(value) => Ok(Self::Router {
+                agent: value.agent.ok_or("Missing file source agent")?.try_into()?,
+                file_index: decode_file_index(value.file_index)?,
+            }),
+            Kind::Live(value) => Ok(Self::Live {
+                agent: value.try_into()?,
+            }),
+        }
+    }
+}
+
+impl From<MountFileSource> for proto::golem::customapi::route_behaviour::MountFileSource {
+    fn from(value: MountFileSource) -> Self {
+        use proto::golem::customapi::route_behaviour::{RouterFiles, mount_file_source::Kind};
+        Self {
+            kind: Some(match value {
+                MountFileSource::Router { agent, file_index } => Kind::Router(RouterFiles {
+                    agent: Some(agent.into()),
+                    file_index: file_index
                         .into_iter()
-                        .map(TryInto::try_into)
-                        .collect::<Result<_, _>>()?,
-                    filesystem_bindings: value
-                        .filesystem_bindings
-                        .into_iter()
-                        .map(TryInto::try_into)
-                        .collect::<Result<_, _>>()?,
-                    file_response_headers: value
-                        .file_response_headers
-                        .into_iter()
-                        .map(Into::into)
+                        .map(|entry| {
+                            proto::golem::customapi::route_behaviour::RouterFileIndexEntry {
+                                path: entry.path,
+                                blob_key: entry.blob_key.0.as_blake3_hash().as_bytes().to_vec(),
+                                size: entry.size,
+                            }
+                        })
                         .collect(),
-                }))
-            }
+                }),
+                MountFileSource::Live { agent } => Kind::Live(agent.into()),
+            }),
         }
     }
 }
@@ -455,50 +530,43 @@ fn decode_file_index(
         .collect()
 }
 
-impl TryFrom<proto::golem::customapi::route_behaviour::PhantomSelection> for PhantomSelection {
+impl TryFrom<proto::golem::customapi::route_behaviour::AgentSelection> for AgentSelection {
     type Error = String;
 
     fn try_from(
-        value: proto::golem::customapi::route_behaviour::PhantomSelection,
+        value: proto::golem::customapi::route_behaviour::AgentSelection,
     ) -> Result<Self, Self::Error> {
-        use proto::golem::customapi::route_behaviour::phantom_selection::Selection;
+        use proto::golem::customapi::route_behaviour::agent_selection::Selection;
         Ok(
-            match value
-                .selection
-                .ok_or("Missing PhantomSelection.selection")?
-            {
-                Selection::Policy(phantom) => Self::Policy { phantom },
-                Selection::Original(_) => Self::Original,
+            match value.selection.ok_or("Missing AgentSelection.selection")? {
+                Selection::Key(_) => Self::Key,
+                Selection::Fresh(_) => Self::Fresh,
                 Selection::PathIndex(index) => Self::Path {
                     index: index.into(),
                 },
                 Selection::Query(query) => {
-                    if query.name.is_empty() {
-                        return Err("Phantom query selector name cannot be empty".into());
+                    if query.is_empty()
+                        || query.trim() != query
+                        || query.chars().any(char::is_control)
+                    {
+                        return Err("Agent query selector name must be nonempty and contain no surrounding whitespace or control characters".into());
                     }
-                    Self::Query {
-                        name: query.name,
-                        optional: query.optional,
-                    }
+                    Self::Query { name: query }
                 }
             },
         )
     }
 }
 
-impl From<PhantomSelection> for proto::golem::customapi::route_behaviour::PhantomSelection {
-    fn from(value: PhantomSelection) -> Self {
-        use proto::golem::customapi::route_behaviour::{
-            PhantomQuery, phantom_selection::Selection,
-        };
+impl From<AgentSelection> for proto::golem::customapi::route_behaviour::AgentSelection {
+    fn from(value: AgentSelection) -> Self {
+        use proto::golem::customapi::route_behaviour::agent_selection::Selection;
         Self {
             selection: Some(match value {
-                PhantomSelection::Policy { phantom } => Selection::Policy(phantom),
-                PhantomSelection::Original => Selection::Original(Default::default()),
-                PhantomSelection::Path { index } => Selection::PathIndex(index.into()),
-                PhantomSelection::Query { name, optional } => {
-                    Selection::Query(PhantomQuery { name, optional })
-                }
+                AgentSelection::Key => Selection::Key(Default::default()),
+                AgentSelection::Fresh => Selection::Fresh(Default::default()),
+                AgentSelection::Path { index } => Selection::PathIndex(index.into()),
+                AgentSelection::Query { name } => Selection::Query(name),
             }),
         }
     }
@@ -519,7 +587,7 @@ impl From<RouteBehaviour> for proto::golem::customapi::RouteBehaviour {
                 agent_mode,
                 constructor_input,
                 constructor_parameters,
-                phantom_selection,
+                agent_selection,
                 method_name,
                 method_input,
                 body,
@@ -532,10 +600,7 @@ impl From<RouteBehaviour> for proto::golem::customapi::RouteBehaviour {
                     proto::golem::customapi::route_behaviour::CallAgent {
                         base_path_variables,
                         durable_streams: durable_streams.map(Into::into),
-                        route_mode: match route_mode {
-                            AgentRouteMode::Rest => proto::golem::customapi::route_behaviour::AgentRouteMode::Rest as i32,
-                            AgentRouteMode::DurableStreams => proto::golem::customapi::route_behaviour::AgentRouteMode::DurableStreams as i32,
-                        },
+                        route_mode: golem_schema::proto::golem::http::HttpRouteMode::from(route_mode) as i32,
                         component_id: Some(component_id.into()),
                         component_revision: component_revision.into(),
                         agent_type: agent_type.0,
@@ -545,7 +610,7 @@ impl From<RouteBehaviour> for proto::golem::customapi::RouteBehaviour {
                             .into_iter()
                             .map(Into::into)
                             .collect(),
-                        phantom_selection: Some(phantom_selection.into()),
+                        agent_selection: Some(agent_selection.into()),
                         method_name,
                         method_input: Some(method_input.into()),
                         body: Some(body.into()),
@@ -607,23 +672,16 @@ impl From<RouteBehaviour> for proto::golem::customapi::RouteBehaviour {
                     )),
                 }
             }
-            RouteBehaviour::HttpRouter(value) => Self { kind: Some(Kind::HttpRouter(
-                proto::golem::customapi::route_behaviour::HttpRouter {
-                    component_id: Some(value.component_id.into()), component_revision: value.component_revision.into(),
-                    agent_type: value.agent_type.0, constructor_input: Some(value.constructor_input.into()),
-                    handler: value.handler.map(Into::into), openapi_provider_method: value.openapi_provider_method.map(Into::into),
-                    static_bindings: value.static_bindings.into_iter().map(Into::into).collect(),
-                    file_index: value.file_index.into_iter().map(|entry| proto::golem::customapi::route_behaviour::RouterFileIndexEntry {
-                        path: entry.path, blob_key: entry.blob_key.0.as_blake3_hash().as_bytes().to_vec(), size: entry.size
-                    }).collect(),
-                    file_response_headers: value.file_response_headers.into_iter().map(Into::into).collect(),
+            RouteBehaviour::CreateAgent(value) => Self { kind: Some(Kind::CreateAgent(
+                proto::golem::customapi::route_behaviour::CreateAgent {
+                    agent: Some(value.agent.into()),
+                    location: value.location.into_iter().map(Into::into).collect(),
                 })) },
-            RouteBehaviour::AgentFilesystem(value) => Self { kind: Some(Kind::AgentFilesystem(
-                proto::golem::customapi::route_behaviour::AgentFilesystem {
-                    component_id: Some(value.component_id.into()), component_revision: value.component_revision.into(),
-                    agent_type: value.agent_type.0, constructor_input: Some(value.constructor_input.into()),
-                    constructor_parameters: value.constructor_parameters.into_iter().map(Into::into).collect(),
-                    filesystem_bindings: value.filesystem_bindings.into_iter().map(Into::into).collect(),
+            RouteBehaviour::Mount(value) => Self { kind: Some(Kind::Mount(
+                proto::golem::customapi::route_behaviour::Mount {
+                    handler: value.handler.map(Into::into), openapi_provider: value.openapi_provider.map(Into::into),
+                    files: Some(value.files.into()),
+                    file_bindings: value.file_bindings.into_iter().map(Into::into).collect(),
                     file_response_headers: value.file_response_headers.into_iter().map(Into::into).collect(),
                 })) },
         }
@@ -639,6 +697,7 @@ impl TryFrom<proto::golem::customapi::route_behaviour::DurableStreamRoutePolicy>
         value: proto::golem::customapi::route_behaviour::DurableStreamRoutePolicy,
     ) -> Result<Self, Self::Error> {
         Ok(Self {
+            family_id: value.family_id,
             slots: value
                 .slots
                 .into_iter()
@@ -657,6 +716,7 @@ impl From<DurableStreamRoutePolicy>
 {
     fn from(value: DurableStreamRoutePolicy) -> Self {
         Self {
+            family_id: value.family_id,
             slots: value.slots.into_iter().map(Into::into).collect(),
             allow_external_writes: value.allow_external_writes,
             allow_stream_delete: value.allow_stream_delete,
@@ -1216,13 +1276,17 @@ impl TryFrom<proto::golem::customapi::QueryOrHeaderType> for QueryOrHeaderType {
             Kind::Option(opt) => Ok(QueryOrHeaderType::Option {
                 name: opt.name,
                 owner: opt.owner,
-                inner: Box::new(opt.inner.ok_or("Option.inner missing")?.try_into()?),
+                inner: Box::new((*opt.inner.ok_or("Option.inner missing")?).try_into()?),
             }),
 
             Kind::List(list) => Ok(QueryOrHeaderType::List {
                 name: list.name,
                 owner: list.owner,
                 inner: Box::new(list.inner.ok_or("List.inner missing")?.try_into()?),
+            }),
+            Kind::Map(map) => Ok(QueryOrHeaderType::Map {
+                key: map.key.ok_or("Map.key missing")?.try_into()?,
+                value: map.value.ok_or("Map.value missing")?.try_into()?,
             }),
         }
     }
@@ -1239,19 +1303,25 @@ impl From<QueryOrHeaderType> for proto::golem::customapi::QueryOrHeaderType {
                 })
             }
 
-            QueryOrHeaderType::Option { name, owner, inner } => {
-                Kind::Option(proto::golem::customapi::query_or_header_type::Option {
+            QueryOrHeaderType::Option { name, owner, inner } => Kind::Option(Box::new(
+                proto::golem::customapi::query_or_header_type::Option {
                     name,
                     owner,
-                    inner: Some((*inner).into()),
-                })
-            }
+                    inner: Some(Box::new((*inner).into())),
+                },
+            )),
 
             QueryOrHeaderType::List { name, owner, inner } => {
                 Kind::List(proto::golem::customapi::query_or_header_type::List {
                     name,
                     owner,
                     inner: Some((*inner).into()),
+                })
+            }
+            QueryOrHeaderType::Map { key, value } => {
+                Kind::Map(proto::golem::customapi::query_or_header_type::Map {
+                    key: Some(key.into()),
+                    value: Some(value.into()),
                 })
             }
         };
@@ -1287,48 +1357,165 @@ impl From<CorsOptions> for golem_api_grpc::proto::golem::customapi::CorsOptions 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use golem_common::model::agent::{
-        AgentFileContentHash, FileMapping, FileResponseHeader, HttpMethod,
-    };
+    use golem_common::model::agent::{AgentFileContentHash, HttpMethod};
     use golem_common::model::component::{ComponentId, ComponentRevision};
     use golem_common::schema::{InputSchema, OutputSchema, SchemaGraph, SchemaType};
+    use golem_schema::http::{FileMapping, FileResponseHeader};
     use test_r::test;
 
     #[test]
-    fn phantom_selection_roundtrips_and_rejects_missing_wire_selection() {
-        for selection in [
-            PhantomSelection::Policy { phantom: false },
-            PhantomSelection::Policy { phantom: true },
-            PhantomSelection::Original,
-            PhantomSelection::Path { index: 3.into() },
-            PhantomSelection::Query {
-                name: "instance".into(),
-                optional: false,
+    fn query_parameter_recursive_wire_roundtrips() {
+        use prost::Message;
+
+        let scalars = [
+            PathSegmentType::Str,
+            PathSegmentType::Chr,
+            PathSegmentType::F64,
+            PathSegmentType::F32,
+            PathSegmentType::U64,
+            PathSegmentType::S64,
+            PathSegmentType::U32,
+            PathSegmentType::S32,
+            PathSegmentType::U16,
+            PathSegmentType::S16,
+            PathSegmentType::U8,
+            PathSegmentType::S8,
+            PathSegmentType::Bool,
+            PathSegmentType::Uuid,
+            PathSegmentType::Enum(vec!["a".into(), "β".into()]),
+        ];
+        for scalar in scalars {
+            for inner in [
+                QueryOrHeaderType::Primitive(scalar.clone()),
+                QueryOrHeaderType::List {
+                    name: Some("items".into()),
+                    owner: Some("owner".into()),
+                    inner: Box::new(scalar.clone()),
+                },
+                QueryOrHeaderType::Map {
+                    key: scalar.clone(),
+                    value: scalar.clone(),
+                },
+            ] {
+                let parameter = QueryOrHeaderType::Option {
+                    name: Some("optional".into()),
+                    owner: Some("owner".into()),
+                    inner: Box::new(inner),
+                };
+                let wire: proto::golem::customapi::QueryOrHeaderType = parameter.clone().into();
+                let decoded = proto::golem::customapi::QueryOrHeaderType::decode(
+                    wire.encode_to_vec().as_slice(),
+                )
+                .unwrap();
+                assert_eq!(QueryOrHeaderType::try_from(decoded).unwrap(), parameter);
+                let bytes = desert_rust::serialize_to_byte_vec(&parameter).unwrap();
+                let decoded: QueryOrHeaderType = desert_rust::deserialize(&bytes).unwrap();
+                assert_eq!(decoded, parameter);
+            }
+        }
+
+        // Missing recursive children must remain invalid after real byte transport.
+        for child in [
+            None,
+            Some(Box::new(proto::golem::customapi::QueryOrHeaderType {
+                kind: None,
+            })),
+        ] {
+            let wire = proto::golem::customapi::QueryOrHeaderType {
+                kind: Some(proto::golem::customapi::query_or_header_type::Kind::Option(
+                    Box::new(proto::golem::customapi::query_or_header_type::Option {
+                        name: None,
+                        owner: None,
+                        inner: child,
+                    }),
+                )),
+            };
+            let decoded =
+                proto::golem::customapi::QueryOrHeaderType::decode(wire.encode_to_vec().as_slice())
+                    .unwrap();
+            assert!(QueryOrHeaderType::try_from(decoded).is_err());
+        }
+    }
+
+    #[test]
+    fn query_parameter_collection_contract_roundtrips() {
+        use prost::Message;
+
+        for schema in [
+            SchemaType::list(SchemaType::u32()),
+            SchemaType::option(SchemaType::list(SchemaType::string())),
+            SchemaType::map(SchemaType::u32(), SchemaType::bool()),
+            SchemaType::option(SchemaType::map(SchemaType::string(), SchemaType::s64())),
+        ] {
+            let parameter = QueryOrHeaderType::try_from(schema.clone()).unwrap();
+            assert_eq!(SchemaType::from(parameter.clone()), schema);
+            let bytes = desert_rust::serialize_to_byte_vec(&parameter).unwrap();
+            let decoded: QueryOrHeaderType = desert_rust::deserialize(&bytes).unwrap();
+            assert_eq!(decoded, parameter);
+            let wire: proto::golem::customapi::QueryOrHeaderType = parameter.clone().into();
+            let wire =
+                proto::golem::customapi::QueryOrHeaderType::decode(wire.encode_to_vec().as_slice())
+                    .unwrap();
+            assert_eq!(QueryOrHeaderType::try_from(wire).unwrap(), parameter);
+        }
+        assert!(
+            QueryOrHeaderType::try_from(SchemaType::list(SchemaType::list(SchemaType::string())))
+                .is_err()
+        );
+        assert!(
+            QueryOrHeaderType::try_from(SchemaType::map(
+                SchemaType::string(),
+                SchemaType::record(vec![])
+            ))
+            .is_err()
+        );
+        for map in [
+            proto::golem::customapi::query_or_header_type::Map {
+                key: None,
+                value: Some(PathSegmentType::Str.into()),
             },
-            PhantomSelection::Query {
-                name: "other-instance".into(),
-                optional: true,
+            proto::golem::customapi::query_or_header_type::Map {
+                key: Some(PathSegmentType::Str.into()),
+                value: None,
+            },
+        ] {
+            assert!(
+                QueryOrHeaderType::try_from(proto::golem::customapi::QueryOrHeaderType {
+                    kind: Some(proto::golem::customapi::query_or_header_type::Kind::Map(
+                        map
+                    )),
+                })
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn agent_selection_roundtrips_and_rejects_missing_wire_selection() {
+        for selection in [
+            AgentSelection::Key,
+            AgentSelection::Fresh,
+            AgentSelection::Path { index: 3.into() },
+            AgentSelection::Query {
+                name: "instance".into(),
             },
         ] {
             let bytes = desert_rust::serialize_to_byte_vec(&selection).unwrap();
-            let decoded: PhantomSelection = desert_rust::deserialize(&bytes).unwrap();
+            let decoded: AgentSelection = desert_rust::deserialize(&bytes).unwrap();
             assert_eq!(decoded, selection);
-            let proto: proto::golem::customapi::route_behaviour::PhantomSelection =
+            let proto: proto::golem::customapi::route_behaviour::AgentSelection =
                 selection.clone().into();
-            assert_eq!(PhantomSelection::try_from(proto).unwrap(), selection);
+            assert_eq!(AgentSelection::try_from(proto).unwrap(), selection);
         }
         assert!(
-            PhantomSelection::try_from(
-                proto::golem::customapi::route_behaviour::PhantomSelection { selection: None }
-            )
+            AgentSelection::try_from(proto::golem::customapi::route_behaviour::AgentSelection {
+                selection: None
+            })
             .is_err()
         );
-        let empty_query = PhantomSelection::Query {
-            name: "".into(),
-            optional: false,
-        };
-        let proto: proto::golem::customapi::route_behaviour::PhantomSelection = empty_query.into();
-        assert!(PhantomSelection::try_from(proto).is_err());
+        let empty_query = AgentSelection::Query { name: "".into() };
+        let proto: proto::golem::customapi::route_behaviour::AgentSelection = empty_query.into();
+        assert!(AgentSelection::try_from(proto).is_err());
     }
 
     #[test]
@@ -1377,7 +1564,7 @@ mod tests {
             id: golem_common::model::security_scheme::SecuritySchemeId::new(),
             revision: SecuritySchemeRevision::new(7).unwrap(),
             name: SecuritySchemeName("frontend-login".into()),
-            provider_type: Provider::Google(golem_common::model::Empty {}),
+            provider_type: Provider::Google(golem_schema::Empty {}),
             client_id: ClientId::new("client".into()),
             client_secret: ClientSecret::new("secret".into()),
             redirect_url: RedirectUrl::new("https://api.example/callback".into()).unwrap(),
@@ -1410,33 +1597,425 @@ mod tests {
         }
     }
 
+    fn id_agent(selection: AgentSelection) -> MountAgent {
+        let constructor_input = if matches!(
+            selection,
+            AgentSelection::Path { .. } | AgentSelection::Query { .. }
+        ) {
+            CompiledInputSchema {
+                graph: SchemaGraph::anonymous(SchemaType::record(vec![
+                    golem_common::schema::NamedFieldType {
+                        name: "owner".into(),
+                        body: SchemaType::string(),
+                        metadata: Default::default(),
+                    },
+                ])),
+                input_schema: InputSchema::Parameters(vec![
+                    golem_common::schema::NamedField::user_supplied("owner", SchemaType::string()),
+                ]),
+            }
+        } else {
+            input()
+        };
+        MountAgent {
+            component_id: ComponentId(uuid::Uuid::from_u128(17)),
+            component_revision: ComponentRevision::try_from(23u64).unwrap(),
+            agent_type: AgentTypeName("files".into()),
+            constructor_input,
+            constructor_parameters: vec![],
+            agent_selection: selection,
+        }
+    }
+
+    #[test]
+    fn call_agent_selections_roundtrip_and_reject_invalid_bindings() {
+        use prost::Message;
+        for (selection, session) in [
+            (AgentSelection::Key, false),
+            (AgentSelection::Fresh, false),
+            (AgentSelection::Path { index: 0.into() }, false),
+            (AgentSelection::Path { index: 1.into() }, false),
+            (AgentSelection::Query { name: "id".into() }, false),
+            (AgentSelection::Fresh, true),
+        ] {
+            let second_capture =
+                matches!(selection, AgentSelection::Path { index } if usize::from(index) == 1);
+            let durable_streams = session.then(|| DurableStreamRoutePolicy {
+                family_id: 37,
+                slots: vec![
+                    DurableStreamSlot {
+                        canonical_name: "input".into(),
+                        public_name: "requests".into(),
+                        direction: DurableStreamSlotDirection::Input,
+                        content_type: "application/json".into(),
+                        representation: DurableStreamRepresentation::Json,
+                    },
+                    DurableStreamSlot {
+                        canonical_name: "$result".into(),
+                        public_name: "responses".into(),
+                        direction: DurableStreamSlotDirection::Output,
+                        content_type: "application/octet-stream".into(),
+                        representation: DurableStreamRepresentation::Bytes,
+                    },
+                ],
+                allow_external_writes: true,
+                allow_stream_delete: false,
+                allow_invocation_delete: true,
+                load: Some(DurableStreamRouteLoadPolicy {
+                    max_concurrent_readers_per_stream: Some(7),
+                    max_append_requests_per_second_per_stream: Some(11),
+                }),
+            });
+            let agent = id_agent(selection);
+            let call = CallAgentBehaviour {
+                route_mode: if session {
+                    crate::custom_api::AgentRouteMode::DurableStreams
+                } else {
+                    crate::custom_api::AgentRouteMode::Plain
+                },
+                base_path_variables: if second_capture { 2 } else { 1 },
+                durable_streams: durable_streams.clone(),
+                component_id: agent.component_id,
+                component_revision: agent.component_revision,
+                agent_type: agent.agent_type,
+                agent_mode: if session {
+                    golem_common::model::agent::AgentMode::Ephemeral
+                } else {
+                    golem_common::model::agent::AgentMode::Durable
+                },
+                constructor_input: agent.constructor_input,
+                constructor_parameters: agent.constructor_parameters,
+                agent_selection: agent.agent_selection,
+                method_name: "get".into(),
+                method_input: input(),
+                body: RequestBodySchema::Unused,
+                method_parameters: vec![],
+                expected_agent_response: CompiledOutputSchema {
+                    graph: SchemaGraph::anonymous(SchemaType::record(vec![])),
+                    output_schema: OutputSchema::Unit,
+                },
+                method_description: None,
+                read_only: None,
+            };
+            let mut compiled = route(RouteBehaviour::CallAgent(call));
+            compiled.route_match =
+                HttpMethod::Method(golem_schema::http::HttpMethod::Get(Default::default())).into();
+            compiled.path.push(PathSegment::Variable {
+                display_name: if second_capture || session {
+                    "tenant"
+                } else {
+                    "id"
+                }
+                .into(),
+            });
+            if second_capture {
+                compiled.path.extend([
+                    PathSegment::Literal {
+                        value: "agents".into(),
+                    },
+                    PathSegment::Variable {
+                        display_name: "id".into(),
+                    },
+                    PathSegment::Literal {
+                        value: "get".into(),
+                    },
+                ]);
+            }
+            if session {
+                compiled.path.extend([
+                    PathSegment::Literal {
+                        value: "sessions".into(),
+                    },
+                    PathSegment::Variable {
+                        display_name: "session".into(),
+                    },
+                    PathSegment::Literal {
+                        value: "streams".into(),
+                    },
+                    PathSegment::Variable {
+                        display_name: "slot".into(),
+                    },
+                ]);
+            }
+            let expected: proto::golem::customapi::CompiledRoute = compiled.into();
+            let expected_bytes = expected.encode_to_vec();
+            let decoded =
+                proto::golem::customapi::CompiledRoute::decode(expected_bytes.as_slice()).unwrap();
+            let mut decoded = CompiledRoute::try_from(decoded).unwrap();
+            let binary = desert_rust::serialize_to_byte_vec(&decoded.behavior).unwrap();
+            decoded.behavior = desert_rust::deserialize(&binary).unwrap();
+            let RouteBehaviour::CallAgent(call) = &decoded.behavior else {
+                unreachable!()
+            };
+            assert_eq!(call.durable_streams, durable_streams);
+            if session {
+                assert_eq!(call.agent_selection, AgentSelection::Fresh);
+                assert_eq!(
+                    call.agent_mode,
+                    golem_common::model::agent::AgentMode::Ephemeral
+                );
+                assert_eq!(
+                    call.route_mode,
+                    crate::custom_api::AgentRouteMode::DurableStreams
+                );
+                assert_eq!(call.base_path_variables, 1);
+                assert_eq!(
+                    decoded
+                        .path
+                        .iter()
+                        .filter(|segment| matches!(segment, PathSegment::Variable { .. }))
+                        .count(),
+                    3
+                );
+            }
+            if second_capture {
+                assert_eq!(
+                    call.agent_selection,
+                    AgentSelection::Path { index: 1.into() }
+                );
+                assert_eq!(call.base_path_variables, 2);
+            }
+            let actual: proto::golem::customapi::CompiledRoute = decoded.into();
+            assert_eq!(actual, expected);
+            assert_eq!(actual.encode_to_vec(), expected_bytes);
+            let mut missing = expected.clone();
+            let Some(proto::golem::customapi::route_behaviour::Kind::CallAgent(call)) =
+                missing.behavior.as_mut().unwrap().kind.as_mut()
+            else {
+                unreachable!()
+            };
+            call.agent_selection = None;
+            assert!(CompiledRoute::try_from(missing).is_err());
+
+            let mut invalid = expected;
+            let Some(proto::golem::customapi::route_behaviour::Kind::CallAgent(call)) =
+                invalid.behavior.as_mut().unwrap().kind.as_mut()
+            else {
+                unreachable!()
+            };
+            call.agent_selection = Some(AgentSelection::Query { name: "id".into() }.into());
+            call.method_parameters.push(
+                MethodParameter::Query {
+                    query_parameter_name: "id".into(),
+                    parameter_type: QueryOrHeaderType::Primitive(PathSegmentType::Str),
+                }
+                .into(),
+            );
+            assert!(CompiledRoute::try_from(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn id_mount_and_create_transport_roundtrip_and_validation() {
+        use prost::Message;
+        for (selection, location) in [
+            (
+                AgentSelection::Path { index: 0.into() },
+                vec![
+                    PathSegment::Literal {
+                        value: "files".into(),
+                    },
+                    PathSegment::Variable {
+                        display_name: "id".into(),
+                    },
+                ],
+            ),
+            (
+                AgentSelection::Query { name: "id".into() },
+                vec![PathSegment::Literal {
+                    value: "files".into(),
+                }],
+            ),
+            (AgentSelection::Query { name: "id".into() }, vec![]),
+        ] {
+            for create in [false, true] {
+                let agent = id_agent(selection.clone());
+                let mut compiled = route(if create {
+                    RouteBehaviour::CreateAgent(CreateAgentBehaviour {
+                        agent,
+                        location: location.clone(),
+                    })
+                } else {
+                    RouteBehaviour::Mount(MountBehaviour {
+                        handler: None,
+                        openapi_provider: None,
+                        files: MountFileSource::Live { agent },
+                        file_bindings: vec![],
+                        file_response_headers: vec![],
+                    })
+                });
+                compiled.path = if create {
+                    vec![PathSegment::Literal {
+                        value: "create".into(),
+                    }]
+                } else {
+                    location.clone()
+                };
+                if create {
+                    compiled.route_match = HttpMethod::Method(
+                        golem_schema::http::HttpMethod::Post(Default::default()),
+                    )
+                    .into();
+                }
+                let expected: proto::golem::customapi::CompiledRoute = compiled.into();
+                let bytes = expected.encode_to_vec();
+                let wire =
+                    proto::golem::customapi::CompiledRoute::decode(bytes.as_slice()).unwrap();
+                let decoded = CompiledRoute::try_from(wire).unwrap();
+                let binary = desert_rust::serialize_to_byte_vec(&decoded.behavior).unwrap();
+                let behavior: RouteBehaviour = desert_rust::deserialize(&binary).unwrap();
+                if let RouteBehaviour::CreateAgent(create) = &behavior {
+                    assert_eq!(create.location, location);
+                }
+                decoded
+                    .route_match
+                    .validate(&decoded.path, &behavior)
+                    .unwrap();
+                let actual: proto::golem::customapi::CompiledRoute = decoded.into();
+                assert_eq!(actual, expected);
+
+                let mut missing = expected.clone();
+                let agent = match missing.behavior.as_mut().unwrap().kind.as_mut().unwrap() {
+                    proto::golem::customapi::route_behaviour::Kind::CreateAgent(value) => {
+                        value.agent.as_mut().unwrap()
+                    }
+                    proto::golem::customapi::route_behaviour::Kind::Mount(value) => {
+                        let proto::golem::customapi::route_behaviour::mount_file_source::Kind::Live(
+                            agent,
+                        ) = value.files.as_mut().unwrap().kind.as_mut().unwrap()
+                        else {
+                            unreachable!()
+                        };
+                        agent
+                    }
+                    _ => unreachable!(),
+                };
+                agent.agent_selection = None;
+                assert!(CompiledRoute::try_from(missing).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn id_selection_and_create_reject_malformed_shapes() {
+        let literal = vec![PathSegment::Literal {
+            value: "files".into(),
+        }];
+        let captured = vec![PathSegment::Variable {
+            display_name: "id".into(),
+        }];
+        let parameter = ConstructorParameter::Path {
+            path_segment_index: 0.into(),
+            parameter_type: PathSegmentType::Str,
+        };
+        for selection in [
+            AgentSelection::Path { index: 0.into() },
+            AgentSelection::Query { name: "id".into() },
+        ] {
+            assert!(
+                selection
+                    .validate(&captured, std::slice::from_ref(&parameter))
+                    .is_err()
+            );
+        }
+        assert!(
+            AgentSelection::Path { index: 1.into() }
+                .validate(&captured, &[])
+                .is_err()
+        );
+        assert!(
+            AgentSelection::Path { index: 0.into() }
+                .validate(&literal, &[])
+                .is_err()
+        );
+        for name in ["", " id", "id\n"] {
+            assert!(
+                AgentSelection::Query { name: name.into() }
+                    .validate(&literal, &[])
+                    .is_err()
+            );
+        }
+        let post: RouteMatch =
+            HttpMethod::Method(golem_schema::http::HttpMethod::Post(Default::default())).into();
+        let get: RouteMatch =
+            HttpMethod::Method(golem_schema::http::HttpMethod::Get(Default::default())).into();
+        for (selection, location) in [
+            (AgentSelection::Key, literal.clone()),
+            (AgentSelection::Fresh, literal.clone()),
+            (AgentSelection::Path { index: 0.into() }, vec![]),
+            (AgentSelection::Path { index: 0.into() }, literal.clone()),
+            (AgentSelection::Path { index: 1.into() }, captured.clone()),
+            (
+                AgentSelection::Query { name: "id".into() },
+                captured.clone(),
+            ),
+            (
+                AgentSelection::Path { index: 0.into() },
+                vec![captured[0].clone(), captured[0].clone()],
+            ),
+            (
+                AgentSelection::Path { index: 0.into() },
+                vec![PathSegment::CatchAll {
+                    display_name: "id".into(),
+                }],
+            ),
+        ] {
+            let behavior = RouteBehaviour::CreateAgent(CreateAgentBehaviour {
+                agent: id_agent(selection),
+                location,
+            });
+            assert!(post.validate(&literal, &behavior).is_err());
+        }
+        let behavior = RouteBehaviour::CreateAgent(CreateAgentBehaviour {
+            agent: id_agent(AgentSelection::Query { name: "id".into() }),
+            location: literal.clone(),
+        });
+        assert!(get.validate(&literal, &behavior).is_err());
+        assert!(
+            RouteMatch::MountPrefix
+                .validate(&literal, &behavior)
+                .is_err()
+        );
+        assert!(post.validate(&captured, &behavior).is_err());
+    }
+
     fn router() -> RouteBehaviour {
-        RouteBehaviour::HttpRouter(HttpRouterBehaviour {
+        let agent = MountAgent {
             component_id: ComponentId(uuid::Uuid::from_u128(17)),
             component_revision: ComponentRevision::try_from(23u64).unwrap(),
             agent_type: AgentTypeName("site".into()),
+            agent_selection: AgentSelection::Key,
             constructor_input: input(),
+            constructor_parameters: vec![],
+        };
+        RouteBehaviour::Mount(MountBehaviour {
             handler: None,
-            openapi_provider_method: Some(RouterMethod {
-                method_name: "schema".into(),
-                input: input(),
-                output: CompiledOutputSchema {
-                    graph: SchemaGraph::anonymous(SchemaType::string()),
-                    output_schema: OutputSchema::Single(Box::new(SchemaType::string())),
+            openapi_provider: Some(MountTarget::AgentMethod(MountAgentMethod {
+                agent: agent.clone(),
+                method: RouterMethod {
+                    method_name: "schema".into(),
+                    input: input(),
+                    output: CompiledOutputSchema {
+                        graph: SchemaGraph::anonymous(SchemaType::string()),
+                        output_schema: OutputSchema::Single(Box::new(SchemaType::string())),
+                    },
                 },
-            }),
-            static_bindings: FileMapping::compile_list([
+            })),
+            file_bindings: FileMapping::compile_list([
                 ("/favicon", "/assets/icon"),
                 ("/*", "/assets/$1"),
             ])
             .unwrap(),
-            file_index: vec![RouterFileIndexEntry {
-                path: "/assets/%2e$icon".into(),
-                blob_key: AgentFileContentHash(golem_common::model::diff::Hash::from(
-                    blake3::hash(b"blob"),
-                )),
-                size: 4_294_967_301,
-            }],
+            files: MountFileSource::Router {
+                agent,
+                file_index: vec![RouterFileIndexEntry {
+                    path: "/assets/%2e$icon".into(),
+                    blob_key: AgentFileContentHash(golem_common::model::diff::Hash::from(
+                        blake3::hash(b"blob"),
+                    )),
+                    size: 4_294_967_301,
+                }],
+            },
             file_response_headers: vec![
                 FileResponseHeader {
                     name: "content-security-policy".into(),
@@ -1454,7 +2033,8 @@ mod tests {
         let mut path = vec![PathSegment::Literal {
             value: "site".into(),
         }];
-        if matches!(behavior, RouteBehaviour::AgentFilesystem(_)) {
+        if matches!(&behavior, RouteBehaviour::Mount(mount) if matches!(mount.files, MountFileSource::Live { .. }))
+        {
             path.push(PathSegment::Variable {
                 display_name: "id".into(),
             });
@@ -1477,13 +2057,20 @@ mod tests {
     fn mounted_file_headers_are_validated_on_compiled_route_ingress() {
         for live in [false, true] {
             let behavior = if live {
-                RouteBehaviour::AgentFilesystem(AgentFilesystemBehaviour {
-                    component_id: ComponentId(uuid::Uuid::from_u128(42)),
-                    component_revision: ComponentRevision::try_from(31u64).unwrap(),
-                    agent_type: AgentTypeName("files".into()),
-                    constructor_input: input(),
-                    constructor_parameters: vec![],
-                    filesystem_bindings: FileMapping::compile_list([("/*", "/public/$1")]).unwrap(),
+                RouteBehaviour::Mount(MountBehaviour {
+                    handler: None,
+                    openapi_provider: None,
+                    files: MountFileSource::Live {
+                        agent: MountAgent {
+                            component_id: ComponentId(uuid::Uuid::from_u128(42)),
+                            component_revision: ComponentRevision::try_from(31u64).unwrap(),
+                            agent_type: AgentTypeName("files".into()),
+                            agent_selection: AgentSelection::Key,
+                            constructor_input: input(),
+                            constructor_parameters: vec![],
+                        },
+                    },
+                    file_bindings: FileMapping::compile_list([("/*", "/public/$1")]).unwrap(),
                     file_response_headers: vec![],
                 })
             } else {
@@ -1508,23 +2095,17 @@ mod tests {
                 let headers = headers
                     .into_iter()
                     .map(
-                        |(name, value)| proto::golem::component::FileResponseHeader {
+                        |(name, value)| golem_schema::proto::golem::http::FileResponseHeader {
                             name: name.into(),
                             value: value.into(),
                         },
                     )
                     .collect();
                 match candidate.behavior.as_mut().unwrap().kind.as_mut().unwrap() {
-                    proto::golem::customapi::route_behaviour::Kind::HttpRouter(router) => {
-                        router.file_response_headers = headers;
+                    proto::golem::customapi::route_behaviour::Kind::Mount(mount) => {
+                        mount.file_response_headers = headers;
                         if !has_bindings {
-                            router.static_bindings.clear();
-                        }
-                    }
-                    proto::golem::customapi::route_behaviour::Kind::AgentFilesystem(filesystem) => {
-                        filesystem.file_response_headers = headers;
-                        if !has_bindings {
-                            filesystem.filesystem_bindings.clear();
+                            mount.file_bindings.clear();
                         }
                     }
                     _ => unreachable!(),
@@ -1549,16 +2130,23 @@ mod tests {
 
     #[test]
     fn mounted_dispatch_binary_and_protobuf_roundtrip() {
-        let filesystem = RouteBehaviour::AgentFilesystem(AgentFilesystemBehaviour {
-            component_id: ComponentId(uuid::Uuid::from_u128(42)),
-            component_revision: ComponentRevision::try_from(31u64).unwrap(),
-            agent_type: AgentTypeName("files".into()),
-            constructor_input: input(),
-            constructor_parameters: vec![ConstructorParameter::Path {
-                path_segment_index: 0u32.into(),
-                parameter_type: PathSegmentType::U64,
-            }],
-            filesystem_bindings: FileMapping::compile_list([
+        let filesystem = RouteBehaviour::Mount(MountBehaviour {
+            handler: None,
+            openapi_provider: None,
+            files: MountFileSource::Live {
+                agent: MountAgent {
+                    component_id: ComponentId(uuid::Uuid::from_u128(42)),
+                    component_revision: ComponentRevision::try_from(31u64).unwrap(),
+                    agent_type: AgentTypeName("files".into()),
+                    agent_selection: AgentSelection::Key,
+                    constructor_input: input(),
+                    constructor_parameters: vec![ConstructorParameter::Path {
+                        path_segment_index: 0u32.into(),
+                        parameter_type: PathSegmentType::U64,
+                    }],
+                },
+            },
+            file_bindings: FileMapping::compile_list([
                 ("/*", "/public/$1"),
                 ("/fallback", "/fallback"),
             ])
@@ -1579,7 +2167,11 @@ mod tests {
             .route_match
             .validate(&filesystem_route.path, &filesystem_route.behavior)
             .unwrap();
-        let RouteBehaviour::AgentFilesystem(filesystem) = &mut filesystem_route.behavior else {
+        let RouteBehaviour::Mount(MountBehaviour {
+            files: MountFileSource::Live { agent: filesystem },
+            ..
+        }) = &mut filesystem_route.behavior
+        else {
             unreachable!()
         };
         filesystem
@@ -1594,7 +2186,11 @@ mod tests {
                 .validate(&filesystem_route.path, &filesystem_route.behavior)
                 .is_err()
         );
-        let RouteBehaviour::AgentFilesystem(filesystem) = &mut filesystem_route.behavior else {
+        let RouteBehaviour::Mount(MountBehaviour {
+            files: MountFileSource::Live { agent: filesystem },
+            ..
+        }) = &mut filesystem_route.behavior
+        else {
             unreachable!()
         };
         filesystem.constructor_parameters = vec![ConstructorParameter::Path {
@@ -1607,7 +2203,11 @@ mod tests {
                 .validate(&filesystem_route.path, &filesystem_route.behavior)
                 .is_err()
         );
-        let RouteBehaviour::AgentFilesystem(filesystem) = &mut filesystem_route.behavior else {
+        let RouteBehaviour::Mount(MountBehaviour {
+            files: MountFileSource::Live { agent: filesystem },
+            ..
+        }) = &mut filesystem_route.behavior
+        else {
             unreachable!()
         };
         filesystem.constructor_parameters = vec![ConstructorParameter::Path {
@@ -1632,9 +2232,11 @@ mod tests {
         for route_match in [
             RouteMatch::MountPrefix,
             RouteMatch::Method {
-                method: HttpMethod::Custom(golem_common::model::agent::CustomHttpMethod {
-                    value: "ANY".into(),
-                }),
+                method: HttpMethod::Method(golem_schema::http::HttpMethod::Custom(
+                    golem_schema::http::CustomHttpMethod {
+                        value: "ANY".into(),
+                    },
+                )),
                 trailing_slash: true,
             },
         ] {
@@ -1649,7 +2251,8 @@ mod tests {
     #[test]
     fn mounted_dispatch_rejects_invalid_pairings_and_index() {
         let mut invalid = route(router());
-        invalid.route_match = HttpMethod::Get(golem_common::model::Empty {}).into();
+        invalid.route_match =
+            HttpMethod::Method(golem_schema::http::HttpMethod::Get(Default::default())).into();
         let encoded: proto::golem::customapi::CompiledRoute = invalid.into();
         assert!(CompiledRoute::try_from(encoded).is_err());
         let encoded: proto::golem::customapi::CompiledRoute =
@@ -1664,10 +2267,14 @@ mod tests {
             "/", "/assets/", "relative", "/a//b", "/a/../b", "/a\\b", "/a\u{7f}",
         ] {
             let mut invalid = router();
-            let RouteBehaviour::HttpRouter(router) = &mut invalid else {
+            let RouteBehaviour::Mount(MountBehaviour {
+                files: MountFileSource::Router { file_index, .. },
+                ..
+            }) = &mut invalid
+            else {
                 unreachable!()
             };
-            router.file_index[0].path = path.into();
+            file_index[0].path = path.into();
             // Same validation protects binary reload and protobuf ingress.
             let bytes = desert_rust::serialize_to_byte_vec(&invalid).unwrap();
             let decoded: RouteBehaviour = desert_rust::deserialize(&bytes).unwrap();
@@ -1682,24 +2289,36 @@ mod tests {
         let valid: proto::golem::customapi::CompiledRoute = route(router()).into();
         for duplicate_mapping in [true, false] {
             let mut invalid = valid.clone();
-            let Some(proto::golem::customapi::route_behaviour::Kind::HttpRouter(router)) =
+            let Some(proto::golem::customapi::route_behaviour::Kind::Mount(mount)) =
                 invalid.behavior.as_mut().unwrap().kind.as_mut()
             else {
                 unreachable!()
             };
             if duplicate_mapping {
-                router
-                    .static_bindings
-                    .push(router.static_bindings[0].clone());
+                mount.file_bindings.push(mount.file_bindings[0].clone());
             } else {
+                let Some(
+                    proto::golem::customapi::route_behaviour::mount_file_source::Kind::Router(
+                        router,
+                    ),
+                ) = mount.files.as_mut().unwrap().kind.as_mut()
+                else {
+                    unreachable!()
+                };
                 router.file_index.push(router.file_index[0].clone());
             }
             assert!(CompiledRoute::try_from(invalid).is_err());
         }
         for length in [31, 33] {
             let mut invalid = valid.clone();
-            let Some(proto::golem::customapi::route_behaviour::Kind::HttpRouter(router)) =
+            let Some(proto::golem::customapi::route_behaviour::Kind::Mount(mount)) =
                 invalid.behavior.as_mut().unwrap().kind.as_mut()
+            else {
+                unreachable!()
+            };
+            let Some(proto::golem::customapi::route_behaviour::mount_file_source::Kind::Router(
+                router,
+            )) = mount.files.as_mut().unwrap().kind.as_mut()
             else {
                 unreachable!()
             };
@@ -1707,7 +2326,7 @@ mod tests {
             assert!(CompiledRoute::try_from(invalid).is_err());
         }
         let any: proto::golem::customapi::RouteMatch =
-            RouteMatch::from(HttpMethod::Any(golem_common::model::Empty {})).into();
+            RouteMatch::from(HttpMethod::Any(golem_schema::Empty {})).into();
         assert!(RouteMatch::try_from(any).is_err());
 
         for segment in [
@@ -1725,7 +2344,7 @@ mod tests {
             );
         }
         let trailing = RouteMatch::Method {
-            method: HttpMethod::Get(golem_common::model::Empty {}),
+            method: HttpMethod::Method(golem_schema::http::HttpMethod::Get(Default::default())),
             trailing_slash: true,
         };
         assert!(
@@ -1744,10 +2363,14 @@ mod tests {
     #[test]
     fn mounted_dispatch_rejects_constructor_schema_root_mismatch() {
         let mut invalid = router();
-        let RouteBehaviour::HttpRouter(router) = &mut invalid else {
+        let RouteBehaviour::Mount(MountBehaviour {
+            files: MountFileSource::Router { agent, .. },
+            ..
+        }) = &mut invalid
+        else {
             unreachable!()
         };
-        router.constructor_input.graph = SchemaGraph::anonymous(SchemaType::string());
+        agent.constructor_input.graph = SchemaGraph::anonymous(SchemaType::string());
 
         let encoded: proto::golem::customapi::CompiledRoute = route(invalid).into();
         assert!(
@@ -1760,10 +2383,11 @@ mod tests {
     fn mounted_dispatch_rejects_method_schema_root_mismatch() {
         for corrupt_input in [true, false] {
             let mut invalid = router();
-            let RouteBehaviour::HttpRouter(router) = &mut invalid else {
+            let RouteBehaviour::Mount(mount) = &mut invalid else {
                 unreachable!()
             };
-            let method = router.openapi_provider_method.as_mut().unwrap();
+            let MountTarget::AgentMethod(target) = mount.openapi_provider.as_mut().unwrap();
+            let method = &mut target.method;
             if corrupt_input {
                 method.input.graph = SchemaGraph::anonymous(SchemaType::string());
             } else {

@@ -20,13 +20,15 @@ fn main() -> miette::Result<()> {
         [
             "proto/golem/common/empty.proto",
             "proto/golem/common/uuid.proto",
+            "proto/golem/http/http.proto",
             "proto/golem/schema/schema.proto",
             "proto/golem/tool/tool.proto",
         ],
         ["proto"],
     )?;
 
-    prost_build::Config::new()
+    let mut config = prost_build::Config::new();
+    config
         .include_file("mod.rs")
         .compile_fds(file_descriptors)
         .map_err(|err| miette::miette!(err))?;

@@ -27,6 +27,9 @@ import scala.scalajs.js.typedarray.Uint8Array
 object OplogEntryRoundtripSpec extends ZIOSpecDefault {
   import OplogApi._
 
+  private val invocationUuid           = new java.util.UUID(-81985529216486896L, -1089357896855742841L)
+  private def invocationUuidJs: js.Any = golem.host.js.JsUuid.fromUuid(invocationUuid)
+
   /**
    * A valid `typed-schema-value` JS facade, produced through the same encode
    * pipeline the host uses, so the parse round-trip is meaningful.
@@ -45,12 +48,91 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
   private def wrapEntry(tag: String, v: js.Dynamic): js.Dynamic =
     js.Dynamic.literal(tag = tag, `val` = v)
 
+  private def uuidJs(high: Long, low: Long): js.Any =
+    golem.host.js.JsUuid.fromUuid(new java.util.UUID(high, low))
+
+  private def pairJs(issuer: String, subject: String): js.Dynamic =
+    js.Dynamic.literal(issuer = issuer, subject = subject)
+
+  /**
+   * A user at the root, an agent as the immediate caller, and two tokens, one
+   * without a maker.
+   */
+  private def callerJs: js.Dynamic =
+    js.Dynamic.literal(
+      original = js.Dynamic.literal(
+        tag = "user",
+        `val` = js.Dynamic.literal(pair = pairJs("http://test-idp.com", "bob"), authenticatedAt = ts(1700000001, 0))
+      ),
+      immediate = js.Dynamic.literal(
+        tag = "agent",
+        `val` = js.Dynamic.literal(
+          pair = pairJs("https://golem.example", "agent:relay"),
+          agentId = js.Dynamic.literal(uuid = uuidJs(3L, 4L)),
+          agentType = "Relay",
+          environmentId = js.Dynamic.literal(uuid = uuidJs(5L, 6L))
+        )
+      ),
+      tokens = js.Array[js.Any](
+        js.Dynamic.literal(id = uuidJs(7L, 8L), maker = pairJs("https://golem.example", "account:1")),
+        js.Dynamic.literal(id = uuidJs(9L, 10L))
+      )
+    )
+
+  private val expectedCaller = PublicCaller(
+    original = PublicPrincipal.User(
+      PublicPrincipalRef("http://test-idp.com", "bob"),
+      ContextApi.DateTime(BigInt(1700000001), 0)
+    ),
+    immediate = PublicPrincipal.Agent(
+      PublicPrincipalRef("https://golem.example", "agent:relay"),
+      golem.AgentId(new java.util.UUID(3L, 4L)),
+      "Relay",
+      new java.util.UUID(5L, 6L)
+    ),
+    tokens = List(
+      PublicTokenProvenance(
+        new java.util.UUID(7L, 8L),
+        Some(PublicPrincipalRef("https://golem.example", "account:1"))
+      ),
+      PublicTokenProvenance(new java.util.UUID(9L, 10L), None)
+    )
+  )
+
   private def simpleTimestampEntry(v: js.Dynamic): js.Dynamic =
     js.Dynamic.literal(timestamp = v)
 
   // --- Simple timestamp-only entries ---
 
+  private def createEntry(neverLive: Boolean): js.Dynamic =
+    wrapEntry(
+      "create",
+      js.Dynamic.literal(
+        timestamp = ts(),
+        agentId = golem.host.js.JsAgentId(golem.host.js.JsUuid.fromUuid(invocationUuid)),
+        ownerKind = "component-agent",
+        componentRevision = js.BigInt("3"),
+        env = js.Array[js.Any](),
+        createdBy = "account",
+        environmentId = "environment",
+        componentSize = js.BigInt("1024"),
+        initialTotalLinearMemorySize = js.BigInt("65536"),
+        initialActivePlugins = js.Array[js.Any](),
+        localAgentConfig = js.Array[js.Any](),
+        neverLive = neverLive
+      )
+    )
+
   def spec = suite("OplogEntryRoundtripSpec")(
+    test("Create from dynamic keeps the never-live mark") {
+      val marked   = OplogEntry.fromJs(createEntry(neverLive = true))
+      val unmarked = OplogEntry.fromJs(createEntry(neverLive = false))
+      assertTrue(
+        marked.asInstanceOf[OplogEntry.Create].params.neverLive,
+        !unmarked.asInstanceOf[OplogEntry.Create].params.neverLive,
+        marked.asInstanceOf[OplogEntry.Create].params.componentRevision == BigInt(3)
+      )
+    },
     test("Suspend from dynamic") {
       val raw    = wrapEntry("suspend", js.Dynamic.literal(timestamp = ts()))
       val parsed = OplogEntry.fromJs(raw)
@@ -112,8 +194,41 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
       assertTrue(
         parsed.isInstanceOf[OplogEntry.Error],
         e.params.kind == OplogErrorKind.Recovery,
+        e.params.invocationId.isEmpty,
         e.params.error == "something failed",
         e.params.retryFrom == BigInt(5)
+      )
+    },
+    test("AgentInvocationFailed with invocation ID and start index from dynamic") {
+      val raw = wrapEntry(
+        "agent-invocation-failed",
+        js.Dynamic.literal(
+          timestamp = ts(),
+          invocationId = invocationUuidJs,
+          error = "method gave up",
+          startIndex = js.BigInt("17")
+        )
+      )
+      val parsed = OplogEntry.fromJs(raw).asInstanceOf[OplogEntry.AgentInvocationFailed]
+      assertTrue(
+        parsed.params.invocationId == invocationUuid,
+        parsed.params.error == "method gave up",
+        parsed.params.startIndex == BigInt(17)
+      )
+    },
+    test("AgentInvocationSettled with invocation ID and consumed fuel from dynamic") {
+      val raw = wrapEntry(
+        "agent-invocation-settled",
+        js.Dynamic.literal(
+          timestamp = ts(),
+          invocationId = invocationUuidJs,
+          consumedFuel = js.BigInt("4242")
+        )
+      )
+      val parsed = OplogEntry.fromJs(raw).asInstanceOf[OplogEntry.AgentInvocationSettled]
+      assertTrue(
+        parsed.params.invocationId == invocationUuid,
+        parsed.params.consumedFuel == 4242L
       )
     },
     test("EndRemoteWrite from dynamic") {
@@ -144,18 +259,29 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
         parsed.asInstanceOf[OplogEntry.GrowMemory].params.delta == BigInt(65536)
       )
     },
+    test("MemorySizeReconciled preserves an absolute byte count") {
+      val raw = wrapEntry(
+        "memory-size-reconciled",
+        js.Dynamic.literal(timestamp = ts(), bytes = js.BigInt("9007199254741009"))
+      )
+      val parsed = OplogEntry.fromJs(raw).asInstanceOf[OplogEntry.MemorySizeReconciled]
+      assertTrue(
+        parsed.params.bytes == BigInt("9007199254741009"),
+        parsed.timestamp.seconds == BigInt(1700000000)
+      )
+    },
     test("CancelPendingInvocation from dynamic") {
       val raw = wrapEntry(
         "cancel-invocation",
         js.Dynamic.literal(
           timestamp = ts(),
-          idempotencyKey = "idem-123"
+          invocationId = invocationUuidJs
         )
       )
       val parsed = OplogEntry.fromJs(raw)
       assertTrue(
         parsed.isInstanceOf[OplogEntry.CancelPendingInvocation],
-        parsed.asInstanceOf[OplogEntry.CancelPendingInvocation].params.idempotencyKey == "idem-123"
+        parsed.asInstanceOf[OplogEntry.CancelPendingInvocation].params.invocationId == invocationUuid
       )
     },
     test("BeginRemoteTransaction from dynamic") {
@@ -221,28 +347,12 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
     },
     // --- Complex entries ---
 
-    test("Jump from dynamic") {
-      val raw = wrapEntry(
-        "jump",
-        js.Dynamic.literal(
-          timestamp = ts(),
-          jump = js.Dynamic.literal(start = js.BigInt("0"), end = js.BigInt("10"))
-        )
-      )
-      val parsed = OplogEntry.fromJs(raw)
-      val j      = parsed.asInstanceOf[OplogEntry.Jump]
-      assertTrue(
-        parsed.isInstanceOf[OplogEntry.Jump],
-        j.params.jump.start == BigInt(0),
-        j.params.jump.end == BigInt(10)
-      )
-    },
     test("AgentInvocationStarted preserves the required wallet pin") {
       val raw = wrapEntry(
         "agent-invocation-started",
         js.Dynamic.literal(
           timestamp = ts(),
-          invocation = js.Dynamic.literal(tag = "save-snapshot"),
+          invocation = js.Dynamic.literal(tag = "save-snapshot", `val` = js.Dynamic.literal(caller = callerJs)),
           walletPin = js.Dynamic.literal(
             walletToken = js.Dynamic.literal(
               walletIdHash = new Uint8Array(js.Array[Short](1, 2, 255)),
@@ -256,6 +366,8 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
       )
       val parsed = OplogEntry.fromJs(raw).asInstanceOf[OplogEntry.AgentInvocationStarted].params
       assertTrue(
+        parsed.invocationId.isEmpty,
+        parsed.caller.contains(expectedCaller),
         parsed.walletPin.walletToken.walletIdHash.toSeq == Seq[Byte](1, 2, -1),
         parsed.walletPin.walletToken.generation == BigInt(7),
         parsed.walletPin.scopeCardId.contains(new java.util.UUID(10L, 20L))
@@ -266,6 +378,7 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
         "set-retry-policy",
         js.Dynamic.literal(
           timestamp = ts(),
+          invocationId = js.Dynamic.literal(anchor = js.BigInt("3"), ordinal = js.BigInt("4")),
           policy = js.Dynamic.literal(
             name = "default",
             priority = 10,
@@ -278,6 +391,7 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
       val p      = parsed.asInstanceOf[OplogEntry.SetRetryPolicy].params
       assertTrue(
         parsed.isInstanceOf[OplogEntry.SetRetryPolicy],
+        p.invocationId.contains(OplogApi.DurableInvocationId(BigInt(3), BigInt(4))),
         p.name == "default",
         p.priority == 10,
         p.predicateJson == """{"nodes":[]}""",
@@ -296,6 +410,7 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
       val p      = parsed.asInstanceOf[OplogEntry.RemoveRetryPolicy].params
       assertTrue(
         parsed.isInstanceOf[OplogEntry.RemoveRetryPolicy],
+        p.invocationId.isEmpty,
         p.name == "default"
       )
     },
@@ -320,11 +435,31 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
         l.params.traceContext.contains(LogTraceContext("trace-1", "span-1"))
       )
     },
+    test("AgentInvocationReturned retains the early result and its invocation metadata") {
+      val raw = wrapEntry(
+        "agent-invocation-returned",
+        js.Dynamic.literal(
+          timestamp = ts(),
+          invocationId = invocationUuidJs,
+          result = sampleTypedJs,
+          methodName = "stream-values",
+          componentRevision = js.BigInt("7")
+        )
+      )
+      val returned = OplogEntry.fromJs(raw).asInstanceOf[OplogEntry.AgentInvocationReturned]
+      assertTrue(
+        returned.params.result.value == SchemaValue.S32Value(42),
+        returned.params.invocationId == invocationUuid,
+        returned.params.methodName.contains("stream-values"),
+        returned.params.componentRevision == 7L
+      )
+    },
     test("AgentInvocationFinished with response from dynamic (agent-method result)") {
       val raw = wrapEntry(
         "agent-invocation-finished",
         js.Dynamic.literal(
           timestamp = ts(),
+          invocationId = invocationUuidJs,
           result = js.Dynamic.literal(
             tag = "agent-method",
             `val` = js.Dynamic.literal(output = sampleTypedJs)
@@ -339,7 +474,8 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
         parsed.isInstanceOf[OplogEntry.AgentInvocationFinished],
         c.params.response.isDefined == true,
         c.params.response.map(_.value).contains(SchemaValue.S32Value(42)),
-        c.params.consumedFuel == 1000L
+        c.params.consumedFuel == 1000L,
+        c.params.invocationId == invocationUuid
       )
     },
     test("AgentInvocationFinished without response from dynamic (manual-update result)") {
@@ -347,6 +483,7 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
         "agent-invocation-finished",
         js.Dynamic.literal(
           timestamp = ts(),
+          invocationId = invocationUuidJs,
           result = js.Dynamic.literal(tag = "manual-update"),
           consumedFuel = js.BigInt("0"),
           componentRevision = js.BigInt("1")
@@ -604,7 +741,9 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
         js.Dynamic.literal(
           timestamp = ts(),
           plugin = js.Dynamic.literal(
-            environmentPluginGrantId = js.Dynamic.literal(uuid = "00000000-0000-0000-0000-000000000001"),
+            installationId =
+              js.Dynamic.literal(uuid = js.Dynamic.literal(highBits = js.BigInt("0"), lowBits = js.BigInt("1"))),
+            installationName = "first",
             pluginPriority = 10,
             pluginName = "my-plugin",
             pluginVersion = "1.0",
@@ -616,6 +755,8 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
       val p      = parsed.asInstanceOf[OplogEntry.ActivatePlugin].params.plugin
       assertTrue(
         parsed.isInstanceOf[OplogEntry.ActivatePlugin],
+        p.installationId == new java.util.UUID(0L, 1L),
+        p.installationName == "first",
         p.name == "my-plugin",
         p.parameters == Map("key" -> "val")
       )
@@ -626,7 +767,9 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
         js.Dynamic.literal(
           timestamp = ts(),
           plugin = js.Dynamic.literal(
-            environmentPluginGrantId = js.Dynamic.literal(uuid = "00000000-0000-0000-0000-000000000002"),
+            installationId =
+              js.Dynamic.literal(uuid = js.Dynamic.literal(highBits = js.BigInt("0"), lowBits = js.BigInt("2"))),
+            installationName = "second",
             pluginPriority = 20,
             pluginName = "my-plugin",
             pluginVersion = "2.0",
@@ -686,13 +829,15 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
         js.Dynamic.literal(
           timestamp = ts(),
           targetRevision = js.BigInt("5"),
-          description = js.Dynamic.literal(tag = "auto-update")
+          description = js.Dynamic.literal(tag = "auto-update"),
+          requester = callerJs
         )
       )
       val parsed = OplogEntry.fromJs(raw)
       assertTrue(
         parsed.isInstanceOf[OplogEntry.PendingUpdate],
-        parsed.asInstanceOf[OplogEntry.PendingUpdate].params.updateDescription == UpdateDescription.AutoUpdate
+        parsed.asInstanceOf[OplogEntry.PendingUpdate].params.updateDescription == UpdateDescription.AutoUpdate,
+        parsed.asInstanceOf[OplogEntry.PendingUpdate].params.requester == expectedCaller
       )
     },
     test("PendingUpdate snapshot-based from dynamic") {
@@ -709,7 +854,8 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
               mimeType = "application/octet-stream",
               filesystemSnapshot = "u-3f2a1b0c-9d8e-4f7a-b6c5-d4e3f2a1b0c9"
             )
-          )
+          ),
+          requester = callerJs
         )
       )
       val parsed = OplogEntry.fromJs(raw)
@@ -801,6 +947,22 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
       val parsed = OplogEntry.fromJs(raw).asInstanceOf[OplogEntry.SpanClosed]
       assertTrue(parsed.resourceStartIndex.isEmpty, parsed.spanFinished.outcome == SpanOutcome.Failed)
     },
+    test("FilesystemOrderingPoint from dynamic") {
+      val raw = wrapEntry(
+        "filesystem-ordering-point",
+        js.Dynamic.literal(
+          timestamp = ts(1700000009, 900),
+          anchor = js.BigInt("21"),
+          point = js.BigInt("3")
+        )
+      )
+      val parsed = OplogEntry.fromJs(raw).asInstanceOf[OplogEntry.FilesystemOrderingPoint]
+      assertTrue(
+        parsed.timestamp == ContextApi.DateTime(BigInt(1700000009), 900),
+        parsed.anchor == BigInt(21),
+        parsed.point == BigInt(3)
+      )
+    },
     test("SuccessfulUpdate from dynamic") {
       val raw = wrapEntry(
         "successful-update",
@@ -810,7 +972,9 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
           newComponentSize = js.BigInt("2048"),
           newActivePlugins = js.Array(
             js.Dynamic.literal(
-              environmentPluginGrantId = js.Dynamic.literal(uuid = "00000000-0000-0000-0000-000000000003"),
+              installationId =
+                js.Dynamic.literal(uuid = js.Dynamic.literal(highBits = js.BigInt("0"), lowBits = js.BigInt("3"))),
+              installationName = "third",
               pluginPriority = 30,
               pluginName = "p1",
               pluginVersion = "1.0",
@@ -837,12 +1001,13 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
           invocation = js.Dynamic.literal(
             tag = "exported-function",
             `val` = js.Dynamic.literal(
-              idempotencyKey = "idem-1",
+              invocationId = invocationUuidJs,
               methodName = "increment",
               functionInput = sampleTypedJs,
               traceId = "trace-1",
               traceStates = js.Array[String](),
-              invocationContext = js.Array[js.Any]()
+              invocationContext = js.Array[js.Any](),
+              caller = callerJs
             )
           )
         )
@@ -860,6 +1025,8 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
           ),
         inv.isInstanceOf[AgentInvocation.ExportedFunction],
         inv.asInstanceOf[AgentInvocation.ExportedFunction].params.functionName == "increment",
+        inv.asInstanceOf[AgentInvocation.ExportedFunction].params.invocationId == invocationUuid,
+        inv.asInstanceOf[AgentInvocation.ExportedFunction].params.caller == expectedCaller,
         inv
           .asInstanceOf[AgentInvocation.ExportedFunction]
           .params
@@ -869,6 +1036,128 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
           .contains(SchemaValue.S32Value(42))
       )
     },
+    test("nested invocation UUIDs preserve both unsigned halves") {
+      val tags = List("agent-method-invocation", "agent-initialization", "process-oplog-entries", "external-tool")
+      val ids  = tags.map { tag =>
+        val invocation = js.Dynamic.literal(
+          tag = tag,
+          `val` = js.Dynamic.literal(
+            invocationId = invocationUuidJs,
+            methodName = "increment",
+            toolName = "tool",
+            functionInput = sampleTypedJs,
+            input = sampleTypedJs,
+            constructorParameters = sampleTypedJs,
+            traceId = "trace-1",
+            traceStates = js.Array[String](),
+            invocationContext = js.Array[js.Any](),
+            caller = callerJs
+          )
+        )
+        val started = OplogEntry
+          .fromJs(
+            wrapEntry(
+              "agent-invocation-started",
+              js.Dynamic.literal(
+                timestamp = ts(),
+                invocation = invocation,
+                walletPin = js.Dynamic.literal(
+                  walletToken = js.Dynamic.literal(walletIdHash = new Uint8Array(0), generation = js.BigInt("7"))
+                )
+              )
+            )
+          )
+          .asInstanceOf[OplogEntry.AgentInvocationStarted]
+          .params
+          .invocationId
+        val pending = OplogEntry
+          .fromJs(
+            wrapEntry(
+              "pending-agent-invocation",
+              js.Dynamic.literal(timestamp = ts(), invocation = invocation)
+            )
+          )
+          .asInstanceOf[OplogEntry.PendingAgentInvocation]
+          .params
+          .invocation match {
+          case AgentInvocation.ExportedFunction(p)        => p.invocationId
+          case AgentInvocation.AgentInitialization(id, _) => id
+          case AgentInvocation.ProcessOplogEntries(id, _) => id
+          case AgentInvocation.ExternalTool(id, _)        => id
+          case other                                      => throw new AssertionError(s"Unexpected invocation: $other")
+        }
+        started.contains(invocationUuid) && pending == invocationUuid
+      }
+      assertTrue(ids.forall(identity))
+    },
+    test("every invocation kind with a caller gives both roles and the tokens") {
+      val kinds = List(
+        "agent-method-invocation",
+        "agent-initialization",
+        "external-tool",
+        "process-oplog-entries",
+        "save-snapshot",
+        "load-snapshot"
+      )
+      val callers = kinds.map { tag =>
+        val invocation = js.Dynamic.literal(
+          tag = tag,
+          `val` = js.Dynamic.literal(
+            invocationId = invocationUuidJs,
+            methodName = "increment",
+            toolName = "tool",
+            functionInput = sampleTypedJs,
+            input = sampleTypedJs,
+            constructorParameters = sampleTypedJs,
+            snapshot = js.Dynamic.literal(data = new Uint8Array(0), mimeType = "application/octet-stream"),
+            traceId = "trace-1",
+            traceStates = js.Array[String](),
+            invocationContext = js.Array[js.Any](),
+            caller = callerJs
+          )
+        )
+        val started = OplogEntry
+          .fromJs(
+            wrapEntry(
+              "agent-invocation-started",
+              js.Dynamic.literal(
+                timestamp = ts(),
+                invocation = invocation,
+                walletPin = js.Dynamic.literal(
+                  walletToken = js.Dynamic.literal(walletIdHash = new Uint8Array(0), generation = js.BigInt("7"))
+                )
+              )
+            )
+          )
+          .asInstanceOf[OplogEntry.AgentInvocationStarted]
+          .params
+          .caller
+        val pending = OplogEntry
+          .fromJs(
+            wrapEntry(
+              "pending-agent-invocation",
+              js.Dynamic.literal(timestamp = ts(), invocation = invocation)
+            )
+          )
+          .asInstanceOf[OplogEntry.PendingAgentInvocation]
+          .params
+          .invocation match {
+          case AgentInvocation.ExportedFunction(p)       => p.caller
+          case AgentInvocation.AgentInitialization(_, c) => c
+          case AgentInvocation.ExternalTool(_, c)        => c
+          case AgentInvocation.ProcessOplogEntries(_, c) => c
+          case AgentInvocation.SaveSnapshot(c)           => c
+          case AgentInvocation.LoadSnapshot(c)           => c
+          case other                                     => throw new AssertionError(s"Unexpected invocation: $other")
+        }
+        (tag, started, pending)
+      }
+      assertTrue(
+        callers.forall { case (_, started, pending) =>
+          started.contains(expectedCaller) && pending == expectedCaller
+        }
+      )
+    },
     test("PendingAgentInvocation with manual-update from dynamic") {
       val raw = wrapEntry(
         "pending-agent-invocation",
@@ -876,7 +1165,7 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
           timestamp = ts(),
           invocation = js.Dynamic.literal(
             tag = "manual-update",
-            `val` = js.Dynamic.literal(targetRevision = js.BigInt("7"))
+            `val` = js.Dynamic.literal(targetRevision = js.BigInt("7"), requester = callerJs)
           )
         )
       )
@@ -884,7 +1173,8 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
       val inv    = parsed.asInstanceOf[OplogEntry.PendingAgentInvocation].params.invocation
       assertTrue(
         inv.isInstanceOf[AgentInvocation.ManualUpdate],
-        inv.asInstanceOf[AgentInvocation.ManualUpdate].componentRevision == BigInt(7)
+        inv.asInstanceOf[AgentInvocation.ManualUpdate].componentRevision == BigInt(7),
+        inv.asInstanceOf[AgentInvocation.ManualUpdate].requester == expectedCaller
       )
     },
     test("CompletionDiscarded from dynamic") {
@@ -909,6 +1199,38 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
         parsed.isInstanceOf[OplogEntry.CompletionDelivered],
         parsed.asInstanceOf[OplogEntry.CompletionDelivered].params.startIndex == BigInt(43),
         parsed.timestamp.seconds == BigInt(1700000000)
+      )
+    },
+    test("OplogProcessorCheckpoint preserves the source component revision") {
+      val raw = wrapEntry(
+        "oplog-processor-checkpoint",
+        js.Dynamic.literal(
+          timestamp = ts(),
+          plugin = js.Dynamic.literal(
+            installationId =
+              js.Dynamic.literal(uuid = js.Dynamic.literal(highBits = js.BigInt("0"), lowBits = js.BigInt("5"))),
+            installationName = "checkpoint-installation",
+            pluginName = "processor",
+            pluginVersion = "1.0",
+            parameters = js.Array[js.Tuple2[String, String]]()
+          ),
+          sourceComponentRevision = js.BigInt("9007199254740993"),
+          targetAgentId =
+            js.Dynamic.literal(uuid = js.Dynamic.literal(highBits = js.BigInt("3"), lowBits = js.BigInt("4"))),
+          confirmedUpTo = js.BigInt("11"),
+          sendingUpTo = js.BigInt("15"),
+          lastBatchStart = js.BigInt("12")
+        )
+      )
+      val parsed = OplogEntry.fromJs(raw).asInstanceOf[OplogEntry.OplogProcessorCheckpoint].params
+      assertTrue(
+        parsed.plugin.installationId == new java.util.UUID(0L, 5L),
+        parsed.plugin.installationName == "checkpoint-installation",
+        parsed.sourceComponentRevision == BigInt("9007199254740993"),
+        parsed.targetAgentId == golem.AgentId(new java.util.UUID(3L, 4L)),
+        parsed.confirmedUpTo == BigInt(11),
+        parsed.sendingUpTo == BigInt(15),
+        parsed.lastBatchStart == BigInt(12)
       )
     },
     // --- Edge cases ---

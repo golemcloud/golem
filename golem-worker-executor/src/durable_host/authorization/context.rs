@@ -15,10 +15,16 @@
 use super::super::*;
 use golem_common::model::card::RdbmsVerb;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OperatorBypass {
+    Allowed,
+    CardRequired,
+}
+
 /// The ID of the runtime card that the durable call at `oplog_index` derives.
 pub(crate) fn derived_card_id(
     owned_agent_id: &OwnedAgentId,
-    invocation_key: &IdempotencyKey,
+    invocation_key: &golem_common::model::InvocationId,
     oplog_index: OplogIndex,
 ) -> CardId {
     CardId(derive_permission_uuid(
@@ -32,7 +38,7 @@ pub(crate) fn derived_card_id(
 /// The ID of the card transfer that the durable call at `oplog_index` performs.
 pub(crate) fn transfer_id(
     owned_agent_id: &OwnedAgentId,
-    invocation_key: &IdempotencyKey,
+    invocation_key: &golem_common::model::InvocationId,
     oplog_index: OplogIndex,
 ) -> Uuid {
     derive_permission_uuid(
@@ -46,7 +52,7 @@ pub(crate) fn transfer_id(
 /// The ID of the child card that the durable call at `oplog_index` installs.
 pub(crate) fn installed_child_card_id(
     owned_agent_id: &OwnedAgentId,
-    invocation_key: &IdempotencyKey,
+    invocation_key: &golem_common::model::InvocationId,
     oplog_index: OplogIndex,
 ) -> CardId {
     CardId(derive_permission_uuid(
@@ -60,7 +66,7 @@ pub(crate) fn installed_child_card_id(
 impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     pub(crate) fn derive_scope_card_id(
         &self,
-        invocation_key: &IdempotencyKey,
+        invocation_key: &golem_common::model::InvocationId,
         ordinal: u64,
     ) -> CardId {
         CardId(derive_permission_uuid_for_sequence(
@@ -72,7 +78,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     }
 
     pub fn agent_effective_surface(&self) -> golem_common::model::card::EffectiveSurface {
-        self.state.agent_effective_surface.clone()
+        self.state.authority().effective_surface().clone()
     }
 
     pub fn agent_auth_ctx(&self) -> AuthCtx {
@@ -234,13 +240,10 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             .state
             .published_authority_generation
             .load(Ordering::Acquire);
-        let now = Utc::now();
-        if authority_snapshot_is_current_at(
-            self.state.authority_initialized,
+        let now = jiff::Timestamp::now();
+        if self.state.authority().is_current_at(
             self.state.card_interest_index.authority_is_open(),
-            self.state.processed_authority_generation,
             published_generation,
-            self.state.next_authority_expiration,
             now,
         ) {
             let captured = capture(self);
@@ -286,8 +289,8 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 self.state
                     .published_authority_generation
                     .load(Ordering::Acquire),
-                self.state.next_authority_expiration,
-                Utc::now(),
+                self.state.authority().next_expiration(),
+                jiff::Timestamp::now(),
             )
     }
 
@@ -297,9 +300,10 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         } else {
             &self.state.agent_wallet_cards
         };
-        self.state.next_authority_expiration = self
+        let next_expiration = self
             .state
-            .invocation_scope_root_cards
+            .authority()
+            .scope_root_cards()
             .values()
             .chain(cards.values().map(Arc::as_ref))
             .chain(
@@ -312,12 +316,14 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             )
             .filter_map(StoredCard::expires_at)
             .min();
+        self.state
+            .authority_mut()
+            .set_next_expiration(next_expiration);
     }
 
     pub(in crate::durable_host) fn adopt_authority_generation(&mut self, generation: u64) {
         self.refresh_authority_expiration_deadline();
-        self.state.processed_authority_generation = generation;
-        self.state.authority_initialized = true;
+        self.state.authority_mut().synchronize_at(generation);
     }
 
     pub(crate) async fn authorize_live_permission(
@@ -332,6 +338,15 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         &mut self,
         targets: &[PermissionTarget],
     ) -> Result<Result<LiveAuthorizationPermit, AuthorizationError>, WorkerExecutorError> {
+        self.authorize_live_permissions_with(targets, OperatorBypass::Allowed)
+            .await
+    }
+
+    pub(crate) async fn authorize_live_permissions_with(
+        &mut self,
+        targets: &[PermissionTarget],
+        bypass: OperatorBypass,
+    ) -> Result<Result<LiveAuthorizationPermit, AuthorizationError>, WorkerExecutorError> {
         self.process_pending_replay_events().await?;
         if self.state.durability_is_suppressed() && !self.state.is_live() {
             // In snapshotting mode a durable call resolves as live and records nothing, also while
@@ -343,6 +358,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
 
         if operator_bypasses_permission_checks(
             self.operator_authorizes_current_invocation(),
+            bypass,
             targets,
         ) {
             record_permission_decisions(targets, true);
@@ -353,16 +369,14 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             .state
             .published_authority_generation
             .load(Ordering::Acquire);
-        let now = Utc::now();
-        if authority_snapshot_is_current_at(
-            self.state.authority_initialized,
+        let now = jiff::Timestamp::now();
+        if self.state.authority().is_current_at(
             self.state.card_interest_index.authority_is_open(),
-            self.state.processed_authority_generation,
             published_generation,
-            self.state.next_authority_expiration,
             now,
         ) {
-            let result = authorize_effective_surface(&self.state.agent_effective_surface, targets);
+            let result =
+                authorize_effective_surface(self.state.authority().effective_surface(), targets);
             if self.authority_snapshot_is_stable(published_generation) {
                 crate::metrics::wasm::record_agent_permission_authority_fast_path();
                 record_permission_decisions(targets, result.is_ok());
@@ -379,7 +393,8 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 .state
                 .published_authority_generation
                 .load(Ordering::Acquire);
-            let result = authorize_effective_surface(&self.state.agent_effective_surface, targets);
+            let result =
+                authorize_effective_surface(self.state.authority().effective_surface(), targets);
             // The previous cached deadline may be due even though synchronization just removed
             // every expired card. Refresh it before validating the synchronized snapshot.
             self.refresh_authority_expiration_deadline();
@@ -410,7 +425,8 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 .iter()
                 .map(|target| {
                     ctx.state
-                        .agent_effective_surface
+                        .authority()
+                        .effective_surface()
                         .authorize(target)
                         .unwrap_or(false)
                 })
@@ -428,29 +444,8 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             .lock_synchronized_card_event_boundary_with_authority()
             .await?;
         let result = capture(self);
-        self.state.authority_initialized = false;
+        self.state.invalidate_authority();
         Ok(result)
-    }
-
-    pub(crate) async fn try_agent_auth_ctx_at_boundary(
-        &mut self,
-    ) -> Result<Option<AuthCtx>, WorkerExecutorError> {
-        let Some(_boundary_guard) = self
-            .try_lock_synchronized_card_event_boundary_with_authority()
-            .await?
-        else {
-            return Ok(None);
-        };
-        let generation = self
-            .state
-            .published_authority_generation
-            .load(Ordering::Acquire);
-        self.refresh_authority_expiration_deadline();
-        if !self.authority_snapshot_is_stable(generation) {
-            return Ok(None);
-        }
-        self.adopt_authority_generation(generation);
-        Ok(Some(self.agent_auth_ctx()))
     }
 
     pub(in crate::durable_host) async fn lock_synchronized_card_event_boundary(
@@ -467,13 +462,6 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         self.lock_synchronized_card_event_boundary_inner(true, true)
             .await?
             .ok_or_else(|| WorkerExecutorError::runtime("card authority boundary did not reopen"))
-    }
-
-    async fn try_lock_synchronized_card_event_boundary_with_authority(
-        &mut self,
-    ) -> Result<Option<Arc<CardEventBoundary>>, WorkerExecutorError> {
-        self.lock_synchronized_card_event_boundary_inner(true, false)
-            .await
     }
 
     async fn lock_synchronized_card_event_boundary_inner(
@@ -526,7 +514,8 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             scope: self.current_invocation_scope_card(),
             roots: self
                 .state
-                .invocation_scope_root_cards
+                .authority()
+                .scope_root_cards()
                 .values()
                 .chain(
                     self.state
@@ -565,7 +554,9 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         self.state.authority_wallet = observation.wallet;
         self.apply_owner_authority_synchronization(observation.revoked, observation.root_states)?;
         self.adopt_authority_generation(observation.generation);
-        self.state.authority_initialized = self.state.card_interest_index.authority_is_open();
+        if !self.state.card_interest_index.authority_is_open() {
+            self.state.authority_mut().invalidate();
+        }
         Ok(observation.generation
             == self
                 .state
@@ -591,7 +582,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         owner
             .commit(&self.public_state.worker(), boundary, entry)
             .await?;
-        self.state.authority_initialized = false;
+        self.state.invalidate_authority();
         self.state.authority_wallet = owner.snapshot();
         self.rederive_agent_effective_surface_from_wallet();
         Ok(())
@@ -611,38 +602,58 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 )
             }
         };
-        let surface = {
-            let wallet = self.authority_wallet_cards();
-            match &self.runtime {
-                OwnerRuntime::Agent => {
-                    golem_common::model::card::agent_effective_surface_from_wallet_and_scope(
-                        &context,
-                        wallet,
-                        self.state.invocation_scope_card.as_ref(),
-                    )
-                }
-                OwnerRuntime::Entity(_) => match &self.state.inherited_invocation_scope {
-                    None => golem_common::model::card::agent_effective_surface_from_wallet(
-                        &context, wallet,
-                    ),
-                    Some(scope) => {
+        let surfaces = self
+            .state
+            .invocations
+            .entries()
+            .map(|(key, entry)| {
+                let wallet = self.authority_wallet_cards();
+                let admitted_surface = match &self.runtime {
+                    OwnerRuntime::Agent => entry.authority.hidden_scope_card().map(|card| {
+                        golem_common::model::card::agent_effective_surface_from_wallet_and_scope(
+                            &context,
+                            self.authority_wallet_cards(),
+                            Some(card),
+                        )
+                    }),
+                    OwnerRuntime::Entity(_) => None,
+                };
+                let surface = match &self.runtime {
+                    OwnerRuntime::Agent => {
                         golem_common::model::card::agent_effective_surface_from_wallet_and_scope(
                             &context,
                             wallet,
-                            Some(&scope.card),
+                            entry.authority.bound_scope_card(),
                         )
                     }
-                },
-            }
-        };
-        self.state.agent_effective_surface = surface;
+                    OwnerRuntime::Entity(_) => match &self.state.inherited_invocation_scope {
+                        None => golem_common::model::card::agent_effective_surface_from_wallet(
+                            &context, wallet,
+                        ),
+                        Some(scope) => {
+                            golem_common::model::card::agent_effective_surface_from_wallet_and_scope(
+                                &context,
+                                wallet,
+                                Some(&scope.card),
+                            )
+                        }
+                    },
+                };
+                (*key, surface, admitted_surface)
+            })
+            .collect::<Vec<_>>();
+        for (key, surface, admitted_surface) in surfaces {
+            let authority = &mut self.state.invocations.entry_mut(key).authority;
+            authority.replace_surface(surface);
+            authority.replace_admitted_surface(admitted_surface);
+        }
     }
 
     /// The invocation scope that bounds this Store's current invocation: the primary Store's
     /// admitted scope, or the scope an entity Store inherited from its caller.
     pub(crate) fn current_invocation_scope_card(&self) -> Option<ScopeCard> {
         match &self.runtime {
-            OwnerRuntime::Agent => self.state.invocation_scope_card.clone(),
+            OwnerRuntime::Agent => self.state.authority().bound_scope_card().cloned(),
             OwnerRuntime::Entity(_) => self
                 .state
                 .inherited_invocation_scope
@@ -683,13 +694,13 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                     Some(root_states) => scope.check_roots(root_states)?,
                     None => true,
                 };
-                !all_live || scope.roots_expired(Utc::now())
+                !all_live || scope.roots_expired(jiff::Timestamp::now())
             }
             None => false,
         };
         if remove_inherited_scope {
             self.state.inherited_invocation_scope = None;
-            if let Some(interest) = &self.state.scope_interest {
+            if let Some(interest) = self.state.authority().scope_interest() {
                 interest.invalidate();
             }
         }
@@ -710,14 +721,16 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             .iter()
             .map(StoredCard::card_id)
             .collect::<BTreeSet<_>>();
-        if let Some(scope_card) = &self.state.invocation_scope_card {
-            card_ids.extend(scope_card.root_card_ids.iter().copied());
+        for (_, entry) in self.state.invocations.entries() {
+            if let Some(scope_card) = entry.authority.admitted_scope_card() {
+                card_ids.extend(scope_card.root_card_ids.iter().copied());
+            }
+            if let Some(interest) = entry.authority.scope_interest() {
+                card_ids.extend(interest.roots().iter().copied());
+            }
         }
         if let Some(scope) = &self.state.inherited_invocation_scope {
             card_ids.extend(scope.card.root_card_ids.iter().copied());
-        }
-        if let Some(interest) = &self.state.scope_interest {
-            card_ids.extend(interest.roots().iter().copied());
         }
         card_ids.into_iter().collect()
     }
@@ -731,58 +744,57 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         // Invocation scope is part of the effective authority but is not represented by a
         // worker-status generation. Force the first live authorization for this invocation
         // through the synchronized path so the cached expiration deadline includes its roots.
-        self.state.authority_initialized = false;
-        let (_, handles) = clear_invocation_scope_state(
-            &mut self.state.invocation_scope_card,
-            &mut self.state.invocation_scope_handles,
-        );
-        for rep in handles {
-            permissions::retire_invocation_scope_handle(self.table(), rep);
-        }
-        self.state.invocation_scope_card = scope_card;
-        self.state.invocation_scope_root_cards = root_cards
-            .into_iter()
-            .map(|card| (card.card_id(), card))
-            .collect();
-        self.state.scope_interest = candidate_interest.or_else(|| {
-            self.state.invocation_scope_card.as_ref().map(|scope| {
+        let scope_interest = candidate_interest.or_else(|| {
+            scope_card.as_ref().map(|scope| {
                 self.state
                     .owner_wallet
                     .interest
                     .contribute(None, &scope.root_card_ids)
             })
         });
+        let handles =
+            self.state
+                .authority_mut()
+                .install_scope(scope_card, root_cards, scope_interest);
+        for rep in handles {
+            permissions::retire_invocation_scope_handle(self.table(), rep);
+        }
         self.rederive_agent_effective_surface_from_wallet();
     }
 
     pub(in crate::durable_host) async fn clear_invocation_scope_card(&mut self) {
-        self.state.authority_initialized = false;
-        let (scope_changed, handles) = clear_invocation_scope_state(
-            &mut self.state.invocation_scope_card,
-            &mut self.state.invocation_scope_handles,
-        );
-        for rep in handles {
+        let removal = self.state.authority_mut().clear_scope();
+        for rep in removal.handles {
             permissions::retire_invocation_scope_handle(self.table(), rep);
         }
-        if scope_changed {
-            self.state.invocation_scope_root_cards.clear();
+        if removal.card_removed {
             self.rederive_agent_effective_surface_from_wallet();
         }
-        self.state.scope_interest = None;
     }
 
     pub(in crate::durable_host) fn clear_invocation_scope_if_roots_include(
         &mut self,
         card_ids: &[CardId],
     ) -> bool {
-        let interest_removed = self.state.scope_interest.as_ref().is_some_and(|interest| {
-            if interest.roots_include(card_ids) {
+        let mut interest_removed = false;
+        let mut scope_changed = false;
+        let mut retired = Vec::new();
+        for entry in self.state.invocations.entries_mut() {
+            let authority = &mut entry.authority;
+            if let Some(interest) = authority
+                .scope_interest()
+                .filter(|interest| interest.roots_include(card_ids))
+            {
                 interest.invalidate();
-                true
-            } else {
-                false
+                interest_removed = true;
             }
-        });
+            let removal = authority.remove_scope_for_revoked_roots(card_ids);
+            scope_changed |= removal.card_removed;
+            retired.extend(removal.handles);
+        }
+        for rep in retired {
+            permissions::retire_invocation_scope_handle(self.table(), rep);
+        }
         let inherited_scope_removed = self
             .state
             .inherited_invocation_scope
@@ -790,17 +802,6 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             .is_some_and(|scope| scope.roots_include(&card_ids.iter().copied().collect()));
         if inherited_scope_removed {
             self.state.inherited_invocation_scope = None;
-        }
-        let (scope_changed, handles) = remove_invocation_scope_for_revoked_roots(
-            &mut self.state.invocation_scope_card,
-            &mut self.state.invocation_scope_handles,
-            card_ids,
-        );
-        for rep in handles {
-            permissions::retire_invocation_scope_handle(self.table(), rep);
-        }
-        if scope_changed {
-            self.state.invocation_scope_root_cards.clear();
         }
         scope_changed || inherited_scope_removed || interest_removed
     }
@@ -829,8 +830,10 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     }
 
     async fn remove_expired_invocation_scope_roots(&mut self) -> Result<(), WorkerExecutorError> {
-        let expired_root_ids =
-            expired_wallet_card_ids_at(self.state.invocation_scope_root_cards.values(), Utc::now());
+        let expired_root_ids = expired_wallet_card_ids_at(
+            self.state.authority().scope_root_cards().values(),
+            jiff::Timestamp::now(),
+        );
         if !expired_root_ids.is_empty() {
             self.apply_card_revoked_cascade(
                 self.entity_parent_start_index(),
@@ -896,7 +899,8 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
 
         let affected_wallets = if wallet_changed {
             vec![CardHolder::Agent(AgentCardHolder {
-                agent_id: self.owned_agent_id.agent_id.clone(),
+                environment_id: self.owned_agent_id.environment_id,
+                agent_id: self.owned_agent_id.agent_id,
             })]
         } else {
             Vec::new()
@@ -958,7 +962,7 @@ impl InheritedInvocationScope {
             .any(|root_id| card_ids.contains(root_id))
     }
 
-    pub(in crate::durable_host) fn roots_expired(&self, now: DateTime<Utc>) -> bool {
+    pub(in crate::durable_host) fn roots_expired(&self, now: jiff::Timestamp) -> bool {
         self.roots
             .as_ref()
             .is_some_and(|roots| !expired_wallet_card_ids_at(roots.values(), now).is_empty())
@@ -968,7 +972,7 @@ impl InheritedInvocationScope {
 pub(crate) fn agent_effective_surface_from_component_metadata(
     component: &Component,
     owned_agent_id: &OwnedAgentId,
-    agent_id: &ParsedAgentId,
+    agent_id: &ParsedAgentKey,
 ) -> Result<golem_common::model::card::EffectiveSurface, WorkerExecutorError> {
     let context = agent_monomorphization_context(component, owned_agent_id, agent_id);
     let card = agent_initial_card_from_component_metadata(component, agent_id)?;
@@ -1004,14 +1008,17 @@ pub(crate) fn owner_effective_surface_from_component_metadata(
 pub(crate) fn agent_monomorphization_context(
     component: &Component,
     owned_agent_id: &OwnedAgentId,
-    agent_id: &ParsedAgentId,
+    agent_id: &ParsedAgentKey,
 ) -> golem_common::model::card::AgentPermissionMonomorphizationContext {
     golem_common::model::card::AgentPermissionMonomorphizationContext {
         account: component.account_email.clone(),
         application: component.application_name.clone(),
         environment: component.environment_name.clone(),
         component: component.component_name.clone(),
-        agent_name: owned_agent_id.agent_id.agent_id.clone(),
+        agent: golem_common::model::card::owner::AgentOwnerLeaf {
+            agent_id: owned_agent_id.agent_id,
+            agent_type: Some(agent_id.agent_type.clone()),
+        },
         owner: golem_common::model::card::recipient::RecipientOwnerContext::AgentType(
             agent_id.agent_type.clone(),
         ),
@@ -1027,7 +1034,10 @@ fn component_baseline_monomorphization_context(
         application: component.application_name.clone(),
         environment: component.environment_name.clone(),
         component: component.component_name.clone(),
-        agent_name: owned_agent_id.agent_id.agent_id.clone(),
+        agent: golem_common::model::card::owner::AgentOwnerLeaf {
+            agent_id: owned_agent_id.agent_id,
+            agent_type: None,
+        },
         owner:
             golem_common::model::card::recipient::RecipientOwnerContext::ComponentExternalToolOwner,
     }
@@ -1059,7 +1069,7 @@ pub(in crate::durable_host) fn component_baseline_effective_surface_from_wallet<
 
 pub(crate) fn agent_initial_card_from_component_metadata(
     component: &Component,
-    agent_id: &ParsedAgentId,
+    agent_id: &ParsedAgentKey,
 ) -> Result<StoredCard, WorkerExecutorError> {
     let card = component
         .metadata
@@ -1071,7 +1081,7 @@ pub(crate) fn agent_initial_card_from_component_metadata(
 
 fn missing_agent_initial_card_error(
     component: &Component,
-    agent_id: &ParsedAgentId,
+    agent_id: &ParsedAgentKey,
 ) -> WorkerExecutorError {
     WorkerExecutorError::invalid_request(format!(
         "Missing initial permission card for agent type {} in component {} revision {}",
@@ -1082,7 +1092,7 @@ fn missing_agent_initial_card_error(
 pub(in crate::durable_host) fn derive_permission_uuid(
     context: &'static str,
     owned_agent_id: &OwnedAgentId,
-    invocation_key: &IdempotencyKey,
+    invocation_key: &golem_common::model::InvocationId,
     oplog_index: OplogIndex,
 ) -> Uuid {
     derive_permission_uuid_for_sequence(
@@ -1096,16 +1106,14 @@ pub(in crate::durable_host) fn derive_permission_uuid(
 pub(in crate::durable_host) fn derive_permission_uuid_for_sequence(
     context: &'static str,
     owned_agent_id: &OwnedAgentId,
-    invocation_key: &IdempotencyKey,
+    invocation_key: &golem_common::model::InvocationId,
     sequence: u64,
 ) -> Uuid {
-    let agent_name = owned_agent_id.agent_id.agent_id.as_bytes();
-    let invocation_key = invocation_key.value.as_bytes();
+    let invocation_key = invocation_key.to_string();
+    let invocation_key = invocation_key.as_bytes();
     let mut hasher = blake3::Hasher::new_derive_key(context);
     hasher.update(owned_agent_id.environment_id.0.as_bytes());
-    hasher.update(owned_agent_id.agent_id.component_id.0.as_bytes());
-    hasher.update(&(agent_name.len() as u64).to_be_bytes());
-    hasher.update(agent_name);
+    hasher.update(owned_agent_id.agent_id.0.as_bytes());
     hasher.update(&(invocation_key.len() as u64).to_be_bytes());
     hasher.update(invocation_key);
     hasher.update(&sequence.to_be_bytes());
@@ -1125,9 +1133,11 @@ pub(crate) fn card_holder_is_agent(holder: &CardHolder, agent_id: &AgentId) -> b
 
 fn operator_bypasses_permission_checks(
     operator_authorized: bool,
+    bypass: OperatorBypass,
     targets: &[PermissionTarget],
 ) -> bool {
     operator_authorized
+        && bypass == OperatorBypass::Allowed
         && !targets.iter().any(|target| {
             matches!(target, PermissionTarget::Rdbms(target) if target.verb == Some(RdbmsVerb::Unanalyzed))
         })
@@ -1158,8 +1168,8 @@ pub(crate) fn authority_snapshot_is_current_at(
     authority_open: bool,
     processed_generation: u64,
     published_generation: u64,
-    next_expiration: Option<DateTime<Utc>>,
-    now: DateTime<Utc>,
+    next_expiration: Option<jiff::Timestamp>,
+    now: jiff::Timestamp,
 ) -> bool {
     initialized
         && authority_open
@@ -1188,44 +1198,6 @@ pub(crate) fn record_permission_decisions(targets: &[PermissionTarget], allowed:
             .unwrap_or("unknown");
         crate::metrics::wasm::record_agent_permission_authorization(permission_class, false);
     }
-}
-
-pub(in crate::durable_host) fn clear_invocation_scope_state(
-    scope_card: &mut Option<ScopeCard>,
-    scope_handles: &mut HashMap<u32, Vec<CardId>>,
-) -> (bool, HashSet<u32>) {
-    let scope_changed = scope_card.take().is_some();
-    let handles = std::mem::take(scope_handles).into_keys().collect();
-    (scope_changed, handles)
-}
-
-pub(in crate::durable_host) fn remove_invocation_scope_for_revoked_roots(
-    scope_card: &mut Option<ScopeCard>,
-    scope_handles: &mut HashMap<u32, Vec<CardId>>,
-    revoked_card_ids: &[CardId],
-) -> (bool, HashSet<u32>) {
-    let affected = scope_card.as_ref().is_some_and(|scope_card| {
-        scope_card
-            .root_card_ids
-            .iter()
-            .any(|root_id| revoked_card_ids.contains(root_id))
-    });
-    if affected {
-        *scope_card = None;
-    }
-    let handles = scope_handles
-        .iter()
-        .filter_map(|(rep, root_card_ids)| {
-            root_card_ids
-                .iter()
-                .any(|root_id| revoked_card_ids.contains(root_id))
-                .then_some(*rep)
-        })
-        .collect::<HashSet<_>>();
-    for rep in &handles {
-        scope_handles.remove(rep);
-    }
-    (affected, handles)
 }
 
 pub(crate) fn owner_revoked_card_ids(
@@ -1374,7 +1346,7 @@ pub(crate) fn remove_wallet_cards(
 
 pub(in crate::durable_host) fn expired_wallet_card_ids_at<'a>(
     cards: impl IntoIterator<Item = &'a StoredCard>,
-    now: DateTime<Utc>,
+    now: jiff::Timestamp,
 ) -> Vec<CardId> {
     cards
         .into_iter()
@@ -1387,6 +1359,7 @@ pub(in crate::durable_host) fn expired_wallet_card_ids_at<'a>(
 }
 
 pub(crate) fn apply_invocation_wallet_pin(
+    oplog_index: OplogIndex,
     wallet: &mut WalletCards,
     wallet_id_hash: [u8; 32],
     generation: &mut u64,
@@ -1394,6 +1367,7 @@ pub(crate) fn apply_invocation_wallet_pin(
 ) -> Result<bool, WorkerExecutorError> {
     if wallet_pin.wallet_token.wallet_id_hash != wallet_id_hash {
         return Err(WorkerExecutorError::unexpected_oplog_entry(
+            oplog_index,
             "invocation wallet pin for the local wallet",
             "wallet identity hash does not match the replaying agent",
         ));
@@ -1404,12 +1378,14 @@ pub(crate) fn apply_invocation_wallet_pin(
         .any(|card_ids| card_ids[0] >= card_ids[1])
     {
         return Err(WorkerExecutorError::unexpected_oplog_entry(
+            oplog_index,
             "canonically ordered invocation wallet pin",
             "pinned card ids are not strictly increasing",
         ));
     }
     if wallet_pin.wallet_token.generation < *generation {
         return Err(WorkerExecutorError::unexpected_oplog_entry(
+            oplog_index,
             "non-decreasing invocation wallet generation",
             format!(
                 "pinned generation {} is behind replayed generation {}",
@@ -1431,6 +1407,7 @@ pub(crate) fn apply_invocation_wallet_pin(
     for card_id in &wallet_pin.pinned_card_ids {
         if !wallet.contains_key(card_id) {
             return Err(WorkerExecutorError::unexpected_oplog_entry(
+                oplog_index,
                 "invocation wallet pin backed by replayed card definitions",
                 format!("pinned card {card_id} is missing from the replayed wallet"),
             ));
@@ -1450,11 +1427,13 @@ pub(crate) fn apply_invocation_wallet_pin(
 }
 
 pub(crate) fn adopt_recorded_wallet_generation(
+    oplog_index: OplogIndex,
     generation: &mut u64,
     recorded_generation: u64,
 ) -> Result<(), WorkerExecutorError> {
     if recorded_generation < *generation {
         return Err(WorkerExecutorError::unexpected_oplog_entry(
+            oplog_index,
             "non-decreasing wallet generation",
             format!(
                 "recorded generation {recorded_generation} is behind replayed generation {}",
@@ -1532,13 +1511,11 @@ mod tests {
 
     #[test]
     fn operator_authorization_does_not_bypass_unanalyzed_rdbms_authority() {
-        let active = Arc::new(AtomicBool::new(false));
-        let _guard = OperatorAuthorizedOplogProcessorInvocationGuard::enter(&active);
-        let operator_authorized = active.load(Ordering::Acquire);
-        assert!(operator_authorized);
+        let operator_authorized = true;
         let target = rdbms_grant("unanalyzed", "database(postgres)");
         assert!(!operator_bypasses_permission_checks(
             operator_authorized,
+            OperatorBypass::Allowed,
             std::slice::from_ref(&target),
         ));
 
@@ -1547,7 +1524,10 @@ mod tests {
             application: "shop".try_into().unwrap(),
             environment: "prod".try_into().unwrap(),
             component: golem_common::model::component::ComponentName("migrations".into()),
-            agent_name: "Migrator(test)".into(),
+            agent: golem_common::model::card::owner::AgentOwnerLeaf {
+                agent_id: golem_common::model::AgentId::from_parts(7, 1),
+                agent_type: Some(AgentTypeName("Migrator".into())),
+            },
             owner: RecipientOwnerContext::AgentType(AgentTypeName("Migrator".into())),
         };
         let defaults = StoredCard::Polymorphic(PolymorphicCard {
@@ -1559,7 +1539,7 @@ mod tests {
             lower_negative: Vec::new(),
             upper_positive: Vec::new(),
             upper_negative: Vec::new(),
-            created_at: Utc::now(),
+            created_at: jiff::Timestamp::now(),
             expires_at: None,
             system_card: false,
         });
@@ -1620,17 +1600,28 @@ mod tests {
         let unanalyzed = rdbms_grant("unanalyzed", "database(postgres)");
         assert!(operator_bypasses_permission_checks(
             true,
+            OperatorBypass::Allowed,
             std::slice::from_ref(&ordinary),
         ));
         assert!(!operator_bypasses_permission_checks(
             false,
+            OperatorBypass::Allowed,
+            std::slice::from_ref(&ordinary),
+        ));
+        assert!(!operator_bypasses_permission_checks(
+            true,
+            OperatorBypass::CardRequired,
             std::slice::from_ref(&ordinary),
         ));
         for targets in [
             vec![ordinary.clone(), unanalyzed.clone()],
             vec![unanalyzed, ordinary],
         ] {
-            assert!(!operator_bypasses_permission_checks(true, &targets));
+            assert!(!operator_bypasses_permission_checks(
+                true,
+                OperatorBypass::Allowed,
+                &targets
+            ));
         }
     }
 }

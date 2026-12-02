@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use golem_common::model::entity::OwnerRuntime;
 impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
     /// Replays a call: drive the cursor until the call resolves, decode its response, then close the
     /// durable scope / commit via `end_durable_function`.
@@ -49,6 +50,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                 if let ReplayDeliveryDisposition::AtMarker(marker_idx) = disposition {
                     self.state = pending_call.accept_terminal().into_session();
                     return Err(WorkerExecutorError::unexpected_oplog_entry(
+                        marker_idx,
                         "a completion-delivery marker for an accessor durable call",
                         format!(
                             "CompletionDelivered at {marker_idx} references non-accessor durable call Start at {}",
@@ -64,6 +66,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                 self.state = pending_call.accept_terminal().into_session();
                 let response = decode_replayed_payload::<Pair>(
                     &oplog,
+                    self.start_idx,
                     payload,
                     self.execution_scope.trap_retry_point(),
                 )
@@ -120,8 +123,33 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         D: HasData + ?Sized,
         Ctx: WorkerCtx,
     {
-        self.replay_access_to(store, get_ctx, AccessResultDestination::Guest, false, None)
+        self.replay_access_with_delivered(store, get_ctx, |_| Box::new(|_| {}))
             .await
+    }
+
+    /// [`Self::replay_access`] that builds a hook from the replayed response and runs it when
+    /// the guest receives that response at its recorded boundary (see
+    /// [`CompletionDelivery::deliver_at_accessor_terminal_with_delivered`]).
+    pub(crate) async fn replay_access_with_delivered<T, D, Ctx>(
+        self,
+        store: &Accessor<T, D>,
+        get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
+        on_delivered: impl FnOnce(&Pair::Resp) -> OnDelivered,
+    ) -> Result<CallReplayOutcome<Pair, P>, WorkerExecutorError>
+    where
+        T: 'static,
+        D: HasData + ?Sized,
+        Ctx: WorkerCtx,
+    {
+        self.replay_access_to(
+            store,
+            get_ctx,
+            AccessResultDestination::Guest,
+            false,
+            None,
+            on_delivered,
+        )
+        .await
     }
 
     /// Replays an effectful destructor from a background task. Its End is host-internal;
@@ -145,6 +173,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
             AccessResultDestination::Host,
             false,
             Some(activity),
+            |_| Box::new(|_| {}),
         )
         .await
         .map_err(|source| TerminalCallError::new(source, context))
@@ -157,6 +186,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         destination: AccessResultDestination,
         require_completed: bool,
         drop_activity: Option<&crate::durable_host::tail_work::TailActivity>,
+        on_delivered: impl FnOnce(&Pair::Resp) -> OnDelivered,
     ) -> Result<CallReplayOutcome<Pair, P>, WorkerExecutorError>
     where
         T: 'static,
@@ -189,8 +219,9 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         {
             self.state = pending_call.accept_terminal().into_session();
             return Err(WorkerExecutorError::unexpected_oplog_entry(
-                "End for an effectful resource drop",
+                self.start_idx,
                 format!("Cancelled for Start {}", self.start_idx),
+                "End for an effectful resource drop",
             ));
         }
         if require_completed
@@ -201,6 +232,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         {
             self.state = pending_call.accept_terminal().into_session();
             return Err(WorkerExecutorError::unexpected_oplog_entry(
+                self.start_idx,
                 "completed host-internal child",
                 "completed parent has an unfinished host-internal child",
             ));
@@ -218,6 +250,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         {
             self.state = pending_call.accept_terminal().into_session();
             return Err(WorkerExecutorError::unexpected_oplog_entry(
+                self.start_idx,
                 "host-internal terminal without a guest delivery marker",
                 format!("delivery marker for host-internal Start {}", self.start_idx),
             ));
@@ -227,6 +260,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                 self.state = pending_call.accept_terminal().into_session();
                 let response = decode_replayed_payload::<Pair>(
                     &oplog,
+                    self.start_idx,
                     payload,
                     self.execution_scope.trap_retry_point(),
                 )
@@ -241,7 +275,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                         self.cleanup_sink.clone(),
                         self.teardown_probe(),
                     )
-                    .deliver_at_accessor_terminal(store)
+                    .deliver_at_accessor_terminal_with_delivered(store, on_delivered(&response))
                     .await?;
                 }
                 Ok(CallReplayOutcome::Replayed(response))
@@ -271,22 +305,42 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                 park_undelivered_forever().await
             }
             ReplayedResolution::Incomplete => {
+                if destination == AccessResultDestination::Guest
+                    && store.with(|mut access| {
+                        get_ctx(access.data_mut()).parks_incomplete_tool_guest_replay()
+                    })
+                {
+                    // Successful tool return can leave admitted imports without an End.
+                    // Reconstruct their Start, but never repair or deliver them to the guest.
+                    let _parked_call = pending_call.park_undelivered();
+                    return park_undelivered_forever().await;
+                }
                 if let Some(activity) = drop_activity {
-                    if store.with(|mut access| {
-                        get_ctx(access.data_mut()).rejects_live_continuation_at_replay_tail()
-                    }) {
+                    let (rejected, primary) = store.with(|mut access| {
+                        let ctx = get_ctx(access.data_mut());
+                        (
+                            ctx.rejects_live_continuation_at_replay_tail(),
+                            ctx.runtime == OwnerRuntime::Agent,
+                        )
+                    });
+                    if rejected {
                         self.state = pending_call.accept_terminal().into_session();
                         return Err(WorkerExecutorError::unexpected_oplog_entry(
-                            "End for an effectful resource drop",
+                            self.start_idx,
                             format!(
                                 "incomplete Start {} during completed entity replay",
                                 self.start_idx
                             ),
+                            "End for an effectful resource drop",
                         ));
                     }
                     // Do not acquire a live-call permit while later invocations must still
-                    // replay; that permit would hold their settlement open.
+                    // replay, or before the loop runs an invocation the recorded history did
+                    // not close: the repair must follow that invocation's start.
                     replay_state.await_natural_tail_end(Some(activity)).await?;
+                    if primary {
+                        replay_state.await_unclosed_invocation(activity).await;
+                    }
                 }
                 self.prepare_incomplete_live_repair_at(
                     &mut AccessorContext::new(store, get_ctx),
@@ -342,6 +396,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                     if destination != AccessResultDestination::Guest {
                         self.abandon_for_trap();
                         return Err(WorkerExecutorError::unexpected_oplog_entry(
+                            self.start_idx,
                             "host-internal Start without a denial",
                             format!("denied host-internal Start {}", self.start_idx),
                         ));
@@ -356,6 +411,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                     .map_err(|error| error.source)?;
                     return Ok(CallReplayOutcome::Replayed(response));
                 }
+                self.wait_recorded_retry_backoff(store, get_ctx).await?;
                 Ok(CallReplayOutcome::Incomplete(self))
             }
         }
@@ -396,6 +452,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                 let cancelled = matches!(payload, ReplayedPayload::CancelledPartial(_));
                 let response = decode_replayed_payload::<Pair>(
                     &oplog,
+                    self.start_idx,
                     payload,
                     self.execution_scope.trap_retry_point(),
                 )
@@ -423,6 +480,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                 self.state = pending_call.accept_terminal().into_session();
                 end_durable_function_access(store, get_ctx, function_type, false).await?;
                 Err(WorkerExecutorError::unexpected_oplog_entry(
+                    cancelled_idx,
                     "entity cancellation with partial terminal provenance",
                     format!("Cancelled without partial at {cancelled_idx}"),
                 ))
@@ -478,12 +536,14 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                 let cancelled = matches!(payload, ReplayedPayload::CancelledPartial(_));
                 let response = decode_replayed_payload::<Pair>(
                     &oplog,
+                    self.start_idx,
                     payload,
                     self.execution_scope.trap_retry_point(),
                 )
                 .await?;
                 if matches!(disposition, ReplayDeliveryDisposition::AtMarker(_)) {
                     return Err(WorkerExecutorError::unexpected_oplog_entry(
+                        self.start_idx,
                         "internal entity terminal without delivery marker",
                         "CompletionDelivered for internal entity invocation",
                     ));
@@ -497,6 +557,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
             ReplayedResolution::Incomplete => {
                 self.state = pending_call.accept_terminal().into_session();
                 Err(WorkerExecutorError::unexpected_oplog_entry(
+                    self.start_idx,
                     "completed entity invocation terminal",
                     format!(
                         "end of replay after entity Start at {}; the completed reconstruction was unresolved",
@@ -524,15 +585,40 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         D: HasData + ?Sized,
         Ctx: WorkerCtx,
     {
-        self.replay_deferred(&mut AccessorContext::new(store, get_ctx))
+        match self
+            .replay_guest_deferred(&mut AccessorContext::new(store, get_ctx))
+            .await?
+        {
+            DeferredCallReplayOutcome::Incomplete(mut call) => {
+                call.wait_recorded_retry_backoff(store, get_ctx).await?;
+                Ok(DeferredCallReplayOutcome::Incomplete(call))
+            }
+            replayed => Ok(replayed),
+        }
+    }
+
+    pub(crate) async fn replay_guest_deferred<Ctx: WorkerCtx>(
+        self,
+        access: &mut impl DurableContext<Ctx>,
+    ) -> Result<DeferredCallReplayOutcome<Pair, P>, WorkerExecutorError> {
+        self.replay_deferred_to(access, AccessResultDestination::Guest)
             .await
     }
 
     /// Resolves the recorded terminal while retaining the actual caller-delivery boundary.
     /// Callers map errors with the session's trap context, as on the accessor path.
     pub(crate) async fn replay_deferred<Ctx: WorkerCtx>(
+        self,
+        access: &mut impl DurableContext<Ctx>,
+    ) -> Result<DeferredCallReplayOutcome<Pair, P>, WorkerExecutorError> {
+        self.replay_deferred_to(access, AccessResultDestination::Host)
+            .await
+    }
+
+    async fn replay_deferred_to<Ctx: WorkerCtx>(
         mut self,
         access: &mut impl DurableContext<Ctx>,
+        destination: AccessResultDestination,
     ) -> Result<DeferredCallReplayOutcome<Pair, P>, WorkerExecutorError> {
         self.ensure_accessor_terminal_supported("replay_access_deferred")?;
         self.reproduce_refusal_for_claimed_start(access).await?;
@@ -553,6 +639,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                 self.state = pending_call.accept_terminal().into_session();
                 let response = decode_replayed_payload::<Pair>(
                     &oplog,
+                    self.start_idx,
                     payload,
                     self.execution_scope.trap_retry_point(),
                 )
@@ -591,6 +678,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                 self.state = pending_call.accept_terminal().into_session();
                 let response = decode_replayed_payload::<Pair>(
                     &oplog,
+                    self.start_idx,
                     ReplayedPayload::Completed(response),
                     self.execution_scope.trap_retry_point(),
                 )
@@ -615,6 +703,12 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                 park_undelivered_forever().await
             }
             ReplayedResolution::Incomplete => {
+                if destination == AccessResultDestination::Guest
+                    && access.with_ctx(|ctx| ctx.parks_incomplete_tool_guest_replay())
+                {
+                    let _parked_call = pending_call.park_undelivered();
+                    return park_undelivered_forever().await;
+                }
                 self.prepare_incomplete_live_repair_at(access, pending_call)
                     .await?;
                 let transition = publish_incomplete_replay_tail_at(
@@ -763,6 +857,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
             CallReplayOutcome::Incomplete(mut handle) => {
                 handle.abandon_for_trap();
                 Err(WorkerExecutorError::unexpected_oplog_entry(
+                    handle.start_idx,
                     "End or Cancelled",
                     "an incomplete non-re-executable durable call".to_string(),
                 ))
@@ -789,12 +884,14 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                 self.state = pending_call.accept_terminal().into_session();
                 if matches!(disposition, ReplayDeliveryDisposition::AtMarker(_)) {
                     return Err(WorkerExecutorError::unexpected_oplog_entry(
+                        self.start_idx,
                         "a direct host-return terminal",
                         "a completion-delivery marker".to_string(),
                     ));
                 }
                 let response = decode_replayed_payload::<Pair>(
                     &ctx.state.oplog,
+                    self.start_idx,
                     payload,
                     self.execution_scope.trap_retry_point(),
                 )
@@ -847,8 +944,9 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                 } => (request, denial, span_started),
                 entry => {
                     return Err(WorkerExecutorError::unexpected_oplog_entry(
-                        format!("denied {} Start with a request", Pair::FQFN),
+                        start_idx,
                         format!("{entry:?}"),
+                        format!("denied {} Start with a request", Pair::FQFN),
                     ));
                 }
             };
@@ -860,7 +958,11 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                 ))
             })?;
             let request = Pair::Req::try_from(request).map_err(|actual| {
-                WorkerExecutorError::unexpected_oplog_entry(Pair::FQFN.to_string(), actual)
+                WorkerExecutorError::unexpected_oplog_entry(
+                    start_idx,
+                    Pair::FQFN.to_string(),
+                    actual,
+                )
             })?;
             let span_finished =
                 span_started.map(|started| golem_common::model::oplog::SpanFinished {
@@ -872,6 +974,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                 .map(|response| Some((response, span_finished)))
                 .ok_or_else(|| {
                     WorkerExecutorError::unexpected_oplog_entry(
+                        start_idx,
                         format!("{} Start without a denial", Pair::FQFN),
                         format!("denial at {}: {denial}", start_idx),
                     )
@@ -975,6 +1078,7 @@ impl
                 self.state = pending_call.accept_terminal().into_session();
                 if matches!(disposition, ReplayDeliveryDisposition::AtMarker(_)) {
                     return Err(WorkerExecutorError::unexpected_oplog_entry(
+                        self.start_idx,
                         "internal entity terminal without delivery marker",
                         "CompletionDelivered for internal entity invocation",
                     ));
@@ -984,6 +1088,7 @@ impl
                     golem_common::model::oplog::host_functions::GolemEntityInvoke,
                 >(
                     &context.oplog,
+                    self.start_idx,
                     payload,
                     self.execution_scope.trap_retry_point(),
                 )
@@ -1032,8 +1137,7 @@ impl
 /// future at the same point it did live. This future never completes; the return type exists
 /// only so a `match` arm can produce whatever type its siblings do.
 async fn park_undelivered_forever<T>() -> T {
-    let never: std::convert::Infallible = std::future::pending().await;
-    match never {}
+    match std::future::pending::<std::convert::Infallible>().await {}
 }
 
 impl UndeliveredTerminal {
@@ -1070,6 +1174,7 @@ impl UndeliveredTerminal {
         match self {
             UndeliveredTerminal::CancelledWithoutPartial { cancelled_idx } => {
                 WorkerExecutorError::unexpected_oplog_entry(
+                    *cancelled_idx,
                     "End or Cancelled { partial: Some(..) }",
                     format!("Cancelled without partial at {cancelled_idx}"),
                 )
@@ -1079,6 +1184,7 @@ impl UndeliveredTerminal {
                 marker_idx,
                 ..
             } => WorkerExecutorError::unexpected_oplog_entry(
+                *marker_idx,
                 "End delivered to the guest",
                 format!(
                     "End at {end_idx} marked CompletionDiscarded at {marker_idx} for a non-accessor durable call"
@@ -1144,16 +1250,18 @@ pub(in crate::durable_host::concurrent) fn classify_replay_resolution(
 /// Decodes a replayed delivery's recorded payload into the call's typed response.
 async fn decode_replayed_payload<Pair: HostPayloadPair>(
     oplog: &Arc<dyn Oplog>,
+    start_idx: OplogIndex,
     payload: ReplayedPayload,
     retry_from: OplogIndex,
 ) -> Result<Pair::Resp, WorkerExecutorError> {
     match payload {
         ReplayedPayload::Completed(response) => {
-            decode_completed_response::<Pair>(oplog, response, retry_from).await
+            decode_completed_response::<Pair>(oplog, start_idx, response, retry_from).await
         }
         ReplayedPayload::CancelledPartial(payload) => {
             download_and_decode_response::<Pair>(
                 oplog,
+                start_idx,
                 payload,
                 "Cancelled partial payload",
                 retry_from,
@@ -1168,6 +1276,7 @@ async fn decode_replayed_payload<Pair: HostPayloadPair>(
 /// corrupt or missing data and type mismatches are unexpected oplog entries.
 async fn download_and_decode_response<Pair: HostPayloadPair>(
     oplog: &Arc<dyn Oplog>,
+    start_idx: OplogIndex,
     payload: OplogPayload<HostResponse>,
     payload_kind: &str,
     retry_from: OplogIndex,
@@ -1184,6 +1293,7 @@ async fn download_and_decode_response<Pair: HostPayloadPair>(
             }
             crate::services::oplog::OplogPayloadDownloadError::Corrupt(error) => {
                 WorkerExecutorError::unexpected_oplog_entry(
+                    start_idx,
                     "valid durable call response payload",
                     format!("{payload_kind} is corrupt: {error}"),
                 )
@@ -1191,23 +1301,25 @@ async fn download_and_decode_response<Pair: HostPayloadPair>(
         })?;
     host_response
         .try_into()
-        .map_err(|err| WorkerExecutorError::unexpected_oplog_entry(Pair::FQFN, err))
+        .map_err(|err| WorkerExecutorError::unexpected_oplog_entry(start_idx, Pair::FQFN, err))
 }
 
 /// Decodes a replayed successful completion's response: requires the recorded `End` to carry a
 /// response payload, then downloads and decodes it via [`download_and_decode_response`].
 pub(super) async fn decode_completed_response<Pair: HostPayloadPair>(
     oplog: &Arc<dyn Oplog>,
+    start_idx: OplogIndex,
     response: Option<OplogPayload<HostResponse>>,
     retry_from: OplogIndex,
 ) -> Result<Pair::Resp, WorkerExecutorError> {
     let payload = response.ok_or_else(|| {
         WorkerExecutorError::unexpected_oplog_entry(
+            start_idx,
             "End { response: Some(..) }",
             "End { response: None }".to_string(),
         )
     })?;
-    download_and_decode_response::<Pair>(oplog, payload, "End payload", retry_from).await
+    download_and_decode_response::<Pair>(oplog, start_idx, payload, "End payload", retry_from).await
 }
 
 /// Validates a replay-side cancellation: the recorded resolution must be `Cancelled`. A recorded
@@ -1218,9 +1330,13 @@ pub(super) fn expect_cancelled_resolution(
 ) -> Result<(), WorkerExecutorError> {
     match resolution {
         Resolution::Completed { end_idx, .. }
-        | Resolution::CompletedButDiscarded { end_idx, .. } => Err(
-            WorkerExecutorError::unexpected_oplog_entry("Cancelled", format!("End at {end_idx}")),
-        ),
+        | Resolution::CompletedButDiscarded { end_idx, .. } => {
+            Err(WorkerExecutorError::unexpected_oplog_entry(
+                *end_idx,
+                format!("End at {end_idx}"),
+                "Cancelled",
+            ))
+        }
         Resolution::Cancelled { .. } => Ok(()),
     }
 }

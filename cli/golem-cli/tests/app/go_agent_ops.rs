@@ -109,7 +109,7 @@ async fn test_go_agent_ops() {
     };
 
     let own = invoke("self", &[]).await;
-    assert!(own.contains(r#"OpsAgent("o") running"#), "{own}");
+    assert!(own.contains("OpsAgent running true"), "{own}");
 
     let retried = invoke("retryUntil3", &["\"retry\""]).await;
     assert!(retried.contains('3'), "{retried}");
@@ -122,16 +122,9 @@ async fn test_go_agent_ops() {
 
     let counters = invoke("counters", &[]).await;
     assert!(
-        counters.contains(r#"CounterAgent("retry")"#)
-            && counters.contains(r#"CounterAgent("undo")"#),
+        counters.contains("retry:true,undo:true|only-counters:true"),
         "{counters}"
     );
-    // The CLI's own log names the invoked agent; only the result line counts.
-    let listed = counters
-        .lines()
-        .find(|line| line.contains("CounterAgent("))
-        .unwrap_or_default();
-    assert!(!listed.contains("OpsAgent"), "{counters}");
 
     let invocations = invoke("invocations", &[]).await;
     let n: i64 = invocations
@@ -215,8 +208,7 @@ async fn test_go_agent_ops() {
     let listed = listed.stdout_text().replace("\\\"", "\"");
     assert!(listed.contains(shelf), "{listed}");
 
-    // A Go producer that fails mid-stream fails its invocation: the reader
-    // must never see the items it got as a complete stream.
+    // A Go reader catches a producer failure after its accepted prefix.
     let failing = ctx
         .cli([
             flag::YES,
@@ -227,17 +219,9 @@ async fn test_go_agent_ops() {
         ])
         .await;
     let text = format!("{}\n{}", failing.stdout_text(), failing.stderr_text());
+    assert!(failing.success_or_dump());
     assert!(
-        !failing.success(),
-        "a failed production was not reported: {text}"
-    );
-    // The failure reaches the caller either through the call itself, carrying
-    // the producer's panic, or through its read of the stream, depending on
-    // whether the caller is still waiting for the result when the producer
-    // fails.
-    assert!(
-        text.contains("stream producer failed: intentional producer failure")
-            || text.contains("durable stream ended with error"),
+        text.contains("caught:[1]:intentional producer failure"),
         "{text}"
     );
 }

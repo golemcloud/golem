@@ -13,6 +13,46 @@
 // limitations under the License.
 
 use super::*;
+use crate::services::oplog::{OplogReadError, OplogReadSource, UnreadableOplog};
+use golem_schema::schema::validation::{ValueError, validate_value};
+
+/// The terminal of an output item that does not satisfy its element schema. It names the
+/// path and the restriction, not the value.
+fn invalid_output_item(sequence: u64, errors: &[ValueError]) -> StreamTerminal {
+    StreamTerminal::Failed(StreamError::Interrupted(format!(
+        "output item {sequence} does not satisfy the element schema: {}",
+        errors
+            .iter()
+            .map(ValueError::diagnostic)
+            .collect::<Vec<_>>()
+            .join("; ")
+    )))
+}
+
+fn stops_at_control_terminal(error: &StreamStoreError, history_pending: bool) -> bool {
+    !history_pending
+        && matches!(error, StreamStoreError::FencedByTerminal(event)
+            if event.terminal_origin == Some(StreamTerminalOrigin::Control))
+}
+
+fn result_materialization_retained_bytes(
+    value: &SchemaValue,
+    graph: &SchemaGraph,
+    root: &SchemaType,
+) -> Result<usize, SessionError> {
+    preflight_recursive_stream_value(value)?;
+    let mut next_stream_index = 0u64;
+    Ok(
+        encode_recursive_stream_value_with_schema(value, graph, root, |_stream, _path| {
+            let index = next_stream_index;
+            next_stream_index = next_stream_index
+                .checked_add(1)
+                .ok_or_else(|| "durable output handle index overflow".to_string())?;
+            Ok(index)
+        })?
+        .encoded_len(),
+    )
+}
 
 impl StreamSession {
     /// Registers result streams and replaces them with session transport mappings.
@@ -39,17 +79,7 @@ impl StreamSession {
         component_revision: golem_common::model::component::ComponentRevision,
         preparation: Option<ExternalActivity>,
     ) -> Result<SchemaValue, SessionError> {
-        preflight_recursive_stream_value(&value)?;
-        let mut next_stream_index = 0u64;
-        let retained_bytes =
-            encode_recursive_stream_value_with_schema(&value, graph, root, |_stream, _path| {
-                let index = next_stream_index;
-                next_stream_index = next_stream_index
-                    .checked_add(1)
-                    .ok_or_else(|| "durable output handle index overflow".to_string())?;
-                Ok(index)
-            })?
-            .encoded_len();
+        let retained_bytes = result_materialization_retained_bytes(&value, graph, root)?;
         let session = self.clone();
         let graph = graph.clone();
         let drain_graph = graph.clone();
@@ -85,6 +115,7 @@ impl StreamSession {
                                 Arc::new(drain_graph),
                                 coordinator_source,
                                 coordinator_activity,
+                                false,
                             )
                             .await
                     });
@@ -93,11 +124,71 @@ impl StreamSession {
             )
             .await?;
 
-        // Drains may live for the lifetime of the guest stream, so they must not retain the
-        // producer operation permit used for the bounded durable materialization above.
+        // This response is only an observer: abandoning it does not discard accepted output.
         drain
             .await
             .map_err(|error| format!("durable output drain coordinator failed: {error}"))??;
+        Ok(result)
+    }
+
+    /// Registers invocation ownership before submitting any durable materialization work.
+    /// The returned receiver observes mappings only; dropping it does not cancel the drain.
+    pub(crate) fn spawn_materialize_result(
+        &self,
+        value: SchemaValue,
+        graph: &SchemaGraph,
+        root: &SchemaType,
+        component_revision: golem_common::model::component::ComponentRevision,
+        preparation: Option<ExternalActivity>,
+        tasks: &crate::worker::tasks::NativeReconstructionSpawner,
+    ) -> Result<oneshot::Receiver<Result<SchemaValue, WorkerExecutorError>>, WorkerExecutorError>
+    {
+        let retained_bytes = result_materialization_retained_bytes(&value, graph, root)
+            .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))?;
+        let session = self.clone();
+        let graph = graph.clone();
+        let drain_graph = Arc::new(graph.clone());
+        let root = root.clone();
+        let source = session.runtime_source.clone();
+        let activity = source.as_ref().map(RuntimeSource::external_activity);
+        let (reply, result) = oneshot::channel();
+        tasks.spawn(async move {
+            let preparation_session = session.clone();
+            let materialized = session
+                .producer
+                .run_admitted_accounted(
+                    None,
+                    retained_bytes,
+                    false,
+                    preparation,
+                    move |_, admission| async move {
+                        preparation_session
+                            .materialize_result_owned(
+                                &admission,
+                                value,
+                                graph,
+                                root,
+                                component_revision,
+                            )
+                            .await
+                    },
+                )
+                .await;
+            let MaterializedResult { value, drains } = match materialized {
+                Ok(materialized) => materialized,
+                Err(error) => {
+                    let error = error.into_worker_executor_error(WorkerExecutorError::runtime);
+                    let _ = reply.send(Err(error.clone()));
+                    return Err(error);
+                }
+            };
+            // Admission is released before either exposing mappings or waiting on output.
+            let _ = reply.send(Ok(value));
+            session
+                .drain_materialized_result(drains, drain_graph, source, activity, true)
+                .await
+                .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))
+        })?;
         Ok(result)
     }
 
@@ -117,7 +208,21 @@ impl StreamSession {
             deleted_outputs,
             existing_intents,
         } = metadata.materialization_state();
+        let prepared_position = metadata.prepared_position();
         drop(metadata);
+        let (method_name, invocation_return) = if self.entity_parent_start_index.is_none()
+            && let Some(index) = prepared_position
+        {
+            match self.session_record_at(index).await? {
+                StreamSessionRecord::Prepared(prepared) => match prepared.attempt.invocation.target {
+                    golem_common::model::durable_stream::PersistedInvocationTarget::AgentMethod { method_name } => (Some(method_name), true),
+                    golem_common::model::durable_stream::PersistedInvocationTarget::ExternalTool { .. } => (None, false),
+                },
+                _ => return Err("session prepared position names a different record".into()),
+            }
+        } else {
+            (None, self.entity_parent_start_index.is_none())
+        };
         let cancellation_epoch = if first_result && (cancel_session || !deleted_outputs.is_empty())
         {
             Some(self.authoritative_attachment_state().await?.epoch)
@@ -160,7 +265,11 @@ impl StreamSession {
                     Some(forwarded) => (None, Some(forwarded.take(stream)?)),
                     None if registered_transport_id.is_some() => (None, None),
                     None => (
-                        Some(stream.take_host_endpoint::<LiveStreamEndpoint>()?),
+                        Some(
+                            stream
+                                .take_host_endpoint::<LiveStreamEndpoint>()?
+                                .into_recording(),
+                        ),
                         None,
                     ),
                 };
@@ -388,15 +497,29 @@ impl StreamSession {
             ..
         } = admission
             .submit(move |owner, context| async move {
-                let result = owner
-                    .register_result_streams(
-                        Some(&context),
-                        session_key,
-                        result_bytes,
-                        outputs,
-                        attribution,
-                    )
-                    .await?;
+                let result = if !invocation_return {
+                    owner
+                        .register_result_streams(
+                            Some(&context),
+                            session_key,
+                            result_bytes,
+                            outputs,
+                            attribution,
+                        )
+                        .await?
+                } else {
+                    owner
+                        .register_invocation_return(
+                            Some(&context),
+                            session_key,
+                            result_bytes,
+                            outputs,
+                            attribution,
+                            method_name,
+                            component_revision,
+                        )
+                        .await?
+                };
                 owner.notify_session_records_changed(Some(&context));
                 Ok::<_, StreamStoreError>(result)
             })
@@ -484,6 +607,7 @@ impl StreamSession {
         graph: Arc<SchemaGraph>,
         coordinator_source: Option<RuntimeSource>,
         mut coordinator_activity: Option<ExternalActivity>,
+        require_durable_terminal: bool,
     ) -> Result<(), SessionError> {
         if !drains.is_empty() {
             let (nested_tx, mut nested_rx) = mpsc::unbounded_channel();
@@ -496,7 +620,9 @@ impl StreamSession {
                     if streams.require_root_attachment_before_production {
                         streams.wait_for_active_attachment(&drain.handle).await?;
                     }
-                    streams.drain_output(drain, graph, nested_tx).await
+                    streams
+                        .drain_result_output(drain, graph, nested_tx, require_durable_terminal)
+                        .await
                 });
             }
             loop {
@@ -504,7 +630,11 @@ impl StreamSession {
                     let streams = self.clone();
                     let graph = graph.clone();
                     let nested_tx = nested_tx.clone();
-                    tasks.spawn(async move { streams.drain_output(drain, graph, nested_tx).await });
+                    tasks.spawn(async move {
+                        streams
+                            .drain_result_output(drain, graph, nested_tx, require_durable_terminal)
+                            .await
+                    });
                 }
                 if tasks.is_empty() {
                     break;
@@ -524,9 +654,16 @@ impl StreamSession {
                         let streams = self.clone();
                         let graph = graph.clone();
                         let nested_tx = nested_tx.clone();
-                        tasks.spawn(
-                            async move { streams.drain_output(drain, graph, nested_tx).await },
-                        );
+                        tasks.spawn(async move {
+                            streams
+                                .drain_result_output(
+                                    drain,
+                                    graph,
+                                    nested_tx,
+                                    require_durable_terminal,
+                                )
+                                .await
+                        });
                     }
                     (_, Some(result)) => {
                         let task_result = result
@@ -687,7 +824,7 @@ impl StreamSession {
                 .ok_or_else(|| "durable result handle index overflow".to_string())?;
             Ok(result)
         })?;
-        let record = StreamSessionInvocationResultRecord {
+        let record = StreamSessionRemoteResultRecord {
             format_version: DURABLE_STREAM_FORMAT_VERSION,
             session_key: self.session_reference.clone(),
             result: canonical.encode_to_vec(),
@@ -700,7 +837,7 @@ impl StreamSession {
                 ));
             }
         } else {
-            self.append_record(None, StreamSessionRecord::InvocationResult(record))
+            self.append_record(None, StreamSessionRecord::RemoteResult(record))
                 .await?;
             self.commit_consumer_journal().await?;
         }
@@ -734,6 +871,7 @@ impl StreamSession {
             graph,
             coordinator_source,
             coordinator_activity,
+            false,
         )
         .await
     }
@@ -756,34 +894,107 @@ impl StreamSession {
             .map(Some)
     }
 
+    pub(crate) async fn remote_result_reference(
+        &self,
+    ) -> Result<
+        Option<golem_common::model::oplog::payload::types::RemoteResultReference>,
+        SessionError,
+    > {
+        let Some(index) = self.current_control_metadata().await?.result_position() else {
+            return Ok(None);
+        };
+        self.remote_result_record().await?;
+        Ok(Some(
+            golem_common::model::oplog::payload::types::RemoteResultReference {
+                index,
+                session_key: self.session_reference.clone(),
+            },
+        ))
+    }
+
+    pub(crate) async fn resolve_remote_result(
+        &self,
+        reference: &golem_common::model::oplog::payload::types::RemoteResultReference,
+    ) -> Result<SchemaValue, SessionError> {
+        if self.remote_result_reference().await?.as_ref() != Some(reference) {
+            return Err("remote result reference names another session or journal position".into());
+        }
+        self.replay_remote_result()
+            .await?
+            .ok_or_else(|| "remote result reference has no journal record".into())
+    }
+
+    pub(crate) async fn record_rpc_result(
+        &self,
+        result: Result<SchemaValue, golem_common::model::oplog::types::SerializableRpcError>,
+    ) -> Result<golem_common::model::oplog::payload::types::RecordedRpcResult, SessionError> {
+        use golem_common::model::oplog::payload::types::RecordedRpcResult;
+        if result.is_ok()
+            && let Some(reference) = self.remote_result_reference().await?
+        {
+            Ok(RecordedRpcResult::Remote(reference))
+        } else {
+            Ok(RecordedRpcResult::Inline(result.map(super::strip_streams)))
+        }
+    }
+
+    pub(crate) async fn resolve_rpc_result(
+        &self,
+        result: golem_common::model::oplog::payload::types::RecordedRpcResult,
+    ) -> Result<
+        Result<SchemaValue, golem_common::model::oplog::types::SerializableRpcError>,
+        SessionError,
+    > {
+        use golem_common::model::oplog::payload::types::RecordedRpcResult;
+        match result {
+            RecordedRpcResult::Inline(result) => Ok(result),
+            RecordedRpcResult::Remote(reference) => {
+                self.resolve_remote_result(&reference).await.map(Ok)
+            }
+        }
+    }
+
     pub(super) async fn remote_result_record(
         &self,
-    ) -> Result<Option<StreamSessionInvocationResultRecord>, SessionError> {
+    ) -> Result<Option<StreamSessionRemoteResultRecord>, SessionError> {
+        Ok(self
+            .indexed_result_record()
+            .await?
+            .map(|(_, record)| record))
+    }
+
+    /// The committed remote invocation result record and its oplog index.
+    async fn indexed_result_record(
+        &self,
+    ) -> Result<Option<(OplogIndex, StreamSessionRemoteResultRecord)>, SessionError> {
         let index = self.current_control_metadata().await?.result_position();
         let Some(index) = index else {
             return Ok(None);
         };
         match self.session_record_at(index).await? {
-            StreamSessionRecord::InvocationResult(record)
+            StreamSessionRecord::RemoteResult(record)
                 if record.session_key == self.session_reference =>
             {
-                Ok(Some(record))
+                Ok(Some((index, record)))
             }
             _ => Err("durable result metadata points at a different record".into()),
         }
     }
 
     /// Validates committed bytes and terminals without republishing the historical prefix.
+    ///
+    /// `invalid_bytes` holds the validation errors of each byte that its element schema rejects.
+    /// A rejected byte ends the output with a `Protocol` failure at its sequence.
     async fn drain_byte_output(
         &self,
         handle: DurableStreamHandle,
         endpoint: LiveStreamEndpoint,
         mut activity: Option<ExternalActivity>,
+        invalid_bytes: &HashMap<u8, Vec<ValueError>>,
     ) -> Result<(), SessionError> {
         let lifecycle = endpoint.lifecycle();
         let runtime_source = endpoint.runtime_source();
-        let mut source = endpoint.activate();
-        let cancelled = tokio_util::sync::CancellationToken::new();
+        let cancelled = lifecycle.source_cancellation();
         let registration_id = self
             .producer
             .register_source_cancellation(handle.stream_id, cancelled.clone());
@@ -798,7 +1009,27 @@ impl StreamSession {
             .input_high_water(handle.stream_id)
             .await
             .map_err(SessionError::from)?;
-        let mut history = if high_water.is_some() {
+        let historical_terminal = self
+            .producer
+            .terminal_event(&handle)
+            .await
+            .map_err(SessionError::from)?;
+        lifecycle.configure_native_acceptance(
+            historical_terminal.as_ref().map_or_else(
+                || {
+                    high_water.as_ref().map_or(0, |water| {
+                        water.highest_contiguous_sequence.saturating_add(1)
+                    })
+                },
+                |terminal| terminal.producer_sequence,
+            ),
+            historical_terminal
+                .as_ref()
+                .filter(|terminal| terminal.terminal_origin == Some(StreamTerminalOrigin::Control))
+                .map(|terminal| terminal.producer_sequence),
+        );
+        let mut source = endpoint.activate();
+        let mut history = if high_water.is_some() || historical_terminal.is_some() {
             Some(
                 self.producer
                     .catch_up(handle.clone(), None)
@@ -821,20 +1052,7 @@ impl StreamSession {
                 if recorded.producer_sequence != sequence {
                     return Err("byte output history has a non-contiguous sequence".into());
                 }
-                if matches!(
-                    recorded.payload,
-                    CommittedProducerStreamEventPayload::Cancel {
-                        role: StreamCancelRole::InputConsumer | StreamCancelRole::OutputConsumer,
-                        ..
-                    }
-                ) || (sequence == 0 && matches!(
-                    recorded.payload,
-                    CommittedProducerStreamEventPayload::Cancel {
-                        role: StreamCancelRole::InputProducer,
-                        ..
-                    }
-                ))
-                {
+                if recorded.terminal_origin == Some(StreamTerminalOrigin::Control) {
                     return Ok(());
                 }
                 Some(recorded)
@@ -845,7 +1063,7 @@ impl StreamSession {
                 Some(event) => event,
                 None => tokio::select! {
                     biased;
-                    _ = cancelled.cancelled() => return Ok(()),
+                    _ = cancelled.cancelled(), if history.is_none() => return Ok(()),
                     _ = lifecycle.cancelled() => return Ok(()),
                     received = async {
                         match (&mut activity, &runtime_source, recorded.is_none()) {
@@ -864,38 +1082,43 @@ impl StreamSession {
             if event.offset != sequence {
                 return Err("byte output producer sequence diverged".into());
             }
+            let mut terminal_origin = event.terminal_origin;
+            let mut authored_by = match &event.payload {
+                LiveStreamEventPayload::Terminal { authored_by, .. } => *authored_by,
+                LiveStreamEventPayload::Item(_) => StreamTerminalAuthor::Guest,
+            };
             let payload = match event.payload {
                 LiveStreamEventPayload::Item(SchemaValue::U8(byte)) => {
-                    CommittedProducerStreamEventPayload::PackedU8(byte)
+                    match invalid_bytes.get(&byte) {
+                        Some(errors) => {
+                            authored_by = StreamTerminalAuthor::Protocol;
+                            terminal_origin = Some(StreamTerminalOrigin::Source);
+                            CommittedProducerStreamEventPayload::Terminal(invalid_output_item(
+                                sequence, errors,
+                            ))
+                        }
+                        None => CommittedProducerStreamEventPayload::PackedU8(byte),
+                    }
                 }
                 LiveStreamEventPayload::Item(_) => {
                     return Err("byte output contains a non-byte value".into());
                 }
-                LiveStreamEventPayload::End => {
-                    CommittedProducerStreamEventPayload::End(StreamEndResult::Ok)
+                LiveStreamEventPayload::Terminal { terminal, .. } => {
+                    CommittedProducerStreamEventPayload::Terminal(terminal)
                 }
-                LiveStreamEventPayload::Error(error) => CommittedProducerStreamEventPayload::End(
-                    StreamEndResult::ErrorContext(error.into_bytes()),
-                ),
-                LiveStreamEventPayload::ClassifiedError { kind, message } => match kind {
-                    HostFailureKind::Permanent => CommittedProducerStreamEventPayload::Cancel {
-                        role: StreamCancelRole::System,
-                        reason: StreamCancelReason::SourceUnavailable,
-                        details: Some(message),
-                    },
-                    HostFailureKind::Transient => CommittedProducerStreamEventPayload::End(
-                        StreamEndResult::ErrorContext(message.into_bytes()),
-                    ),
-                },
             };
             if let Some(recorded) = recorded {
-                if recorded.payload != payload {
+                if recorded.payload != payload
+                    || (recorded.is_terminal()
+                        && (recorded.terminal_author != Some(authored_by)
+                            || recorded.terminal_origin != terminal_origin))
+                {
                     return Err("byte output differs from its recorded bytes or terminal".into());
                 }
                 if recorded.is_terminal() {
                     return Ok(());
                 }
-                if high_water
+                if historical_terminal.is_none() && high_water
                     .as_ref()
                     .is_some_and(|water| recorded.offset == water.resulting_offset)
                 {
@@ -906,8 +1129,7 @@ impl StreamSession {
             }
             let terminal = matches!(
                 payload,
-                CommittedProducerStreamEventPayload::End(_)
-                    | CommittedProducerStreamEventPayload::Cancel { .. }
+                CommittedProducerStreamEventPayload::Terminal(_)
             );
             let written = match payload {
                 CommittedProducerStreamEventPayload::PackedU8(byte) => {
@@ -925,7 +1147,9 @@ impl StreamSession {
                             return Err("byte output producer sequence diverged".into());
                         }
                         match next.payload {
-                            LiveStreamEventPayload::Item(SchemaValue::U8(byte)) => {
+                            LiveStreamEventPayload::Item(SchemaValue::U8(byte))
+                                if !invalid_bytes.contains_key(&byte) =>
+                            {
                                 bytes.push(byte);
                                 sequence += 1;
                             }
@@ -933,6 +1157,7 @@ impl StreamSession {
                                 pending = Some(crate::durable_host::stream_bus::LiveStreamEvent {
                                     offset: next.offset,
                                     payload,
+                                    terminal_origin: next.terminal_origin,
                                 });
                                 break;
                             }
@@ -949,25 +1174,22 @@ impl StreamSession {
                         .await
                         .map(|_| ())
                 }
-                CommittedProducerStreamEventPayload::End(result) => self
+                CommittedProducerStreamEventPayload::Terminal(terminal) => self
                     .producer
-                    .end(None, handle.stream_id, sequence, result)
-                    .await
-                    .map(|_| ()),
-                CommittedProducerStreamEventPayload::Cancel { role, reason, details } => self
-                    .producer
-                    .cancel(handle.stream_id, sequence, role, reason, details)
+                    .end_with_origin(
+                        None,
+                        handle.stream_id,
+                        sequence,
+                        authored_by,
+                        terminal_origin.expect("live terminal origin"),
+                        terminal,
+                    )
                     .await
                     .map(|_| ()),
                 _ => unreachable!("byte output produces only bytes and terminals"),
             };
             match written {
-                Err(StreamStoreError::FencedByTerminal(
-                    CommittedProducerStreamEventPayload::Cancel {
-                        role: StreamCancelRole::InputConsumer | StreamCancelRole::OutputConsumer,
-                        ..
-                    },
-                )) => return Ok(()),
+                Err(error) if stops_at_control_terminal(&error, history.is_some()) => return Ok(()),
                 Err(error) => return Err(error.into()),
                 Ok(()) if terminal => return Ok(()),
                 Ok(()) => {}
@@ -982,11 +1204,28 @@ impl StreamSession {
                 .end_open(
                     None,
                     handle.stream_id,
-                    StreamEndResult::ErrorContext(error.to_string().into_bytes()),
+                    StreamTerminalAuthor::Host,
+                    StreamTerminalOrigin::Source,
+                    StreamTerminal::Failed(StreamError::Interrupted(error.to_string())),
                 )
                 .await;
         }
         result
+    }
+
+    async fn drain_result_output(
+        &self,
+        drain: PendingOwnedStreamDrain,
+        graph: Arc<SchemaGraph>,
+        nested_tx: mpsc::UnboundedSender<PendingOwnedStreamDrain>,
+        require_durable_terminal: bool,
+    ) -> Result<(), SessionError> {
+        let handle = drain.handle.clone();
+        self.drain_output(drain, graph, nested_tx).await?;
+        if require_durable_terminal && self.producer.terminal_event(&handle).await?.is_none() {
+            return Err(SessionError::IncompleteOutput(handle.stream_id));
+        }
+        Ok(())
     }
 
     pub(super) async fn drain_output(
@@ -1020,14 +1259,22 @@ impl StreamSession {
             mut activity,
         } = drain;
         if matches!(graph.resolve_ref(&element_type), Ok(SchemaType::U8 { .. })) {
-            return self.drain_byte_output(handle, endpoint, activity).await;
+            let invalid_bytes = (0..=u8::MAX)
+                .filter_map(|byte| {
+                    validate_value(&graph, &element_type, &SchemaValue::U8(byte))
+                        .err()
+                        .map(|errors| (byte, errors))
+                })
+                .collect();
+            return self
+                .drain_byte_output(handle, endpoint, activity, &invalid_bytes)
+                .await;
         }
         // Root drains require admission; children are admitted by their committed parent item.
         // A child returned unread to its producer is consumed locally, without an attachment.
         let lifecycle = endpoint.lifecycle();
         let runtime_source = endpoint.runtime_source();
-        let mut source = endpoint.activate();
-        let source_cancelled = tokio_util::sync::CancellationToken::new();
+        let source_cancelled = lifecycle.source_cancellation();
         let registration_id = self
             .producer
             .register_source_cancellation(handle.stream_id, source_cancelled.clone());
@@ -1037,26 +1284,44 @@ impl StreamSession {
             registration_id,
             lifecycle: lifecycle.clone(),
         };
-        if self
+        let high_water = self
             .producer
-            .stream_head(&handle)
+            .input_high_water(handle.stream_id)
             .await
-            .map_err(SessionError::from)?
-            .cancelled
-            && self
-                .producer
-                .input_high_water(handle.stream_id)
-                .await
-                .map_err(SessionError::from)?
-                .is_some_and(|water| water.highest_contiguous_sequence == 0)
-        {
-            return Ok(());
-        }
+            .map_err(SessionError::from)?;
+        let historical_terminal = self
+            .producer
+            .terminal_event(&handle)
+            .await
+            .map_err(SessionError::from)?;
+        let control_terminal = historical_terminal
+            .as_ref()
+            .filter(|event| event.terminal_origin == Some(StreamTerminalOrigin::Control));
+        lifecycle.configure_native_acceptance(
+            historical_terminal.as_ref().map_or_else(
+                || {
+                    high_water.as_ref().map_or(0, |water| {
+                        water.highest_contiguous_sequence.saturating_add(1)
+                    })
+                },
+                |terminal| terminal.producer_sequence,
+            ),
+            control_terminal.map(|terminal| terminal.producer_sequence),
+        );
+        let mut source = endpoint.activate();
+        let mut history_pending = high_water.is_some() || historical_terminal.is_some();
         let mut next_sequence = 0;
         loop {
+            // A control terminal stops the source, but cannot hide a changed replay prefix.
+            if control_terminal
+                .as_ref()
+                .is_some_and(|event| event.producer_sequence == next_sequence)
+            {
+                return Ok(());
+            }
             let received = tokio::select! {
                     biased;
-                    _ = source_cancelled.cancelled() => {
+                    _ = source_cancelled.cancelled(), if !history_pending => {
                         break;
                     },
                     _ = lifecycle.cancelled() => {
@@ -1080,21 +1345,32 @@ impl StreamSession {
                     break;
                 }
                 Err(error) => {
-                    let _ = self
+                    let result = self
                         .producer
                         .end(
                             None,
                             handle.stream_id,
                             next_sequence,
-                            StreamEndResult::ErrorContext(format!("{error:?}").into_bytes()),
+                            StreamTerminalAuthor::Host,
+                            StreamTerminal::Failed(StreamError::Interrupted(format!("{error:?}"))),
                         )
                         .await;
+                    if let Err(error) = result
+                        && !stops_at_control_terminal(&error, history_pending)
+                    {
+                        return Err(error.into());
+                    }
                     break;
                 }
             };
+            if event.offset != next_sequence {
+                return Err("durable output producer sequence diverged".into());
+            }
             let is_item = matches!(&event.payload, LiveStreamEventPayload::Item(_));
-            next_sequence = event.offset.saturating_add(1);
-            let result = match event.payload {
+            if control_terminal.is_some() && !is_item {
+                return Err("durable output ended before its recorded control terminal".into());
+            }
+            let result: Result<(), SessionError> = match event.payload {
                 LiveStreamEventPayload::Item(value) => {
                     struct NestedOutput<F> {
                         endpoint: Option<LiveStreamEndpoint>,
@@ -1121,15 +1397,39 @@ impl StreamSession {
                             "forwarded nested durable handle does not match the stream item schema",
                         )
                     }) {
-                        let _ = self
+                        let result = self
                             .producer
                             .end(
                                 None,
                                 handle.stream_id,
                                 event.offset,
-                                StreamEndResult::ErrorContext(error.into_bytes()),
+                                StreamTerminalAuthor::Protocol,
+                                StreamTerminal::Failed(StreamError::Interrupted(error)),
                             )
                             .await;
+                        if let Err(error) = result
+                            && !stops_at_control_terminal(&error, history_pending)
+                        {
+                            return Err(error.into());
+                        }
+                        break;
+                    }
+                    if let Err(errors) = validate_value(&graph, &element_type, &value) {
+                        let result = self
+                            .producer
+                            .end(
+                                None,
+                                handle.stream_id,
+                                event.offset,
+                                StreamTerminalAuthor::Protocol,
+                                invalid_output_item(event.offset, &errors),
+                            )
+                            .await;
+                        if let Err(error) = result
+                            && !stops_at_control_terminal(&error, history_pending)
+                        {
+                            return Err(error.into());
+                        }
                         break;
                     }
                     let mut nested_outputs = Vec::new();
@@ -1147,7 +1447,11 @@ impl StreamSession {
                             let (endpoint, forwarded) = match forwarded {
                                 Some(forwarded) => (None, Some(forwarded.take(stream)?)),
                                 None => (
-                                    Some(stream.take_host_endpoint::<LiveStreamEndpoint>()?),
+                                    Some(
+                                        stream
+                                            .take_host_endpoint::<LiveStreamEndpoint>()?
+                                            .into_recording(),
+                                    ),
                                     None,
                                 ),
                             };
@@ -1176,15 +1480,21 @@ impl StreamSession {
                     ) {
                         Ok(value) => value,
                         Err(error) => {
-                            let _ = self
+                            let result = self
                                 .producer
                                 .end(
                                     None,
                                     handle.stream_id,
                                     event.offset,
-                                    StreamEndResult::ErrorContext(error.into_bytes()),
+                                    StreamTerminalAuthor::Protocol,
+                                    StreamTerminal::Failed(StreamError::Interrupted(error)),
                                 )
                                 .await;
+                            if let Err(error) = result
+                                && !stops_at_control_terminal(&error, history_pending)
+                            {
+                                return Err(error.into());
+                            }
                             break;
                         }
                     };
@@ -1286,10 +1596,7 @@ impl StreamSession {
                                 .await;
                             let outcome = match outcome {
                                 Ok(outcome) => Some(outcome),
-                                Err(
-                                    StreamStoreError::FencedByTerminal(_)
-                                    | StreamStoreError::SessionFinished(_),
-                                ) => None,
+                                Err(error) if stops_at_control_terminal(&error, history_pending) => None,
                                 Err(
                                     StreamStoreError::TraversalDepthLimit
                                     | StreamStoreError::ValueStreamLimit
@@ -1409,59 +1716,59 @@ impl StreamSession {
                         Err(PublicationError::Forwarding(error)) => Err(error.into()),
                     }
                 }
-                LiveStreamEventPayload::End => self
-                    .producer
-                    .end(None, handle.stream_id, event.offset, StreamEndResult::Ok)
-                    .await
-                    .map(|_| ())
-                    .map_err(SessionError::from),
-                LiveStreamEventPayload::Error(error) => self
+                payload => {
+                    let (author, terminal) = match payload {
+                        LiveStreamEventPayload::Terminal {
+                            authored_by,
+                            terminal,
+                        } => (authored_by, terminal),
+                        LiveStreamEventPayload::Item(_) => unreachable!("items are handled above"),
+                    };
+                    match self
+                        .producer
+                        .end_with_origin(
+                            None,
+                            handle.stream_id,
+                            event.offset,
+                            author,
+                            event.terminal_origin.expect("live terminal origin"),
+                            terminal,
+                        )
+                        .await
+                    {
+                        Ok(_) => Ok(()),
+                        Err(error) if stops_at_control_terminal(&error, history_pending) => Ok(()),
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+            };
+            if let Err(error) = result {
+                let result = self
                     .producer
                     .end(
                         None,
                         handle.stream_id,
                         event.offset,
-                        StreamEndResult::ErrorContext(error.into_bytes()),
+                        StreamTerminalAuthor::Host,
+                        StreamTerminal::Failed(StreamError::Interrupted(error.to_string())),
                     )
-                    .await
-                    .map(|_| ())
-                    .map_err(SessionError::from),
-                LiveStreamEventPayload::ClassifiedError { kind, message } => match kind {
-                    HostFailureKind::Permanent => self
-                        .producer
-                        .cancel(
-                            handle.stream_id,
-                            event.offset,
-                            StreamCancelRole::System,
-                            StreamCancelReason::SourceUnavailable,
-                            Some(message),
-                        )
-                        .await
-                        .map(|_| ())
-                        .map_err(SessionError::from),
-                    HostFailureKind::Transient => self
-                        .producer
-                        .end(
-                            None,
-                            handle.stream_id,
-                            event.offset,
-                            StreamEndResult::ErrorContext(message.into_bytes()),
-                        )
-                        .await
-                        .map(|_| ())
-                        .map_err(SessionError::from),
-                },
-            };
-            if let Err(error) = result {
-                self.producer
-                    .end_open(
-                        None,
-                        handle.stream_id,
-                        StreamEndResult::ErrorContext(error.to_string().into_bytes()),
-                    )
-                    .await?;
+                    .await;
+                if let Err(error) = result
+                    && !stops_at_control_terminal(&error, history_pending)
+                {
+                    return Err(error.into());
+                }
                 break;
             }
+            next_sequence = event.offset.saturating_add(1);
+            history_pending = historical_terminal.as_ref().map_or_else(
+                || {
+                    high_water
+                        .as_ref()
+                        .is_some_and(|water| next_sequence <= water.highest_contiguous_sequence)
+                },
+                |terminal| next_sequence <= terminal.producer_sequence,
+            );
             if !is_item {
                 break;
             }
@@ -1471,14 +1778,16 @@ impl StreamSession {
 
     pub(super) async fn finish(
         &self,
-        result: Result<(), Vec<u8>>,
-        input_cancel_reason: StreamCancelReason,
+        result: Result<(), SessionFailure>,
+        authored_by: StreamTerminalAuthor,
+        input_terminal: StreamTerminal,
     ) -> Result<(), SessionError> {
         if self.has_committed_finished().await? {
             return Ok(());
         }
         let session = self.clone();
-        let retained_bytes = DurableStreamStore::finish_session_retained_bytes(&result);
+        let retained_bytes =
+            DurableStreamStore::finish_session_retained_bytes(&result, &input_terminal)?;
         let outcome = self
             .producer
             .run_admitted_accounted(
@@ -1500,7 +1809,8 @@ impl StreamSession {
                                     session_for_write.session_key.clone(),
                                     session_for_write.entity_parent_start_index,
                                     result,
-                                    input_cancel_reason,
+                                    authored_by,
+                                    input_terminal,
                                 )
                                 .await
                                 .map_err(SessionError::from)
@@ -1516,7 +1826,15 @@ impl StreamSession {
             Err(error) => match self.has_committed_finished().await {
                 Ok(true) => Ok(()),
                 Ok(false) => Err(error),
-                Err(_) if matches!(error, SessionError::Fenced(_)) => Err(error),
+                Err(_)
+                    if matches!(&error, SessionError::Fenced(_))
+                        || matches!(&error, SessionError::Unreadable(unreadable) if unreadable.is_transient()) =>
+                {
+                    Err(error)
+                }
+                Err(SessionError::Unreadable(unreadable)) if unreadable.is_transient() => {
+                    Err(SessionError::Unreadable(unreadable))
+                }
                 Err(lookup_error) => Err(SessionError::from(format!(
                     "{error}; committed finish lookup failed: {lookup_error}"
                 ))),
@@ -1549,32 +1867,33 @@ impl StreamSession {
     }
 
     /// Records a failed session terminal after cancelling remaining stream work.
-    pub async fn fail(&self, details: String) -> Result<(), SessionError> {
+    pub async fn fail(&self, cause: SessionFailure, details: String) -> Result<(), SessionError> {
         self.finish(
-            Err(details.into_bytes()),
-            StreamCancelReason::InvocationFailed,
-        )
-        .await
-    }
-
-    /// Finalizes streams with invocation-failed semantics and records session failure.
-    pub async fn fail_invocation(&self, details: String) -> Result<(), SessionError> {
-        self.finish(
-            Err(details.into_bytes()),
-            StreamCancelReason::InvocationFailed,
+            Err(cause),
+            StreamTerminalAuthor::Host,
+            StreamTerminal::Failed(StreamError::Trapped(details)),
         )
         .await
     }
 
     /// Finalizes streams with protocol-error semantics and records session failure.
     pub async fn fail_protocol(&self, details: String) -> Result<(), SessionError> {
-        self.finish(Err(details.into_bytes()), StreamCancelReason::Protocol)
-            .await
+        self.finish(
+            Err(SessionFailure::Protocol(details.clone())),
+            StreamTerminalAuthor::Protocol,
+            StreamTerminal::Failed(StreamError::Interrupted(details)),
+        )
+        .await
     }
 
     /// Records successful session completion once all protocol terminals are durable.
     pub async fn complete(&self) -> Result<(), SessionError> {
-        self.finish(Ok(()), StreamCancelReason::GuestDrop).await
+        self.finish(
+            Ok(()),
+            StreamTerminalAuthor::Host,
+            StreamTerminal::ConsumerCancelled { details: None },
+        )
+        .await
     }
 
     /// Completes now unless forwarded inputs still require later terminal processing.
@@ -1593,9 +1912,31 @@ impl StreamSession {
 
     /// Reads the committed invocation result, independently of stream drain progress.
     pub async fn persisted_result(&self) -> Result<Option<SessionValue>, SessionError> {
-        if let Some(result) = self.remote_result_record().await? {
+        if self.entity_parent_start_index.is_none()
+            && let StreamRegistrationInvocation::Local(invocation_id) = self.session_reference
+        {
+            let Some(index) = self.current_control_metadata().await?.result_position() else {
+                return Ok(None);
+            };
+            let result = self
+                .producer
+                .read_invocation_result_value(index, invocation_id)
+                .await?;
+            let value = SessionValue::from_value_and_bindings(
+                &self.producer,
+                index,
+                &result.value,
+                &result.stream_bindings,
+            )
+            .await?;
+            for (binding, mapping) in result.stream_bindings.into_iter().zip(&value.mappings) {
+                self.insert_binding_mapping(binding, mapping.clone())?;
+            }
+            return Ok(Some(value));
+        }
+        if let Some((index, result)) = self.indexed_result_record().await? {
             let bindings = result.stream_mappings.clone();
-            let value = SessionValue::from_persisted(&self.producer, result).await?;
+            let value = SessionValue::from_persisted(&self.producer, index, result).await?;
             for (binding, mapping) in bindings.into_iter().zip(&value.mappings) {
                 self.insert_binding_mapping(binding, mapping.clone())?;
             }
@@ -1618,7 +1959,9 @@ impl StreamSession {
     }
 
     /// Reads the committed session terminal without waiting.
-    pub async fn persisted_finished(&self) -> Result<Option<Result<(), Vec<u8>>>, SessionError> {
+    pub async fn persisted_finished(
+        &self,
+    ) -> Result<Option<Result<(), SessionFailure>>, SessionError> {
         let index = self.current_control_metadata().await?.finished_position();
         let Some(index) = index else {
             return Ok(None);
@@ -1634,7 +1977,9 @@ impl StreamSession {
     }
 
     /// Waits until successful or failed session completion is durable.
-    pub async fn wait_persisted_finished(&self) -> Result<Result<(), Vec<u8>>, SessionError> {
+    pub async fn wait_persisted_finished(
+        &self,
+    ) -> Result<Result<(), SessionFailure>, SessionError> {
         loop {
             let changed = self.producer.session_records_changed().notified();
             tokio::pin!(changed);
@@ -1656,23 +2001,46 @@ impl Drop for OutputDrainRegistration {
 }
 
 impl SessionValue {
+    /// Reads the remote invocation result record that `producer` committed at `index`.
     pub(super) async fn from_persisted(
         producer: &DurableStreamStore,
-        result: StreamSessionInvocationResultRecord,
+        index: OplogIndex,
+        result: StreamSessionRemoteResultRecord,
     ) -> Result<Self, SessionError> {
-        let value = ProtoSchemaValue::decode(result.result.as_slice())
-            .map_err(|error| format!("invalid persisted durable invocation result: {error}"))?;
+        Self::from_value_and_bindings(producer, index, &result.result, &result.stream_mappings)
+            .await
+    }
+
+    /// Decodes an invocation result value that `producer` committed at `index`. A value that does
+    /// not decode, or that names a handle the bindings do not map, is corrupt history of the
+    /// producer at `index`.
+    async fn from_value_and_bindings(
+        producer: &DurableStreamStore,
+        index: OplogIndex,
+        bytes: &[u8],
+        bindings: &[StreamBindingRecord],
+    ) -> Result<Self, SessionError> {
+        let corrupt = |detail: String| {
+            SessionError::Unreadable(UnreadableOplog::new(
+                producer.agent_id(),
+                OplogReadError::corruption(
+                    OplogReadSource::Other("durable invocation result"),
+                    format!("invalid durable invocation result at oplog index {index}: {detail}"),
+                ),
+            ))
+        };
+        let value = ProtoSchemaValue::decode(bytes).map_err(|error| corrupt(error.to_string()))?;
         let value = remap_recursive_stream_references(value, |handle_index, _| {
             let index = usize::try_from(handle_index)
                 .map_err(|_| format!("durable result handle index {handle_index} is too large"))?;
-            result
-                .stream_mappings
+            bindings
                 .get(index)
                 .map(|mapping| mapping.transport_stream_id)
                 .ok_or_else(|| format!("unknown durable result handle index {handle_index}"))
-        })?;
+        })
+        .map_err(corrupt)?;
         let mappings = producer
-            .materialize_bindings(&result.stream_mappings)
+            .materialize_bindings(bindings)
             .await
             .map_err(SessionError::from)?;
         Ok(Self { value, mappings })

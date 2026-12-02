@@ -87,6 +87,11 @@ private[macros] object AgentMetadataMacroTypes {
   object UuidRecord {
     implicit val schema: Schema[UuidRecord] = Schema.derived
   }
+
+  final case class JsonRecord(value: zio.blocks.schema.json.Json)
+  object JsonRecord {
+    implicit val schema: Schema[JsonRecord] = Schema.derived
+  }
 }
 
 /**
@@ -140,6 +145,7 @@ object AgentMetadataMacroSpec extends ZIOSpecDefault {
     class Id(owner: ConcreteOnly, streams: StreamEnvelope)
     def roundTrip(value: ConcreteOnly): Future[ConcreteOnly]
     def consume(value: StreamEnvelope): Unit
+    def produce(): Future[StreamEnvelope]
   }
 
   @agentDefinition()
@@ -205,7 +211,7 @@ object AgentMetadataMacroSpec extends ZIOSpecDefault {
     @endpoint(method = "POST", path = "/plain")
     def plain(value: String): Future[String]
 
-    @endpoint(method = "POST", path = "/process")
+    @endpoint(method = "POST", path = "/process", mode = "sse")
     @durableStreamSlot(
       endpointMethod = "POST",
       endpointPath = "/process",
@@ -225,9 +231,6 @@ object AgentMetadataMacroSpec extends ZIOSpecDefault {
     @durableStreams(
       endpointMethod = "POST",
       endpointPath = "/process",
-      allowExternalWrites = true,
-      allowStreamDelete = false,
-      allowInvocationDelete = false,
       maxConcurrentReadersPerStream = 8,
       maxAppendRequestsPerSecondPerStream = 25
     )
@@ -246,6 +249,19 @@ object AgentMetadataMacroSpec extends ZIOSpecDefault {
     def maybe(value: Option[UUID]): Future[Option[UUID]]
     def many(values: List[UUID]): Future[List[UUID]]
     def record(value: UuidRecord): Future[UuidRecord]
+  }
+
+  @agentDefinition()
+  trait JsonAgent {
+    class Id()
+    def echo(value: zio.blocks.schema.json.Json): Future[zio.blocks.schema.json.Json]
+    def record(value: JsonRecord): Future[JsonRecord]
+  }
+
+  final class JsonAgentImpl() extends JsonAgent {
+    override def echo(value: zio.blocks.schema.json.Json): Future[zio.blocks.schema.json.Json] =
+      Future.successful(value)
+    override def record(value: JsonRecord): Future[JsonRecord] = Future.successful(value)
   }
 
   final class UuidAgentImpl() extends UuidAgent {
@@ -291,7 +307,7 @@ object AgentMetadataMacroSpec extends ZIOSpecDefault {
     val invoked  = implType.methods
       .find(_.name == method)
       .get
-      .invoke(new UuidAgentImpl, input.encodeValue(Vector(value)), golem.Principal.Anonymous)
+      .invoke(new UuidAgentImpl, input.encodeValue(Vector(value)), golem.InvocationContext.anonymous)
     codec.decode(Await.result(invoked, 5.seconds).get)
   }
 
@@ -304,7 +320,7 @@ object AgentMetadataMacroSpec extends ZIOSpecDefault {
     val invoked  = implType.methods
       .find(_.name == method)
       .get
-      .invoke(new RawBodyAgentImpl, input.encodeValue(Vector(id)), golem.Principal.Anonymous)
+      .invoke(new RawBodyAgentImpl, input.encodeValue(Vector(id)), golem.InvocationContext.anonymous)
     Await.result(invoked, 5.seconds).get
   }
 
@@ -325,6 +341,23 @@ object AgentMetadataMacroSpec extends ZIOSpecDefault {
           compiled == dynamic,
           AgentDefinitionMacro
             .generateWire[EphemeralAgent] == golem.runtime.WireAgentMetadata.fromModel(ephemeralMetadata)
+        )
+      },
+      test("JSON wire metadata agrees with model metadata for clients and implementations") {
+        val metadata       = AgentMacros.agentMetadata[JsonAgent]
+        val expected       = golem.runtime.WireAgentMetadata.fromModel(metadata)
+        val client         = AgentClientMacro.wireType[JsonAgent]
+        val implementation = AgentImplementationMacro.wireImplementationTypeFromClass[JsonAgent, JsonAgentImpl]
+        assertTrue(
+          AgentDefinitionMacro.generateWire[JsonAgent] == expected,
+          client.metadata == expected,
+          implementation.metadata == expected,
+          rootBody(
+            metadata.methods.find(_.name == "echo").get.input.userSupplied.head.graph
+          ) == SchemaTypeBody.JsonType,
+          rootBody(
+            metadata.methods.find(_.name == "echo").get.output.asInstanceOf[OutputMetadata.Single].graph
+          ) == SchemaTypeBody.JsonType
         )
       },
       test("UUID parameters, outputs and fields use the native uuid schema") {
@@ -458,7 +491,7 @@ object AgentMetadataMacroSpec extends ZIOSpecDefault {
         val invoked = implType.methods
           .find(_.name == "gallery")
           .get
-          .invoke(new MimeAllowListAgentImpl, input.encodeValue(Vector(gallery)), golem.Principal.Anonymous)
+          .invoke(new MimeAllowListAgentImpl, input.encodeValue(Vector(gallery)), golem.InvocationContext.anonymous)
         val output = Await.result(invoked, 5.seconds).get
         assertTrue(ConcreteCodec.derived[Gallery].decode(output) == gallery)
       },
@@ -502,7 +535,11 @@ object AgentMetadataMacroSpec extends ZIOSpecDefault {
           implType.methods
             .find(_.name == "bilingual")
             .get
-            .invoke(new LanguageAllowListAgentImpl, input.encodeValue(Vector(bilingual)), golem.Principal.Anonymous)
+            .invoke(
+              new LanguageAllowListAgentImpl,
+              input.encodeValue(Vector(bilingual)),
+              golem.InvocationContext.anonymous
+            )
         )
         val output = invoked.flatMap(f => scala.util.Try(Await.result(f, 5.seconds).get))
         assertTrue(output.map(codec.decode).toOption.contains(bilingual))
@@ -570,7 +607,9 @@ object AgentMetadataMacroSpec extends ZIOSpecDefault {
           client.metadata.name == "ConcreteOnlyClientAgent",
           client.ctorContainsStream,
           client.methods.find(_.name == "roundTrip").exists(!_.inputContainsStream),
-          client.methods.find(_.name == "consume").exists(_.inputContainsStream)
+          client.methods.find(_.name == "roundTrip").exists(!_.outputContainsStream),
+          client.methods.find(_.name == "consume").exists(_.inputContainsStream),
+          client.methods.find(_.name == "produce").exists(m => !m.inputContainsStream && m.outputContainsStream)
         )
       },
       test("AgentImplementationMacro preserves method invocation kinds") {
@@ -593,16 +632,18 @@ object AgentMetadataMacroSpec extends ZIOSpecDefault {
           ),
           process.slots.map(_.name) == List(Some("body"), Some("result")),
           process.slots.map(_.contentType) == List(Some("application/json"), Some("text/plain")),
-          process.allowExternalWrites.contains(true),
-          process.allowStreamDelete.contains(false),
-          process.allowInvocationDelete.contains(false),
+          durableStreamMetadata.methods
+            .find(_.name == "process")
+            .get
+            .httpEndpoints
+            .head
+            .mode
+            .contains(golem.runtime.http.HttpRouteMode.Sse),
           process.load.flatMap(_.maxConcurrentReadersPerStream).contains(8),
           process.load.flatMap(_.maxAppendRequestsPerSecondPerStream).contains(25),
-          defaults.allowExternalWrites.isEmpty,
-          defaults.allowStreamDelete.isEmpty,
-          defaults.allowInvocationDelete.isEmpty,
           defaults.load.isEmpty,
-          plain.durableStreams.isEmpty
+          plain.durableStreams.isEmpty,
+          plain.mode.isEmpty
         )
       }
     )

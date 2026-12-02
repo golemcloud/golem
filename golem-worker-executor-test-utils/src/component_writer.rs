@@ -517,6 +517,26 @@ impl FileSystemComponentWriter {
             .await
     }
 
+    pub async fn set_component_provision_config(
+        &self,
+        component_id: &ComponentId,
+        revision: ComponentRevision,
+        config: ComponentProvisionConfig,
+    ) -> anyhow::Result<()> {
+        let mut metadata = self.load_metadata(component_id, revision).await?;
+        metadata.component_provision_config = config;
+        let metadata = metadata.with_updated_hash()?;
+        write_metadata_to_file(
+            &metadata,
+            &self.root.join(metadata_filename(component_id, revision)),
+        )
+        .await?;
+        self.component_cache
+            .remove(&(*component_id, revision))
+            .await;
+        Ok(())
+    }
+
     pub async fn get_component_metadata_at_revision(
         &self,
         component_id: &ComponentId,
@@ -628,6 +648,7 @@ impl From<LocalFileSystemComponentMetadata> for Component {
             ),
             created_at: Default::default(),
             wasm_hash: value.wasm_hash,
+            package_metadata: None,
             hash: value.final_hash,
             object_store_key: "".to_string(),
         }

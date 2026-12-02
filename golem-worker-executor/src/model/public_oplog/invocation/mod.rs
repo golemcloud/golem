@@ -14,44 +14,6 @@
 
 use super::*;
 
-async fn try_resolve_agent_id(
-    component_service: Arc<dyn ComponentService>,
-    agent_id: &AgentId,
-) -> Option<ParsedAgentId> {
-    if let Ok(component) = component_service
-        .get_metadata(agent_id.component_id, None)
-        .await
-    {
-        ParsedAgentId::parse(&agent_id.agent_id, &component.metadata).ok()
-    } else {
-        None
-    }
-}
-
-pub(super) async fn enrich_golem_rpc_invoke(
-    components: Arc<dyn ComponentService>,
-    mut payload: HostRequestGolemRpcInvoke,
-) -> HostRequestGolemRpcInvoke {
-    let agent_id = try_resolve_agent_id(components, &payload.remote_agent_id).await;
-    payload.remote_agent_type = agent_id
-        .as_ref()
-        .map(|agent_id| agent_id.agent_type.clone());
-    payload.remote_agent_parameters = agent_id.map(|agent_id| agent_id.parameters);
-    payload
-}
-
-pub(super) async fn enrich_golem_rpc_scheduled_invocation(
-    components: Arc<dyn ComponentService>,
-    mut payload: HostRequestGolemRpcScheduledInvocation,
-) -> HostRequestGolemRpcScheduledInvocation {
-    let agent_id = try_resolve_agent_id(components, &payload.remote_agent_id).await;
-    payload.remote_agent_type = agent_id
-        .as_ref()
-        .map(|agent_id| agent_id.agent_type.clone());
-    payload.remote_agent_parameters = agent_id.map(|agent_id| agent_id.parameters);
-    payload
-}
-
 /// A schema-native empty value (`()`), used as the best-effort fallback when
 /// the driving schema cannot be resolved from the component metadata. Mirrors
 /// the previous `DataValue::Tuple(empty)` fallback in the legacy renderer.
@@ -80,9 +42,8 @@ fn self_contained_graph(registry: &SchemaGraph, root: SchemaType) -> SchemaGraph
 /// derived from the agent's declared [`InputSchema`]. `registry` is the agent
 /// type's definition registry that the input schema's references resolve in.
 ///
-/// The recorded value is caller-only: auto-injected fields (e.g. the principal)
-/// travel out of band and are not part of it, so they are excluded from the
-/// derived record schema to keep the schema and value arities aligned.
+/// The record schema has one field for each declared input field, so the schema and value
+/// arities are aligned.
 fn input_value_to_typed_schema_value(
     registry: &SchemaGraph,
     input_schema: &InputSchema,
@@ -91,7 +52,6 @@ fn input_value_to_typed_schema_value(
     let fields = input_schema
         .fields()
         .iter()
-        .filter(|field| matches!(field.source, FieldSource::UserSupplied))
         .map(|field| NamedFieldType {
             name: field.name.clone(),
             body: field.schema.clone(),
@@ -130,13 +90,14 @@ pub(super) async fn agent_invocation_to_public(
     agent_type_name: Option<&AgentTypeName>,
     component_revision: ComponentRevision,
     invocation: AgentInvocation,
+    claims: ClaimVisibility,
 ) -> Result<PublicAgentInvocation, String> {
     match invocation {
         AgentInvocation::AgentInitialization {
             idempotency_key,
             input,
             invocation_context,
-            ..
+            caller,
         } => {
             let metadata = components
                 .get_metadata(owner_component_id, Some(component_revision))
@@ -160,11 +121,12 @@ pub(super) async fn agent_invocation_to_public(
 
             Ok(PublicAgentInvocation::AgentInitialization(
                 AgentInitializationParameters {
-                    idempotency_key,
+                    invocation_id: idempotency_key,
                     constructor_parameters,
                     trace_id: invocation_context.trace_id.clone(),
                     trace_states: invocation_context.trace_states.clone(),
                     invocation_context: encode_span_data(&span_data),
+                    caller: PublicCaller::new(&caller, claims),
                 },
             ))
         }
@@ -173,43 +135,23 @@ pub(super) async fn agent_invocation_to_public(
             method_name,
             input,
             invocation_context,
-            ..
+            caller,
+            scope_card: _,
+            allow_streams: _,
         } => {
-            let metadata = components
-                .get_metadata(owner_component_id, Some(component_revision))
-                .await
-                .map_err(|err| err.to_string())?;
-
-            let agent_type = agent_type_name
-                .and_then(|name| metadata.metadata.find_agent_type_by_name_ref(name));
-
-            let method = agent_type.and_then(|at| {
-                at.methods
-                    .iter()
-                    .find(|m| m.name == method_name)
-                    .map(|m| (at, m))
-            });
-
-            let function_input = match method {
-                Some((agent_type, method)) => input_value_to_typed_schema_value(
-                    &agent_type.schema,
-                    &method.input_schema,
-                    input,
-                )
-                .unwrap_or_else(|_| empty_typed_schema_value()),
-                None => empty_typed_schema_value(),
-            };
+            let function_input = input.to_public_value()?;
 
             let span_data = invocation_context.to_oplog_data();
 
             Ok(PublicAgentInvocation::AgentMethodInvocation(
                 AgentMethodInvocationParameters {
-                    idempotency_key,
+                    invocation_id: idempotency_key,
                     method_name,
                     function_input,
                     trace_id: invocation_context.trace_id.clone(),
                     trace_states: invocation_context.trace_states.clone(),
                     invocation_context: encode_span_data(&span_data),
+                    caller: PublicCaller::new(&caller, claims),
                 },
             ))
         }
@@ -219,34 +161,54 @@ pub(super) async fn agent_invocation_to_public(
             command_path,
             input,
             invocation_context,
+            caller,
             ..
         } => {
             let span_data = invocation_context.to_oplog_data();
             Ok(PublicAgentInvocation::ExternalTool(
                 ExternalToolInvocationParameters {
-                    idempotency_key,
+                    invocation_id: idempotency_key,
                     tool_name: tool_name.into_inner(),
                     command_path,
                     input: *input,
                     trace_id: invocation_context.trace_id.clone(),
                     trace_states: invocation_context.trace_states.clone(),
                     invocation_context: encode_span_data(&span_data),
+                    caller: PublicCaller::new(&caller, claims),
                 },
             ))
         }
-        AgentInvocation::ManualUpdate { target_revision } => Ok(
-            PublicAgentInvocation::ManualUpdate(ManualUpdateParameters { target_revision }),
-        ),
-        AgentInvocation::SaveSnapshot { .. } => Ok(PublicAgentInvocation::SaveSnapshot(Empty {})),
-        AgentInvocation::LoadSnapshot { snapshot, .. } => Ok(PublicAgentInvocation::LoadSnapshot(
+        AgentInvocation::ManualUpdate {
+            target_revision,
+            requester,
+        } => Ok(PublicAgentInvocation::ManualUpdate(
+            ManualUpdateParameters {
+                target_revision,
+                requester: PublicCaller::new(&requester, claims),
+            },
+        )),
+        AgentInvocation::SaveSnapshot { caller, .. } => Ok(PublicAgentInvocation::SaveSnapshot(
+            SaveSnapshotParameters {
+                caller: PublicCaller::new(&caller, claims),
+            },
+        )),
+        AgentInvocation::LoadSnapshot {
+            snapshot, caller, ..
+        } => Ok(PublicAgentInvocation::LoadSnapshot(
             LoadSnapshotParameters {
                 snapshot: raw_snapshot_to_public(snapshot),
+                caller: PublicCaller::new(&caller, claims),
             },
         )),
         AgentInvocation::ProcessOplogEntries {
-            idempotency_key, ..
+            idempotency_key,
+            caller,
+            ..
         } => Ok(PublicAgentInvocation::ProcessOplogEntries(
-            ProcessOplogEntriesParameters { idempotency_key },
+            ProcessOplogEntriesParameters {
+                invocation_id: idempotency_key,
+                caller: PublicCaller::new(&caller, claims),
+            },
         )),
     }
 }

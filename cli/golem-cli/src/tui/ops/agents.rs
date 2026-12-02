@@ -13,13 +13,14 @@
 // limitations under the License.
 
 use super::AgentIdentity;
-use crate::model::agent::{AgentListMode, AgentMetadataView, AgentsMetadataResponseView};
+use crate::model::agent::{
+    AgentListCursor, AgentListMode, AgentMetadataView, AgentsMetadataResponseView,
+};
 use crate::tui::context_executor::TuiContextId;
 use crate::tui::widgets::{
     CellPolicy, CellTone, ColumnChooserState, CursorCollectionState, PaneTableColumn,
     PaneTableState,
 };
-use golem_client::model::ScanCursor;
 use golem_common::model::AgentStatus;
 use golem_common::model::oplog::OplogErrorKind;
 use ratatui::layout::Alignment;
@@ -133,7 +134,7 @@ pub(in crate::tui) struct AgentsState {
     pub(in crate::tui) auto_refresh_stop: Option<Arc<AtomicBool>>,
     pub(in crate::tui) last_error: Option<String>,
     pub(in crate::tui) metadata_error: Option<String>,
-    pub(in crate::tui) paging: CursorCollectionState<Option<ScanCursor>>,
+    pub(in crate::tui) paging: CursorCollectionState<AgentListCursor>,
     pub(in crate::tui) refresh_append: bool,
     pub(in crate::tui) agents: Vec<AgentListItem>,
     pub(in crate::tui) agent_types: BTreeMap<(String, String), Value>,
@@ -285,7 +286,7 @@ pub(in crate::tui) enum AgentOverviewFocus {
     Details,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(in crate::tui) enum AgentQueryScope {
     AgentId,
     Component,
@@ -318,7 +319,7 @@ impl AgentQueryScope {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(in crate::tui) enum AgentDatasetScope {
     All,
     Component(String),
@@ -430,7 +431,7 @@ impl AgentDatasetFilterState {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(in crate::tui) enum AgentModeFilter {
     Durable,
     Ephemeral,
@@ -501,7 +502,7 @@ impl AgentListItem {
             AgentStatus::Idle => CellTone::Info,
             AgentStatus::Suspended | AgentStatus::Retrying => CellTone::Warning,
             AgentStatus::Interrupted | AgentStatus::Failed => CellTone::Error,
-            AgentStatus::Exited => CellTone::Muted,
+            AgentStatus::Exited | AgentStatus::Sandboxed => CellTone::Muted,
         }
     }
 }
@@ -529,9 +530,9 @@ pub(in crate::tui) fn items_from_metadata_response(
 }
 
 pub(in crate::tui) fn item_from_metadata(agent: AgentMetadataView) -> AgentListItem {
-    let agent_id = agent.agent_id.0.clone();
+    let agent_id = agent.agent_id.to_string();
     let component = Some(agent.component_name.0.clone());
-    let agent_type = agent_type_from_agent_name(&agent_id);
+    let agent_type = agent.agent_type.as_ref().map(|name| name.0.clone());
     let status = agent.status.clone();
     let last_error_kind = agent.last_error_kind.clone();
     let revision = agent.component_revision.to_string();
@@ -550,11 +551,4 @@ pub(in crate::tui) fn item_from_metadata(agent: AgentMetadataView) -> AgentListI
         last_error_kind,
         raw,
     }
-}
-
-fn agent_type_from_agent_name(name: &str) -> Option<String> {
-    name.split_once('(')
-        .map(|(agent_type, _)| agent_type.trim())
-        .filter(|agent_type| !agent_type.is_empty())
-        .map(ToString::to_string)
 }

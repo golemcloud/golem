@@ -1,0 +1,1171 @@
+// Copyright 2024-2026 Golem Cloud
+//
+// Licensed under the Golem Source License v1.1 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://license.golem.cloud/LICENSE
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Execution state that belongs to one invocation of a Store, keyed by its [`InvocationKey`].
+//!
+//! Host code reads the entry of the invocation it is attributed to (see [`super::attribution`]).
+//! Code that no invocation is attributed to, which is the invocation loop's own code, agent-level
+//! work, and work of a closed invocation, such as a task parked past its invocation, read the
+//! entry of the invocation the loop runs or last ran.
+//!
+//! An invocation's entry is open from its begin to its close, at its `AgentInvocationSettled`
+//! or at a terminal that settles it. Closing folds the entry into the
+//! [`InvocationKey::AgentLevel`] entry, which then holds the state of the invocation that closed
+//! last. The serial invocation loop closes its previous invocation when it begins the next, so at
+//! most one invocation entry is open next to the agent-level entry.
+
+use super::attribution::InvocationKey;
+use super::durability::{ImportOrdinals, RetryPolicyScope};
+use super::stream_outcome::InvocationStreams;
+use super::tail_work::TailWorkTracker;
+use super::{InvocationStrictness, authority_snapshot_is_current_at};
+use crate::model::InvocationContext;
+use crate::services::card_interest::CardInterestContribution;
+use crate::worker::owner_lane::OwnerInvocationId;
+use golem_common::model::OwnedInvocationId;
+use golem_common::model::caller::Caller;
+use golem_common::model::card::{CardId, EffectiveSurface, ScopeCard, StoredCard};
+use golem_common::model::invocation_context::SpanId;
+use golem_common::model::oplog::{OplogEntry, OplogIndex};
+use golem_service_base::error::worker_executor::WorkerExecutorError;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+
+/// The authority of one invocation: its scope card and the effective surface derived from
+/// the agent's wallet and that card, with the cache state that says whether the surface is
+/// current.
+#[derive(Clone, Default)]
+pub struct InvocationAuthority {
+    scope: ScopeBinding,
+    /// The validated root cards of the scope card.
+    root_cards: BTreeMap<CardId, StoredCard>,
+    /// The wallet handles the guest holds for cards of the scope, with the root cards each
+    /// handle's card depends on. A handle whose roots stay live outlives a removed scope card.
+    handles: HashMap<u32, Vec<CardId>>,
+    /// The Store's interest in card events for the scope's roots.
+    interest: Option<Arc<CardInterestContribution>>,
+    /// The surface that authorizes the invocation's host calls.
+    surface: EffectiveSurface,
+    /// Once the final outcome is reached while the admitted scope card stays, the surface with
+    /// that card, which authorizes the calls made before the final outcome (see
+    /// [`AuthorityView`]).
+    admitted_surface: Option<EffectiveSurface>,
+    synchronization: Synchronization,
+    /// The earliest expiry among the cards `surface` was derived from.
+    next_expiration: Option<jiff::Timestamp>,
+}
+
+/// Whether the scope card the invocation was admitted with bounds its calls.
+#[derive(Clone, Default)]
+enum ScopeBinding {
+    /// The invocation has no scope card.
+    #[default]
+    Unscoped,
+    /// The scope card bounds the invocation's calls.
+    Bound(ScopeCard),
+    /// The invocation's guest call ended, or its failure gave up: its calls have the agent's
+    /// authority only. The card it was admitted with stays until the scope is replaced or
+    /// cleared, or a root of the card is revoked. When the loop begins the next invocation from
+    /// this entry, the card bounds the calls again and the surface is stale.
+    FinalOutcome { admitted: Option<ScopeCard> },
+}
+
+impl ScopeBinding {
+    fn card(&self) -> Option<&ScopeCard> {
+        match self {
+            Self::Unscoped => None,
+            Self::Bound(card) => Some(card),
+            Self::FinalOutcome { admitted } => admitted.as_ref(),
+        }
+    }
+
+    /// The binding once its card is removed: a reached final outcome stays reached.
+    fn without_card(&self) -> Self {
+        match self {
+            Self::Unscoped | Self::Bound(_) => Self::Unscoped,
+            Self::FinalOutcome { .. } => Self::FinalOutcome { admitted: None },
+        }
+    }
+
+    /// The card that the final outcome hides: the admitted card once the final outcome is
+    /// reached.
+    fn hidden_card(&self) -> Option<&ScopeCard> {
+        match self {
+            Self::FinalOutcome { admitted } => admitted.as_ref(),
+            Self::Unscoped | Self::Bound(_) => None,
+        }
+    }
+}
+
+/// The authority of an invocation as the running host code sees it.
+///
+/// The invocation's final outcome hides its scope card from the calls the invocation makes after
+/// it. A call made before it keeps the card while its own code continues after the final
+/// outcome, so its decisions do not depend on when that code runs: the scope card and the
+/// effective surface it reads are then the ones with the admitted card. Every other read is the
+/// invocation's own.
+#[derive(Clone, Copy)]
+pub struct AuthorityView<'a> {
+    authority: &'a InvocationAuthority,
+    issued_before_final_outcome: bool,
+}
+
+impl<'a> AuthorityView<'a> {
+    pub fn new(authority: &'a InvocationAuthority, issued_before_final_outcome: bool) -> Self {
+        Self {
+            authority,
+            issued_before_final_outcome,
+        }
+    }
+
+    fn sees_hidden_card(&self) -> bool {
+        self.issued_before_final_outcome && self.authority.scope.hidden_card().is_some()
+    }
+
+    /// The scope card that bounds the calls of the running host code.
+    pub fn bound_scope_card(&self) -> Option<&'a ScopeCard> {
+        if self.sees_hidden_card() {
+            self.authority.scope.hidden_card()
+        } else {
+            self.authority.bound_scope_card()
+        }
+    }
+
+    /// The surface that authorizes the calls of the running host code.
+    pub fn effective_surface(&self) -> &'a EffectiveSurface {
+        match &self.authority.admitted_surface {
+            Some(admitted) if self.sees_hidden_card() => admitted,
+            _ => &self.authority.surface,
+        }
+    }
+
+    /// The scope card that the invocation's final outcome hides from the running host code: the
+    /// admitted card, for code of a call made after the final outcome. That code may neither
+    /// lend the card nor derive from it.
+    pub fn cut_off_scope_card(&self) -> Option<&'a ScopeCard> {
+        if self.issued_before_final_outcome {
+            None
+        } else {
+            self.authority.scope.hidden_card()
+        }
+    }
+
+    /// The scope card installed for the invocation, whether or not this view hides it.
+    pub fn admitted_scope_card(&self) -> Option<&'a ScopeCard> {
+        self.authority.admitted_scope_card()
+    }
+
+    pub fn scope_root_cards(&self) -> &'a BTreeMap<CardId, StoredCard> {
+        self.authority.scope_root_cards()
+    }
+
+    pub fn scope_interest(&self) -> Option<&'a Arc<CardInterestContribution>> {
+        self.authority.scope_interest()
+    }
+
+    pub fn next_expiration(&self) -> Option<jiff::Timestamp> {
+        self.authority.next_expiration()
+    }
+
+    pub fn synchronized_generation(&self) -> u64 {
+        self.authority.synchronized_generation()
+    }
+
+    pub fn is_current_at(
+        &self,
+        authority_open: bool,
+        published_generation: u64,
+        now: jiff::Timestamp,
+    ) -> bool {
+        self.authority
+            .is_current_at(authority_open, published_generation, now)
+    }
+}
+
+/// Whether the surface is synchronized with the owner's authority.
+#[derive(Clone, Copy)]
+enum Synchronization {
+    /// The surface must be synchronized again before it authorizes from the cache: what it is
+    /// derived from changed, or card authority was closed when it was synchronized at
+    /// `last_generation`.
+    Stale { last_generation: u64 },
+    /// The surface was synchronized at this published authority generation.
+    Synchronized { generation: u64 },
+}
+
+impl Default for Synchronization {
+    fn default() -> Self {
+        Self::Stale { last_generation: 0 }
+    }
+}
+
+/// What removing an invocation's scope card and handles removed.
+pub struct ScopeRemoval {
+    /// Whether the scope card was removed.
+    pub card_removed: bool,
+    /// The removed wallet handles, which the caller retires in the resource table.
+    pub handles: HashSet<u32>,
+}
+
+impl InvocationAuthority {
+    /// The scope card that bounds the invocation's calls: none once its final outcome is reached.
+    pub fn bound_scope_card(&self) -> Option<&ScopeCard> {
+        match &self.scope {
+            ScopeBinding::Bound(card) => Some(card),
+            ScopeBinding::Unscoped | ScopeBinding::FinalOutcome { .. } => None,
+        }
+    }
+
+    /// The scope card the invocation was admitted with, also once its final outcome is reached.
+    pub fn admitted_scope_card(&self) -> Option<&ScopeCard> {
+        self.scope.card()
+    }
+
+    pub fn scope_root_cards(&self) -> &BTreeMap<CardId, StoredCard> {
+        &self.root_cards
+    }
+
+    pub fn scope_interest(&self) -> Option<&Arc<CardInterestContribution>> {
+        self.interest.as_ref()
+    }
+
+    pub fn next_expiration(&self) -> Option<jiff::Timestamp> {
+        self.next_expiration
+    }
+
+    /// The published authority generation the surface was last synchronized at, also once it is
+    /// stale.
+    pub fn synchronized_generation(&self) -> u64 {
+        match self.synchronization {
+            Synchronization::Stale { last_generation } => last_generation,
+            Synchronization::Synchronized { generation } => generation,
+        }
+    }
+
+    /// Whether the cached surface authorizes at `now` without synchronizing again: it is
+    /// synchronized at `published_generation`, card authority is open, and none of its cards
+    /// expired.
+    pub fn is_current_at(
+        &self,
+        authority_open: bool,
+        published_generation: u64,
+        now: jiff::Timestamp,
+    ) -> bool {
+        authority_snapshot_is_current_at(
+            matches!(self.synchronization, Synchronization::Synchronized { .. }),
+            authority_open,
+            self.synchronized_generation(),
+            published_generation,
+            self.next_expiration,
+            now,
+        )
+    }
+
+    /// The scope card that the reached final outcome hides from the invocation's later calls.
+    pub fn hidden_scope_card(&self) -> Option<&ScopeCard> {
+        self.scope.hidden_card()
+    }
+
+    /// Whether the invocation reached its final outcome.
+    pub fn final_outcome_reached(&self) -> bool {
+        matches!(self.scope, ScopeBinding::FinalOutcome { .. })
+    }
+
+    /// Replaces the surface with one the caller derived for the invocation.
+    pub fn replace_surface(&mut self, surface: EffectiveSurface) {
+        self.surface = surface;
+    }
+
+    /// Replaces the surface with the card that the reached final outcome hides, which the caller
+    /// derived for the calls the invocation made before its final outcome.
+    pub fn replace_admitted_surface(&mut self, admitted_surface: Option<EffectiveSurface>) {
+        self.admitted_surface = admitted_surface;
+    }
+
+    pub fn set_next_expiration(&mut self, next_expiration: Option<jiff::Timestamp>) {
+        self.next_expiration = next_expiration;
+    }
+
+    /// Marks the surface as synchronized with the owner's authority at `generation`.
+    pub fn synchronize_at(&mut self, generation: u64) {
+        self.synchronization = Synchronization::Synchronized { generation };
+    }
+
+    /// Marks the surface as stale, so the next authorization synchronizes it again.
+    pub fn invalidate(&mut self) {
+        self.synchronization = Synchronization::Stale {
+            last_generation: self.synchronized_generation(),
+        };
+    }
+
+    /// Installs the scope the invocation is admitted with, replacing the previous scope. Returns
+    /// the previous scope's wallet handles, which the caller retires in the resource table.
+    pub fn install_scope(
+        &mut self,
+        card: Option<ScopeCard>,
+        root_cards: Vec<StoredCard>,
+        interest: Option<Arc<CardInterestContribution>>,
+    ) -> HashSet<u32> {
+        let previous = self.clear_scope();
+        self.scope = card.map_or(ScopeBinding::Unscoped, ScopeBinding::Bound);
+        self.root_cards = root_cards
+            .into_iter()
+            .map(|card| (card.card_id(), card))
+            .collect();
+        self.interest = interest;
+        previous.handles
+    }
+
+    /// Removes the scope card with its root cards, the wallet handles and the card interest, and
+    /// marks the surface as stale. A reached final outcome stays reached.
+    pub fn clear_scope(&mut self) -> ScopeRemoval {
+        self.invalidate();
+        let card_removed = self.scope.card().is_some();
+        self.scope = self.scope.without_card();
+        if card_removed {
+            self.root_cards.clear();
+            self.admitted_surface = None;
+        }
+        self.interest = None;
+        ScopeRemoval {
+            card_removed,
+            handles: std::mem::take(&mut self.handles).into_keys().collect(),
+        }
+    }
+
+    /// Removes the scope card if `revoked_card_ids` include one of its roots, and the wallet
+    /// handles whose cards depend on one of them.
+    pub fn remove_scope_for_revoked_roots(&mut self, revoked_card_ids: &[CardId]) -> ScopeRemoval {
+        let card_removed = self.scope.card().is_some_and(|card| {
+            card.root_card_ids
+                .iter()
+                .any(|root_id| revoked_card_ids.contains(root_id))
+        });
+        if card_removed {
+            self.scope = self.scope.without_card();
+            self.root_cards.clear();
+            self.admitted_surface = None;
+        }
+        let handles = self
+            .handles
+            .iter()
+            .filter(|(_, root_card_ids)| {
+                root_card_ids
+                    .iter()
+                    .any(|root_id| revoked_card_ids.contains(root_id))
+            })
+            .map(|(rep, _)| *rep)
+            .collect::<HashSet<_>>();
+        self.handles.retain(|rep, _| !handles.contains(rep));
+        ScopeRemoval {
+            card_removed,
+            handles,
+        }
+    }
+
+    /// Replaces the scope's root cards with the live ones that replay or a liveness check found.
+    pub fn replace_scope_root_cards(&mut self, root_cards: BTreeMap<CardId, StoredCard>) {
+        self.root_cards = root_cards;
+    }
+
+    /// Replaces the card interest, for the scope an entity Store inherits.
+    pub fn replace_scope_interest(&mut self, interest: Arc<CardInterestContribution>) {
+        self.interest = Some(interest);
+    }
+
+    /// Records a wallet handle the guest holds for a card that depends on `root_card_ids`.
+    pub fn hold_scope_handle(&mut self, rep: u32, root_card_ids: Vec<CardId>) {
+        self.handles.insert(rep, root_card_ids);
+    }
+
+    /// Forgets a wallet handle the guest dropped or the host took back.
+    pub fn forget_scope_handle(&mut self, rep: u32) {
+        self.handles.remove(&rep);
+    }
+
+    /// Hides the scope card from the invocation's later calls once its export returns, its guest
+    /// call ends or its failure gives up. The surface was derived with the card: it stays as the
+    /// surface of the calls made before, until the caller derives both surfaces again.
+    pub fn reach_final_outcome(&mut self) {
+        self.scope = match std::mem::take(&mut self.scope) {
+            ScopeBinding::Unscoped => ScopeBinding::FinalOutcome { admitted: None },
+            ScopeBinding::Bound(card) => {
+                self.admitted_surface = Some(self.surface.clone());
+                ScopeBinding::FinalOutcome {
+                    admitted: Some(card),
+                }
+            }
+            reached @ ScopeBinding::FinalOutcome { .. } => reached,
+        };
+    }
+
+    /// Binds the admitted scope card again for the next invocation, after a reached final
+    /// outcome. The surface was derived without the card, so it is stale.
+    fn rebind_scope(&mut self) {
+        self.scope = match std::mem::take(&mut self.scope) {
+            ScopeBinding::FinalOutcome { admitted } => {
+                self.invalidate();
+                self.admitted_surface = None;
+                admitted.map_or(ScopeBinding::Unscoped, ScopeBinding::Bound)
+            }
+            unchanged => unchanged,
+        };
+    }
+}
+
+#[derive(Clone)]
+pub struct InvocationExecutionState {
+    /// The `AgentInvocationStarted` index of a primary-Store invocation, once it is recorded.
+    pub start_index: Option<OplogIndex>,
+    /// The caller of the running export call. The executor reads it through
+    /// `invocation_caller`, which falls back to the agent itself in both roles.
+    pub caller: Option<Caller>,
+    /// The tool that the running middleware layer wraps: the last layer of its call's plan.
+    /// The layer's own calls carry its identity. It goes with the caller.
+    pub middleware_wrapped_tool: Option<Box<golem_common::model::tool::CompiledToolBinding>>,
+    /// The ID of the running export call, when it is an invocation with an invocation ID.
+    pub invocation_id: Option<OwnedInvocationId>,
+    /// The spans of the invocation's invocation context.
+    pub invocation_context: InvocationContext,
+    /// The span that host calls of the invocation open their spans under.
+    pub current_span_id: SpanId,
+    /// Whether the invocation is restricted to read-only side effects. When `ReadOnly`,
+    /// outgoing HTTP and RPC host calls are trapped before any oplog entry is written.
+    pub strictness: InvocationStrictness,
+    /// The agent method invoked under read-only strictness, reported in
+    /// `AgentError::ReadOnlyViolation`.
+    pub read_only_method_name: Option<String>,
+    /// Whether the invocation is an oplog-processor batch. The operator admits oplog-processor
+    /// plugin calls when the plugin is installed, outside the per-agent permission-card model,
+    /// so the batch's host calls skip the agent's permission checks. Set only while the
+    /// executor-created `ProcessOplogEntries` call is dispatched.
+    operator_authorized: bool,
+    /// The fallback retry point: the index attached to an `Error` entry for a trap that happens
+    /// outside any in-flight durable call. `begin_function`, transaction begin and the explicit
+    /// HTTP and RPC retry-point writes maintain it, so it normally tracks the last persisted side
+    /// effect or open scope `Start`. An in-flight durable call carries its own retry grouping in
+    /// its call-owned `execution_scope` and in the semantic-trap error marker instead.
+    pub retry_point: OplogIndex,
+    /// The outgoing HTTP calls the invocation made live, checked against the plan's
+    /// per-invocation limit.
+    pub http_call_count: u64,
+    /// The RPC calls the invocation made live, checked against the plan's per-invocation limit.
+    pub rpc_call_count: u64,
+    /// Zero-based ordinal of the next invocation-local scope card the invocation derives.
+    pub scope_card_mint_ordinal: u64,
+    /// Next tool invocation attempt ordinal in each durable parent namespace.
+    pub tool_invocation_attempt_ordinals: HashMap<OwnerInvocationId, u64>,
+    /// The tail work counted on the invocation: the activities of trackers obtained while the
+    /// invocation was attributed. It is not carried to the next invocation.
+    pub tail_work: TailWorkTracker,
+    /// The retry policy scopes that a task of the invocation had open after its latest scope
+    /// change. The retry decision for a guest trap, which names no task, uses them. They are not
+    /// carried to the next invocation.
+    pub trap_retry_scopes: Vec<RetryPolicyScope>,
+    /// The authority of the invocation.
+    pub authority: InvocationAuthority,
+    /// Whether the invocation recorded its result at the export's return, so that a failure of
+    /// its background work is no longer the outcome of the invocation.
+    pub result_recorded_at_return: bool,
+    /// The open replay anchor of the invocation, when it replays, records its result at the
+    /// export's return and drains its background work after it. The end of the drain closes it.
+    pub open_replay_anchor: Option<OplogIndex>,
+    /// The terminal that replay consumed when the invocation's export returned, or the failure
+    /// of reading it. The result reader of the invocation takes it.
+    pub replayed_terminal: Option<Result<(OplogIndex, OplogEntry), WorkerExecutorError>>,
+    /// The ordinals of the invocation's guest import calls.
+    pub import_ordinals: ImportOrdinals,
+    /// The schema stream state of the invocation. It is not carried to the next invocation.
+    streams: InvocationStreams,
+    /// Whether the export call of the invocation runs: from the start of the call until the
+    /// invocation loop ends it. The beginning of another invocation does not close the entry of
+    /// an invocation in flight.
+    in_flight: bool,
+}
+
+impl InvocationExecutionState {
+    /// Whether the operator authorizes the host calls of the invocation.
+    pub fn operator_authorized(&self) -> bool {
+        self.operator_authorized
+    }
+
+    /// Sets whether the operator authorizes the host calls of the invocation, for the duration
+    /// of an oplog-processor batch.
+    pub fn authorize_by_operator(&mut self, authorized: bool) {
+        self.operator_authorized = authorized;
+    }
+
+    pub fn streams(&self) -> &InvocationStreams {
+        &self.streams
+    }
+
+    pub fn streams_mut(&mut self) -> &mut InvocationStreams {
+        &mut self.streams
+    }
+}
+
+impl Default for InvocationExecutionState {
+    fn default() -> Self {
+        let invocation_context = InvocationContext::new(None);
+        let current_span_id = invocation_context.root.span_id().clone();
+        Self {
+            start_index: None,
+            caller: None,
+            middleware_wrapped_tool: None,
+            invocation_id: None,
+            invocation_context,
+            current_span_id,
+            strictness: InvocationStrictness::Normal,
+            read_only_method_name: None,
+            operator_authorized: false,
+            retry_point: OplogIndex::INITIAL,
+            http_call_count: 0,
+            rpc_call_count: 0,
+            scope_card_mint_ordinal: 0,
+            tool_invocation_attempt_ordinals: HashMap::new(),
+            tail_work: TailWorkTracker::default(),
+            trap_retry_scopes: Vec::new(),
+            authority: InvocationAuthority::default(),
+            result_recorded_at_return: false,
+            open_replay_anchor: None,
+            replayed_terminal: None,
+            import_ordinals: ImportOrdinals::default(),
+            streams: InvocationStreams::default(),
+            in_flight: false,
+        }
+    }
+}
+
+pub struct Invocations {
+    loop_key: InvocationKey,
+    entries: HashMap<InvocationKey, InvocationExecutionState>,
+}
+
+impl Default for Invocations {
+    fn default() -> Self {
+        Self {
+            loop_key: InvocationKey::AgentLevel,
+            entries: HashMap::from([(InvocationKey::AgentLevel, Default::default())]),
+        }
+    }
+}
+
+impl Invocations {
+    /// The invocation the loop runs, or last ran.
+    pub fn loop_key(&self) -> InvocationKey {
+        self.loop_key
+    }
+
+    /// Begins the entry of the invocation the loop runs next. Every other open entry whose
+    /// invocation is not in flight is closed first: such an invocation ended without a
+    /// settlement that closed it, for example by a failure. The new entry starts from the
+    /// agent-level entry, which holds the state of the invocation that closed last, until the
+    /// loop sets the new invocation's own start index, context and caller. Beginning the loop's
+    /// invocation again after it closed reopens its entry unchanged.
+    pub fn begin(&mut self, key: InvocationKey) {
+        if key == self.loop_key && self.entries.contains_key(&key) {
+            return;
+        }
+        let reopening = key == self.loop_key;
+        let ended = self
+            .entries
+            .iter()
+            .filter(|(existing, entry)| {
+                **existing != InvocationKey::AgentLevel && **existing != key && !entry.in_flight
+            })
+            .map(|(existing, _)| *existing)
+            .collect::<Vec<_>>();
+        for existing in ended {
+            self.close(existing);
+        }
+        self.loop_key = key;
+        if key == InvocationKey::AgentLevel {
+            return;
+        }
+        // The authority and the replay anchor move to the new entry: replay installs the scope
+        // card and opens the anchor of an invocation before it begins it, and nothing reads them
+        // in the agent-level entry while the invocation's entry is open.
+        let agent_level = self
+            .entries
+            .get_mut(&InvocationKey::AgentLevel)
+            .expect("the agent-level entry always exists");
+        let authority = std::mem::take(&mut agent_level.authority);
+        let open_replay_anchor = agent_level.open_replay_anchor.take();
+        let mut entry = InvocationExecutionState {
+            authority,
+            open_replay_anchor,
+            import_ordinals: agent_level.import_ordinals.detached(),
+            ..agent_level.clone()
+        };
+        entry.in_flight = false;
+        if reopening {
+            entry.tail_work.reopen();
+        } else {
+            entry.tail_work = TailWorkTracker::default();
+            entry.operator_authorized = false;
+            entry.trap_retry_scopes.clear();
+            entry.authority.rebind_scope();
+            entry.replayed_terminal = None;
+            entry.streams = InvocationStreams::default();
+        }
+        self.entries.insert(key, entry);
+    }
+
+    /// Closes the entry of `key`, at the invocation's `AgentInvocationSettled` or at a terminal
+    /// that settles it. Its state becomes the agent-level entry: work that runs before the next
+    /// invocation begins, and work still attributed to the closed invocation, reads it there.
+    /// Its tail-work counter closes, so such work counts on the invocation that drives it, or on
+    /// agent-level work. The schema producers of agent-level work stay in the agent-level entry
+    /// until a settlement settles them.
+    pub fn close(&mut self, key: InvocationKey) {
+        if key == InvocationKey::AgentLevel {
+            return;
+        }
+        if let Some(mut entry) = self.entries.remove(&key) {
+            entry.tail_work.close();
+            entry.in_flight = false;
+            let agent_level = self
+                .entries
+                .get_mut(&InvocationKey::AgentLevel)
+                .expect("the agent-level entry always exists");
+            let previous = std::mem::replace(agent_level, entry);
+            agent_level
+                .streams
+                .keep_agent_level_producers(previous.streams);
+        }
+    }
+
+    /// Makes the open invocation `key` the one the loop acts on: the loop's own reads and writes
+    /// of the loop's entry, and unattributed work, use its entry from now on. The loop focuses an
+    /// invocation in flight before it records its result, drains its background work or ends its
+    /// call.
+    pub fn focus(&mut self, key: InvocationKey) {
+        if self.is_open(key) {
+            self.loop_key = key;
+        }
+    }
+
+    /// Makes the agent-level entry the one the loop acts on. Replay focuses it before it
+    /// installs the scope card and opens the replay anchor of an invocation that begins while
+    /// other invocations are in flight, so that their entries keep their own scope card and
+    /// anchor; [`Self::begin`] then moves both to the new invocation's entry.
+    pub fn focus_agent_level(&mut self) {
+        self.loop_key = InvocationKey::AgentLevel;
+    }
+
+    /// Marks whether the export call of the open invocation `key` is in flight.
+    pub fn set_in_flight(&mut self, key: InvocationKey, in_flight: bool) {
+        if key == InvocationKey::AgentLevel {
+            return;
+        }
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.in_flight = in_flight;
+        }
+    }
+
+    /// The open invocations that a failure of the agent stops, with their entries: those whose
+    /// export calls are in flight, and the invocation the loop acts on, whose call ends with the
+    /// failure before the failure is recorded.
+    pub fn stopped_by_failure(
+        &self,
+    ) -> impl Iterator<Item = (InvocationKey, &InvocationExecutionState)> {
+        self.entries
+            .iter()
+            .filter(|(key, entry)| {
+                **key != InvocationKey::AgentLevel && (entry.in_flight || **key == self.loop_key)
+            })
+            .map(|(key, entry)| (*key, entry))
+    }
+
+    /// Whether an open invocation other than `key` is a writer: an invocation that is not
+    /// restricted to read-only side effects. A read-only method keeps its strictness until its
+    /// call ends, after its drain.
+    pub fn writer_open_besides(&self, key: InvocationKey) -> bool {
+        self.entries.iter().any(|(open, entry)| {
+            *open != InvocationKey::AgentLevel
+                && *open != key
+                && entry.strictness != InvocationStrictness::ReadOnly
+        })
+    }
+
+    /// Whether the entry of `key` is open.
+    pub fn is_open(&self, key: InvocationKey) -> bool {
+        key != InvocationKey::AgentLevel && self.entries.contains_key(&key)
+    }
+
+    /// The invocation `attributed` counts as: `attributed` while its entry is open, otherwise
+    /// the invocation the loop runs or last ran. Agent-level work counts as agent-level work,
+    /// never as the invocation the loop focuses. Unattributed work counts as the invocation the
+    /// loop runs.
+    pub fn key(&self, attributed: Option<InvocationKey>) -> InvocationKey {
+        match attributed {
+            Some(InvocationKey::AgentLevel) => InvocationKey::AgentLevel,
+            attributed => attributed
+                .filter(|key| self.is_open(*key))
+                .unwrap_or(self.loop_key),
+        }
+    }
+
+    /// The key of the entry that `attributed` reads: the entry of [`Self::key`] while it is
+    /// open, otherwise the agent-level entry, which holds the state of the invocation that
+    /// closed last.
+    fn entry_key(&self, attributed: Option<InvocationKey>) -> InvocationKey {
+        let key = self.key(attributed);
+        if self.entries.contains_key(&key) {
+            key
+        } else {
+            InvocationKey::AgentLevel
+        }
+    }
+
+    pub fn get(&self, attributed: Option<InvocationKey>) -> &InvocationExecutionState {
+        self.entries
+            .get(&self.entry_key(attributed))
+            .expect("the agent-level entry always exists")
+    }
+
+    pub fn get_mut(&mut self, attributed: Option<InvocationKey>) -> &mut InvocationExecutionState {
+        let key = self.entry_key(attributed);
+        self.entries
+            .get_mut(&key)
+            .expect("the agent-level entry always exists")
+    }
+
+    /// The entry of exactly the `attributed` invocation, for state that only the invocation's
+    /// own work may write: its open entry, or the agent-level entry while it holds the state of
+    /// the loop's closed invocation. Work of a replaced invocation gets none, so it never writes
+    /// the entry of the invocation the loop runs.
+    pub fn own_mut(
+        &mut self,
+        attributed: Option<InvocationKey>,
+    ) -> Option<&mut InvocationExecutionState> {
+        let attributed = attributed?;
+        if attributed == self.loop_key && !self.entries.contains_key(&attributed) {
+            return self.entries.get_mut(&InvocationKey::AgentLevel);
+        }
+        self.entries.get_mut(&attributed)
+    }
+
+    /// Every entry, for changes to state that every invocation derives from the agent's wallet.
+    pub fn entries_mut(&mut self) -> impl Iterator<Item = &mut InvocationExecutionState> {
+        self.entries.values_mut()
+    }
+
+    pub fn entries(&self) -> impl Iterator<Item = (&InvocationKey, &InvocationExecutionState)> {
+        self.entries.iter()
+    }
+
+    /// The entry of exactly `key`, which must live.
+    pub fn entry_mut(&mut self, key: InvocationKey) -> &mut InvocationExecutionState {
+        self.entries
+            .get_mut(&key)
+            .expect("the entry was read from the map")
+    }
+
+    /// The entry of the loop's invocation, for the invocation loop's own code.
+    pub fn loop_entry_mut(&mut self) -> &mut InvocationExecutionState {
+        self.get_mut(None)
+    }
+
+    /// Settles with `result` the schema producers of the invocation the loop acts on, and those
+    /// that agent-level work registered. A trap (`Err`) stops every invocation in flight, so it
+    /// settles their producers too.
+    pub fn settle_producers(&mut self, result: Result<(), String>) {
+        let loop_key = self.entry_key(None);
+        let trapped = result.is_err();
+        for (key, entry) in &mut self.entries {
+            if *key == InvocationKey::AgentLevel || *key == loop_key || (trapped && entry.in_flight)
+            {
+                let producers = entry.streams.producers_mut();
+                producers.settle(result.clone());
+                producers.release();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use test_r::test;
+
+    use super::*;
+    use golem_common::model::InvocationId;
+
+    fn invocation() -> InvocationKey {
+        InvocationKey::Invocation(InvocationId(uuid::Uuid::new_v4()))
+    }
+
+    #[test]
+    fn work_of_a_replaced_invocation_reads_the_entry_of_the_running_one() {
+        let mut invocations = Invocations::default();
+        let first = invocation();
+        let second = invocation();
+
+        invocations.begin(first);
+        invocations.loop_entry_mut().start_index = Some(OplogIndex::from_u64(5));
+        invocations.begin(second);
+
+        // The second invocation inherits the anchor until its own start is recorded.
+        assert_eq!(invocations.key(Some(first)), second);
+        assert_eq!(
+            invocations.get(Some(second)).start_index,
+            Some(OplogIndex::from_u64(5))
+        );
+
+        invocations.get_mut(Some(second)).start_index = Some(OplogIndex::from_u64(9));
+        assert_eq!(
+            invocations.get(Some(first)).start_index,
+            Some(OplogIndex::from_u64(9))
+        );
+        assert_eq!(invocations.key(None), second);
+
+        // Agent-level work reads the agent-level entry, which holds the state of the invocation
+        // that closed last, never the entry of the running one.
+        assert_eq!(
+            invocations.key(Some(InvocationKey::AgentLevel)),
+            InvocationKey::AgentLevel
+        );
+        assert_eq!(
+            invocations.get(Some(InvocationKey::AgentLevel)).start_index,
+            Some(OplogIndex::from_u64(5))
+        );
+
+        // Work of the replaced invocation writes no invocation-owned state of the running one.
+        assert!(invocations.own_mut(Some(first)).is_none());
+        assert!(invocations.own_mut(None).is_none());
+        assert!(invocations.own_mut(Some(second)).is_some());
+
+        // Once the loop runs no invocation, the agent-level entry starts from the last one.
+        invocations.begin(InvocationKey::AgentLevel);
+        assert_eq!(invocations.key(Some(second)), InvocationKey::AgentLevel);
+        assert_eq!(
+            invocations.get(None).start_index,
+            Some(OplogIndex::from_u64(9))
+        );
+    }
+
+    #[test]
+    fn work_of_the_closed_loop_invocation_reads_its_folded_state_until_the_next_begins() {
+        let mut invocations = Invocations::default();
+        let first = invocation();
+        let second = invocation();
+
+        invocations.begin(first);
+        invocations.loop_entry_mut().retry_point = OplogIndex::from_u64(3);
+        invocations.close(first);
+        assert!(!invocations.is_open(first));
+        assert_eq!(invocations.key(Some(first)), first);
+        assert_eq!(
+            invocations.get(Some(first)).retry_point,
+            OplogIndex::from_u64(3)
+        );
+
+        // The closed invocation's own state is the agent-level entry, and reopening keeps it.
+        invocations.own_mut(Some(first)).unwrap().retry_point = OplogIndex::from_u64(4);
+        assert_eq!(
+            invocations.entries[&InvocationKey::AgentLevel].retry_point,
+            OplogIndex::from_u64(4)
+        );
+        invocations.begin(first);
+        assert!(invocations.is_open(first));
+        assert_eq!(
+            invocations.entries[&first].retry_point,
+            OplogIndex::from_u64(4)
+        );
+
+        invocations.begin(second);
+        assert!(!invocations.is_open(first));
+        assert_eq!(invocations.key(Some(first)), second);
+        assert!(invocations.own_mut(Some(first)).is_none());
+    }
+
+    #[test]
+    fn an_invocation_in_flight_stays_open_until_its_own_close() {
+        let mut invocations = Invocations::default();
+        let first = invocation();
+        let second = invocation();
+        let third = invocation();
+
+        invocations.begin(first);
+        invocations.loop_entry_mut().retry_point = OplogIndex::from_u64(3);
+        invocations.set_in_flight(first, true);
+        invocations.begin(second);
+        invocations.loop_entry_mut().retry_point = OplogIndex::from_u64(7);
+
+        // Work of the first invocation still reads and writes its own entry.
+        assert!(invocations.is_open(first));
+        assert_eq!(invocations.key(Some(first)), first);
+        assert_eq!(
+            invocations.get(Some(first)).retry_point,
+            OplogIndex::from_u64(3)
+        );
+        assert!(invocations.own_mut(Some(first)).is_some());
+
+        // The loop continues the first invocation through its own entry.
+        invocations.focus(first);
+        assert_eq!(invocations.get(None).retry_point, OplogIndex::from_u64(3));
+        invocations.close(first);
+        assert!(!invocations.is_open(first));
+        assert!(invocations.is_open(second));
+        assert_eq!(
+            invocations.get(Some(second)).retry_point,
+            OplogIndex::from_u64(7)
+        );
+
+        // An invocation that is not in flight and ended without a close closes at the next
+        // beginning.
+        invocations.focus(second);
+        invocations.begin(third);
+        assert!(!invocations.is_open(second));
+        assert_eq!(invocations.get(None).retry_point, OplogIndex::from_u64(7));
+    }
+
+    fn scope_card(root_card_ids: Vec<CardId>) -> ScopeCard {
+        ScopeCard {
+            scope_card_id: CardId(uuid::Uuid::from_u128(100)),
+            root_card_ids,
+            lower_positive: Vec::new(),
+            lower_negative: Vec::new(),
+            upper_positive: Vec::new(),
+            upper_negative: Vec::new(),
+            expires_at: None,
+        }
+    }
+
+    #[test]
+    fn beginning_an_invocation_moves_the_agent_level_authority_into_it() {
+        let mut invocations = Invocations::default();
+        let first = invocation();
+        let second = invocation();
+
+        invocations
+            .loop_entry_mut()
+            .authority
+            .hold_scope_handle(7, Vec::new());
+        // Replay opens the anchor of an invocation before it begins it.
+        invocations.loop_entry_mut().open_replay_anchor = Some(OplogIndex::from_u64(3));
+        invocations.begin(first);
+        assert_eq!(
+            invocations.entries[&first].open_replay_anchor,
+            Some(OplogIndex::from_u64(3))
+        );
+        assert_eq!(
+            invocations.entries[&InvocationKey::AgentLevel].open_replay_anchor,
+            None
+        );
+        assert!(
+            invocations.entries[&InvocationKey::AgentLevel]
+                .authority
+                .handles
+                .is_empty()
+        );
+        assert!(
+            invocations.entries[&first]
+                .authority
+                .handles
+                .contains_key(&7)
+        );
+
+        // The entity cycle: back to the agent level, then the next invocation.
+        invocations.begin(InvocationKey::AgentLevel);
+        assert!(
+            invocations.entries[&InvocationKey::AgentLevel]
+                .authority
+                .handles
+                .contains_key(&7)
+        );
+        invocations.begin(second);
+        assert!(
+            invocations.entries[&InvocationKey::AgentLevel]
+                .authority
+                .handles
+                .is_empty(),
+            "a finished invocation's scope handles stay only in the running invocation's entry"
+        );
+        assert!(
+            invocations.entries[&second]
+                .authority
+                .handles
+                .contains_key(&7)
+        );
+    }
+
+    #[test]
+    fn beginning_after_an_unscoped_final_outcome_makes_the_surface_stale() {
+        let mut invocations = Invocations::default();
+        invocations.begin(invocation());
+        let authority = &mut invocations.loop_entry_mut().authority;
+        authority.synchronize_at(4);
+        authority.reach_final_outcome();
+        let _ = authority.clear_scope();
+        authority.synchronize_at(4);
+
+        invocations.begin(invocation());
+        let authority = &invocations.get(None).authority;
+        assert!(authority.bound_scope_card().is_none());
+        assert!(!authority.is_current_at(true, 4, jiff::Timestamp::now()));
+    }
+
+    #[test]
+    fn beginning_after_the_final_outcome_binds_the_scope_card_again() {
+        let mut invocations = Invocations::default();
+        invocations.begin(invocation());
+        let card = scope_card(vec![CardId(uuid::Uuid::from_u128(1))]);
+        let authority = &mut invocations.loop_entry_mut().authority;
+        let _ = authority.install_scope(Some(card.clone()), Vec::new(), None);
+        authority.synchronize_at(4);
+        authority.reach_final_outcome();
+        assert!(authority.bound_scope_card().is_none());
+        assert!(authority.admitted_scope_card().is_some());
+
+        invocations.begin(invocation());
+        let authority = &invocations.get(None).authority;
+        assert_eq!(authority.bound_scope_card(), Some(&card));
+        assert!(
+            !authority.is_current_at(true, 4, jiff::Timestamp::now()),
+            "the surface was derived without the card"
+        );
+        assert_eq!(authority.synchronized_generation(), 4);
+    }
+
+    fn surface_from(card_id: u128) -> EffectiveSurface {
+        EffectiveSurface {
+            source_card_ids: vec![CardId(uuid::Uuid::from_u128(card_id))],
+            ..EffectiveSurface::default()
+        }
+    }
+
+    #[test]
+    fn the_final_outcome_hides_the_scope_card_only_from_later_calls() {
+        let card = scope_card(vec![CardId(uuid::Uuid::from_u128(1))]);
+        let with_card = surface_from(100);
+        let without_card = surface_from(1);
+        let mut authority = InvocationAuthority::default();
+        let _ = authority.install_scope(Some(card.clone()), Vec::new(), None);
+        authority.hold_scope_handle(7, vec![CardId(uuid::Uuid::from_u128(1))]);
+        authority.replace_surface(with_card.clone());
+
+        authority.reach_final_outcome();
+        assert!(authority.final_outcome_reached());
+        assert_eq!(authority.hidden_scope_card(), Some(&card));
+        let later = AuthorityView::new(&authority, false);
+        let earlier = AuthorityView::new(&authority, true);
+        assert_eq!(later.bound_scope_card(), None);
+        assert_eq!(earlier.bound_scope_card(), Some(&card));
+        assert_eq!(later.cut_off_scope_card(), Some(&card));
+        assert_eq!(earlier.cut_off_scope_card(), None);
+        assert_eq!(
+            later.admitted_scope_card(),
+            Some(&card),
+            "the card stays installed"
+        );
+        assert_eq!(
+            earlier.effective_surface(),
+            &with_card,
+            "before the surfaces are derived again, earlier calls keep the surface with the card"
+        );
+        assert!(
+            authority.handles.contains_key(&7),
+            "a handle held before the final outcome stays"
+        );
+
+        authority.replace_surface(without_card.clone());
+        authority.replace_admitted_surface(Some(with_card.clone()));
+        assert_eq!(
+            AuthorityView::new(&authority, false).effective_surface(),
+            &without_card
+        );
+        assert_eq!(
+            AuthorityView::new(&authority, true).effective_surface(),
+            &with_card
+        );
+
+        let _ = authority.clear_scope();
+        let earlier = AuthorityView::new(&authority, true);
+        assert_eq!(earlier.bound_scope_card(), None);
+        assert_eq!(earlier.effective_surface(), &without_card);
+    }
+
+    #[test]
+    fn an_earlier_call_sees_the_current_scope_before_the_final_outcome() {
+        let card = scope_card(vec![CardId(uuid::Uuid::from_u128(1))]);
+        let mut authority = InvocationAuthority::default();
+        let _ = authority.install_scope(Some(card.clone()), Vec::new(), None);
+        authority.replace_surface(surface_from(100));
+        authority.replace_admitted_surface(Some(surface_from(2)));
+
+        let earlier = AuthorityView::new(&authority, true);
+        assert_eq!(earlier.bound_scope_card(), Some(&card));
+        assert_eq!(earlier.effective_surface(), &surface_from(100));
+        assert_eq!(
+            AuthorityView::new(&authority, false).cut_off_scope_card(),
+            None,
+            "nothing is cut off before the final outcome"
+        );
+    }
+
+    #[test]
+    fn an_unrelated_revocation_keeps_the_scope_and_its_handles() {
+        let scope_root = CardId(uuid::Uuid::from_u128(1));
+        let unrelated = CardId(uuid::Uuid::from_u128(2));
+        let mut authority = InvocationAuthority::default();
+        let _ = authority.install_scope(Some(scope_card(vec![scope_root])), Vec::new(), None);
+        authority.hold_scope_handle(7, vec![scope_root]);
+
+        let removal = authority.remove_scope_for_revoked_roots(&[unrelated]);
+        assert!(!removal.card_removed);
+        assert!(removal.handles.is_empty());
+        assert!(authority.bound_scope_card().is_some());
+        assert_eq!(authority.handles, HashMap::from([(7, vec![scope_root])]));
+    }
+
+    #[test]
+    fn a_revoked_root_removes_the_scope_and_only_its_dependent_handles() {
+        let revoked_root = CardId(uuid::Uuid::from_u128(1));
+        let unrelated_root = CardId(uuid::Uuid::from_u128(2));
+        let mut authority = InvocationAuthority::default();
+        let _ = authority.install_scope(Some(scope_card(vec![revoked_root])), Vec::new(), None);
+        authority.hold_scope_handle(7, vec![revoked_root]);
+        authority.hold_scope_handle(11, vec![unrelated_root]);
+        authority.hold_scope_handle(13, vec![revoked_root, unrelated_root]);
+
+        let removal = authority.remove_scope_for_revoked_roots(&[revoked_root]);
+        assert!(removal.card_removed);
+        assert_eq!(removal.handles, HashSet::from([7, 13]));
+        assert!(authority.admitted_scope_card().is_none());
+        assert_eq!(
+            authority.handles,
+            HashMap::from([(11, vec![unrelated_root])])
+        );
+    }
+
+    #[test]
+    fn clearing_the_scope_removes_the_card_and_every_handle() {
+        let mut authority = InvocationAuthority::default();
+        let _ = authority.install_scope(
+            Some(scope_card(vec![CardId(uuid::Uuid::from_u128(1))])),
+            Vec::new(),
+            None,
+        );
+        authority.hold_scope_handle(7, vec![CardId(uuid::Uuid::from_u128(1))]);
+        authority.hold_scope_handle(11, vec![CardId(uuid::Uuid::from_u128(2))]);
+        authority.reach_final_outcome();
+
+        let removal = authority.clear_scope();
+        assert!(removal.card_removed, "a released card is removed too");
+        assert_eq!(removal.handles, HashSet::from([7, 11]));
+        assert!(authority.admitted_scope_card().is_none());
+        assert!(authority.handles.is_empty());
+    }
+}

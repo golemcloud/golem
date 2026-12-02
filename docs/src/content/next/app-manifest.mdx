@@ -37,6 +37,13 @@ Use the following _YAML comments_ at the start of your `golem.yaml` documents to
 
 Note that on top of the above schema there are other checks performed by `golem`, see the field reference below for details.
 
+### Package fields
+
+- `package.calls`: A list of agent type names the package calls. Deploy fails if an installed package needs an agent type that the deployment does not provide.
+- `agents.<agent-type-name>.package`: The installed package that supplies the agent. Use the published agent type name as the manifest key.
+
+See [Publishing packages](/next/develop/publishing-packages) for the other package fields and an installer example.
+
 ## Loading of Application Manifest documents
 
 The _Golem CLI_ commands that use _Application Manifest_ start by searching for `golem.yaml` documents in the _current_ and the _parent_ directories. The outermost `golem.yaml` found this way is used as the root manifest document, then more manifests are searched based on its <FieldLink path="includes"/> field.
@@ -65,11 +72,13 @@ Available template variables:
 
 - `componentName` (alias `component_name`): the current component name.
 - `appRootDir`: the absolute application root directory.
+- `componentBuildRootDir`: in a component build template, the absolute package directory for a `path:` package, otherwise the application root.
 - `golemTempDir`: the absolute Golem temporary directory for this application.
 - `componentDir`: the absolute effective component directory, including its `dir` override.
 - `componentDirRel`: the component directory relative to the application root, with `/` separators; empty for the root or a component outside it.
 - `cargoTarget`: the Cargo target directory, resolved lazily using the application root in Cargo workspace mode, or the component directory otherwise.
-- `moonbitBuildPackagePath`: the artifact path below `_build/wasm/<profile>/build/`. For a root package it is `<application-name>.wasm` (the part of the component name before `:`); for a subpackage it is `<componentDirRel>/<last-directory-segment>.wasm`.
+- `moonbitBuildPackagePath`: the artifact path within the built MoonBit module. For a root package it is the application name followed by `.wasm`, using the producer's application name for a `path:` package. For a subpackage it is the directory relative to the build root followed by `<last-directory-segment>.wasm`.
+- `moonbitProducerName`: the producer's application name in a MoonBit `path:` component build template. It is unset for ordinary application components.
 
 Available naming related string transforming functions:
 
@@ -179,16 +188,22 @@ agents:
     initialCard:
       lowerBound:
         positive:
+          - "env(?agent) @ ?agent : read : GOLEM_AGENT_ID"
+          - "env(?agent) @ ?agent : read : GOLEM_AGENT_TYPE"
           - "tool(?component/git) @ ?agent : invoke : status --cwd=/workspace/**"
         negative:
           - "tool(?component/git) @ ?agent : invoke : status --short --null"
       upperBound:
         positive:
+          - "env(?agent) @ ?agent : read : GOLEM_AGENT_ID"
+          - "env(?agent) @ ?agent : read : GOLEM_AGENT_TYPE"
           - "tool(?component/git) @ ?agent : invoke : status --cwd=/workspace/**"
         negative: []
 ```
 
 This tool-permission fragment permits `status` with a matching `cwd`, including additional flags, but rejects calls containing both `short` and `null` regardless of their order or other flags. It does not grant filesystem access; supply the separate resource permissions required by the tool. Initial cards must also fit the deployer's delegable authority.
+
+The `env` grants let the agent read its own `GOLEM_AGENT_ID` and `GOLEM_AGENT_TYPE`, which the Rust, TypeScript, Go, MoonBit and Effect SDKs read. An explicit card replaces the default card, so it must contain these grants, and an upper bound with positive grants must contain them too. This also applies to a card on a component, a component template or a component preset, because every agent of the component that sets no card of its own gets that card. See [Default and explicit permissions](/next/concepts/permissions#default-and-explicit-permissions).
 
 Use primary command and long-option names in manifests. Runtime derivation can resolve aliases against durably selected metadata, but initial-card validation has no such definition context. Values are attached with `=`; `*` and `**` are anchored value globs, while an entire resource of `*` permits any command. Positive repeated-option constraints require a matching occurrence, not that all occurrences are allowed. See [Tool permission patterns](/next/develop/tool-security#tool-permission-patterns) for quoting, positional prefixes, denials, and opaque streams.
 
@@ -584,7 +599,7 @@ For registry-backed tools, the generator reads only the release's safe tool defi
   <Field meta={{
     path: "localServer.routerAddr",
   }}>
-    ***Optional bind address*** for the built-in local preset's main API. `golem server run` binds to this address, and other `golem` commands targeting the preset connect to it. When it is `0.0.0.0`, commands connect through `127.0.0.1`. Must be an IPv4 address literal; host names are not supported. Defaults to `127.0.0.1` for binding and `localhost` for connections. The server refuses to bind an address that is not loopback while the configuration uses a well-known default secret, such as the local admin token; see [`golem-local-dev-server`](/next/how-to-guides/common/golem-local-dev-server) for the configuration file that replaces them. This field applies only to the main API. All listeners, including HTTP API and MCP, default to loopback. To expose HTTP API or MCP remotely, set `worker_service.bind_address` in the server configuration and replace all well-known secrets. Deployment `subdomain` values always expand to `<subdomain>.localhost:<port>`, which resolves only on the machine running the server. To reach local deployments from another machine, use `domain` with a host name that resolves there.
+    ***Optional bind address*** for the built-in local preset's main API. `golem server run` binds to this address, and other `golem` commands targeting the preset connect to it. When it is `0.0.0.0`, commands connect through `127.0.0.1`. Must be an IPv4 address literal; host names are not supported. Defaults to `127.0.0.1` for binding and `localhost` for connections. The server refuses to bind an address that is not loopback while the configuration uses a well-known default secret, such as the local admin token; see [`golem-local-dev-server`](/next/how-to-guides/common/golem-local-dev-server) for the configuration file that replaces them. This field applies only to the main API. All listeners, including HTTP API and MCP, default to loopback. To expose HTTP API or MCP remotely, set `advanced.worker_service.bind_address` in the server configuration and replace all well-known secrets. Deployment `subdomain` values always expand to `<subdomain>.localhost:<port>`, which resolves only on the machine running the server. To reach local deployments from another machine, use `domain` with a host name that resolves there.
   </Field>
 
   <Field meta={{
@@ -620,13 +635,13 @@ For registry-backed tools, the generator reads only the release's safe tool defi
   <Field meta={{
     path: "localServer.systemMemoryOverride",
   }}>
-    ***Optional positive byte-size string*** that overrides detected system memory for local agent admission and eviction, leaving room for other applications. For example, `2GiB` sets a 2 GiB budget; the executor uses 80% for admission and reserves 20% for host overhead. The flag and the manifest accept the same case-insensitive units: `1mb` and `1MB` mean 1,000,000 bytes; `1MiB` means 1,048,576 bytes. Whole-number quantities and ASCII spaces are accepted; use `1536 MiB` instead of `1.5 GiB`. Quote unitless byte values in YAML. Precedence is `--system-memory-override`, then the `GOLEM__WORKER_EXECUTOR__MEMORY__SYSTEM_MEMORY_OVERRIDE` environment variable (in bytes), then `worker_executor.memory.system_memory_override` in the `golem server run --config` file, then this field, then automatic host/cgroup memory detection. The value maps to the executor's `memory.system_memory_override`. This is not a hard process RSS limit: compilation and other host allocations can exceed the budget.
+    ***Optional positive byte-size string*** that overrides detected system memory for local agent admission and eviction, leaving room for other applications. For example, `2GiB` sets a 2 GiB budget; the executor uses 80% for admission and reserves 20% for host overhead. The flag and the manifest accept the same case-insensitive units: `1mb` and `1MB` mean 1,000,000 bytes; `1MiB` means 1,048,576 bytes. Whole-number quantities and ASCII spaces are accepted; use `1536 MiB` instead of `1.5 GiB`. Quote unitless byte values in YAML. Precedence is `--system-memory-override`, then the `GOLEM_ADVANCED__WORKER_EXECUTOR__MEMORY__SYSTEM_MEMORY_OVERRIDE` environment variable (in bytes), then `advanced.worker_executor.memory.system_memory_override` in the `golem server run --config` file, then this field, then automatic host/cgroup memory detection. The value maps to the executor's `memory.system_memory_override`. This is not a hard process RSS limit: compilation and other host allocations can exceed the budget.
   </Field>
 
   <Field meta={{
     path: "localServer.agentFilesystemRoot",
   }}>
-    ***Optional root directory*** for deterministic agent filesystem directories, laid out as `<root>/<environment_id>/<component_id>/<agent_segment>/`. The agent segment is the agent name with each character that is not an ASCII letter, a digit, `-` or `_` replaced by `_`, cut to 32 characters, then `-` and the BLAKE3 hash of the agent id. On macOS, the local server keeps agent files on `Apfs` storage at this root, and the default root is `<data_dir>/agents`, where `<data_dir>` is the resolved `localServer.dataDir`.
+    ***Optional root directory*** for deterministic agent filesystem directories, laid out as `<root>/<environment_id>/<type_tag>/<agent_id>/`. The type tag is the agent type's tag that the agent ID carries, as eight lowercase hexadecimal digits, and the agent ID is the hyphenated UUID. On macOS, the local server keeps agent files on `Apfs` storage at this root, and the default root is `<data_dir>/agents`, where `<data_dir>` is the resolved `localServer.dataDir`.
   </Field>
 
   <Field meta={{
@@ -1235,7 +1250,7 @@ For registry-backed tools, the generator reads only the release's safe tool defi
   <Field meta={{
     path: "components.<component-name>.initialCard",
   }}>
-    ***Optional initial permission card***. The `lowerBound` and `upperBound` objects each accept `positive` and `negative` lists of permission strings. Omitted bounds and lists are empty. See [Initial tool permissions](#initial-tool-permissions) for an example and validation rules.
+    ***Optional initial permission card***. The `lowerBound` and `upperBound` objects each accept `positive` and `negative` lists of permission strings. Omitted bounds and lists are empty. Component templates and presets can also set this field. Every agent of the component that sets no card of its own gets this card. The card of the most specific layer replaces the cards of the layers above it completely; cards are never merged. See [Initial tool permissions](#initial-tool-permissions) for an example and validation rules.
   </Field>
 
   <Field meta={{
@@ -1393,7 +1408,7 @@ For registry-backed tools, the generator reads only the release's safe tool defi
   <Field meta={{
     path: "components.<component-name>.build[*].preinitializeJs",
   }}>
-    ***WASM input path*** for JavaScript preinitialization. Requires `into` (the output WASM path). Both paths resolve against the effective component directory.
+    ***Prebuilt QuickJS WASM template path*** for JavaScript preinitialization. Requires `module` (the bundled JavaScript path) and `into` (the output WASM path). The initializer receives the source separately so the template's compiled native code can be reused. All paths resolve against the effective component directory.
   </Field>
 
   <Field
@@ -1978,7 +1993,7 @@ For registry-backed tools, the generator reads only the release's safe tool defi
   <Field meta={{
     path: "agents.<agent-type-name>.initialCard",
   }}>
-    ***Optional initial permission card*** with the same shape as <FieldLink path="components.<component-name>.initialCard"/>. Agent templates and presets can also set this field.
+    ***Optional initial permission card*** with the same shape as <FieldLink path="components.<component-name>.initialCard"/>. Agent templates and presets can also set this field. The layers apply in this order: component template, component, component preset, agent template, agent, agent preset. The most specific layer that sets a card wins, and its card replaces the inherited card completely; cards are never merged. When no layer sets a card, the agent gets the default card. `golem component manifest-trace` shows which layer set the card of each agent type of a built component; pass `--build` to build the component first.
   </Field>
 
   <Field meta={{
@@ -2322,6 +2337,8 @@ For registry-backed tools, the generator reads only the release's safe tool defi
     since: Release.R_1_5_0
   }}>
     ***Optional map of quota resource defaults*** by **environment name**.
+    A deploy creates the resources that do not exist yet; it does not change an existing resource.
+    Use `golem resource update` to change one.
   </Field>
 
   <Field meta={{

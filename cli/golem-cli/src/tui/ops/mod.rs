@@ -22,7 +22,7 @@ pub(super) mod overview;
 pub(super) mod ssh;
 pub(super) mod stream;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub(super) enum OpsDestination {
     Overview,
     Agents,
@@ -72,13 +72,13 @@ impl OpsDestination {
     }
 }
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) struct AgentIdentity {
     pub(super) component: String,
     pub(super) agent_id: String,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) struct OplogRoute {
     pub(super) agents: Vec<AgentIdentity>,
     pub(super) focus: Option<OplogEntryIdentity>,
@@ -86,26 +86,26 @@ pub(super) struct OplogRoute {
     pub(super) to_unix_nanos: Option<i64>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) struct OplogEntryIdentity {
     pub(super) agent: AgentIdentity,
     pub(super) index: u64,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) enum DeploymentCompareFocus {
     Base,
     Target,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) struct DeploymentCompareRoute {
     pub(super) base_revision: u64,
     pub(super) target_revision: u64,
     pub(super) focus: DeploymentCompareFocus,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) enum OpsRoute {
     Root,
     OverviewIssues,

@@ -15,12 +15,13 @@
 use crate::worker::filesystem_snapshots::ReplayBaseline;
 use crate::workerctx::WorkerCtx;
 use futures::future::ready;
+use golem_common::model::InterruptKind;
 use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::agent::TypedAgentConfigEntry;
 use golem_common::model::agent::{AgentMode, AgentTypeName};
 use golem_common::model::card::EffectiveSurface;
 use golem_common::model::card::StoredCard;
-use golem_common::model::component::{ComponentId, ComponentRevision};
+use golem_common::model::component::ComponentRevision;
 use golem_common::model::invocation_context::{
     AttributeValue, InvocationContextSpan, InvocationContextStack, SpanId, TraceId,
 };
@@ -33,12 +34,10 @@ use golem_common::model::{
     AgentId, AgentInvocationOutput, OplogIndex, PendingUpdateRef, ShardAssignment, ShardId,
     Timestamp,
 };
-use golem_service_base::error::worker_executor::{
-    GolemSpecificWasmTrap, InterruptKind, WorkerExecutorError,
-};
+use golem_service_base::error::worker_executor::{GolemSpecificWasmTrap, WorkerExecutorError};
 use golem_service_base::model::component::Component;
 use nonempty_collections::NEVec;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::{Debug, Display, Formatter};
 use std::future::{Future, pending};
 use std::pin::Pin;
@@ -145,30 +144,35 @@ impl AgentConfig {
         }
     }
 
+    /// Strips the variables that Golem sets, so neither a create override nor an environment
+    /// that a fork copies can set them.
     pub(crate) fn remove_dynamic_vars(worker_env: &mut Vec<(String, String)>) {
         worker_env.retain(|(key, _)| {
             key != "GOLEM_AGENT_ID"
+                && key != "GOLEM_AGENT_KEY"
                 && key != "GOLEM_AGENT_TYPE"
-                && key != "GOLEM_WORKER_NAME"
-                && key != "GOLEM_COMPONENT_ID"
                 && key != "GOLEM_COMPONENT_REVISION"
         });
     }
 
+    /// `agent_key` is the canonical key of a keyed agent. Other agents have no
+    /// `GOLEM_AGENT_KEY`.
     pub(crate) fn enrich_env(
         worker_env: &mut Vec<(String, String)>,
-        component_id: ComponentId,
-        agent_name: String,
+        agent_id: &AgentId,
+        agent_key: Option<&str>,
         agent_type: &Option<AgentTypeName>,
         target_component_revision: ComponentRevision,
     ) {
-        let component_revision = target_component_revision.to_string();
-
         Self::remove_dynamic_vars(worker_env);
-        worker_env.push((String::from("GOLEM_AGENT_ID"), agent_name.clone()));
-        worker_env.push((String::from("GOLEM_WORKER_NAME"), agent_name)); // kept for backward compatibility temporarily
-        worker_env.push((String::from("GOLEM_COMPONENT_ID"), component_id.to_string()));
-        worker_env.push((String::from("GOLEM_COMPONENT_REVISION"), component_revision));
+        worker_env.push((String::from("GOLEM_AGENT_ID"), agent_id.to_string()));
+        if let Some(agent_key) = agent_key {
+            worker_env.push((String::from("GOLEM_AGENT_KEY"), agent_key.to_string()));
+        }
+        worker_env.push((
+            String::from("GOLEM_COMPONENT_REVISION"),
+            target_component_revision.to_string(),
+        ));
         if let Some(agent_type) = agent_type {
             worker_env.push((String::from("GOLEM_AGENT_TYPE"), agent_type.to_string()));
         }
@@ -209,6 +213,32 @@ pub enum ExecutionStatus {
 }
 
 impl ExecutionStatus {
+    /// Marks the agent as running an invocation. A loading agent keeps its interrupt signal, a
+    /// suspended one gets a new signal, and a running or interrupting one stays as it is.
+    pub fn start_running(&mut self) {
+        match self {
+            Self::Running { .. } | Self::Interrupting { .. } => {}
+            Self::Suspended { agent_mode, .. } => {
+                *self = Self::Running {
+                    agent_mode: *agent_mode,
+                    timestamp: Timestamp::now_utc(),
+                    interrupt_signal: Arc::new(tokio::sync::broadcast::channel(128).0),
+                };
+            }
+            Self::Loading {
+                agent_mode,
+                interrupt_signal,
+                ..
+            } => {
+                *self = Self::Running {
+                    agent_mode: *agent_mode,
+                    timestamp: Timestamp::now_utc(),
+                    interrupt_signal: interrupt_signal.clone(),
+                };
+            }
+        }
+    }
+
     pub(crate) fn loading(agent_mode: AgentMode) -> Self {
         Self::Loading {
             agent_mode,
@@ -329,6 +359,20 @@ impl ExecutionStatus {
     }
 }
 
+/// Where a failure of guest code came from, decided while the Wasmtime error chain still
+/// exists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FailureProvenance {
+    /// A Wasm instruction trap of the guest, such as a panic.
+    TargetInstruction,
+    /// The guest returned an agent error.
+    TargetReturned,
+    /// The host failed: a host error, an executor error, a resource limit or a deadline.
+    Host,
+    /// The execution was interrupted or exited.
+    Lifecycle,
+}
+
 /// Describes the various reasons a worker can run into a trap
 #[derive(Clone, Debug)]
 pub enum TrapType {
@@ -350,7 +394,33 @@ pub enum TrapType {
         /// Always `None` for guest-originated traps and for non-host failures.
         semantic_trap_retry_override:
             Option<crate::durable_host::durability::SemanticTrapRetryOverride>,
+        /// Where the failure came from.
+        provenance: FailureProvenance,
     },
+}
+
+pub(crate) fn deterministic_guest_trap(root_cause: &(dyn std::error::Error + 'static)) -> bool {
+    matches!(
+        root_cause.downcast_ref::<Trap>(),
+        Some(
+            Trap::StackOverflow
+                | Trap::UnreachableCodeReached
+                | Trap::MemoryOutOfBounds
+                | Trap::TableOutOfBounds
+                | Trap::IndirectCallToNull
+                | Trap::BadSignature
+                | Trap::IntegerOverflow
+                | Trap::IntegerDivisionByZero
+                | Trap::BadConversionToInteger
+                | Trap::HeapMisaligned
+                | Trap::NullReference
+                | Trap::AtomicWaitNonSharedMemory
+                | Trap::UncaughtException
+                | Trap::CastFailure
+                | Trap::ArrayOutOfBounds
+                | Trap::AllocationTooLarge
+        )
+    ) || root_cause.is::<wasmtime::ThrownException>()
 }
 
 impl TrapType {
@@ -364,6 +434,7 @@ impl TrapType {
                 error: AgentError::PermissionDenied(details),
                 retry_from: fallback_retry_from,
                 semantic_trap_retry_override: None,
+                provenance: FailureProvenance::Host,
             },
             error => {
                 Self::from_error::<Ctx>(&anyhow::Error::new(error), fallback_retry_from, agent_mode)
@@ -401,10 +472,12 @@ impl TrapType {
             .unwrap_or(fallback_retry_from);
         // Single constructor for every `TrapType::Error` arm below, so the call-owned/fallback
         // classification is applied uniformly and adding fields stays a one-line change.
+        let provenance = crate::worker::invocation::failure_provenance(error);
         let make_error = |error: AgentError| TrapType::Error {
             error,
             retry_from,
             semantic_trap_retry_override: semantic_trap_retry_override.clone(),
+            provenance,
         };
 
         match error.root_cause().downcast_ref::<InterruptKind>() {
@@ -416,19 +489,20 @@ impl TrapType {
                 Some(_) => TrapType::Exit,
                 None => match error.root_cause().downcast_ref::<Trap>() {
                     Some(&Trap::StackOverflow) => make_error(AgentError::StackOverflow),
-                    Some(
-                        &Trap::UnreachableCodeReached
-                        | &Trap::MemoryOutOfBounds
-                        | &Trap::TableOutOfBounds
-                        | &Trap::IndirectCallToNull
-                        | &Trap::BadSignature
-                        | &Trap::IntegerOverflow
-                        | &Trap::IntegerDivisionByZero
-                        | &Trap::BadConversionToInteger
-                        | &Trap::HeapMisaligned
-                        | &Trap::NullReference
-                        | &Trap::AtomicWaitNonSharedMemory,
-                    ) => make_error(AgentError::DeterministicTrap(format!("{error:#}"))),
+                    _ if deterministic_guest_trap(error.root_cause()) => {
+                        make_error(AgentError::DeterministicTrap(format!("{error:#}")))
+                    }
+                    _ if error.root_cause().is::<wasmtime::GcHeapOutOfMemory<()>>() => {
+                        use crate::services::linear_memory::MemoryGrowthFailure;
+                        make_error(match error.downcast_ref::<MemoryGrowthFailure>() {
+                            Some(MemoryGrowthFailure::ExceededMemoryLimit) => {
+                                AgentError::ExceededMemoryLimit
+                            }
+                            Some(MemoryGrowthFailure::OutOfMemory) | None => {
+                                AgentError::OutOfMemory
+                            }
+                        })
+                    }
                     _ => match error.root_cause().downcast_ref::<GolemSpecificWasmTrap>() {
                         Some(GolemSpecificWasmTrap::WorkerOutOfMemory) => {
                             make_error(AgentError::OutOfMemory)
@@ -559,10 +633,8 @@ impl TrapType {
                             // mapped here: it is also used as a generic transient
                             // error wrapper and must remain retriable via the
                             // default policy path (`AgentError::Unknown`).
-                            Some(WorkerExecutorError::UnexpectedOplogEntry { expected, got }) => {
-                                make_error(AgentError::InternalError(format!(
-                                    "Unexpected oplog entry during replay: expected {expected}, got {got}"
-                                )))
+                            Some(WorkerExecutorError::UnexpectedOplogEntry { divergence }) => {
+                                make_error(AgentError::InternalError(divergence.to_string()))
                             }
                             _ => {
                                 // A bare `?` on an oplog write inside an anyhow host function
@@ -577,9 +649,12 @@ impl TrapType {
                                     )
                                 }) {
                                     TrapType::Interrupt(InterruptKind::ShardLost)
-                                } else if let Some(classified) = error
-                                    .chain()
-                                    .find_map(|e| e.downcast_ref::<ClassifiedHostError>())
+                                } else if let Some(classified) =
+                                    error.downcast_ref::<ClassifiedHostError>().or_else(|| {
+                                        error
+                                            .chain()
+                                            .find_map(|e| e.downcast_ref::<ClassifiedHostError>())
+                                    })
                                 {
                                     match classified.kind {
                                         HostFailureKind::Transient => make_error(
@@ -663,6 +738,17 @@ pub enum LookupResult {
     Complete(Result<AgentInvocationOutput, WorkerExecutorError>),
 }
 
+impl LookupResult {
+    /// The component revision that recorded a successful result.
+    pub fn recorded_revision(&self) -> Option<ComponentRevision> {
+        match self {
+            Self::Complete(Ok(output)) => output.component_revision,
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct InvocationContext {
     pub trace_id: TraceId,
     pub spans: HashMap<SpanId, Arc<InvocationContextSpan>>,
@@ -887,7 +973,7 @@ impl InvocationContext {
         &self,
         span_id: &SpanId,
         inherit: bool,
-    ) -> Result<HashMap<String, Vec<AttributeValue>>, String> {
+    ) -> Result<BTreeMap<String, Vec<AttributeValue>>, String> {
         let span = self.span(span_id)?;
         Ok(span.get_attributes(inherit))
     }
@@ -995,7 +1081,6 @@ impl Debug for InvocationContext {
 mod tests {
     use super::*;
     use crate::worker::RetryDecision;
-    use golem_common::model::component::ComponentId;
     use test_r::test;
 
     #[test]
@@ -1003,9 +1088,8 @@ mod tests {
         let mut status =
             super::ExecutionStatus::loading(golem_common::model::agent::AgentMode::Durable);
         let existing = status.create_await_interrupt_signal();
-        let kind = golem_service_base::error::worker_executor::InterruptKind::Suspend(
-            golem_common::model::Timestamp::now_utc(),
-        );
+        let kind =
+            golem_common::model::InterruptKind::Suspend(golem_common::model::Timestamp::now_utc());
         let signal = match &status {
             ExecutionStatus::Loading {
                 interrupt_signal, ..
@@ -1034,7 +1118,6 @@ mod tests {
         );
     }
     use tracing::info;
-    use uuid::Uuid;
 
     #[test]
     fn wrapped_replay_jump_remains_an_interrupt() {
@@ -1072,10 +1155,7 @@ mod tests {
     #[test]
     fn a_fenced_oplog_write_escaping_a_host_call_classifies_as_shard_lost() {
         let fence = crate::services::oplog::OplogFence {
-            agent_id: golem_common::model::AgentId {
-                component_id: ComponentId::new(),
-                agent_id: "fenced-host-call".to_string(),
-            },
+            agent_id: golem_common::model::AgentId::from_parts(7, 1),
             expected_epoch: golem_common::model::ShardEpoch(7),
             actual_epoch: Some(golem_common::model::ShardEpoch(8)),
         };
@@ -1115,10 +1195,7 @@ mod tests {
 
     fn fence_for(agent_id: &str) -> crate::services::oplog::OplogFence {
         crate::services::oplog::OplogFence {
-            agent_id: golem_common::model::AgentId {
-                component_id: ComponentId::new(),
-                agent_id: agent_id.to_string(),
-            },
+            agent_id: crate::test_agent_id(agent_id),
             expected_epoch: golem_common::model::ShardEpoch(7),
             actual_epoch: Some(golem_common::model::ShardEpoch(8)),
         }
@@ -1224,10 +1301,77 @@ mod tests {
     }
 
     #[test]
+    fn uncaught_guest_exceptions_and_gc_traps_are_deterministic() {
+        let engine = wasmtime::Engine::new(
+            &golem_common::wasmtime_config::create_wasmtime_config_without_fs_cache(),
+        )
+        .unwrap();
+        for (wat, expected) in [
+            (
+                r#"(module
+                (tag $thrown (param i32))
+                (func (export "run") (throw $thrown (i32.const 7))))"#,
+                None,
+            ),
+            (
+                r#"(module (type $s (struct))
+                    (func (export "run")
+                        (drop (ref.cast (ref $s) (ref.i31 (i32.const 1))))))"#,
+                Some(Trap::CastFailure),
+            ),
+            (
+                r#"(module (type $a (array (mut i32)))
+                    (func (export "run")
+                        (drop (array.get $a (array.new_default $a (i32.const 1)) (i32.const 1)))))"#,
+                Some(Trap::ArrayOutOfBounds),
+            ),
+            (
+                r#"(module (type $a (array (mut i64)))
+                    (func (export "run")
+                        (drop (array.new_default $a (i32.const -1)))))"#,
+                Some(Trap::AllocationTooLarge),
+            ),
+        ] {
+            let module = wasmtime::Module::new(&engine, wat).unwrap();
+            let mut store = wasmtime::Store::new(&engine, ());
+            store.set_fuel(u64::MAX).unwrap();
+            store.set_epoch_deadline(u64::MAX);
+            let instance = wasmtime::Instance::new(&mut store, &module, &[]).unwrap();
+            let error = instance
+                .get_typed_func::<(), ()>(&mut store, "run")
+                .unwrap()
+                .call(&mut store, ())
+                .unwrap_err();
+            if let Some(expected) = expected {
+                assert_eq!(error.downcast_ref::<Trap>(), Some(&expected));
+            }
+            assert!(
+                crate::worker::invocation::permanent_tool_guest_trap(&error).is_some(),
+                "guest failure must be permanent at a tool boundary: {error:#}"
+            );
+
+            let trap = TrapType::from_error::<crate::workerctx::default::Context>(
+                &anyhow::Error::from(error),
+                OplogIndex::from_u64(11),
+                AgentMode::Durable,
+            );
+            assert!(matches!(&trap, TrapType::Error {
+            error: AgentError::DeterministicTrap(_),
+            retry_from,
+            ..
+        } if *retry_from == OplogIndex::from_u64(11)));
+            assert_eq!(
+            crate::durable_host::DurableWorkerCtx::<crate::workerctx::default::Context>::fixed_decision_for_trap_type(&trap),
+            Some(RetryDecision::None)
+        );
+        }
+    }
+
+    #[test]
     fn unexpected_oplog_entry_is_non_retriable_internal_error() {
         let trap = TrapType::from_error::<crate::workerctx::default::Context>(
             &anyhow::Error::from(
-                golem_service_base::error::worker_executor::WorkerExecutorError::unexpected_oplog_entry(
+                golem_service_base::error::worker_executor::WorkerExecutorError::unexpected_oplog_entry(OplogIndex::from_u64(3),
                     "OplogEntry::Start",
                     "End { .. }",
                 ),
@@ -1242,7 +1386,7 @@ mod tests {
                 ..
             } => {
                 assert!(
-                    msg.contains("Unexpected oplog entry during replay"),
+                    msg.contains("Unexpected oplog entry at 3"),
                     "unexpected message: {msg}"
                 );
                 assert!(msg.contains("OplogEntry::Start"));
@@ -1259,10 +1403,7 @@ mod tests {
 
     #[test]
     fn a_fenced_oplog_write_is_a_lost_shard_and_is_never_retried() {
-        let agent_id = AgentId {
-            component_id: golem_common::model::component::ComponentId::new(),
-            agent_id: "fenced".to_string(),
-        };
+        let agent_id = AgentId::from_parts(7, 2);
         let trap = TrapType::from_worker_executor_error::<crate::workerctx::default::Context>(
             golem_service_base::error::worker_executor::WorkerExecutorError::oplog_fenced(
                 agent_id,
@@ -1330,6 +1471,7 @@ mod tests {
             error,
             retry_from: OplogIndex::INITIAL,
             semantic_trap_retry_override: None,
+            provenance: crate::model::FailureProvenance::Host,
         };
         let retry = |trap: &TrapType| {
             crate::durable_host::DurableWorkerCtx::<crate::workerctx::default::Context>::speculative_retry(trap)
@@ -1400,6 +1542,7 @@ mod tests {
         // classification.
         let wasmtime_error = wasmtime::Error::from(
             golem_service_base::error::worker_executor::WorkerExecutorError::unexpected_oplog_entry(
+                OplogIndex::from_u64(3),
                 "OplogEntry::Start",
                 "Cancelled { .. }",
             ),
@@ -1549,16 +1692,10 @@ mod tests {
 
     #[test]
     fn test_hash() {
-        let uuid = Uuid::parse_str("96c12379-4fff-4fa2-aa09-a4d96c029ac2").unwrap();
-
-        let component_id = ComponentId(uuid);
-        let agent_id = AgentId {
-            component_id,
-            agent_id: "instanceName".to_string(),
-        };
+        let agent_id = AgentId::from_parts(7, 0x2C1_2379_4FFF_4FA2_AA09_A4D9);
         let hash = ShardId::hash_agent_id(&agent_id);
         info!("hash: {:?}", hash);
-        assert_eq!(hash, -6692039695739768661);
+        assert_eq!(hash, 6351323600677106773);
     }
 
     #[test]
@@ -1660,11 +1797,15 @@ mod tests {
 
         let attributes = ctx.get_attributes(&current_id, true).unwrap();
 
-        assert_eq!(attributes.len(), 4);
-        assert_eq!(attributes.get("x").unwrap(), &[s("11"), s("1")]);
-        assert_eq!(attributes.get("y").unwrap(), &[s("22"), s("2")]);
-        assert_eq!(attributes.get("z").unwrap(), &[s("33"), s("3")]);
-        assert_eq!(attributes.get("a").unwrap(), &[s("0")]);
+        assert_eq!(
+            attributes.into_iter().collect::<Vec<_>>(),
+            vec![
+                ("a".to_string(), vec![s("0")]),
+                ("x".to_string(), vec![s("11"), s("1")]),
+                ("y".to_string(), vec![s("22"), s("2")]),
+                ("z".to_string(), vec![s("33"), s("3")]),
+            ]
+        );
     }
 
     #[test]

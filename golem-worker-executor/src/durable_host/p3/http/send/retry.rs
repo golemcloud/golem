@@ -17,6 +17,7 @@ use super::*;
 pub(in crate::durable_host::p3::http) async fn make_p3_http_retry_task_context<Ctx, U>(
     store: &Accessor<U, DurableP3<Ctx>>,
     retry_point: OplogIndex,
+    retrying_start_index: OplogIndex,
     mut retry_properties: RetryProperties,
 ) -> TaskRetryContext<Ctx>
 where
@@ -31,6 +32,7 @@ where
         runtime_retry_policy_mutations,
         max_in_function_retry_delay,
         entity_parent_start_index,
+        invocation_id,
         worker,
     ) = store.with(|mut access| {
         let ctx = durable_worker_ctx::<Ctx, U>(access.data_mut());
@@ -40,9 +42,10 @@ where
             ctx.state.owned_agent_id.environment_id,
             NamedRetryPolicy::default_from_config(&ctx.state.config.retry),
             ctx.state.agent_config_retry_policies(),
-            ctx.state.runtime_retry_policy_mutations.clone(),
+            ctx.state.retry_policy_mutations(),
             ctx.state.config.max_in_function_retry_delay,
             ctx.entity_parent_start_index(),
+            ctx.state.get_current_idempotency_key(),
             ctx.public_state.worker(),
         )
     });
@@ -55,13 +58,19 @@ where
 
     TaskRetryContext {
         retry_point,
+        retrying_start_index: Some(retrying_start_index),
         entity_parent_start_index,
+        invocation_id,
         environment_state_service,
         environment_id,
         default_retry_policy,
         agent_config_retry_policies,
         runtime_retry_policy_mutations,
         max_in_function_retry_delay,
+        durable_wait: crate::durable_host::durability::retry_backoff_waits_durably(
+            store,
+            crate::durable_host::p3::durable_worker_ctx::<Ctx, U>,
+        ),
         current_retry_policy_state,
         retry_properties,
         worker,

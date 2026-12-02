@@ -16,7 +16,6 @@ use crate::repo::model::audit::{AuditFields, DeletableRevisionAuditFields};
 use crate::repo::model::card::CardRepoError;
 use crate::repo::model::hash::SqlBlake3Hash;
 use anyhow::anyhow;
-use chrono::{DateTime, Utc};
 use golem_common::error_forwarding;
 use golem_common::model::account::AccountSummary;
 use golem_common::model::account::{AccountEmail, AccountId};
@@ -31,6 +30,7 @@ use golem_common::model::environment::{
     EnvironmentName, EnvironmentRevision, EnvironmentSummary, EnvironmentWithDetails,
 };
 use golem_service_base::repo::{RepoError, SqlDateTime};
+use jiff::Timestamp;
 use sqlx::FromRow;
 use uuid::Uuid;
 
@@ -127,10 +127,11 @@ pub struct EnvironmentDefaultCardRef {
     pub card_id: CardId,
     pub environment_id: EnvironmentId,
     pub account_email: AccountEmail,
+    pub account_id: AccountId,
     pub application_name: ApplicationName,
     pub environment_name: EnvironmentName,
-    pub created_at: DateTime<Utc>,
-    pub expires_at: Option<DateTime<Utc>>,
+    pub created_at: Timestamp,
+    pub expires_at: Option<Timestamp>,
     pub system_card: bool,
 }
 
@@ -139,6 +140,7 @@ pub struct EnvironmentDefaultCardRefRow {
     pub card_id: Option<Uuid>,
     pub environment_id: Uuid,
     pub account_email: String,
+    pub account_id: Uuid,
     pub application_name: String,
     pub environment_name: String,
     pub card_created_at: Option<SqlDateTime>,
@@ -173,6 +175,7 @@ impl TryFrom<EnvironmentDefaultCardRefRow> for EnvironmentDefaultCardRef {
             card_id: CardId(card_id),
             environment_id: EnvironmentId(value.environment_id),
             account_email: AccountEmail::new(value.account_email),
+            account_id: AccountId(value.account_id),
             application_name: ApplicationName(value.application_name),
             environment_name: EnvironmentName(value.environment_name),
             created_at: created_at.into(),

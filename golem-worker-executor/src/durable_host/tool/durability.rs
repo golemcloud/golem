@@ -8,6 +8,9 @@ use super::attachment::{
     AttachmentController, AttachmentObserver, AttachmentWriteAcceptance, AttachmentWriteBody,
     AttachmentWriter, PreparedAttachmentTerminal, StagedAttachmentWrite,
 };
+use crate::durable_host::attribution::with_import_access;
+use crate::durable_host::call_coordinator::process_pending_replay_events_initiation;
+use crate::durable_host::concurrent::initiation::{InitiationAccess, InlineInitiationAccess};
 use crate::durable_host::concurrent::{
     AccessClaimOptions, AccessorContext, Cancellable, CompletionDelivery,
     DeferredCallReplayOutcome, DurableAccess, DurableCallSession, DurableContext, OrderedAppend,
@@ -23,6 +26,7 @@ use crate::preview2::golem::tool::host::{
 use crate::services::oplog::OplogOps;
 use crate::services::{HasActiveAgents, HasWorker};
 use crate::workerctx::{ReplayAdmissionStage, WorkerCtx};
+use golem_common::model::InterruptKind;
 use golem_common::model::Timestamp;
 use golem_common::model::oplog::attachment as model;
 use golem_common::model::oplog::payload::tool_attachment::{
@@ -32,7 +36,7 @@ use golem_common::model::oplog::{
     DurableFunctionType, HostRequestToolAttachmentWrite, HostResponseToolAttachmentWrite,
     OplogEntry,
 };
-use golem_service_base::error::worker_executor::{InterruptKind, WorkerExecutorError};
+use golem_service_base::error::worker_executor::WorkerExecutorError;
 use std::future::Future;
 use std::pin::Pin;
 use wasmtime::component::{Accessor, HasData, HasSelf};
@@ -309,6 +313,7 @@ impl HistoricalAttachmentRestore {
             let call = call?;
             if call.start_index() != self.descriptor.start || call.is_live() {
                 return Err(WorkerExecutorError::unexpected_oplog_entry(
+                    call.start_index(),
                     "the indexed historical attachment Start",
                     format!("claimed attachment Start {}", call.start_index()),
                 ));
@@ -397,7 +402,9 @@ where
             bytes,
             descriptor,
         )?;
-        accessor.spawn(async move |accessor| job.run(accessor).await)?;
+        let captured =
+            with_import_access(accessor, |mut access| access.get().attribution.capture());
+        accessor.spawn(async move |accessor| captured.run(job.run(accessor)).await)?;
         let delivery = restored.await??;
         if delivery.is_replay_discarded() {
             std::future::pending::<()>().await;
@@ -416,6 +423,7 @@ where
     let (result, delivery) = write_started(
         &mut AccessorContext::new(accessor, accessor.getter()),
         call,
+        true,
         writer,
         controller,
         request,
@@ -475,6 +483,7 @@ pub(crate) async fn write_native<Ctx: WorkerCtx>(
     let (result, mut delivery) = write_started(
         ctx,
         call,
+        false,
         writer.clone(),
         writer.controller(),
         request,
@@ -553,6 +562,7 @@ where
     let (result, mut delivery) = terminal_started(
         ctx,
         call,
+        false,
         writer.clone(),
         writer.controller(),
         request.into(),
@@ -577,6 +587,7 @@ where
 async fn write_started<Pair, Ctx: WorkerCtx>(
     context: &mut impl DurableContext<Ctx>,
     mut call: DurableCallSession<Pair, Cancellable>,
+    guest_import: bool,
     writer: AttachmentWriter,
     controller: AttachmentController,
     request: ToolAttachmentWriteRequest,
@@ -611,7 +622,12 @@ where
                 "regenerated tool output differs from its recorded write at {start}"
             )));
         }
-        match call.replay_deferred(context).await? {
+        let replay = if guest_import {
+            call.replay_guest_deferred(context).await?
+        } else {
+            call.replay_deferred(context).await?
+        };
+        match replay {
             DeferredCallReplayOutcome::Replayed(response, delivery) => {
                 anyhow::ensure!(
                     response.outcome.validate(&request),
@@ -931,6 +947,7 @@ where
     let (result, delivery) = terminal_started(
         &mut AccessorContext::new(accessor, accessor.getter()),
         call,
+        true,
         writer,
         controller,
         expected,
@@ -944,6 +961,7 @@ where
 async fn terminal_started<Pair, Ctx: WorkerCtx>(
     context: &mut impl DurableContext<Ctx>,
     mut call: DurableCallSession<Pair, Cancellable>,
+    guest_import: bool,
     writer: AttachmentWriter,
     controller: AttachmentController,
     expected: golem_common::model::oplog::HostRequest,
@@ -980,7 +998,12 @@ where
                 "tool output terminal request differs at {start}"
             )));
         }
-        match call.replay_deferred(context).await? {
+        let replay = if guest_import {
+            call.replay_guest_deferred(context).await?
+        } else {
+            call.replay_deferred(context).await?
+        };
+        match replay {
             DeferredCallReplayOutcome::Replayed(response, delivery) => {
                 if let ToolAttachmentTerminalOutcome::Selected(selected) = &response.outcome {
                     anyhow::ensure!(
@@ -1137,14 +1160,26 @@ impl ProducerDisposal {
         &mut self,
         access: &mut impl DurableContext<Ctx>,
     ) -> Result<(), WorkerExecutorError> {
-        if self.pending.is_none() && access.with_ctx(|ctx| ctx.producer_disposal_tasks.is_none()) {
+        self.finish_initiation(&mut InlineInitiationAccess::new(access))
+            .await
+    }
+
+    pub(crate) async fn finish_initiation<Ctx: WorkerCtx>(
+        &mut self,
+        access: &mut impl InitiationAccess<Ctx>,
+    ) -> Result<(), WorkerExecutorError> {
+        if self.pending.is_none()
+            && access
+                .window(|ctx| ctx.producer_disposal_tasks.is_none())
+                .await?
+        {
             return Ok(());
         }
         if let Some(error) = &self.admission_error {
             return Err(error.clone());
         }
         if self.primary_transition {
-            access.process_replay_events().await?;
+            process_pending_replay_events_initiation(access).await?;
             self.primary_transition = false;
         }
         if self.pending.is_none() && self.controller.producer_disposal_owned_elsewhere() {
@@ -1411,8 +1446,7 @@ pub(super) fn install_cancellation_effect<Ctx: WorkerCtx>(
     let context = PublicationFailureContext::new(ctx);
     let oplog = ctx.state.oplog.clone();
     let replay = ctx.state.replay_state.clone();
-    let mode = ctx.entity_invocation_scope().map(|scope| scope.mode());
-    let local_live = ctx.state.local_live_tail();
+    let store_replay_state = ctx.state.store_replay_state.clone();
     let suppressed = ctx.state.durability_is_suppressed();
     let parent = ctx.entity_parent_start_index();
     let tracker = ctx.tail_work_tracker();
@@ -1430,11 +1464,7 @@ pub(super) fn install_cancellation_effect<Ctx: WorkerCtx>(
             let _ = controller.cancel();
             return;
         }
-        if !crate::durable_host::store_is_live(
-            mode,
-            local_live.load(std::sync::atomic::Ordering::Acquire),
-            replay.is_live_published(),
-        ) {
+        if !store_replay_state.is_live(replay.is_live_published()) {
             return;
         }
         let activity = tracker.activity();
@@ -1620,7 +1650,7 @@ impl<Ctx: WorkerCtx> PublicationFailureContext<Ctx> {
                             active.fence_entity_bodies(winner).await;
                         } else {
                             cleanup_operations.close_failed_attachments();
-                            cleanup_operations.drain_owner_failure_lanes().await;
+                            cleanup_operations.remove_owner_failure_operations();
                         }
                         if let Some(operation) = operation {
                             operation.settle().await?;

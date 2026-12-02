@@ -38,8 +38,17 @@ pub trait DurableStreamAgent {
     #[endpoint(put = "/bytes/{count}?delay_ms={delay_ms}")]
     fn bytes(&self, count: u32, delay_ms: u64) -> AgentStream<u8>;
 
+    #[endpoint(put = "/trapped-output")]
+    fn trapped_output(&self, input: AgentStream<String>) -> AgentStream<String>;
+
     #[endpoint(put = "/delayed-output/{handle_delay_ms}?delay_ms={delay_ms}")]
     async fn delayed_output(&self, handle_delay_ms: u64, delay_ms: u64) -> AgentStream<String>;
+
+    #[endpoint(put = "/create-output-gate")]
+    fn create_output_gate(&mut self) -> u64;
+
+    #[endpoint(put = "/gated-output")]
+    async fn gated_output(&self) -> AgentStream<String>;
 
     #[endpoint(put = "/echo")]
     fn echo(&self, input: AgentStream<String>) -> EchoOutput;
@@ -63,9 +72,6 @@ pub trait DurableStreamAgent {
                 name = "events",
                 content_type = "application/vnd.golem.events"
             ),
-            allow_external_writes = true,
-            allow_stream_delete = false,
-            allow_invocation_delete = false,
             max_concurrent_readers_per_stream = 1,
         )
     )]
@@ -76,9 +82,6 @@ pub trait DurableStreamAgent {
         durable_streams(
             input("input", name = "messages"),
             output("$result", name = "responses"),
-            allow_external_writes = true,
-            allow_stream_delete = false,
-            allow_invocation_delete = false,
             max_concurrent_readers_per_stream = 1,
             max_append_requests_per_second_per_stream = 1,
         )
@@ -93,16 +96,6 @@ pub trait DurableStreamAgent {
         )
     )]
     fn custom_echo(&self, input: AgentStream<String>) -> AgentStream<String>;
-
-    #[endpoint(
-        put = "/locked-echo",
-        durable_streams(
-            input("input", name = "locked-messages"),
-            output("$result", name = "locked-responses"),
-            allow_external_writes = false,
-        )
-    )]
-    fn locked_echo(&self, input: AgentStream<String>) -> AgentStream<String>;
 
     #[endpoint(put = "/echo-records")]
     fn echo_records(&self, input: AgentStream<FramedRecord>) -> AgentStream<FramedRecord>;
@@ -119,8 +112,8 @@ pub trait DurableStreamAgent {
     #[endpoint(put = "/mark/{value}")]
     fn mark(&self, value: u64) -> u64;
 
-    #[endpoint(put = "/component-id")]
-    fn component_id(&self) -> String;
+    #[endpoint(put = "/agent-id")]
+    fn own_agent_id(&self) -> String;
 
     #[endpoint(put = "/shadow/{output}")]
     fn shadow(&self, output: String) -> EchoOutput;
@@ -141,16 +134,18 @@ pub trait DurableStreamAgent {
     fn isolated_b(&self, count: u32) -> AgentStream<String>;
 }
 
-struct DurableStreamAgentImpl;
+struct DurableStreamAgentImpl {
+    output_gate: Option<golem_rust::PromiseId>,
+}
 
 #[agent_implementation]
 impl DurableStreamAgent for DurableStreamAgentImpl {
     fn new(_id: String) -> Self {
-        Self
+        Self { output_gate: None }
     }
 
     fn instance(&self) -> String {
-        golem_rust::agentic::get_agent_id().agent_id
+        golem_rust::agentic::get_agent_id().uuid.to_string()
     }
 
     fn json(&self, count: u32, delay_ms: u64) -> AgentStream<String> {
@@ -159,6 +154,16 @@ impl DurableStreamAgent for DurableStreamAgentImpl {
 
     fn bytes(&self, count: u32, delay_ms: u64) -> AgentStream<u8> {
         stream_with_delay((0..count).map(|i| (i % 251) as u8), delay_ms)
+    }
+
+    fn trapped_output(&self, mut input: AgentStream<String>) -> AgentStream<String> {
+        let (mut writer, stream) = AgentStream::new();
+        spawn_local(async move {
+            writer.write_one("before-trap".to_string()).await.unwrap();
+            assert_eq!(input.next().await, Some(Ok("trap".to_string())));
+            panic!("durable stream producer trap");
+        });
+        stream
     }
 
     async fn delayed_output(&self, handle_delay_ms: u64, delay_ms: u64) -> AgentStream<String> {
@@ -176,8 +181,22 @@ impl DurableStreamAgent for DurableStreamAgentImpl {
                 remaining -= step;
             }
             let _ = writer.write_one("delayed-value".to_string()).await;
+            let _ = writer.close().await;
         });
         stream
+    }
+
+    fn create_output_gate(&mut self) -> u64 {
+        let gate = golem_rust::create_promise();
+        let index = gate.oplog_idx;
+        self.output_gate = Some(gate);
+        index
+    }
+
+    async fn gated_output(&self) -> AgentStream<String> {
+        golem_rust::await_promise(self.output_gate.as_ref().expect("output gate created")).await;
+        MARKERS.fetch_add(1, Ordering::Relaxed);
+        stream_with_delay(["released".to_string()], 0)
     }
 
     fn echo(&self, mut input: AgentStream<String>) -> EchoOutput {
@@ -185,7 +204,7 @@ impl DurableStreamAgent for DurableStreamAgentImpl {
         spawn_local(async move {
             loop {
                 match input.next().await {
-                    Ok(Some(value)) => {
+                    Some(Ok(value)) => {
                         INPUT_ITEMS.fetch_add(1, Ordering::Relaxed);
                         if writer.write_one(value).await.is_err() {
                             OUTPUT_ERRORS.fetch_add(1, Ordering::Relaxed);
@@ -193,13 +212,14 @@ impl DurableStreamAgent for DurableStreamAgentImpl {
                         }
                         OUTPUT_WRITES.fetch_add(1, Ordering::Relaxed);
                     }
-                    Ok(None) => {
+                    None => {
                         INPUT_EOF.fetch_add(1, Ordering::Relaxed);
+                        let _ = writer.close().await;
                         break;
                     }
-                    Err(_) => {
+                    Some(Err(error)) => {
                         INPUT_ERRORS.fetch_add(1, Ordering::Relaxed);
-                        break;
+                        panic!("input stream failed: {error}");
                     }
                 }
             }
@@ -210,8 +230,8 @@ impl DurableStreamAgent for DurableStreamAgentImpl {
 
     async fn sink(&self, mut input: AgentStream<String>) -> String {
         let mut values = Vec::new();
-        while let Some(value) = input.next().await.expect("sink input failed") {
-            values.push(value);
+        while let Some(value) = input.next().await {
+            values.push(value.expect("sink input failed"));
         }
         values.join("|")
     }
@@ -225,10 +245,6 @@ impl DurableStreamAgent for DurableStreamAgentImpl {
     }
 
     fn custom_echo(&self, input: AgentStream<String>) -> AgentStream<String> {
-        copy_stream(input, |value| value)
-    }
-
-    fn locked_echo(&self, input: AgentStream<String>) -> AgentStream<String> {
         copy_stream(input, |value| value)
     }
 
@@ -256,6 +272,7 @@ impl DurableStreamAgent for DurableStreamAgentImpl {
                 }
                 OUTPUT_WRITES.fetch_add(1, Ordering::Relaxed);
             }
+            let _ = writer.close().await;
             CONTINUATIONS.fetch_add(1, Ordering::Relaxed);
         });
         output
@@ -277,8 +294,8 @@ impl DurableStreamAgent for DurableStreamAgentImpl {
         MARKERS.fetch_add(value, Ordering::Relaxed) + value
     }
 
-    fn component_id(&self) -> String {
-        std::env::var("GOLEM_COMPONENT_ID").unwrap()
+    fn own_agent_id(&self) -> String {
+        std::env::var("GOLEM_AGENT_ID").unwrap()
     }
 
     fn shadow(&self, output: String) -> EchoOutput {
@@ -327,6 +344,7 @@ fn stream_with_delay<T: IntoWire + FromWire + 'static>(
                 break;
             }
         }
+        let _ = writer.close().await;
     });
     stream
 }
@@ -341,11 +359,16 @@ where
 {
     let (mut writer, output) = AgentStream::new();
     spawn_local(async move {
-        while let Ok(Some(value)) = input.next().await {
+        while let Some(value) = input.next().await {
+            let value = match value {
+                Ok(value) => value,
+                Err(error) => panic!("input stream failed: {error}"),
+            };
             if writer.write_one(map(value)).await.is_err() {
-                break;
+                return;
             }
         }
+        let _ = writer.close().await;
     });
     output
 }
@@ -394,11 +417,14 @@ impl EphemeralStreamAgent for EphemeralStreamAgentImpl {
     }
 
     fn instance(&self) -> String {
-        golem_rust::agentic::get_agent_id().agent_id
+        golem_rust::agentic::get_agent_id().uuid.to_string()
     }
 
     fn identity(&self, label: String) -> AgentStream<String> {
-        stream_with_delay([label, golem_rust::agentic::get_agent_id().agent_id], 0)
+        stream_with_delay(
+            [label, golem_rust::agentic::get_agent_id().uuid.to_string()],
+            0,
+        )
     }
 }
 
@@ -422,10 +448,13 @@ impl PhantomStreamAgent for PhantomStreamAgentImpl {
     }
 
     fn instance(&self) -> String {
-        golem_rust::agentic::get_agent_id().agent_id
+        golem_rust::agentic::get_agent_id().uuid.to_string()
     }
 
     fn identity(&self, label: String) -> AgentStream<String> {
-        stream_with_delay([label, golem_rust::agentic::get_agent_id().agent_id], 0)
+        stream_with_delay(
+            [label, golem_rust::agentic::get_agent_id().uuid.to_string()],
+            0,
+        )
     }
 }

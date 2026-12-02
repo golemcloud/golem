@@ -62,17 +62,22 @@ import { WitTypes } from "@golemcloud/effect-golem";
 
 const PromiseIdSchema = Schema.Struct({
   agentId: Schema.Struct({
-    componentId: Schema.Struct({
-      uuid: Schema.Struct({
-        highBits: WitTypes.Uint64,
-        lowBits: WitTypes.Uint64,
-      }),
+    uuid: Schema.Struct({
+      highBits: WitTypes.Uint64,
+      lowBits: WitTypes.Uint64,
     }),
-    agentId: Schema.String,
+  }),
+  fingerprint: Schema.Struct({
+    highBits: WitTypes.Uint64,
+    lowBits: WitTypes.Uint64,
   }),
   oplogIdx: WitTypes.Uint64,
 });
 ```
+
+The `fingerprint` UUID identifies the agent incarnation that created the promise: a deleted and
+re-created agent keeps its agent ID but gets a new fingerprint, so the promise IDs of the deleted
+incarnation do not complete the promises of the new one.
 
 Use `WitTypes.Uint64`, not `Schema.BigInt`: the UUID halves and oplog index are WIT `u64` values.
 Pass only this plain data over RPC. Do not pass an Effect, fiber, host pollable, or JavaScript
@@ -97,13 +102,14 @@ import {
 
 const PromiseIdSchema = Schema.Struct({
   agentId: Schema.Struct({
-    componentId: Schema.Struct({
-      uuid: Schema.Struct({
-        highBits: WitTypes.Uint64,
-        lowBits: WitTypes.Uint64,
-      }),
+    uuid: Schema.Struct({
+      highBits: WitTypes.Uint64,
+      lowBits: WitTypes.Uint64,
     }),
-    agentId: Schema.String,
+  }),
+  fingerprint: Schema.Struct({
+    highBits: WitTypes.Uint64,
+    lowBits: WitTypes.Uint64,
   }),
   oplogIdx: WitTypes.Uint64,
 });
@@ -181,7 +187,7 @@ export const ApprovalAgent = defineAgent({
       request: () =>
         Effect.gen(function* () {
           const promiseId = yield* Agents.Promises.create;
-          const decider = yield* DeciderAgent.client.get({ name });
+          const decider = yield* DeciderAgent.client.upsert({ name });
 
           // Await this short handoff so the decider has stored the ID before we suspend.
           yield* decider.receive({ promiseId });
@@ -234,7 +240,7 @@ If acknowledgement is unnecessary, fire-and-forget handoff is also available:
 yield * decider.receive.trigger({ promiseId });
 ```
 
-Both `client.get(...)` and the remote call are lazy Effects and must be yielded. Avoid synchronous
+Both `client.upsert(...)` and the remote call are lazy Effects and must be yielded. Avoid synchronous
 RPC cycles: the completing agent must not call back and await a method on the already-suspended
 creator.
 

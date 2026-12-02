@@ -17,6 +17,8 @@ import "golem/customapi/core.proto";
 import "golem/mcp/core.proto";
 import "golem/registry/agent.proto";
 import "golem/registry/environment_state.proto";
+import "golem/registry/agent_secret.proto";
+import "google/protobuf/empty.proto";
 import "golem/common/quota.proto";
 import "golem/registry/resource_usage_update.proto";
 import "golem/registry/v1/registry_service_error.proto";
@@ -25,6 +27,12 @@ import "golem/worker/worker_id.proto";
 service RegistryService {
   // auth api
   rpc AuthenticateToken (AuthenticateTokenRequest) returns (AuthenticateTokenResponse);
+  rpc AuthorizeEnvironment (AuthorizeEnvironmentRequest) returns (AuthorizeEnvironmentResponse);
+  // Stores the audit record of one authorization decision in the registry's staging table.
+  rpc RecordAudit (RecordAuditRequest) returns (RecordAuditResponse);
+
+  // installation api
+  rpc GetGolemIssuer (GetGolemIssuerRequest) returns (GetGolemIssuerResponse);
 
   // limits api
   rpc GetResourceLimits (GetResourceLimitsRequest) returns (GetResourceLimitsResponse);
@@ -48,11 +56,21 @@ service RegistryService {
   rpc ResolveMcpImport (ResolveMcpImportRequest) returns (ResolveMcpImportResponse);
   rpc ResolveAgentTypeByNames(ResolveAgentTypeByNamesRequest)
       returns (ResolveAgentTypeByNamesResponse);
+  // Resolves the type ID in an agent ID's tag. It also resolves types that are no longer deployed.
+  rpc ResolveTypeId (ResolveTypeIdRequest) returns (ResolveTypeIdResponse);
+  // Resolves retained names, including declarations on previous implementing components.
+  rpc ResolveAgentTypeName (ResolveAgentTypeNameRequest) returns (ResolveAgentTypeNameResponse);
+  // Resolves a retained tool name, including tools that are no longer deployed.
+  rpc ResolveToolTypeId (ResolveToolTypeIdRequest) returns (ResolveToolTypeIdResponse);
+  // Resolves an agent type of the environment's current deployment by name.
+  rpc GetDeployedAgentType (GetDeployedAgentTypeRequest) returns (GetDeployedAgentTypeResponse);
 
   // current deployment agents/routes
   rpc GetActiveRoutesForDomain (GetActiveRoutesForDomainRequest) returns (GetActiveRoutesForDomainResponse);
   rpc GetActiveMcpForDomain (GetActiveMcpForDomainRequest) returns (GetActiveMcpForDomainResponse);
   rpc GetCurrentEnvironmentState (GetCurrentEnvironmentStateRequest) returns (GetCurrentEnvironmentStateResponse);
+  // Internal metadata for subsequent resource authorization, without an environment View grant.
+  rpc GetEnvironmentOwner (GetEnvironmentOwnerRequest) returns (GetEnvironmentOwnerResponse);
   rpc GetAgentSecretRevision (GetAgentSecretRevisionRequest) returns (GetAgentSecretRevisionResponse);
 
   // quotas api
@@ -70,6 +88,18 @@ service RegistryService {
       returns (stream RegistryInvalidationEvent);
 }
 
+message AuthorizeEnvironmentRequest {
+  golem.common.EnvironmentId environment_id = 1;
+  golem.auth.AuthCtx auth_ctx = 2;
+}
+
+message AuthorizeEnvironmentResponse {
+  oneof result {
+    golem.common.Empty success = 1;
+    RegistryServiceError error = 2;
+  }
+}
+
 message AuthenticateTokenRequest {
   string secret = 1;
 }
@@ -83,6 +113,33 @@ message AuthenticateTokenResponse {
 
 message AuthenticateTokenSuccessResponse {
     golem.auth.AuthCtx auth_ctx = 1;
+}
+
+message RecordAuditRequest {
+  // The record in its JSON form; a record whose event is already stored is kept as it is.
+  string record = 1;
+}
+
+message RecordAuditResponse {
+  oneof result {
+    golem.common.Empty success = 1;
+    RegistryServiceError error = 2;
+  }
+}
+
+message GetGolemIssuerRequest {
+}
+
+message GetGolemIssuerResponse {
+  oneof result {
+    GetGolemIssuerSuccessResponse success = 1;
+    RegistryServiceError error = 2;
+  }
+}
+
+message GetGolemIssuerSuccessResponse {
+  // The Golem issuer of the installation: an https URL, or urn:golem:issuer:<uuid>.
+  string golem_issuer = 1;
 }
 
 message GetResourceLimitsRequest {
@@ -419,6 +476,88 @@ message ResolveAgentTypeByNamesSuccessResponse {
   optional uint64 current_deployment_revision = 4;
 }
 
+message ResolveAgentTypeNameRequest {
+  golem.common.EnvironmentId environment_id = 1;
+  string agent_type_name = 2;
+}
+
+message ResolveAgentTypeNameResponse {
+  oneof result {
+    ResolveAgentTypeNameSuccessResponse success = 1;
+    RegistryServiceError error = 2;
+  }
+}
+
+message ResolveAgentTypeNameSuccessResponse {
+  // Latest declaration for each historical implementing component, newest deployment first.
+  repeated RegisteredAgentType agent_types = 1;
+}
+
+message ResolveTypeIdRequest {
+  golem.common.EnvironmentId environment_id = 1;
+  uint32 type_id = 2;
+}
+
+message ResolveToolTypeIdRequest {
+  golem.common.EnvironmentId environment_id = 1;
+  string tool_name = 2;
+}
+
+message ResolveToolTypeIdResponse {
+  oneof result {
+    ResolveToolTypeIdSuccessResponse success = 1;
+    RegistryServiceError error = 2;
+  }
+}
+
+message ResolveToolTypeIdSuccessResponse {
+  // Absent only when the environment never assigned this tool name an ID.
+  optional uint32 type_id = 1;
+}
+
+message ResolveTypeIdResponse {
+  oneof result {
+    ResolveTypeIdSuccessResponse success = 1;
+    RegistryServiceError error = 2;
+  }
+}
+
+message ResolveTypeIdSuccessResponse {
+  // Absent when the environment never assigned the type ID.
+  optional ResolvedTypeId resolved = 1;
+}
+
+enum TypeIdKind {
+  TYPE_ID_KIND_UNSPECIFIED = 0;
+  TYPE_ID_KIND_AGENT_TYPE = 1;
+  TYPE_ID_KIND_TOOL = 2;
+}
+
+message ResolvedTypeId {
+  TypeIdKind kind = 1;
+  string name = 2;
+  // The component that implements the agent type in the current deployment. Absent when
+  // the type is not deployed, and always absent for a tool.
+  optional golem.registry.RegisteredAgentTypeImplementer implemented_by = 3;
+}
+
+message GetDeployedAgentTypeRequest {
+  golem.common.EnvironmentId environment_id = 1;
+  string agent_type_name = 2;
+}
+
+message GetDeployedAgentTypeResponse {
+  oneof result {
+    GetDeployedAgentTypeSuccessResponse success = 1;
+    RegistryServiceError error = 2;
+  }
+}
+
+message GetDeployedAgentTypeSuccessResponse {
+  // Absent when the current deployment has no agent type of that name.
+  optional golem.registry.RegisteredAgentType agent_type = 1;
+}
+
 message GetActiveRoutesForDomainRequest {
   string domain = 1;
 }
@@ -464,11 +603,33 @@ message GetCurrentEnvironmentStateSuccessResponse {
   EnvironmentState environment_state = 1;
 }
 
+message GetEnvironmentOwnerRequest {
+  golem.common.EnvironmentId environment_id = 1;
+}
+
+message GetEnvironmentOwnerResponse {
+  oneof result {
+    GetEnvironmentOwnerSuccessResponse success = 1;
+    RegistryServiceError error = 2;
+  }
+}
+
+message GetEnvironmentOwnerSuccessResponse {
+  string account = 1;
+  string application = 2;
+  string environment = 3;
+}
+
 message GetAgentSecretRevisionRequest {
   golem.common.EnvironmentId environment_id = 1;
   repeated string path = 2;
-  uint64 revision = 3;
+  oneof revision {
+    uint64 fixed = 3;
+    google.protobuf.Empty current = 6;
+  }
   golem.common.UUID agent_secret_id = 4;
+  AgentSecretOwner owner = 5;
+  AgentSecretReadMode mode = 7;
 }
 
 message GetAgentSecretRevisionResponse {
@@ -479,7 +640,7 @@ message GetAgentSecretRevisionResponse {
 }
 
 message GetAgentSecretRevisionSuccessResponse {
-  EnvironmentState environment_state = 1;
+  optional AgentSecret agent_secret = 1;
 }
 
 message GetResourceDefinitionByIdRequest {

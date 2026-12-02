@@ -14,6 +14,7 @@
 
 use super::*;
 use crate::durable_host::tail_work::TailActivity;
+use crate::worker::suspension::GuestBlockWaiter;
 
 #[derive(Debug)]
 pub struct MarkerReceipt(tokio::sync::oneshot::Receiver<Result<(), WorkerExecutorError>>);
@@ -216,7 +217,7 @@ impl TeardownProbe {
         (self.runtime_teardown)()
     }
 
-    pub(super) fn is_tearing_down(&self) -> bool {
+    pub fn is_tearing_down(&self) -> bool {
         self.is_executor_shutting_down() || self.is_runtime_tearing_down()
     }
 }
@@ -567,6 +568,17 @@ impl CompletionDelivery {
         &mut self,
         activity: Option<&TailActivity>,
     ) -> Result<(), WorkerExecutorError> {
+        self.prepare_delivery_for(activity, GuestBlockWaiter::Input)
+            .await
+    }
+
+    /// [`Self::prepare_delivery`] whose guest block `waiter` waits for: the delivery of an
+    /// import's own result may use a block that the import holds.
+    async fn prepare_delivery_for(
+        &mut self,
+        activity: Option<&TailActivity>,
+        waiter: GuestBlockWaiter,
+    ) -> Result<(), WorkerExecutorError> {
         let runtime = match &self.state {
             CompletionDeliveryState::Live(live)
             | CompletionDeliveryState::ReplayDelivered(ReplayDelivery::AtReplayTail(live)) => {
@@ -580,9 +592,9 @@ impl CompletionDelivery {
         self.prepare_host_delivery(activity).await?;
         if let Some(runtime) = runtime {
             if let Some(activity) = activity {
-                activity.park(runtime.await_guest_blocked()).await;
+                activity.park(runtime.await_guest_blocked(waiter)).await;
             } else {
-                runtime.await_guest_blocked().await;
+                runtime.await_guest_blocked(waiter).await;
             }
         }
         Ok(())
@@ -669,6 +681,21 @@ impl CompletionDelivery {
         self.settle();
     }
 
+    /// Runs post-`End` setup before handing the token to the guest-delivery boundary.
+    /// Returned errors suppress delivery; cancelling the setup still drops the armed token.
+    pub(crate) async fn continue_with<T, E>(
+        self,
+        continuation: impl Future<Output = Result<T, E>>,
+    ) -> Result<(T, Self), E> {
+        match continuation.await {
+            Ok(value) => Ok((value, self)),
+            Err(error) => {
+                self.suppress();
+                Err(error)
+            }
+        }
+    }
+
     /// A future transferred back into a host operation no longer has a guest terminal.
     /// Its recipient owns any later guest observation. A marker-bearing replay cannot change
     /// its destination; a markerless host result must not wait for that recipient's history.
@@ -732,14 +759,22 @@ impl CompletionDelivery {
         T: 'static,
         D: HasData + ?Sized,
     {
-        self.deliver_at_accessor_terminal_with_not_delivered(store, || {})
+        self.deliver_at_accessor_terminal_with_delivered(store, Box::new(|_| {}))
             .await
     }
 
-    pub(crate) async fn deliver_at_accessor_terminal_with_not_delivered<T, D>(
+    /// [`Self::deliver_at_accessor_terminal`] that runs `on_delivered` when the token settles as
+    /// delivered: when the guest receives the terminal, live or at its recorded
+    /// `CompletionDelivered` marker on replay, or at once for a token that needs no observer (an
+    /// unpersisted live call, or a replayed partial result of a cancelled call). The observer
+    /// runs it inside Wasmtime's event loop, so it must not access the store, block or panic. A
+    /// completion that the guest discards, a replayed completion that waits for the replay tail
+    /// without a guest-visible subtask, a token that no observer watches, and a dropped observer
+    /// never run it.
+    pub(crate) async fn deliver_at_accessor_terminal_with_delivered<T, D>(
         mut self,
         store: &Accessor<T, D>,
-        on_not_delivered: impl FnOnce() + Send + 'static,
+        on_delivered: OnDelivered,
     ) -> Result<(), WorkerExecutorError>
     where
         T: 'static,
@@ -759,7 +794,11 @@ impl CompletionDelivery {
             return Ok(());
         }
         if store.has_guest_visible_subtask() {
-            self.prepare_delivery(None).await?;
+            self.prepare_delivery_for(
+                None,
+                GuestBlockWaiter::of_activity(store.runtime_activity()),
+            )
+            .await?;
         } else {
             self.prepare_host_delivery(None).await?;
         }
@@ -768,12 +807,14 @@ impl CompletionDelivery {
             CompletionDeliveryState::ReplayDelivered(ReplayDelivery::Armed(_))
         );
         if !self.is_live_armed() && !replay_barrier {
+            let recorded = matches!(self.state, CompletionDeliveryState::Unarmed);
             self.delivered();
+            on_delivered(Delivery { recorded });
             return Ok(());
         }
         let guard = AccessorDeliveryGuard {
             delivery: Some(self),
-            on_not_delivered: Some(Box::new(on_not_delivered)),
+            on_delivered: Some(on_delivered),
         };
         if let Err(error) =
             store.register_terminal_observer(move |consumption| guard.consume(consumption))
@@ -888,10 +929,7 @@ impl CompletionDelivery {
         let replay_state = ReplayState::new_for_owner(
             golem_common::model::OwnedAgentId {
                 environment_id: golem_common::model::environment::EnvironmentId::new(),
-                agent_id: golem_common::model::AgentId {
-                    component_id: golem_common::model::component::ComponentId::new(),
-                    agent_id: "completion-delivery-test".to_string(),
-                },
+                agent_id: golem_common::model::AgentId::from_parts(7, 1),
             },
             oplog.clone(),
             golem_common::model::regions::DeletedRegions::default(),
@@ -899,6 +937,7 @@ impl CompletionDelivery {
             crate::durable_host::tool::operation::OwnerToolOperations::new(),
             oplog.current_oplog_index().await,
             None,
+            crate::durable_host::replay_state::ReplayOverlap::SERIAL,
         )
         .await?;
         let recorder = CompletionMarkerRecorder::new(oplog, replay_state);
@@ -1006,13 +1045,26 @@ impl Drop for CompletionDelivery {
 /// [`CompletionDelivery::deliver_at_accessor_terminal`]). The observer runs inside Wasmtime's
 /// event loop and must not access the store: every branch below only consumes the token, which
 /// touches Golem-owned channels and owned tasks.
-struct AccessorDeliveryGuard {
-    delivery: Option<CompletionDelivery>,
-    on_not_delivered: Option<Box<dyn FnOnce() + Send>>,
+pub(super) struct AccessorDeliveryGuard {
+    pub(super) delivery: Option<CompletionDelivery>,
+    pub(super) on_delivered: Option<OnDelivered>,
+}
+
+/// A hook that runs when the guest receives a completion; see
+/// [`CompletionDelivery::deliver_at_accessor_terminal_with_delivered`].
+pub(crate) type OnDelivered = Box<dyn FnOnce(Delivery) + Send>;
+
+/// How a completion that an [`OnDelivered`] hook observes reached the guest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Delivery {
+    /// The delivery is live: the token recorded its `CompletionDelivered` marker now, or the
+    /// call is live and unpersisted. It is unset for a delivery that replay reproduces at a
+    /// recorded marker or for a recorded partial result.
+    pub(crate) recorded: bool,
 }
 
 impl AccessorDeliveryGuard {
-    fn consume(mut self, consumption: TerminalConsumption) {
+    pub(super) fn consume(mut self, consumption: TerminalConsumption) {
         let delivery = self
             .delivery
             .take()
@@ -1020,15 +1072,18 @@ impl AccessorDeliveryGuard {
         match consumption {
             // Queue the successful delivery marker immediately before Wasmtime enters the guest
             // callback (or after wait/poll/sync lowering handed the result to the guest).
-            TerminalConsumption::Delivered => delivery.delivered(),
+            TerminalConsumption::Delivered => {
+                let recorded = delivery.is_live_armed();
+                delivery.delivered();
+                if let Some(callback) = self.on_delivered.take() {
+                    callback(Delivery { recorded });
+                }
+            }
             // The guest consumed the pending terminal without observing the persisted
             // completion (`subtask.cancel` on a returned terminal, or a cancellation).
             // Dropping the armed token spawns the owned cancellation-safe marker append and
             // hands its join to the drain queue, so invocation settlement waits for it.
             TerminalConsumption::NotDelivered => {
-                if let Some(callback) = self.on_not_delivered.take() {
-                    callback();
-                }
                 if matches!(&delivery.state, CompletionDeliveryState::ReplayDelivered(_)) {
                     delivery.suppress();
                 } else {

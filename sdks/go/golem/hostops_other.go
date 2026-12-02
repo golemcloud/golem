@@ -16,15 +16,24 @@
 
 package golem
 
-import "os"
+import (
+	"os"
+
+	common "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_agent_common"
+)
 
 // Off the wasm target there is no host; binding the generated calls here would
 // drag their //go:wasmimport declarations into a native link that has no bodies
 // for them. Tests install a fake.
 var hostOps agentHost = noHost{}
 
-// selfAgentID off the wasm target reads the process environment; tests may
+// selfEnv off the wasm target reads the process environment; tests may
 // replace it.
-var selfAgentID = func() string { return os.Getenv(agentIDEnvVar) }
+var selfEnv = os.Getenv
+
+// currentCaller off the wasm target is anonymous; tests may replace it.
+var currentCaller = func() common.Caller {
+	return common.Caller{Original: common.MakePrincipalAnonymous(), Immediate: common.MakePrincipalAnonymous()}
+}
 
 type noHost struct{ agentHost }

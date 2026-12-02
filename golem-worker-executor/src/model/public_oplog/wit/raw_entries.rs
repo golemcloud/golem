@@ -23,6 +23,7 @@ before (value) {}
         timestamp: timestamp_from_datetime(params.timestamp),
         parameters: Box::new(golem_common::model::oplog::CreateProjectionParameters {
             agent_id: golem_common::model::AgentId::from(params.agent_id),
+            agent_type_name: params.agent_type_name.map(golem_common::model::agent::AgentTypeName),
             owner_kind: match params.owner_kind {
                 oplog::OwnerKind::ComponentAgent => {
                     golem_common::model::agent::OwnerKind::ComponentAgent
@@ -32,6 +33,9 @@ before (value) {}
                 }
                 oplog::OwnerKind::OplogProcessor => {
                     golem_common::model::agent::OwnerKind::OplogProcessor
+                }
+                oplog::OwnerKind::StandaloneTool => {
+                    golem_common::model::agent::OwnerKind::StandaloneTool
                 }
             },
             agent_mode: match params.agent_mode {
@@ -62,7 +66,7 @@ before (value) {}
             initial_active_plugins: params
                 .initial_active_plugins
                 .into_iter()
-                .map(|v| golem_common::base_model::environment_plugin_grant::EnvironmentPluginGrantId(uuid::Uuid::from_u64_pair(v.uuid.high_bits, v.uuid.low_bits)))
+                .map(|v| golem_common::base_model::component::PluginInstallationId(uuid::Uuid::from_u64_pair(v.uuid.high_bits, v.uuid.low_bits)))
                 .collect(),
             local_agent_config: params.local_agent_config.into_iter().map(|entry| {
                 Ok(golem_common::model::agent::UntypedAgentConfigEntry {
@@ -70,13 +74,19 @@ before (value) {}
                     value: decode_untyped_schema_value(entry.value)?,
                 })
             }).collect::<Result<_, String>>()?,
-            original_phantom_id: params
-                .original_phantom_id
-                .map(|uuid| uuid::Uuid::from_u64_pair(uuid.high_bits, uuid.low_bits)),
             instance_id: uuid::Uuid::from_u64_pair(
                 params.instance_id.high_bits,
                 params.instance_id.low_bits,
             ),
+            never_live: params.never_live,
+            standalone_tool: params.standalone_tool.map(|tool| {
+                Ok::<_, String>(golem_common::model::oplog::PublicStandaloneToolInvocation {
+                    tool_name: tool.tool_name.try_into()?,
+                    command_path: tool.command_path,
+                    invocation_id: golem_common::model::InvocationId(tool.invocation_id.into()),
+                    caller: PublicCaller::new(&requester_from_wit(&tool.caller)?, golem_common::model::caller::ClaimVisibility::Hidden),
+                })
+            }).transpose()?,
         }),
     }) }
     Start { record (params) {
@@ -121,9 +131,8 @@ before (value) {}
                         .collect::<Result<Vec<_>, _>>()?;
                     Ok(M::AgentInvocationStarted {
                         timestamp: timestamp_from_datetime(params.timestamp),
-                        idempotency_key: golem_common::model::IdempotencyKey::new(
-                            params.idempotency_key,
-                        ),
+                        invocation_id: uuid::Uuid::from(params.invocation_id).into(),
+                        operation: Box::new(params.operation.try_into()?),
                         payload: oplog_payload_from_wit(params.payload),
                         trace_id,
                         trace_states: params.trace_states,
@@ -131,15 +140,40 @@ before (value) {}
                         wallet_pin: Box::new(invocation_wallet_pin_from_wit(params.wallet_pin)?),
                     })
                 } }
+    AgentInvocationReturned { record (params) {
+        timestamp: timestamp_from_datetime(params.timestamp),
+        invocation_id: uuid::Uuid::from(params.invocation_id).into(),
+        result: oplog_payload_from_wit(params.result),
+        method_name: params.method_name,
+        component_revision: params.component_revision.try_into()?,
+    } }
     AgentInvocationFinished { record (params) {
         timestamp: timestamp_from_datetime(params.timestamp),
-        result: oplog_payload_from_wit(params.result),
+        invocation_id: uuid::Uuid::from(params.invocation_id).into(),
+        result: match params.result {
+            oplog::FinishedResult::Payload(payload) => golem_common::model::oplog::FinishedResult::Payload(oplog_payload_from_wit(payload)),
+            oplog::FinishedResult::Returned(index) => golem_common::model::oplog::FinishedResult::Returned(golem_common::model::OplogIndex::from_u64(index)),
+        },
         method_name: params.method_name,
         consumed_fuel: params.consumed_fuel,
         component_revision: params
         .component_revision
         .try_into()
         .map_err(|e: String| e)?,
+        awaits_settlement: false,
+    } }
+    AgentInvocationFailed { record (params) {
+        timestamp: timestamp_from_datetime(params.timestamp),
+        entity_parent_start_index: None,
+        invocation_id: uuid::Uuid::from(params.invocation_id).into(),
+        error: params.error.into(),
+        start_index: golem_common::model::OplogIndex::from_u64(params.start_index),
+        awaits_settlement: false,
+    } }
+    AgentInvocationSettled { record (params) {
+        timestamp: timestamp_from_datetime(params.timestamp),
+        invocation_id: uuid::Uuid::from(params.invocation_id).into(),
+        consumed_fuel: params.consumed_fuel,
     } }
     Suspend { record (ts) {
         timestamp: timestamp_from_datetime(ts.timestamp),
@@ -148,23 +182,20 @@ before (value) {}
         timestamp: timestamp_from_datetime(params.timestamp),
         entity_parent_start_index: None,
         kind: params.kind.into(),
+        invocation_id: params.invocation_id.map(|id| uuid::Uuid::from(id).into()),
         error: params.error.into(),
         retry_from: golem_common::model::OplogIndex::from_u64(params.retry_from),
         retry_policy_state: params.retry_policy_state.map(|s| {
             let internal: golem_common::model::RetryPolicyState = s.into();
             internal
         }),
+        retry_at: params.retry_at.map(timestamp_from_datetime),
+        retrying_start_index: params
+            .retrying_start_index
+            .map(golem_common::model::OplogIndex::from_u64),
     } }
     RecoverySucceeded { record (ts) {
         timestamp: timestamp_from_datetime(ts.timestamp),
-    } }
-    Jump { record (params) {
-        timestamp: timestamp_from_datetime(params.timestamp),
-        entity_parent_start_index: None,
-        jump: golem_common::model::regions::OplogRegion {
-            start: golem_common::model::OplogIndex::from_u64(params.jump.start),
-            end: golem_common::model::OplogIndex::from_u64(params.jump.end),
-        },
     } }
     Interrupted { record (ts) {
         timestamp: timestamp_from_datetime(ts.timestamp),
@@ -184,9 +215,8 @@ before (value) {}
                     Ok(M::PendingAgentInvocation {
                         timestamp: timestamp_from_datetime(params.timestamp),
                         not_before: params.not_before.map(timestamp_from_datetime),
-                        idempotency_key: golem_common::model::IdempotencyKey::new(
-                            params.idempotency_key,
-                        ),
+                        invocation_id: uuid::Uuid::from(params.invocation_id).into(),
+                        operation: Box::new(params.operation.try_into()?),
                         payload: oplog_payload_from_wit(params.payload),
                         trace_id,
                         trace_states: params.trace_states,
@@ -199,6 +229,7 @@ before (value) {}
         update_attempt_index: params
         .update_attempt_index
         .map(golem_common::model::oplog::OplogIndex::from_u64),
+        requester: Box::new(requester_from_wit(&params.requester)?),
     } }
     SuccessfulUpdate { record (params) {
         timestamp: timestamp_from_datetime(params.timestamp),
@@ -211,7 +242,7 @@ before (value) {}
         new_active_plugins: params
         .new_active_plugins
         .into_iter()
-        .map(|v| golem_common::base_model::environment_plugin_grant::EnvironmentPluginGrantId(uuid::Uuid::from_u64_pair(v.uuid.high_bits, v.uuid.low_bits)))
+        .map(|v| golem_common::base_model::component::PluginInstallationId(uuid::Uuid::from_u64_pair(v.uuid.high_bits, v.uuid.low_bits)))
         .collect(),
         snapshot_assisted_details: params
         .snapshot_assisted_details
@@ -232,6 +263,7 @@ before (value) {}
             )
         })
         .transpose()?,
+        bootstrap: params.bootstrap.map(oplog_region_from_wit),
     } }
     FailedUpdate { record (params) {
         timestamp: timestamp_from_datetime(params.timestamp),
@@ -257,10 +289,19 @@ before (value) {}
             .transpose()?,
         // The WIT record of a failed update has no snapshot fault.
         snapshot_fault: None,
+        failure_class: update_failure_class_from_wit(params.failure_class),
+        divergence: params
+            .divergence
+            .map(|divergence| replay_divergence_from_wit(divergence).map(Box::new))
+            .transpose()?,
     } }
     GrowMemory { record (params) {
         timestamp: timestamp_from_datetime(params.timestamp),
         delta: params.delta,
+    } }
+    MemorySizeReconciled { record (params) {
+        timestamp: timestamp_from_datetime(params.timestamp),
+        bytes: params.bytes,
     } }
     CreateResource { record (params) {
         timestamp: timestamp_from_datetime(params.timestamp),
@@ -299,14 +340,14 @@ before (value) {}
     } }
     ActivatePlugin { record (params) {
         timestamp: timestamp_from_datetime(params.timestamp),
-        plugin_grant_id: golem_common::base_model::environment_plugin_grant::EnvironmentPluginGrantId(
-            uuid::Uuid::from_u64_pair(params.plugin_grant_id.uuid.high_bits, params.plugin_grant_id.uuid.low_bits),
+        installation_id: golem_common::base_model::component::PluginInstallationId(
+            uuid::Uuid::from_u64_pair(params.installation_id.uuid.high_bits, params.installation_id.uuid.low_bits),
         ),
     } }
     DeactivatePlugin { record (params) {
         timestamp: timestamp_from_datetime(params.timestamp),
-        plugin_grant_id: golem_common::base_model::environment_plugin_grant::EnvironmentPluginGrantId(
-            uuid::Uuid::from_u64_pair(params.plugin_grant_id.uuid.high_bits, params.plugin_grant_id.uuid.low_bits),
+        installation_id: golem_common::base_model::component::PluginInstallationId(
+            uuid::Uuid::from_u64_pair(params.installation_id.uuid.high_bits, params.installation_id.uuid.low_bits),
         ),
     } }
     Revert { record (params) {
@@ -318,9 +359,7 @@ before (value) {}
     } }
     CancelPendingInvocation { record (params) {
         timestamp: timestamp_from_datetime(params.timestamp),
-        idempotency_key: golem_common::model::IdempotencyKey::new(
-            params.idempotency_key,
-        ),
+        invocation_id: uuid::Uuid::from(params.invocation_id).into(),
     } }
     BeginRemoteTransaction { record (params) {
         timestamp: timestamp_from_datetime(params.timestamp),
@@ -357,12 +396,14 @@ before (value) {}
         .filesystem_snapshot
         .map(|name| name.parse())
         .transpose()?,
+        bootstrap: params.bootstrap.map(oplog_region_from_wit),
     } }
     OplogProcessorCheckpoint { record (params) {
         timestamp: timestamp_from_datetime(params.timestamp),
-        plugin_grant_id: golem_common::base_model::environment_plugin_grant::EnvironmentPluginGrantId(
-            uuid::Uuid::from_u64_pair(params.plugin_grant_id.uuid.high_bits, params.plugin_grant_id.uuid.low_bits),
+        installation_id: golem_common::base_model::component::PluginInstallationId(
+            uuid::Uuid::from_u64_pair(params.installation_id.uuid.high_bits, params.installation_id.uuid.low_bits),
         ),
+        source_component_revision: params.source_component_revision.try_into()?,
         target_agent_id: golem_common::model::AgentId::from(params.target_agent_id),
         confirmed_up_to: golem_common::model::OplogIndex::from_u64(
             params.confirmed_up_to,
@@ -373,6 +414,7 @@ before (value) {}
         last_batch_start: golem_common::model::OplogIndex::from_u64(
             params.last_batch_start,
         ),
+        delivery: params.delivery,
     } }
     SetRetryPolicy { override (oplog::OplogEntry::SetRetryPolicy(params)) => {
                     let named: golem_common::model::retry_policy::NamedRetryPolicy =
@@ -380,12 +422,14 @@ before (value) {}
                     Ok(M::SetRetryPolicy {
                         timestamp: timestamp_from_datetime(params.timestamp),
                         entity_parent_start_index: None,
+                        invocation_id: params.invocation_id.map(durable_invocation_id_from_wit),
                         policy: Box::new(named),
                     })
                 } }
     RemoveRetryPolicy { record (params) {
         timestamp: timestamp_from_datetime(params.timestamp),
         entity_parent_start_index: None,
+        invocation_id: params.invocation_id.map(durable_invocation_id_from_wit),
         name: params.name,
     } }
     CardEventQueued { record (params) {
@@ -476,13 +520,7 @@ before (value) {}
         record: oplog_payload_from_wit(params.record),
         summary: params.summary.map(durable_stream_summary_from_wit),
     } }
-    StreamEnd { record (params) {
-        timestamp: timestamp_from_datetime(params.timestamp),
-        entity_parent_start_index: None,
-        record: oplog_payload_from_wit(params.record),
-        summary: params.summary.map(durable_stream_summary_from_wit),
-    } }
-    StreamCancel { record (params) {
+    StreamTerminal { record (params) {
         timestamp: timestamp_from_datetime(params.timestamp),
         entity_parent_start_index: None,
         record: oplog_payload_from_wit(params.record),
@@ -502,6 +540,11 @@ before (value) {}
         timestamp: timestamp_from_datetime(params.timestamp),
         start_index: golem_common::base_model::OplogIndex::from_u64(params.start_index),
     } }
+    FilesystemOrderingPoint { record (params) {
+        timestamp: timestamp_from_datetime(params.timestamp),
+        anchor: golem_common::base_model::OplogIndex::from_u64(params.anchor),
+        point: params.point,
+    } }
     SnapshotConfirmed { record (params) {
         timestamp: timestamp_from_datetime(params.timestamp),
         filesystem_snapshot: params.filesystem_snapshot.parse()?,
@@ -511,6 +554,10 @@ before (value) {}
         entity_parent_start_index: params.entity_parent_start_index.map(golem_common::base_model::OplogIndex::from_u64),
         resource_start_index: params.resource_start_index.map(golem_common::base_model::OplogIndex::from_u64),
         span_finished: raw_span_finished_from_wit(params.span_finished)?,
+    } }
+    SecretStandInCreated { record (params) {
+        timestamp: timestamp_from_datetime(params.timestamp),
+        mapping: serde_json::from_slice(&params.mapping).map_err(|error| error.to_string())?,
     } }
 });
 
@@ -524,8 +571,9 @@ before (value) {}
                 }) => {
                     let golem_common::model::oplog::CreateParameters {
                         component_id: _,
-                        agent_type_name: _,
+                        agent_type_name,
                         canonical_key: _,
+                        constructor_parameters: _,
                         agent_id,
                         owner_kind,
                         agent_mode,
@@ -538,12 +586,15 @@ before (value) {}
                         initial_total_linear_memory_size,
                         initial_active_plugins,
                         local_agent_config,
-                        original_phantom_id,
                         instance_id,
+                        create_request: _,
+                        standalone_tool,
+                        never_live,
                     } = *parameters;
                     Ok(Self::Create(oplog::RawCreateParameters {
                         timestamp: timestamp.into(),
                         agent_id: agent_id.into(),
+                        agent_type_name: agent_type_name.map(|name| name.0),
                         owner_kind: match owner_kind {
                             golem_common::model::agent::OwnerKind::ComponentAgent => {
                                 oplog::OwnerKind::ComponentAgent
@@ -553,6 +604,9 @@ before (value) {}
                             }
                             golem_common::model::agent::OwnerKind::OplogProcessor => {
                                 oplog::OwnerKind::OplogProcessor
+                            }
+                            golem_common::model::agent::OwnerKind::StandaloneTool => {
+                                oplog::OwnerKind::StandaloneTool
                             }
                         },
                         agent_mode: match agent_mode {
@@ -583,8 +637,16 @@ before (value) {}
                                 })
                             })
                             .collect::<Result<_, String>>()?,
-                        original_phantom_id: original_phantom_id.map(|id| id.into()),
                         instance_id: instance_id.into(),
+                        never_live,
+                        standalone_tool: standalone_tool.map(|tool| {
+                            Ok::<_, String>(oplog::RawStandaloneToolInvocation {
+                                tool_name: tool.tool_name.to_string(),
+                                command_path: tool.command_path,
+                                invocation_id: tool.invocation_id.0.into(),
+                                caller: requester_to_wit(&tool.caller)?,
+                            })
+                        }).transpose()?,
                     }))
                 } }
     Start { record () => RawStartParameters {
@@ -614,42 +676,62 @@ before (value) {}
     } }
     AgentInvocationStarted { record () => RawAgentInvocationStartedParameters {
         timestamp: timestamp.into(),
-        idempotency_key: idempotency_key.value,
+        invocation_id: invocation_id.0.into(),
+        operation: (*operation).into(),
         payload: oplog_payload_to_wit(payload)?,
         trace_id: trace_id.to_string(),
         trace_states: trace_states,
         invocation_context: invocation_context.into_iter().map(|s| s.into()).collect(),
         wallet_pin: invocation_wallet_pin_to_wit(*wallet_pin),
     } }
-    AgentInvocationFinished { record () => RawAgentInvocationFinishedParameters {
+    AgentInvocationReturned { record () => RawAgentInvocationReturnedParameters {
         timestamp: timestamp.into(),
+        invocation_id: invocation_id.0.into(),
         result: oplog_payload_to_wit(result)?,
+        method_name: method_name,
+        component_revision: component_revision.get(),
+    } }
+    AgentInvocationFinished { record (awaits_settlement) => RawAgentInvocationFinishedParameters {
+        timestamp: timestamp.into(),
+        invocation_id: invocation_id.0.into(),
+        result: match result {
+            golem_common::model::oplog::FinishedResult::Payload(payload) => oplog::FinishedResult::Payload(oplog_payload_to_wit(payload)?),
+            golem_common::model::oplog::FinishedResult::Returned(index) => oplog::FinishedResult::Returned(index.into()),
+        },
         method_name: method_name,
         consumed_fuel: consumed_fuel,
         component_revision: component_revision.get(),
+    } }
+    AgentInvocationFailed { record (entity_parent_start_index, awaits_settlement) => RawAgentInvocationFailedParameters {
+        timestamp: timestamp.into(),
+        invocation_id: invocation_id.0.into(),
+        error: error.into(),
+        start_index: start_index.into(),
+    } }
+    AgentInvocationSettled { record () => RawAgentInvocationSettledParameters {
+        timestamp: timestamp.into(),
+        invocation_id: invocation_id.0.into(),
+        consumed_fuel: consumed_fuel,
     } }
     Suspend { override (M::Suspend { timestamp }) => Ok(Self::Suspend(timestamp.into())) }
     Error { record (entity_parent_start_index) => RawErrorParameters {
         timestamp: timestamp.into(),
         kind: kind.into(),
+        invocation_id: invocation_id.map(|id| id.0.into()),
         error: error.into(),
         retry_from: retry_from.into(),
         retry_policy_state: retry_policy_state.map(|s| s.into()),
+        retry_at: retry_at.map(Into::into),
+        retrying_start_index: retrying_start_index.map(Into::into),
     } }
     RecoverySucceeded { override (M::RecoverySucceeded { timestamp }) => Ok(Self::RecoverySucceeded(timestamp.into())) }
-    Jump { record (entity_parent_start_index) => JumpParameters {
-        timestamp: timestamp.into(),
-        jump: oplog::OplogRegion {
-            start: jump.start.into(),
-            end: jump.end.into(),
-        },
-    } }
     Interrupted { override (M::Interrupted { timestamp }) => Ok(Self::Interrupted(timestamp.into())) }
     Exited { override (M::Exited { timestamp }) => Ok(Self::Exited(timestamp.into())) }
     PendingAgentInvocation { record () => RawPendingAgentInvocationParameters {
         timestamp: timestamp.into(),
         not_before: not_before.map(Into::into),
-        idempotency_key: idempotency_key.value,
+        invocation_id: invocation_id.0.into(),
+        operation: (*operation).into(),
         payload: oplog_payload_to_wit(payload)?,
         trace_id: trace_id.to_string(),
         trace_states: trace_states,
@@ -659,6 +741,7 @@ before (value) {}
         timestamp: timestamp.into(),
         description: description.try_into()?,
         update_attempt_index: update_attempt_index.map(Into::into),
+        requester: requester_to_wit(&requester)?,
     } }
     SuccessfulUpdate { record (new_total_linear_memory_size) => RawSuccessfulUpdateParameters {
         timestamp: timestamp.into(),
@@ -673,6 +756,7 @@ before (value) {}
                 snapshot_index: details.snapshot_index.into(),
             }
         }),
+        bootstrap: bootstrap.map(oplog_region_to_wit),
     } }
     FailedUpdate { record (snapshot_fault) => FailedUpdateParameters {
         timestamp: timestamp.into(),
@@ -687,10 +771,18 @@ before (value) {}
                 snapshot_index: details.snapshot_index.into(),
             }
         }),
+        failure_class: update_failure_class_to_wit(failure_class),
+        divergence: divergence
+            .map(|divergence| replay_divergence_to_wit(*divergence))
+            .transpose()?,
     } }
     GrowMemory { record () => GrowMemoryParameters {
         timestamp: timestamp.into(),
         delta: delta,
+    } }
+    MemorySizeReconciled { record () => MemorySizeReconciledParameters {
+        timestamp: timestamp.into(),
+        bytes: bytes,
     } }
     CreateResource { record (entity_parent_start_index) => RawCreateResourceParameters {
         timestamp: timestamp.into(),
@@ -719,11 +811,11 @@ before (value) {}
     Resumed { override (M::Resumed { timestamp }) => Ok(Self::Resumed(timestamp.into())) }
     ActivatePlugin { record () => RawActivatePluginParameters {
         timestamp: timestamp.into(),
-        plugin_grant_id: plugin_grant_id.into(),
+        installation_id: installation_id.into(),
     } }
     DeactivatePlugin { record () => RawDeactivatePluginParameters {
         timestamp: timestamp.into(),
-        plugin_grant_id: plugin_grant_id.into(),
+        installation_id: installation_id.into(),
     } }
     Revert { record () => RevertParameters {
         timestamp: timestamp.into(),
@@ -734,7 +826,7 @@ before (value) {}
     } }
     CancelPendingInvocation { record () => CancelPendingInvocationParameters {
         timestamp: timestamp.into(),
-        idempotency_key: idempotency_key.value,
+        invocation_id: invocation_id.0.into(),
     } }
     BeginRemoteTransaction { record () => RawBeginRemoteTransactionParameters {
         timestamp: timestamp.into(),
@@ -767,21 +859,26 @@ before (value) {}
         .collect::<Result<Vec<_>, _>>()?,
         wallet_generation: wallet_generation,
         filesystem_snapshot: filesystem_snapshot.map(String::from),
+        bootstrap: bootstrap.map(oplog_region_to_wit),
     } }
     OplogProcessorCheckpoint { record () => RawOplogProcessorCheckpointParameters {
         timestamp: timestamp.into(),
-        plugin_grant_id: plugin_grant_id.into(),
+        installation_id: installation_id.into(),
+        source_component_revision: source_component_revision.into(),
         target_agent_id: target_agent_id.into(),
         confirmed_up_to: confirmed_up_to.into(),
         sending_up_to: sending_up_to.into(),
         last_batch_start: last_batch_start.into(),
+        delivery: delivery,
     } }
     SetRetryPolicy { record (entity_parent_start_index) => SetRetryPolicyParameters {
         timestamp: timestamp.into(),
+        invocation_id: invocation_id.map(durable_invocation_id_to_wit),
         policy: (*policy).into(),
     } }
     RemoveRetryPolicy { record (entity_parent_start_index) => RemoveRetryPolicyParameters {
         timestamp: timestamp.into(),
+        invocation_id: invocation_id.map(durable_invocation_id_to_wit),
         name: name,
     } }
     CardEventQueued { record (entity_parent_start_index) => CardEventQueuedParameters {
@@ -891,12 +988,7 @@ before (value) {}
         record: oplog_payload_to_wit(record)?,
         summary: summary.map(durable_stream_summary_to_wit),
     } }
-    StreamEnd { record (entity_parent_start_index) => RawDurableStreamRecordParameters {
-        timestamp: timestamp.into(),
-        record: oplog_payload_to_wit(record)?,
-        summary: summary.map(durable_stream_summary_to_wit),
-    } }
-    StreamCancel { record (entity_parent_start_index) => RawDurableStreamRecordParameters {
+    StreamTerminal { record (entity_parent_start_index) => RawDurableStreamRecordParameters {
         timestamp: timestamp.into(),
         record: oplog_payload_to_wit(record)?,
         summary: summary.map(durable_stream_summary_to_wit),
@@ -914,6 +1006,11 @@ before (value) {}
         timestamp: timestamp.into(),
         start_index: start_index.into(),
     } }
+    FilesystemOrderingPoint { record () => RawFilesystemOrderingPointParameters {
+        timestamp: timestamp.into(),
+        anchor: anchor.into(),
+        point: point,
+    } }
     SnapshotConfirmed { record () => SnapshotConfirmedParameters {
         timestamp: timestamp.into(),
         filesystem_snapshot: filesystem_snapshot.into(),
@@ -923,5 +1020,9 @@ before (value) {}
         entity_parent_start_index: entity_parent_start_index.map(Into::into),
         resource_start_index: resource_start_index.map(Into::into),
         span_finished: raw_span_finished_to_wit(span_finished),
+    } }
+    SecretStandInCreated { record () => RawSecretStandInCreatedParameters {
+        timestamp: timestamp.into(),
+        mapping: serde_json::to_vec(&mapping).map_err(|error| error.to_string())?,
     } }
 });

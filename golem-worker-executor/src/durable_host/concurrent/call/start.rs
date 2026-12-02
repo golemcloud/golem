@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use golem_common::model::oplog::ReplayStep;
 impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
     /// Begins a durable call.
     ///
@@ -127,7 +128,11 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         requires_agent_authority: bool,
     ) -> wasmtime::Result<Self> {
         let begun = Self::begin_inner(ctx, function_type, requires_agent_authority).await?;
-        match begun.resolve(ctx).await? {
+        let resolved = match begun.resolve(ctx).await {
+            Ok(resolved) => resolved,
+            Err(error) => return Err(with_actual_request(error, request.into()).into()),
+        };
+        match resolved {
             ResolvedCall::Live(begun) => Ok(begun.start_live(ctx, request).await?),
             ResolvedCall::Replay(handle) => Ok(handle),
         }
@@ -150,7 +155,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
             store,
             get_ctx,
             prepared,
-            async |context, _| Ok(build_request(context).await?),
+            async |context, _| Ok(StartRequest::Ready(build_request(context).await?)),
             None,
             None,
             None::<fn(&mut DurableWorkerCtx<Ctx>)>,
@@ -171,8 +176,9 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         T: 'static,
         D: HasData + ?Sized,
         Ctx: WorkerCtx,
-        C: FnMut(&mut DurableWorkerCtx<Ctx>) -> R,
-        F: AsyncFnOnce(AccessStartContext, Option<R>) -> Result<Pair::Req, E>,
+        C: FnMut(&mut DurableWorkerCtx<Ctx>) -> R + Send + 'static,
+        R: Send + 'static,
+        F: AsyncFnOnce(AccessStartContext, Option<R>) -> Result<StartRequest<Pair::Req>, E>,
         E: DurableCallTrapError,
     {
         let PreparedContextStart { prepared } = prepared;
@@ -216,6 +222,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
             observational_owner,
             invocation_id,
             logical_key_position: None,
+            agent_invocation: ctx.state.get_current_idempotency_key(),
         };
         let retry =
             InFunctionRetryController::new(function_type, durable_execution_state, Pair::FQFN)
@@ -234,11 +241,16 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         requires_agent_authority: bool,
         invocation_id: Option<DurableInvocationId>,
     ) -> Result<BegunCall<Pair, P, Ctx>, WorkerExecutorError> {
+        ctx.state.refuse_on_bootstrap_cursor(format_args!(
+            "the accessor call {}",
+            Pair::HOST_FUNCTION_NAME
+        ))?;
         let durable_execution_state = InFunctionRetryHost::durable_execution_state(ctx);
         if claim_options.require_recorded_start
             && (durable_execution_state.is_live || durable_execution_state.snapshotting_mode)
         {
             return Err(WorkerExecutorError::unexpected_oplog_entry(
+                ctx.state.replay_state.last_replayed_index().next(),
                 format!("recorded {} Start", Pair::HOST_FUNCTION_NAME),
                 "historical call has no recorded Start",
             ));
@@ -326,17 +338,13 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
             requires_agent_authority,
             oplog: ctx.state.oplog.clone(),
             public_state: ctx.public_state.clone(),
-            primary_runtime: ctx.runtime == OwnerRuntime::Agent,
-            replaying_incomplete_entity: ctx
-                .entity_invocation_scope()
-                .is_some_and(|scope| scope.mode() == InvocationExecutionMode::ReplayingIncomplete),
+            store_replay_state: ctx.state.store_replay_state.clone(),
             tool_entity: matches!(
                 ctx.runtime,
                 OwnerRuntime::Entity(AgentEntity::Tool(_) | AgentEntity::ToolMiddleware(_))
             ),
             tool_operation: ctx.entity_tool_operation(),
             admission_boundary: None,
-            local_live_tail: ctx.state.local_live_tail(),
             replay_state: ctx.state.replay_state.clone(),
             linear_memory: ctx.linear_memory.clone(),
             execution_scope,
@@ -354,29 +362,64 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
     pub(super) async fn execute_access_start<T, D, Ctx, R, C, F, E>(
         store: &(impl DurableAccess<T, D> + ?Sized),
         get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
-        mut prepared: BegunCall<Pair, P, Ctx>,
+        prepared: BegunCall<Pair, P, Ctx>,
         build_request: F,
         build_span: Option<BuildSpanCallback>,
         span_observer: Option<Arc<dyn CallSpanObserver>>,
-        mut capture: Option<C>,
+        capture: Option<C>,
     ) -> Result<ExecutedAccessStart<Pair, P>, E>
     where
         T: 'static,
         D: HasData + ?Sized,
         Ctx: WorkerCtx,
-        C: FnMut(&mut DurableWorkerCtx<Ctx>) -> R,
-        F: AsyncFnOnce(AccessStartContext, Option<R>) -> Result<Pair::Req, E>,
+        C: FnMut(&mut DurableWorkerCtx<Ctx>) -> R + Send + 'static,
+        R: Send + 'static,
+        F: AsyncFnOnce(AccessStartContext, Option<R>) -> Result<StartRequest<Pair::Req>, E>,
+        E: From<WorkerExecutorError>,
+    {
+        let mut context = AccessorContext::new(store, get_ctx);
+        let mut access = super::super::initiation::InlineInitiationAccess::new(&mut context);
+        Self::execute_initiation_start(
+            &mut access,
+            prepared,
+            build_request,
+            build_span,
+            span_observer,
+            capture,
+        )
+        .await
+    }
+
+    pub(super) async fn execute_initiation_start<Ctx, R, C, F, E>(
+        access: &mut impl super::super::initiation::InitiationAccess<Ctx>,
+        mut prepared: BegunCall<Pair, P, Ctx>,
+        build_request: F,
+        build_span: Option<BuildSpanCallback>,
+        span_observer: Option<Arc<dyn CallSpanObserver>>,
+        capture: Option<C>,
+    ) -> Result<ExecutedAccessStart<Pair, P>, E>
+    where
+        Ctx: WorkerCtx,
+        C: FnMut(&mut DurableWorkerCtx<Ctx>) -> R + Send + 'static,
+        R: Send + 'static,
+        F: AsyncFnOnce(AccessStartContext, Option<R>) -> Result<StartRequest<Pair::Req>, E>,
         E: From<WorkerExecutorError>,
     {
         // Match borrowed admission: capture live authority before appending the Start.
         // A replaying call captures nothing until claim continuation goes live.
-        let mut captured = if let Some(capture) = &mut capture {
-            crate::durable_host::call_coordinator::capture_live_agent_authority_access(
-                store,
-                get_ctx,
-                |ctx| (DurableWorkerCtx::agent_auth_ctx(ctx), capture(ctx)),
-            )
-            .await?
+        let mut capture = capture.map(|mut capture| {
+            move |ctx: &mut DurableWorkerCtx<Ctx>| {
+                (DurableWorkerCtx::agent_auth_ctx(ctx), capture(ctx))
+            }
+        });
+        let mut captured = if let Some(capture_fn) = capture.take() {
+            let (returned_capture, captured) =
+                crate::durable_host::call_coordinator::capture_live_agent_authority_initiation(
+                    access, capture_fn,
+                )
+                .await?;
+            capture = Some(returned_capture);
+            captured
         } else {
             None
         };
@@ -384,12 +427,12 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
             capture.is_none() && prepared.is_live && !prepared.unpersisted;
         if synchronized_at_admission {
             let _boundary_guard =
-                lock_synchronized_card_event_boundary_access(store, get_ctx).await?;
+                crate::durable_host::call_coordinator::lock_synchronized_card_event_boundary_initiation(access).await?;
         }
         let admission_hook = if prepared.is_live {
             None
         } else {
-            store.with(|mut access| get_ctx(access.data_mut()).replay_admission_hook())
+            access.window(|ctx| ctx.replay_admission_hook()).await?
         };
         if let Some(hook) = &admission_hook {
             hook.before_replay_access_start(Pair::FQFN, ReplayAdmissionStage::BeforeScope)
@@ -405,10 +448,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         // cursor transaction lets an incomplete entity continuation build with live semantics.
         // Missing claims while the cursor remains replaying are still strict divergence.
         let replay = prepared
-            .resolve_against_history(
-                &mut AccessorContext::new(store, get_ctx),
-                span_observer.clone(),
-            )
+            .resolve_against_history_initiation(access, span_observer.clone())
             .await?;
         let live_call_permit = prepared.live_call_permit.take();
         let execution_scope = prepared.execution_scope;
@@ -421,25 +461,20 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                 .await;
         }
 
-        if let Some(capture) = &mut capture
+        if let Some(mut capture_fn) = capture.take()
             && captured.is_none()
             && is_live
         {
-            captured = if prepared.unpersisted
-                && store.with(|mut access| get_ctx(access.data_mut()).state.is_replay())
+            captured = if prepared.unpersisted && access.window(|ctx| ctx.state.is_replay()).await?
             {
                 // Snapshot loading uses reconstructed authority, not current card state.
-                Some(store.with(|mut access| {
-                    let ctx = get_ctx(access.data_mut());
-                    (DurableWorkerCtx::agent_auth_ctx(ctx), capture(ctx))
-                }))
+                Some(access.window(move |ctx| capture_fn(ctx)).await?)
             } else {
-                crate::durable_host::call_coordinator::capture_live_agent_authority_access(
-                    store,
-                    get_ctx,
-                    |ctx| (DurableWorkerCtx::agent_auth_ctx(ctx), capture(ctx)),
+                crate::durable_host::call_coordinator::capture_live_agent_authority_initiation(
+                    access, capture_fn,
                 )
                 .await
+                .map(|(_, captured)| captured)
                 .and_then(|captured| {
                     captured.ok_or_else(|| {
                         WorkerExecutorError::runtime(
@@ -468,12 +503,11 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
 
         if let Some(check) = prepared.claim_options.permission_check.take() {
             let decision = if is_live
-                && !(prepared.unpersisted
-                    && store.with(|mut access| !get_ctx(access.data_mut()).state.is_live()))
+                && !(prepared.unpersisted && access.window(|ctx| !ctx.state.is_live()).await?)
             {
                 Some(match check.targets {
                     Ok(targets) => {
-                        authorize_live_permissions_at_serialized_access(store, get_ctx, &targets)
+                        crate::durable_host::call_coordinator::authorize_live_permissions_at_serialized_initiation(access, &targets)
                             .await?
                             .map_err(|error| error.to_safe_string())
                     }
@@ -502,8 +536,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
 
         if is_live
             && !prepared.unpersisted
-            && let Some(hook) =
-                store.with(|mut access| get_ctx(access.data_mut()).replay_admission_hook())
+            && let Some(hook) = access.window(|ctx| ctx.replay_admission_hook()).await?
         {
             hook.before_replay_access_start(Pair::FQFN, ReplayAdmissionStage::BeforeLiveStart)
                 .await;
@@ -531,40 +564,45 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                     _phantom: PhantomData,
                 })
             } else {
-                if !store.with(|mut access| get_ctx(access.data_mut()).state.is_live()) {
+                if !access.window(|ctx| ctx.state.is_live()).await? {
                     return Err(WorkerExecutorError::runtime(
                         "live accessor start returned to replay during boundary synchronization",
                     )
                     .into());
                 }
-                let request: HostRequest = request.into();
                 let function_type = retry.function_type().clone();
                 let parent_start_index = execution_scope.parent_start_index;
                 let observational_owner = execution_scope.observational_owner;
                 let invocation_id = execution_scope.invocation_id;
                 let denial = prepared.claim_options.denial.clone();
-                let span_activity = span_observer.as_ref().map(|_| {
-                    store.with(|mut access| {
-                        get_ctx(access.data_mut()).tail_work_tracker().activity()
-                    })
-                });
-                let (owner, worker, inputs, adopted) = store.with(|mut access| {
-                    let ctx = get_ctx(access.data_mut());
-                    (
-                        ctx.state.owner_wallet.clone(),
-                        ctx.public_state.worker().clone(),
-                        ctx.authority_scope_inputs(),
-                        // The authority this call synchronized at admission. The boundary check
-                        // below accepts it only if nothing was published since; otherwise the
-                        // owner synchronizes again.
-                        synchronized_at_admission.then(|| {
-                            (
-                                ctx.state.processed_authority_generation,
-                                ctx.state.authority_wallet.clone(),
-                            )
-                        }),
+                let request_denied = denial.is_some();
+                let span_activity = if span_observer.is_some() {
+                    Some(
+                        access
+                            .window(|ctx| ctx.tail_work_tracker().activity())
+                            .await?,
                     )
-                });
+                } else {
+                    None
+                };
+                let (owner, worker, inputs, adopted) = access
+                    .window(move |ctx| {
+                        (
+                            ctx.state.owner_wallet.clone(),
+                            ctx.public_state.worker().clone(),
+                            ctx.authority_scope_inputs(),
+                            // The authority this call synchronized at admission. The boundary check
+                            // below accepts it only if nothing was published since; otherwise the
+                            // owner synchronizes again.
+                            synchronized_at_admission.then(|| {
+                                (
+                                    ctx.state.authority().synchronized_generation(),
+                                    ctx.state.authority_wallet.clone(),
+                                )
+                            }),
+                        )
+                    })
+                    .await?;
                 let synchronize = {
                     let (owner, worker, inputs) = (owner.clone(), worker.clone(), inputs.clone());
                     move || {
@@ -586,17 +624,18 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                 };
                 let oplog = prepared.oplog.clone();
                 let tasks = worker.tasks.clone();
-                let (marker, teardown, initiation_context) = store.with(|mut access| {
-                    let ctx = get_ctx(access.data_mut());
-                    (
-                        ctx.tool_trap_disposal.clone(),
-                        TeardownProbe::new(
-                            ctx.public_state.worker().shutdown_token(),
-                            ctx.stream_runtime_teardown_probe(),
-                        ),
-                        ambient_trap_context(ctx),
-                    )
-                });
+                let (marker, teardown, initiation_context) = access
+                    .window(|ctx| {
+                        (
+                            ctx.tool_trap_disposal.clone(),
+                            TeardownProbe::new(
+                                ctx.public_state.worker().shutdown_token(),
+                                ctx.stream_runtime_teardown_probe(),
+                            ),
+                            ambient_trap_context(ctx),
+                        )
+                    })
+                    .await?;
                 let initiation_permit = Some(live_call_permit.clone());
                 let initiation_scope = execution_scope.clone();
                 let initiation_type = retry.function_type().clone();
@@ -604,6 +643,8 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                 let cleanup_sink = prepared.cleanup_sink.clone();
                 let (send, receive) = tokio::sync::oneshot::channel();
                 let (settled, settlement) = tokio::sync::oneshot::channel();
+                // A span observer closes its own span.
+                let close_start_span = span_observer.is_none();
                 let initiation = tasks.spawn_metadata(async move {
                     let result = async {
                         let (mut generation, mut wallet) = match first_attempt {
@@ -639,11 +680,17 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                                 durable_function_type: function_type,
                                 denial,
                             },
-                            move |start_index| {
-                                let started = build_span
-                                    .map(|builder| builder(start_index))
-                                    .transpose()?;
-                                Ok((request, started))
+                            move |start_index| match request {
+                                StartRequest::Ready(request) => {
+                                    let started = build_span
+                                        .map(|builder| builder(start_index))
+                                        .transpose()?;
+                                    Ok((request.into(), started))
+                                }
+                                StartRequest::Indexed(build) => {
+                                    let (request, started) = build(start_index, request_denied)?;
+                                    Ok((request.into(), started))
+                                }
                             },
                             move |start_index, entry| {
                                 // All fallible preparation is complete. The actor pushes this
@@ -674,6 +721,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                                 request_upload: request_upload.clone(),
                                 entity_admission: Pair::HOST_FUNCTION_NAME
                                     == golem_common::model::oplog::host_functions::GolemEntityInvoke::HOST_FUNCTION_NAME,
+                                close_start_span,
                                 span_finished: None,
                                 span_observer: None,
                                 trap_context: DurableCallTrapContext {
@@ -713,13 +761,10 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                 if let Some(cleanup) = &mut cleanup {
                     cleanup.disarm();
                 }
-                let (start_idx, request_upload) = accepted?.take();
+                let (start_idx, state) = accepted?.into_executing(live_call_permit);
                 Ok(ExecutedAccessStart {
                     start_idx,
-                    state: SessionState::executing(
-                        CallRecording::Recorded { request_upload },
-                        live_call_permit,
-                    ),
+                    state,
                     requires_agent_authority: prepared.requires_agent_authority,
                     agent_auth_ctx,
                     execution_scope: execution_scope.finish(start_idx),
@@ -754,6 +799,9 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         ctx: &mut DurableWorkerCtx<Ctx>,
         executed: ExecutedAccessStart<Pair, P>,
     ) -> Self {
+        if executed.state.has_recorded_start() {
+            ctx.state.observe_bootstrap_start(executed.start_idx);
+        }
         DurableCallSession {
             start_idx: executed.start_idx,
             state: executed.state,
@@ -805,10 +853,10 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         capture: impl FnMut(&mut DurableWorkerCtx<Ctx>) -> T,
     ) -> wasmtime::Result<(BegunCall<Pair, P, Ctx>, Option<T>)> {
         let custom_invocation_scope =
-            wasmtime::component::current_guest_task_context::<CustomInvocationContext>()
+            wasmtime::component::current_guest_task_context::<GuestTaskContext>()
                 .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?
                 .as_deref()
-                .and_then(CustomInvocationContext::current);
+                .and_then(GuestTaskContext::current);
         let observational_owner = resolve_observational_owner(ctx, None, custom_invocation_scope)?;
         let invocation_id = ctx.direct_call_invocation_id()?;
         drain_queued_dropped_call_events(ctx).await?;
@@ -841,10 +889,10 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         // Capture and validate the host task's immutable initiation-time context before the first
         // await. Calls already in flight retain this owner after the guest leaves the lexical scope.
         let custom_invocation_scope =
-            wasmtime::component::current_guest_task_context::<CustomInvocationContext>()
+            wasmtime::component::current_guest_task_context::<GuestTaskContext>()
                 .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?
                 .as_deref()
-                .and_then(CustomInvocationContext::current);
+                .and_then(GuestTaskContext::current);
         let observational_owner = resolve_observational_owner(ctx, None, custom_invocation_scope)?;
         // A direct call holds the Store, so it reserves its invocation id in guest call order.
         let invocation_id = ctx.direct_call_invocation_id()?;
@@ -912,12 +960,6 @@ impl<Pair: HostPayloadPair, P: DropPolicy, Ctx: WorkerCtx> BegunCall<Pair, P, Ct
         ctx: &DurableWorkerCtx<Ctx>,
     ) -> IdempotencyKeyPosition {
         ctx.idempotency_key_position(self.execution_scope.logical_key_position)
-    }
-
-    pub fn agent_auth_ctx(&self) -> &AuthCtx {
-        self.agent_auth_ctx
-            .as_ref()
-            .expect("agent authority context requested from a call without live agent authority")
     }
 
     /// Second phase on the live path: upload the request and append the eager host-call `Start`
@@ -1035,30 +1077,6 @@ impl<Pair: HostPayloadPair, P: DropPolicy, Ctx: WorkerCtx> BegunCall<Pair, P, Ct
         let request: HostRequest = request.into();
         self.start_live_with_host_request_index(ctx, None, move |_| {
             Ok((request, Some(span_started)))
-        })
-        .await
-    }
-
-    /// Second phase on the live path for requests whose durable identity depends on the exact
-    /// host-call `Start` index. The builder runs inside the oplog's serialized writer step after
-    /// that index is assigned and before the `Start` is appended, and records the call's span
-    /// metadata on the appended `Start`.
-    pub(crate) async fn start_live_with_index_and_span(
-        self,
-        ctx: &mut DurableWorkerCtx<Ctx>,
-        build: impl FnOnce(
-            OplogIndex,
-        ) -> Result<
-            (Pair::Req, golem_common::model::oplog::SpanStarted),
-            WorkerExecutorError,
-        > + Send
-        + 'static,
-    ) -> Result<DurableCallSession<Pair, P>, WorkerExecutorError>
-    where
-        Pair::Req: Send + 'static,
-    {
-        self.start_live_with_host_request_index(ctx, None, move |start_index| {
-            build(start_index).map(|(request, span)| (request.into(), Some(span)))
         })
         .await
     }
@@ -1258,5 +1276,23 @@ fn start_write_error(err: crate::services::oplog::OplogError) -> WorkerExecutorE
         err => WorkerExecutorError::runtime(format!(
             "failed to serialize and store durable call request: {err}"
         )),
+    }
+}
+
+/// `error` with `request` as the request of the call that the replay made, when `error` is a
+/// replay divergence whose actual step is a host call without a request. The direct path builds
+/// its request before it claims the recorded `Start`.
+fn with_actual_request(error: WorkerExecutorError, request: HostRequest) -> WorkerExecutorError {
+    match error {
+        WorkerExecutorError::UnexpectedOplogEntry { mut divergence } => {
+            if let ReplayStep::HostCall(call) = &mut divergence.actual
+                && call.request.is_none()
+                && call.carries_request
+            {
+                call.request = request.into_typed_schema_value().ok().map(Box::new);
+            }
+            WorkerExecutorError::UnexpectedOplogEntry { divergence }
+        }
+        error => error,
     }
 }

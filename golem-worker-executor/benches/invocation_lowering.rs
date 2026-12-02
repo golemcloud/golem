@@ -24,19 +24,20 @@
 //! ```
 
 use criterion::{BatchSize, Criterion, black_box, criterion_group, criterion_main};
-use golem_common::base_model::Empty;
-use golem_common::base_model::IdempotencyKey;
-use golem_common::base_model::agent::{AgentMode, AgentTypeName, Principal, Snapshotting};
+use golem_common::base_model::InvocationId;
+use golem_common::base_model::agent::{AgentMode, AgentTypeName, Snapshotting};
 use golem_common::base_model::component_metadata::KnownExports;
 use golem_common::model::AgentInvocation;
-use golem_common::model::agent::ParsedAgentId;
+use golem_common::model::agent::{ParsedAgentKey, ResolvedOwnerContext};
+use golem_common::model::caller::Caller;
 use golem_common::model::component_metadata::ComponentMetadata;
 use golem_common::model::invocation_context::InvocationContextStack;
 use golem_common::schema::{
-    AgentConstructorSchema, AgentMethodSchema, AgentTypeSchema, AutoInjectedKind, InputSchema,
-    MetadataEnvelope, NamedField, OutputSchema, SchemaGraph, SchemaType, SchemaTypeDef,
-    SchemaValue, TypeId, TypedSchemaValue,
+    AgentConstructorSchema, AgentMethodSchema, AgentTypeSchema, InputSchema, MetadataEnvelope,
+    NamedField, OutputSchema, SchemaGraph, SchemaType, SchemaTypeDef, SchemaValue, TypeId,
+    TypedSchemaValue,
 };
+use golem_schema::Empty;
 use golem_worker_executor::worker::invocation::lower_invocation;
 use std::collections::BTreeMap;
 
@@ -84,11 +85,6 @@ fn representative_agent_type() -> AgentTypeSchema {
         NamedField::user_supplied("maybe", SchemaType::option(SchemaType::bool())),
         NamedField::user_supplied("first", SchemaType::ref_to(TypeId::new("t000"))),
         NamedField::user_supplied("last", SchemaType::ref_to(TypeId::new("t031"))),
-        NamedField::auto_injected(
-            "principal",
-            AutoInjectedKind::Principal,
-            SchemaType::string(),
-        ),
     ];
 
     AgentTypeSchema {
@@ -117,9 +113,11 @@ fn representative_agent_type() -> AgentTypeSchema {
         }],
         dependencies: Vec::new(),
         mode: AgentMode::Durable,
+        serial: true,
         http_mount: None,
         snapshotting: Snapshotting::Disabled(Empty {}),
         config: Vec::new(),
+        a2a: None,
     }
 }
 
@@ -132,7 +130,7 @@ fn component_metadata() -> ComponentMetadata {
     )
 }
 
-fn parsed_agent_id() -> ParsedAgentId {
+fn parsed_agent_id() -> ParsedAgentKey {
     let parameters = TypedSchemaValue::new(
         SchemaGraph::anonymous(SchemaType::record(vec![
             golem_common::schema::NamedFieldType {
@@ -145,7 +143,7 @@ fn parsed_agent_id() -> ParsedAgentId {
             fields: vec![SchemaValue::U64(1)],
         },
     );
-    ParsedAgentId::new(AgentTypeName(AGENT_TYPE.to_string()), parameters, None)
+    ParsedAgentKey::new(AgentTypeName(AGENT_TYPE.to_string()), parameters)
 }
 
 fn method_input_value() -> SchemaValue {
@@ -170,18 +168,19 @@ fn method_input_value() -> SchemaValue {
 
 fn agent_method_invocation() -> AgentInvocation {
     AgentInvocation::AgentMethod {
-        idempotency_key: IdempotencyKey::new("bench-key".to_string()),
+        idempotency_key: InvocationId(uuid::Uuid::from_u128(1)),
         method_name: METHOD_NAME.to_string(),
-        input: method_input_value(),
+        input: method_input_value().try_into().unwrap(),
+        allow_streams: false,
         invocation_context: InvocationContextStack::fresh(),
-        principal: Principal::anonymous(),
+        caller: Caller::anonymous(),
         scope_card: None,
     }
 }
 
 fn bench_lower_invocation(c: &mut Criterion) {
     let metadata = component_metadata();
-    let agent_id = parsed_agent_id();
+    let owner_context = ResolvedOwnerContext::Agent(Box::new(parsed_agent_id()));
     let invocation = agent_method_invocation();
 
     c.bench_function("lower_invocation/agent_method", |b| {
@@ -189,8 +188,13 @@ fn bench_lower_invocation(c: &mut Criterion) {
             || invocation.clone(),
             |invocation| {
                 black_box(
-                    lower_invocation(invocation, black_box(&metadata), Some(black_box(&agent_id)))
-                        .is_ok(),
+                    lower_invocation(
+                        invocation,
+                        black_box(&metadata),
+                        black_box(&owner_context),
+                        None,
+                    )
+                    .is_ok(),
                 )
             },
             BatchSize::SmallInput,

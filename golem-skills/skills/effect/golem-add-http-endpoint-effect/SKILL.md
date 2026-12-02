@@ -26,7 +26,7 @@ response.
 | `golem-add-agent-effect`         | Defining the Effect agent, method schemas, and durable state |
 | `golem-http-params-effect`       | Detailed path, query, header, body, and response mapping     |
 | `golem-make-http-request-effect` | Making outgoing HTTP requests from an Effect handler         |
-| `golem-add-http-auth-effect`     | Enabling authentication and reading the caller principal     |
+| `golem-add-http-auth-effect`     | Enabling authentication and reading the caller               |
 | `golem-add-cors-effect`          | Configuring mount-level or endpoint-level CORS               |
 | `golem-configure-api-domain`     | Configuring the `httpApi` deployment domain                  |
 
@@ -59,7 +59,7 @@ export const TaskAgent = defineAgent({
 Mount rules:
 
 - The path starts with `/` and does not end with `/` unless it is exactly `/`.
-- Every agent id field appears as a `{variable}` in the mount path.
+- On a key mount, every agent id field appears as a `{variable}` in the mount path.
 - Variable names use the exact TypeScript `id` keys, including casing.
 - Mount paths cannot contain query parameters or `{*rest}` catch-all variables.
 - Use `{taskName}`, not `{task-name}`, for a constructor field named `taskName`. This changes only
@@ -164,6 +164,23 @@ searchItems: method({
 Endpoint paths start with `/`. A `{*rest}` catch-all is allowed only as the final endpoint path
 segment.
 
+## Required Agent ID Mounts and Creation
+
+Use an ID mount to address an existing durable, non-router agent without constructor inputs in the URL:
+
+```typescript
+http: Http.mount("/tasks/{instance}", {
+  agentIdBinding: Http.agentId.path("instance"),
+  createRoute: "/tasks/create",
+}),
+```
+
+For query addressing, use `Http.mount("/tasks", { agentIdBinding: Http.agentId.query("instance"), createRoute: "/tasks/create" })`. The ID is required; there is no optional binding or keyed fallback. ID mounts cannot bind constructor fields or combine with `phantomAgent` or ephemeral mode. The query ID name is reserved from explicit and implicit method query bindings and protocol controls. Keep fresh-per-request `phantomAgent` and ephemeral lifecycle policies on key mounts.
+
+`createRoute` declares a full exact POST path, not a mount suffix, and requires an ID mount. Only literals and system variables are allowed in this path. Send a JSON object with one field per user-supplied constructor parameter, as an endpoint body has one field per method parameter, for example `{"name": "first"}`; an optional parameter may be left out. Other fields, such as `env`, `config` or `keyed`, are rejected with `400`. The new agent has no key. Route authentication does not grant configuration authority. Use authorized operator REST creation or SDK creation for overrides. Creation inherits mount authentication/CORS, waits for the constructor, and returns `201 Created` with `agentId`/`agentFingerprint` JSON and an ID-mounted `Location`. `Idempotency-Key` is scoped by the signed-in caller of the route: a retry with the same key from the same user returns the agent of the first attempt, and another user with the same key gets its own agent. An anonymous caller has no scope, so its key is ignored and each retry creates a new unkeyed agent.
+
+ID selection never creates an agent. File serving supports both key and ID mounts but is lookup-only: missing keys and unknown, deleted, wrong-type or wrong-environment IDs return terminal `404`, without creation or handler fallback. Missing files on an existing target retain normal mapping fallback.
+
 ## Durable Stream Route Customization
 
 For a method with stream inputs or outputs, pass `durableStreams` in the `Http` endpoint options, or pipe the endpoint through `Http.withDurableStreams(...)`:
@@ -180,9 +197,6 @@ http: [Http.post("/events", {
         contentType: "application/vnd.example.events",
       },
     ],
-    allowExternalWrites: true,
-    allowStreamDelete: false,
-    allowInvocationDelete: false,
     load: {
       maxConcurrentReadersPerStream: 8,
       maxAppendRequestsPerSecondPerStream: 25,
@@ -194,8 +208,7 @@ http: [Http.post("/events", {
 - `source` and `slot` select canonical top-level stream slots. `$result` is the only implicit result selector.
 - `name` changes the public URL and OpenAPI name; the canonical name is no longer accepted in the public URL.
 - `contentType` is allowed only for a direct byte stream (`stream<u8>`) and must be a concrete non-text, non-JSON MIME type without parameters or wildcards. JSON-shaped streams stay `application/json`; do not use `text/plain` for `stream<string>`. SSE still uses `text/event-stream` and base64 data.
-- The three `allow*` options default to `true`. Setting one to `false` removes that protocol operation and produces `405` with an exact `Allow` header.
-- The live-reader limit is 1 through 16 and applies to long-poll and SSE. The append limit must be positive and cannot be set when external writes are disabled. A route-local limit rejection is `429` with `Retry-After: 1`.
+- Reader and append limits must be positive and no greater than the installation maximums. Omitted values use the registry installation defaults.
 - Limits are maintained per route and worker-service node, not as a cluster-wide quota.
 
 ## HTTP Response Mapping
@@ -395,7 +408,7 @@ generated OpenAPI document at `/openapi.yaml` after deployment.
 - Import Effect APIs from `effect` and `defineAgent`, `Http`, `method`, and `Snapshot` from
   `@golemcloud/effect-golem`.
 - Do not use decorators or classes from `@golemcloud/golem-ts-sdk` in an Effect component.
-- Every agent id field must appear in the mount path with exact TypeScript casing.
+- On a key mount, every agent id field must appear in the mount path with exact TypeScript casing. ID mounts bind only the agent ID, not constructor inputs.
 - Every bound path, query, or header variable must match a method parameter.
 - Unbound bodyful-method parameters use same-named camelCase JSON body fields.
 - Handlers return Effects, not plain values or `async` functions.

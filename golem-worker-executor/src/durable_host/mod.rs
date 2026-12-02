@@ -15,6 +15,7 @@
 // WASI Host implementation for Golem, delegating to the core WASI implementation (wasmtime_wasi)
 // implementing the Golem specific instrumentation on top of it.
 
+mod attribution;
 pub(crate) mod authorization;
 pub mod blobstore;
 mod call_coordinator;
@@ -22,6 +23,8 @@ mod calls;
 mod construction;
 mod entity_context;
 mod error_history;
+mod execution_state;
+mod file_lock;
 mod filesystem;
 mod invocation;
 mod recovery;
@@ -29,6 +32,7 @@ mod replay_to_live;
 mod resources;
 mod snapshots;
 mod wasi;
+pub(crate) use attribution::{InvocationAttribution, InvocationKey, with_import_access};
 pub(crate) use authorization::context::{
     add_wallet_card, adopt_recorded_wallet_generation,
     agent_effective_surface_from_component_metadata, agent_initial_card_from_component_metadata,
@@ -40,9 +44,8 @@ pub(crate) use authorization::context::{
 };
 #[cfg(test)]
 use authorization::context::{
-    assert_live_authorization, clear_invocation_scope_state, derive_permission_uuid,
-    derive_permission_uuid_for_sequence, expired_wallet_card_ids_at,
-    remove_invocation_scope_for_revoked_roots,
+    assert_live_authorization, derive_permission_uuid, derive_permission_uuid_for_sequence,
+    expired_wallet_card_ids_at,
 };
 use authorization::context::{
     component_baseline_effective_surface_from_wallet, live_scope_root_cards_from_states,
@@ -50,17 +53,24 @@ use authorization::context::{
 pub(crate) use error_history::{last_error, recover_stderr_logs};
 #[cfg(test)]
 use filesystem::component_file_node;
+pub(crate) use filesystem::get_file_system_node;
+pub use filesystem::{EffectHistory, EffectRelease, FilesystemDelivery, FilesystemOrder};
+#[cfg(test)]
+use invocation::{
+    FailureAttribution, drain_give_up_retry_state, ephemeral_terminal_decision,
+    ephemeral_terminal_trap, failure_attribution,
+};
 #[cfg(test)]
 pub(crate) use invocation::{ephemeral_suspend_trap, terminal_entry_refusal};
-#[cfg(test)]
-use invocation::{ephemeral_terminal_decision, ephemeral_terminal_trap};
 pub(crate) use recovery::selected_recovery_error;
 #[cfg(test)]
 use recovery::{
     prepare_failure, recovered_restart, recovered_status, should_replay_invocation,
     should_restart_after_shard_assignment_change,
 };
-use replay_to_live::{begin_local_live_continuation, begin_replay_to_live, store_is_live};
+use replay_to_live::{
+    LiveFinalization, StoreReplayState, begin_local_live_continuation, begin_replay_to_live,
+};
 pub(crate) use replay_to_live::{
     is_tool_attachment_live_admission_rejection, tool_attachment_live_admission_cancelled_error,
     tool_attachment_live_admission_rejected_error,
@@ -85,6 +95,7 @@ mod input_observation;
 pub mod io;
 pub mod keyvalue;
 mod logging;
+pub(crate) mod outgoing_caller;
 pub mod p3;
 pub(crate) mod permissions;
 pub mod quota;
@@ -106,10 +117,14 @@ pub(crate) mod revision_update;
 pub mod schema_value_stream;
 mod secrets;
 pub use schema_value_stream::CoreTypesHost;
+pub use secrets::resolver::{
+    ResolvedSecretRevision, SecretEgressOperation, SecretEgressResolution, SecretEgressSource,
+    resolve_secret,
+};
 pub mod rpc;
-mod sockets;
+pub(crate) mod sockets;
 pub mod stream_bus;
-pub mod stream_session;
+pub(crate) mod stream_outcome;
 pub mod stream_transport;
 mod suspendable_wait;
 pub mod tail_work;
@@ -141,7 +156,7 @@ impl QuotaClass {
             | HostFunctionName::McpToolCall
             | HostFunctionName::GolemAgentDurableStreamReaderRead
             | HostFunctionName::GolemAgentDurableStreamWriterAppend => Some(Self::Http),
-            HostFunctionName::GolemRpcWasmRpcInvoke
+            HostFunctionName::GolemRpcWasmRpcTrigger
             | HostFunctionName::GolemRpcWasmRpcInvokeAndAwaitResult => Some(Self::Rpc),
             _ => None,
         }
@@ -177,7 +192,7 @@ use crate::metrics::ephemeral::record_non_suspending_failure;
 use crate::metrics::wasm::{record_number_of_replayed_functions, record_resume_worker};
 use crate::model::event::InternalWorkerEvent;
 use crate::model::{
-    AgentConfig, ExecutionStatus, HydratedUpdate, InvocationContext, LastError,
+    AgentConfig, ExecutionStatus, FailureProvenance, HydratedUpdate, InvocationContext, LastError,
     SnapshotReplayPurpose, TrapType,
 };
 use crate::services::active_agents::MemoryGrant;
@@ -215,14 +230,15 @@ use crate::services::{
 };
 use crate::services::{HasComponentService, HasOplogService, HasWorkerService};
 use crate::wasi_filesystem::AgentDescriptor;
+use crate::wasi_filesystem::p2::types::{FileInputStream, FileOutputStream};
 use crate::wasi_host;
 use crate::worker::agent_config::effective_agent_config;
 use crate::worker::instance::{OwnerExecution, OwnerRuntimeResources};
 use crate::worker::invocation::{
-    AgentExportFuncs, InvokeResult, invocation_uses_streams, invoke_observed_and_traced,
-    load_load_snapshot_guest, lower_invocation,
+    AgentExportFuncs, InvokeResult, ReturnRecorder, invocation_uses_streams,
+    invoke_observed_and_traced, load_load_snapshot_guest, lower_invocation,
 };
-use crate::worker::owner_lane::{OwnerInvocationId, OwnerInvocationPermit};
+use crate::worker::owner_lane::OwnerInvocationId;
 use crate::worker::owner_wallet::{
     AuthorityScopeInputs, CardEventBoundary, OwnerAuthoritySnapshot, WalletCards, WalletSnapshot,
 };
@@ -230,26 +246,26 @@ use crate::worker::start_outcome::{self, BaselineRole, SnapshotRecoveryResult};
 use crate::worker::status::{StatusError, calculate_last_known_status_with_checkpoint};
 use crate::worker::{InvocationFailureDecision, RetryDecision, Worker};
 use crate::workerctx::{
-    ExternalOperations, FileSystemReading, InvocationContextManagement, InvocationHooks,
-    InvocationManagement, PublicWorkerIo, StatusManagement, UpdateManagement, WorkerCtx,
+    ExternalOperations, InvocationContextManagement, InvocationHooks, InvocationManagement,
+    PreparedInstance, PublicWorkerIo, ResultRecordedAt, StatusManagement, UpdateManagement,
+    WorkerCtx,
 };
 use anyhow::anyhow;
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+
 pub(crate) use concurrent::{CallReplayOutcome, DurableCallSession, NotCancellable};
 pub use durability::*;
 use golem_common::base_model::oplog::QueuedCardEvent;
+use golem_common::model::InterruptKind;
 use golem_common::model::TransactionId;
 use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::agent::TypedAgentConfigEntry;
-use golem_common::model::agent::{
-    AgentMode, AgentPrincipal, ParsedAgentId, Principal, ResolvedOwnerContext,
-};
+use golem_common::model::agent::{AgentMode, ParsedAgentKey, ResolvedOwnerContext};
 use golem_common::model::card::{
     AgentCardHolder, CardHolder, CardId, InvocationWalletPin, PermissionTarget, ScopeCard,
     StoredCard, WalletVersionToken,
 };
-use golem_common::model::component::{CanonicalFilePath, ComponentId, ComponentRevision};
+use golem_common::model::component::{CanonicalFilePath, ComponentRevision};
 use golem_common::model::entity::{
     AgentEntity, EntityInvocationScope, FilesystemCapability, InvocationExecutionMode, OwnerRuntime,
 };
@@ -268,7 +284,9 @@ use golem_common::model::oplog::{
     EphemeralCannotSuspendError, LogLevel, OplogEntry, OplogErrorKind, OplogIndex, RawSnapshotData,
     SnapshotAssistedUpdateDetails, UpdateDescription,
 };
+use golem_common::model::regions::OplogRegion;
 use golem_common::model::retry_policy::NamedRetryPolicy;
+use golem_common::model::type_id::TypeId;
 use golem_common::model::{
     AgentFilter, AgentId, AgentInvocation, AgentInvocationOutput, AgentInvocationResult,
     AgentMetadata, AgentStatus, AgentStatusRecord, IdempotencyKey, OwnedAgentId,
@@ -278,9 +296,7 @@ use golem_common::model::{
 use golem_common::model::{PredicateValue, RetryPolicyState, RetryProperties};
 use golem_common::resource_runtime::Uri;
 use golem_common::resource_runtime::{ResourceStore, ResourceTypeId};
-use golem_service_base::error::worker_executor::{
-    GolemSpecificWasmTrap, InterruptKind, WorkerExecutorError,
-};
+use golem_service_base::error::worker_executor::{GolemSpecificWasmTrap, WorkerExecutorError};
 use golem_service_base::model::component::Component;
 use golem_service_base::model::{
     ComponentFileSystemNode, ComponentFileSystemNodeDetails, GetFileSystemNodeResult,
@@ -353,13 +369,16 @@ pub(crate) struct LiveAuthorizationPermit {
 /// before the `Start` is appended, because the request is built without access to the context.
 #[derive(Debug, Clone)]
 pub(crate) struct IdempotencyKeyPosition {
-    parent: IdempotencyKey,
+    parent: golem_common::model::InvocationId,
     logical: Option<OplogIndex>,
 }
 
 impl IdempotencyKeyPosition {
     pub(crate) fn derive(&self, start_index: OplogIndex) -> IdempotencyKey {
-        IdempotencyKey::derived(&self.parent, self.index(start_index))
+        IdempotencyKey::derived(
+            &IdempotencyKey::from_uuid(self.parent.0),
+            self.index(start_index),
+        )
     }
 
     /// The oplog index the key derives from: the logical position, or else the `Start` index.
@@ -386,11 +405,16 @@ pub struct DurableWorkerCtx<Ctx: WorkerCtx> {
     pub(crate) entity_body_finalization: crate::worker::entity_invocation::EntityBodyFinalization,
     pub(crate) tool_trap_disposal: Arc<AtomicBool>,
     producer_disposal_tasks: Option<crate::worker::tasks::NativeReconstructionTasks>,
-    primary_invocation_start_index: Option<OplogIndex>,
-    invocation_principal: Option<Principal>,
+    pub(crate) tool_frontends: Option<Arc<stream_transport::ToolFrontendScope>>,
+    pub(crate) host_initiations: Option<Arc<concurrent::initiation_owner::InitiationOwner<Ctx>>>,
+    schema_producers: stream_outcome::ProducerOutcomeScope,
+    /// The owners of the invocations' schema output tasks; teardown takes and stops them.
+    schema_output_tasks: Mutex<Option<Vec<Arc<crate::worker::tasks::NativeReconstructionTasks>>>>,
     owner_execution: Arc<OwnerExecution>,
     pub(crate) runtime_suspension: Option<Arc<crate::worker::suspension::RuntimeStore>>,
     pub(crate) guest_imports: Arc<durability::GuestImportNumbering>,
+    /// Which invocation each task group of this Store belongs to; see [`attribution`].
+    pub(crate) attribution: attribution::InvocationAttribution,
     _owner_resources: Arc<OwnerRuntimeResources>,
     entity_reconstruction_claim_hook:
         Option<Arc<dyn crate::workerctx::EntityReconstructionClaimHook>>,
@@ -407,23 +431,27 @@ pub struct DurableWorkerCtx<Ctx: WorkerCtx> {
     /// Per-instance cache of resolved typed guest export handles, populated
     /// lazily on first use during invocation dispatch.
     agent_export_funcs: AgentExportFuncs,
+    /// The Store's file locks; dropping the context releases them.
+    file_locks: Option<crate::worker::file_locks::FileLockHolder>,
     _store_alive_guard: StoreAliveGuard,
 }
 
 pub(crate) struct PrimaryInvocationBody {
-    permit: Option<OwnerInvocationPermit>,
+    registration: crate::worker::owner_lane::OwnerInvocationRegistration,
 }
 
-/// Golem's memory accounting covers guest linear memory only.
+/// Golem accounts every Wasmtime memory the same way: guest linear memories and the GC heaps
+/// that Wasmtime grows for the GC proposal through the same limiter callbacks
+/// (`MemoryKind::GcHeap`). GC heap growth takes an admission grant, counts toward the agent's
+/// memory limit and plan quotas. Refusing growth of an existing GC heap allows Wasmtime to
+/// collect before reporting allocation failure; linear memory and initial GC allocation
+/// retain immediate typed failures.
 ///
-/// Wasmtime also grows its internal GC heaps through the same limiter
-/// callbacks, tagged `MemoryKind::GcHeap`. That capacity belongs to the
-/// collector rather than to memory the guest declared, so it is admitted
-/// without taking a grant and correspondingly never releases one. Golem's
-/// engine config leaves the GC proposal disabled (see
-/// `golem_common::wasmtime_config`), so no store should allocate a GC heap in
-/// the first place; the arm is here so that enabling it does not silently start
-/// billing collector capacity as guest memory.
+/// GC heap growth depends on collector timing, so replay can grow differently than the live run
+/// did. Reconstruction reuses prepaid startup bytes and records an absolute
+/// `MemorySizeReconciled` hint at the accounting cutover. Subsequent committed growth records
+/// `GrowMemory` deltas once allocation reconciliation and accounting activation are complete,
+/// even if replay settlement still prevents live effects. Growth is not a checked replay fact.
 pub trait DurableResourceLimiter<Ctx: WorkerCtx> {
     fn durable_worker_ctx(&mut self) -> &mut DurableWorkerCtx<Ctx>;
 
@@ -436,20 +464,12 @@ pub trait DurableResourceLimiter<Ctx: WorkerCtx> {
     ) -> impl Future<Output = wasmtime::Result<bool>> + Send {
         let ctx = self.durable_worker_ctx();
         async move {
-            match kind {
-                MemoryKind::LinearMemory => {
-                    ctx.admit_unshared_memory_growth(current, desired, maximum)
-                        .await
-                }
-                MemoryKind::GcHeap => Ok(true),
-            }
+            ctx.admit_unshared_memory_growth(current, desired, maximum, kind)
+                .await
         }
     }
 
-    fn durable_memory_grown(&mut self, current: usize, desired: usize, kind: MemoryKind) -> bool {
-        if kind != MemoryKind::LinearMemory {
-            return false;
-        }
+    fn durable_memory_grown(&mut self, current: usize, desired: usize) -> bool {
         let delta = desired.saturating_sub(current) as u64;
         if delta > 0 {
             self.durable_worker_ctx().increase_memory(delta);
@@ -459,10 +479,8 @@ pub trait DurableResourceLimiter<Ctx: WorkerCtx> {
         }
     }
 
-    fn durable_memory_grow_failed(&mut self, kind: MemoryKind) -> wasmtime::Result<()> {
-        if kind == MemoryKind::LinearMemory {
-            self.durable_worker_ctx().unshared_memory_growth_failed();
-        }
+    fn durable_memory_grow_failed(&mut self) -> wasmtime::Result<()> {
+        self.durable_worker_ctx().unshared_memory_growth_failed();
         Ok(())
     }
 }
@@ -510,14 +528,24 @@ const INSTALLED_CHILD_CARD_ID_CONTEXT: &str = "golem:permissions:installed-child
 const SCOPE_CARD_ID_CONTEXT: &str = "golem:permissions:scope-card-id:v1";
 const UUID_V7_MAX_TIMESTAMP: u64 = (1_u64 << 48) - 1;
 
-/// Guard for the per-invocation wall-clock deadline; see
-/// [`DurableWorkerCtx::arm_invocation_deadline`]. Holds the shared latch and the timer task;
-/// dropping it aborts the timer and clears the latch so the deadline never outlives its
-/// invocation.
+/// Guard for the per-invocation wall-clock deadline of one invocation; see
+/// [`DurableWorkerCtx::arm_invocation_deadline`]. Holds the deadline's state and the timer
+/// task; dropping it aborts the timer and withdraws a fired deadline from the Store's count of
+/// exceeded deadlines, so the deadline never outlives its invocation.
 pub struct InvocationDeadline {
-    latch: Arc<AtomicBool>,
+    state: Arc<std::sync::Mutex<InvocationDeadlineState>>,
+    exceeded: Arc<AtomicUsize>,
     duration: Option<Duration>,
     timer: Option<tokio::task::JoinHandle<()>>,
+}
+
+/// The state of one invocation deadline. The timer moves `Armed` to `Fired`, and
+/// [`InvocationDeadline::disarm`] moves `Armed` to `Disarmed`; whichever comes first wins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InvocationDeadlineState {
+    Armed,
+    Fired,
+    Disarmed,
 }
 
 /// Guard for the post-completion tail-work deadline. When the deadline fires it cooperatively
@@ -606,7 +634,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 parent,
                 call_mode,
                 activation: scope.activation().clone(),
-                principal: self.invocation_principal(),
+                caller: self.invocation_caller(),
                 descriptor: golem_common::model::entity::EntityInvocationDescriptor::Tool(
                     golem_common::model::entity::ToolInvocationDescriptor {
                         attempt_ordinal: 0,
@@ -676,6 +704,9 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     pub(crate) fn dispose_trapped_guest_resources(&mut self) {
         *self.table.lock().unwrap() = ResourceTable::new();
         drop(self.filesystem_preopen.take());
+        self.state.open_filesystem_input_streams.clear();
+        self.state.open_filesystem_output_streams.clear();
+        drop(self.file_locks.take());
     }
 
     /// The idempotency key of an accessor call. It takes the next entity logical position, so an
@@ -692,7 +723,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             parent: self
                 .state
                 .get_current_idempotency_key()
-                .unwrap_or(IdempotencyKey::fresh()),
+                .unwrap_or_else(|| Uuid::new_v4().into()),
             logical,
         }
     }
@@ -715,14 +746,14 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             .expect("ResourceTable mutex must never fail")
     }
 
-    pub(crate) fn register_filesystem_input_stream(&mut self, rep: u32) {
-        self.state.open_filesystem_input_streams.insert(rep);
+    pub fn register_filesystem_input_stream(&mut self, rep: u32, stream: FileInputStream) {
+        self.state.open_filesystem_input_streams.insert(rep, stream);
     }
 
-    pub(crate) fn register_filesystem_output_stream(&mut self, rep: u32) {
+    pub fn register_filesystem_output_stream(&mut self, rep: u32, stream: FileOutputStream) {
         self.state
             .open_filesystem_output_streams
-            .insert(rep, FilesystemOutputStreamState);
+            .insert(rep, stream);
     }
 
     /// Returns whether the given direction of a TCP socket's one-shot stream has
@@ -734,11 +765,11 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         direction: TcpSocketStreamDirection,
     ) -> bool {
         self.state
-            .tcp_taken_streams
+            .socket_entries
             .get(&socket_rep)
             .map(|taken| match direction {
-                TcpSocketStreamDirection::Send => taken.send,
-                TcpSocketStreamDirection::Receive => taken.receive,
+                TcpSocketStreamDirection::Send => taken.send_taken,
+                TcpSocketStreamDirection::Receive => taken.receive_taken,
             })
             .unwrap_or(false)
     }
@@ -749,18 +780,15 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         socket_rep: u32,
         direction: TcpSocketStreamDirection,
     ) {
-        let taken = self.state.tcp_taken_streams.entry(socket_rep).or_default();
+        let taken = self
+            .state
+            .socket_entries
+            .get_mut(&socket_rep)
+            .expect("TCP socket entry");
         match direction {
-            TcpSocketStreamDirection::Send => taken.send = true,
-            TcpSocketStreamDirection::Receive => taken.receive = true,
+            TcpSocketStreamDirection::Send => taken.send_taken = true,
+            TcpSocketStreamDirection::Receive => taken.receive_taken = true,
         }
-    }
-
-    /// Drops the shadow taken-state for a TCP socket resource. Called from the
-    /// socket `drop` so a later resource-table rep reuse cannot inherit stale
-    /// taken flags.
-    pub(crate) fn forget_tcp_taken_streams(&mut self, socket_rep: u32) {
-        self.state.tcp_taken_streams.remove(&socket_rep);
     }
 
     fn io_ctx(&mut self) -> &mut IoCtx {
@@ -786,12 +814,6 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         self.filesystem
     }
 
-    pub(crate) async fn acquire_owner_filesystem_inspection(
-        &self,
-    ) -> Result<crate::worker::owner_lane::OwnerLaneExclusiveGuard, WorkerExecutorError> {
-        Ok(self.owner_execution.lane().acquire_exclusive().await)
-    }
-
     pub fn created_by(&self) -> AccountId {
         self.state.created_by
     }
@@ -804,7 +826,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         &self.state.created_by_email
     }
 
-    pub fn parsed_agent_id(&self) -> Option<ParsedAgentId> {
+    pub fn parsed_agent_id(&self) -> Option<ParsedAgentKey> {
         self.state.owner_context.agent().cloned()
     }
 
@@ -916,12 +938,13 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     async fn emit_log_event(&self, event: InternalWorkerEvent) {
         let trace_context = self
             .state
+            .invocation_state()
             .invocation_context
-            .span_origin(&self.state.current_span_id)
+            .span_origin(&self.state.invocation_state().current_span_id)
             .map(
                 |(trace_id, _)| golem_common::model::oplog::LogTraceContext {
                     trace_id,
-                    span_id: self.state.current_span_id.clone(),
+                    span_id: self.state.invocation_state().current_span_id.clone(),
                 },
             );
         logging::policy::emit_log_event_with_state::<Ctx>(
@@ -942,6 +965,12 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
 }
 
 impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
+    /// The index of the `AgentInvocationFinished` entry of the last invocation of this Store that
+    /// completed, replayed or live, and can change the state of the agent.
+    pub(crate) fn last_state_change(&self) -> Option<OplogIndex> {
+        self.state.last_state_change
+    }
+
     pub(crate) fn live_stream_event_capacity(&self) -> usize {
         self.state
             .config
@@ -952,6 +981,11 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
 
     /// Whether the worker is currently being interrupted through the Golem API
     /// (`ExecutionStatus::Interrupting`), independent of the invocation-deadline latch.
+    /// The index of the oplog entry that replay consumed last.
+    pub fn last_replayed_index(&self) -> OplogIndex {
+        self.state.replay_state.last_replayed_index()
+    }
+
     pub fn is_interrupting(&self) -> bool {
         matches!(
             &*self.execution_status.read().unwrap(),
@@ -997,10 +1031,6 @@ pub trait DurableWorkerCtxView<Ctx: WorkerCtx> {
     fn durable_ctx_mut(&mut self) -> &mut DurableWorkerCtx<Ctx>;
 }
 
-pub(crate) struct OperatorAuthorizedOplogProcessorInvocationGuard {
-    active: Arc<AtomicBool>,
-}
-
 /// Invocation scope an entity Store inherits from the Store that started its invocation. Tool and
 /// middleware code acts as if it were inlined in the owner agent, so the inherited scope follows
 /// the primary Store's rules: it applies as soon as it is installed, its roots are checked at the
@@ -1036,19 +1066,12 @@ pub(crate) enum FinishReplayToLive {
 pub(crate) struct PendingReplayToLive {
     #[allow(dead_code)] // The fixed transition target remains available for diagnostics.
     replay_target: OplogIndex,
-    role: ReplayToLiveRole,
-    replaying_incomplete_entity: bool,
-    tool_entity: bool,
-    tool_operation: Option<tool::operation::OwnerToolOperation>,
-    local_live_tail: Arc<AtomicBool>,
+    finalization: LiveFinalization,
     linear_memory: LinearMemoryTracker,
 }
 
 const TOOL_ATTACHMENT_LIVE_ADMISSION_REJECTED: &str =
     "Tool attachment live-memory admission was exhausted";
-
-const TOOL_ATTACHMENT_LIVE_ADMISSION_CANCELLED: &str =
-    "Tool attachment live-memory admission was cancelled";
 
 /// A failed replay of the recorded invocations of a start.
 struct ReplayFailure {
@@ -1056,6 +1079,8 @@ struct ReplayFailure {
     /// Whether the replay after an application snapshot diverged from the oplog with a typed
     /// divergence while the start still replayed it.
     diverged: bool,
+    /// Where the failure of the replayed invocation came from, when an invocation failed.
+    provenance: Option<FailureProvenance>,
 }
 
 /// Why a pending automatic update did not reach the end of its replay.
@@ -1076,23 +1101,11 @@ struct TransactionProtocol {
     _live_call_permit: concurrent::LiveCallPermit,
 }
 
-#[derive(Debug)]
-pub(crate) struct FilesystemOutputStreamState;
-
 /// Direction of a P3 TCP one-shot stream acquisition (`send` vs `receive`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TcpSocketStreamDirection {
     Send,
     Receive,
-}
-
-/// Tracks which of a TCP socket's one-shot `send`/`receive` streams have been
-/// acquired by the durable wrappers. Mirrors the wasmtime native per-socket
-/// taken flags so replay can rehydrate them deterministically.
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct TcpTakenStreams {
-    send: bool,
-    receive: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1132,7 +1145,11 @@ struct PrivateDurableWorkerState {
     created_by: AccountId,
     owner_context: ResolvedOwnerContext,
     created_by_email: AccountEmail,
-    current_idempotency_key: Option<IdempotencyKey>,
+    /// The same attribution as [`DurableWorkerCtx::attribution`], so the state's own readers
+    /// resolve their invocation.
+    attribution: attribution::InvocationAttribution,
+    /// The execution state of each invocation of this Store; see [`execution_state`].
+    invocations: execution_state::Invocations,
     /// Store-local child positions under an entity seed.
     entity_logical_key_position: Option<OplogIndex>,
     rpc: Arc<dyn Rpc>,
@@ -1140,17 +1157,10 @@ struct PrivateDurableWorkerState {
     resources: HashMap<AgentResourceId, (ResourceTypeId, ResourceAny)>,
     last_resource_id: AgentResourceId,
     replay_state: ReplayState,
-    /// The invocation's fixed initial mode for entity Stores. Primary Stores follow the shared
-    /// published replay state instead.
-    entity_execution_mode: Option<InvocationExecutionMode>,
-    /// Per-Store live continuation after this entity's matching historical call was removed by a
-    /// replay jump while sibling Stores still have owner-oplog reconstruction work.
-    local_live_tail: Arc<AtomicBool>,
+    store_replay_state: StoreReplayState,
 
     /// Custom durable invocations whose committed logical `Start` is currently executing live.
     active_custom_invocations: HashMap<OplogIndex, ActiveCustomInvocation>,
-    /// Next tool invocation attempt ordinal in each durable parent namespace.
-    tool_invocation_attempt_ordinals: HashMap<OwnerInvocationId, u64>,
     /// Live custom invocation ownership scopes, keyed by their process-local resource identity.
     custom_invocation_scopes: HashMap<u64, OpenCustomInvocationScope>,
     next_custom_invocation_scope_id: u64,
@@ -1172,55 +1182,35 @@ struct PrivateDurableWorkerState {
     /// WebSocket connection state indexed by websocket resource rep.
     open_websocket_connections: HashMap<u32, WebSocketConnectionState>,
 
-    /// Tracks file-backed wasi output streams so quota charging can be based on
-    /// actual file growth instead of requested write size.
-    open_filesystem_output_streams: HashMap<u32, FilesystemOutputStreamState>,
+    /// The file streams of `write-via-stream` and `append-via-stream`, by the rep of their
+    /// resource. The durable host runs their operations.
+    open_filesystem_output_streams: HashMap<u32, FileOutputStream>,
 
-    /// Reps of file-backed wasi input streams created by `read_via_stream`. Used together with
-    /// [`Self::file_stream_pollables`] to identify pollables whose backing operation re-executes
-    /// during replay.
-    open_filesystem_input_streams: HashSet<u32>,
+    /// The file streams of `read-via-stream`, by the rep of their resource. The durable host runs
+    /// their operations.
+    open_filesystem_input_streams: HashMap<u32, FileInputStream>,
 
-    /// Reps of pollables subscribed to file-backed input/output streams. Reads/writes on file
-    /// streams are not persisted — they re-execute against the restored filesystem during replay —
-    /// but their readiness is driven by a background host task that a live `io::poll::poll` /
-    /// `pollable::ready` actually awaited before its result was recorded. When such a poll is
-    /// replayed, the executor must await the real readiness of these pollables before handing the
-    /// guest the recorded result; otherwise the guest's read/poll loop observes a not-yet-ready
-    /// stream after a "ready" poll and issues more polls than were recorded, diverging from the
-    /// oplog.
-    file_stream_pollables: HashSet<u32>,
-
-    tcp_connect_replay: sockets::tcp::TcpConnectReplay,
+    /// The hostnames that this Store's completed address lookups linked to addresses, for the
+    /// grant check of socket connects and datagrams.
+    resolved_names: sockets::resolved_names::SharedResolvedNames,
+    secret_stand_ins: secrets::disguise::StandIns,
+    /// The resolver of the Store's `golem:network/dns` lookups, built at the first lookup.
+    dns_resolver: Option<hickory_resolver::TokioResolver>,
     open_tcp_input_streams: HashSet<u32>,
     open_tcp_output_streams: HashSet<u32>,
     /// Deadlines of executor-owned P2 timer pollables, removed only after resource deletion.
     p2_timer_deadlines: HashMap<u32, std::time::Instant>,
 
-    /// Shadow of the wasmtime P3 TCP one-shot `send`/`receive` stream-taken flags,
-    /// keyed by TCP socket resource rep. The durable wrappers replay `send`/`receive`
-    /// from the oplog instead of invoking the native host call, so the native
-    /// "taken" state is not advanced on replay. This map records which directions
-    /// were acquired so a post-replay second call returns `InvalidState` exactly as
-    /// uninterrupted execution would. Reconstructed on replay from the durable
-    /// acquire calls and cleared when the socket resource is dropped.
-    tcp_taken_streams: HashMap<u32, TcpTakenStreams>,
+    socket_entries: sockets::SocketEntries,
 
     snapshotting_mode: bool,
+    recovery_snapshot_load: bool,
 
-    /// Tracks whether the currently executing invocation is restricted to read-only side effects.
-    /// When `ReadOnly`, outgoing HTTP and RPC host calls are trapped before any oplog entry is
-    /// written. Defaults to `Normal` and is reset on every invocation exit path.
-    invocation_strictness: InvocationStrictness,
-
-    /// Name of the agent method currently being invoked under read-only strictness. Captured at
-    /// the invocation entry point so it can be reported in `AgentError::ReadOnlyViolation`.
-    read_only_method_name: Option<String>,
-
-    /// Oplog-processor plugin calls are admitted by the operator when the plugin is installed,
-    /// outside the per-agent permission-card model. This is set only while dispatching the
-    /// executor-created `ProcessOplogEntries` invocation and reset before invocation teardown.
-    operator_authorized_oplog_processor_invocation: Arc<AtomicBool>,
+    /// The index of the `AgentInvocationFinished` entry of the last invocation of this Store that
+    /// completed and can change the state of the agent, replayed or live. A `read_only` agent
+    /// method cannot. Replay sets it from the history after the baseline of the start, so after a
+    /// restart it still points at a change that no later automatic snapshot record holds.
+    last_state_change: Option<OplogIndex>,
 
     component_metadata: Component,
     owner_component_metadata: Option<Arc<Component>>,
@@ -1229,15 +1219,10 @@ struct PrivateDurableWorkerState {
     authority_wallet: Arc<WalletSnapshot>,
     card_boundary: Weak<CardEventBoundary>,
     replay_applications: VecDeque<Arc<replay_application::ReplayApplication>>,
-    agent_effective_surface: golem_common::model::card::EffectiveSurface,
     agent_wallet_cards: WalletCards,
-    invocation_scope_card: Option<ScopeCard>,
-    invocation_scope_root_cards: BTreeMap<CardId, StoredCard>,
-    invocation_scope_handles: HashMap<u32, Vec<CardId>>,
     /// Invocation scope an entity Store inherits from the Store that started its current entity
     /// invocation. It bounds the entity's effective surface but is not exposed as a wallet handle.
     inherited_invocation_scope: Option<InheritedInvocationScope>,
-    scope_interest: Option<Arc<crate::services::card_interest::CardInterestContribution>>,
     /// Cards the owner worker has revoked. Revocation events are drained by whichever of the
     /// owner's Stores reaches a boundary first, so every Store excludes these cards from its
     /// surfaces instead of relying on draining every event itself.
@@ -1245,12 +1230,7 @@ struct PrivateDurableWorkerState {
     wallet_id_hash: [u8; 32],
     wallet_generation: u64,
     published_authority_generation: Arc<AtomicU64>,
-    processed_authority_generation: u64,
-    authority_initialized: bool,
-    next_authority_expiration: Option<DateTime<Utc>>,
 
-    invocation_context: InvocationContext,
-    current_span_id: SpanId,
     forward_trace_context_headers: bool,
     set_outgoing_http_idempotency_key: bool,
 
@@ -1273,21 +1253,8 @@ struct PrivateDurableWorkerState {
     /// `Some(policy)` = set/overwrite, `None` = tombstone (removed).
     /// Applied on top of base policies from agent_config during `named_retry_policies()`.
     runtime_retry_policy_mutations: BTreeMap<String, Option<NamedRetryPolicy>>,
-
-    /// Maps child pollable rep → parent FutureInvokeResult rep.
-    /// Used to finalize deferred parent deletion when a child pollable is dropped.
-    rpc_pollable_to_parent: HashMap<u32, u32>,
-
-    /// The **global fallback** retry point: the index attached to an `Error` entry for a trap that
-    /// happens outside any in-flight durable call. It is maintained by `begin_function` /
-    /// transaction begin and the explicit HTTP/RPC retry-point writes, so it normally tracks the
-    /// last persisted side effect / open scope `Start`.
-    ///
-    /// An in-flight durable call no longer mirrors its own retry point into this field: a concurrent
-    /// durable call carries its retry grouping in its call-owned `execution_scope`
-    /// (`durable_host::concurrent`, read by `ScopedRetryHost`) and in the semantic-trap error
-    /// marker, so an overlapping call completing cannot clobber a sibling's grouping.
-    current_retry_point: OplogIndex,
+    /// The identity of the next retry policy scope a task opens in this Store.
+    next_retry_policy_scope_id: u64,
 
     /// Transaction-owned protocol terminals. Each entry holds a host-call permit until closed.
     transaction_protocols: HashMap<OplogIndex, TransactionProtocol>,
@@ -1300,13 +1267,13 @@ struct PrivateDurableWorkerState {
     /// [`tail_work::TailWorkTracker`]) before `AgentInvocationFinished` is written.
     tail_work: tail_work::TailWorkTracker,
 
-    /// Latched when the current invocation's wall-clock deadline
-    /// (`limits.max_invocation_duration`) has been exceeded. Shared with the deadline timer task
-    /// (see [`DurableWorkerCtx::arm_invocation_deadline`]); read by `check_interrupt` (epoch
-    /// callback) and `create_interrupt_signal` so both executing wasm and newly created
-    /// cooperative parks observe the deadline. Cleared when the deadline is (re-)armed and when
-    /// its guard drops at the invocation boundary.
-    invocation_deadline_exceeded: Arc<AtomicBool>,
+    /// The number of invocation deadlines (`limits.max_invocation_duration`) that fired and
+    /// whose guards live. Each running invocation arms its own deadline (see
+    /// [`DurableWorkerCtx::arm_invocation_deadline`]); a fired one stops the agent like a trap.
+    /// Read by `check_interrupt` (epoch callback) and `create_interrupt_signal` so both executing
+    /// wasm and newly created cooperative parks observe a fired deadline. A guard that drops at
+    /// its invocation's boundary withdraws its deadline.
+    invocation_deadlines_exceeded: Arc<AtomicUsize>,
 
     /// Latched when post-completion tail work exceeds its settlement deadline. Cooperative park
     /// points and the epoch callback observe this just like the invocation deadline, but the
@@ -1328,8 +1295,6 @@ struct PrivateDurableWorkerState {
     /// wallet-independent calls must not extend target-only history while that outcome is pending.
     automatic_update_unsettled: bool,
 
-    /// Stores the phantom ID associated with the currently replayed oplog region. Forks can change it
-    current_phantom_id: Option<Uuid>,
     last_snapshot_index: Option<OplogIndex>,
     /// The baseline of the start: the column of the start outcome table.
     baseline_role: BaselineRole,
@@ -1343,24 +1308,33 @@ struct PrivateDurableWorkerState {
     /// A protocol refusal ended replay without granting live authority.
     authoritative_replay_failure: Arc<AtomicBool>,
 
-    /// Number of outgoing HTTP calls made in the current invocation (live only, not replayed).
-    /// Reset to 0 at the start of each exported function invocation.
-    http_call_count: u64,
+    /// The bootstrap phase of the primary Store while its core initializer runs.
+    bootstrap: Option<BootstrapPhase>,
+    /// The bootstrap range of this generation: the first `Start` to the last entry of the
+    /// durable calls that the core initializer appended or claimed. `None` when it made none.
+    bootstrap_range: Option<OplogRegion>,
+
     /// Per-invocation HTTP call limit from the account's Plan.
     per_invocation_http_call_limit: u64,
 
-    /// Number of RPC calls made in the current invocation (live only, not replayed).
-    /// Reset to 0 at the start of each exported function invocation.
-    rpc_call_count: u64,
     /// Per-invocation RPC call limit from the account's Plan.
     per_invocation_rpc_call_limit: u64,
-
-    /// Zero-based ordinal of the next successfully derived invocation-local scope card.
-    scope_card_mint_ordinal: u64,
 
     /// Shared per-account resource limit entry. Used to record monthly HTTP/RPC call consumption
     /// and to check remaining budgets from the epoch callback.
     resource_limit_entry: Arc<AtomicResourceEntry>,
+}
+
+/// The observation of the durable calls that a core initializer makes inside `instantiate`.
+struct BootstrapPhase {
+    /// The main cursor, while a bootstrap cursor stands in its place in `replay_state`.
+    main: Option<ReplayState>,
+    /// The lowest `Start` index that the initializer appended or claimed.
+    first_start: Option<OplogIndex>,
+    /// The last replayed non-hint index of the active cursor when the phase began.
+    replayed_before: OplogIndex,
+    /// The last appended non-hint index of the oplog when the phase began.
+    appended_before: Option<OplogIndex>,
 }
 
 #[derive(Clone)]
@@ -1374,11 +1348,15 @@ pub(crate) struct WakeupScheduler {
 }
 
 impl WakeupScheduler {
-    pub(crate) async fn sleep_until(&self, when: DateTime<Utc>) -> Result<(), WorkerExecutorError> {
+    pub(crate) async fn sleep_until(
+        &self,
+        when: jiff::Timestamp,
+    ) -> Result<(), WorkerExecutorError> {
         let promise_id = self
             .promise_service
             .create(
-                &self.owned_agent_id.agent_id,
+                &self.owned_agent_id,
+                self.target_worker_fingerprint,
                 self.oplog.current_oplog_index().await,
             )
             .await?;
@@ -1397,11 +1375,20 @@ impl WakeupScheduler {
             .await;
         debug!(
             "Schedule added to awake suspended worker at {} with id {}",
-            when.to_rfc3339(),
+            when.to_string(),
             schedule_id
         );
 
         Ok(())
+    }
+}
+
+fn overlay_retry_policy_scopes(
+    mutations: &mut BTreeMap<String, Option<NamedRetryPolicy>>,
+    scopes: &[durability::RetryPolicyScope],
+) {
+    for scope in scopes {
+        mutations.insert(scope.policy.name.clone(), Some(scope.policy.clone()));
     }
 }
 
@@ -1421,6 +1408,23 @@ impl PrivateDurableWorkerState {
     /// agent config, environment-level policies (fetched dynamically via EnvironmentStateService),
     /// and runtime overlay.
     pub async fn named_retry_policies(&mut self) -> Vec<NamedRetryPolicy> {
+        let mutations = self.retry_policy_mutations();
+        self.named_retry_policies_with(&mutations).await
+    }
+
+    /// The named retry policies for the retry decision of a guest trap: the agent-wide policies
+    /// overlaid with the retry policy scopes that a task of the invocation had open after its
+    /// latest scope change.
+    pub async fn guest_trap_retry_policies(&mut self) -> Vec<NamedRetryPolicy> {
+        let mut mutations = self.runtime_retry_policy_mutations.clone();
+        overlay_retry_policy_scopes(&mut mutations, &self.invocation_state().trap_retry_scopes);
+        self.named_retry_policies_with(&mutations).await
+    }
+
+    async fn named_retry_policies_with(
+        &mut self,
+        mutations: &BTreeMap<String, Option<NamedRetryPolicy>>,
+    ) -> Vec<NamedRetryPolicy> {
         // Tier 0: default catch-all policy from GolemConfig (priority 0, Predicate::True)
         let default_policy = NamedRetryPolicy::default_from_config(&self.config.retry);
 
@@ -1442,8 +1446,18 @@ impl PrivateDurableWorkerState {
             default_policy,
             agent_config_policies,
             environment_policies,
-            &self.runtime_retry_policy_mutations,
+            mutations,
         )
+    }
+
+    /// The agent-wide runtime retry policy mutations, overlaid with the retry policy scopes open
+    /// in the task the running host code belongs to. The innermost scope with a name wins.
+    pub fn retry_policy_mutations(&self) -> BTreeMap<String, Option<NamedRetryPolicy>> {
+        let mut mutations = self.runtime_retry_policy_mutations.clone();
+        if let Some(context) = self.attribution.guest_task_context() {
+            overlay_retry_policy_scopes(&mut mutations, &context.retry_scopes);
+        }
+        mutations
     }
 
     /// Apply a set-retry-policy mutation (from oplog replay or live execution).
@@ -1480,10 +1494,12 @@ impl PrivateDurableWorkerState {
         self.live_host_calls.load(Ordering::Acquire) > 0
     }
 
-    /// Activity tracker for Golem-spawned store background tasks; used to delay invocation
-    /// completion until every spawned task is either finished or parked in a recognized safe wait.
+    /// The per-worker activity tracker of Golem-spawned store tasks, which delays invocation
+    /// completion until every spawned task is finished or parked in a recognized safe wait. It also
+    /// counts on the invocation the running host code belongs to.
     pub fn tail_work_tracker(&self) -> tail_work::TailWorkTracker {
-        self.tail_work.clone()
+        self.tail_work
+            .counting_on(&self.invocation_state().tail_work)
     }
 
     fn wakeup_scheduler(
@@ -1519,7 +1535,7 @@ impl PrivateDurableWorkerState {
     /// add a tier here: with overlapping sibling scopes there is no meaningful "innermost" scope, so
     /// grouping is driven by the explicitly-maintained `current_retry_point` instead.
     fn effective_retry_point(&self) -> OplogIndex {
-        self.current_retry_point
+        self.invocation_state().retry_point
     }
 
     pub fn current_idempotency_key_oplog_index(&mut self, oplog_index: OplogIndex) -> OplogIndex {
@@ -1557,15 +1573,8 @@ impl PrivateDurableWorkerState {
 
     /// Returns whether we are in live mode where we are executing new calls.
     pub fn is_live(&self) -> bool {
-        store_is_live(
-            self.entity_execution_mode,
-            self.local_live_tail.load(Ordering::Acquire),
-            self.replay_state.is_live_published(),
-        )
-    }
-
-    pub(crate) fn local_live_tail(&self) -> Arc<AtomicBool> {
-        self.local_live_tail.clone()
+        self.store_replay_state
+            .is_live(self.replay_state.is_live_published())
     }
 
     /// Whether a durable call that would claim a recorded `Start` may skip replay and record a new
@@ -1584,7 +1593,8 @@ impl PrivateDurableWorkerState {
     /// call's own quota class.
     pub fn durable_call_is_live(&self) -> bool {
         self.is_live()
-            && (self.entity_execution_mode == Some(InvocationExecutionMode::Live)
+            && (self.store_replay_state.initial_entity_mode()
+                == Some(InvocationExecutionMode::Live)
                 || !self.replay_state.has_unclaimed_retained_starts())
     }
 
@@ -1599,20 +1609,96 @@ impl PrivateDurableWorkerState {
     /// bounded by the recorded prefix of one recovered invocation.
     pub fn durable_call_is_fresh(&self, quota: QuotaClass) -> bool {
         self.is_live()
-            && (self.entity_execution_mode == Some(InvocationExecutionMode::Live)
+            && (self.store_replay_state.initial_entity_mode()
+                == Some(InvocationExecutionMode::Live)
                 || !self.replay_state.retains_unclaimed_start_charged_to(quota))
+    }
+
+    /// Records that the core initializer appended or claimed the `Start` at `start_index`, while
+    /// a bootstrap phase observes it.
+    fn observe_bootstrap_start(&mut self, start_index: OplogIndex) {
+        if let Some(phase) = &mut self.bootstrap {
+            phase.first_start = Some(
+                phase
+                    .first_start
+                    .map_or(start_index, |first| first.min(start_index)),
+            );
+        }
+    }
+
+    /// Refuses `call` with a divergence while the core initializer runs on a bootstrap cursor,
+    /// which replays its bootstrap block or records the block of an update target. Every later
+    /// start from the restore point that names the block replays it on a strict cursor, which
+    /// holds no invocation and no owner wallet and can only return recorded results.
+    fn refuse_on_bootstrap_cursor(
+        &self,
+        call: impl std::fmt::Display,
+    ) -> Result<(), WorkerExecutorError> {
+        if self
+            .bootstrap
+            .as_ref()
+            .is_some_and(|phase| phase.main.is_some())
+        {
+            Err(WorkerExecutorError::unexpected_oplog_entry(
+                self.replay_state.last_replayed_index().next(),
+                "a direct read call of the core initializer",
+                format!(
+                    "the core initializer may make only direct reads outside the permission-card and fork families, because recovery replays its bootstrap block before it loads a snapshot, but it called {call}"
+                ),
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Admits a direct durable call of the core initializer while a bootstrap cursor replays its
+    /// bootstrap block: only a read outside the permission-card and fork families, whose replay
+    /// depends on nothing but the block.
+    fn check_bootstrap_admission(
+        &self,
+        function_type: &DurableFunctionType,
+        host_function: &HostFunctionName,
+    ) -> Result<(), WorkerExecutorError> {
+        let read = matches!(
+            function_type,
+            DurableFunctionType::ReadLocal | DurableFunctionType::ReadRemote
+        );
+        let excluded_family = matches!(
+            host_function,
+            HostFunctionName::GolemApiDeriveCard
+                | HostFunctionName::GolemApiInstallCard
+                | HostFunctionName::GolemPermissionsDerivePersist
+                | HostFunctionName::GolemPermissionsRevokePersist
+                | HostFunctionName::GolemPermissionsInstallChildPersist
+                | HostFunctionName::GolemPermissionsInstallTransfer
+                | HostFunctionName::GolemPermissionsInspectDecision
+                | HostFunctionName::GolemPermissionsDeriveDecision
+                | HostFunctionName::GolemPermissionsDeriveFromWalletDecision
+                | HostFunctionName::GolemPermissionsDeriveScopeDecision
+                | HostFunctionName::GolemPermissionsInstallDecision
+                | HostFunctionName::GolemApiFork
+                | HostFunctionName::GolemApiForkWorker
+        );
+        if read && !excluded_family {
+            Ok(())
+        } else {
+            self.refuse_on_bootstrap_cursor(format_args!("{host_function} as {function_type:?}"))
+        }
     }
 
     /// Whether this Store is an incomplete entity that already continued live locally while the
     /// shared cursor may still replay other owners' records. See
     /// [`ReplayState::claim_start_for_store`].
     pub(crate) fn store_continued_live(&self) -> bool {
-        self.entity_execution_mode == Some(InvocationExecutionMode::ReplayingIncomplete)
-            && self.is_live()
+        self.store_replay_state.continued_live()
     }
 
     fn durability_is_suppressed(&self) -> bool {
         self.snapshotting_mode
+    }
+
+    pub(crate) fn is_recovery_snapshot_load(&self) -> bool {
+        self.durability_is_suppressed() && (self.recovery_snapshot_load || !self.is_live())
     }
 
     /// Returns whether we are in replay mode where we are replaying old calls.
@@ -1620,17 +1706,143 @@ impl PrivateDurableWorkerState {
         !self.is_live()
     }
 
-    pub fn get_current_idempotency_key(&self) -> Option<IdempotencyKey> {
-        self.current_idempotency_key.clone()
+    /// The idempotency key of the invocation the running host code belongs to.
+    pub fn get_current_idempotency_key(&self) -> Option<golem_common::model::InvocationId> {
+        self.attributed_key().invocation_id()
     }
 
-    pub fn set_current_idempotency_key(&mut self, invocation_key: IdempotencyKey) {
-        self.current_idempotency_key = Some(invocation_key);
+    /// The invocation whose entry the running host code reads; see [`Invocations::key`].
+    pub fn attributed_key(&self) -> attribution::InvocationKey {
+        self.invocations.key(self.attribution.resolve())
+    }
+
+    /// Begins the invocation the invocation loop runs next.
+    pub fn set_current_idempotency_key(
+        &mut self,
+        invocation_key: golem_common::model::InvocationId,
+    ) {
+        let key = attribution::InvocationKey::Invocation(invocation_key);
+        self.invocations.begin(key);
+        self.retain_open_export_returns();
+        self.invocations.loop_entry_mut().result_recorded_at_return = false;
+        self.tail_work.end_invocation();
+    }
+
+    /// Makes the open invocation `invocation_key` the one the invocation loop acts on; see
+    /// [`execution_state::Invocations::focus`].
+    fn focus_invocation(&mut self, invocation_key: attribution::InvocationKey) {
+        self.invocations.focus(invocation_key);
+    }
+
+    /// Makes the agent-level entry the one the invocation loop acts on; see
+    /// [`execution_state::Invocations::focus_agent_level`].
+    fn focus_agent_level(&mut self) {
+        self.invocations.focus_agent_level();
+    }
+
+    /// Marks whether the export call of the open invocation `invocation_key` is in flight; see
+    /// [`execution_state::Invocations::begin`].
+    fn set_invocation_in_flight(
+        &mut self,
+        invocation_key: attribution::InvocationKey,
+        in_flight: bool,
+    ) {
+        self.invocations.set_in_flight(invocation_key, in_flight);
+    }
+
+    /// Forgets the export return signals of the invocations whose entries closed: their late work
+    /// reads the entry of the invocation the loop runs.
+    fn retain_open_export_returns(&self) {
+        let invocations = &self.invocations;
+        self.attribution.retain_export_returned(|key| {
+            key == invocations.loop_key() || invocations.is_open(key)
+        });
+    }
+
+    /// Sets the `AgentInvocationStarted` index of the invocation the loop runs.
+    pub fn set_loop_invocation_start_index(&mut self, start_index: OplogIndex) {
+        self.invocations.loop_entry_mut().start_index = Some(start_index);
+        self.tail_work.begin_invocation(start_index);
+    }
+
+    /// Records that the invocation the loop runs closed at its `AgentInvocationSettled`. The live
+    /// work of a parked store task that needs an invocation then waits for the next one
+    /// ([`tail_work::TailActivity::park_until_invocation`]).
+    pub(crate) fn close_loop_invocation(&mut self) {
+        let start_index = self.invocations.get(None).start_index;
+        if start_index.is_some() && self.tail_work.current_invocation() == start_index {
+            self.tail_work.end_invocation();
+        }
+        self.invocations.close(self.invocations.loop_key());
+    }
+
+    /// Ends the loop's invocation without beginning another, as an entity Store does when its
+    /// entity invocation scope is removed.
+    pub fn clear_current_idempotency_key(&mut self) {
+        self.invocations
+            .begin(attribution::InvocationKey::AgentLevel);
+        self.retain_open_export_returns();
+        self.invocations.loop_entry_mut().result_recorded_at_return = false;
+        self.tail_work.end_invocation();
+    }
+
+    /// The execution state of the invocation the running host code belongs to.
+    pub fn invocation_state(&self) -> &execution_state::InvocationExecutionState {
+        self.invocations.get(self.attribution.resolve())
+    }
+
+    pub fn invocation_state_mut(&mut self) -> &mut execution_state::InvocationExecutionState {
+        let attributed = self.attribution.resolve();
+        self.invocations.get_mut(attributed)
+    }
+
+    /// The execution state of exactly the invocation that the calling code is attributed to,
+    /// while that invocation's entry lives.
+    pub fn own_invocation_state_mut(
+        &mut self,
+    ) -> Option<&mut execution_state::InvocationExecutionState> {
+        let attributed = self.attribution.resolve();
+        self.invocations.own_mut(attributed)
+    }
+
+    /// The authority of the invocation the calling code is attributed to, as that code sees it:
+    /// code of a call made before the invocation's final outcome keeps the scope card that the
+    /// final outcome hides (see [`execution_state::AuthorityView`]).
+    pub fn authority(&self) -> execution_state::AuthorityView<'_> {
+        let attributed = self.attribution.resolve();
+        let key = self.invocations.key(attributed);
+        execution_state::AuthorityView::new(
+            &self.invocations.get(attributed).authority,
+            attributed == Some(key) && self.attribution.issued_before_cut_off(),
+        )
+    }
+
+    pub fn authority_mut(&mut self) -> &mut execution_state::InvocationAuthority {
+        &mut self.invocation_state_mut().authority
+    }
+
+    /// Marks the authority of every invocation as not synchronized, after a change to the
+    /// agent's wallet.
+    pub fn invalidate_authority(&mut self) {
+        for entry in self.invocations.entries_mut() {
+            entry.authority.invalidate();
+        }
+    }
+
+    /// The execution state of the invocation the invocation loop runs, or of the one it ran
+    /// last once that closed.
+    pub fn loop_invocation_state(&self) -> &execution_state::InvocationExecutionState {
+        self.invocations.get(None)
+    }
+
+    /// The execution state of the invocation the invocation loop runs.
+    pub fn loop_invocation_state_mut(&mut self) -> &mut execution_state::InvocationExecutionState {
+        self.invocations.loop_entry_mut()
     }
 
     pub async fn get_workers(
         &self,
-        component_id: &ComponentId,
+        type_id: TypeId,
         filter: Option<AgentFilter>,
         cursor: ScanCursor,
         count: u64,
@@ -1639,13 +1851,15 @@ impl PrivateDurableWorkerState {
         self.worker_enumeration_service
             .get(
                 &self.owned_agent_id.environment_id,
-                component_id,
+                type_id,
                 filter,
                 cursor,
                 count,
                 precise,
+                None,
             )
             .await
+            .map(|listing| (listing.cursor, listing.agents))
     }
 }
 
@@ -1666,6 +1880,9 @@ struct SnapshotBoundaryConditions {
     in_flight_host_call: bool,
     /// Attachment endpoints or pending regeneration need history that the snapshot would skip.
     open_tool_attachment: bool,
+    /// The Store holds a file lock: a recovery from the snapshot would restore a guest that
+    /// believes it holds the lock while no Store holds it.
+    held_file_lock: bool,
 }
 
 /// A single condition that blocks taking a snapshot, used in snapshot rejection diagnostics.
@@ -1676,6 +1893,7 @@ pub enum SnapshotBoundaryBlocker {
     Snapshotting,
     InFlightHostCall,
     OpenToolAttachment,
+    HeldFileLock,
 }
 
 impl Display for SnapshotBoundaryBlocker {
@@ -1687,6 +1905,7 @@ impl Display for SnapshotBoundaryBlocker {
             Self::OpenToolAttachment => {
                 write!(f, "a tool attachment still requires replay history")
             }
+            Self::HeldFileLock => write!(f, "the agent holds a file lock"),
         }
     }
 }
@@ -1740,7 +1959,6 @@ impl<Ctx: WorkerCtx> Clone for PublicDurableWorkerState<Ctx> {
     }
 }
 
-#[async_trait]
 impl<Ctx: WorkerCtx> PublicWorkerIo for PublicDurableWorkerState<Ctx> {
     fn event_service(&self) -> Arc<dyn WorkerEventService + Send + Sync> {
         self.event_service.clone()
@@ -1793,9 +2011,7 @@ macro_rules! get_oplog_entry {
                 })+
                 _ => {
                     tracing::error!("Unexpected oplog entry - expected {}, got {:?}", stringify!($($cases |)+), oplog_entry);
-                    break Err(golem_service_base::error::worker_executor::WorkerExecutorError::unexpected_oplog_entry(
-                        stringify!($($cases |)+),
-                        format!("{:?}", oplog_entry),
+                    break Err(golem_service_base::error::worker_executor::WorkerExecutorError::unexpected_oplog_entry(oplog_index, format!("{:?}", oplog_entry), stringify!($($cases |)+),
                     ));
                 }
             }

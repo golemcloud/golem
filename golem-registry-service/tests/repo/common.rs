@@ -16,13 +16,11 @@ use crate::repo::{Deps, TestDb, test_environment_default_card_record};
 use anyhow::Error;
 use assert2::{assert, check, let_assert};
 use async_trait::async_trait;
-use chrono::{Datelike, Utc};
 use futures::FutureExt;
 use futures::future::join_all;
-use golem_common::base_model::Empty;
 use golem_common::base_model::agent::{
-    AgentMode, AgentTypeName, CorsOptions, CustomHttpMethod, FileMapping, HttpEndpointDetails,
-    HttpMethod, HttpMountDetails, LiteralSegment, PathSegment, Snapshotting,
+    AgentIdBinding, AgentIdBindingDetails, AgentMode, AgentTypeName, CorsOptions,
+    HttpEndpointDetails, HttpMethod, HttpMountDetails, PathSegment, Snapshotting,
 };
 use golem_common::base_model::component_metadata::KnownExports;
 use golem_common::model::account::{AccountEmail, AccountId, AccountRevision, AccountSetPlan};
@@ -35,7 +33,8 @@ use golem_common::model::account_usage::{
 };
 use golem_common::model::agent_config::CanonicalAgentConfigPath;
 use golem_common::model::agent_secret::{
-    AgentSecretId, AgentSecretRevision, CanonicalAgentSecretPath,
+    AgentSecretId, AgentSecretOwner, AgentSecretReadMode, AgentSecretRevision,
+    AgentSecretRevisionSelector, CanonicalAgentSecretPath,
 };
 use golem_common::model::application::{ApplicationId, ApplicationName};
 use golem_common::model::card::owner::{ComponentOwnerPattern, EnvironmentOwnerPattern};
@@ -69,7 +68,7 @@ use golem_common::model::tool_release::{
     SystemToolAvailability, SystemToolReleaseProvision, ToolPublication, ToolPublicationPlanAction,
     ToolReleaseId,
 };
-use golem_common::model::{AgentId, IdempotencyKey, OplogIndex};
+use golem_common::model::{AgentFingerprint, AgentId, InvocationId, OplogIndex};
 use golem_common::schema::tool::compatibility::ToolCompatibilityMode;
 use golem_common::schema::tool::{
     CommandNode, CommandTree, Doc, Globals, Tool, ToolMiddleware, ToolMiddlewareScope,
@@ -172,6 +171,8 @@ use golem_registry_service::services::{
     plan::PlanService,
     tool_release::{ToolReleaseError, ToolReleaseService},
 };
+use golem_schema::Empty;
+use golem_schema::http::{CustomHttpMethod, FileMapping, LiteralSegment};
 use golem_service_base::clients::registry::ResourceUsageMetering;
 use golem_service_base::db::{LabelledPoolApi, LabelledPoolTransaction, Pool, PoolApi};
 use golem_service_base::db::{postgres::PostgresPool, sqlite::SqlitePool};
@@ -184,6 +185,7 @@ use golem_service_base::storage::blob::{
     BlobStorageNamespace, ExistsResult, ListedBlob, NormalizedBlobPath, PutIfAbsent,
 };
 use heck::ToKebabCase;
+use jiff::Timestamp;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::default::Default;
 use std::path::PathBuf;
@@ -486,8 +488,8 @@ fn runtime_card(card_id: CardId, parent_ids: Vec<CardId>) -> StoredCard {
         lower_negative: Vec::new(),
         upper_positive: Vec::new(),
         upper_negative: Vec::new(),
-        created_at: chrono::DateTime::from_timestamp(1_700_000_000, 123_456_789).unwrap(),
-        expires_at: Some(chrono::DateTime::from_timestamp(1_800_000_000, 987_654_321).unwrap()),
+        created_at: jiff::Timestamp::new(1_700_000_000, 123_456_789).unwrap(),
+        expires_at: Some(jiff::Timestamp::new(1_800_000_000, 987_654_321).unwrap()),
         system_card: false,
         managed_by: None,
     })
@@ -496,13 +498,233 @@ fn runtime_card(card_id: CardId, parent_ids: Vec<CardId>) -> StoredCard {
 fn runtime_card_provenance() -> CardManagedByRuntimeDerived {
     CardManagedByRuntimeDerived {
         environment_id: EnvironmentId::new(),
-        agent_id: AgentId {
-            component_id: ComponentId::new(),
-            agent_id: "runtime-card-source".to_string(),
-        },
-        invocation_key: IdempotencyKey::new("runtime-card-invocation".to_string()),
+        agent_id: AgentId::from_parts(7, 3),
+        invocation_key: InvocationId(uuid::Uuid::from_u128(1)),
         oplog_index: OplogIndex::from_u64(42),
     }
+}
+
+fn package_test_config(wasm: String) -> golem_package::PackageConfig {
+    use golem_common::model::agent::extraction::ExtractedComponentMetadata;
+    use golem_common::model::component::ComponentName;
+    use golem_package::{PackageComponent, PackageConfig, PackageIdentity};
+
+    PackageConfig {
+        application: "test".into(),
+        package: PackageIdentity {
+            name: "my-package".into(),
+            version: "2.4.1".into(),
+            calls: Default::default(),
+        },
+        components: [(
+            ComponentName("example".into()),
+            PackageComponent {
+                wasm,
+                metadata: ExtractedComponentMetadata {
+                    agent_types: vec![],
+                    tools: vec![],
+                    tool_middlewares: vec![],
+                },
+                config_schema: Default::default(),
+                provision: Default::default(),
+                agents: Default::default(),
+                tools: Default::default(),
+                tool_middlewares: Default::default(),
+            },
+        )]
+        .into(),
+    }
+}
+
+pub async fn package_version_repository_contract(deps: &Deps) {
+    use futures::StreamExt;
+    use golem_registry_service::repo::package::{
+        DbPackageRepo, InsertPackageVersionError, NewPackageVersion, PackageRepo,
+        StoredPackageArchive,
+    };
+    use sha2::{Digest, Sha256};
+
+    deps.setup().await;
+    let publisher = deps.create_account().await.revision.account_id;
+    let other = deps.create_account().await.revision.account_id;
+    let repo: Box<dyn PackageRepo> = match &deps.test_db {
+        TestDb::Postgres(pool) => Box::new(DbPackageRepo::new(pool.clone())),
+        TestDb::Sqlite(pool) => Box::new(DbPackageRepo::new(pool.clone())),
+    };
+    let mut layers = std::collections::BTreeMap::new();
+    let wasm = golem_package::add_blob(&mut layers, golem_package::WASM, vec![1, 2, 3]);
+    let config = package_test_config(wasm.digest);
+    let (manifest_digest, bytes) = golem_package::pack(&config, &layers).unwrap();
+    let bytes = bytes::Bytes::from(bytes);
+    let archive_digest = format!("sha256:{:x}", Sha256::digest(&bytes));
+    let input = || futures::stream::iter([Ok(bytes.clone())]).boxed();
+    let storage = deps.blob_storage.as_ref();
+    assert!(
+        StoredPackageArchive::store(storage, &archive_digest, &archive_digest, input())
+            .await
+            .is_err()
+    );
+    assert!(
+        storage
+            .read_published_blob(&archive_digest)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let archive = StoredPackageArchive::store(storage, &archive_digest, &manifest_digest, input())
+        .await
+        .unwrap();
+    let mut version = NewPackageVersion {
+        package_path: format!("/test-{publisher}/my-package"),
+        publisher_account_id: publisher,
+        version: "2.4.1".to_string(),
+        description: Some("Example package".to_string()),
+        callables: vec!["first".to_string(), "second".to_string()],
+    };
+    assert!(
+        repo.get_version(&version.package_path, &version.version)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    repo.insert_version(&version, &archive).await.unwrap();
+    let stored = repo
+        .get_version(&version.package_path, &version.version)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.publisher_account_id, publisher);
+    assert_eq!(stored.manifest_digest, manifest_digest);
+    assert_eq!(stored.archive_digest, archive_digest);
+    assert_eq!(stored.description, version.description);
+    assert_eq!(stored.callables.0, version.callables);
+    assert_eq!(stored.lifecycle, 0);
+
+    version.description = None;
+    let duplicate = repo.insert_version(&version, &archive).await.unwrap_err();
+    assert!(matches!(duplicate, InsertPackageVersionError::Repo(err) if err.is_unique_violation()));
+    assert_eq!(
+        repo.get_version(&version.package_path, &version.version)
+            .await
+            .unwrap(),
+        Some(stored)
+    );
+    version.version = "2.5.0".to_string();
+    version.publisher_account_id = other;
+    assert!(matches!(
+        repo.insert_version(&version, &archive).await,
+        Err(InsertPackageVersionError::PublisherMismatch)
+    ));
+    assert!(
+        repo.get_version(&version.package_path, &version.version)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    version.publisher_account_id = publisher;
+    repo.insert_version(&version, &archive).await.unwrap();
+}
+
+#[test_r::test]
+async fn published_package_streams_large_oci_archive() {
+    use futures::{StreamExt, TryStreamExt};
+    use golem_registry_service::repo::package::StoredPackageArchive;
+    use golem_service_base::storage::blob::{BLOB_STREAM_CHUNK_SIZE, BlobStorage, fs};
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Seek};
+    use tokio_util::io::ReaderStream;
+
+    fn append(archive: &mut tar::Builder<std::fs::File>, path: &str, size: u64, data: impl Read) {
+        let mut header = tar::Header::new_ustar();
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_mode(0o644);
+        header.set_size(size);
+        archive.append_data(&mut header, path, data).unwrap();
+    }
+
+    fn descriptor(media_type: &str, digest: &str, size: u64) -> serde_json::Value {
+        json!({"mediaType": media_type, "digest": digest, "size": size})
+    }
+
+    fn blob_path(digest: &str) -> String {
+        format!("blobs/sha256/{}", digest.strip_prefix("sha256:").unwrap())
+    }
+
+    fn canonical_bytes(mut value: serde_json::Value) -> Vec<u8> {
+        value.sort_all_objects();
+        serde_json::to_vec(&value).unwrap()
+    }
+
+    const PAYLOAD_SIZE: u64 = 256 * 1024 * 1024;
+    // An empty Wasm module with one custom section named `x` and a 256 MiB payload.
+    let wasm_header = b"\0asm\x01\0\0\0\0\x82\x80\x80\x80\x01\x01x";
+    let wasm = || {
+        wasm_header
+            .as_slice()
+            .chain(std::io::repeat(b'J').take(PAYLOAD_SIZE))
+    };
+    let mut hash = Sha256::new();
+    let wasm_size = std::io::copy(&mut wasm(), &mut hash).unwrap();
+    let wasm_digest = format!("sha256:{:x}", hash.finalize());
+
+    let config = canonical_bytes(json!(package_test_config(wasm_digest.clone())));
+    let config_digest = format!("sha256:{:x}", Sha256::digest(&config));
+    let manifest_type = "application/vnd.oci.image.manifest.v1+json";
+    let manifest = canonical_bytes(json!({
+        "schemaVersion": 2,
+        "mediaType": manifest_type,
+        "artifactType": "application/vnd.golem.package.v1",
+        "config": descriptor("application/vnd.golem.package.config.v1+json", &config_digest, config.len() as u64),
+        "layers": [descriptor(golem_package::WASM, &wasm_digest, wasm_size)],
+    }));
+    let manifest_digest = format!("sha256:{:x}", Sha256::digest(&manifest));
+    let index = canonical_bytes(json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.index.v1+json",
+        "manifests": [descriptor(manifest_type, &manifest_digest, manifest.len() as u64)],
+    }));
+
+    let root = tempfile::tempdir().unwrap();
+    let mut fixture = tar::Builder::new(tempfile::tempfile_in(root.path()).unwrap());
+    append(&mut fixture, &blob_path(&wasm_digest), wasm_size, wasm());
+    for (path, contents) in [
+        (blob_path(&config_digest), config.as_slice()),
+        (blob_path(&manifest_digest), manifest.as_slice()),
+        ("index.json".into(), index.as_slice()),
+        (
+            "oci-layout".into(),
+            br#"{"imageLayoutVersion":"1.0.0"}"#.as_slice(),
+        ),
+    ] {
+        append(&mut fixture, &path, contents.len() as u64, contents);
+    }
+    let mut fixture = fixture.into_inner().unwrap();
+    fixture.rewind().unwrap();
+    let mut hash = Sha256::new();
+    std::io::copy(&mut fixture, &mut hash).unwrap();
+    let archive_digest = format!("sha256:{:x}", hash.finalize());
+    fixture.rewind().unwrap();
+
+    let storage = fs::FileSystemBlobStorage::new(root.path()).await.unwrap();
+    let input =
+        ReaderStream::with_capacity(tokio::fs::File::from_std(fixture), BLOB_STREAM_CHUNK_SIZE)
+            .map_err(anyhow::Error::from)
+            .boxed();
+    StoredPackageArchive::store(&storage, &archive_digest, &manifest_digest, input)
+        .await
+        .unwrap();
+    let mut output = storage
+        .read_published_blob(&archive_digest)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut hash = Sha256::new();
+    while let Some(chunk) = output.try_next().await.unwrap() {
+        assert!(chunk.len() <= BLOB_STREAM_CHUNK_SIZE);
+        hash.update(chunk);
+    }
+    assert_eq!(format!("sha256:{:x}", hash.finalize()), archive_digest);
 }
 
 pub async fn test_runtime_card_creation_is_idempotent_and_rejects_conflicts(deps: &Deps) {
@@ -591,6 +813,588 @@ pub async fn test_runtime_card_creation_rejects_system_cards(deps: &Deps) {
             .unwrap_err(),
         CardError::RuntimeCardCannotBeSystemCard
     ));
+}
+
+pub async fn test_installation_golem_issuer_is_stored_once(deps: &Deps) {
+    assert_eq!(deps.installation_repo.get().await.unwrap(), None);
+
+    let stored = deps
+        .installation_repo
+        .store_golem_issuer_if_absent("urn:golem:issuer:2f0d5c3e-6a41-4f6b-9d7e-8c1a3b5e7f90")
+        .await
+        .unwrap();
+    assert_eq!(
+        stored.golem_issuer,
+        "urn:golem:issuer:2f0d5c3e-6a41-4f6b-9d7e-8c1a3b5e7f90"
+    );
+
+    // A second value does not replace the first one, and the caller gets the stored value.
+    let second = deps
+        .installation_repo
+        .store_golem_issuer_if_absent("https://id.acme.example")
+        .await
+        .unwrap();
+    assert_eq!(second, stored);
+    assert_eq!(deps.installation_repo.get().await.unwrap(), Some(stored));
+}
+
+/// One request makes one decision and writes one audit record: the revoke of an API token.
+pub async fn test_an_api_token_revoke_writes_one_audit_record(deps: &Deps) {
+    use golem_common::model::card::owner::AccountOwnerPattern;
+    use golem_common::model::card::{
+        AccountTokenResourcePattern, AccountTokenVerb, ClassPermissionTarget, EffectiveSurface,
+        GrantSurface, PermissionTarget,
+    };
+    use golem_registry_service::repo::token::{DbTokenRepo, TokenRepo};
+    use golem_registry_service::services::token::TokenService;
+
+    let account = deps.create_account().await;
+    let account_id = AccountId(account.revision.account_id);
+    let token_repo: Arc<dyn TokenRepo> = match &deps.test_db {
+        TestDb::Postgres(pool) => Arc::new(DbTokenRepo::new(pool.clone())),
+        TestDb::Sqlite(pool) => Arc::new(DbTokenRepo::new(pool.clone())),
+    };
+    let (decisions, sink) = crate::repo::recording_decisions();
+    let tokens = TokenService::new(
+        token_repo,
+        deps.account_service(),
+        deps.test_registry_change_notifier(),
+        decisions,
+    );
+    let token = tokens
+        .create(
+            account_id,
+            Timestamp::now() + jiff::SignedDuration::from_hours(24),
+            &AuthCtx::System,
+        )
+        .await
+        .unwrap();
+    // A caller that may view and revoke the account's tokens.
+    let token_grant = |verb| {
+        PermissionTarget::AccountToken(ClassPermissionTarget {
+            verb: Some(verb),
+            owner: AccountOwnerPattern::Account {
+                account: AccountEmail::new(account.revision.email.clone()),
+            },
+            resource: AccountTokenResourcePattern::Any,
+        })
+    };
+    let auth = AuthCtx::agent_with_effective_surface(
+        AccountId::new(),
+        AccountEmail::new("revoker@example.com"),
+        EffectiveSurface {
+            source_card_ids: Vec::new(),
+            lower: vec![GrantSurface {
+                positive: vec![
+                    token_grant(AccountTokenVerb::View),
+                    token_grant(AccountTokenVerb::Delete),
+                ],
+                negative: Vec::new(),
+            }],
+            upper: Vec::new(),
+        },
+    );
+
+    tokens.delete(token.id, &auth).await.unwrap();
+
+    let records = sink.records();
+    assert!(records.len() == 1, "{records:?}");
+}
+
+/// A revoke whose audit record cannot be written is not a refusal: it answers that the audit is
+/// unavailable, and the token stays.
+pub async fn test_an_api_token_revoke_whose_record_cannot_be_written_is_unavailable(deps: &Deps) {
+    use golem_common::model::card::owner::AccountOwnerPattern;
+    use golem_common::model::card::{
+        AccountTokenResourcePattern, AccountTokenVerb, ClassPermissionTarget, EffectiveSurface,
+        GrantSurface, PermissionTarget,
+    };
+    use golem_registry_service::repo::token::{DbTokenRepo, TokenRepo};
+    use golem_registry_service::services::token::{TokenError, TokenService};
+
+    let account = deps.create_account().await;
+    let account_id = AccountId(account.revision.account_id);
+    let token_repo: Arc<dyn TokenRepo> = match &deps.test_db {
+        TestDb::Postgres(pool) => Arc::new(DbTokenRepo::new(pool.clone())),
+        TestDb::Sqlite(pool) => Arc::new(DbTokenRepo::new(pool.clone())),
+    };
+    let tokens = TokenService::new(
+        token_repo.clone(),
+        deps.account_service(),
+        deps.test_registry_change_notifier(),
+        crate::repo::failing_decisions(),
+    );
+    let token = tokens
+        .create(
+            account_id,
+            Timestamp::now() + jiff::SignedDuration::from_hours(24),
+            &AuthCtx::System,
+        )
+        .await
+        .unwrap();
+    // A caller that may view and revoke the account's tokens.
+    let token_grant = |verb| {
+        PermissionTarget::AccountToken(ClassPermissionTarget {
+            verb: Some(verb),
+            owner: AccountOwnerPattern::Account {
+                account: AccountEmail::new(account.revision.email.clone()),
+            },
+            resource: AccountTokenResourcePattern::Any,
+        })
+    };
+    let auth = AuthCtx::agent_with_effective_surface(
+        AccountId::new(),
+        AccountEmail::new("revoker@example.com"),
+        EffectiveSurface {
+            source_card_ids: Vec::new(),
+            lower: vec![GrantSurface {
+                positive: vec![
+                    token_grant(AccountTokenVerb::View),
+                    token_grant(AccountTokenVerb::Delete),
+                ],
+                negative: Vec::new(),
+            }],
+            upper: Vec::new(),
+        },
+    );
+
+    let error = tokens.delete(token.id, &auth).await.unwrap_err();
+
+    let_assert!(TokenError::Unauthorized(AuthorizationError::AuditUnavailable(_)) = error);
+    assert!(token_repo.get_by_id(token.id.0).await.unwrap().is_some());
+}
+
+/// One request makes one decision and writes one audit record: the creation of an account.
+pub async fn test_an_account_create_writes_one_audit_record(deps: &Deps) {
+    use golem_common::model::account::AccountCreation;
+    use golem_common::model::card::owner::EmptyOwnerPattern;
+    use golem_common::model::card::{
+        ClassPermissionTarget, EffectiveSurface, GrantSurface, PermissionTarget,
+        SystemResourcePattern, SystemVerb,
+    };
+
+    let (decisions, sink) = crate::repo::recording_decisions();
+    let accounts = deps.account_service_with_decisions(decisions);
+    // A caller that may create accounts.
+    let auth = AuthCtx::agent_with_effective_surface(
+        AccountId::new(),
+        AccountEmail::new("creator@example.com"),
+        EffectiveSurface {
+            source_card_ids: Vec::new(),
+            lower: vec![GrantSurface {
+                positive: vec![PermissionTarget::System(ClassPermissionTarget {
+                    verb: Some(SystemVerb::CreateAccount),
+                    owner: EmptyOwnerPattern,
+                    resource: SystemResourcePattern,
+                })],
+                negative: Vec::new(),
+            }],
+            upper: Vec::new(),
+        },
+    );
+
+    accounts
+        .create(
+            AccountCreation {
+                name: "Count".to_string(),
+                email: AccountEmail::new(format!("count-{}@golem", Uuid::new_v4())),
+                roles: Vec::new(),
+            },
+            &auth,
+        )
+        .await
+        .unwrap();
+
+    let records = sink.records();
+    assert!(records.len() == 1, "{records:?}");
+}
+
+/// An account with three API tokens, and the token service that decides with `decisions`.
+async fn token_listing_fixture(
+    deps: &Deps,
+    decisions: golem_registry_service::services::decision::Decisions,
+) -> (
+    AccountId,
+    AccountEmail,
+    Vec<golem_common::model::auth::TokenId>,
+    golem_registry_service::services::token::TokenService,
+) {
+    use golem_registry_service::repo::token::{DbTokenRepo, TokenRepo};
+    use golem_registry_service::services::token::TokenService;
+
+    let account = deps.create_account().await;
+    let account_id = AccountId(account.revision.account_id);
+    let token_repo: Arc<dyn TokenRepo> = match &deps.test_db {
+        TestDb::Postgres(pool) => Arc::new(DbTokenRepo::new(pool.clone())),
+        TestDb::Sqlite(pool) => Arc::new(DbTokenRepo::new(pool.clone())),
+    };
+    let tokens = TokenService::new(
+        token_repo,
+        deps.account_service(),
+        deps.test_registry_change_notifier(),
+        decisions,
+    );
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        let token = tokens
+            .create(
+                account_id,
+                Timestamp::now() + jiff::SignedDuration::from_hours(24),
+                &AuthCtx::System,
+            )
+            .await
+            .unwrap();
+        ids.push(token.id);
+    }
+    (
+        account_id,
+        AccountEmail::new(account.revision.email.clone()),
+        ids,
+        tokens,
+    )
+}
+
+/// A caller that may view the account of `account` and the API tokens that `tokens` names.
+fn token_lister(
+    account: &AccountEmail,
+    tokens: golem_common::model::card::AccountTokenResourcePattern,
+) -> AuthCtx {
+    use golem_common::model::card::owner::AccountOwnerPattern;
+    use golem_common::model::card::{
+        AccountResourcePattern, AccountTokenVerb, AccountVerb, ClassPermissionTarget,
+        EffectiveSurface, GrantSurface, PermissionTarget,
+    };
+
+    let owner = AccountOwnerPattern::Account {
+        account: account.clone(),
+    };
+    AuthCtx::agent_with_effective_surface(
+        AccountId::new(),
+        AccountEmail::new("lister@example.com"),
+        EffectiveSurface {
+            source_card_ids: Vec::new(),
+            lower: vec![GrantSurface {
+                positive: vec![
+                    PermissionTarget::Account(ClassPermissionTarget {
+                        verb: Some(AccountVerb::View),
+                        owner: owner.clone(),
+                        resource: AccountResourcePattern,
+                    }),
+                    PermissionTarget::AccountToken(ClassPermissionTarget {
+                        verb: Some(AccountTokenVerb::View),
+                        owner,
+                        resource: tokens,
+                    }),
+                ],
+                negative: Vec::new(),
+            }],
+            upper: Vec::new(),
+        },
+    )
+}
+
+/// The operation and the outcome of each audit record, in order.
+fn record_outcomes(sink: &crate::repo::RecordingAuditSink) -> Vec<(String, String)> {
+    sink.records()
+        .iter()
+        .map(|record| {
+            (
+                record.operation.to_string(),
+                record.outcome.label().to_string(),
+            )
+        })
+        .collect()
+}
+
+/// A listing of API tokens writes one record of the listing, and none for its rows.
+pub async fn test_a_token_listing_writes_one_listing_record(deps: &Deps) {
+    use golem_common::model::card::AccountTokenResourcePattern;
+
+    let (decisions, sink) = crate::repo::recording_decisions();
+    let (account_id, account, _, tokens) = token_listing_fixture(deps, decisions).await;
+
+    let listed = tokens
+        .list_in_account(
+            account_id,
+            &token_lister(&account, AccountTokenResourcePattern::Any),
+        )
+        .await
+        .unwrap();
+
+    assert!(listed.len() == 3);
+    let outcomes = record_outcomes(&sink);
+    assert!(
+        outcomes == vec![("list-api-tokens".to_string(), "allowed".to_string())],
+        "{outcomes:?}"
+    );
+}
+
+/// A caller that may view only one of the account's tokens gets that row. The hidden rows are
+/// not denials: the listing writes its one record and nothing for them.
+pub async fn test_a_narrowed_token_listing_hides_rows_without_a_record(deps: &Deps) {
+    use golem_common::model::card::AccountTokenResourcePattern;
+
+    let (decisions, sink) = crate::repo::recording_decisions();
+    let (account_id, account, ids, tokens) = token_listing_fixture(deps, decisions).await;
+
+    let listed = tokens
+        .list_in_account(
+            account_id,
+            &token_lister(&account, AccountTokenResourcePattern::Token(ids[0])),
+        )
+        .await
+        .unwrap();
+
+    assert!(listed.iter().map(|token| token.id).collect::<Vec<_>>() == vec![ids[0]]);
+    let outcomes = record_outcomes(&sink);
+    assert!(
+        outcomes == vec![("list-api-tokens".to_string(), "allowed".to_string())],
+        "{outcomes:?}"
+    );
+}
+
+/// An environment with two agent secrets, and the secret service that decides with `decisions`.
+struct SecretListingFixture {
+    environment: golem_common::model::environment::Environment,
+    paths: Vec<CanonicalAgentSecretPath>,
+    secrets: golem_registry_service::services::agent_secret::AgentSecretService,
+}
+
+async fn secret_listing_fixture(
+    deps: &Deps,
+    decisions: golem_registry_service::services::decision::Decisions,
+) -> SecretListingFixture {
+    use golem_registry_service::repo::agent_secret::{AgentSecretRepo, DbAgentSecretRepo};
+    use golem_registry_service::services::agent_secret::AgentSecretService;
+
+    let owner = deps.create_account().await;
+    let app = deps.create_application(owner.revision.account_id).await;
+    let env = deps.create_env(app.revision.application_id).await;
+    let environment_id = EnvironmentId(env.revision.environment_id);
+    let paths = ["first", "second"]
+        .map(|name| CanonicalAgentSecretPath(vec![format!("{name}-{}", new_repo_uuid())]))
+        .to_vec();
+    for path in &paths {
+        let _ = deps
+            .agent_secret_repo
+            .create(AgentSecretCreationRecord::new(
+                AgentSecretId::new(),
+                environment_id,
+                AgentSecretOwner::Environment,
+                path.clone(),
+                SchemaGraph::empty(),
+                None,
+                vec![],
+                AccountId(owner.revision.account_id),
+            ))
+            .await
+            .unwrap();
+    }
+    let services = environment_service_deps(deps);
+    let environment = services
+        .environment_service
+        .get(environment_id, false, &AuthCtx::System)
+        .await
+        .unwrap();
+    let repo: Arc<dyn AgentSecretRepo> = match &deps.test_db {
+        TestDb::Postgres(pool) => Arc::new(DbAgentSecretRepo::logged(pool.clone())),
+        TestDb::Sqlite(pool) => Arc::new(DbAgentSecretRepo::logged(pool.clone())),
+    };
+    let secrets = AgentSecretService::new(
+        repo,
+        services.environment_service.clone(),
+        deps.test_registry_change_notifier(),
+        decisions,
+    );
+    SecretListingFixture {
+        environment,
+        paths,
+        secrets,
+    }
+}
+
+/// A caller that may view the agent secrets of `environment` at `paths`.
+fn secret_lister(
+    environment: &golem_common::model::environment::Environment,
+    paths: &[&CanonicalAgentSecretPath],
+) -> AuthCtx {
+    use golem_common::model::card::{
+        ClassPermissionTarget, EffectiveSurface, EnvironmentAgentSecretKeyPathPattern,
+        EnvironmentAgentSecretKeySegmentPattern, EnvironmentAgentSecretResourcePattern,
+        EnvironmentAgentSecretVerb, GrantSurface, PermissionTarget,
+    };
+
+    let positive = paths
+        .iter()
+        .map(|path| {
+            PermissionTarget::EnvironmentAgentSecret(ClassPermissionTarget {
+                verb: Some(EnvironmentAgentSecretVerb::View),
+                owner: EnvironmentOwnerPattern::Environment {
+                    account: environment.owner_account_email.clone(),
+                    application: environment.application_name.clone(),
+                    environment: environment.name.clone(),
+                },
+                resource: EnvironmentAgentSecretResourcePattern::Key(
+                    EnvironmentAgentSecretKeyPathPattern {
+                        segments: path
+                            .0
+                            .iter()
+                            .cloned()
+                            .map(EnvironmentAgentSecretKeySegmentPattern::Literal)
+                            .collect(),
+                    },
+                ),
+            })
+        })
+        .collect();
+    AuthCtx::agent_with_effective_surface(
+        AccountId::new(),
+        AccountEmail::new("secret-lister@example.com"),
+        EffectiveSurface {
+            source_card_ids: Vec::new(),
+            lower: vec![GrantSurface {
+                positive,
+                negative: Vec::new(),
+            }],
+            upper: Vec::new(),
+        },
+    )
+}
+
+/// A listing of agent secrets hands out each secret's value, so it writes one record for each
+/// secret that it returns, and none for a secret that the caller may not see.
+pub async fn test_a_secret_listing_records_only_the_returned_rows(deps: &Deps) {
+    let (decisions, sink) = crate::repo::recording_decisions();
+    let fixture = secret_listing_fixture(deps, decisions).await;
+    let view = ("view-secret".to_string(), "allowed".to_string());
+
+    let all = fixture
+        .secrets
+        .list_in_fetched_environment(
+            &fixture.environment,
+            &secret_lister(
+                &fixture.environment,
+                &[&fixture.paths[0], &fixture.paths[1]],
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(all.len() == 2);
+    let outcomes = record_outcomes(&sink);
+    assert!(outcomes == vec![view.clone(), view.clone()], "{outcomes:?}");
+
+    let narrowed = fixture
+        .secrets
+        .list_in_fetched_environment(
+            &fixture.environment,
+            &secret_lister(&fixture.environment, &[&fixture.paths[0]]),
+        )
+        .await
+        .unwrap();
+    assert!(
+        narrowed
+            .iter()
+            .map(|secret| &secret.path)
+            .collect::<Vec<_>>()
+            == vec![&fixture.paths[0]]
+    );
+    let outcomes = record_outcomes(&sink);
+    assert!(outcomes[2..] == [view], "{outcomes:?}");
+}
+
+/// A listing whose record cannot be written answers that the audit is unavailable.
+pub async fn test_a_listing_whose_record_cannot_be_written_is_unavailable(deps: &Deps) {
+    use golem_common::model::card::AccountTokenResourcePattern;
+    use golem_registry_service::services::agent_secret::AgentSecretError;
+    use golem_registry_service::services::token::TokenError;
+
+    let (account_id, account, _, tokens) =
+        token_listing_fixture(deps, crate::repo::failing_decisions()).await;
+    let error = tokens
+        .list_in_account(
+            account_id,
+            &token_lister(&account, AccountTokenResourcePattern::Any),
+        )
+        .await
+        .unwrap_err();
+    let_assert!(TokenError::Unauthorized(AuthorizationError::AuditUnavailable(_)) = error);
+
+    let fixture = secret_listing_fixture(deps, crate::repo::failing_decisions()).await;
+    let error = fixture
+        .secrets
+        .list_in_fetched_environment(
+            &fixture.environment,
+            &secret_lister(
+                &fixture.environment,
+                &[&fixture.paths[0], &fixture.paths[1]],
+            ),
+        )
+        .await
+        .unwrap_err();
+    let_assert!(AgentSecretError::Unauthorized(AuthorizationError::AuditUnavailable(_)) = error);
+}
+
+/// A control whose audit record cannot be written must not run: the revoke answers that the
+/// audit is unavailable, and the card stays.
+pub async fn test_card_revoke_whose_record_cannot_be_written_is_unavailable_and_keeps_the_card(
+    deps: &Deps,
+) {
+    use golem_common::model::card::owner::AccountOwnerPattern;
+    use golem_common::model::card::{
+        CardResourcePattern, CardVerb, ClassPermissionTarget, EffectiveSurface, GrantSurface,
+        PermissionTarget,
+    };
+
+    let services =
+        environment_service_deps_with_card_decisions(deps, Some(crate::repo::failing_decisions()));
+    let account = deps.create_account().await;
+    let application = deps.create_application(account.revision.account_id).await;
+    let environment = deps.create_env(application.revision.application_id).await;
+    let card_id = CardId::new();
+    services
+        .card_service
+        .create_runtime_card(
+            runtime_card(card_id, Vec::new()),
+            CardManagedByRuntimeDerived {
+                environment_id: EnvironmentId(environment.revision.environment_id),
+                ..runtime_card_provenance()
+            },
+            &AuthCtx::System,
+        )
+        .await
+        .unwrap();
+    // A caller that may revoke the cards of the environment's owner.
+    let auth = AuthCtx::agent_with_effective_surface(
+        AccountId::new(),
+        AccountEmail::new("revoker@example.com"),
+        EffectiveSurface {
+            source_card_ids: Vec::new(),
+            lower: vec![GrantSurface {
+                positive: vec![PermissionTarget::Card(ClassPermissionTarget {
+                    verb: Some(CardVerb::Revoke),
+                    owner: AccountOwnerPattern::Account {
+                        account: AccountEmail::new(application.account_email.clone()),
+                    },
+                    resource: CardResourcePattern::Any,
+                })],
+                negative: Vec::new(),
+            }],
+            upper: Vec::new(),
+        },
+    );
+
+    let error = services
+        .card_service
+        .revoke_card(card_id, &auth)
+        .await
+        .unwrap_err();
+
+    let_assert!(CardError::Unauthorized(AuthorizationError::AuditUnavailable(_)) = error);
+    let card_repo: Arc<dyn CardRepo> = match &deps.test_db {
+        TestDb::Postgres(pool) => Arc::new(DbCardRepo::new(pool.clone())),
+        TestDb::Sqlite(pool) => Arc::new(DbCardRepo::new(pool.clone())),
+    };
+    assert!(card_repo.get(card_id).await.unwrap().is_some());
 }
 
 pub async fn test_runtime_card_creation_requires_system_auth(deps: &Deps) {
@@ -708,7 +1512,7 @@ pub async fn test_runtime_card_parent_integrity(deps: &Deps) {
     let mut expired_parent = runtime_card(expired_parent_id, Vec::new())
         .into_concrete()
         .unwrap();
-    expired_parent.expires_at = Some(chrono::DateTime::from_timestamp(1_600_000_000, 0).unwrap());
+    expired_parent.expires_at = Some(jiff::Timestamp::new(1_600_000_000, 0).unwrap());
     services
         .card_service
         .create_runtime_card(
@@ -921,7 +1725,7 @@ pub async fn test_component_deletion_racing_runtime_derivation(deps: &Deps) {
         lower_negative: Vec::new(),
         upper_positive: Vec::new(),
         upper_negative: Vec::new(),
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
         expires_at: None,
         system_card: false,
     };
@@ -954,6 +1758,7 @@ pub async fn test_component_deletion_racing_runtime_derivation(deps: &Deps) {
                 metadata: Blob::new(metadata),
                 object_store_key: "component-delete-runtime-race".to_string(),
                 binary_hash: SqlBlake3Hash::empty(),
+                package_metadata: None,
             },
             vec![CardRecord::polymorphic_creation(
                 initial_card.clone(),
@@ -1082,7 +1887,7 @@ pub async fn test_component_deletion_racing_multi_parent_runtime_derivation(deps
         lower_negative: Vec::new(),
         upper_positive: Vec::new(),
         upper_negative: Vec::new(),
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
         expires_at: None,
         system_card: false,
     };
@@ -1127,6 +1932,7 @@ pub async fn test_component_deletion_racing_multi_parent_runtime_derivation(deps
                 metadata: Blob::new(metadata),
                 object_store_key: "component-delete-multi-parent-runtime-race".to_string(),
                 binary_hash: SqlBlake3Hash::empty(),
+                package_metadata: None,
             },
             vec![
                 card_record(&high_card, high_agent_type),
@@ -1252,7 +2058,7 @@ pub async fn test_component_deletion_racing_runtime_derivation_from_descendant(d
         lower_negative: Vec::new(),
         upper_positive: Vec::new(),
         upper_negative: Vec::new(),
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
         expires_at: None,
         system_card: false,
     };
@@ -1284,6 +2090,7 @@ pub async fn test_component_deletion_racing_runtime_derivation_from_descendant(d
                 metadata: Blob::new(metadata),
                 object_store_key: "component-delete-descendant-parent-race".to_string(),
                 binary_hash: SqlBlake3Hash::empty(),
+                package_metadata: None,
             },
             vec![CardRecord::polymorphic_creation(
                 initial_card,
@@ -1650,7 +2457,7 @@ pub async fn test_update(deps: &Deps) {
 }
 
 pub async fn test_application_create(deps: &Deps) {
-    let now = Utc::now();
+    let now = Timestamp::now();
     let owner = deps.create_account().await;
     let user = deps.create_account().await;
     let app_name = format!("app-name-{}", new_repo_uuid());
@@ -2096,9 +2903,11 @@ async fn create_test_agent_secret(deps: &Deps) -> TestAgentSecret {
         .create(AgentSecretCreationRecord::new(
             id,
             EnvironmentId(env.revision.environment_id),
+            AgentSecretOwner::Environment,
             path.clone(),
             SchemaGraph::empty(),
             None,
+            vec![],
             AccountId(owner.revision.account_id),
         ))
         .await
@@ -2121,10 +2930,15 @@ async fn get_agent_secret_initial_revision(
     deps.agent_secret_repo
         .get_revision(
             secret.env.revision.environment_id,
+            &AgentSecretOwner::Environment,
             secret.id,
             secret.path.0.clone(),
-            AgentSecretRevision::INITIAL,
-            include_deleted,
+            AgentSecretRevisionSelector::Fixed(AgentSecretRevision::INITIAL),
+            if include_deleted {
+                AgentSecretReadMode::Historical
+            } else {
+                AgentSecretReadMode::Live
+            },
         )
         .await
         .unwrap()
@@ -2156,10 +2970,11 @@ pub async fn test_agent_secret_get_revision_include_deleted(deps: &Deps) {
         deps.agent_secret_repo
             .get_revision(
                 secret.env.revision.environment_id,
+                &AgentSecretOwner::Environment,
                 secret.id,
                 secret.path.0.clone(),
-                deleted_revision,
-                true,
+                AgentSecretRevisionSelector::Fixed(deleted_revision),
+                AgentSecretReadMode::Historical,
             )
             .await
             .unwrap()
@@ -2201,6 +3016,625 @@ pub async fn test_agent_secret_get_revision_include_deleted(deps: &Deps) {
         .unwrap();
     check!(!get_agent_secret_initial_revision(deps, &secret, false).await);
     check!(get_agent_secret_initial_revision(deps, &secret, true).await);
+}
+
+pub async fn test_agent_secret_owner_identity(deps: &Deps) {
+    use golem_registry_service::repo::model::agent_secrets::AgentSecretRepoError;
+
+    let context = create_test_agent_secret(deps).await;
+    let agent_id = AgentId::from_parts(7, 1);
+    let owners = [
+        AgentSecretOwner::Environment,
+        AgentSecretOwner::Agent {
+            agent_id,
+            fingerprint: AgentFingerprint(new_repo_uuid()),
+        },
+        AgentSecretOwner::Agent {
+            agent_id,
+            fingerprint: AgentFingerprint(new_repo_uuid()),
+        },
+        AgentSecretOwner::Tool {
+            tool_name: ToolName::try_from("t").unwrap(),
+        },
+    ];
+    for owner in owners {
+        let mut creation = agent_secret_creation(&context, owner.clone(), "stripe");
+        let id = AgentSecretId(creation.revision.agent_secret_id);
+        let _ = deps
+            .agent_secret_repo
+            .create(creation.clone())
+            .await
+            .unwrap();
+        creation.revision.agent_secret_id = new_repo_uuid();
+        assert!(matches!(
+            deps.agent_secret_repo.create(creation.clone()).await,
+            Err(AgentSecretRepoError::SecretViolatesUniqueness)
+        ));
+        let found = deps
+            .agent_secret_repo
+            .get_by_id(id.0)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(AgentSecretOwner::try_from(&found.agent_secret.owner).unwrap() == owner);
+        assert!(
+            deps.agent_secret_repo
+                .get_revision(
+                    context.env.revision.environment_id,
+                    &AgentSecretOwner::Tool {
+                        tool_name: ToolName::try_from("wrong").unwrap()
+                    },
+                    id,
+                    creation.path.0.clone(),
+                    AgentSecretRevisionSelector::Current,
+                    AgentSecretReadMode::Live
+                )
+                .await
+                .unwrap()
+                .is_none()
+        );
+        if matches!(
+            owner,
+            AgentSecretOwner::Environment | AgentSecretOwner::Agent { .. }
+        ) {
+            let _ = deps
+                .agent_secret_repo
+                .delete(
+                    AgentSecretRevisionRecord::delete(
+                        id,
+                        AgentSecretRevision::INITIAL,
+                        AccountId(context.owner.revision.account_id),
+                    )
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            let _ = deps.agent_secret_repo.create(creation).await.unwrap();
+        }
+    }
+}
+
+fn agent_secret_creation(
+    context: &TestAgentSecret,
+    owner: AgentSecretOwner,
+    path: &str,
+) -> AgentSecretCreationRecord {
+    let destinations = if owner == AgentSecretOwner::Environment {
+        vec!["https://a.example.com".parse().unwrap()]
+    } else {
+        vec![]
+    };
+    AgentSecretCreationRecord::new(
+        AgentSecretId::new(),
+        EnvironmentId(context.env.revision.environment_id),
+        owner,
+        CanonicalAgentSecretPath(vec![path.to_string()]),
+        SchemaGraph::anonymous(SchemaType::string()),
+        Some(SchemaValue::String("original".to_string())),
+        destinations,
+        AccountId(context.owner.revision.account_id),
+    )
+}
+
+pub async fn test_agent_secret_owner_constraints(deps: &Deps) {
+    let context = create_test_agent_secret(deps).await;
+    let id = context.id.0;
+    // Copy valid non-owner fields so each insert isolates one owner-field constraint.
+    let cases = [
+        ("'agent', $2, $2, 7, 't'", false),
+        ("'environment', $2, NULL, NULL, NULL", false),
+        ("'agent', $2, NULL, 7, NULL", false),
+        ("'environment', NULL, NULL, NULL, NULL", true),
+        ("'agent', $2, $2, 7, NULL", true),
+        ("'tool', NULL, NULL, NULL, 't'", true),
+    ];
+    for (fields, valid) in cases {
+        let inserted_id = AgentId::from_parts(7, new_repo_uuid().as_u64_pair().1.into()).0;
+        let sql = format!(
+            "INSERT INTO agent_secrets (agent_secret_id, environment_id, path, agent_secret_data, created_at, updated_at, deleted_at, modified_by, current_revision_id, owner_kind, agent_id, agent_fingerprint, agent_type, tool_name) SELECT $2, environment_id, $3, agent_secret_data, created_at, updated_at, deleted_at, modified_by, current_revision_id, {fields} FROM agent_secrets WHERE agent_secret_id = $1"
+        );
+        let result = match &deps.test_db {
+            TestDb::Postgres(pool) => pool
+                .with_rw("test", "invalid_secret_owner")
+                .execute(
+                    sqlx::query(&sql)
+                        .bind(id)
+                        .bind(inserted_id)
+                        .bind(sqlx::types::Json(vec!["invalid-owner"])),
+                )
+                .await
+                .map(|result| result.rows_affected()),
+            TestDb::Sqlite(pool) => pool
+                .with_rw("test", "invalid_secret_owner")
+                .execute(
+                    sqlx::query(&sql)
+                        .bind(id)
+                        .bind(inserted_id)
+                        .bind(sqlx::types::Json(vec!["invalid-owner"])),
+                )
+                .await
+                .map(|result| result.rows_affected()),
+        };
+        if valid {
+            assert_eq!(result.unwrap(), 1, "owner fields {fields}");
+        } else {
+            assert!(result.is_err(), "owner fields {fields}: {result:?}");
+        }
+    }
+    // The DB cannot verify the tag embedded in an issued ID; row decoding must do so.
+    let sql = "UPDATE agent_secrets SET owner_kind = 'agent', agent_id = $2, agent_fingerprint = $2, agent_type = 8 WHERE agent_secret_id = $1";
+    match &deps.test_db {
+        TestDb::Postgres(pool) => pool
+            .with_rw("test", "mismatched_secret_owner")
+            .execute(sqlx::query(sql).bind(id).bind(AgentId::from_parts(7, 1).0))
+            .await
+            .map(|_| ())
+            .unwrap(),
+        TestDb::Sqlite(pool) => pool
+            .with_rw("test", "mismatched_secret_owner")
+            .execute(sqlx::query(sql).bind(id).bind(AgentId::from_parts(7, 1).0))
+            .await
+            .map(|_| ())
+            .unwrap(),
+    };
+    assert!(deps.agent_secret_repo.get_by_id(id).await.is_err());
+}
+
+pub async fn test_agent_secret_principal_destinations(deps: &Deps) {
+    use golem_registry_service::repo::model::agent_secrets::{
+        AgentSecretDestinations, AgentSecretRepoError,
+    };
+    use golem_registry_service::services::registry_change_notifier::RequiresNotificationSignalExt;
+
+    let context = create_test_agent_secret(deps).await;
+    let notifier = deps.test_registry_change_notifier();
+    for owner in [
+        AgentSecretOwner::Agent {
+            agent_id: AgentId::from_parts(7, 1),
+            fingerprint: AgentFingerprint(new_repo_uuid()),
+        },
+        AgentSecretOwner::Tool {
+            tool_name: ToolName::try_from("t").unwrap(),
+        },
+    ] {
+        let creation = agent_secret_creation(&context, owner, "stripe");
+        let id = AgentSecretId(creation.revision.agent_secret_id);
+        let nonempty = AgentSecretDestinations::Set(vec!["https://a.example.com".parse().unwrap()]);
+        let mut invalid = creation.clone();
+        invalid.revision.destinations = nonempty.clone();
+        assert!(matches!(
+            deps.agent_secret_repo.create(invalid).await,
+            Err(AgentSecretRepoError::DestinationsRequireEnvironmentOwner)
+        ));
+        assert!(
+            deps.agent_secret_repo
+                .get_by_id(id.0)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let created = deps
+            .agent_secret_repo
+            .create(creation)
+            .await
+            .unwrap()
+            .signal_new_events_available(notifier.as_ref());
+        let empty = AgentSecretDestinations::Set(vec![]);
+        assert_eq!(created.revision.destinations, empty);
+        let mut revision = created.revision.clone();
+        revision.revision_id += 1;
+        revision.destinations = nonempty.clone();
+        assert!(matches!(
+            deps.agent_secret_repo.update(revision.clone()).await,
+            Err(AgentSecretRepoError::DestinationsRequireEnvironmentOwner)
+        ));
+        let unchanged = deps
+            .agent_secret_repo
+            .get_by_id(id.0)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(unchanged.agent_secret.revision, created.revision);
+
+        for destinations in [empty.clone(), AgentSecretDestinations::Copy] {
+            revision.destinations = destinations;
+            let updated = deps
+                .agent_secret_repo
+                .update(revision.clone())
+                .await
+                .unwrap()
+                .signal_new_events_available(notifier.as_ref());
+            assert_eq!(updated.revision.destinations, empty);
+            revision.revision_id += 1;
+        }
+        let deletion = AgentSecretRevisionRecord::delete(
+            id,
+            (revision.revision_id - 1).try_into().unwrap(),
+            AccountId(context.owner.revision.account_id),
+        )
+        .unwrap();
+        let mut invalid_deletion = deletion.clone();
+        invalid_deletion.destinations = nonempty;
+        assert!(matches!(
+            deps.agent_secret_repo.delete(invalid_deletion).await,
+            Err(AgentSecretRepoError::DestinationsRequireEnvironmentOwner)
+        ));
+        let deleted = deps
+            .agent_secret_repo
+            .delete(deletion)
+            .await
+            .unwrap()
+            .signal_new_events_available(notifier.as_ref());
+        assert_eq!(deleted.revision.destinations, empty);
+    }
+}
+
+pub async fn test_agent_secret_revision_destinations(deps: &Deps) {
+    use golem_registry_service::repo::model::agent_secrets::AgentSecretDestinations;
+
+    let context = create_test_agent_secret(deps).await;
+    let creation = agent_secret_creation(&context, AgentSecretOwner::Environment, "stripe");
+    let id = AgentSecretId(creation.revision.agent_secret_id);
+    let mut revision = creation.revision.clone();
+    let _ = deps.agent_secret_repo.create(creation).await.unwrap();
+    revision.revision_id += 1;
+    revision.destinations = AgentSecretDestinations::Set(vec![
+        "HTTPS://B.EXAMPLE.COM.:443/".parse().unwrap(),
+        "https://b.example.com".parse().unwrap(),
+    ]);
+    let _ = deps
+        .agent_secret_repo
+        .update(revision.clone())
+        .await
+        .unwrap();
+    revision.revision_id += 1;
+    revision.destinations = AgentSecretDestinations::Copy;
+    revision.agent_secret_revision_data = Blob::new(
+        golem_registry_service::repo::model::agent_secrets::AgentSecretRevisionData {
+            secret_value: Some(SchemaValue::String("changed".to_string())),
+        },
+    );
+    let _ = deps
+        .agent_secret_repo
+        .update(revision.clone())
+        .await
+        .unwrap();
+    for (offset, destination, value) in [
+        (0, "https://a.example.com", "original"),
+        (1, "https://b.example.com", "original"),
+        (2, "https://b.example.com", "changed"),
+    ] {
+        let mut expected_revision = AgentSecretRevision::INITIAL;
+        for _ in 0..offset {
+            expected_revision = expected_revision.next().unwrap();
+        }
+        let found = deps
+            .agent_secret_repo
+            .get_revision(
+                context.env.revision.environment_id,
+                &AgentSecretOwner::Environment,
+                id,
+                vec!["stripe".to_string()],
+                AgentSecretRevisionSelector::Fixed(expected_revision),
+                AgentSecretReadMode::Live,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            found.revision.destinations
+                == AgentSecretDestinations::Set(vec![destination.parse().unwrap()])
+        );
+        assert!(
+            found
+                .revision
+                .agent_secret_revision_data
+                .value()
+                .secret_value
+                == Some(SchemaValue::String(value.to_string()))
+        );
+    }
+    let current = deps
+        .agent_secret_repo
+        .get_revision(
+            context.env.revision.environment_id,
+            &AgentSecretOwner::Environment,
+            id,
+            vec!["stripe".to_string()],
+            AgentSecretRevisionSelector::Current,
+            AgentSecretReadMode::Live,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(current.revision.revision_id == revision.revision_id);
+    let mut deletion = AgentSecretRevisionRecord::delete(
+        id,
+        current.revision.revision_id.try_into().unwrap(),
+        AccountId(context.owner.revision.account_id),
+    )
+    .unwrap();
+    // Deletion strips destinations even when its caller supplies Copy.
+    deletion.destinations = AgentSecretDestinations::Copy;
+    let deletion_revision = deletion.revision_id.try_into().unwrap();
+    let _ = deps.agent_secret_repo.delete(deletion).await.unwrap();
+    for mode in [AgentSecretReadMode::Live, AgentSecretReadMode::Historical] {
+        for selector in [
+            AgentSecretRevisionSelector::Current,
+            AgentSecretRevisionSelector::Fixed(deletion_revision),
+            AgentSecretRevisionSelector::Fixed(deletion_revision.next().unwrap()),
+        ] {
+            assert!(
+                deps.agent_secret_repo
+                    .get_revision(
+                        context.env.revision.environment_id,
+                        &AgentSecretOwner::Environment,
+                        id,
+                        vec!["stripe".to_string()],
+                        selector,
+                        mode
+                    )
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let old = deps
+            .agent_secret_repo
+            .get_revision(
+                context.env.revision.environment_id,
+                &AgentSecretOwner::Environment,
+                id,
+                vec!["stripe".to_string()],
+                AgentSecretRevisionSelector::Fixed(AgentSecretRevision::INITIAL),
+                mode,
+            )
+            .await
+            .unwrap();
+        if mode == AgentSecretReadMode::Historical {
+            let old = old.unwrap();
+            assert_eq!(
+                old.revision.agent_secret_revision_data.value().secret_value,
+                Some(SchemaValue::String("original".to_string()))
+            );
+            assert_eq!(
+                old.revision.destinations,
+                AgentSecretDestinations::Set(vec!["https://a.example.com".parse().unwrap()])
+            );
+        } else {
+            assert!(old.is_none());
+        }
+    }
+    let sql = "SELECT destinations FROM agent_secret_revisions WHERE agent_secret_id = $1 AND revision_id = $2";
+    let (destinations,): (sqlx::types::Json<Vec<String>>,) = match &deps.test_db {
+        TestDb::Postgres(pool) => pool
+            .with_ro("test", "deleted_secret_destinations")
+            .fetch_one_as(
+                sqlx::query_as(sql)
+                    .bind(id.0)
+                    .bind(revision.revision_id + 1),
+            )
+            .await
+            .unwrap(),
+        TestDb::Sqlite(pool) => pool
+            .with_ro("test", "deleted_secret_destinations")
+            .fetch_one_as(
+                sqlx::query_as(sql)
+                    .bind(id.0)
+                    .bind(revision.revision_id + 1),
+            )
+            .await
+            .unwrap(),
+    };
+    assert!(destinations.0.is_empty());
+}
+
+pub async fn test_agent_secret_owner_lookups(deps: &Deps) {
+    let context = create_test_agent_secret(deps).await;
+    let agent_id = AgentId::from_parts(7, 1);
+    let fingerprint = AgentFingerprint(new_repo_uuid());
+    let owner = AgentSecretOwner::Agent {
+        agent_id,
+        fingerprint,
+    };
+    let variants = [
+        (owner.clone(), "stripe", false),
+        (owner.clone(), "second", false),
+        (
+            AgentSecretOwner::Agent {
+                agent_id,
+                fingerprint: AgentFingerprint(new_repo_uuid()),
+            },
+            "stripe",
+            false,
+        ),
+        (
+            AgentSecretOwner::Agent {
+                agent_id: AgentId::from_parts(7, 2),
+                fingerprint,
+            },
+            "stripe",
+            false,
+        ),
+        (
+            AgentSecretOwner::Agent {
+                agent_id: AgentId::from_parts(8, 1),
+                fingerprint,
+            },
+            "stripe",
+            false,
+        ),
+        (owner.clone(), "deleted", true),
+        (
+            AgentSecretOwner::Tool {
+                tool_name: ToolName::try_from("t").unwrap(),
+            },
+            "stripe",
+            false,
+        ),
+        (AgentSecretOwner::Environment, "stripe", false),
+    ];
+    let mut ids = vec![];
+    for (owner, path, deleted) in variants {
+        let creation = agent_secret_creation(&context, owner, path);
+        let id = AgentSecretId(creation.revision.agent_secret_id);
+        let _ = deps.agent_secret_repo.create(creation).await.unwrap();
+        if deleted {
+            let _ = deps
+                .agent_secret_repo
+                .delete(
+                    AgentSecretRevisionRecord::delete(
+                        id,
+                        AgentSecretRevision::INITIAL,
+                        AccountId(context.owner.revision.account_id),
+                    )
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+        }
+        ids.push(id.0);
+    }
+    let other = create_test_agent_secret(deps).await;
+    let _ = deps
+        .agent_secret_repo
+        .create(agent_secret_creation(&other, owner, "stripe"))
+        .await
+        .unwrap();
+    let row_ids = |rows: Vec<
+        golem_registry_service::repo::model::agent_secrets::AgentSecretExtRevisionRecord,
+    >| {
+        rows.into_iter()
+            .map(|r| r.revision.agent_secret_id)
+            .collect::<BTreeSet<_>>()
+    };
+    let env = context.env.revision.environment_id;
+    assert!(
+        row_ids(
+            deps.agent_secret_repo
+                .get_for_agent_owner(env, agent_id, fingerprint)
+                .await
+                .unwrap()
+        ) == BTreeSet::from([ids[0], ids[1]])
+    );
+    assert!(
+        row_ids(
+            deps.agent_secret_repo
+                .get_for_agent_type(env, agent_id.type_id().unwrap())
+                .await
+                .unwrap()
+        ) == BTreeSet::from([ids[0], ids[1], ids[2], ids[3]])
+    );
+    assert!(
+        row_ids(
+            deps.agent_secret_repo
+                .get_for_environment(env)
+                .await
+                .unwrap()
+        ) == BTreeSet::from([context.id.0, ids[7]])
+    );
+    assert!(
+        deps.agent_secret_repo
+            .get_for_environment_and_path(env, vec!["stripe".to_string()])
+            .await
+            .unwrap()
+            .unwrap()
+            .revision
+            .agent_secret_id
+            == ids[7]
+    );
+    assert!(
+        deps.agent_secret_repo
+            .get_for_environment_and_path(env, vec!["second".to_string()])
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+pub async fn test_agent_secret_environment_restore(deps: &Deps) {
+    use golem_registry_service::repo::model::agent_secrets::AgentSecretDestinations;
+    let context = create_test_agent_secret(deps).await;
+    let owners = [
+        (
+            AgentSecretOwner::Environment,
+            vec!["https://a.example.com".parse().unwrap()],
+        ),
+        (
+            AgentSecretOwner::Agent {
+                agent_id: AgentId::from_parts(7, 1),
+                fingerprint: AgentFingerprint(new_repo_uuid()),
+            },
+            vec![],
+        ),
+    ];
+    let mut ids = vec![];
+    for (owner, _) in &owners {
+        let creation = agent_secret_creation(&context, owner.clone(), "stripe");
+        ids.push(AgentSecretId(creation.revision.agent_secret_id));
+        let _ = deps.agent_secret_repo.create(creation).await.unwrap();
+    }
+    let _ = deps
+        .environment_repo
+        .delete(EnvironmentRevisionRecord {
+            revision_id: context.env.revision.revision_id + 1,
+            ..context.env.revision.clone()
+        })
+        .await
+        .unwrap();
+    for restored in [false, true] {
+        if restored {
+            let sql = "UPDATE environments SET deleted_at = NULL WHERE environment_id = $1";
+            match &deps.test_db {
+                TestDb::Postgres(pool) => pool
+                    .with_rw("test", "restore_environment")
+                    .execute(sqlx::query(sql).bind(context.env.revision.environment_id))
+                    .await
+                    .map(|_| ())
+                    .unwrap(),
+                TestDb::Sqlite(pool) => pool
+                    .with_rw("test", "restore_environment")
+                    .execute(sqlx::query(sql).bind(context.env.revision.environment_id))
+                    .await
+                    .map(|_| ())
+                    .unwrap(),
+            };
+        }
+        for ((owner, destinations), id) in owners.iter().zip(&ids) {
+            for mode in [AgentSecretReadMode::Live, AgentSecretReadMode::Historical] {
+                let found = deps
+                    .agent_secret_repo
+                    .get_revision(
+                        context.env.revision.environment_id,
+                        owner,
+                        *id,
+                        vec!["stripe".to_string()],
+                        AgentSecretRevisionSelector::Fixed(AgentSecretRevision::INITIAL),
+                        mode,
+                    )
+                    .await
+                    .unwrap();
+                if restored || mode == AgentSecretReadMode::Historical {
+                    let found = found.unwrap();
+                    assert!(
+                        found
+                            .revision
+                            .agent_secret_revision_data
+                            .value()
+                            .secret_value
+                            == Some(SchemaValue::String("original".to_string()))
+                    );
+                    assert_eq!(
+                        found.revision.destinations,
+                        AgentSecretDestinations::Set(destinations.clone())
+                    );
+                } else {
+                    assert!(found.is_none());
+                }
+            }
+        }
+    }
 }
 
 pub async fn test_retry_policy_and_agent_secret_natural_key_lookups(deps: &Deps) {
@@ -2269,9 +3703,11 @@ pub async fn test_retry_policy_and_agent_secret_natural_key_lookups(deps: &Deps)
         let creation = AgentSecretCreationRecord::new(
             secret_id,
             environment_id,
+            AgentSecretOwner::Environment,
             CanonicalAgentSecretPath(path.clone()),
             SchemaGraph::empty(),
             None,
+            vec![],
             actor,
         );
         let _ = deps
@@ -2299,9 +3735,11 @@ pub async fn test_retry_policy_and_agent_secret_natural_key_lookups(deps: &Deps)
         .create(AgentSecretCreationRecord::new(
             deleted_id,
             environment_id,
+            AgentSecretOwner::Environment,
             CanonicalAgentSecretPath(deleted_path.clone()),
             SchemaGraph::empty(),
             None,
+            vec![],
             actor,
         ))
         .await
@@ -2600,6 +4038,50 @@ pub async fn test_deleted_environment_default_card_revoke_returns_not_found(deps
     }
 }
 
+pub async fn test_environment_default_card_ref_names_its_owner_account(deps: &Deps) {
+    let owner = deps.create_account().await;
+    let app = deps.create_application(owner.revision.account_id).await;
+    let services = environment_service_deps(deps);
+
+    let env = services
+        .environment_service
+        .create(
+            ApplicationId(app.revision.application_id),
+            EnvironmentCreation {
+                name: EnvironmentName("env".to_string()),
+                compatibility_check: false,
+                tool_compatibility_mode: Default::default(),
+                version_check: false,
+                security_overrides: false,
+            },
+            &AuthCtx::System,
+        )
+        .await
+        .unwrap();
+
+    let by_environment = deps
+        .environment_repo
+        .get_default_card_ref_by_environment(env.id.0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        by_environment.account_id,
+        AccountId(owner.revision.account_id)
+    );
+
+    let by_account = deps
+        .environment_repo
+        .list_default_card_refs_by_account(owner.revision.account_id)
+        .await
+        .unwrap();
+    assert_eq!(by_account.len(), 1);
+    assert_eq!(
+        by_account[0].account_id,
+        AccountId(owner.revision.account_id)
+    );
+}
+
 pub async fn test_deleted_environment_default_card_is_not_reported_existing(deps: &Deps) {
     let owner = deps.create_account().await;
     let app = deps.create_application(owner.revision.account_id).await;
@@ -2765,7 +4247,7 @@ pub async fn test_environment_deletion_revokes_component_card_runtime_descendant
         lower_negative: Vec::new(),
         upper_positive: Vec::new(),
         upper_negative: Vec::new(),
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
         expires_at: None,
         system_card: false,
     };
@@ -2797,6 +4279,7 @@ pub async fn test_environment_deletion_revokes_component_card_runtime_descendant
                 metadata: Blob::new(metadata),
                 object_store_key: "component".to_string(),
                 binary_hash: SqlBlake3Hash::empty(),
+                package_metadata: None,
             },
             vec![CardRecord::polymorphic_creation(
                 initial_card.clone(),
@@ -2972,6 +4455,15 @@ struct EnvironmentServiceDeps {
 }
 
 fn environment_service_deps(deps: &Deps) -> EnvironmentServiceDeps {
+    environment_service_deps_with_card_decisions(deps, None)
+}
+
+/// The services of `environment_service_deps`, with `card_decisions` as the card service's
+/// decision step when it is given.
+fn environment_service_deps_with_card_decisions(
+    deps: &Deps,
+    card_decisions: Option<golem_registry_service::services::decision::Decisions>,
+) -> EnvironmentServiceDeps {
     match &deps.test_db {
         TestDb::Postgres(pool) => {
             let notifier = deps.test_registry_change_notifier();
@@ -2981,6 +4473,7 @@ fn environment_service_deps(deps: &Deps) -> EnvironmentServiceDeps {
                 plan_service,
                 golem_common::model::plan::PlanId(deps.test_plan_id()),
                 notifier.clone(),
+                crate::repo::test_decisions(pool.clone()),
             ));
             let account_usage_service = Arc::new(AccountUsageService::new(
                 Arc::new(DbAccountUsageRepo::new(pool.clone())),
@@ -2995,6 +4488,7 @@ fn environment_service_deps(deps: &Deps) -> EnvironmentServiceDeps {
                 account_service.clone(),
                 account_usage_service.clone(),
                 notifier.clone(),
+                crate::repo::test_decisions(pool.clone()),
             ));
             let environment_service = EnvironmentService::new(
                 Arc::new(DbEnvironmentRepo::new(pool.clone())),
@@ -3003,6 +4497,7 @@ fn environment_service_deps(deps: &Deps) -> EnvironmentServiceDeps {
                 Arc::new(DbPluginRepo::new(pool.clone())),
                 AccountId::SYSTEM,
                 notifier.clone(),
+                crate::repo::test_decisions(pool.clone()),
             );
             let environment_service = Arc::new(environment_service);
             let permission_share_service = Arc::new(PermissionShareService::new(
@@ -3033,6 +4528,7 @@ fn environment_service_deps(deps: &Deps) -> EnvironmentServiceDeps {
                 component_service.clone(),
                 environment_service.clone(),
                 notifier,
+                card_decisions.unwrap_or_else(|| crate::repo::test_decisions(pool.clone())),
             );
 
             EnvironmentServiceDeps {
@@ -3049,6 +4545,7 @@ fn environment_service_deps(deps: &Deps) -> EnvironmentServiceDeps {
                 plan_service,
                 golem_common::model::plan::PlanId(deps.test_plan_id()),
                 notifier.clone(),
+                crate::repo::test_decisions(pool.clone()),
             ));
             let account_usage_service = Arc::new(AccountUsageService::new(
                 Arc::new(DbAccountUsageRepo::new(pool.clone())),
@@ -3063,6 +4560,7 @@ fn environment_service_deps(deps: &Deps) -> EnvironmentServiceDeps {
                 account_service.clone(),
                 account_usage_service.clone(),
                 notifier.clone(),
+                crate::repo::test_decisions(pool.clone()),
             ));
             let environment_service = EnvironmentService::new(
                 Arc::new(DbEnvironmentRepo::new(pool.clone())),
@@ -3071,6 +4569,7 @@ fn environment_service_deps(deps: &Deps) -> EnvironmentServiceDeps {
                 Arc::new(DbPluginRepo::new(pool.clone())),
                 AccountId::SYSTEM,
                 notifier.clone(),
+                crate::repo::test_decisions(pool.clone()),
             );
             let environment_service = Arc::new(environment_service);
             let permission_share_service = Arc::new(PermissionShareService::new(
@@ -3101,6 +4600,7 @@ fn environment_service_deps(deps: &Deps) -> EnvironmentServiceDeps {
                 component_service.clone(),
                 environment_service.clone(),
                 notifier,
+                card_decisions.unwrap_or_else(|| crate::repo::test_decisions(pool.clone())),
             );
 
             EnvironmentServiceDeps {
@@ -3181,6 +4681,99 @@ fn default_card_contains_current_application_permissions(
     has_environment_permissions && has_component_permissions
 }
 
+pub async fn test_component_upload_reference_lifetime(deps: &Deps) {
+    let user = deps.create_account().await;
+    let account = user.revision.account_id;
+    let app = deps.create_application(account).await;
+    let first = deps.create_env(app.revision.application_id).await;
+    let second = deps.create_env(app.revision.application_id).await;
+    let repo = deps.component_repo.as_ref();
+    let store = ComponentObjectStore::new(deps.blob_storage.clone());
+    let bytes: &[u8] = b"same content";
+    let (hash, primary_upload) = store
+        .stage(repo, AccountId(account), bytes.into())
+        .await
+        .unwrap();
+    let (_, duplicate_upload) = store
+        .stage(repo, AccountId(account), bytes.into())
+        .await
+        .unwrap();
+    let primary = primary_upload.object_key.clone();
+    let duplicate = duplicate_upload.object_key.clone();
+    for (environment_id, upload) in [
+        (first.revision.environment_id, primary_upload),
+        (second.revision.environment_id, duplicate_upload),
+    ] {
+        let revision = repo
+            .create_with_upload(
+                environment_id,
+                "dedup",
+                ComponentRevisionRecord::creation(
+                    ComponentId(new_repo_uuid()),
+                    bytes.len() as u64,
+                    ComponentMetadata::default(),
+                    hash,
+                    None,
+                    upload.object_key.clone(),
+                    AccountId(account),
+                ),
+                vec![],
+                Some(upload),
+            )
+            .await
+            .unwrap();
+        assert_eq!(revision.revision.object_store_key, primary);
+        assert_eq!(
+            store.get(AccountId(account), &primary).await.unwrap(),
+            bytes
+        );
+        if environment_id == first.revision.environment_id {
+            deps.blob_storage
+                .delete(
+                    "test",
+                    "simulate_lost_upload",
+                    BlobStorageNamespace::ComponentUploads {
+                        account_id: AccountId(account),
+                    },
+                    &PathBuf::from(&primary),
+                )
+                .await
+                .unwrap();
+            assert!(store.get(AccountId(account), &primary).await.is_err());
+        }
+    }
+
+    let primary_row = (account, primary);
+    let duplicate_row = (account, duplicate);
+    let (_, candidates) = repo.collect_uploads(SqlDateTime::now(), "").await.unwrap();
+    assert!(!candidates.contains(&primary_row));
+    assert!(candidates.contains(&duplicate_row));
+    repo.confirm_upload_deleted(&duplicate_row.1).await.unwrap();
+
+    for (env, eligible) in [(first, false), (second, true)] {
+        let _ = deps
+            .environment_repo
+            .delete(EnvironmentRevisionRecord {
+                revision_id: env.revision.revision_id + 1,
+                audit: DeletableRevisionAuditFields::deletion(account),
+                ..env.revision
+            })
+            .await
+            .unwrap();
+        let (_, candidates) = repo.collect_uploads(SqlDateTime::now(), "").await.unwrap();
+        assert_eq!(candidates.contains(&primary_row), eligible);
+    }
+    repo.confirm_upload_deleted(&primary_row.1).await.unwrap();
+    assert!(
+        !repo
+            .collect_uploads(SqlDateTime::now(), "")
+            .await
+            .unwrap()
+            .1
+            .contains(&primary_row)
+    );
+}
+
 pub async fn test_component_stage(deps: &Deps) {
     let user = deps.create_account().await;
     let app = deps.create_application(user.revision.account_id).await;
@@ -3257,11 +4850,13 @@ pub async fn test_component_stage(deps: &Deps) {
                     definition: Tool {
                         version: "1.0.0".to_string(),
                         requires_filesystem: false,
+                        http_mount: None,
                         commands: CommandTree {
                             nodes: vec![CommandNode {
                                 name: "grep".to_string(),
                                 aliases: Vec::new(),
                                 doc: Doc::default(),
+                                http: None,
                                 globals: Globals::default(),
                                 subcommands: Vec::new(),
                                 body: None,
@@ -3279,6 +4874,7 @@ pub async fn test_component_stage(deps: &Deps) {
 
         object_store_key: "xys".to_string(),
         binary_hash: blake3::hash("test".as_bytes()).into(),
+        package_metadata: None,
     }
     .with_updated_hash()
     .unwrap();
@@ -3343,6 +4939,7 @@ pub async fn test_component_stage(deps: &Deps) {
         revision_id: 1,
         size: 12345.into(),
         binary_hash: SqlBlake3Hash::empty(),
+        package_metadata: None,
         ..revision_0.clone()
     }
     .with_updated_hash()
@@ -3424,6 +5021,22 @@ pub async fn test_component_stage(deps: &Deps) {
     assert!(components.len() == 1);
     assert!(components[0].revision == other_component_revision_0);
 
+    for revision_id in [1, 2] {
+        let exact = deps
+            .component_repo
+            .get_by_id_and_revision(component_id, revision_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(exact.record.component.revision.revision_id, revision_id);
+        assert_eq!(
+            exact.record.component.revision.audit.deleted,
+            revision_id == 2
+        );
+        assert!(exact.component_deleted_at.is_some());
+        assert_eq!(exact.latest_deletion_revision, Some(2));
+    }
+
     let revision_after_delete = ComponentRevisionRecord {
         component_id: new_repo_uuid(),
         ..revision_0.clone()
@@ -3447,6 +5060,38 @@ pub async fn test_component_stage(deps: &Deps) {
     .unwrap();
     let_assert!(created_after_delete = created_after_delete);
     assert!(created_after_delete.revision == revision_after_delete);
+
+    let services = environment_service_deps(deps);
+    for (revision_id, deleted) in [(0, false), (1, false), (2, true), (3, false)] {
+        let exact = deps
+            .component_repo
+            .get_by_id_and_revision(component_id, revision_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(exact.record.component.revision.revision_id, revision_id);
+        assert_eq!(exact.record.component.revision.audit.deleted, deleted);
+        assert!(exact.component_deleted_at.is_none());
+        assert_eq!(exact.latest_deletion_revision, Some(2));
+
+        let public = services
+            .component_service
+            .get_component_revision(
+                ComponentId(component_id),
+                revision_id.try_into().unwrap(),
+                &AuthCtx::System,
+            )
+            .await;
+        if deleted {
+            assert!(matches!(
+                public,
+                Err(golem_registry_service::services::component::ComponentError::ComponentNotFound(id))
+                    if id == ComponentId(component_id)
+            ));
+        } else {
+            assert_eq!(i64::from(public.unwrap().revision), revision_id);
+        }
+    }
 }
 
 pub async fn test_initial_permission_card_ids_by_account_are_unique(deps: &Deps) {
@@ -3463,7 +5108,7 @@ pub async fn test_initial_permission_card_ids_by_account_are_unique(deps: &Deps)
         lower_negative: Vec::new(),
         upper_positive: Vec::new(),
         upper_negative: Vec::new(),
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
         expires_at: None,
         system_card: false,
     };
@@ -3497,6 +5142,7 @@ pub async fn test_initial_permission_card_ids_by_account_are_unique(deps: &Deps)
                 metadata: Blob::new(metadata.clone()),
                 object_store_key: "component".to_string(),
                 binary_hash: SqlBlake3Hash::empty(),
+                package_metadata: None,
             },
             vec![CardRecord::polymorphic_creation(
                 initial_card.clone(),
@@ -3528,6 +5174,7 @@ pub async fn test_initial_permission_card_ids_by_account_are_unique(deps: &Deps)
                 metadata: Blob::new(metadata),
                 object_store_key: "component".to_string(),
                 binary_hash: SqlBlake3Hash::empty(),
+                package_metadata: None,
             },
             Vec::new(),
         )
@@ -3557,7 +5204,7 @@ pub async fn test_agent_initial_card_from_older_component_revision_remains_live(
         lower_negative: Vec::new(),
         upper_positive: Vec::new(),
         upper_negative: Vec::new(),
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
         expires_at: None,
         system_card: false,
     };
@@ -3590,6 +5237,7 @@ pub async fn test_agent_initial_card_from_older_component_revision_remains_live(
                 metadata: Blob::new(metadata_with_agent),
                 object_store_key: "component".to_string(),
                 binary_hash: SqlBlake3Hash::empty(),
+                package_metadata: None,
             },
             vec![CardRecord::polymorphic_creation(
                 initial_card.clone(),
@@ -3628,6 +5276,7 @@ pub async fn test_agent_initial_card_from_older_component_revision_remains_live(
                 metadata: Blob::new(ComponentMetadata::default()),
                 object_store_key: "component".to_string(),
                 binary_hash: SqlBlake3Hash::empty(),
+                package_metadata: None,
             },
             Vec::new(),
         )
@@ -3760,7 +5409,7 @@ pub async fn test_initial_permission_card_ids_by_account_excludes_deleted_compon
         lower_negative: Vec::new(),
         upper_positive: Vec::new(),
         upper_negative: Vec::new(),
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
         expires_at: None,
         system_card: false,
     };
@@ -3794,6 +5443,7 @@ pub async fn test_initial_permission_card_ids_by_account_excludes_deleted_compon
                 metadata: Blob::new(metadata),
                 object_store_key: "component".to_string(),
                 binary_hash: SqlBlake3Hash::empty(),
+                package_metadata: None,
             },
             vec![CardRecord::polymorphic_creation(
                 initial_card.clone(),
@@ -3850,7 +5500,7 @@ pub async fn test_deleted_component_agent_initial_card_is_not_reported_existing(
         lower_negative: Vec::new(),
         upper_positive: Vec::new(),
         upper_negative: Vec::new(),
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
         expires_at: None,
         system_card: false,
     };
@@ -3884,6 +5534,7 @@ pub async fn test_deleted_component_agent_initial_card_is_not_reported_existing(
                 metadata: Blob::new(metadata),
                 object_store_key: "component".to_string(),
                 binary_hash: SqlBlake3Hash::empty(),
+                package_metadata: None,
             },
             vec![CardRecord::polymorphic_creation(
                 initial_card.clone(),
@@ -3961,7 +5612,7 @@ pub async fn test_component_delete_does_not_revoke_reused_agent_initial_card_id(
         lower_negative: Vec::new(),
         upper_positive: Vec::new(),
         upper_negative: Vec::new(),
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
         expires_at: None,
         system_card: false,
     };
@@ -3994,6 +5645,7 @@ pub async fn test_component_delete_does_not_revoke_reused_agent_initial_card_id(
                 metadata: Blob::new(metadata),
                 object_store_key: "component-with-reused-card-id".to_string(),
                 binary_hash: SqlBlake3Hash::empty(),
+                package_metadata: None,
             },
             vec![CardRecord::polymorphic_creation(
                 initial_card.clone(),
@@ -4074,7 +5726,7 @@ pub async fn test_initial_permission_card_ids_by_account_excludes_pre_recreate_r
         lower_negative: Vec::new(),
         upper_positive: Vec::new(),
         upper_negative: Vec::new(),
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
         expires_at: None,
         system_card: false,
     };
@@ -4107,6 +5759,7 @@ pub async fn test_initial_permission_card_ids_by_account_excludes_pre_recreate_r
                 metadata: Blob::new(metadata),
                 object_store_key: "component".to_string(),
                 binary_hash: SqlBlake3Hash::empty(),
+                package_metadata: None,
             },
             vec![CardRecord::polymorphic_creation(
                 initial_card.clone(),
@@ -4153,6 +5806,7 @@ pub async fn test_initial_permission_card_ids_by_account_excludes_pre_recreate_r
                 metadata: Blob::new(ComponentMetadata::default()),
                 object_store_key: "component-recreated".to_string(),
                 binary_hash: SqlBlake3Hash::empty(),
+                package_metadata: None,
             },
             Vec::new(),
         )
@@ -4569,7 +6223,9 @@ pub async fn test_account_resource_override_resolution(deps: &Deps) {
             source: AccountResourceOverrideSource::SelfService,
             override_value: 5678.into(),
             reason: AccountResourceOverrideReason::UserSelfServe,
-            expires_at: Some(SqlDateTime::new(Utc::now() - chrono::Duration::seconds(1))),
+            expires_at: Some(SqlDateTime::new(
+                Timestamp::now() - jiff::SignedDuration::from_secs(1),
+            )),
             created_by: account.revision.account_id,
             created_at: now.clone(),
         })
@@ -4582,7 +6238,9 @@ pub async fn test_account_resource_override_resolution(deps: &Deps) {
             source: AccountResourceOverrideSource::SelfService,
             override_value: 5678.into(),
             reason: AccountResourceOverrideReason::UserSelfServe,
-            expires_at: Some(SqlDateTime::new(Utc::now() - chrono::Duration::seconds(1))),
+            expires_at: Some(SqlDateTime::new(
+                Timestamp::now() - jiff::SignedDuration::from_secs(1),
+            )),
             created_by: account.revision.account_id,
             created_at: now.clone(),
         })
@@ -5021,6 +6679,7 @@ pub async fn test_owner_override_mutations_include_active_admin_grant_metadata(d
         account_roles: BTreeSet::new(),
         effective_surface,
         delegation_surface: None,
+        authenticated_by: None,
     });
     let overrides = AccountResourceOverrideService::new(
         deps.account_resource_override_repo.clone(),
@@ -5249,7 +6908,7 @@ pub async fn test_admin_resource_grant_expiry_is_immediate_and_cleanup_is_idempo
         .await
         .unwrap();
 
-    let expires_at = SqlDateTime::new(Utc::now() + chrono::Duration::hours(1));
+    let expires_at = SqlDateTime::new(Timestamp::now() + jiff::SignedDuration::from_hours(1));
     let granted = deps
         .account_resource_override_repo
         .set_admin_grant(
@@ -5272,7 +6931,7 @@ pub async fn test_admin_resource_grant_expiry_is_immediate_and_cleanup_is_idempo
         .await
         .unwrap();
 
-    let cleanup_at = SqlDateTime::new(Utc::now() + chrono::Duration::hours(2));
+    let cleanup_at = SqlDateTime::new(Timestamp::now() + jiff::SignedDuration::from_hours(2));
     assert!(
         deps.account_resource_override_repo
             .get_active_admin_grants(account_id, &cleanup_at)
@@ -5327,14 +6986,14 @@ pub async fn test_admin_resource_grant_expiry_is_immediate_and_cleanup_is_idempo
     assert_eq!(events[0].reason, AdminResourceGrantReason::Promotional);
     assert_eq!(events[0].actor_account_id, AccountId(account_id));
     assert_eq!(
-        events[0].changed_at.timestamp_micros(),
-        granted.changed_at.timestamp_micros()
+        events[0].changed_at.as_microsecond(),
+        granted.changed_at.as_microsecond()
     );
     assert_eq!(events[0].old_value, 5000);
     assert_eq!(events[0].new_value, finite_change_value(7000));
     assert_eq!(
-        events[0].expires_at.map(|value| value.timestamp_micros()),
-        Some(expires_at.as_utc().timestamp_micros())
+        events[0].expires_at.map(|value| value.as_microsecond()),
+        Some(expires_at.as_utc().as_microsecond())
     );
     assert_eq!(
         events[1].event_type,
@@ -5345,12 +7004,12 @@ pub async fn test_admin_resource_grant_expiry_is_immediate_and_cleanup_is_idempo
     assert_eq!(events[1].new_value, finite_change_value(6000));
     assert_eq!(events[1].actor_account_id, AccountId::SYSTEM);
     assert_eq!(
-        events[1].changed_at.timestamp_micros(),
-        cleanup_at.as_utc().timestamp_micros()
+        events[1].changed_at.as_microsecond(),
+        cleanup_at.as_utc().as_microsecond()
     );
     assert_eq!(
-        events[1].expires_at.map(|value| value.timestamp_micros()),
-        Some(expires_at.as_utc().timestamp_micros())
+        events[1].expires_at.map(|value| value.as_microsecond()),
+        Some(expires_at.as_utc().as_microsecond())
     );
 
     assert!(matches!(
@@ -5400,9 +7059,9 @@ pub async fn test_replacing_expired_admin_grant_records_expiry_before_new_grant(
         i64::try_from(2 * FUEL_PER_GCU).unwrap(),
     );
     deps.account_usage_repo.add(&exhausted_usage).await.unwrap();
-    let expires_at = SqlDateTime::new(Utc::now() + chrono::Duration::seconds(1));
+    let expires_at = SqlDateTime::new(Timestamp::now() + jiff::SignedDuration::from_secs(1));
     let just_before_expiry =
-        SqlDateTime::new(expires_at.as_utc().to_owned() - chrono::Duration::microseconds(1));
+        SqlDateTime::new(expires_at.as_utc().to_owned() - jiff::SignedDuration::from_micros(1));
 
     let granted = deps
         .account_resource_override_repo
@@ -5452,14 +7111,14 @@ pub async fn test_replacing_expired_admin_grant_records_expiry_before_new_grant(
         AccountId(account_id)
     );
     assert_eq!(
-        before_expiry.admin_grants[0].granted_at.timestamp_micros(),
-        granted_at.as_utc().timestamp_micros()
+        before_expiry.admin_grants[0].granted_at.as_microsecond(),
+        granted_at.as_utc().as_microsecond()
     );
     assert_eq!(
         before_expiry.admin_grants[0]
             .expires_at
-            .map(|value| value.timestamp_micros()),
-        Some(expires_at.as_utc().timestamp_micros())
+            .map(|value| value.as_microsecond()),
+        Some(expires_at.as_utc().as_microsecond())
     );
 
     let after_expiry = deps
@@ -5528,18 +7187,18 @@ pub async fn test_replacing_expired_admin_grant_records_expiry_before_new_grant(
     );
     assert_eq!(events[1].actor_account_id, AccountId::SYSTEM);
     assert_eq!(
-        events[1].changed_at.timestamp_micros(),
-        replacement.changed_at.timestamp_micros()
+        events[1].changed_at.as_microsecond(),
+        replacement.changed_at.as_microsecond()
     );
     assert_eq!(
-        events[1].expires_at.map(|value| value.timestamp_micros()),
-        Some(expires_at.as_utc().timestamp_micros())
+        events[1].expires_at.map(|value| value.as_microsecond()),
+        Some(expires_at.as_utc().as_microsecond())
     );
     assert_eq!(
         deps.account_resource_override_repo
-            .cleanup_expired_admin_grants(
-                SqlDateTime::new(Utc::now() + chrono::Duration::hours(3),)
-            )
+            .cleanup_expired_admin_grants(SqlDateTime::new(
+                Timestamp::now() + jiff::SignedDuration::from_hours(3),
+            ))
             .await
             .unwrap(),
         0
@@ -5570,7 +7229,7 @@ pub async fn test_admin_grant_operations_observe_time_after_locks(deps: &Deps) {
     let replacement_account_id = replacement_account.revision.account_id;
     let clear_account_id = clear_account.revision.account_id;
     let dimension = AccountResourceOverrideDimension::MonthlyComputeGcu;
-    let expires_at = SqlDateTime::new(Utc::now() + chrono::Duration::seconds(2));
+    let expires_at = SqlDateTime::new(Timestamp::now() + jiff::SignedDuration::from_secs(2));
     for account_id in [replacement_account_id, clear_account_id] {
         deps.account_resource_override_repo
             .set_admin_grant(
@@ -5620,10 +7279,10 @@ pub async fn test_admin_grant_operations_observe_time_after_locks(deps: &Deps) {
         }
     });
     wait_for_postgres_locks(&pool, "FROM plans", 2).await;
-    let remaining = expires_at
+    let remaining: std::time::Duration = expires_at
         .as_utc()
-        .signed_duration_since(Utc::now())
-        .to_std()
+        .duration_since(Timestamp::now())
+        .try_into()
         .expect("grant expired before both operations reached the Plan lock");
     tokio::time::sleep(remaining + std::time::Duration::from_millis(50)).await;
     blocker.commit().await.unwrap();
@@ -5691,8 +7350,8 @@ pub async fn test_cleanup_removes_expired_admin_grant_for_soft_deleted_account(d
     let account = deps.create_account().await;
     let account_id = account.revision.account_id;
     let mut plan = assign_grant_test_plan(deps, &account).await;
-    let expires_at = SqlDateTime::new(Utc::now() + chrono::Duration::hours(1));
-    let cleanup_at = SqlDateTime::new(Utc::now() + chrono::Duration::hours(2));
+    let expires_at = SqlDateTime::new(Timestamp::now() + jiff::SignedDuration::from_hours(1));
+    let cleanup_at = SqlDateTime::new(Timestamp::now() + jiff::SignedDuration::from_hours(2));
     deps.account_resource_override_repo
         .set_admin_grant(
             account_id,
@@ -5765,14 +7424,14 @@ pub async fn test_cleanup_removes_expired_admin_grant_for_soft_deleted_account(d
     );
     assert_eq!(monthly_expiry.actor_account_id, AccountId::SYSTEM);
     assert_eq!(
-        monthly_expiry.changed_at.timestamp_micros(),
-        cleanup_at.as_utc().timestamp_micros()
+        monthly_expiry.changed_at.as_microsecond(),
+        cleanup_at.as_utc().as_microsecond()
     );
     assert_eq!(
         monthly_expiry
             .expires_at
-            .map(|value| value.timestamp_micros()),
-        Some(expires_at.as_utc().timestamp_micros())
+            .map(|value| value.as_microsecond()),
+        Some(expires_at.as_utc().as_microsecond())
     );
     let storage_expiry = events
         .iter()
@@ -5834,7 +7493,7 @@ pub async fn test_plan_update_preserves_active_grants(deps: &Deps) {
             .unwrap();
     }
 
-    let expires_at = SqlDateTime::new(Utc::now() + chrono::Duration::days(1));
+    let expires_at = SqlDateTime::new(Timestamp::now() + jiff::SignedDuration::from_hours(24));
     for (dimension, value) in [
         (AccountResourceOverrideDimension::MonthlyComputeGcu, 3),
         (
@@ -6192,8 +7851,10 @@ pub async fn test_multi_account_expiry_cleanup_uses_deadlock_safe_lock_order(dep
     ];
     account_ids.sort_unstable();
     let granted_at = SqlDateTime::now();
-    let expires_at = SqlDateTime::new(granted_at.as_utc().to_owned() + chrono::Duration::hours(1));
-    let cleanup_at = SqlDateTime::new(granted_at.as_utc().to_owned() + chrono::Duration::hours(2));
+    let expires_at =
+        SqlDateTime::new(granted_at.as_utc().to_owned() + jiff::SignedDuration::from_hours(1));
+    let cleanup_at =
+        SqlDateTime::new(granted_at.as_utc().to_owned() + jiff::SignedDuration::from_hours(2));
     for account_id in &account_ids {
         deps.account_resource_override_repo
             .upsert(AccountResourceOverrideRecord {
@@ -7388,6 +9049,7 @@ pub async fn test_account_usage(deps: &Deps) {
                     )),
                     object_store_key: "".to_string(),
                     binary_hash: SqlBlake3Hash::empty(),
+                    package_metadata: None,
                 },
                 Vec::new(),
             )
@@ -7638,8 +9300,10 @@ pub async fn test_account_usage_history(deps: &Deps) {
     use golem_service_base::model::auth::AuthCtx;
 
     let account = deps.create_account().await;
-    let previous_month = SqlDateTime::new(Utc::now() - chrono::Duration::days(40));
-    let older_month = SqlDateTime::new(Utc::now() - chrono::Duration::days(80));
+    let previous_month =
+        SqlDateTime::new(Timestamp::now() - jiff::SignedDuration::from_hours((40) * 24));
+    let older_month =
+        SqlDateTime::new(Timestamp::now() - jiff::SignedDuration::from_hours((80) * 24));
     let mut usage = deps
         .account_usage_repo
         .get(account.revision.account_id, &previous_month)
@@ -7673,8 +9337,8 @@ pub async fn test_account_usage_history(deps: &Deps) {
         .get_usage_history(
             account.revision.account_id,
             golem_common::model::account_usage::AccountUsagePeriod {
-                year: Utc::now().year(),
-                month: Utc::now().month(),
+                year: i32::from(jiff::tz::Offset::UTC.to_datetime(Timestamp::now()).year()),
+                month: (jiff::tz::Offset::UTC.to_datetime(Timestamp::now()).month() as u32),
             },
             1,
         )
@@ -8278,7 +9942,6 @@ pub async fn test_resource_reads_exclude_disabled_monthly_usage_and_baselines(de
 }
 
 pub async fn test_all_off_resource_reads_do_not_create_monthly_billing_rows(deps: &Deps) {
-    use chrono::TimeZone;
     use golem_common::model::account_usage::MeteringStatus;
     use golem_registry_service::services::account_usage::ResourceUsageUpdate;
     use golem_service_base::clients::registry::ResourceUsageMetering;
@@ -8384,10 +10047,11 @@ pub async fn test_all_off_resource_reads_do_not_create_monthly_billing_rows(deps
         (period.year, period.month + 1)
     };
     let next_month = SqlDateTime::new(
-        chrono::Utc
-            .with_ymd_and_hms(year, month, 1, 0, 0, 0)
-            .single()
-            .unwrap(),
+        jiff::civil::date(year as i16, month as i8, 1)
+            .at(0, 0, 0, 0)
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+            .unwrap()
+            .timestamp(),
     );
     let next = deps
         .account_usage_repo
@@ -9755,9 +11419,11 @@ fn make_test_agent_type(name: &str) -> AgentTypeSchema {
         methods: vec![],
         dependencies: vec![],
         mode: AgentMode::Durable,
+        serial: true,
         http_mount: None,
         snapshotting: Snapshotting::Disabled(Empty {}),
         config: vec![],
+        a2a: None,
     }
 }
 
@@ -9766,12 +11432,15 @@ fn make_http_persistence_agent_types() -> Vec<AgentTypeSchema> {
         FileMapping::compile_list(pairs.iter().copied()).expect("valid persistence mappings")
     };
     let mount = |static_bindings, filesystem_bindings, openapi_provider_method| HttpMountDetails {
-        path_prefix: vec![PathSegment::Literal(LiteralSegment {
-            value: "assets".to_string(),
-        })],
+        path_prefix: vec![PathSegment::Segment(
+            golem_schema::http::PathSegment::Literal(LiteralSegment {
+                value: "assets".to_string(),
+            }),
+        )],
         auth_details: None,
         phantom_agent: false,
-        phantom_id_binding: None,
+        agent_id_binding: None,
+        create_route: None,
         cors_options: CorsOptions {
             allowed_patterns: vec![],
         },
@@ -9790,6 +11459,7 @@ fn make_http_persistence_agent_types() -> Vec<AgentTypeSchema> {
         cors_options: CorsOptions {
             allowed_patterns: vec![],
         },
+        mode: None,
         durable_streams: None,
     };
     let router = AgentTypeSchema {
@@ -9831,6 +11501,7 @@ fn make_http_persistence_agent_types() -> Vec<AgentTypeSchema> {
         ],
         dependencies: vec![],
         mode: AgentMode::Ephemeral,
+        serial: true,
         http_mount: Some(mount(
             mappings(&[("/logo", "/public/logo.svg"), ("/docs/*", "/site/$1")]),
             vec![],
@@ -9838,6 +11509,7 @@ fn make_http_persistence_agent_types() -> Vec<AgentTypeSchema> {
         )),
         snapshotting: Snapshotting::Disabled(Empty {}),
         config: vec![],
+        a2a: None,
     };
     let mut regular = make_test_agent_type("PersistenceRegular");
     regular.methods.push(AgentMethodSchema {
@@ -9846,9 +11518,11 @@ fn make_http_persistence_agent_types() -> Vec<AgentTypeSchema> {
         prompt_hint: None,
         input_schema: InputSchema::parameters([]),
         output_schema: OutputSchema::Unit,
-        http_endpoint: vec![endpoint(HttpMethod::Custom(CustomHttpMethod {
-            value: "ANY".to_string(),
-        }))],
+        http_endpoint: vec![endpoint(HttpMethod::Method(
+            golem_schema::http::HttpMethod::Custom(CustomHttpMethod {
+                value: "ANY".to_string(),
+            }),
+        ))],
         read_only: None,
     });
     regular.http_mount = Some(mount(
@@ -9861,7 +11535,38 @@ fn make_http_persistence_agent_types() -> Vec<AgentTypeSchema> {
     ));
     router.validate().expect("router fixture must be valid");
     regular.validate().expect("regular fixture must be valid");
-    vec![router, regular]
+    let mut agents = vec![router, regular.clone()];
+    for query in [false, true] {
+        let mut selected = regular.clone();
+        let name = if query {
+            "PersistenceQuery"
+        } else {
+            "PersistencePath"
+        };
+        selected.type_name = AgentTypeName(name.to_string());
+        let mount = selected.http_mount.as_mut().unwrap();
+        let binding = AgentIdBindingDetails {
+            name: "instance".to_string(),
+        };
+        mount.agent_id_binding = Some(if query {
+            AgentIdBinding::Query(binding)
+        } else {
+            mount.path_prefix.push(PathSegment::Segment(
+                golem_schema::http::PathSegment::PathVariable(golem_schema::http::PathVariable {
+                    variable_name: "instance".to_string(),
+                }),
+            ));
+            AgentIdBinding::Path(binding)
+        });
+        mount.create_route = Some(vec![PathSegment::Segment(
+            golem_schema::http::PathSegment::Literal(LiteralSegment {
+                value: format!("create-{}", name.to_kebab_case()),
+            }),
+        )]);
+        selected.validate().expect("ID fixture must be valid");
+        agents.push(selected);
+    }
+    agents
 }
 
 pub async fn test_http_agent_metadata_blob_roundtrip(deps: &Deps) {
@@ -9889,6 +11594,7 @@ pub async fn test_http_agent_metadata_blob_roundtrip(deps: &Deps) {
                 )),
                 object_store_key: String::new(),
                 binary_hash: SqlBlake3Hash::empty(),
+                package_metadata: None,
             },
             vec![],
         )
@@ -9991,11 +11697,13 @@ fn make_test_tool(name: &str, version: &str) -> Tool {
     Tool {
         version: version.to_string(),
         requires_filesystem: false,
+        http_mount: None,
         commands: CommandTree {
             nodes: vec![CommandNode {
                 name: name.to_string(),
                 aliases: Vec::new(),
                 doc: Doc::default(),
+                http: None,
                 globals: Globals::default(),
                 subcommands: Vec::new(),
                 body: None,
@@ -10032,6 +11740,7 @@ pub async fn test_component_delete_rejects_retained_source_references(deps: &Dep
                 )),
                 object_store_key: String::new(),
                 binary_hash: SqlBlake3Hash::empty(),
+                package_metadata: None,
             },
             Vec::new(),
         )
@@ -10249,6 +11958,7 @@ pub async fn test_tool_release_and_grant_repository_contracts(deps: &Deps) {
                 )),
                 object_store_key: String::new(),
                 binary_hash: SqlBlake3Hash::empty(),
+                package_metadata: None,
             },
             Vec::new(),
         )
@@ -10373,6 +12083,7 @@ pub async fn test_tool_release_and_grant_repository_contracts(deps: &Deps) {
                 )),
                 object_store_key: String::new(),
                 binary_hash: SqlBlake3Hash::empty(),
+                package_metadata: None,
             },
             Vec::new(),
         )
@@ -10952,6 +12663,7 @@ pub async fn test_tool_middleware_release_and_grant_repository_contracts(deps: &
                 )),
                 object_store_key: String::new(),
                 binary_hash: SqlBlake3Hash::empty(),
+                package_metadata: None,
             },
             Vec::new(),
         )
@@ -11354,6 +13066,7 @@ pub async fn test_deployment_tool_snapshot_and_rollback(deps: &Deps) {
         )),
         object_store_key: String::new(),
         binary_hash: SqlBlake3Hash::empty(),
+        package_metadata: None,
     };
     let component = deps
         .component_repo
@@ -11472,6 +13185,7 @@ pub async fn test_deployment_tool_snapshot_and_rollback(deps: &Deps) {
                         secret_keys_revealable: SecretKeyScope::All,
                         filesystem_access: golem_common::model::tool::ToolFilesystemAccess::Unset,
                         source,
+                        shell: false,
                     },
                 )
             })
@@ -12344,6 +14058,7 @@ pub async fn test_deployment_tool_snapshot_and_rollback(deps: &Deps) {
         secret_keys_revealable: SecretKeyScope::All,
         filesystem_access: golem_common::model::tool::ToolFilesystemAccess::Unset,
         source: remote_source,
+        shell: false,
     };
     let mut remote_deployment = deployment_creation(
         4,
@@ -13069,6 +14784,27 @@ pub async fn test_environment_type_ids_survive_removal_and_readdition(deps: &Dep
         .unwrap()
         .type_id;
     assert_ne!(agent_id, tool_id);
+    assert_eq!(
+        deps.full_deployment_repo
+            .get_environment_tool_type_id(env.environment_id, "shared-name")
+            .await
+            .unwrap()
+            .unwrap()
+            .type_id,
+        tool_id
+    );
+    for (environment_id, name) in [
+        (new_repo_uuid(), "shared-name"),
+        (env.environment_id, "never-allocated"),
+    ] {
+        assert!(
+            deps.full_deployment_repo
+                .get_environment_tool_type_id(environment_id, name)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
     for row in &allocations {
         let reverse = deps
             .full_deployment_repo
@@ -13194,6 +14930,24 @@ pub async fn test_environment_type_ids_survive_removal_and_readdition(deps: &Dep
                     .unwrap()
                     .is_empty()
             );
+            let retained = deps
+                .full_deployment_repo
+                .list_retained_agent_types(env.environment_id, "shared-name")
+                .await
+                .unwrap();
+            assert_eq!(retained.len(), 1);
+            assert_eq!(retained[0].type_id, Some(agent_id));
+            assert_eq!(retained[0].component_id, expected_agent.component_id);
+            assert_eq!(retained[0].deployment_revision_id, 2);
+            assert_eq!(
+                deps.full_deployment_repo
+                    .get_environment_tool_type_id(env.environment_id, "shared-name")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .type_id,
+                tool_id
+            );
         }
         let retained = deps
             .full_deployment_repo
@@ -13205,6 +14959,77 @@ pub async fn test_environment_type_ids_survive_removal_and_readdition(deps: &Dep
             assert!(retained.contains(row));
         }
     }
+
+    let component = deps
+        .component_repo
+        .create(
+            env.environment_id,
+            "new-implementer",
+            ComponentRevisionRecord {
+                component_id: new_repo_uuid(),
+                revision_id: 0,
+                hash: SqlBlake3Hash::empty(),
+                audit: DeletableRevisionAuditFields::new(env.owner_account_id),
+                size: 0.into(),
+                metadata: Blob::new(ComponentMetadata::from_parts(
+                    KnownExports::default(),
+                    vec![],
+                    vec![],
+                    BTreeMap::new(),
+                )),
+                object_store_key: "".to_string(),
+                binary_hash: SqlBlake3Hash::empty(),
+                package_metadata: None,
+            },
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    let mut moved = type_id_deployment(deps, &env, 5, "shared-name").await;
+    moved.registered_agent_types[0].component_id = component.revision.component_id;
+    moved.registered_agent_types[0].component_revision_id = component.revision.revision_id;
+    deps.full_deployment_repo
+        .deploy_current(moved, false)
+        .await
+        .unwrap()
+        .signal_new_events_available(&deps.test_registry_change_notifier());
+    let retained = deps
+        .full_deployment_repo
+        .list_retained_agent_types(env.environment_id, "shared-name")
+        .await
+        .unwrap();
+    assert_eq!(retained.len(), 2);
+    assert_eq!(retained[0].component_id, component.revision.component_id);
+    assert_eq!(retained[0].deployment_revision_id, 5);
+    assert_eq!(retained[1].component_id, expected_agent.component_id);
+    assert_eq!(retained[1].deployment_revision_id, 4);
+    assert!(
+        retained
+            .iter()
+            .all(|declaration| declaration.type_id == Some(agent_id))
+    );
+    deps.full_deployment_repo
+        .deploy_current(
+            type_id_deployment(deps, &env, 6, "renamed-tool").await,
+            false,
+        )
+        .await
+        .unwrap()
+        .signal_new_events_available(&deps.test_registry_change_notifier());
+    let old = deps
+        .full_deployment_repo
+        .get_environment_tool_type_id(env.environment_id, "shared-name")
+        .await
+        .unwrap()
+        .unwrap();
+    let renamed = deps
+        .full_deployment_repo
+        .get_environment_tool_type_id(env.environment_id, "renamed-tool")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(old.type_id, tool_id);
+    assert_ne!(old.type_id, renamed.type_id);
 }
 
 pub async fn test_environment_type_ids_rollback_and_environment_isolation(deps: &Deps) {
@@ -13456,6 +15281,7 @@ async fn setup_resolve_env(deps: &Deps) -> ResolveTestEnv {
                 )),
                 object_store_key: "".to_string(),
                 binary_hash: SqlBlake3Hash::empty(),
+                package_metadata: None,
             },
             Vec::new(),
         )
@@ -14793,8 +16619,8 @@ pub async fn missing_security_retains_active_route_barrier(deps: &Deps) {
     use golem_registry_service::services::deployment::DeployedRoutesService;
     use golem_registry_service::services::registry_change_notifier::RequiresNotificationSignalExt;
     use golem_service_base::custom_api::{
-        CompiledInputSchema, CorsOptions, HttpRouterBehaviour, PathSegment, RouteBehaviour,
-        RouteMatch, RouteSecurity,
+        CompiledInputSchema, CorsOptions, MountAgent, MountBehaviour, MountFileSource, PathSegment,
+        RouteBehaviour, RouteMatch, RouteSecurity,
     };
     use golem_service_base::repo::Blob;
     use std::sync::Arc;
@@ -14844,35 +16670,40 @@ pub async fn missing_security_retains_active_route_barrier(deps: &Deps) {
                 } else {
                     vec![]
                 },
-                behaviour: RouteBehaviour::HttpRouter(HttpRouterBehaviour {
-                    component_id: ComponentId(new_repo_uuid()),
-                    component_revision: ComponentRevision::INITIAL,
-                    agent_type: AgentTypeName(format!("router{id}")),
-                    constructor_input: CompiledInputSchema {
-                        graph: SchemaGraph::anonymous(SchemaType::record(vec![])),
-                        input_schema: InputSchema::Parameters(vec![]),
-                    },
+                behaviour: RouteBehaviour::Mount(MountBehaviour {
                     handler: None,
-                    openapi_provider_method: None,
-                    static_bindings: if protected {
-                        vec![]
-                    } else {
-                        golem_common::base_model::agent::FileMapping::compile_list([(
-                            "/assets/*",
-                            "/public/$1",
-                        )])
-                        .unwrap()
+                    openapi_provider: None,
+                    files: MountFileSource::Router {
+                        agent: MountAgent {
+                            component_id: ComponentId(new_repo_uuid()),
+                            component_revision: ComponentRevision::INITIAL,
+                            agent_type: AgentTypeName(format!("router{id}")),
+                            constructor_input: CompiledInputSchema {
+                                graph: SchemaGraph::anonymous(SchemaType::record(vec![])),
+                                input_schema: InputSchema::Parameters(vec![]),
+                            },
+                            constructor_parameters: vec![],
+                            agent_selection: golem_service_base::custom_api::AgentSelection::Key,
+                        },
+                        file_index: if protected {
+                            vec![]
+                        } else {
+                            vec![RouterFileIndexEntry {
+                                path: "/public/index.html".into(),
+                                blob_key: AgentFileContentHash(
+                                    golem_common::model::diff::Hash::from(blake3::hash(
+                                        b"gol556-router-blob",
+                                    )),
+                                ),
+                                size: 556,
+                            }]
+                        },
                     },
-                    file_index: if protected {
+                    file_bindings: if protected {
                         vec![]
                     } else {
-                        vec![RouterFileIndexEntry {
-                            path: "/public/index.html".into(),
-                            blob_key: AgentFileContentHash(golem_common::model::diff::Hash::from(
-                                blake3::hash(b"gol556-router-blob"),
-                            )),
-                            size: 556,
-                        }]
+                        golem_schema::http::FileMapping::compile_list([("/assets/*", "/public/$1")])
+                            .unwrap()
                     },
                     file_response_headers: vec![],
                 }),
@@ -14966,46 +16797,52 @@ pub async fn missing_security_retains_active_route_barrier(deps: &Deps) {
         .unwrap();
     assert_eq!(routes.routes.len(), 2);
     assert!(matches!(routes.routes[0].security, RouteSecurity::None));
-    let RouteBehaviour::HttpRouter(router) = &routes.routes[0].behavior else {
+    let RouteBehaviour::Mount(router) = &routes.routes[0].behavior else {
         panic!("expected router")
     };
     assert_eq!(
-        router.static_bindings,
+        router.file_bindings,
         vec![FileMapping::Subtree(
-            golem_common::model::agent::SubtreeFileMapping {
+            golem_schema::http::SubtreeFileMapping {
                 public_prefix: vec!["assets".into()],
                 filesystem_root: "/public".into()
             }
         )]
     );
-    assert_eq!(router.file_index.len(), 1);
-    assert_eq!(router.file_index[0].path, "/public/index.html");
-    assert_eq!(router.file_index[0].size, 556);
+    let MountFileSource::Router { file_index, .. } = &router.files else {
+        panic!("expected router files")
+    };
+    assert_eq!(file_index.len(), 1);
+    assert_eq!(file_index[0].path, "/public/index.html");
+    assert_eq!(file_index[0].size, 556);
     assert_eq!(
-        router.file_index[0].blob_key,
+        file_index[0].blob_key,
         AgentFileContentHash(golem_common::model::diff::Hash::from(blake3::hash(
             b"gol556-router-blob"
         )))
     );
     let grpc: golem_api_grpc::proto::golem::customapi::CompiledRoutes = routes.into();
     let grpc_roundtrip: golem_service_base::custom_api::CompiledRoutes = grpc.try_into().unwrap();
-    let RouteBehaviour::HttpRouter(router) = &grpc_roundtrip.routes[0].behavior else {
+    let RouteBehaviour::Mount(router) = &grpc_roundtrip.routes[0].behavior else {
         panic!("expected gRPC router")
     };
     assert_eq!(
-        router.static_bindings,
+        router.file_bindings,
         vec![FileMapping::Subtree(
-            golem_common::model::agent::SubtreeFileMapping {
+            golem_schema::http::SubtreeFileMapping {
                 public_prefix: vec!["assets".into()],
                 filesystem_root: "/public".into()
             }
         )]
     );
-    assert_eq!(router.file_index.len(), 1);
-    assert_eq!(router.file_index[0].path, "/public/index.html");
-    assert_eq!(router.file_index[0].size, 556);
+    let MountFileSource::Router { file_index, .. } = &router.files else {
+        panic!("expected router files")
+    };
+    assert_eq!(file_index.len(), 1);
+    assert_eq!(file_index[0].path, "/public/index.html");
+    assert_eq!(file_index[0].size, 556);
     assert_eq!(
-        router.file_index[0].blob_key,
+        file_index[0].blob_key,
         AgentFileContentHash(golem_common::model::diff::Hash::from(blake3::hash(
             b"gol556-router-blob"
         )))
@@ -15023,13 +16860,13 @@ pub async fn missing_security_retains_active_route_barrier(deps: &Deps) {
         let id = SecuritySchemeId::new();
         let mut revision = SecuritySchemeRevisionRecord::creation(
             id,
-            Provider::Google(golem_common::base_model::Empty {}),
+            Provider::Google(golem_schema::Empty {}),
             "test".into(),
             "test".into(),
             &openidconnect::RedirectUrl::new("https://example.com/callback".into()).unwrap(),
             &[],
             &golem_common::model::security_scheme::SecuritySchemeLogin::Cookie(
-                golem_common::model::Empty {},
+                golem_schema::Empty {},
             ),
             golem_common::model::account::AccountId(owner.revision.account_id),
         );
@@ -15100,7 +16937,6 @@ pub async fn missing_security_retains_active_route_barrier(deps: &Deps) {
 }
 
 pub async fn test_security_scheme_login_persistence(deps: &Deps) {
-    use golem_common::base_model::Empty;
     use golem_common::model::security_scheme::{
         AuthorizationCodePkceConfig, Provider, SecuritySchemeId, SecuritySchemeLogin,
     };
@@ -15108,6 +16944,7 @@ pub async fn test_security_scheme_login_persistence(deps: &Deps) {
     use golem_registry_service::repo::model::security_scheme::SecuritySchemeRevisionRecord;
     use golem_registry_service::repo::security_scheme::{DbSecuritySchemeRepo, SecuritySchemeRepo};
     use golem_registry_service::services::registry_change_notifier::RequiresNotificationSignalExt;
+    use golem_schema::Empty;
     use openidconnect::{RedirectUrl, Scope};
 
     let repo: Box<dyn SecuritySchemeRepo> = match &deps.test_db {
@@ -15166,11 +17003,11 @@ pub async fn test_security_scheme_login_persistence(deps: &Deps) {
 }
 
 pub async fn test_http_routing_mutation_epoch_serializes_scheme_and_deployment_writes(deps: &Deps) {
-    use golem_common::base_model::Empty;
     use golem_common::model::security_scheme::{Provider, SecuritySchemeId, SecuritySchemeLogin};
     use golem_registry_service::repo::model::audit::DeletableRevisionAuditFields;
     use golem_registry_service::repo::model::security_scheme::SecuritySchemeRevisionRecord;
     use golem_registry_service::repo::security_scheme::{DbSecuritySchemeRepo, SecuritySchemeRepo};
+    use golem_schema::Empty;
     use openidconnect::RedirectUrl;
 
     let (deployment_a, security_a): (Box<dyn DeploymentRepo>, Box<dyn SecuritySchemeRepo>) =
@@ -15474,4 +17311,205 @@ pub async fn test_http_routing_mutation_epoch_serializes_scheme_and_deployment_w
             .unwrap()
             .is_empty()
     );
+}
+
+fn audit_staging_record(
+    event: u128,
+) -> golem_registry_service::repo::audit_staging::AuditStagingRecord {
+    golem_registry_service::repo::audit_staging::AuditStagingRecord {
+        event_id: Uuid::from_u128(event),
+        recorded_at: golem_service_base::repo::SqlDateTime::now(),
+        surface: "rest".to_string(),
+        operation: "read-agent-oplog".to_string(),
+        outcome: "allowed".to_string(),
+        target_account_id: Some(Uuid::from_u128(0xacc0)),
+        target_environment_id: Some(Uuid::from_u128(0xe0)),
+        record: r#"{"version":1,"operation":"read-agent-oplog"}"#.to_string(),
+    }
+}
+
+pub async fn test_audit_staging_stores_a_record_once(deps: &Deps) {
+    let record = audit_staging_record(0xa1);
+
+    deps.audit_staging_repo.insert(&record).await.unwrap();
+    // A sender that lost the answer sends the same event again; the table keeps one row.
+    deps.audit_staging_repo.insert(&record).await.unwrap();
+
+    let stored = deps.audit_staging_repo.get(record.event_id).await.unwrap();
+    assert!(stored == Some(record));
+}
+
+pub async fn test_audit_staging_insert_commits_with_its_transaction(deps: &Deps) {
+    use golem_registry_service::repo::audit_staging::DbAuditStagingRepo;
+
+    let rolled_back = audit_staging_record(0xa2);
+    let committed = audit_staging_record(0xa3);
+
+    match &deps.test_db {
+        TestDb::Postgres(pool) => {
+            let mut tx = pool
+                .with_rw("audit_staging_test", "insert")
+                .begin()
+                .await
+                .unwrap();
+            DbAuditStagingRepo::<PostgresPool>::insert_in_tx(&mut tx, &rolled_back)
+                .await
+                .unwrap();
+            tx.rollback().await.unwrap();
+
+            let mut tx = pool
+                .with_rw("audit_staging_test", "insert")
+                .begin()
+                .await
+                .unwrap();
+            DbAuditStagingRepo::<PostgresPool>::insert_in_tx(&mut tx, &committed)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        }
+        TestDb::Sqlite(pool) => {
+            let mut tx = pool
+                .with_rw("audit_staging_test", "insert")
+                .begin()
+                .await
+                .unwrap();
+            DbAuditStagingRepo::<SqlitePool>::insert_in_tx(&mut tx, &rolled_back)
+                .await
+                .unwrap();
+            tx.rollback().await.unwrap();
+
+            let mut tx = pool
+                .with_rw("audit_staging_test", "insert")
+                .begin()
+                .await
+                .unwrap();
+            DbAuditStagingRepo::<SqlitePool>::insert_in_tx(&mut tx, &committed)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        }
+    }
+
+    assert!(
+        deps.audit_staging_repo
+            .get(rolled_back.event_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        deps.audit_staging_repo
+            .get(committed.event_id)
+            .await
+            .unwrap()
+            == Some(committed)
+    );
+}
+
+pub async fn test_audit_staging_fills_the_target_account_from_the_environment(deps: &Deps) {
+    let account = deps.create_account().await;
+    let application = deps.create_application(account.revision.account_id).await;
+    let environment = deps.create_env(application.revision.application_id).await;
+    // An agent's record names its environment but no account.
+    let mut record = audit_staging_record(0xa4);
+    record.target_account_id = None;
+    record.target_environment_id = Some(environment.revision.environment_id);
+
+    deps.audit_staging_repo.insert(&record).await.unwrap();
+
+    let stored = deps
+        .audit_staging_repo
+        .get(record.event_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(stored.target_account_id == Some(application.account_id));
+    assert!(stored.target_environment_id == Some(environment.revision.environment_id));
+    assert!(stored.record == record.record);
+}
+
+pub async fn test_audit_staging_keeps_the_target_account_of_the_record(deps: &Deps) {
+    let account = deps.create_account().await;
+    let application = deps.create_application(account.revision.account_id).await;
+    let environment = deps.create_env(application.revision.application_id).await;
+    let mut record = audit_staging_record(0xa5);
+    record.target_environment_id = Some(environment.revision.environment_id);
+
+    deps.audit_staging_repo.insert(&record).await.unwrap();
+
+    let stored = deps
+        .audit_staging_repo
+        .get(record.event_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(stored.target_account_id == record.target_account_id);
+}
+
+pub async fn test_audit_staging_stores_a_record_of_an_unknown_environment_without_an_account(
+    deps: &Deps,
+) {
+    let mut record = audit_staging_record(0xa6);
+    record.target_account_id = None;
+    record.target_environment_id = Some(Uuid::from_u128(0xe0e0));
+
+    deps.audit_staging_repo.insert(&record).await.unwrap();
+
+    let stored = deps.audit_staging_repo.get(record.event_id).await.unwrap();
+    assert!(stored == Some(record));
+}
+
+pub async fn test_audit_staging_keeps_the_record_of_a_decision(deps: &Deps) {
+    use golem_common::model::AgentFingerprint;
+    use golem_common::model::auth::TokenId;
+    use golem_common::model::authority::{
+        AgentTarget, AuthorizationRequest, CatalogOperation, Decision, Grantors, Operation,
+        Resource, Target,
+    };
+    use golem_common::model::caller::{AccountAuthentication, AccountPrincipal, Caller, Principal};
+    use golem_registry_service::repo::audit_staging::AuditStagingRecord;
+    use golem_service_base::model::auth::audit::{AuditContext, AuditRecord};
+    use golem_service_base::model::auth::surface::Surface;
+
+    let environment_id = EnvironmentId(Uuid::from_u128(0xe7));
+    let request = AuthorizationRequest::new(
+        Caller::entry(Principal::Account(AccountPrincipal {
+            issuer: "https://golem.example".to_string(),
+            account_id: AccountId(Uuid::from_u128(0xa7)),
+            authentication: AccountAuthentication::ApiToken,
+        })),
+        Operation::single(
+            CatalogOperation::ReadAgentOplog,
+            Resource::None,
+            Target::Agent(AgentTarget {
+                environment_id,
+                agent_type: AgentTypeName("Report".to_string()),
+                agent_id: AgentId::from_parts(7, 0x71),
+                fingerprint: Some(AgentFingerprint(Uuid::from_u128(0xf7))),
+            }),
+        )
+        .unwrap(),
+    );
+    let record = AuditRecord::new(
+        &request,
+        &Decision::Allow(Grantors::default()),
+        &AuditContext::new(Surface::Rest).authenticated_by(TokenId(Uuid::from_u128(0x70))),
+    );
+
+    let row = AuditStagingRecord::from_audit_record(&record).unwrap();
+    assert!(row.event_id == record.event_id);
+    assert!(row.outcome == "allowed");
+    assert!(row.operation == "read-agent-oplog");
+    assert!(row.surface == "rest");
+    assert!(row.target_environment_id == Some(environment_id.0));
+    assert!(row.target_account_id == None);
+
+    deps.audit_staging_repo.insert(&row).await.unwrap();
+    let stored = deps
+        .audit_staging_repo
+        .get(record.event_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(stored.to_audit_record().unwrap() == record);
 }

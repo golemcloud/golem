@@ -19,31 +19,31 @@
 //! in terms of the recursive [`SchemaType`] model. They are intentionally
 //! ordered and named on the input side, so that each input position can carry
 //! both its declared schema and a [`FieldSource`] annotation that tells the
-//! runtime whether the value is user-supplied or auto-injected by the host.
+//! runtime where the value comes from.
 //!
 //! Outputs are either [`OutputSchema::Unit`] (no return value) or a single
 //! [`SchemaType`]. A "multimodal" output is just `Single(list<union<…>>)`
 //! with `role = Multimodal` on the inner element type; no separate enum
 //! case is needed.
 //!
-//! [`ParsedAgentId`] is the typed identifier for an instantiated agent. The
+//! [`ParsedAgentKey`] is the typed identifier for an instantiated agent. The
 //! constructor parameters travel as a self-contained [`TypedSchemaValue`]
 //! pair so receivers do not need an external schema registry to interpret
 //! the value tree.
 
 use crate::base_model::agent::{
-    AgentConfigSource, AgentMode, AgentTypeName, HttpEndpointDetails, HttpMountDetails,
+    A2aDetails, AgentConfigSource, AgentMode, AgentTypeName, HttpEndpointDetails, HttpMountDetails,
     ReadOnlyConfig, RegisteredAgentTypeImplementer, Snapshotting,
 };
 use crate::schema::graph::{SchemaGraph, TypedSchemaValue};
-use crate::schema::metadata::MetadataEnvelope;
+use crate::schema::metadata::{MetadataEnvelope, Role};
 use crate::schema::schema_type::{NamedFieldType, SchemaType};
 use crate::schema::schema_value::SchemaValue;
 use crate::schema::validation::placement::validate_agent_type_placement;
 use crate::schema::validation::value::{validate_record_fields, validate_value};
+use crate::schema::validation::{SchemaError, validate_root_type};
 use golem_schema_derive::{FromSchema, IntoSchema};
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
 /// Name of the synthetic single user-supplied field that carries the parts of
 /// a multimodal agent input (`list<variant<… Role::Multimodal>>`).
@@ -57,10 +57,8 @@ pub const FALLBACK_OUTPUT_FIELD_NAME: &str = "value";
 /// [`InputSchema`] and its owning [`SchemaGraph`] into a validated
 /// [`TypedSchemaValue`].
 ///
-/// The caller only provides the [`FieldSource::UserSupplied`] fields;
-/// auto-injected fields (e.g. the principal) are filled by the host out of
-/// band and are excluded from the synthesized record schema, so the incoming
-/// value must contain exactly the user-supplied fields.
+/// The caller provides every field of the input schema, so the incoming value
+/// must contain exactly the declared fields.
 ///
 /// The synthesized input record is the single root of the returned value, so
 /// its `defs` are projected to exactly the named-type definitions reachable
@@ -80,14 +78,9 @@ pub fn json_input_schema_value_to_typed_schema_value(
 }
 
 fn projected_input_graph(graph: &SchemaGraph, input_schema: &InputSchema) -> SchemaGraph {
-    // Only user-supplied fields are part of the caller's input; auto-injected
-    // fields (e.g. the principal) are filled by the host out of band and are
-    // not present in the incoming value, so they are excluded from the record
-    // schema the value is validated against.
     let fields = input_schema
         .fields()
         .iter()
-        .filter(|field| matches!(field.source, FieldSource::UserSupplied))
         .map(|field| NamedFieldType {
             name: field.name.clone(),
             body: field.schema.clone(),
@@ -301,20 +294,6 @@ impl NamedField {
             metadata: MetadataEnvelope::default(),
         }
     }
-
-    /// Convenience: construct an auto-injected field with no metadata.
-    pub fn auto_injected(
-        name: impl Into<String>,
-        kind: AutoInjectedKind,
-        schema: SchemaType,
-    ) -> Self {
-        Self {
-            name: name.into(),
-            source: FieldSource::AutoInjected(kind),
-            schema,
-            metadata: MetadataEnvelope::default(),
-        }
-    }
 }
 
 /// Where the value for a field comes from at invocation time.
@@ -329,26 +308,9 @@ pub enum FieldSource {
     /// The caller provides the value when invoking the constructor or method.
     #[default]
     UserSupplied,
-    /// The host injects the value automatically; the caller does not provide
-    /// it. The kind tells the host which value to inject.
-    AutoInjected(AutoInjectedKind),
 }
 
-/// Closed enumeration of host-provided auto-injected value kinds.
-///
-/// Today this is limited to [`Principal`](AutoInjectedKind::Principal). New
-/// kinds are added here as the auto-injection surface grows.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, IntoSchema, FromSchema)]
-#[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
-#[cfg_attr(feature = "full", desert(evolution()))]
-#[serde(rename_all = "kebab-case")]
-#[cfg_attr(feature = "full", derive(golem_schema_derive::PoemSchema))]
-pub enum AutoInjectedKind {
-    /// The authenticated principal of the calling identity.
-    Principal,
-}
-
-/// Identifies a deployed, instantiated agent.
+/// An agent type and its constructor parameters.
 ///
 /// Carries the constructor parameters as a self-contained
 /// [`TypedSchemaValue`] pair so receivers can interpret the parameter values
@@ -356,27 +318,18 @@ pub enum AutoInjectedKind {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, IntoSchema, FromSchema)]
 #[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
 #[cfg_attr(feature = "full", desert(evolution()))]
-pub struct ParsedAgentId {
+pub struct ParsedAgentKey {
     /// Agent type identifier (e.g. `"weather-agent"`).
     pub agent_type: AgentTypeName,
     /// Constructor parameters, paired with their self-contained schema graph.
     pub parameters: TypedSchemaValue,
-    /// Optional phantom identifier used to disambiguate otherwise-identical
-    /// agent ids; `None` when the agent type does not use phantom ids.
-    #[serde(default)]
-    pub phantom_id: Option<Uuid>,
 }
 
-impl ParsedAgentId {
-    pub fn new(
-        agent_type: AgentTypeName,
-        parameters: TypedSchemaValue,
-        phantom_id: Option<Uuid>,
-    ) -> Self {
+impl ParsedAgentKey {
+    pub fn new(agent_type: AgentTypeName, parameters: TypedSchemaValue) -> Self {
         Self {
             agent_type,
             parameters,
-            phantom_id,
         }
     }
 }
@@ -553,11 +506,16 @@ pub struct AgentTypeSchema {
     pub methods: Vec<AgentMethodSchema>,
     pub dependencies: Vec<AgentDependencySchema>,
     pub mode: AgentMode,
+    /// Whether the agent starts an invocation only while it is idle.
+    pub serial: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http_mount: Option<HttpMountDetails>,
     pub snapshotting: Snapshotting,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub config: Vec<AgentConfigDeclarationSchema>,
+    /// The A2A handler declaration, when the agent type has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub a2a: Option<A2aDetails>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, IntoSchema, FromSchema)]
@@ -675,6 +633,13 @@ impl AgentTypeSchema {
                 .join("; ")
         })?;
         validate_schema_definitions(&self.type_name, None, &self.schema, &self.methods)?;
+        validate_roles(
+            &self.type_name,
+            None,
+            &self.schema,
+            &self.constructor,
+            &self.methods,
+        )?;
         for dependency in &self.dependencies {
             validate_schema_definitions(
                 &self.type_name,
@@ -682,9 +647,81 @@ impl AgentTypeSchema {
                 &dependency.schema,
                 &dependency.methods,
             )?;
+            validate_roles(
+                &self.type_name,
+                Some(&dependency.type_name),
+                &dependency.schema,
+                &dependency.constructor,
+                &dependency.methods,
+            )?;
         }
         Ok(())
     }
+}
+
+/// Rejects a shape role (`StandardMultimodal` or `TaskUpdate`) that is on a
+/// field or case instead of a type, or whose type does not have the standard
+/// shape. Hosts decode values by these roles, so a role on a wrong shape must
+/// not deploy.
+fn validate_roles(
+    agent: &AgentTypeName,
+    dependency: Option<&str>,
+    graph: &SchemaGraph,
+    constructor: &AgentConstructorSchema,
+    methods: &[AgentMethodSchema],
+) -> Result<(), String> {
+    let owner = dependency
+        .map(|name| format!("dependency '{name}' "))
+        .unwrap_or_default();
+    let inputs = std::iter::once(("constructor".to_string(), &constructor.input_schema)).chain(
+        methods
+            .iter()
+            .map(|method| (format!("method '{}'", method.name), &method.input_schema)),
+    );
+    let mut roots: Vec<(String, MetadataEnvelope, &SchemaType)> = Vec::new();
+    for (place, input) in inputs {
+        for field in input.fields() {
+            roots.push((
+                format!("{place} parameter '{}'", field.name),
+                field.metadata.clone(),
+                &field.schema,
+            ));
+        }
+    }
+    for method in methods {
+        if let Some(output) = method.output_schema.schema() {
+            roots.push((
+                format!("method '{}' output", method.name),
+                MetadataEnvelope::default(),
+                output,
+            ));
+        }
+    }
+    for definition in &graph.defs {
+        roots.push((
+            format!("shared type definition '{}'", definition.id),
+            MetadataEnvelope::default(),
+            &definition.body,
+        ));
+    }
+    for (place, field_metadata, ty) in roots {
+        let mut errors: Vec<SchemaError> = Vec::new();
+        if let Some(role @ (Role::StandardMultimodal | Role::TaskUpdate)) = &field_metadata.role {
+            errors.push(SchemaError::MisplacedRole(role.clone()));
+        }
+        if let Err(found) = validate_root_type(graph, ty) {
+            errors.extend(found.into_iter().filter(|error| {
+                matches!(
+                    error,
+                    SchemaError::MisplacedRole(_) | SchemaError::RoleShapeMismatch { .. }
+                )
+            }));
+        }
+        if let Some(error) = errors.first() {
+            return Err(format!("Agent type '{agent}' {owner}{place}: {error}"));
+        }
+    }
+    Ok(())
 }
 
 fn validate_schema_definitions(
@@ -785,6 +822,7 @@ fn contains_future(ty: &SchemaType) -> bool {
         | SchemaType::Path { .. }
         | SchemaType::Url { .. }
         | SchemaType::Uuid { .. }
+        | SchemaType::Json { .. }
         | SchemaType::Datetime { .. }
         | SchemaType::Duration { .. }
         | SchemaType::Quantity { .. }
@@ -840,6 +878,7 @@ fn contains_stream(ty: &SchemaType) -> bool {
         | SchemaType::Path { .. }
         | SchemaType::Url { .. }
         | SchemaType::Uuid { .. }
+        | SchemaType::Json { .. }
         | SchemaType::Datetime { .. }
         | SchemaType::Duration { .. }
         | SchemaType::Quantity { .. }
@@ -866,6 +905,7 @@ pub mod bindings {
           anyhow: true,
           with: {
             "golem:core/types@2.0.0": golem_schema::schema::wit::wire,
+            "golem:core/http@2.0.0": golem_schema::http::wit::wire,
             "golem:tool/common@0.1.0": golem_schema::schema::tool::wit::wire,
           },
           wasmtime_crate: ::wasmtime

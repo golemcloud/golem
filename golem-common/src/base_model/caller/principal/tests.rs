@@ -20,7 +20,7 @@ use crate::base_model::account::AccountId;
 use crate::base_model::agent::AgentTypeName;
 use crate::base_model::environment::EnvironmentId;
 use crate::base_model::tool::ToolName;
-use crate::base_model::{AgentFingerprint, Timestamp};
+use crate::base_model::{AgentFingerprint, AgentId, Timestamp};
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::fmt::Write;
@@ -57,6 +57,7 @@ fn agent(fingerprint: &str) -> AgentPrincipal {
     AgentPrincipal {
         issuer: ISSUER.to_string(),
         agent_id: uuid(AGENT_ID),
+        address: AgentId(uuid(AGENT_ID)),
         fingerprint: AgentFingerprint(uuid(fingerprint)),
         agent_type: AgentTypeName("Analyst".to_string()),
         environment_id: EnvironmentId(uuid(ENVIRONMENT)),
@@ -408,6 +409,7 @@ fn visit_every_field(caller: &Caller) {
                 let AgentPrincipal {
                     issuer: _,
                     agent_id: _,
+                    address: _,
                     fingerprint: _,
                     agent_type: _,
                     environment_id: _,
@@ -501,6 +503,7 @@ fn a_serialized_caller_has_no_token_value_cookie_key_or_proof_field() {
         "accountId",
         "authentication",
         "agentId",
+        "address",
         "fingerprint",
         "agentType",
         "environmentId",
@@ -523,4 +526,62 @@ fn a_serialized_caller_has_no_token_value_cookie_key_or_proof_field() {
             "field `{name}`"
         );
     }
+}
+
+#[test]
+fn caller_digest_is_the_same_only_for_the_same_record() {
+    let ana = Caller::entry(user("https://login.acme.example/", "ana"));
+    assert_eq!(ana.digest(), ana.clone().digest());
+    assert_ne!(
+        ana.digest(),
+        Caller::entry(user("https://login.acme.example/", "ben")).digest()
+    );
+    // A new sign-in of the same user has new claims, so it is another record.
+    assert_ne!(
+        ana.digest(),
+        Caller::entry(user_with(
+            "https://login.acme.example/",
+            "ana",
+            r#"{"iat":1794230000}"#,
+            1_794_230_000_000
+        ))
+        .digest()
+    );
+    assert_ne!(ana.digest(), Caller::anonymous().digest());
+}
+
+#[test]
+fn removing_claims_keeps_the_pair_and_the_authentication_time() {
+    use crate::base_model::caller::test_support::{every_principal, sample_caller};
+
+    for principal in every_principal() {
+        let mut without = principal.clone();
+        let removed = without.remove_claims();
+        match (&principal, &without) {
+            (Principal::User(before), Principal::User(after)) => {
+                assert!(removed);
+                assert_eq!(after.claims.as_json(), "{}");
+                assert_eq!(after.pair, before.pair);
+                assert_eq!(after.authenticated_at, before.authenticated_at);
+                assert!(
+                    !without.clone().remove_claims(),
+                    "nothing is left to remove"
+                );
+            }
+            _ => {
+                assert!(!removed, "{principal:?} holds no claims");
+                assert!(without.same_record(&principal));
+            }
+        }
+    }
+
+    let mut caller = sample_caller();
+    assert!(caller.remove_claims());
+    assert!(caller.original.same_record(&Principal::User(UserPrincipal {
+        pair: Pair::new("https://idp.example/", "user-1"),
+        claims: Claims::empty(),
+        authenticated_at: "2026-01-02T03:04:05.678Z".parse::<Timestamp>().unwrap(),
+    })));
+    assert!(caller.immediate.same_record(&sample_caller().immediate));
+    assert_eq!(caller.tokens, sample_caller().tokens);
 }

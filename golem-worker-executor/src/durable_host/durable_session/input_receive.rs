@@ -15,13 +15,12 @@
 use super::*;
 
 impl DurableStreamReader {
-    pub(super) fn source_wait_can_suspend(&self) -> bool {
+    pub fn source_wait_wake(&self) -> SourceWaitWake {
         match self {
             Self::Owned {
-                source_wait_can_suspend,
-                ..
-            } => *source_wait_can_suspend,
-            Self::Attached(_) => true,
+                source_wait_wake, ..
+            } => *source_wait_wake,
+            Self::Attached(_) => SourceWaitWake::Recheck,
         }
     }
 
@@ -120,13 +119,12 @@ impl AttachedDurableCatchUpReader {
             offset,
             packed_u8_batch_end: None,
             terminal_author: None,
+            terminal_origin: None,
             nested_handles: Vec::new(),
             nested_references: Vec::new(),
-            payload: CommittedProducerStreamEventPayload::Cancel {
-                role: StreamCancelRole::System,
-                reason: StreamCancelReason::SourceUnavailable,
-                details: None,
-            },
+            payload: CommittedProducerStreamEventPayload::Terminal(StreamTerminal::Failed(
+                StreamError::Interrupted("durable stream source unavailable".into()),
+            )),
         }))
     }
 
@@ -138,8 +136,7 @@ impl AttachedDurableCatchUpReader {
                 self.after = Some(event.offset);
                 self.terminal = matches!(
                     event.payload,
-                    CommittedProducerStreamEventPayload::End(_)
-                        | CommittedProducerStreamEventPayload::Cancel { .. }
+                    CommittedProducerStreamEventPayload::Terminal(_)
                 );
                 return Ok(Some(event));
             }
@@ -216,7 +213,11 @@ where
 }
 
 impl DurableReadWait {
-    pub(super) async fn wait<F: Future + Send>(self, future: F) -> Result<F::Output, InterruptKind>
+    pub async fn wait<F: Future + Send>(
+        self,
+        wake: SourceWaitWake,
+        future: F,
+    ) -> Result<F::Output, InterruptKind>
     where
         F::Output: Send,
     {
@@ -228,7 +229,12 @@ impl DurableReadWait {
             // subsequent poll, without restarting the read or its logical grace period.
             if classified.is_none()
                 && let Some(activity) = self.activity.get()
-                && let Some(wait) = self.runtime.rpc_wait(*activity, self.grace, self.recheck)
+                && let Some(wait) = match wake {
+                    SourceWaitWake::OnInput => self.runtime.promise(*activity),
+                    SourceWaitWake::Recheck => {
+                        self.runtime.rpc_wait(*activity, self.grace, self.recheck)
+                    }
+                }
             {
                 let source = source.take().unwrap();
                 classified = Some(Box::pin(
@@ -270,6 +276,7 @@ impl PrepareInputObservation {
                 .await?;
             if !record.matches_reobserved(&original) {
                 return Err(WorkerExecutorError::unexpected_oplog_entry(
+                    recorded.original_index,
                     "unchanged logical consumer input",
                     format!(
                         "read differs from original observation at {}",
@@ -282,25 +289,27 @@ impl PrepareInputObservation {
                 if self.replay.is_in_skipped_region(*index).await? {
                     continue;
                 }
-                let expected = match &record {
-                    StreamSessionRecord::ConsumerItemValue(record) => &record.observation,
-                    StreamSessionRecord::ConsumerTerminal(record) => &record.observation,
-                    _ => unreachable!(),
-                };
-                if recorded_index.replace(*index).is_some() || expected != observation {
+                // The read that prepares a receive need not be the one that consumed it: the
+                // delivering read checks the rest of the recorded observation.
+                if recorded_index.replace(*index).is_some()
+                    || !consumer_observation_mut(&mut record).same_read_boundary(observation)
+                {
                     return Err(WorkerExecutorError::unexpected_oplog_entry(
+                        *index,
                         "one matching consumer observation boundary",
                         format!("conflicting consumer observation at {index}"),
                     )
                     .into());
                 }
+                self.recorded_delivery.record(*index, observation.clone());
             }
             if recorded_index.is_none() {
                 match &mut record {
                     StreamSessionRecord::ConsumerItemValue(record) => {
                         record.reobserves = Some(recorded.original_index);
                     }
-                    StreamSessionRecord::ConsumerTerminal(record) => {
+                    StreamSessionRecord::ConsumerTerminal(record)
+                    | StreamSessionRecord::ConsumerOutcome(record) => {
                         record.reobserves = Some(recorded.original_index);
                     }
                     _ => unreachable!(),
@@ -312,6 +321,7 @@ impl PrepareInputObservation {
             guest_order: self.guest_order,
             runtime: self.runtime,
             activity: self.activity,
+            incomplete_body: self.incomplete_body,
             runtime_teardown: self.runtime_teardown,
             cleanup_sink: self.cleanup_sink,
             trap_context: self.trap_context,
@@ -355,11 +365,13 @@ impl<Ctx: WorkerCtx> DurableInputLiveAdmission<Ctx> {
     pub(super) async fn run(self, accessor: &Accessor<Ctx>) -> wasmtime::Result<()> {
         let outcome = async {
             loop {
-                let (operation, rejected) = accessor.with(|mut access| {
+                let (operation, rejected, park) = accessor.with(|mut access| {
                     let ctx = access.get().durable_ctx_mut();
                     (
                         ctx.entity_tool_operation(),
-                        ctx.rejects_live_continuation_at_replay_tail(),
+                        ctx.rejects_live_continuation_at_replay_tail()
+                            .then(|| ctx.state.replay_state.replay_target().next()),
+                        ctx.await_cancelled_body_abort(),
                     )
                 });
                 if let Some(operation) = operation {
@@ -367,10 +379,12 @@ impl<Ctx: WorkerCtx> DurableInputLiveAdmission<Ctx> {
                         .reject_missing_replay_admission(&self.boundary)
                         .await?;
                 }
-                if rejected {
+                if let Some(end_of_history) = rejected {
+                    park.await?;
                     return Err(WorkerExecutorError::unexpected_oplog_entry(
-                        "durable input observation",
+                        end_of_history,
                         "end of the recorded consumer journal during completed entity replay",
+                        "durable input observation",
                     ));
                 }
                 self.replay_state
@@ -430,15 +444,27 @@ impl DurableInputReceiveAdmission {
                             return Ok(None);
                         }
                         if ctx.rejects_live_continuation_at_replay_tail() {
-                            return Err(WorkerExecutorError::unexpected_oplog_entry(
-                                format!("durable input observation {}", self.ordinal),
-                                "end of the recorded consumer journal during completed entity replay",
+                            return Err((
+                                ctx.state.replay_state.replay_target().next(),
+                                ctx.await_cancelled_body_abort(),
                             ));
                         }
-                        Ok(Some((ctx.state.replay_state.clone(), ctx.tail_work_tracker().activity())))
-                    })?;
-                    let Some((replay, activity)) = state else {
-                        break;
+                        Ok(Some((
+                            ctx.state.replay_state.clone(),
+                            ctx.tail_work_tracker().activity(),
+                        )))
+                    });
+                    let (replay, activity) = match state {
+                        Ok(Some(state)) => state,
+                        Ok(None) => break,
+                        Err((end_of_history, park)) => {
+                            park.await?;
+                            return Err(WorkerExecutorError::unexpected_oplog_entry(
+                                end_of_history,
+                                "end of the recorded consumer journal during completed entity replay",
+                                format!("durable input observation {}", self.ordinal),
+                            ));
+                        }
                     };
                     replay.await_natural_tail_end(Some(&activity)).await?;
                     let (transition, primary) = accessor.with(|mut access| {
@@ -552,13 +578,14 @@ impl DurableInputEndpoint {
             let guest = matches!(observation, StreamConsumerObservation::Guest { .. });
             if !guest
                 && let Some(recorded) = &recorded_observation
-                && recorded
+                && let Some((mismatch_index, _)) = recorded
                     .boundaries
                     .iter()
-                    .any(|(_, recorded)| *recorded != observation)
+                    .find(|(_, recorded)| *recorded != observation)
             {
                 return Err(
                     SessionError::from(WorkerExecutorError::unexpected_oplog_entry(
+                        *mismatch_index,
                         "host projection observation",
                         format!("consumer observation {observation:?}"),
                     ))
@@ -585,11 +612,11 @@ impl DurableInputEndpoint {
                     }
                     let result = match reader.as_mut() {
                         Some(reader) => {
-                            let can_suspend = reader.source_wait_can_suspend();
+                            let wake = reader.source_wait_wake();
                             let native = reader.next();
                             match suspension {
-                                Some(wait) if can_suspend => wait.wait(native).await?,
-                                _ => await_first_durable_source(native, &mut guard).await?,
+                                Some(wait) => wait.wait(wake, native).await?,
+                                None => await_first_durable_source(native, &mut guard).await?,
                             }
                         }
                         None => Ok(None),
@@ -601,11 +628,9 @@ impl DurableInputEndpoint {
                 event.terminal_author.is_none()
                     && matches!(
                         &event.payload,
-                        CommittedProducerStreamEventPayload::Cancel {
-                            role: StreamCancelRole::System,
-                            reason: StreamCancelReason::SourceUnavailable,
-                            ..
-                        }
+                        CommittedProducerStreamEventPayload::Terminal(
+                            StreamTerminal::Failed(StreamError::Interrupted(details))
+                        ) if details == "durable stream source unavailable"
                     )
             }) {
                 journaled = true;
@@ -774,7 +799,7 @@ impl DurableInputEndpoint {
                             recursive_mappings: Vec::new(),
                         })
                     }
-                    CommittedProducerStreamEventPayload::End(result) => {
+                    CommittedProducerStreamEventPayload::Terminal(terminal) => {
                         StreamSessionRecord::ConsumerTerminal(StreamConsumerTerminalRecord {
                             format_version: STREAM_CONSUMER_RECORD_FORMAT_VERSION,
                             observation: observation.clone(),
@@ -783,27 +808,12 @@ impl DurableInputEndpoint {
                             reader_id,
                             source_offset: event.offset,
                             consumer_read_ordinal: ordinal,
-                            terminal: StreamConsumerTerminal::End(result.clone()),
+                            authored_by: event
+                                .terminal_author
+                                .unwrap_or(StreamTerminalAuthor::Protocol),
+                            terminal: terminal.clone(),
                         })
                     }
-                    CommittedProducerStreamEventPayload::Cancel {
-                        role,
-                        reason,
-                        details,
-                    } => StreamSessionRecord::ConsumerTerminal(StreamConsumerTerminalRecord {
-                        format_version: STREAM_CONSUMER_RECORD_FORMAT_VERSION,
-                        observation: observation.clone(),
-                        reobserves: None,
-                        session_key: streams.session_reference.clone(),
-                        reader_id,
-                        source_offset: event.offset,
-                        consumer_read_ordinal: ordinal,
-                        terminal: StreamConsumerTerminal::Cancel {
-                            role: *role,
-                            reason: *reason,
-                            details: details.clone(),
-                        },
-                    }),
                 };
                 if guest {
                     // Only nested readers wait for the parent's oplog index.

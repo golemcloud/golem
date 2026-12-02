@@ -750,13 +750,8 @@ async fn filesystem_limit_update_is_delivered_to_registered_target() {
         AtomicResourceEntry::EFFECTIVELY_UNLIMITED_DISK_SPACE,
         1,
     ));
-    let owned_agent_id = OwnedAgentId::new(
-        EnvironmentId(Uuid::new_v4()),
-        &AgentId {
-            component_id: ComponentId(Uuid::new_v4()),
-            agent_id: "live-filesystem-limit".to_string(),
-        },
-    );
+    let owned_agent_id =
+        OwnedAgentId::new(EnvironmentId(Uuid::new_v4()), &AgentId::from_parts(7, 1));
     let observed = Arc::new(Mutex::new(Vec::new()));
     let _registration = entry.register_agent_filesystem_limit_target(owned_agent_id, {
         let observed = Arc::clone(&observed);
@@ -784,13 +779,8 @@ async fn dropped_filesystem_limit_registration_detaches_target() {
         AtomicResourceEntry::EFFECTIVELY_UNLIMITED_DISK_SPACE,
         1,
     ));
-    let owned_agent_id = OwnedAgentId::new(
-        EnvironmentId(Uuid::new_v4()),
-        &AgentId {
-            component_id: ComponentId(Uuid::new_v4()),
-            agent_id: "detached-filesystem-limit".to_string(),
-        },
-    );
+    let owned_agent_id =
+        OwnedAgentId::new(EnvironmentId(Uuid::new_v4()), &AgentId::from_parts(7, 2));
     let observed = Arc::new(Mutex::new(Vec::new()));
     let registration = entry.register_agent_filesystem_limit_target(owned_agent_id, {
         let observed = Arc::clone(&observed);
@@ -2519,7 +2509,7 @@ fn idle_refresh_accounts_for_adversarial_batch_phase_with_sub_unit_memory() {
     // At the 300-second tick its cached policy is only 299 seconds old.
     entry
         .last_refresh_secs
-        .store(Utc::now().timestamp() - 299, Ordering::Release);
+        .store(jiff::Timestamp::now().as_second() - 299, Ordering::Release);
     assert!(
         entry.capture_usage_update(threshold).is_some(),
         "the 300-second tick must refresh rather than waiting until 360 seconds"
@@ -4035,9 +4025,9 @@ fn max_memory_limit_returns_stored_value() {
 
 #[test]
 fn last_refresh_secs_is_set_on_initialize() {
-    let before = Utc::now().timestamp();
+    let before = jiff::Timestamp::now().as_second();
     let entry = AtomicResourceEntry::new(1000, 512, usize::MAX, u64::MAX, u64::MAX);
-    let after = Utc::now().timestamp();
+    let after = jiff::Timestamp::now().as_second();
     let stored = entry.last_refresh_secs.load(Ordering::Acquire);
     assert!(stored >= before, "last_refresh_secs should be >= before");
     assert!(stored <= after, "last_refresh_secs should be <= after");
@@ -4856,9 +4846,11 @@ impl RegistryService for MockRegistryService {
     async fn get_agent_secret_revision(
         &self,
         _environment_id: EnvironmentId,
+        _owner: golem_common::model::agent_secret::AgentSecretOwner,
         _agent_secret_id: golem_common::model::agent_secret::AgentSecretId,
         _path: golem_common::model::agent_secret::CanonicalAgentSecretPath,
-        _revision: golem_common::model::agent_secret::AgentSecretRevision,
+        _selector: golem_common::model::agent_secret::AgentSecretRevisionSelector,
+        _mode: golem_common::model::agent_secret::AgentSecretReadMode,
     ) -> Result<Option<golem_service_base::model::agent_secret::AgentSecret>, RegistryServiceError>
     {
         unimplemented!()
@@ -5038,13 +5030,7 @@ async fn all_disabled_production_service_skips_monthly_work_and_keeps_per_agent_
     entry.register_agent_memory_limit_target(Arc::downgrade(&memory_target_dyn));
     let observed_disk_limits = Arc::new(Mutex::new(Vec::new()));
     let _filesystem_registration = entry.register_agent_filesystem_limit_target(
-        OwnedAgentId::new(
-            EnvironmentId(Uuid::new_v4()),
-            &AgentId {
-                component_id: ComponentId(Uuid::new_v4()),
-                agent_id: "all-disabled-managed-xfs".to_string(),
-            },
-        ),
+        OwnedAgentId::new(EnvironmentId(Uuid::new_v4()), &AgentId::from_parts(7, 3)),
         {
             let observed_disk_limits = Arc::clone(&observed_disk_limits);
             move |limit| {
@@ -5108,13 +5094,7 @@ async fn periodic_refresh_with_pending_filesystem_reply(changed_limit: bool) {
     let release = Arc::new(Semaphore::new(0));
     let (completed_tx, mut completed_rx) = tokio::sync::mpsc::unbounded_channel();
     let registration = entry.register_agent_filesystem_limit_target(
-        OwnedAgentId::new(
-            EnvironmentId(Uuid::new_v4()),
-            &AgentId {
-                component_id: ComponentId(Uuid::new_v4()),
-                agent_id: "periodic-refresh-pending-filesystem-reply".to_string(),
-            },
-        ),
+        OwnedAgentId::new(EnvironmentId(Uuid::new_v4()), &AgentId::from_parts(7, 4)),
         {
             let entered = entered.clone();
             let release = release.clone();
@@ -5269,13 +5249,7 @@ async fn production_refresh_updates_existing_per_agent_limit_targets() {
     let observed_disk_limits = Arc::new(Mutex::new(Vec::new()));
     let (applied, mut applied_limits) = tokio::sync::mpsc::unbounded_channel();
     let _filesystem_registration = entry.register_agent_filesystem_limit_target(
-        OwnedAgentId::new(
-            EnvironmentId(Uuid::new_v4()),
-            &AgentId {
-                component_id: ComponentId(Uuid::new_v4()),
-                agent_id: "refresh-existing-limit-targets".to_string(),
-            },
-        ),
+        OwnedAgentId::new(EnvironmentId(Uuid::new_v4()), &AgentId::from_parts(7, 5)),
         {
             let observed_disk_limits = Arc::clone(&observed_disk_limits);
             move |limit| {
@@ -5325,13 +5299,7 @@ async fn monthly_refresh_finishes_before_pending_filesystem_limit_target() {
     let release = Arc::new(tokio::sync::Semaphore::new(0));
     let completed = Arc::new(tokio::sync::Semaphore::new(0));
     let _registration = entry.register_agent_filesystem_limit_target(
-        OwnedAgentId::new(
-            EnvironmentId(Uuid::new_v4()),
-            &AgentId {
-                component_id: ComponentId(Uuid::new_v4()),
-                agent_id: "unchanged-filesystem-limit-capacity-watch".to_string(),
-            },
-        ),
+        OwnedAgentId::new(EnvironmentId(Uuid::new_v4()), &AgentId::from_parts(7, 6)),
         {
             let entered = entered.clone();
             let release = release.clone();
@@ -5391,13 +5359,7 @@ async fn queued_filesystem_limits_coalesce_without_overwriting_latest_cached_lim
     let (entered, mut requests) = tokio::sync::mpsc::unbounded_channel();
     let (completed, mut completions) = tokio::sync::mpsc::unbounded_channel();
     let registration = entry.register_agent_filesystem_limit_target(
-        OwnedAgentId::new(
-            EnvironmentId(Uuid::new_v4()),
-            &AgentId {
-                component_id: ComponentId(Uuid::new_v4()),
-                agent_id: "coalesced-filesystem-limit".to_string(),
-            },
-        ),
+        OwnedAgentId::new(EnvironmentId(Uuid::new_v4()), &AgentId::from_parts(7, 7)),
         {
             let release = release.clone();
             move |limit| {
@@ -5452,13 +5414,7 @@ async fn next_filesystem_refresh_retries_same_limit_after_target_failure() {
     let attempts = Arc::new(AtomicUsize::new(0));
     let (completed, mut completions) = tokio::sync::mpsc::unbounded_channel();
     let _registration = entry.register_agent_filesystem_limit_target(
-        OwnedAgentId::new(
-            EnvironmentId(Uuid::new_v4()),
-            &AgentId {
-                component_id: ComponentId(Uuid::new_v4()),
-                agent_id: "retry-filesystem-limit-on-next-refresh".to_string(),
-            },
-        ),
+        OwnedAgentId::new(EnvironmentId(Uuid::new_v4()), &AgentId::from_parts(7, 8)),
         move |limit| {
             let completed = completed.clone();
             let attempts = attempts.clone();
@@ -5738,6 +5694,13 @@ async fn send_batch_captures_active_delta_and_zeroes_it() {
     );
     mock.set_batch_update_response(AccountResourceLimits(updated));
 
+    // The counters are shared with the other tests of this process, which only add to them.
+    // The registry counts GB-seconds of 2^30 bytes; the metric counts byte-seconds.
+    const GIB: f64 = (1u64 << 30) as f64;
+    let durable_metric_before =
+        crate::metrics::resources::memory_byte_seconds_total(AgentMode::Durable);
+    let ephemeral_metric_before =
+        crate::metrics::resources::memory_byte_seconds_total(AgentMode::Ephemeral);
     let svc = make_grpc(mock.clone());
     let entry = svc.initialize_account(id).await.unwrap();
     entry.borrow_fuel(300);
@@ -5764,13 +5727,13 @@ async fn send_batch_captures_active_delta_and_zeroes_it() {
     assert_eq!(update.memory_gb_seconds_delta, 7);
     assert_eq!(update.durable_storage_byte_seconds_delta, 100);
     assert_eq!(update.ephemeral_storage_byte_seconds_delta, 200);
-    assert_eq!(
-        crate::metrics::resources::memory_gb_seconds_total(&id.to_string(), AgentMode::Durable,),
-        3.0
+    assert!(
+        crate::metrics::resources::memory_byte_seconds_total(AgentMode::Durable)
+            >= durable_metric_before + 3.0 * GIB
     );
-    assert_eq!(
-        crate::metrics::resources::memory_gb_seconds_total(&id.to_string(), AgentMode::Ephemeral,),
-        4.0
+    assert!(
+        crate::metrics::resources::memory_byte_seconds_total(AgentMode::Ephemeral)
+            >= ephemeral_metric_before + 4.0 * GIB
     );
 }
 
@@ -5903,10 +5866,6 @@ async fn send_batch_failure_clears_in_flight_without_updating_fuel() {
         0
     );
     assert_eq!(entry.effective_fuel(), 700);
-    assert_eq!(
-        crate::metrics::resources::memory_gb_seconds_total(&id.to_string(), AgentMode::Durable,),
-        0.0
-    );
 }
 
 #[test]
@@ -6243,10 +6202,10 @@ async fn last_refresh_secs_is_updated_on_successful_batch() {
     let entry = svc.initialize_account(id).await.unwrap();
     entry.last_refresh_secs.store(0, Ordering::Release);
 
-    let before = Utc::now().timestamp();
+    let before = jiff::Timestamp::now().as_second();
     entry.borrow_fuel(200);
     svc.send_batch(NO_IDLE_REFRESH_THRESHOLD_SECS).await;
-    let after = Utc::now().timestamp();
+    let after = jiff::Timestamp::now().as_second();
 
     let stored = entry.last_refresh_secs.load(Ordering::Acquire);
     assert!(
@@ -6353,9 +6312,9 @@ async fn send_batch_idle_stale_account_is_refreshed() {
     let entry = svc.initialize_account(id).await.unwrap();
     entry.last_refresh_secs.store(0, Ordering::Release); // stale, no borrows
 
-    let before = Utc::now().timestamp();
+    let before = jiff::Timestamp::now().as_second();
     svc.send_batch(STALE_THRESHOLD_SECS).await;
-    let after = Utc::now().timestamp();
+    let after = jiff::Timestamp::now().as_second();
 
     assert_eq!(entry.effective_fuel(), 5000);
     let stored = entry.last_refresh_secs.load(Ordering::Acquire);

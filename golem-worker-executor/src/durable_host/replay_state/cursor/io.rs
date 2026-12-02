@@ -64,12 +64,12 @@ impl ReplayCursor {
         self.replay_target.get()
     }
 
-    pub(in crate::durable_host::replay_state) fn is_live(&self) -> bool {
+    pub(in crate::durable_host::replay_state) fn at_replay_tail(&self) -> bool {
         self.last_replayed_index() == self.replay_target()
     }
 
-    pub(in crate::durable_host::replay_state) fn is_replay(&self) -> bool {
-        !self.is_live()
+    pub(in crate::durable_host::replay_state) fn has_replay_remaining(&self) -> bool {
+        !self.at_replay_tail()
     }
 
     pub(in crate::durable_host::replay_state) async fn read_oplog(
@@ -217,7 +217,7 @@ impl CursorTx<'_> {
             // `Runtime`/`Unknown` failure (retrying replay against the same
             // truncated oplog would just fail again).
             return Err(WorkerExecutorError::unexpected_oplog_entry(
-                "next oplog entry to replay",
+                read_idx,
                 format!(
                     "missing oplog entry for {} at index {}; replay target = {}, last replayed non-hint index = {}",
                     self.cursor.owned_agent_id,
@@ -225,6 +225,7 @@ impl CursorTx<'_> {
                     self.cursor.replay_target(),
                     self.cursor.last_replayed_non_hint_index()
                 ),
+                "next oplog entry to replay",
             ));
         };
 
@@ -288,7 +289,8 @@ impl ReplayState {
                 self.cursor.progress.notify_waiters();
                 return Err(error);
             }
-            if let Some((refusal, terminal_index)) = matching_admission_refusal(admission, claim)?
+            if let Some((refusal, terminal_index)) =
+                matching_admission_refusal(&self.cursor.owned_agent_id.agent_id, admission, claim)?
                 && !st
                     .has_unclaimed_start_before(&self.cursor, claim, terminal_index)
                     .await?
@@ -343,7 +345,8 @@ impl ReplayState {
             self.cursor.progress.notify_waiters();
             return Err(error);
         }
-        if let Some((refusal, terminal_index)) = matching_admission_refusal(admission, claim)?
+        if let Some((refusal, terminal_index)) =
+            matching_admission_refusal(&self.cursor.owned_agent_id.agent_id, admission, claim)?
             && !tx
                 .st
                 .has_unclaimed_start_before(&self.cursor, claim, terminal_index)

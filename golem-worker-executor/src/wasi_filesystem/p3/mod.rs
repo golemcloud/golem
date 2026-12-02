@@ -16,20 +16,25 @@ use std::future::Future;
 use std::marker::PhantomData;
 use std::path::PathBuf;
 use std::pin::Pin;
+#[cfg(test)]
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use crate::durable_host::authorization::targets::CanonicalGuestPath;
-use crate::durable_host::concurrent::{AccessClaimOptions, Cancellable, DropPolicy};
+use crate::durable_host::concurrent::{
+    AccessClaimOptions, Cancellable, DeferredCallReplayOutcome, DropPolicy,
+};
 use crate::durable_host::p3::{
     DurableP3, DurableP3View, durable_p3_view, durable_worker_ctx, observe_function_call,
     observe_function_call_store, reserve_invocation_id_before_await,
 };
 use crate::durable_host::tail_work::TailActivity;
+use crate::durable_host::with_import_access;
 use crate::durable_host::{
-    CallReplayOutcome, DurabilityHost, DurableCallSession, LiveAuthorizationPermit, NotCancellable,
+    CallReplayOutcome, DurabilityHost, DurableCallSession, EffectHistory, EffectRelease,
+    FilesystemDelivery, FilesystemOrder, LiveAuthorizationPermit, NotCancellable,
+    TerminalCallError,
 };
 use crate::services::agent_filesystem::{
     self as agent_filesystem, AttributeChanges, Attributes as AgentAttributes,
@@ -47,6 +52,7 @@ use crate::wasi_filesystem::{
 };
 use crate::workerctx::WorkerCtx;
 use bytes::{Bytes, BytesMut};
+use golem_common::model::InterruptKind;
 use golem_common::model::card::{FilesystemVerb, PermissionTarget};
 use golem_common::model::entity::FilesystemCapability;
 use golem_common::model::oplog::host_functions::{
@@ -54,13 +60,15 @@ use golem_common::model::oplog::host_functions::{
     P3FilesystemTypesDescriptorStat, P3FilesystemTypesDescriptorStatAt,
     P3FilesystemTypesDescriptorWriteViaStream,
 };
-use golem_common::model::oplog::types::{SerializableFileTimes, SerializableP3FileSystemError};
+use golem_common::model::oplog::types::{
+    SerializableFileKind, SerializableFileStat, SerializableP3FileSystemError,
+};
 use golem_common::model::oplog::{
     DeniablePair, DurableFunctionType, HostRequestFileSystemPath, HostRequestNoInput,
     HostResponseP3FileSystemStat, HostResponseP3FileSystemWriteAdmission,
-    HostResponsePermissionCheck,
+    HostResponsePermissionCheck, OplogIndex,
 };
-use golem_service_base::error::worker_executor::InterruptKind;
+use golem_service_base::error::worker_executor::WorkerExecutorError;
 use wasmtime::component::{
     Access, Accessor, Destination, FutureReader, Linker, Resource, Source, StreamConsumer,
     StreamProducer, StreamReader, StreamResult,
@@ -135,17 +143,23 @@ impl<U: Send + 'static, Ctx: WorkerCtx> types::HostDescriptorWithStore<U> for Du
         offset: types::Filesize,
     ) -> wasmtime::Result<(StreamReader<u8>, FutureReader<Result<(), types::ErrorCode>>)> {
         let path = descriptor_guest_path_from_accessor::<Ctx, U>(accessor, &fd, "")?;
-        if let Err(error) = authorize_paths(accessor, &[(FilesystemVerb::Read, path)]).await {
-            let code = error.downcast()?;
-            return accessor.with(|mut store| {
-                Ok((
-                    StreamReader::new(&mut store, Vec::<u8>::new())?,
-                    FutureReader::new(&mut store, async move {
-                        Ok::<Result<(), types::ErrorCode>, wasmtime::Error>(Err(code))
-                    })?,
-                ))
-            });
-        }
+        let descriptor =
+            accessor.with(|mut store| agent_descriptor_from_access::<Ctx, U>(&mut store, &fd))?;
+        let is_file = descriptor.with_node(|node| matches!(node, OpenNode::File(_)));
+        let mut cursor = FileReadCursor::new(descriptor, offset);
+        // The open call reads the stream's first chunk as its effect. The permission check comes
+        // first, so a denied guest gets `NotPermitted` whatever the descriptor is.
+        let opened = open_ordered_stream(accessor, &[(FilesystemVerb::Read, path)], || {
+            if !is_file {
+                return Err(types::ErrorCode::BadDescriptor.into());
+            }
+            cursor.read(
+                &filesystem_generation::<Ctx, U>(accessor),
+                FILESYSTEM_READ_CHUNK_SIZE,
+                filesystem_interrupt::<Ctx, U>(accessor),
+            )
+        })
+        .await;
         accessor.with(|mut access| {
             observe_function_call_store::<Ctx, U>(
                 access.data_mut(),
@@ -153,27 +167,43 @@ impl<U: Send + 'static, Ctx: WorkerCtx> types::HostDescriptorWithStore<U> for Du
                 "read-via-stream",
             )
         });
-        let generation_handle = accessor.with(|mut access| {
-            durable_worker_ctx::<Ctx, U>(access.data_mut()).filesystem_generation_handle()
-        });
-        let descriptor =
-            accessor.with(|mut store| agent_descriptor_from_access::<Ctx, U>(&mut store, &fd))?;
-        if descriptor.with_node(|node| !matches!(node, OpenNode::File(_))) {
-            return Err(types::ErrorCode::BadDescriptor.into());
+        let ended = |result: Result<(), types::ErrorCode>| {
+            accessor.with(|mut store| {
+                Ok((
+                    StreamReader::new(&mut store, Vec::<u8>::new())?,
+                    FutureReader::new(&mut store, async move {
+                        Ok::<Result<(), types::ErrorCode>, wasmtime::Error>(result)
+                    })?,
+                ))
+            })
+        };
+        let (first, order) = match opened {
+            Ok(opened) => opened,
+            Err(error) => return ended(Err(error.downcast()?)),
+        };
+        if first.is_empty() {
+            return ended(Ok(()));
+        }
+        if let Err(error) = cursor.advance(first.len()) {
+            return ended(Err(error.downcast()?));
         }
 
+        let (demands_tx, demands_rx) = tokio::sync::mpsc::channel(1);
         let (result_tx, result_rx) = tokio::sync::oneshot::channel();
-        let producer = FilesystemReadProducer::new(
-            generation_handle,
-            descriptor,
-            offset,
-            result_tx,
-            filesystem_interrupt::<Ctx, U>(accessor),
-        )
-        .await?;
         let result_interrupt = filesystem_interrupt::<Ctx, U>(accessor);
-        accessor.with(|mut store| {
-            let mut stream = StreamReader::new(&mut store, producer)?;
+        with_import_access(accessor, |mut store| {
+            let activity = durable_worker_ctx::<Ctx, U>(store.data_mut())
+                .tail_work_tracker()
+                .activity();
+            let task =
+                FilesystemReadTask::<Ctx>::new(demands_rx, cursor, order, result_tx, activity);
+            let captured = durable_worker_ctx::<Ctx, U>(store.data_mut())
+                .attribution
+                .capture();
+            store.spawn(async move |store| captured.run(task.run(store)).await)?;
+
+            let mut stream =
+                StreamReader::new(&mut store, FilesystemReadProducer::new(first, demands_tx))?;
             let future = match FutureReader::new(
                 &mut store,
                 wait_filesystem_task_result(result_rx, result_interrupt),
@@ -194,13 +224,13 @@ impl<U: Send + 'static, Ctx: WorkerCtx> types::HostDescriptorWithStore<U> for Du
         data: StreamReader<u8>,
         offset: types::Filesize,
     ) -> wasmtime::Result<FutureReader<Result<(), types::ErrorCode>>> {
-        let authorization_permit =
+        let (authorization_permit, order) =
             match admit_stream_write::<P3FilesystemTypesDescriptorWriteViaStream, Ctx, U>(
                 accessor, &fd,
             )
             .await?
             {
-                Ok(permit) => permit,
+                Ok(admitted) => admitted,
                 Err(error) => {
                     let mut data = data;
                     accessor.with(|mut store| data.close(&mut store))?;
@@ -218,9 +248,6 @@ impl<U: Send + 'static, Ctx: WorkerCtx> types::HostDescriptorWithStore<U> for Du
                 "write-via-stream",
             )
         });
-        let generation_handle = accessor.with(|mut access| {
-            durable_worker_ctx::<Ctx, U>(access.data_mut()).filesystem_generation_handle()
-        });
         let descriptor =
             accessor.with(|mut store| agent_descriptor_from_access::<Ctx, U>(&mut store, &fd))?;
         if !agent_descriptor_flags(&descriptor)
@@ -246,20 +273,23 @@ impl<U: Send + 'static, Ctx: WorkerCtx> types::HostDescriptorWithStore<U> for Du
 
         let (result_tx, result_rx) = tokio::sync::oneshot::channel();
         let result_interrupt = filesystem_interrupt::<Ctx, U>(accessor);
-        let future = accessor.with(|mut store| {
+        let future = with_import_access(accessor, |mut store| {
             let activity = durable_worker_ctx::<Ctx, U>(store.data_mut())
                 .tail_work_tracker()
                 .activity();
             let task = FilesystemWriteTask::<Ctx>::new(
                 chunks_rx,
                 result_tx,
-                generation_handle,
                 descriptor,
                 WritePlacement::At(offset),
                 activity,
+                order,
                 authorization_permit,
             );
-            store.spawn(async move |store| task.run(store).await)?;
+            let captured = durable_worker_ctx::<Ctx, U>(store.data_mut())
+                .attribution
+                .capture();
+            store.spawn(async move |store| captured.run(task.run(store)).await)?;
 
             FutureReader::new(
                 &mut store,
@@ -274,13 +304,13 @@ impl<U: Send + 'static, Ctx: WorkerCtx> types::HostDescriptorWithStore<U> for Du
         fd: Resource<Descriptor>,
         data: StreamReader<u8>,
     ) -> wasmtime::Result<FutureReader<Result<(), types::ErrorCode>>> {
-        let authorization_permit =
+        let (authorization_permit, order) =
             match admit_stream_write::<P3FilesystemTypesDescriptorAppendViaStream, Ctx, U>(
                 accessor, &fd,
             )
             .await?
             {
-                Ok(permit) => permit,
+                Ok(admitted) => admitted,
                 Err(error) => {
                     let mut data = data;
                     accessor.with(|mut store| data.close(&mut store))?;
@@ -298,9 +328,6 @@ impl<U: Send + 'static, Ctx: WorkerCtx> types::HostDescriptorWithStore<U> for Du
                 "append-via-stream",
             )
         });
-        let generation_handle = accessor.with(|mut access| {
-            durable_worker_ctx::<Ctx, U>(access.data_mut()).filesystem_generation_handle()
-        });
         let descriptor =
             accessor.with(|mut store| agent_descriptor_from_access::<Ctx, U>(&mut store, &fd))?;
         if !agent_descriptor_flags(&descriptor)
@@ -326,20 +353,23 @@ impl<U: Send + 'static, Ctx: WorkerCtx> types::HostDescriptorWithStore<U> for Du
 
         let (result_tx, result_rx) = tokio::sync::oneshot::channel();
         let result_interrupt = filesystem_interrupt::<Ctx, U>(accessor);
-        let future = accessor.with(|mut store| {
+        let future = with_import_access(accessor, |mut store| {
             let activity = durable_worker_ctx::<Ctx, U>(store.data_mut())
                 .tail_work_tracker()
                 .activity();
             let task = FilesystemWriteTask::<Ctx>::new(
                 chunks_rx,
                 result_tx,
-                generation_handle,
                 descriptor,
                 WritePlacement::Append,
                 activity,
+                order,
                 authorization_permit,
             );
-            store.spawn(async move |store| task.run(store).await)?;
+            let captured = durable_worker_ctx::<Ctx, U>(store.data_mut())
+                .attribution
+                .capture();
+            store.spawn(async move |store| captured.run(task.run(store)).await)?;
 
             FutureReader::new(
                 &mut store,
@@ -438,27 +468,29 @@ impl<U: Send + 'static, Ctx: WorkerCtx> types::HostDescriptorWithStore<U> for Du
         size: types::Filesize,
     ) -> FilesystemResult<()> {
         let path = descriptor_guest_path_from_accessor::<Ctx, U>(accessor, &fd, "")?;
-        let _authorization_permit =
-            authorize_paths(accessor, &[(FilesystemVerb::Write, path)]).await?;
-        accessor.with(|mut access| {
-            observe_function_call_store::<Ctx, U>(
-                access.data_mut(),
-                "filesystem::types::descriptor",
-                "set-size",
-            )
-        });
-        let generation_handle = accessor.with(|mut access| {
-            durable_worker_ctx::<Ctx, U>(access.data_mut()).filesystem_generation_handle()
-        });
-        let descriptor = accessor
-            .with(|mut access| agent_descriptor_from_access::<Ctx, U>(&mut access, &fd))
-            .map_err(FilesystemError::trap)?;
-        if descriptor.with_node(|node| matches!(node, OpenNode::Directory(_))) {
-            return Err(types::ErrorCode::BadDescriptor.into());
-        }
-        let operation =
-            descriptor.with_node(|node| route_set_size(&generation_handle, node, size))?;
-        observe_p3_filesystem(filesystem_interrupt::<Ctx, U>(accessor), operation).await
+        run_ordered_effect(accessor, &[(FilesystemVerb::Write, path)], || {
+            accessor.with(|mut access| {
+                observe_function_call_store::<Ctx, U>(
+                    access.data_mut(),
+                    "filesystem::types::descriptor",
+                    "set-size",
+                )
+            });
+            let generation_handle = accessor.with(|mut access| {
+                durable_worker_ctx::<Ctx, U>(access.data_mut()).filesystem_generation_handle()
+            });
+            let descriptor = accessor
+                .with(|mut access| agent_descriptor_from_access::<Ctx, U>(&mut access, &fd))
+                .map_err(FilesystemError::trap)?;
+            if descriptor.with_node(|node| matches!(node, OpenNode::Directory(_))) {
+                return Err(types::ErrorCode::BadDescriptor.into());
+            }
+            let operation =
+                descriptor.with_node(|node| route_set_size(&generation_handle, node, size))?;
+            let interrupt = filesystem_interrupt::<Ctx, U>(accessor);
+            Ok(async move { observe_p3_filesystem(interrupt, operation).await })
+        })
+        .await
     }
 
     async fn set_times(
@@ -468,30 +500,32 @@ impl<U: Send + 'static, Ctx: WorkerCtx> types::HostDescriptorWithStore<U> for Du
         data_modification_timestamp: types::NewTimestamp,
     ) -> FilesystemResult<()> {
         let path = descriptor_guest_path_from_accessor::<Ctx, U>(accessor, &fd, "")?;
-        let _authorization_permit =
-            authorize_paths(accessor, &[(FilesystemVerb::Write, path)]).await?;
-        let generation_handle = accessor.with(|mut access| {
-            durable_worker_ctx::<Ctx, U>(access.data_mut()).filesystem_generation_handle()
-        });
-        accessor.with(|mut access| {
-            observe_function_call_store::<Ctx, U>(
-                access.data_mut(),
-                "filesystem::types::descriptor",
-                "set-times",
-            )
-        });
-        let descriptor = accessor
-            .with(|mut access| agent_descriptor_from_access::<Ctx, U>(&mut access, &fd))
-            .map_err(FilesystemError::trap)?;
-        let operation = descriptor.with_node(|node| {
-            route_set_times(
-                &generation_handle,
-                AgentTarget::Open(node),
-                data_access_timestamp,
-                data_modification_timestamp,
-            )
-        })?;
-        observe_p3_filesystem(filesystem_interrupt::<Ctx, U>(accessor), operation).await
+        run_ordered_effect(accessor, &[(FilesystemVerb::Write, path)], || {
+            let generation_handle = accessor.with(|mut access| {
+                durable_worker_ctx::<Ctx, U>(access.data_mut()).filesystem_generation_handle()
+            });
+            accessor.with(|mut access| {
+                observe_function_call_store::<Ctx, U>(
+                    access.data_mut(),
+                    "filesystem::types::descriptor",
+                    "set-times",
+                )
+            });
+            let descriptor = accessor
+                .with(|mut access| agent_descriptor_from_access::<Ctx, U>(&mut access, &fd))
+                .map_err(FilesystemError::trap)?;
+            let operation = descriptor.with_node(|node| {
+                route_set_times(
+                    &generation_handle,
+                    AgentTarget::Open(node),
+                    data_access_timestamp,
+                    data_modification_timestamp,
+                )
+            })?;
+            let interrupt = filesystem_interrupt::<Ctx, U>(accessor);
+            Ok(async move { observe_p3_filesystem(interrupt, operation).await })
+        })
+        .await
     }
 
     async fn read_directory(
@@ -502,58 +536,53 @@ impl<U: Send + 'static, Ctx: WorkerCtx> types::HostDescriptorWithStore<U> for Du
         FutureReader<Result<(), types::ErrorCode>>,
     )> {
         let path = descriptor_guest_path_from_accessor::<Ctx, U>(accessor, &fd, "")?;
-        let denied = match authorize_paths(accessor, &[(FilesystemVerb::List, path)]).await {
-            Ok(_) => None,
-            Err(error) => Some(error.downcast()?),
-        };
-        accessor.with(|mut access| {
-            observe_function_call_store::<Ctx, U>(
-                access.data_mut(),
-                "filesystem::types::descriptor",
-                "read-directory",
-            )
-        });
-        let generation_handle = accessor.with(|mut access| {
-            durable_worker_ctx::<Ctx, U>(access.data_mut()).filesystem_generation_handle()
-        });
-        let descriptor =
-            accessor.with(|mut store| agent_descriptor_from_access::<Ctx, U>(&mut store, &fd))?;
-        let call = if let Some(code) = denied {
-            Err(code.into())
-        } else {
-            descriptor.with_node(|node| match node {
+        let listed = run_ordered_effect(accessor, &[(FilesystemVerb::List, path)], || {
+            accessor.with(|mut access| {
+                observe_function_call_store::<Ctx, U>(
+                    access.data_mut(),
+                    "filesystem::types::descriptor",
+                    "read-directory",
+                )
+            });
+            let generation_handle = accessor.with(|mut access| {
+                durable_worker_ctx::<Ctx, U>(access.data_mut()).filesystem_generation_handle()
+            });
+            let descriptor = accessor
+                .with(|mut store| agent_descriptor_from_access::<Ctx, U>(&mut store, &fd))
+                .map_err(FilesystemError::trap)?;
+            let call = descriptor.with_node(|node| match node {
                 OpenNode::Directory(directory) => {
                     agent_filesystem::list_directory(&generation_handle, directory)
                         .map_err(|error| p3_agent_error(AgentFilesystemError::Access(error)))
                 }
                 OpenNode::File(_) => Err(types::ErrorCode::NotDirectory.into()),
-            })
-        };
-        let (mut entries, result) = match call {
-            Ok(call) => {
-                match observe_filesystem_operation(filesystem_interrupt::<Ctx, U>(accessor), call)
+            })?;
+            let interrupt = filesystem_interrupt::<Ctx, U>(accessor);
+            Ok(async move {
+                observe_filesystem_operation(interrupt, call)
                     .await
-                    .map_err(wasmtime::Error::from)?
-                {
-                    Ok(entries) => match entries
-                        .into_iter()
-                        .map(|entry| {
-                            Ok(types::DirectoryEntry {
-                                type_: p3_agent_descriptor_type(entry.kind),
-                                name: entry
-                                    .name
-                                    .into_string()
-                                    .map_err(|_| types::ErrorCode::IllegalByteSequence)?,
-                            })
-                        })
-                        .collect::<Result<Vec<_>, types::ErrorCode>>()
-                    {
-                        Ok(entries) => (entries, Ok(())),
-                        Err(error) => (Vec::new(), Err(error)),
-                    },
-                    Err(error) => (Vec::new(), Err(p3_agent_error(error).downcast()?)),
-                }
-            }
+                    .map_err(|error| FilesystemError::trap(wasmtime::Error::from(error)))?
+                    .map_err(p3_agent_error)
+            })
+        })
+        .await;
+        let (mut entries, result) = match listed {
+            Ok(entries) => match entries
+                .into_iter()
+                .map(|entry| {
+                    Ok(types::DirectoryEntry {
+                        type_: p3_agent_descriptor_type(entry.kind),
+                        name: entry
+                            .name
+                            .into_string()
+                            .map_err(|_| types::ErrorCode::IllegalByteSequence)?,
+                    })
+                })
+                .collect::<Result<Vec<_>, types::ErrorCode>>()
+            {
+                Ok(entries) => (entries, Ok(())),
+                Err(error) => (Vec::new(), Err(error)),
+            },
             Err(error) => (Vec::new(), Err(error.downcast()?)),
         };
         entries.sort_by_key(|entry| entry.name.clone());
@@ -595,26 +624,30 @@ impl<U: Send + 'static, Ctx: WorkerCtx> types::HostDescriptorWithStore<U> for Du
         path: String,
     ) -> FilesystemResult<()> {
         let guest_path = descriptor_guest_path_from_accessor::<Ctx, U>(store, &fd, &path)?;
-        let _authorization_permit =
-            authorize_paths(store, &[(FilesystemVerb::Write, guest_path)]).await?;
-        store.with(|mut access| {
-            observe_function_call_store::<Ctx, U>(
-                access.data_mut(),
-                "filesystem::types::descriptor",
-                "create-directory-at",
-            )
-        });
-        let generation_handle = store.with(|mut access| {
-            durable_worker_ctx::<Ctx, U>(access.data_mut()).filesystem_generation_handle()
-        });
-        let descriptor = store
-            .with(|mut access| agent_descriptor_from_access::<Ctx, U>(&mut access, &fd))
-            .map_err(FilesystemError::trap)?;
-        let target = agent_path_target(&descriptor, path)?;
-        observe_p3_filesystem(
-            filesystem_interrupt::<Ctx, U>(store),
-            route_create_directory(&generation_handle, target),
-        )
+        run_ordered_effect(store, &[(FilesystemVerb::Write, guest_path)], || {
+            store.with(|mut access| {
+                observe_function_call_store::<Ctx, U>(
+                    access.data_mut(),
+                    "filesystem::types::descriptor",
+                    "create-directory-at",
+                )
+            });
+            let generation_handle = store.with(|mut access| {
+                durable_worker_ctx::<Ctx, U>(access.data_mut()).filesystem_generation_handle()
+            });
+            let descriptor = store
+                .with(|mut access| agent_descriptor_from_access::<Ctx, U>(&mut access, &fd))
+                .map_err(FilesystemError::trap)?;
+            let target = agent_path_target(&descriptor, path)?;
+            let interrupt = filesystem_interrupt::<Ctx, U>(store);
+            Ok(async move {
+                observe_p3_filesystem(
+                    interrupt,
+                    route_create_directory(&generation_handle, target),
+                )
+                .await
+            })
+        })
         .await
     }
 
@@ -649,9 +682,6 @@ impl<U: Send + 'static, Ctx: WorkerCtx> types::HostDescriptorWithStore<U> for Du
             return Ok(stat);
         }
 
-        let live_stat = Arc::new(Mutex::new(None));
-        let live_stat_for_call = Arc::clone(&live_stat);
-
         let (response, _authorization_permit) =
             run_permission_checked_access::<Ctx, U, P3FilesystemTypesDescriptorStat>(
                 store,
@@ -660,26 +690,15 @@ impl<U: Send + 'static, Ctx: WorkerCtx> types::HostDescriptorWithStore<U> for Du
                 },
                 &permissions,
                 async || {
-                    let stat =
-                        run_local_stat::<Ctx, U>(store, Resource::new_borrow(fd_rep)).await?;
-                    *live_stat_for_call.lock().unwrap() = Some(stat.clone());
                     Ok(HostResponseP3FileSystemStat {
-                        result: serialize_stat_result(&stat),
+                        result: run_local_stat::<Ctx, U>(store, Resource::new_borrow(fd_rep))
+                            .await?,
                     })
                 },
             )
             .await
             .map_err(FilesystemError::trap)?;
-        let live_stat = live_stat.lock().unwrap().take();
-        let stat = match (live_stat, &response.result) {
-            (Some(stat), _) => stat,
-            (None, Err(error)) => Err(error.clone()),
-            (None, Ok(_)) => run_local_stat::<Ctx, U>(store, Resource::new_borrow(fd_rep))
-                .await
-                .map_err(FilesystemError::trap)?,
-        };
-
-        apply_stat_response(stat, response).await
+        apply_stat_response(response)
     }
 
     async fn stat_at(
@@ -722,9 +741,6 @@ impl<U: Send + 'static, Ctx: WorkerCtx> types::HostDescriptorWithStore<U> for Du
             return Ok(stat);
         }
 
-        let live_stat = Arc::new(Mutex::new(None));
-        let live_stat_for_call = Arc::clone(&live_stat);
-        let live_path = path.clone();
         let (response, _authorization_permit) =
             run_permission_checked_access::<Ctx, U, P3FilesystemTypesDescriptorStatAt>(
                 store,
@@ -733,33 +749,20 @@ impl<U: Send + 'static, Ctx: WorkerCtx> types::HostDescriptorWithStore<U> for Du
                 },
                 &permissions,
                 async || {
-                    let stat = run_local_stat_at::<Ctx, U>(
-                        store,
-                        Resource::new_borrow(fd_rep),
-                        path_flags,
-                        live_path,
-                    )
-                    .await?;
-                    *live_stat_for_call.lock().unwrap() = Some(stat.clone());
                     Ok(HostResponseP3FileSystemStat {
-                        result: serialize_stat_result(&stat),
+                        result: run_local_stat_at::<Ctx, U>(
+                            store,
+                            Resource::new_borrow(fd_rep),
+                            path_flags,
+                            path,
+                        )
+                        .await?,
                     })
                 },
             )
             .await
             .map_err(FilesystemError::trap)?;
-        let live_stat = live_stat.lock().unwrap().take();
-        let stat = match (live_stat, &response.result) {
-            (Some(stat), _) => stat,
-            (None, Err(error)) => Err(error.clone()),
-            (None, Ok(_)) => {
-                run_local_stat_at::<Ctx, U>(store, Resource::new_borrow(fd_rep), path_flags, path)
-                    .await
-                    .map_err(FilesystemError::trap)?
-            }
-        };
-
-        apply_stat_response(stat, response).await
+        apply_stat_response(response)
     }
 
     async fn set_times_at(
@@ -771,34 +774,36 @@ impl<U: Send + 'static, Ctx: WorkerCtx> types::HostDescriptorWithStore<U> for Du
         data_modification_timestamp: types::NewTimestamp,
     ) -> FilesystemResult<()> {
         let guest_path = descriptor_guest_path_from_accessor::<Ctx, U>(accessor, &fd, &path)?;
-        let _authorization_permit =
-            authorize_paths(accessor, &[(FilesystemVerb::Write, guest_path)]).await?;
-        let generation_handle = accessor.with(|mut access| {
-            durable_worker_ctx::<Ctx, U>(access.data_mut()).filesystem_generation_handle()
-        });
-        accessor.with(|mut access| {
-            observe_function_call_store::<Ctx, U>(
-                access.data_mut(),
-                "filesystem::types::descriptor",
-                "set-times-at",
-            )
-        });
-        let descriptor = accessor
-            .with(|mut access| agent_descriptor_from_access::<Ctx, U>(&mut access, &fd))
-            .map_err(FilesystemError::trap)?;
-        let target = agent_path_target(&descriptor, path)?;
-        let follow = if path_flags.contains(types::PathFlags::SYMLINK_FOLLOW) {
-            agent_filesystem::Follow::Yes
-        } else {
-            agent_filesystem::Follow::No
-        };
-        let operation = route_set_times(
-            &generation_handle,
-            AgentTarget::Path(&target, follow),
-            data_access_timestamp,
-            data_modification_timestamp,
-        )?;
-        observe_p3_filesystem(filesystem_interrupt::<Ctx, U>(accessor), operation).await
+        run_ordered_effect(accessor, &[(FilesystemVerb::Write, guest_path)], || {
+            let generation_handle = accessor.with(|mut access| {
+                durable_worker_ctx::<Ctx, U>(access.data_mut()).filesystem_generation_handle()
+            });
+            accessor.with(|mut access| {
+                observe_function_call_store::<Ctx, U>(
+                    access.data_mut(),
+                    "filesystem::types::descriptor",
+                    "set-times-at",
+                )
+            });
+            let descriptor = accessor
+                .with(|mut access| agent_descriptor_from_access::<Ctx, U>(&mut access, &fd))
+                .map_err(FilesystemError::trap)?;
+            let target = agent_path_target(&descriptor, path)?;
+            let follow = if path_flags.contains(types::PathFlags::SYMLINK_FOLLOW) {
+                agent_filesystem::Follow::Yes
+            } else {
+                agent_filesystem::Follow::No
+            };
+            let operation = route_set_times(
+                &generation_handle,
+                AgentTarget::Path(&target, follow),
+                data_access_timestamp,
+                data_modification_timestamp,
+            )?;
+            let interrupt = filesystem_interrupt::<Ctx, U>(accessor);
+            Ok(async move { observe_p3_filesystem(interrupt, operation).await })
+        })
+        .await
     }
 
     async fn link_at(
@@ -812,35 +817,40 @@ impl<U: Send + 'static, Ctx: WorkerCtx> types::HostDescriptorWithStore<U> for Du
         let source_path = descriptor_guest_path_from_accessor::<Ctx, U>(store, &fd, &old_path)?;
         let destination_path =
             descriptor_guest_path_from_accessor::<Ctx, U>(store, &new_fd, &new_path)?;
-        let _authorization_permit = authorize_paths(
+        run_ordered_effect(
             store,
             &[
                 (FilesystemVerb::Read, source_path),
                 (FilesystemVerb::Write, destination_path),
             ],
-        )
-        .await?;
-        store.with(|mut access| {
-            observe_function_call_store::<Ctx, U>(
-                access.data_mut(),
-                "filesystem::types::descriptor",
-                "link-at",
-            )
-        });
-        let generation_handle = store.with(|mut access| {
-            durable_worker_ctx::<Ctx, U>(access.data_mut()).filesystem_generation_handle()
-        });
-        let source_descriptor = store
-            .with(|mut access| agent_descriptor_from_access::<Ctx, U>(&mut access, &fd))
-            .map_err(FilesystemError::trap)?;
-        let destination_descriptor = store
-            .with(|mut access| agent_descriptor_from_access::<Ctx, U>(&mut access, &new_fd))
-            .map_err(FilesystemError::trap)?;
-        let source = agent_path_target(&source_descriptor, old_path)?;
-        let destination = agent_path_target(&destination_descriptor, new_path)?;
-        observe_p3_filesystem(
-            filesystem_interrupt::<Ctx, U>(store),
-            route_hard_link(&generation_handle, source, old_path_flags, destination),
+            || {
+                store.with(|mut access| {
+                    observe_function_call_store::<Ctx, U>(
+                        access.data_mut(),
+                        "filesystem::types::descriptor",
+                        "link-at",
+                    )
+                });
+                let generation_handle = store.with(|mut access| {
+                    durable_worker_ctx::<Ctx, U>(access.data_mut()).filesystem_generation_handle()
+                });
+                let source_descriptor = store
+                    .with(|mut access| agent_descriptor_from_access::<Ctx, U>(&mut access, &fd))
+                    .map_err(FilesystemError::trap)?;
+                let destination_descriptor = store
+                    .with(|mut access| agent_descriptor_from_access::<Ctx, U>(&mut access, &new_fd))
+                    .map_err(FilesystemError::trap)?;
+                let source = agent_path_target(&source_descriptor, old_path)?;
+                let destination = agent_path_target(&destination_descriptor, new_path)?;
+                let interrupt = filesystem_interrupt::<Ctx, U>(store);
+                Ok(async move {
+                    observe_p3_filesystem(
+                        interrupt,
+                        route_hard_link(&generation_handle, source, old_path_flags, destination),
+                    )
+                    .await
+                })
+            },
         )
         .await
     }
@@ -866,30 +876,36 @@ impl<U: Send + 'static, Ctx: WorkerCtx> types::HostDescriptorWithStore<U> for Du
         if open_flags.contains(types::OpenFlags::DIRECTORY) {
             permissions.push((FilesystemVerb::List, guest_path));
         }
-        let _authorization_permit = authorize_paths(accessor, &permissions).await?;
-        accessor.with(|mut access| {
-            observe_function_call_store::<Ctx, U>(
-                access.data_mut(),
-                "filesystem::types::descriptor",
-                "open-at",
-            )
-        });
-        let generation_handle = accessor.with(|mut access| {
-            durable_worker_ctx::<Ctx, U>(access.data_mut()).filesystem_generation_handle()
-        });
-        let descriptor = accessor
-            .with(|mut access| agent_descriptor_from_access::<Ctx, U>(&mut access, &fd))
-            .map_err(FilesystemError::trap)?;
-        let descriptor_path = descriptor.path().join(&path);
-        let target = agent_path_target(&descriptor, path)?;
-        let opened = route_open(
-            &generation_handle,
-            target,
-            path_flags,
-            open_flags,
-            flags,
-            filesystem_interrupt::<Ctx, U>(accessor),
-        )
+        let (opened, descriptor_path) = run_ordered_effect(accessor, &permissions, || {
+            accessor.with(|mut access| {
+                observe_function_call_store::<Ctx, U>(
+                    access.data_mut(),
+                    "filesystem::types::descriptor",
+                    "open-at",
+                )
+            });
+            let generation_handle = accessor.with(|mut access| {
+                durable_worker_ctx::<Ctx, U>(access.data_mut()).filesystem_generation_handle()
+            });
+            let descriptor = accessor
+                .with(|mut access| agent_descriptor_from_access::<Ctx, U>(&mut access, &fd))
+                .map_err(FilesystemError::trap)?;
+            let descriptor_path = descriptor.path().join(&path);
+            let target = agent_path_target(&descriptor, path)?;
+            let interrupt = filesystem_interrupt::<Ctx, U>(accessor);
+            Ok(async move {
+                let opened = route_open(
+                    &generation_handle,
+                    target,
+                    path_flags,
+                    open_flags,
+                    flags,
+                    interrupt,
+                )
+                .await?;
+                Ok((opened, descriptor_path))
+            })
+        })
         .await?;
         push_agent_descriptor_from_accessor(
             accessor,
@@ -903,26 +919,27 @@ impl<U: Send + 'static, Ctx: WorkerCtx> types::HostDescriptorWithStore<U> for Du
         path: String,
     ) -> FilesystemResult<String> {
         let guest_path = descriptor_guest_path_from_accessor::<Ctx, U>(store, &fd, &path)?;
-        let _authorization_permit =
-            authorize_paths(store, &[(FilesystemVerb::Stat, guest_path)]).await?;
-        store.with(|mut access| {
-            observe_function_call_store::<Ctx, U>(
-                access.data_mut(),
-                "filesystem::types::descriptor",
-                "readlink-at",
-            )
-        });
-        let generation_handle = store.with(|mut access| {
-            durable_worker_ctx::<Ctx, U>(access.data_mut()).filesystem_generation_handle()
-        });
-        let descriptor = store
-            .with(|mut access| agent_descriptor_from_access::<Ctx, U>(&mut access, &fd))
-            .map_err(FilesystemError::trap)?;
-        let target = agent_path_target(&descriptor, path)?;
-        observe_p3_filesystem(
-            filesystem_interrupt::<Ctx, U>(store),
-            route_symlink_target(&generation_handle, target),
-        )
+        run_ordered_effect(store, &[(FilesystemVerb::Stat, guest_path)], || {
+            store.with(|mut access| {
+                observe_function_call_store::<Ctx, U>(
+                    access.data_mut(),
+                    "filesystem::types::descriptor",
+                    "readlink-at",
+                )
+            });
+            let generation_handle = store.with(|mut access| {
+                durable_worker_ctx::<Ctx, U>(access.data_mut()).filesystem_generation_handle()
+            });
+            let descriptor = store
+                .with(|mut access| agent_descriptor_from_access::<Ctx, U>(&mut access, &fd))
+                .map_err(FilesystemError::trap)?;
+            let target = agent_path_target(&descriptor, path)?;
+            let interrupt = filesystem_interrupt::<Ctx, U>(store);
+            Ok(async move {
+                observe_p3_filesystem(interrupt, route_symlink_target(&generation_handle, target))
+                    .await
+            })
+        })
         .await
     }
 
@@ -932,26 +949,30 @@ impl<U: Send + 'static, Ctx: WorkerCtx> types::HostDescriptorWithStore<U> for Du
         path: String,
     ) -> FilesystemResult<()> {
         let guest_path = descriptor_guest_path_from_accessor::<Ctx, U>(store, &fd, &path)?;
-        let _authorization_permit =
-            authorize_paths(store, &[(FilesystemVerb::Delete, guest_path)]).await?;
-        store.with(|mut access| {
-            observe_function_call_store::<Ctx, U>(
-                access.data_mut(),
-                "filesystem::types::descriptor",
-                "remove-directory-at",
-            )
-        });
-        let generation_handle = store.with(|mut access| {
-            durable_worker_ctx::<Ctx, U>(access.data_mut()).filesystem_generation_handle()
-        });
-        let descriptor = store
-            .with(|mut access| agent_descriptor_from_access::<Ctx, U>(&mut access, &fd))
-            .map_err(FilesystemError::trap)?;
-        let target = agent_path_target(&descriptor, path)?;
-        observe_p3_filesystem(
-            filesystem_interrupt::<Ctx, U>(store),
-            route_remove_directory(&generation_handle, target),
-        )
+        run_ordered_effect(store, &[(FilesystemVerb::Delete, guest_path)], || {
+            store.with(|mut access| {
+                observe_function_call_store::<Ctx, U>(
+                    access.data_mut(),
+                    "filesystem::types::descriptor",
+                    "remove-directory-at",
+                )
+            });
+            let generation_handle = store.with(|mut access| {
+                durable_worker_ctx::<Ctx, U>(access.data_mut()).filesystem_generation_handle()
+            });
+            let descriptor = store
+                .with(|mut access| agent_descriptor_from_access::<Ctx, U>(&mut access, &fd))
+                .map_err(FilesystemError::trap)?;
+            let target = agent_path_target(&descriptor, path)?;
+            let interrupt = filesystem_interrupt::<Ctx, U>(store);
+            Ok(async move {
+                observe_p3_filesystem(
+                    interrupt,
+                    route_remove_directory(&generation_handle, target),
+                )
+                .await
+            })
+        })
         .await
     }
 
@@ -965,35 +986,40 @@ impl<U: Send + 'static, Ctx: WorkerCtx> types::HostDescriptorWithStore<U> for Du
         let source_path = descriptor_guest_path_from_accessor::<Ctx, U>(accessor, &fd, &old_path)?;
         let destination_path =
             descriptor_guest_path_from_accessor::<Ctx, U>(accessor, &new_fd, &new_path)?;
-        let _authorization_permit = authorize_paths(
+        run_ordered_effect(
             accessor,
             &[
                 (FilesystemVerb::Delete, source_path),
                 (FilesystemVerb::Write, destination_path),
             ],
-        )
-        .await?;
-        let generation_handle = accessor.with(|mut access| {
-            durable_worker_ctx::<Ctx, U>(access.data_mut()).filesystem_generation_handle()
-        });
-        let source_descriptor = accessor
-            .with(|mut access| agent_descriptor_from_access::<Ctx, U>(&mut access, &fd))
-            .map_err(FilesystemError::trap)?;
-        let destination_descriptor = accessor
-            .with(|mut access| agent_descriptor_from_access::<Ctx, U>(&mut access, &new_fd))
-            .map_err(FilesystemError::trap)?;
-        accessor.with(|mut access| {
-            observe_function_call_store::<Ctx, U>(
-                access.data_mut(),
-                "filesystem::types::descriptor",
-                "rename-at",
-            )
-        });
-        let source = agent_path_target(&source_descriptor, old_path)?;
-        let destination = agent_path_target(&destination_descriptor, new_path)?;
-        observe_p3_filesystem(
-            filesystem_interrupt::<Ctx, U>(accessor),
-            route_rename(&generation_handle, source, destination),
+            || {
+                let generation_handle = accessor.with(|mut access| {
+                    durable_worker_ctx::<Ctx, U>(access.data_mut()).filesystem_generation_handle()
+                });
+                let source_descriptor = accessor
+                    .with(|mut access| agent_descriptor_from_access::<Ctx, U>(&mut access, &fd))
+                    .map_err(FilesystemError::trap)?;
+                let destination_descriptor = accessor
+                    .with(|mut access| agent_descriptor_from_access::<Ctx, U>(&mut access, &new_fd))
+                    .map_err(FilesystemError::trap)?;
+                accessor.with(|mut access| {
+                    observe_function_call_store::<Ctx, U>(
+                        access.data_mut(),
+                        "filesystem::types::descriptor",
+                        "rename-at",
+                    )
+                });
+                let source = agent_path_target(&source_descriptor, old_path)?;
+                let destination = agent_path_target(&destination_descriptor, new_path)?;
+                let interrupt = filesystem_interrupt::<Ctx, U>(accessor);
+                Ok(async move {
+                    observe_p3_filesystem(
+                        interrupt,
+                        route_rename(&generation_handle, source, destination),
+                    )
+                    .await
+                })
+            },
         )
         .await
     }
@@ -1006,25 +1032,33 @@ impl<U: Send + 'static, Ctx: WorkerCtx> types::HostDescriptorWithStore<U> for Du
     ) -> FilesystemResult<()> {
         let destination_path =
             descriptor_guest_path_from_accessor::<Ctx, U>(accessor, &fd, &new_path)?;
-        let _authorization_permit =
-            authorize_paths(accessor, &[(FilesystemVerb::Write, destination_path)]).await?;
-        let generation_handle = accessor.with(|mut access| {
-            durable_worker_ctx::<Ctx, U>(access.data_mut()).filesystem_generation_handle()
-        });
-        let descriptor = accessor
-            .with(|mut access| agent_descriptor_from_access::<Ctx, U>(&mut access, &fd))
-            .map_err(FilesystemError::trap)?;
-        accessor.with(|mut access| {
-            observe_function_call_store::<Ctx, U>(
-                access.data_mut(),
-                "filesystem::types::descriptor",
-                "symlink-at",
-            )
-        });
-        let destination = agent_path_target(&descriptor, new_path)?;
-        observe_p3_filesystem(
-            filesystem_interrupt::<Ctx, U>(accessor),
-            route_create_symlink(&generation_handle, destination, old_path),
+        run_ordered_effect(
+            accessor,
+            &[(FilesystemVerb::Write, destination_path)],
+            || {
+                let generation_handle = accessor.with(|mut access| {
+                    durable_worker_ctx::<Ctx, U>(access.data_mut()).filesystem_generation_handle()
+                });
+                let descriptor = accessor
+                    .with(|mut access| agent_descriptor_from_access::<Ctx, U>(&mut access, &fd))
+                    .map_err(FilesystemError::trap)?;
+                accessor.with(|mut access| {
+                    observe_function_call_store::<Ctx, U>(
+                        access.data_mut(),
+                        "filesystem::types::descriptor",
+                        "symlink-at",
+                    )
+                });
+                let destination = agent_path_target(&descriptor, new_path)?;
+                let interrupt = filesystem_interrupt::<Ctx, U>(accessor);
+                Ok(async move {
+                    observe_p3_filesystem(
+                        interrupt,
+                        route_create_symlink(&generation_handle, destination, old_path),
+                    )
+                    .await
+                })
+            },
         )
         .await
     }
@@ -1035,26 +1069,30 @@ impl<U: Send + 'static, Ctx: WorkerCtx> types::HostDescriptorWithStore<U> for Du
         path: String,
     ) -> FilesystemResult<()> {
         let guest_path = descriptor_guest_path_from_accessor::<Ctx, U>(accessor, &fd, &path)?;
-        let _authorization_permit =
-            authorize_paths(accessor, &[(FilesystemVerb::Delete, guest_path)]).await?;
-        let generation_handle = accessor.with(|mut access| {
-            durable_worker_ctx::<Ctx, U>(access.data_mut()).filesystem_generation_handle()
-        });
-        let descriptor = accessor
-            .with(|mut access| agent_descriptor_from_access::<Ctx, U>(&mut access, &fd))
-            .map_err(FilesystemError::trap)?;
-        accessor.with(|mut access| {
-            observe_function_call_store::<Ctx, U>(
-                access.data_mut(),
-                "filesystem::types::descriptor",
-                "unlink-file-at",
-            )
-        });
-        let target = agent_path_target(&descriptor, path)?;
-        observe_p3_filesystem(
-            filesystem_interrupt::<Ctx, U>(accessor),
-            route_unlink(&generation_handle, target, ObjectKind::File),
-        )
+        run_ordered_effect(accessor, &[(FilesystemVerb::Delete, guest_path)], || {
+            let generation_handle = accessor.with(|mut access| {
+                durable_worker_ctx::<Ctx, U>(access.data_mut()).filesystem_generation_handle()
+            });
+            let descriptor = accessor
+                .with(|mut access| agent_descriptor_from_access::<Ctx, U>(&mut access, &fd))
+                .map_err(FilesystemError::trap)?;
+            accessor.with(|mut access| {
+                observe_function_call_store::<Ctx, U>(
+                    access.data_mut(),
+                    "filesystem::types::descriptor",
+                    "unlink-file-at",
+                )
+            });
+            let target = agent_path_target(&descriptor, path)?;
+            let interrupt = filesystem_interrupt::<Ctx, U>(accessor);
+            Ok(async move {
+                observe_p3_filesystem(
+                    interrupt,
+                    route_unlink(&generation_handle, target, ObjectKind::File),
+                )
+                .await
+            })
+        })
         .await
     }
 

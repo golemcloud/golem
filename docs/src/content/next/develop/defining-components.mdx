@@ -281,7 +281,7 @@ The component's `main.go` blank-imports each agent's `impl` package (`_ "myapp/a
 An agent component must define at least one agent, but can also define multiple ones.
 
 ### Agent constructors
-Every agent must define a **constructor** with an arbitrary number of parameters. These parameters form the **agent identifier**. Every possible parameter value combination identifies a particular agent instance.
+Every agent must define a **constructor** with an arbitrary number of parameters. Together with the agent type, these parameters form the **agent key**. Every possible parameter value combination is the key of at most one agent, the **keyed agent**, which is created on the first call by that key. Each agent also has an **agent ID**, a UUID that Golem issues when it creates the agent.
 
 For example, an agent working on a particular user's particular request could be defined as:
 
@@ -357,7 +357,7 @@ var Agent = golem.DefineAgent[ID](golem.Spec{Name: "RequestHandler"})
     </Tabs.Tab>
 </Tabs>
 
-The Effect agent shown here is identified by `RequestHandler("user-123", "request-456")`; agent identifiers preserve the declared agent name.
+The Effect agent shown here has the key `RequestHandler("user-123", "request-456")`; agent keys preserve the declared agent name.
 
 ### Agent methods
 
@@ -689,6 +689,33 @@ By default every agent is **durable**. To define an **ephemeral agent**, overrid
 
 An ephemeral agent takes no [snapshots](/next/develop/snapshotting). Do not set a snapshotting option on an ephemeral agent: the SDK refuses the definition with an error that names the agent, and `golem build` refuses the component.
 
+### Serial and overlapping invocations
+By default every agent is **serial**: it runs one invocation at a time, and the next invocation starts only after the previous one and its background work have ended. In Rust, an agent definition with `serial = false` lets invocations overlap:
+
+```rust
+#[agent_definition(serial = false)]
+trait SharedCounter {
+    fn new(name: String) -> Self;
+    async fn add_after(&self, millis: u64, amount: u64) -> u64;
+    fn value(&self) -> u64;
+}
+
+struct SharedCounterImpl {
+    value: std::cell::Cell<u64>,
+}
+```
+
+The invocations of such an agent share one agent value in one instance. Its methods take `&self`, and state that they change lives in `Cell`, `RefCell` or an async mutex; a `&mut self` method is a compile error. The other SDKs define serial agents only.
+
+Invocations still do not run in parallel: one invocation runs until it waits (for a timer, a promise, an HTTP response, another agent, or a stream), and another invocation can start or continue only then. A new invocation starts where the running guest code blocks, so a loop that only yields or computes delays it. Golem records the order of these switches, so recovery replays the same order. Some behavior stays shared by the whole agent:
+
+- A trap in one invocation stops every running invocation, and the retry policy applies to the agent.
+- The file effects of overlapping invocations replay in the order they ran. Use the file locks of [embedded databases](/next/develop/embedded-databases) to keep a file consistent across invocations.
+- A scope card lent to one invocation stays its own: the other invocations cannot use it, even through a handle in the shared agent value.
+- A [read-only method](/next/develop/read-only-methods) result is cached only when no other invocation could change state while it ran.
+- A call that arrives while the constructor runs starts after the constructor returns.
+- Background work that waits only on state inside the agent, such as a channel or an async mutex that another invocation completes, is not part of a [snapshot](/next/develop/snapshotting). A snapshot can be taken while such work waits, and an agent restored from that snapshot does not run it. Keep state that must survive a snapshot in the agent value that the snapshot saves.
+
 ## Agent configuration
 
 It is often required to pass _configuration values_ to agents when they are started.
@@ -761,17 +788,19 @@ region := os.Getenv("REGION")
 
 Environment variables can be specified when an agent is **explicitly created**, but there are some environment variables that are always set by Golem:
 
-- `GOLEM_AGENT_ID` - the ID of the agent
-- `GOLEM_AGENT_TYPE` - the agent type (first part of the agent ID)
-- `GOLEM_COMPONENT_ID` - the ID of the agent's component
+- `GOLEM_AGENT_ID` - the agent ID, a UUID
+- `GOLEM_AGENT_TYPE` - the name of the agent type
+- `GOLEM_AGENT_KEY` - the key of a keyed agent, such as `CounterAgent("my-counter")`; an agent without a key does not have this variable
 - `GOLEM_COMPONENT_REVISION` - the revision of the component used for this agent
 
-In addition to these, when using [Agent to Agent communication](/next/develop/rpc), agents created by remote calls **inherit the environment variables of the caller**.
+An agent type with an explicit `initialCard` sees these variables only when its card allows the agent to read them, for example with `env(?agent) @ ?agent : read : GOLEM_AGENT_ID` and `env(?agent) @ ?agent : read : GOLEM_AGENT_TYPE`; see [Default and explicit permissions](/next/concepts/permissions#default-and-explicit-permissions).
 
-This feature makes environment variables a good fit for passing configuration such as hostnames, ports, or access tokens to trees of agents.
+Agents created by [Agent to Agent communication](/next/develop/rpc) do **not** inherit the environment variables of the caller. To pass values such as hostnames, ports, or access tokens to a new agent, set them with the `env` option of the client's `create`.
 
 #### Default environment variables
 It is possible to define default environment values and config key-value pairs for a component using the **app manifest**. These values are automatically set for each agent created from the component, but can be overridden when creating the agent.
+
+With an explicit `initialCard`, an agent sees an environment variable only if its card allows the agent to read it; see [Default and explicit permissions](/next/concepts/permissions#default-and-explicit-permissions).
 
 To set component level environment variables, use the `env` section of the `golem.yaml`:
 
@@ -838,3 +867,13 @@ environments:
     server: cloud
     componentPresets: cloud
 ```
+
+#### How the presets differ
+
+The example above uses its own preset names. The built-in Rust, MoonBit, and Go templates name their presets `debug` and `release`: they build with the `debug` preset in the `local` environment and with the `release` preset in the `cloud` environment. Both presets build the same source, but in Rust and MoonBit the program can behave differently between them:
+
+- **Rust:** `debug` uses Cargo's `dev` profile, which checks integer overflow and runs `debug_assert!`. `release` uses Cargo's `release` profile, which does neither. For example, `u8::MAX + 1` on a runtime value panics in `debug` and gives `0` in `release`.
+- **MoonBit:** a file that a package's `targets` option gives a `debug` or `release` condition is compiled only into the matching build, so the two presets can compile different files.
+- **Go:** `release` only removes the `name` custom section (function names), so the behavior is the same in both presets.
+
+Test with the preset that the target environment selects, for example `golem build --yes -P release`. See [How the presets differ](/next/how-to-guides/common/golem-profiles-and-environments#how-the-presets-differ) for details.

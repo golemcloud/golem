@@ -16,7 +16,7 @@ use crate::StartedComponents;
 use anyhow::Context;
 use golem_common::base_model::api;
 use golem_common::model::domain_registration::Domain;
-use golem_common::poem::{CliClientInfoMiddleware, OpenTelemetryMetrics, PrometheusExporter};
+use golem_common::poem::{CliClientInfoMiddleware, HttpMetrics, PrometheusExporter};
 use golem_registry_service::startup::{StartupPhase, StartupProgress};
 use golem_service_base::http_server::{self, HttpServerConfig};
 use golem_worker_service::ingress::TrustedIngress;
@@ -45,6 +45,7 @@ pub struct StartingRouter {
     management_host: Option<String>,
     ready: Arc<OnceLock<ReadyRouter>>,
 }
+
 struct ReadyRouter {
     app: BoxEndpoint<'static, Response>,
     // Keeps the worker executor alive for as long as the router is serving requests. Dropping its
@@ -161,94 +162,7 @@ impl StartingRouter {
 
         let management = Route::new()
             // Worker endpoints
-            .at("/v1/agents/create-agent", worker_service_api.clone())
-            .at("/v1/agents/invoke-agent", worker_service_api.clone())
-            .at("/v1/agents/invoke-tool", worker_service_api.clone())
-            .at("/v1/agents/describe-tool", worker_service_api.clone())
-            .at(
-                "/v1/agents/invoke-agent-session",
-                worker_service_api.clone(),
-            )
-            .at(
-                "/v1/components/:component_id/workers",
-                worker_service_api.clone(),
-            )
-            .at(
-                "/v1/components/:component_id/workers/find",
-                worker_service_api.clone(),
-            )
-            .at(
-                "/v1/components/:component_id/workers/:agent_name",
-                worker_service_api.clone(),
-            )
-            .at(
-                "/v1/components/:component_id/workers/:agent_name/activate-plugin",
-                worker_service_api.clone(),
-            )
-            .at(
-                "/v1/components/:component_id/workers/:agent_name/complete",
-                worker_service_api.clone(),
-            )
-            .at(
-                "/v1/components/:component_id/workers/:agent_name/connect",
-                worker_service_api.clone(),
-            )
-            .at(
-                "/v1/components/:component_id/workers/:agent_name/deactivate-plugin",
-                worker_service_api.clone(),
-            )
-            .at(
-                "/v1/components/:component_id/workers/:agent_name/file-contents/:file_name",
-                worker_service_api.clone(),
-            )
-            .at(
-                "/v1/components/:component_id/workers/:agent_name/files/:file_name",
-                worker_service_api.clone(),
-            )
-            .at(
-                "/v1/components/:component_id/workers/:agent_name/fork",
-                worker_service_api.clone(),
-            )
-            .at(
-                "/v1/components/:component_id/workers/:agent_name/interrupt",
-                worker_service_api.clone(),
-            )
-            .at(
-                "/v1/components/:component_id/workers/:agent_name/invocations/:idempotency_key",
-                worker_service_api.clone(),
-            )
-            .at(
-                "/v1/components/:component_id/workers/:agent_name/invoke",
-                worker_service_api.clone(),
-            )
-            .at(
-                "/v1/components/:component_id/workers/:agent_name/invoke-and-await",
-                worker_service_api.clone(),
-            )
-            .at(
-                "/v1/components/:component_id/workers/:agent_name/oplog",
-                worker_service_api.clone(),
-            )
-            .at(
-                "/v1/components/:component_id/workers/:agent_name/oplog/search",
-                worker_service_api.clone(),
-            )
-            .at(
-                "/v1/components/:component_id/workers/:agent_name/resume",
-                worker_service_api.clone(),
-            )
-            .at(
-                "/v1/components/:component_id/workers/:agent_name/revert",
-                worker_service_api.clone(),
-            )
-            .at(
-                "/v1/components/:component_id/workers/:agent_name/update",
-                worker_service_api.clone(),
-            )
-            .at(
-                "/v1/components/:component_id/workers/:agent_name/wallet",
-                worker_service_api.clone(),
-            )
+            .nest_no_strip("/v1/runtime", worker_service_api.clone())
             // Metrics
             .at("/metrics", metrics)
             // Everything else is routed to registry service
@@ -312,7 +226,7 @@ fn with_management_middleware(
                 .allow_credentials(true),
         )
         .with(CliClientInfoMiddleware::new())
-        .with(OpenTelemetryMetrics::new())
+        .with(HttpMetrics)
         .with(Tracing)
         .boxed()
 }

@@ -15,11 +15,13 @@
 package golem
 
 import (
-	"github.com/golemcloud/golem/sdks/go/golem/internal/engine"
+	"fmt"
 	"reflect"
 
+	"github.com/golemcloud/golem/sdks/go/core/values"
+	"github.com/golemcloud/golem/sdks/go/golem/internal/engine"
+
 	common "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_agent_common"
-	types "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_core_types"
 	witTypes "go.bytecodealliance.org/pkg/wit/types"
 )
 
@@ -28,14 +30,6 @@ import (
 func namedFields(g *engine.GraphBuilder, fs []engine.Field) []common.NamedField {
 	out := make([]common.NamedField, 0, len(fs))
 	for _, f := range fs {
-		if f.AutoInjected {
-			out = append(out, common.NamedField{
-				Name:   f.Name,
-				Source: common.MakeFieldSourceAutoInjected(common.AutoInjectedKindPrincipal),
-				Schema: g.Node(principalSlotCodec),
-			})
-			continue
-		}
 		out = append(out, common.NamedField{
 			Name:   f.Name,
 			Source: common.MakeFieldSourceUserSupplied(),
@@ -43,18 +37,6 @@ func namedFields(g *engine.GraphBuilder, fs []engine.Field) []common.NamedField 
 		})
 	}
 	return out
-}
-
-// principalSlotCodec types a principal field in the schema. The field carries
-// no value, so like the Rust SDK it is an empty record; its own key type keeps
-// it apart from a misplaced Principal's codec.
-type principalSlot struct{}
-
-var principalSlotCodec = &engine.Codec{
-	Typ: reflect.TypeFor[principalSlot](),
-	Body: func(*engine.GraphBuilder) types.SchemaTypeBody {
-		return types.MakeSchemaTypeBodyRecordType([]types.NamedFieldType{})
-	},
 }
 
 // buildAgentType derives the full agent-type metadata reported by
@@ -76,8 +58,7 @@ func (d *definitions) buildAgentType(e *agentEntry) (common.AgentType, map[refle
 		readOnly := witTypes.None[common.ReadOnlyConfig]()
 		if m.readOnly != nil {
 			readOnly = witTypes.Some(common.ReadOnlyConfig{
-				CachePolicy:   m.readOnly.policy.toWit(),
-				UsesPrincipal: len(principalFields(m.inFields)) > 0,
+				CachePolicy: m.readOnly.policy.toWit(),
 			})
 		}
 		methods = append(methods, common.AgentMethod{
@@ -108,9 +89,11 @@ func (d *definitions) buildAgentType(e *agentEntry) (common.AgentType, map[refle
 		},
 		Methods:      methods,
 		Mode:         e.mode,
+		Serial:       true,
 		HttpMount:    witTypes.None[common.HttpMountDetails](),
 		Snapshotting: e.snapshot.toWit(),
 		Config:       configDecls,
+		A2a:          e.a2aDetails(),
 	}
 	return at, g.Invalids
 }
@@ -121,4 +104,43 @@ func (e *agentEntry) kind() common.AgentTypeKind {
 		return common.AgentTypeKindHttpRouter
 	}
 	return common.AgentTypeKindRegular
+}
+
+// a2aDetails is the published A2A handler declaration of an entry.
+func (e *agentEntry) a2aDetails() witTypes.Option[common.A2aDetails] {
+	if e.a2a == nil {
+		return witTypes.None[common.A2aDetails]()
+	}
+	skills := make([]common.A2aSkill, 0, len(e.a2a.Skills))
+	for _, s := range e.a2a.Skills {
+		skills = append(skills, common.A2aSkill{
+			Id:          s.ID,
+			Name:        s.Name,
+			Description: someIfSet(s.Description),
+			Tags:        append([]string{}, s.Tags...),
+			Examples:    append([]string{}, s.Examples...),
+		})
+	}
+	return witTypes.Some(common.A2aDetails{
+		Handler:  e.a2a.Handler,
+		Accepts:  append([]string{}, e.a2a.Accepts...),
+		Produces: append([]string{}, e.a2a.Produces...),
+		Skills:   skills,
+	})
+}
+
+// a2aProblem explains what the SDK sees wrong with an entry's A2A handler, or
+// returns "". The host checks the rest of the handler's shape at deploy time.
+func (e *agentEntry) a2aProblem() string {
+	if e.a2a == nil {
+		return ""
+	}
+	m, ok := e.methods[e.a2a.Handler]
+	if !ok {
+		return fmt.Sprintf("declares A2A handler %q, but it has no method with that name", e.a2a.Handler)
+	}
+	if len(m.inFields) != 1 || m.inFields[0].Typ != reflect.TypeFor[values.Multimodal]() {
+		return fmt.Sprintf("A2A handler %q must take exactly one golem.Multimodal parameter", e.a2a.Handler)
+	}
+	return ""
 }

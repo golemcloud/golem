@@ -13,13 +13,18 @@ pub(in crate::durable_host::replay_state) fn scope_entry_owner(
         OplogEntry::ToolAttachmentRead { observation, .. } => match observation.observation {
             golem_common::model::durable_stream::StreamConsumerObservation::Guest {
                 parent_start_index,
+                ..
             } => parent_start_index,
             golem_common::model::durable_stream::StreamConsumerObservation::Host => None,
         },
         OplogEntry::End { start_index, .. }
         | OplogEntry::Cancelled { start_index, .. }
         | OplogEntry::CompletionDiscarded { start_index, .. }
-        | OplogEntry::CompletionDelivered { start_index, .. } => Some(*start_index),
+        | OplogEntry::CompletionDelivered { start_index, .. }
+        | OplogEntry::FilesystemOrderingPoint {
+            anchor: start_index,
+            ..
+        } => Some(*start_index),
         OplogEntry::HostStreamFrame {
             parent_start_index, ..
         }
@@ -38,10 +43,12 @@ pub(in crate::durable_host::replay_state) fn scope_entry_owner(
         | OplogEntry::RolledBackRemoteTransaction { begin_index, .. } => Some(*begin_index),
         OplogEntry::Create { .. }
         | OplogEntry::AgentInvocationStarted { .. }
+        | OplogEntry::AgentInvocationReturned { .. }
         | OplogEntry::AgentInvocationFinished { .. }
+        | OplogEntry::AgentInvocationSettled { .. }
+        | OplogEntry::AgentInvocationFailed { .. }
         | OplogEntry::Suspend { .. }
         | OplogEntry::RecoverySucceeded { .. }
-        | OplogEntry::Jump { .. }
         | OplogEntry::Interrupted { .. }
         | OplogEntry::Exited { .. }
         | OplogEntry::PendingAgentInvocation { .. }
@@ -49,6 +56,7 @@ pub(in crate::durable_host::replay_state) fn scope_entry_owner(
         | OplogEntry::SuccessfulUpdate { .. }
         | OplogEntry::FailedUpdate { .. }
         | OplogEntry::GrowMemory { .. }
+        | OplogEntry::MemorySizeReconciled { .. }
         | OplogEntry::CreateResource { .. }
         | OplogEntry::DropResource { .. }
         | OplogEntry::Log {
@@ -64,6 +72,7 @@ pub(in crate::durable_host::replay_state) fn scope_entry_owner(
         | OplogEntry::Snapshot { .. }
         | OplogEntry::SnapshotConfirmed { .. }
         | OplogEntry::SpanClosed { .. }
+        | OplogEntry::SecretStandInCreated { .. }
         | OplogEntry::OplogProcessorCheckpoint { .. }
         | OplogEntry::SetRetryPolicy { .. }
         | OplogEntry::RemoveRetryPolicy { .. }
@@ -80,8 +89,7 @@ pub(in crate::durable_host::replay_state) fn scope_entry_owner(
         | OplogEntry::ToolAttachmentControl { .. }
         | OplogEntry::StreamRegistered { .. }
         | OplogEntry::StreamItems { .. }
-        | OplogEntry::StreamEnd { .. }
-        | OplogEntry::StreamCancel { .. }
+        | OplogEntry::StreamTerminal { .. }
         | OplogEntry::StreamSession { .. } => None,
     }
 }
@@ -108,12 +116,15 @@ pub(in crate::durable_host::replay_state) fn terminal_start_index(
         | OplogEntry::Start { .. }
         | OplogEntry::CompletionDiscarded { .. }
         | OplogEntry::CompletionDelivered { .. }
+        | OplogEntry::FilesystemOrderingPoint { .. }
         | OplogEntry::AgentInvocationStarted { .. }
+        | OplogEntry::AgentInvocationReturned { .. }
         | OplogEntry::AgentInvocationFinished { .. }
+        | OplogEntry::AgentInvocationSettled { .. }
+        | OplogEntry::AgentInvocationFailed { .. }
         | OplogEntry::Suspend { .. }
         | OplogEntry::Error { .. }
         | OplogEntry::RecoverySucceeded { .. }
-        | OplogEntry::Jump { .. }
         | OplogEntry::Interrupted { .. }
         | OplogEntry::Exited { .. }
         | OplogEntry::PendingAgentInvocation { .. }
@@ -121,6 +132,7 @@ pub(in crate::durable_host::replay_state) fn terminal_start_index(
         | OplogEntry::SuccessfulUpdate { .. }
         | OplogEntry::FailedUpdate { .. }
         | OplogEntry::GrowMemory { .. }
+        | OplogEntry::MemorySizeReconciled { .. }
         | OplogEntry::CreateResource { .. }
         | OplogEntry::DropResource { .. }
         | OplogEntry::Log { .. }
@@ -138,6 +150,7 @@ pub(in crate::durable_host::replay_state) fn terminal_start_index(
         | OplogEntry::Snapshot { .. }
         | OplogEntry::SnapshotConfirmed { .. }
         | OplogEntry::SpanClosed { .. }
+        | OplogEntry::SecretStandInCreated { .. }
         | OplogEntry::OplogProcessorCheckpoint { .. }
         | OplogEntry::SetRetryPolicy { .. }
         | OplogEntry::RemoveRetryPolicy { .. }
@@ -156,8 +169,7 @@ pub(in crate::durable_host::replay_state) fn terminal_start_index(
         | OplogEntry::ToolAttachmentRead { .. }
         | OplogEntry::StreamRegistered { .. }
         | OplogEntry::StreamItems { .. }
-        | OplogEntry::StreamEnd { .. }
-        | OplogEntry::StreamCancel { .. }
+        | OplogEntry::StreamTerminal { .. }
         | OplogEntry::StreamSession { .. } => None,
     }
 }
@@ -171,7 +183,9 @@ pub(super) fn start_invocation_id(entry: &OplogEntry) -> Option<DurableInvocatio
 }
 
 /// Whether `entry` is the `Start` of an entity invocation, accepted or rejected.
-pub(super) fn is_entity_invocation_start(entry: &OplogEntry) -> bool {
+pub(in crate::durable_host::replay_state) fn is_entity_invocation_start(
+    entry: &OplogEntry,
+) -> bool {
     matches!(
         entry,
         OplogEntry::Start {
@@ -184,7 +198,9 @@ pub(super) fn is_entity_invocation_start(entry: &OplogEntry) -> bool {
 
 /// Whether `entry` is the `Start` of a custom durable invocation: a numbered call `Start` of a
 /// guest-named function. Scopes share the naming but record no request.
-pub(super) fn is_custom_invocation_start(entry: &OplogEntry) -> bool {
+pub(in crate::durable_host::replay_state) fn is_custom_invocation_start(
+    entry: &OplogEntry,
+) -> bool {
     matches!(
         entry,
         OplogEntry::Start {
@@ -274,33 +290,6 @@ pub(in crate::durable_host::replay_state) fn missing_start_waits_for(
 }
 
 impl CursorTx<'_> {
-    /// An entity Store can append its first positional record before the asynchronously enqueued
-    /// invocation `Start` is assigned its oplog index. The record carries that reserved future
-    /// index as its owner, so leave it for the body while the identity claim scans ahead to the
-    /// `Start`. This is accepted only when the referenced index is replay-visible and names an
-    /// entity invocation claim; arbitrary forward attribution must not turn corrupt history into
-    /// a wait.
-    pub(super) async fn future_entity_start_can_be_claimed(
-        &self,
-        head_idx: OplogIndex,
-        owner: OplogIndex,
-    ) -> Result<bool, UnreadableOplog> {
-        if owner <= head_idx
-            || owner > self.cursor.replay_target()
-            || self.st.skipped_regions.is_in_deleted_region(owner)
-        {
-            return Ok(false);
-        }
-        Ok(matches!(
-            self.cursor.oplog.read(owner).await?,
-            OplogEntry::Start {
-                function_name: HostFunctionName::GolemEntityInvoke
-                    | HostFunctionName::GolemToolInvocationRejected,
-                ..
-            }
-        ))
-    }
-
     /// The owner named by the entry buffered at the cursor head, when the buffer holds the next
     /// entry after the cursor and the head path stops at it (the claim's head fast path leaves it
     /// there).
@@ -341,7 +330,7 @@ impl CursorTx<'_> {
         head: Option<HeadOwner>,
         claim_parent: Option<OplogIndex>,
     ) -> Option<tokio::sync::watch::Receiver<HashSet<OplogIndex>>> {
-        if self.cursor.is_live() {
+        if self.cursor.at_replay_tail() {
             return None;
         }
         let head_parent = match head? {
@@ -394,7 +383,7 @@ impl CursorTx<'_> {
         loop {
             self.try_get_oplog_entry_leaving_unclaimed_starts(|_| false)
                 .await?;
-            if self.cursor.is_live() {
+            if self.cursor.at_replay_tail() {
                 return Ok(MissingStart::ReplayEnded);
             }
             if self.blocked_on_completion_delivery {
@@ -402,6 +391,7 @@ impl CursorTx<'_> {
             }
             match self.sibling_record_at_head().await? {
                 SiblingRecord::Retain(index, entry) => {
+                    self.validate_start_owner(index, &entry).await?;
                     self.retain_start(index, entry.clone());
                     self.commit_retained_entry(index, &entry).await?;
                 }
@@ -416,10 +406,33 @@ impl CursorTx<'_> {
             claim.expected_parent_start_index(),
         ) {
             Some(bodies) => Ok(MissingStart::Blocked(BlockedOn::ActiveBody(bodies))),
-            None => Err(WorkerExecutorError::unexpected_oplog_entry(
-                claim.expected_description(),
-                "no matching Start between the replay cursor and the replay target".to_string(),
-            )),
+            // The export of an open invocation returned and its terminal is at the head: a call
+            // of the invocation's background work can have its `Start` after that terminal, so
+            // the claim is decided once the primary Store read the terminal. Before the export
+            // returned, every replayed call is one the live run made before the export returned,
+            // and its `Start` precedes the terminal.
+            None if self.st.returned_open_invocation_terminal_at_head() => {
+                Ok(MissingStart::Blocked(BlockedOn::CursorProgress))
+            }
+            // Another invocation that overlaps the claiming one can still consume the head.
+            None if self.head_waits_for_another_invocation(
+                claim
+                    .expected_invocation_id()
+                    .and_then(|id| self.st.owners.invocation_of_anchor(id.anchor)),
+            ) =>
+            {
+                Ok(MissingStart::Blocked(BlockedOn::CursorProgress))
+            }
+            None => {
+                // The first unconsumed entry that the claiming owner would consume next.
+                let (index, entry) = match self.st.replay_buffer.front() {
+                    Some((index, entry)) => (*index, Some(entry)),
+                    None => (self.cursor.last_replayed_index().next(), None),
+                };
+                Err(WorkerExecutorError::replay_divergence(
+                    claim.divergence_at(index, entry),
+                ))
+            }
         }
     }
 
@@ -530,23 +543,39 @@ impl CursorTx<'_> {
         false
     }
 
-    /// Whether a `Start` nobody has claimed yet carries `invocation_id`: a retained one, or one
-    /// between the cursor and the replay target.
+    /// A `Start` nobody has claimed yet that carries `invocation_id`, with its index: a retained
+    /// one, or one between the cursor and the replay target.
     pub(in crate::durable_host::replay_state) fn unclaimed_start_with_invocation_id(
         &self,
         invocation_id: DurableInvocationId,
-    ) -> bool {
+    ) -> Option<(OplogIndex, RecordedStart)> {
         self.retained_start_with_invocation_id(invocation_id)
-            || self
-                .unclaimed_start_ahead(invocation_id, |_| true)
-                .is_some()
+            .or_else(|| {
+                let index = self.unclaimed_start_ahead(invocation_id, |_| true)?;
+                let recorded = self
+                    .cursor
+                    .start_invocation_ids
+                    .lock()
+                    .unwrap()
+                    .get(&invocation_id)?
+                    .get(&index)?
+                    .clone();
+                Some((index, recorded))
+            })
     }
 
-    fn retained_start_with_invocation_id(&self, invocation_id: DurableInvocationId) -> bool {
+    fn retained_start_with_invocation_id(
+        &self,
+        invocation_id: DurableInvocationId,
+    ) -> Option<(OplogIndex, RecordedStart)> {
         self.st
             .starts
-            .retained_values()
-            .any(|retained| start_invocation_id(&retained.entry) == Some(invocation_id))
+            .retained_iter()
+            .find_map(|(index, retained)| {
+                (start_invocation_id(&retained.entry) == Some(invocation_id))
+                    .then(|| RecordedStart::of(&retained.entry).map(|recorded| (*index, recorded)))
+                    .flatten()
+            })
     }
 
     /// Whether `entry` is an `End`/`Cancelled` whose `start_index` currently has a registered
@@ -704,7 +733,9 @@ impl CursorTx<'_> {
         // Retained calls precede the cursor and all remaining delivery boundaries. A sibling
         // may have drained a conflicting Start while this claim waited for an earlier delivery.
         if let Some(invocation_id) = claim.expected_invocation_id()
-            && self.retained_start_with_invocation_id(invocation_id)
+            && self
+                .retained_start_with_invocation_id(invocation_id)
+                .is_some()
             && self
                 .unclaimed_start_ahead(invocation_id, |recorded| claim.matches_recorded(recorded))
                 .is_none()
@@ -913,12 +944,12 @@ impl CursorTx<'_> {
             }
             let end = region.end.min(replay_target);
             let mut next = region.start;
-            while next <= end {
-                let available = u64::from(end) - u64::from(next) + 1;
+            let retention = self.cursor.oplog.retention();
+            while let Some(chunk) = retention.chunk(next, end, CHUNK_SIZE) {
                 let entries = self
                     .cursor
                     .oplog
-                    .read_exact(next, CHUNK_SIZE.min(available))
+                    .read_exact(chunk.start, chunk.count)
                     .await?;
                 let last_read = *entries.last_key_value().unwrap().0;
                 for (index, entry) in entries {
@@ -957,13 +988,19 @@ impl CursorTx<'_> {
         }
         if claim.is_custom_invocation()
             || (claim.makes_host_internal_calls()
-                && cancelled_before_delivery(self.cursor, &self.st, handle.start_idx()).await?)
+                && host_internal_calls_are_replay_inert(
+                    self.cursor,
+                    &self.st,
+                    handle.start_idx(),
+                    claim.abandons_incomplete_host_internal_calls(),
+                )
+                .await?)
         {
             self.register_replay_inert_subtree_root(handle.start_idx());
         }
         // Every `Start` claim registers a resolver awaiter atomically with the consume/claim, so
         // its terminal is always a resolver-routed *awaited terminal* — never an orphan a parked
-        // awaiter behind it could sleep on until `switch_to_live`. The only un-drained terminals
+        // awaiter behind it could sleep on until `exhaust_replay_prefix`. The only un-drained terminals
         // the cursor may leave at its head are the dedicated-positional-consumer pairs
         // (`GolemApiFork`). A retained `Start` whose terminal was already committed
         // (and attached to it) is the one claim resolved before this returns.

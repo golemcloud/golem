@@ -69,12 +69,12 @@ pub fn is_static_method(sig: &syn::Signature) -> bool {
     sig.receiver().is_none()
 }
 
-/// Whether a typed parameter's type is the auto-injected `Principal`.
-pub fn is_principal_param(pat_type: &syn::PatType) -> bool {
+/// Whether a typed parameter's type is the injected `InvocationContext`.
+pub fn is_invocation_context_param(pat_type: &syn::PatType) -> bool {
     matches!(
         &*pat_type.ty,
         Type::Path(type_path)
-            if type_path.path.segments.last().map(|s| s.ident == "Principal").unwrap_or(false)
+            if type_path.path.segments.last().map(|s| s.ident == "InvocationContext").unwrap_or(false)
     )
 }
 
@@ -203,37 +203,5 @@ pub fn positional_record_schema_value(idents: &[syn::Ident], field_expect: &str)
                     .expect(#field_expect)),*
             ],
         }
-    }
-}
-
-pub fn encode_value_only_carrier(record_expr: TokenStream) -> TokenStream {
-    quote! {
-        golem_rust::encode_schema_value(&#record_expr)
-            .expect("Failed to encode parameters")
-    }
-}
-
-pub fn memoized_graph_access(build_expr: TokenStream) -> TokenStream {
-    quote! {
-        {
-            static __GOLEM_RPC_GRAPH_CACHE: ::std::sync::OnceLock<golem_rust::SchemaGraph> =
-                ::std::sync::OnceLock::new();
-            __GOLEM_RPC_GRAPH_CACHE.get_or_init(|| { #build_expr })
-        }
-    }
-}
-
-pub fn decode_result_value(ty: &Type, value_expr: TokenStream) -> TokenStream {
-    let graph = memoized_graph_access(quote! {
-        <#ty as golem_rust::agentic::Schema>::get_type()
-            .get_schema_graph()
-            .expect("rpc result type must have a concrete schema graph")
-    });
-    quote! {
-        <#ty as golem_rust::agentic::Schema>::from_schema_value(
-            #value_expr,
-            golem_rust::agentic::StructuredSchema::Default((#graph).clone()),
-        )
-        .expect("Failed to deserialize rpc result to return type")
     }
 }

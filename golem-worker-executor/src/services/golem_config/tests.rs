@@ -12,6 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use uuid::Uuid;
+
+use golem_common::model::InvocationId;
+
 use super::{
     DurableStreamConfig, FilesystemSnapshotStoreConfig, FilesystemSnapshotsConfig,
     FilesystemSnapshotsKind, FilesystemStorageMode, GolemConfig, InvocationResultsConfig, Limits,
@@ -22,6 +26,121 @@ use serde_json::{Value, json};
 use std::path::Path;
 use std::time::Duration;
 use test_r::test;
+
+#[test]
+fn redis_is_rejected_for_durable_storage_but_accepted_for_the_cache() {
+    use figment::Jail;
+
+    Jail::expect_with(|jail| {
+        jail.create_dir("config")?;
+        let redis = json!({
+            "type": "Redis",
+            "config": toml::Value::try_from(golem_common::config::RedisConfig::default()).unwrap(),
+        });
+        [
+            json!({"key_value_storage": redis}),
+            json!({"indexed_storage": redis}),
+            json!({"indexed_storage": {"type": "KVStoreRedis", "config": {}}}),
+            json!({"key_value_storage": {
+                "type": "NamespaceRouted", "config": {
+                    "cache": {"type": "InMemory", "config": {}},
+                    "persistent": redis,
+                },
+            }}),
+        ]
+        .into_iter()
+        .try_for_each(|settings| {
+            jail.create_file(
+                "config/worker-executor.toml",
+                &toml::to_string(&json!({"advanced": {"worker_executor": settings}})).unwrap(),
+            )?;
+            assert!(
+                super::make_config_loader().load().is_err(),
+                "Redis must not load as durable storage: {settings}"
+            );
+            Ok::<_, figment::Error>(())
+        })?;
+
+        [
+            json!({"type": "Redis", "config": toml::Value::try_from(golem_common::config::RedisConfig {
+                host: "cache.example.com".into(),
+                port: 6391,
+                ..Default::default()
+            }).unwrap()}),
+            json!({"type": "Sqlite", "config": {
+                "database": "cache.db", "max_connections": 3, "foreign_keys": false,
+            }}),
+            json!({"type": "MultiSqlite", "config": {
+                "root_dir": "cache", "max_connections": 7, "foreign_keys": true,
+            }}),
+            json!({"type": "Postgres", "config": {
+                "host": "db.example.com", "database": "cache", "username": "", "password": "",
+                "port": 5433, "max_connections": 5, "schema": "cache", "acquire_timeout": "2s",
+            }}),
+            json!({"type": "InMemory", "config": {}}),
+        ]
+        .into_iter()
+        .try_for_each(|cache| {
+            jail.create_file(
+                "config/worker-executor.toml",
+                &toml::to_string(&json!({"advanced": {"worker_executor": {
+                    "key_value_storage": {
+                        "type": "NamespaceRouted", "config": {
+                            "cache": cache,
+                            "persistent": {"type": "InMemory", "config": {}},
+                        },
+                    },
+                }}}))
+                .unwrap(),
+            )?;
+            let config = super::make_config_loader().load()?;
+            config.validate().unwrap();
+            let super::KeyValueStorageConfig::NamespaceRouted(routed) = config.key_value_storage else {
+                panic!("Cache configuration must use namespace routing");
+            };
+            assert_eq!(json!(toml::Value::try_from(&routed.cache).unwrap()), cache);
+            let roundtrip: super::KeyValueStorageCacheConfig =
+                serde_json::from_value(cache.clone()).unwrap();
+            assert_eq!(json!(toml::Value::try_from(roundtrip).unwrap()), cache);
+            Ok(())
+        })
+    });
+}
+
+#[test]
+fn cache_configuration_errors_identify_the_invalid_value_or_backend() {
+    [
+        (
+            json!({"type": "Sqlite", "config": {
+                "database": "cache.db", "max_connections": "ten", "foreign_keys": false,
+            }}),
+            "ten",
+            "u32",
+        ),
+        (
+            json!({"type": "Redis", "config": {
+                "host": "localhost", "port": "bad-port", "database": 0, "tracing": false,
+                "pool_size": 2, "retries": {
+                    "max_attempts": 3, "min_delay": "1ms", "max_delay": "10ms",
+                    "multiplier": 2.0, "max_jitter_factor": null,
+                },
+                "key_prefix": "", "username": null, "password": null, "tls": false,
+            }}),
+            "bad-port",
+            "u16",
+        ),
+        (json!({"type": "Sqlit", "config": {}}), "Sqlit", "Sqlite"),
+        (json!({"type": "Redis"}), "missing field", "config"),
+    ]
+    .into_iter()
+    .for_each(|(cache, invalid, expected)| {
+        let error = serde_json::from_value::<super::KeyValueStorageCacheConfig>(cache)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(invalid), "Missing invalid value in {error}");
+        assert!(error.contains(expected), "Missing expected type in {error}");
+    });
+}
 
 #[test]
 fn the_storage_mode_shows_its_name_and_its_root() {
@@ -295,8 +414,15 @@ fn invocation_results_config_constructs_configured_membership() {
     let mut membership = config.membership();
     for index in 1..=6 {
         membership.insert(
-            golem_common::model::IdempotencyKey::fresh(),
-            golem_common::model::oplog::OplogIndex::from_u64(index),
+            InvocationId(Uuid::new_v4()),
+            golem_common::model::InvocationResultPosition {
+                terminal: golem_common::model::oplog::OplogIndex::from_u64(index),
+                request: None,
+                end: golem_common::model::InvocationEnd::Completed,
+                operation: None,
+                accepted_at: None,
+                changed_at: golem_common::model::Timestamp::from(0),
+            },
         );
     }
 
@@ -789,156 +915,43 @@ fn filesystem_snapshots_enabled_config_hides_the_key() {
 }
 
 #[test]
-fn the_golem_issuer_is_read_from_toml_and_a_plain_http_issuer_is_refused() {
-    use figment::Figment;
-    use figment::providers::{Format, Serialized, Toml};
-
-    let load = |toml: &str| {
-        Figment::new()
-            .merge(Serialized::defaults(GolemConfig::default()))
-            .merge(Toml::string(toml))
-            .extract::<GolemConfig>()
-    };
-
-    assert_eq!(load("").unwrap().golem_issuer, None);
-    assert_eq!(
-        load(r#"golem_issuer = "https://id.acme.example""#)
-            .unwrap()
-            .golem_issuer,
-        Some("https://id.acme.example".parse().unwrap())
-    );
-    let error = load(r#"golem_issuer = "http://id.acme.example""#)
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("golem_issuer"), "{error}");
-    assert!(error.contains("http://id.acme.example"), "{error}");
-}
-
-fn with_captured_logs<T>(f: impl FnOnce() -> T) -> (T, String) {
-    use std::io::Write;
-    use std::sync::{Arc, Mutex};
-
-    #[derive(Clone)]
-    struct Sink(Arc<Mutex<Vec<u8>>>);
-    impl Write for Sink {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    let sink = Sink(Arc::new(Mutex::new(Vec::new())));
-    let writer = sink.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::TRACE)
-        .with_ansi(false)
-        .with_writer(move || writer.clone())
-        .finish();
-    let result = tracing::subscriber::with_default(subscriber, f);
-    let logs = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
-    (result, logs)
-}
-
-fn warning_count(logs: &str) -> usize {
-    logs.lines()
-        .filter(|line| line.contains("WARN") && line.contains("No Golem issuer is configured"))
-        .count()
-}
-
-#[test]
-fn resolve_golem_issuer_generates_once_and_warns_once() {
-    let mut config = GolemConfig::default();
-    let ((first, second), logs) = with_captured_logs(|| {
-        let first = config.resolve_golem_issuer();
-        let second = config.resolve_golem_issuer();
-        (first, second)
-    });
-    assert!(first.is_generated());
-    assert_eq!(first, second);
-    assert_eq!(config.golem_issuer, Some(first));
-    assert_eq!(warning_count(&logs), 1, "{logs}");
-}
-
-#[test]
-fn resolve_golem_issuer_keeps_a_configured_value_without_a_warning() {
-    let configured: golem_common::model::golem_issuer::GolemIssuer =
-        "https://id.acme.example".parse().unwrap();
-    let mut config = GolemConfig {
-        golem_issuer: Some(configured.clone()),
-        ..GolemConfig::default()
-    };
-    let (resolved, logs) = with_captured_logs(|| config.resolve_golem_issuer());
-    assert_eq!(resolved, configured);
-    assert_eq!(config.golem_issuer, Some(configured));
-    assert_eq!(warning_count(&logs), 0, "{logs}");
-}
-
-#[test]
-fn the_golem_issuer_is_read_through_the_loader_from_toml_and_the_environment() {
+fn the_golem_issuer_is_not_a_configuration_key_of_the_executor() {
     use figment::Jail;
-    use figment::providers::{Format, Toml};
-    use golem_common::config::env_config_provider;
 
     Jail::expect_with(|jail| {
         jail.clear_env();
-        let from_toml = super::make_config_loader()
-            .default_figment()
-            .merge(Toml::string(
-                r#"golem_issuer = "https://id.acme.example/golem""#,
-            ))
-            .extract::<GolemConfig>()?;
-        assert_eq!(
-            from_toml.golem_issuer,
-            Some("https://id.acme.example/golem".parse().unwrap())
+        jail.create_dir("config")?;
+        jail.create_file("config/worker-executor.toml", "")?;
+        jail.set_env(
+            "GOLEM_ADVANCED__WORKER_EXECUTOR__GOLEM_ISSUER",
+            "https://id.acme.example",
         );
-
-        jail.set_env("GOLEM__GOLEM_ISSUER", "https://id.acme.example");
-        let from_env = super::make_config_loader()
-            .default_figment()
-            .merge(env_config_provider())
-            .extract::<GolemConfig>()?;
-        assert_eq!(
-            from_env.golem_issuer,
-            Some("https://id.acme.example".parse().unwrap())
-        );
-
-        jail.set_env("GOLEM__GOLEM_ISSUER", "http://id.acme.example");
-        let error = super::make_config_loader()
-            .default_figment()
-            .merge(env_config_provider())
-            .extract::<GolemConfig>()
-            .expect_err("a plain http issuer must not load")
-            .to_string();
-        assert!(error.to_lowercase().contains("golem_issuer"), "{error}");
+        let config = super::make_config_loader().load()?;
+        // Registration supplies the issuer, whatever the environment says.
+        assert!(config.golem_issuer.get().is_none());
         Ok(())
     });
 }
 
 #[test]
-fn an_empty_or_blank_golem_issuer_counts_as_not_set() {
-    use figment::Jail;
-    use figment::providers::{Format, Toml};
-    use golem_common::config::env_config_provider;
+fn set_golem_issuer_pins_the_issuer_that_the_embedder_supplies() {
+    let issuer: golem_common::model::golem_issuer::GolemIssuer =
+        "https://id.acme.example".parse().unwrap();
+    let mut config = GolemConfig::default();
+    config.set_golem_issuer(issuer.clone());
+    assert_eq!(config.resolved_golem_issuer(), &issuer);
+}
 
-    for value in ["", "   "] {
-        Jail::expect_with(|jail| {
-            jail.clear_env();
-            jail.set_env("GOLEM__GOLEM_ISSUER", value);
-            let config = super::make_config_loader()
-                .default_figment()
-                .merge(env_config_provider())
-                .extract::<GolemConfig>()?;
-            assert_eq!(config.golem_issuer, None, "env value {value:?}");
-            Ok(())
-        });
-    }
-    let config = super::make_config_loader()
-        .default_figment()
-        .merge(Toml::string(r#"golem_issuer = """#))
-        .extract::<GolemConfig>()
-        .unwrap();
-    assert_eq!(config.golem_issuer, None);
+#[test]
+fn an_embedder_issuer_reaches_configuration_cloned_before_it_was_set() {
+    let issuer = "https://issuer.golem-test.example".parse().unwrap();
+    let mut config = GolemConfig::default();
+    let services_config = config.clone();
+
+    config.set_golem_issuer(issuer);
+
+    assert_eq!(
+        services_config.resolved_golem_issuer(),
+        config.resolved_golem_issuer()
+    );
 }

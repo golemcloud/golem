@@ -16,11 +16,10 @@ import {
   getAllAgentTypes as hostGetAllAgentTypes,
   getAgentType as hostGetAgentType,
   getAgentTypeByAgentId as hostGetAgentTypeByAgentId,
-  type CancelableScheduledInvocationReceipt,
   type Datetime,
-  type InvocationMetadata,
   type RegisteredAgentType,
 } from 'golem:agent/host@2.0.0';
+import type { InvocationId, InvocationMetadata } from './invocationId';
 export {
   DynamicToolClient,
   ToolCommand,
@@ -39,14 +38,21 @@ import type {
 } from 'golem:agent/common@2.0.0';
 import type { SchemaGraph as WitSchemaGraph } from 'golem:core/types@2.0.0';
 import {
+  invocationValueById,
+  mapInvocation,
   RemoteOutputError,
-  resolveRemoteAgentFallibly,
+  streamingMethodNotAwaitedError,
+  upsertRemoteAgent,
+  createRemoteAgent,
+  getRemoteAgentById,
   type AgentConfigEntry,
+  type Invocation,
   type RemoteAgentHandle,
 } from './bridge/agent';
 import {
   field,
   freezeSchemaGraph,
+  schemaContainsStream,
   schemaShapesMatch,
   schemaGraphRootsFromWit,
   t,
@@ -55,11 +61,9 @@ import {
   type SchemaValue,
 } from './internal/schema-model';
 import { SchemaRef, type JsonValue } from './schema/ref';
-import { Uuid } from './uuid';
-import { ComponentId } from './ids';
-export { ComponentId } from './ids';
-import { ParsedAgentId, bindAgentClient, type AgentClientBindOptions } from './agentId';
+import { AgentId } from './agentId';
 import type { ScopeCard } from './host/permissions';
+import type { RemoteClientOptions } from './client';
 export {
   DynamicAgentClient,
   DynamicAgentMethod,
@@ -109,7 +113,7 @@ export class AgentType {
   readonly description: string;
   readonly sourceLanguage: string;
   readonly mode: 'durable' | 'ephemeral';
-  readonly implementedBy: ComponentId;
+  readonly serial: boolean;
   readonly constructorInput: SchemaRef;
   readonly methods: readonly AgentMethod[];
   readonly config: readonly {
@@ -126,7 +130,7 @@ export class AgentType {
     this.description = raw.description;
     this.sourceLanguage = raw.sourceLanguage;
     this.mode = raw.mode;
-    this.implementedBy = ComponentId.from(registered.implementedBy);
+    this.serial = raw.serial;
     this.constructorInput = inputSchemaRef(graph, raw.constructor.inputSchema);
     this.methods = Object.freeze(raw.methods.map((method) => new AgentMethod(method, graph)));
     this.config = Object.freeze(
@@ -144,53 +148,6 @@ export class AgentType {
 
   method(name: string): AgentMethod | undefined {
     return this.methods.find((method) => method.name === name);
-  }
-
-  /** Construct an agent identity from canonical JSON constructor input. */
-  agentId(input: JsonValue, phantomId?: Uuid): ParsedAgentId {
-    return this.agentIdValue(this.constructorInput.packJson(input), phantomId);
-  }
-
-  /** Construct an agent identity from an already packed constructor value. */
-  agentIdValue(input: SchemaValue, phantomId?: Uuid): ParsedAgentId {
-    if (!this.constructorInput.validateValue(input).success) {
-      throw new TypeError(`Invalid constructor value for reflected agent type '${this.name}'`);
-    }
-    return ParsedAgentId.create({
-      typeName: this.name,
-      constructorValue: input,
-      phantomId,
-    });
-  }
-
-  [bindAgentClient](
-    agentId: ParsedAgentId,
-    config: readonly AgentConfigEntry[] = [],
-    options?: AgentClientBindOptions,
-  ): ReflectedAgentClient {
-    const parts = agentId.parts();
-    if (parts.typeName !== this.name) {
-      throw new TypeError(`Reflected agent type '${this.name}' cannot bind '${parts.typeName}'`);
-    }
-    if (this.mode === 'ephemeral') {
-      throw new TypeError(
-        `Cannot bind existing ParsedAgentId '${agentId.value}' to ephemeral agent type '${this.name}'; use agentType.client.newPhantom(...)`,
-      );
-    }
-    if (!this.constructorInput.validateValue(parts.constructorValue).success) {
-      throw new TypeError(`Invalid constructor value for reflected agent type '${this.name}'`);
-    }
-    return new ReflectedAgentClient(
-      this,
-      resolveRemoteAgentFallibly(
-        parts.typeName,
-        parts.constructorValue,
-        parts.phantomId,
-        this.validateConfigValues(config),
-        this.mode,
-      ),
-      options?.scopeCard,
-    );
   }
 
   /** Pack canonical JSON overrides for declared local config fields. */
@@ -241,93 +198,93 @@ export class AgentType {
   }
 }
 
-export interface ReflectedPhantomClient {
-  readonly agentId: ParsedAgentId;
-  readonly phantomId: Uuid;
-  readonly client: ReflectedAgentClient;
+/** Options of {@link ReflectedAgentClientFactory.create} with canonical JSON config values. */
+export interface ReflectedCreateOptions extends RemoteClientOptions {
+  /**
+   * Creates the keyed agent of the constructor parameters, and rejects with a `conflict`
+   * `RemoteCallError` when it already exists. Otherwise the new agent has no key and a new ID.
+   */
+  readonly keyed?: boolean;
+  /** Overrides of declared local configuration values. */
+  readonly config?: readonly ReflectedConfigJsonEntry[];
+  /** Environment variables added to the ones the manifest defines. */
+  readonly env?: Readonly<Record<string, string>>;
+}
+
+/** Options of {@link ReflectedAgentClientFactory.createValue} with schema-native config values. */
+export interface ReflectedCreateValueOptions extends RemoteClientOptions {
+  readonly keyed?: boolean;
+  readonly config?: readonly AgentConfigEntry[];
+  readonly env?: Readonly<Record<string, string>>;
 }
 
 export class ReflectedAgentClientFactory {
   constructor(private readonly agentType: AgentType) {}
 
-  get(input: JsonValue, config: readonly ReflectedConfigJsonEntry[] = []): ReflectedAgentClient {
-    this.requireMode('durable', 'get');
-    return this.create(
-      this.agentType.constructorInput.packJson(input),
-      undefined,
-      this.agentType.packConfigJson(config),
+  /**
+   * Address the keyed agent of the constructor parameters, and create a durable one when it is
+   * missing. For an ephemeral type, each invocation runs on a new one-shot instance.
+   */
+  upsert(input: JsonValue, options?: RemoteClientOptions): ReflectedAgentClient {
+    return this.upsertValue(this.agentType.constructorInput.packJson(input), options);
+  }
+
+  upsertValue(input: SchemaValue, options?: RemoteClientOptions): ReflectedAgentClient {
+    this.validateConstructorValue(input);
+    return new ReflectedAgentClient(
+      this.agentType,
+      upsertRemoteAgent(this.agentType.name, input),
+      options?.scopeCard,
     );
   }
 
-  getValue(input: SchemaValue, config: readonly AgentConfigEntry[] = []): ReflectedAgentClient {
-    this.requireMode('durable', 'getValue');
-    return this.create(input, undefined, config);
-  }
-
-  getPhantom(
+  /**
+   * Create a durable agent, and resolve after its initialization. With `keyed`, an existing
+   * keyed agent of these constructor parameters rejects with a `conflict` `RemoteCallError`.
+   */
+  async create(
     input: JsonValue,
-    phantomId: Uuid,
-    config: readonly ReflectedConfigJsonEntry[] = [],
-  ): ReflectedAgentClient {
-    return this.create(
-      this.agentType.constructorInput.packJson(input),
-      phantomId,
-      this.agentType.packConfigJson(config),
+    options: ReflectedCreateOptions = {},
+  ): Promise<ReflectedAgentClient> {
+    return this.createValue(this.agentType.constructorInput.packJson(input), {
+      ...options,
+      config: this.agentType.packConfigJson(options.config ?? []),
+    });
+  }
+
+  async createValue(
+    input: SchemaValue,
+    options: ReflectedCreateValueOptions = {},
+  ): Promise<ReflectedAgentClient> {
+    this.requireMode('durable', 'create');
+    this.validateConstructorValue(input);
+    const remote = await createRemoteAgent(this.agentType.name, input, {
+      keyed: options.keyed ?? false,
+      config: this.agentType.validateConfigValues(options.config ?? []),
+      env: Object.entries(options.env ?? {}),
+    });
+    return new ReflectedAgentClient(this.agentType, remote, options.scopeCard);
+  }
+
+  /**
+   * Address the existing durable agent with this ID. Never creates the agent: an unknown ID, or
+   * the ID of an agent of another type, throws a `not-found` `RemoteCallError`.
+   */
+  getById(agentId: AgentId, options?: RemoteClientOptions): ReflectedAgentClient {
+    this.requireMode('durable', 'getById');
+    return new ReflectedAgentClient(
+      this.agentType,
+      getRemoteAgentById(this.agentType.name, agentId),
+      options?.scopeCard,
     );
   }
 
-  getPhantomValue(
-    input: SchemaValue,
-    phantomId: Uuid,
-    config: readonly AgentConfigEntry[] = [],
-  ): ReflectedAgentClient {
-    return this.create(input, phantomId, config);
-  }
-
-  newPhantom(
-    input: JsonValue,
-    config: readonly ReflectedConfigJsonEntry[] = [],
-  ): ReflectedPhantomClient | ReflectedAgentClient {
-    return this.newPhantomValue(
-      this.agentType.constructorInput.packJson(input),
-      this.agentType.packConfigJson(config),
-    );
-  }
-
-  newPhantomValue(
-    input: SchemaValue,
-    config: readonly AgentConfigEntry[] = [],
-  ): ReflectedPhantomClient | ReflectedAgentClient {
-    if (this.agentType.mode === 'ephemeral') return this.create(input, undefined, config);
-    const phantomId = Uuid.generate();
-    const agentId = this.agentType.agentIdValue(input, phantomId);
-    return {
-      agentId,
-      phantomId,
-      client: this.create(input, phantomId, config),
-    };
-  }
-
-  private create(
-    input: SchemaValue,
-    phantomId?: Uuid,
-    config: readonly AgentConfigEntry[] = [],
-  ): ReflectedAgentClient {
+  private validateConstructorValue(input: SchemaValue): void {
     if (!this.agentType.constructorInput.validateValue(input).success) {
       throw new TypeError(
         `Invalid constructor value for reflected agent type '${this.agentType.name}'`,
       );
     }
-    return new ReflectedAgentClient(
-      this.agentType,
-      resolveRemoteAgentFallibly(
-        this.agentType.name,
-        input,
-        phantomId,
-        this.agentType.validateConfigValues(config),
-        this.agentType.mode,
-      ),
-    );
   }
 
   private requireMode(expected: AgentType['mode'], operation: string): void {
@@ -343,6 +300,17 @@ export class ReflectedAgentClient {
     private readonly remote: RemoteAgentHandle,
     private readonly scopeCard?: ScopeCard,
   ) {}
+
+  /**
+   * The ID of the durable agent the client connects to. On a client of `upsert` it creates the
+   * agent when it is missing, without invoking a method.
+   */
+  agentId(): Promise<AgentId> {
+    if (this.agentType.mode === 'ephemeral') {
+      throw new TypeError('agentId is not available for ephemeral agent types');
+    }
+    return this.remote.agentId();
+  }
 
   method(name: string): ReflectedAgentMethod {
     const method = this.agentType.method(name);
@@ -384,7 +352,7 @@ export class ReflectedAgentMethod {
       };
     } catch (error) {
       throw new RemoteOutputError(
-        `Remote agent ${this.remote.agentId}.${this.definition.name} returned invalid canonical JSON`,
+        `Remote agent ${this.remote.target}.${this.definition.name} returned invalid canonical JSON`,
         { cause: error },
       );
     }
@@ -395,56 +363,123 @@ export class ReflectedAgentMethod {
     signal?: AbortSignal,
     scopeCard?: ScopeCard | null,
   ): Promise<ReflectedInvocation<SchemaValue>> {
-    if (!this.definition.input.validateValue(input).success) {
-      throw new TypeError(`Invalid input for reflected method '${this.definition.name}'`);
-    }
+    this.checkInput(input);
     const result = await this.remote.invokeAndAwaitWithMetadata(
       this.definition.name,
       input,
       signal,
       scopeCard === null ? undefined : (scopeCard ?? this.defaultScopeCard),
     );
-    if (this.definition.output !== undefined && result.value === undefined) {
-      throw new RemoteOutputError(
-        `Remote agent ${this.remote.agentId}.${this.definition.name} returned no value for a non-unit output`,
-      );
-    }
-    if (this.definition.output === undefined && result.value !== undefined) {
-      throw new RemoteOutputError(
-        `Remote agent ${this.remote.agentId}.${this.definition.name} returned a value for a unit output`,
-      );
-    }
-    if (this.definition.output !== undefined && result.value !== undefined) {
-      const validation = this.definition.output.validateValue(result.value);
-      if (!validation.success) {
-        throw new RemoteOutputError(
-          `Remote agent ${this.remote.agentId}.${this.definition.name} returned an invalid output: ${validation.issues.map((issue) => issue.message).join('; ')}`,
-        );
-      }
-    }
+    this.checkOutput(result.value);
     return result;
   }
 
-  trigger(input: JsonValue): InvocationMetadata {
-    return this.triggerValue(this.definition.input.packJson(input));
+  /**
+   * Triggers the method without awaiting its result, and resolves to the invocation's handle once
+   * the target has durably accepted it. Never sends a scope card, and rejects when the method's
+   * input or output contains streams.
+   */
+  async trigger(input: JsonValue): Promise<Invocation<JsonValue | undefined>> {
+    return this.jsonInvocation(await this.triggerValue(this.definition.input.packJson(input)));
   }
 
-  triggerValue(input: SchemaValue): InvocationMetadata {
+  async triggerValue(input: SchemaValue): Promise<Invocation<SchemaValue | undefined>> {
+    this.rejectStreaming();
+    this.checkInput(input);
+    return this.checkedInvocation(await this.remote.trigger(this.definition.name, input));
+  }
+
+  /**
+   * Schedules the method for `at`, and resolves to the invocation's handle once the target has
+   * durably accepted it. Never sends a scope card, and rejects when the method's input or output
+   * contains streams.
+   */
+  async schedule(at: Datetime, input: JsonValue): Promise<Invocation<JsonValue | undefined>> {
+    return this.jsonInvocation(await this.scheduleValue(at, this.definition.input.packJson(input)));
+  }
+
+  async scheduleValue(
+    at: Datetime,
+    input: SchemaValue,
+  ): Promise<Invocation<SchemaValue | undefined>> {
+    this.rejectStreaming();
+    this.checkInput(input);
+    return this.checkedInvocation(await this.remote.schedule(at, this.definition.name, input));
+  }
+
+  /**
+   * Rebuilds the handle of an invocation of this method from its ID. Makes no remote call. The
+   * result is checked against the method's output schema and decoded as canonical JSON.
+   */
+  invocation(id: InvocationId): Invocation<JsonValue | undefined> {
+    return this.jsonInvocation(this.invocationValue(id));
+  }
+
+  invocationValue(id: InvocationId): Invocation<SchemaValue | undefined> {
+    return this.checkedInvocation(invocationValueById(id));
+  }
+
+  private rejectStreaming(): void {
+    const { input, output } = this.definition;
+    if (
+      schemaContainsStream(input.graph, input.root) ||
+      (output !== undefined && schemaContainsStream(output.graph, output.root))
+    ) {
+      throw streamingMethodNotAwaitedError(
+        `Remote agent ${this.remote.target}.${this.definition.name}`,
+      );
+    }
+  }
+
+  private checkInput(input: SchemaValue): void {
     if (!this.definition.input.validateValue(input).success) {
       throw new TypeError(`Invalid input for reflected method '${this.definition.name}'`);
     }
-    return this.remote.invokeWithMetadata(this.definition.name, input);
   }
 
-  schedule(at: Datetime, input: JsonValue): CancelableScheduledInvocationReceipt {
-    return this.scheduleValue(at, this.definition.input.packJson(input));
-  }
-
-  scheduleValue(at: Datetime, input: SchemaValue): CancelableScheduledInvocationReceipt {
-    if (!this.definition.input.validateValue(input).success) {
-      throw new TypeError(`Invalid input for reflected method '${this.definition.name}'`);
+  private checkOutput(value: SchemaValue | undefined): void {
+    if (this.definition.output !== undefined && value === undefined) {
+      throw new RemoteOutputError(
+        `Remote agent ${this.remote.target}.${this.definition.name} returned no value for a non-unit output`,
+      );
     }
-    return this.remote.scheduleCancelableWithMetadata(at, this.definition.name, input);
+    if (this.definition.output === undefined && value !== undefined) {
+      throw new RemoteOutputError(
+        `Remote agent ${this.remote.target}.${this.definition.name} returned a value for a unit output`,
+      );
+    }
+    if (this.definition.output !== undefined && value !== undefined) {
+      const validation = this.definition.output.validateValue(value);
+      if (!validation.success) {
+        throw new RemoteOutputError(
+          `Remote agent ${this.remote.target}.${this.definition.name} returned an invalid output: ${validation.issues.map((issue) => issue.message).join('; ')}`,
+        );
+      }
+    }
+  }
+
+  private checkedInvocation(
+    invocation: Invocation<SchemaValue | undefined>,
+  ): Invocation<SchemaValue | undefined> {
+    return mapInvocation(invocation, (value) => {
+      this.checkOutput(value);
+      return value;
+    });
+  }
+
+  private jsonInvocation(
+    invocation: Invocation<SchemaValue | undefined>,
+  ): Invocation<JsonValue | undefined> {
+    return mapInvocation(invocation, (value) => {
+      try {
+        return value === undefined ? undefined : this.definition.output?.unpackJson(value);
+      } catch (error) {
+        throw new RemoteOutputError(
+          `Remote agent ${this.remote.target}.${this.definition.name} returned invalid canonical JSON`,
+          { cause: error },
+        );
+      }
+    });
   }
 }
 
@@ -469,14 +504,13 @@ export function getAgentType(name: string): AgentType | undefined {
 }
 
 /**
- * Look up the current deployed schema for a full environment-scoped identity.
+ * Look up the deployed agent type that the type tag of an agent ID names.
  *
- * Returns `undefined` for routers, or when the agent does not exist, its ID is malformed, its type is missing, or
- * the caller lacks `View` permission. Use {@link ParsedAgentId.parsed} when strict identity parsing is
- * required independently of discovery.
+ * Returns `undefined` for routers, and when no deployed agent type has that tag. It does not check
+ * that the agent exists.
  */
-export function getAgentTypeByAgentId(agentId: ParsedAgentId): AgentType | undefined {
-  const registered = hostGetAgentTypeByAgentId(agentId.value);
+export function getAgentTypeByAgentId(agentId: AgentId): AgentType | undefined {
+  const registered = hostGetAgentTypeByAgentId(AgentId.toWit(agentId));
   return registered?.agentType.kind === 'regular' ? new AgentType(registered) : undefined;
 }
 

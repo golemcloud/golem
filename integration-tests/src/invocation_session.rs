@@ -15,20 +15,23 @@
 //! Trusted output invocations through worker-service, including exact-cursor reattachment.
 //! Observations survive connections and are keyed by durable identity, never transport channel.
 
-use anyhow::{Context, bail, ensure};
+use anyhow::{Context, anyhow, bail, ensure};
 use futures::{StreamExt, stream::BoxStream};
 use golem_api_grpc::invocation_session_protocol::InvocationSessionState;
 use golem_api_grpc::proto::golem::worker::v1::worker_service_client::WorkerServiceClient;
 use golem_api_grpc::proto::golem::worker::{
-    AgentInvocationMode, DurableStreamHandle, DurableStreamMapping, InvocationAccepted,
-    InvocationRequest, InvocationResponse, InvocationSessionCompletion, InvocationSessionResult,
-    InvocationStart, OutputStreamItem, ResumeAttach, ResumeOperation, StreamCursor,
-    StreamMappingRole, invocation_request, invocation_response, invocation_session_completion,
+    AgentInvocationMode, DurableStreamHandle, DurableStreamMapping, ExternalToolInvocation,
+    InvocationAccepted, InvocationRejectionReason, InvocationRequest, InvocationResponse,
+    InvocationSessionCompletion, InvocationSessionResult, InvocationStart, OutputStreamItem,
+    ResumeAttach, ResumeOperation, StreamConsumerCancelled, StreamCursor, StreamDirection,
+    StreamEnd, StreamMappingRole, StreamTerminal, StreamTerminalAuthor, invocation_request,
+    invocation_response, invocation_session_completion, stream_terminal,
 };
 use golem_client::model::ComponentDto;
-use golem_common::model::agent::ParsedAgentId;
-use golem_common::model::{AgentId, IdempotencyKey};
-use golem_common::schema::TypedSchemaValue;
+use golem_common::model::agent::{AgentKey, AgentTarget, ParsedAgentKey};
+use golem_common::model::tool::ToolName;
+use golem_common::model::{AgentFingerprint, AgentId, IdempotencyKey};
+use golem_common::schema::{SchemaValue, TypedSchemaValue};
 use golem_schema::proto::golem::common::Uuid;
 use golem_schema::proto::golem::schema::SchemaValue as ProtoValue;
 use golem_service_base::model::auth::AuthCtx;
@@ -78,6 +81,19 @@ impl OutputObservation {
         Ok(())
     }
 
+    /// The bytes of a byte stream, such as tool stdout, in delivery order.
+    pub fn bytes(&self) -> anyhow::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        for item in &self.items {
+            ensure!(
+                item.value.is_none(),
+                "expected packed bytes, received a typed value"
+            );
+            bytes.extend_from_slice(&item.packed_u8);
+        }
+        Ok(bytes)
+    }
+
     pub fn values(&self) -> anyhow::Result<Vec<ProtoValue>> {
         self.items
             .iter()
@@ -89,6 +105,21 @@ impl OutputObservation {
             .collect()
     }
 }
+
+/// The worker service rejected an invocation or resume request.
+#[derive(Debug, Clone)]
+pub struct SessionRejected {
+    pub reason: InvocationRejectionReason,
+    pub error: String,
+}
+
+impl std::fmt::Display for SessionRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "invocation rejected ({:?}): {}", self.reason, self.error)
+    }
+}
+
+impl std::error::Error for SessionRejected {}
 
 /// A detached checkpoint is owned by the caller; dropping a connection never sends cancellation.
 /// Keep this entire value, not just its cursors, to detect duplicate offsets across reconnects.
@@ -136,7 +167,9 @@ impl SessionCheckpoint {
         ensure!(
             self.outputs.values().all(|output| matches!(
                 output.terminal.as_ref().and_then(|t| t.response.as_ref()),
-                Some(invocation_response::Response::OutputEnd(_))
+                Some(invocation_response::Response::StreamEnd(end))
+                    if end.direction == StreamDirection::Output as i32
+                        && matches!(end.outcome.as_ref().and_then(|outcome| outcome.terminal.as_ref()), Some(stream_terminal::Terminal::Finished(_)))
             )),
             "an output did not end successfully"
         );
@@ -212,6 +245,21 @@ impl SessionCheckpoint {
                     .context("no request timing")?
                     .accepted = Some(now);
             }
+            invocation_response::Response::Ready(ready) => {
+                let accepted = self
+                    .acceptance
+                    .as_ref()
+                    .context("readiness before acceptance")?;
+                ensure!(
+                    ready.agent_id == accepted.agent_id
+                        && ready.idempotency_key == accepted.idempotency_key
+                        && ready.attachment_id == accepted.attachment_id
+                        && ready.epoch == accepted.epoch,
+                    "readiness changed session identity"
+                );
+                self.remember_mappings(&ready.stream_mappings)?;
+                self.acceptance = Some(ready.clone());
+            }
             invocation_response::Response::Result(result) => {
                 self.remember_mappings(&result.new_stream_mappings)?;
                 self.result = Some(result.clone());
@@ -238,14 +286,12 @@ impl SessionCheckpoint {
                     .entry(stream_id(item.durable_stream_id.unwrap()))
                     .or_insert(now);
             }
-            invocation_response::Response::OutputEnd(end) => {
+            invocation_response::Response::StreamEnd(end) => {
+                ensure!(
+                    end.direction == StreamDirection::Output as i32,
+                    "unexpected input terminal"
+                );
                 self.record_terminal(end.durable_stream_id, &end.durable_offset, response)?;
-            }
-            invocation_response::Response::OutputError(error) => {
-                self.record_terminal(error.durable_stream_id, &error.durable_offset, response)?;
-            }
-            invocation_response::Response::StreamCancel(cancel) => {
-                self.record_terminal(cancel.durable_stream_id, &cancel.durable_offset, response)?;
             }
             invocation_response::Response::Finished(finished) => {
                 self.completion = Some(finished.clone());
@@ -255,7 +301,11 @@ impl SessionCheckpoint {
                     .completed = Some(now);
             }
             invocation_response::Response::Rejected(rejected) => {
-                bail!("session rejected: {rejected:?}")
+                return Err(SessionRejected {
+                    reason: rejected.reason(),
+                    error: rejected.error.clone(),
+                }
+                .into());
             }
             invocation_response::Response::AttachmentRevoked(revoked) => {
                 bail!("attachment revoked: {revoked:?}")
@@ -283,7 +333,7 @@ impl SessionCheckpoint {
 
 pub struct InvocationSession {
     // Retain the request half until disconnect or completion, without sending cancellation.
-    _requests: mpsc::Sender<InvocationRequest>,
+    requests: mpsc::Sender<InvocationRequest>,
     responses: BoxStream<'static, anyhow::Result<InvocationResponse>>,
     state: InvocationSessionState,
     deadline: tokio::time::Instant,
@@ -295,23 +345,114 @@ impl InvocationSession {
     pub async fn start(
         deps: &impl TestDependencies,
         component: &ComponentDto,
-        agent: &ParsedAgentId,
+        agent: &ParsedAgentKey,
         method: &str,
         input: TypedSchemaValue,
         timeout: Duration,
     ) -> anyhow::Result<Self> {
-        let agent = AgentId::from_agent_id(component.id, agent).map_err(anyhow::Error::msg)?;
+        let key = AgentKey::new(agent.agent_type.clone(), agent.parameters.clone())
+            .map_err(|err| anyhow!("Invalid agent key {agent}: {err}"))?;
         let (_, value) = input.into_parts();
         let request = InvocationRequest {
             request: Some(invocation_request::Request::Start(InvocationStart {
-                agent_id: Some(agent.into()),
+                target: Some(
+                    AgentTarget::Key(key)
+                        .try_into()
+                        .map_err(anyhow::Error::msg)?,
+                ),
+                component_id: Some(component.id.into()),
                 method_name: Some(method.to_string()),
                 input: Some(value.try_into().map_err(anyhow::Error::msg)?),
+                allow_streams: true,
                 idempotency_key: Some(IdempotencyKey::fresh().into()),
                 auth_ctx: Some(AuthCtx::System.into()),
                 environment_id: Some(component.environment_id.into()),
                 mode: AgentInvocationMode::Await as i32,
                 attempt_id: Some(uuid::Uuid::new_v4().into()),
+                caller: Some(golem_common::model::caller::Caller::anonymous().into()),
+                ..Default::default()
+            })),
+        };
+        Self::connect(deps, request, SessionCheckpoint::default(), timeout).await
+    }
+
+    /// Starts the command `command_path` of the tool `tool_name` on the existing agent `agent` of
+    /// `component`, with its stdout as the only stream. The executor names the owner of an
+    /// external tool invocation by its ID and requires the fingerprint of its incarnation.
+    /// `input` gives the command's canonical input fields by name; a name matches a field
+    /// regardless of case and of `-` and `_`, so one call fits the naming of every SDK.
+    pub async fn start_tool(
+        deps: &impl TestDependencies,
+        component: &ComponentDto,
+        agent: AgentId,
+        fingerprint: AgentFingerprint,
+        tool_name: &str,
+        command_path: &[&str],
+        input: Vec<(&str, SchemaValue)>,
+        timeout: Duration,
+    ) -> anyhow::Result<Self> {
+        let tool = &component
+            .metadata
+            .tools
+            .get(&ToolName::try_from(tool_name).map_err(anyhow::Error::msg)?)
+            .with_context(|| format!("the component declares no tool {tool_name}"))?
+            .declaration
+            .definition;
+        let command_path = command_path
+            .iter()
+            .map(|name| name.to_string())
+            .collect::<Vec<_>>();
+        let command = tool
+            .command_index_by_path(&command_path)
+            .with_context(|| format!("tool {tool_name} has no command {command_path:?}"))?;
+        let model = tool
+            .canonical_input_model(command)
+            .map_err(|error| anyhow!("{error:?}"))?;
+        let normalize = |name: &str| name.replace(['-', '_'], "").to_lowercase();
+        let mut input = input
+            .into_iter()
+            .map(|(name, value)| (normalize(name), value))
+            .collect::<BTreeMap<_, _>>();
+        let fields = model
+            .fields
+            .iter()
+            .map(|field| {
+                input
+                    .remove(&normalize(&field.name))
+                    .with_context(|| format!("no input for field {}", field.name))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        ensure!(
+            input.is_empty(),
+            "the command has no fields {:?}",
+            input.keys()
+        );
+        let input = TypedSchemaValue::new(model.record_schema, SchemaValue::Record { fields });
+        let request = InvocationRequest {
+            request: Some(invocation_request::Request::Start(InvocationStart {
+                target: Some(
+                    AgentTarget::Id(agent)
+                        .try_into()
+                        .map_err(anyhow::Error::msg)?,
+                ),
+                expected_callee_fingerprint: Some(fingerprint.0.into()),
+                external_tool: Some(ExternalToolInvocation {
+                    tool_name: tool_name.to_string(),
+                    command_path,
+                    input: Some(input.try_into().map_err(anyhow::Error::msg)?),
+                    stdin: false,
+                    stdout: true,
+                    stderr: false,
+                    fresh_owner: false,
+                    expected_deployment_revision: None,
+                }),
+                idempotency_key: Some(IdempotencyKey::fresh().into()),
+                auth_ctx: Some(AuthCtx::System.into()),
+                environment_id: Some(component.environment_id.into()),
+                mode: AgentInvocationMode::Await as i32,
+                allow_streams: true,
+                attempt_id: Some(uuid::Uuid::new_v4().into()),
+                caller: Some(golem_common::model::caller::Caller::anonymous().into()),
                 ..Default::default()
             })),
         };
@@ -338,8 +479,8 @@ impl InvocationSession {
             .context("cannot resume before acceptance")?;
         let request = InvocationRequest {
             request: Some(invocation_request::Request::ResumeAttach(ResumeAttach {
-                idempotency_key: accepted.idempotency_key.clone(),
-                agent_id: accepted.agent_id.clone(),
+                idempotency_key: accepted.idempotency_key,
+                agent_id: accepted.agent_id,
                 environment_id: accepted.environment_id,
                 attachment_id: accepted.attachment_id,
                 attempt_id: Some(uuid::Uuid::new_v4().into()),
@@ -348,7 +489,7 @@ impl InvocationSession {
                 operation: operation as i32,
                 cursors: checkpoint.cursors(),
                 auth_ctx: Some(AuthCtx::System.into()),
-                principal: None,
+                caller: Some(golem_common::model::caller::Caller::anonymous().into()),
             })),
         };
         Self::connect(deps, request, checkpoint, timeout).await
@@ -396,7 +537,7 @@ impl InvocationSession {
         .context("invocation open deadline")??
         .into_inner();
         let mut session = Self {
-            _requests: requests,
+            requests,
             responses: inbound
                 .map(|response| response.map_err(anyhow::Error::from))
                 .boxed(),
@@ -413,6 +554,41 @@ impl InvocationSession {
             "expected acceptance"
         );
         Ok(session)
+    }
+
+    /// Reattaches the way a reconnecting client does. A detached session needs `Resume` and an
+    /// attached one needs `Takeover`, and the executor can detach the old transport between the
+    /// client's choice and the request, so an attachment-state rejection switches the operation,
+    /// as the executor's own RPC client does. Returns the operation that was accepted.
+    pub async fn reattach(
+        deps: &impl TestDependencies,
+        checkpoint: SessionCheckpoint,
+        preferred: ResumeOperation,
+        timeout: Duration,
+    ) -> anyhow::Result<(Self, ResumeOperation)> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut operation = preferred;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match Self::resume(deps, checkpoint.clone(), operation, remaining).await {
+                Ok(session) => return Ok((session, operation)),
+                Err(error)
+                    if tokio::time::Instant::now() < deadline
+                        && error
+                            .downcast_ref::<SessionRejected>()
+                            .is_some_and(|rejected| {
+                                rejected.reason == InvocationRejectionReason::InvalidAttachmentState
+                            }) =>
+                {
+                    operation = match operation {
+                        ResumeOperation::Resume => ResumeOperation::Takeover,
+                        _ => ResumeOperation::Resume,
+                    };
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     pub fn checkpoint(&self) -> &SessionCheckpoint {
@@ -448,7 +624,55 @@ impl InvocationSession {
         self.checkpoint
     }
 
-    pub async fn finish(mut self) -> anyhow::Result<SessionCheckpoint> {
+    /// Cancels an output stream as its consumer.
+    pub async fn cancel_output(&mut self, stream: StreamId) -> anyhow::Result<()> {
+        let output = self
+            .checkpoint
+            .outputs
+            .get(&stream)
+            .context("cancelled output has no mapping")?;
+        let transport_stream_id = self
+            .checkpoint
+            .mappings
+            .values()
+            .find(|mapping| mapping.handle == output.handle)
+            .context("cancelled output has no transport channel")?
+            .transport_stream_id;
+        let request = InvocationRequest {
+            request: Some(invocation_request::Request::StreamEnd(StreamEnd {
+                transport_stream_id,
+                producer_sequence: 0,
+                direction: StreamDirection::Output as i32,
+                authored_by: StreamTerminalAuthor::Host as i32,
+                outcome: Some(StreamTerminal {
+                    terminal: Some(stream_terminal::Terminal::ConsumerCancelled(
+                        StreamConsumerCancelled {
+                            details: Some("the consumer cancelled the output".to_string()),
+                        },
+                    )),
+                }),
+                durable_stream_id: Some(Uuid {
+                    high_bits: stream.0,
+                    low_bits: stream.1,
+                }),
+                epoch: self
+                    .checkpoint
+                    .acceptance
+                    .as_ref()
+                    .context("cancel before acceptance")?
+                    .epoch,
+                durable_offset: Vec::new(),
+            })),
+        };
+        self.state
+            .validate_trusted_request(&request)
+            .map_err(anyhow::Error::msg)?;
+        self.requests.send(request).await?;
+        Ok(())
+    }
+
+    /// Reads until the invocation completes, whether it succeeded or failed.
+    pub async fn complete(mut self) -> anyhow::Result<SessionCheckpoint> {
         while !self.state.is_complete() {
             self.receive().await?;
         }
@@ -459,15 +683,19 @@ impl InvocationSession {
                 .is_none(),
             "frame after completion"
         );
-        self.checkpoint.ensure_success()?;
         Ok(self.checkpoint)
+    }
+
+    pub async fn finish(self) -> anyhow::Result<SessionCheckpoint> {
+        let checkpoint = self.complete().await?;
+        checkpoint.ensure_success()?;
+        Ok(checkpoint)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use golem_api_grpc::proto::golem::worker::OutputStreamEnd;
     use test_r::test;
 
     fn checkpoint() -> SessionCheckpoint {
@@ -531,7 +759,12 @@ mod tests {
         checkpoint.record(&item((2, 5), 4)).unwrap();
         checkpoint.record(&item((1, 9), 7)).unwrap();
         let terminal = InvocationResponse {
-            response: Some(invocation_response::Response::OutputEnd(OutputStreamEnd {
+            response: Some(invocation_response::Response::StreamEnd(StreamEnd {
+                direction: StreamDirection::Output as i32,
+                authored_by: StreamTerminalAuthor::Guest as i32,
+                outcome: Some(StreamTerminal {
+                    terminal: Some(stream_terminal::Terminal::Finished(Default::default())),
+                }),
                 durable_stream_id: Some(Uuid {
                     high_bits: 1,
                     low_bits: 9,

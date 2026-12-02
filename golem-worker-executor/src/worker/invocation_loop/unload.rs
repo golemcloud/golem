@@ -44,16 +44,22 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                 return true;
             }
             if matches!(kind, InterruptKind::Interrupt(_))
-                && let Some(key) = status.current_idempotency_key.clone()
+                && let Some(key) = status
+                    .running
+                    .executing()
+                    .next()
+                    .map(|running| *running.key())
             {
                 self.parent
                     .store_invocation_failure(&key, &TrapType::Interrupt(kind))
                     .await;
-                self.parent.event_service().emit_invocation_finished(
-                    "interrupted while unloaded",
-                    &key,
-                    retry_was_live,
-                );
+                for running in status.running.executing() {
+                    self.parent.event_service().emit_invocation_finished(
+                        "interrupted while unloaded",
+                        running.key(),
+                        retry_was_live,
+                    );
+                }
             } else if matches!(kind, InterruptKind::Interrupt(_))
                 && retry_was_live
                 && self.parent.agent_mode() == AgentMode::Ephemeral
@@ -71,6 +77,18 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                         .store_invocation_failure(&key, &TrapType::Interrupt(kind))
                         .await;
                 }
+            } else if matches!(kind, InterruptKind::Interrupt(_))
+                && let Some(settling) = status
+                    .running
+                    .settling()
+                    .next()
+                    .map(|running| *running.key())
+            {
+                // An interrupt of the drain of an invocation that recorded its result fails the
+                // queued invocations and keeps the recorded result.
+                self.parent
+                    .store_queued_invocation_failures(Some(&settling), &TrapType::Interrupt(kind))
+                    .await;
             }
         }
         match decision {
@@ -139,10 +157,15 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
         }
         self.parent
             .stop_internal(
-                true,
+                crate::worker::StopOrigin::InvocationLoop,
                 failure_for_waiters,
                 UnloadRequest::ordinary(UnloadReason::ExplicitStop),
-                FinalWorkerState::Unloaded { startup_failure },
+                startup_failure.map_or(
+                    FinalWorkerState::Unloaded {
+                        startup_failure: None,
+                    },
+                    |error| StartupFailure::new(self.parent.agent_mode(), error).into(),
+                ),
                 pending_live_invocations,
             )
             .await;
@@ -159,7 +182,7 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
         let pending_failure = error.clone();
         self.parent
             .stop_internal(
-                true,
+                crate::worker::StopOrigin::InvocationLoop,
                 Some(pending_failure),
                 UnloadRequest::ordinary(UnloadReason::Failure),
                 FinalWorkerState::CleanupFailed(error),
@@ -253,7 +276,7 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
 
 impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
     /// Suspends the worker after the invocation loop exited
-    pub(super) async fn suspend_worker(&self, store: &Mutex<Store<Ctx>>) {
+    pub(super) async fn suspend_worker(&self, store: &Mutex<PrimaryStore<Ctx>>) {
         async {
             // Marking the worker as suspended
             store.lock().await.data().set_suspended();

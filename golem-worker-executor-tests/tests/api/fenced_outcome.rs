@@ -40,20 +40,28 @@ async fn selected_writer_fence(
         .component_dep(&context.default_environment_id, agent_counters)
         .store()
         .await?;
-    let name = agent_id!("FailingCounter", format!("fenced-selected-{failure}"));
+    let name = agent_key!("FailingCounter", format!("fenced-selected-{failure}"));
     let id = executor.start_agent(&component.id, name.clone()).await?;
     executor
         .invoke_and_await_agent(&component, &name, "add", data_value!(1u64))
         .await?;
-    let owned = OwnedAgentId::new(context.default_environment_id, &id);
+    let owned = id.clone();
     let worker = executor
         .production_active_agent(&owned)
         .await
         .unwrap()
         .primary();
     let fingerprint = worker.get_initial_worker_metadata().fingerprint;
-    let (selected, release) = executor.gate_next_invocation_outcome_append(&id).await;
+    let (selected, release) = executor
+        .gate_next_invocation_outcome_append(&id.agent_id)
+        .await;
     let key = IdempotencyKey::fresh();
+    let stored_key = golem_common::model::InvocationRequestKey::external(
+        executor.idempotency_scope(),
+        Some(&key),
+    )
+    .finalize(id.agent_id, fingerprint, "add")
+    .id();
     let caller = tokio_util::task::AbortOnDropHandle::new(tokio::spawn({
         let executor = executor.clone();
         let component = component.clone();
@@ -72,16 +80,16 @@ async fn selected_writer_fence(
         }
     }));
     tokio::time::timeout(Duration::from_secs(10), selected).await??;
-    let mut contender = Box::pin(executor.acquire_account_concurrent_agent_permit(id.clone()));
+    let mut contender = Box::pin(executor.acquire_account_concurrent_agent_permit(id.agent_id));
     assert!(futures::poll!(contender.as_mut()).is_pending());
     // Persist the selected invocation's prefix before the new owner takes over.
-    executor.commit_oplog(&id).await?;
+    executor.commit_oplog(&id.agent_id).await?;
     let entries = agent_oplog_length(deps, &context, &owned).await?;
     let prefix = worker
         .oplog()
         .read_exact(OplogIndex::INITIAL, entries)
         .await?;
-    assert_eq!(prefix.values().filter(|entry| matches!(entry, OplogEntry::AgentInvocationStarted { idempotency_key, .. } if idempotency_key == &key)).count(), 1);
+    assert_eq!(prefix.values().filter(|entry| matches!(entry, OplogEntry::AgentInvocationStarted { invocation_id: idempotency_key, .. } if idempotency_key == &stored_key)).count(), 1);
     let finished = prefix
         .values()
         .filter(|entry| matches!(entry, OplogEntry::AgentInvocationFinished { .. }))
@@ -140,6 +148,7 @@ async fn selected_writer_fence(
         .client
         .clone()
         .assign_shards(AssignShardsRequest {
+            executor_count: 1,
             shard_epochs: vec![ShardEpochEntry {
                 shard_id: Some(ShardId { value: 0 }),
                 epoch: 2,
@@ -154,6 +163,13 @@ async fn selected_writer_fence(
         assigned.result,
         Some(assign_shards_response::Result::Success(_))
     ));
+    if failure {
+        // The assignment's recovery runs the uncommitted invocation, which traps and fails the
+        // agent. Wait for that, so the retry always meets the recorded failure.
+        executor
+            .wait_for_status(&id, AgentStatus::Failed, Duration::from_secs(30))
+            .await?;
+    }
     let retried = executor
         .invoke_and_await_agent_with_key(
             &component,
@@ -169,7 +185,8 @@ async fn selected_writer_fence(
             retried.expect_err("the new owner must record the guest failure")
         );
         assert!(
-            rendered.contains("Component trapped"),
+            rendered.contains("Previous invocation failed")
+                && rendered.contains("value is too large"),
             "the fresh owner must publish the actual guest trap, got {rendered}"
         );
     } else {
@@ -201,7 +218,7 @@ async fn selected_writer_fence(
             replacement.oplog().current_oplog_index().await.as_u64(),
         )
         .await?;
-    assert_eq!(history.values().filter(|entry| matches!(entry, OplogEntry::AgentInvocationStarted { idempotency_key, .. } if idempotency_key == &key)).count(), 1, "retry must continue the original durable invocation");
+    assert_eq!(history.values().filter(|entry| matches!(entry, OplogEntry::AgentInvocationStarted { invocation_id: idempotency_key, .. } if idempotency_key == &stored_key)).count(), 1, "retry must continue the original durable invocation");
     assert_eq!(
         history
             .values()

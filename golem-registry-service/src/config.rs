@@ -15,14 +15,15 @@
 use crate::services::domain_registration::DomainRegistrationConfig;
 use golem_common::config::DbConfig;
 use golem_common::config::{ConfigLoader, DbSqliteConfig};
-use golem_common::model::Empty;
 use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::auth::{AccountRole, TokenSecret};
+use golem_common::model::golem_issuer::GolemIssuer;
 use golem_common::model::plan::{PlanId, PlanName};
 use golem_common::model::tool::BUILTIN_TOOL_OWNER_ACCOUNT_EMAIL;
 use golem_common::tracing::TracingConfig;
 use golem_common::{SafeDisplay, grpc_uri};
-use golem_service_base::config::BlobStorageConfig;
+use golem_schema::Empty;
+use golem_service_base::config::{AuditConfig, BlobStorageConfig};
 use golem_service_base::grpc::client::GrpcClientConfig;
 use golem_service_base::grpc::server::GrpcServerTlsConfig;
 use golem_service_base::http_server::HttpServerConfig;
@@ -241,6 +242,18 @@ impl McpImportResolverConfig {
 pub struct RegistryServiceConfig {
     pub tracing: TracingConfig,
     pub environment: String,
+    /// The installation's Golem issuer: the issuer of the identities of its agents, tools and
+    /// accounts. An https URL on its own host, or a `urn:golem:issuer:<uuid>` value that Golem
+    /// generated. The registry keeps it in its database. The worker service and shard manager
+    /// ask the registry for it; executor registration supplies it. Without it, the first start
+    /// generates one and stores it. A value that differs from the stored one stops startup.
+    /// Changing the issuer would change every identity. It is not the issuer of invocation session tokens
+    /// (`invocation_session_tokens.issuer`).
+    #[serde(
+        default,
+        deserialize_with = "golem_common::model::golem_issuer::deserialize_setting"
+    )]
+    pub golem_issuer: Option<GolemIssuer>,
     pub workspace: String,
     /// The address every listener of this service binds to. `0.0.0.0` accepts IPv4 only; `::`
     /// accepts both IPv6 and IPv4.
@@ -277,6 +290,48 @@ pub struct RegistryServiceConfig {
     pub http_server: HttpServerConfig,
     #[serde(default)]
     pub body_limits: RequestBodyLimits,
+    #[serde(default)]
+    pub durable_stream_routes: DurableStreamRouteLimits,
+    #[serde(default)]
+    pub audit: AuditConfig,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DurableStreamRouteLimits {
+    pub default_concurrent_readers_per_stream: u32,
+    pub max_concurrent_readers_per_stream: u32,
+    pub default_append_requests_per_second_per_stream: u32,
+    pub max_append_requests_per_second_per_stream: u32,
+}
+
+impl Default for DurableStreamRouteLimits {
+    fn default() -> Self {
+        Self {
+            default_concurrent_readers_per_stream: 16,
+            max_concurrent_readers_per_stream: 16,
+            default_append_requests_per_second_per_stream: 100,
+            max_append_requests_per_second_per_stream: 1000,
+        }
+    }
+}
+
+impl DurableStreamRouteLimits {
+    fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.default_concurrent_readers_per_stream > 0
+                && self.default_concurrent_readers_per_stream
+                    <= self.max_concurrent_readers_per_stream,
+            "durable_stream_routes reader default must be positive and no greater than the maximum"
+        );
+        anyhow::ensure!(
+            self.default_append_requests_per_second_per_stream > 0
+                && self.default_append_requests_per_second_per_stream
+                    <= self.max_append_requests_per_second_per_stream,
+            "durable_stream_routes append default must be positive and no greater than the maximum"
+        );
+        Ok(())
+    }
 }
 
 impl RegistryServiceConfig {
@@ -293,6 +348,7 @@ impl RegistryServiceConfig {
         self.mcp_oauth.validate()?;
         self.mcp_import.validate()?;
         self.http_server.validate().map_err(anyhow::Error::msg)?;
+        self.durable_stream_routes.validate()?;
         Ok(())
     }
 }
@@ -303,6 +359,10 @@ impl SafeDisplay for RegistryServiceConfig {
         let _ = writeln!(&mut result, "tracing:");
         let _ = writeln!(&mut result, "{}", self.tracing.to_safe_string_indented());
         let _ = writeln!(&mut result, "environment: {}", self.environment);
+        let _ = match &self.golem_issuer {
+            Some(golem_issuer) => writeln!(&mut result, "golem issuer: {golem_issuer}"),
+            None => writeln!(&mut result, "golem issuer: stored in the database"),
+        };
         let _ = writeln!(&mut result, "workspace: {}", self.workspace);
         let _ = writeln!(&mut result, "bind address: {}", self.bind_address);
         let _ = writeln!(&mut result, "HTTP port: {}", self.http_port);
@@ -399,6 +459,13 @@ impl SafeDisplay for RegistryServiceConfig {
             self.http_server.to_safe_string_indented()
         );
         let _ = writeln!(&mut result, "request body limits: {:?}", self.body_limits);
+        let _ = writeln!(
+            &mut result,
+            "durable stream route limits: {:?}",
+            self.durable_stream_routes
+        );
+        let _ = writeln!(&mut result, "audit:");
+        let _ = writeln!(&mut result, "{}", self.audit.to_safe_string_indented());
 
         result
     }
@@ -494,6 +561,7 @@ impl Default for RegistryServiceConfig {
         Self {
             tracing: TracingConfig::local_dev("registry-service"),
             environment: "dev".to_string(),
+            golem_issuer: None,
             workspace: "release".to_string(),
             bind_address: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             http_port: 8081,
@@ -521,6 +589,8 @@ impl Default for RegistryServiceConfig {
             mcp_import: McpImportResolverConfig::default(),
             http_server: HttpServerConfig::default(),
             body_limits: RequestBodyLimits::default(),
+            durable_stream_routes: DurableStreamRouteLimits::default(),
+            audit: AuditConfig::default(),
         }
     }
 }
@@ -942,6 +1012,7 @@ impl Default for SecuritySchemeConfig {
 
 pub fn make_config_loader() -> ConfigLoader<RegistryServiceConfig> {
     ConfigLoader::new(&PathBuf::from("config/registry-service.toml"))
+        .for_service("registry_service")
 }
 
 #[cfg(test)]
@@ -1255,6 +1326,7 @@ mod tests {
     #[test]
     pub async fn mcp_import_resolver_rejects_unrepresentable_operation_timeout() {
         use crate::bootstrap::Services;
+        use crate::services::builtin_artifact::BuiltinArtifactShutdown;
         use golem_common::config::{DbConfig, DbSqliteConfig};
 
         let mut config = RegistryServiceConfig::default();
@@ -1272,6 +1344,7 @@ mod tests {
             &config,
             &mut tasks,
             &crate::startup::StartupProgress::default(),
+            BuiltinArtifactShutdown::never(),
         )
         .await
         .err()
@@ -1314,6 +1387,7 @@ mod tests {
     #[test]
     pub async fn mcp_oauth_config_validates_before_bootstrap() {
         use crate::bootstrap::Services;
+        use crate::services::builtin_artifact::BuiltinArtifactShutdown;
         use golem_common::config::{DbConfig, DbSqliteConfig};
         use serde_json::json;
         use std::time::Duration;
@@ -1351,6 +1425,7 @@ mod tests {
             &config,
             &mut tasks,
             &crate::startup::StartupProgress::default(),
+            BuiltinArtifactShutdown::never(),
         )
         .await
         .err()

@@ -33,7 +33,12 @@ name, owner, optional request payload). *Observe* is the guest reading the resul
   (`CompletionDelivery::AtMarker`). Live and replay release recorded async events only at a
   blocked wait, at most one event per block, through the consuming Store's
   `RuntimeStore::await_guest_blocked`. Non-blocking polls and yields do not admit events; a
-  busy guest must ask through recorded synchronous host calls. A guest-facing accessor `End` without a marker is a
+  busy guest must ask through recorded synchronous host calls. A block during a synchronous
+  call (an import that its caller lowered synchronously and that has not returned; Wasmtime
+  reports it with `ImportHoldsCaller`) releases only that import's own work, its effect and
+  its result (`GuestBlockWaiter::Import`): no other guest code runs before the call returns, so
+  an event released to another task then would reach it at a point that the oplog does not
+  record. A guest-facing accessor `End` without a marker is a
   crash-after-completion and is withheld until the natural replay tail (`AtReplayTail`), never
   re-executed and never delivered early. `CompletionDiscarded` means the *guest* dropped the
   completion unread; an armed token or terminal guard torn by Store unload or executor shutdown
@@ -41,6 +46,11 @@ name, owner, optional request payload). *Observe* is the guest reading the resul
   guest never saw. The serialized direct path records no markers
   (`DurableCallSession::replay` rejects `CompletionDelivered` for a non-accessor call) and
   delivers at the host return.
+- **Delivered hooks** (`OnDelivered`, `deliver_at_accessor_terminal_with_delivered`) run inside
+  Wasmtime's event loop when the guest receives a completion. A hook must not touch the Store,
+  block or panic (the executor builds with `panic = "abort"`), and may take only a lock that no
+  holder keeps across a call into Wasmtime. Build the hook from the response, so live and replay
+  run the same hook at the same delivery.
 - **Host-internal results** retain durable Start/End and cancellation tracking, but create no
   guest-terminal observer, delivery token, delivery/discard marker, or replay-tail gate. Use
   `invoke_host_internal_access` with an outer call that owns cancellation until the host
@@ -49,9 +59,10 @@ name, owner, optional request payload). *Observe* is the guest reading the resul
 
 ## Identity on the replay path
 
-Any value replay must reproduce (idempotency keys, phantom ids, scope discriminators, span ids
+Any value replay must reproduce (idempotency keys, agent IDs, scope discriminators, span ids
 that reach the guest) derives from oplog indices or recorded data — `derive_idempotency_key`,
-`ephemeral_invocation_phantom_id` (UUIDv5 of the key). Fresh randomness or clock reads are
+`AgentId::allocated` (from the `Start` index), `AgentId::keyed` (from a recorded agent type),
+`AgentId::ephemeral_invocation` (from the owner key). Fresh randomness or clock reads are
 allowed only when appended and committed before the guest can observe them and read back on
 replay (as `caller_attempt_id` does); unrecorded guest-observable randomness is a bug.
 
@@ -71,7 +82,8 @@ Decide child authorization and protocol readiness before publishing live. Termin
 abandons replay for failure (`authoritative_replay_failure`); it must not publish over sibling
 history. A typed-loss `End` belongs to the original `Start`. Never rewind or discard another
 task's history to make repair possible. HTTP without a safe resend reports
-`http-response-incomplete`, RDBMS reports `resource-lost`, and TCP reports `connection-broken`.
+`http-response-incomplete`, RDBMS reports `resource-lost`, and TCP reports `connection-broken`
+(P2 TCP reports `connection-reset`, because P2 has no `connection-broken` code).
 UDP `ReadRemote` re-executes receive after rebind rather than manufacturing connection loss.
 
 Preview 2 HTTP is removed. Preview 3 send keeps request-body intake running while awaiting
@@ -115,7 +127,8 @@ RPC preparation does not acquire target execution capacity. An execution-needing
 invocation durably enqueues its acceptance prefix before reporting acceptance, and caller
 cancellation must not split that prefix. Settled read-only cache hits and coalesced followers do
 not persist a separate invocation, result, or alias; only the miss owner follows normal durable
-admission. Ephemeral targets are fail-stop; do not build resumption for them.
+admission. A trigger returns a handle that observes its invocation by ID, so it admits with
+`requires_own_record`, which skips the cache hit and keeps the read-only classification. Ephemeral targets are fail-stop; do not build resumption for them.
 
 Owned asynchronous RPC operations register with the owner's suspension coordinator when the
 operation starts, including before the guest consumes the result. Their passive remote waits
@@ -127,9 +140,32 @@ before suspending. Ordinary reconstruction uses the same logical RPC key. This i
 scheduling only: never gate explicit interruption or arbitrary Store loss on eligibility, and do
 not add a feature-specific recovery path or immediate restart.
 
+## Filesystem effects
+
+The invocations and tool bodies of an agent share its filesystem, and replay applies every effect
+again, so the order of effects is recorded. Run every effect of a file operation that reads or
+changes state another invocation can see, and every delivery of a file stream result, through
+`DurableWorkerCtx::filesystem_order` at the next ordering point of the operation's permission-check
+`Start` (`FilesystemOrderingPoint`), or record its whole result as stat does. Do not run such an
+effect outside it, and do not record file data. Check the permission first and the descriptor
+kind inside the effect, so a denied guest gets `NotPermitted`. A file stream keeps no generation
+handle or lease between operations.
+
+## File locks
+
+`golem:file-lock` gives the Stores of an agent the file locks that WASI lacks; the Golem SQLite VFS
+takes them where SQLite would take an operating-system lock. The owner's table
+(`worker/file_locks.rs`) holds them, and each Store holds its own in a `FileLockHolder` that
+releases them when the Store ends, also when it traps. `acquire` is one `ReadLocal` call: the live
+call waits in the table up to `file_lock_wait_timeout`, and a replayed call returns the recorded
+result without waiting. After the call, a grant makes the Store a holder in both cases, so a
+recovered Store keeps the locks its history holds and a live waiter waits for them. `release`
+records nothing: it has no result, and the guest releases at the same points in every run. A
+Store that holds a file lock is not at a snapshot boundary (`SnapshotBoundaryBlocker::HeldFileLock`).
+
 ## Durable streams
 
-- The producer's oplog (`StreamRegistered`/`StreamItems`/`StreamEnd`/`StreamCancel`) and the
+- The producer's oplog (`StreamRegistered`/`StreamItems`/`StreamTerminal`) and the
   consumer's `StreamSession` journal are the only authoritative stream state. Commit before
   `DurableLiveStreamBus::publish_committed`; the bus, readers, sockets and transports are
   resumable optimizations and must never be the only holder of an item or terminal.
@@ -137,8 +173,8 @@ not add a feature-specific recovery path or immediate restart.
 - Stream liveness is bound to the durable `AgentFingerprint` of the producer; every place a stream
   identity crosses a boundary checks it (`validate_forwarded_mapping`, producer-side
   `CorruptHistory` checks). Reject mismatches rather than reattaching to a recreated agent.
-- Every stream is finalized exactly once. Protocol terminals appended on invocation completion or
-  failure fence later guest terminals; do not add a second finalization path.
+- Every stream is finalized exactly once. The first selected terminal fences competing terminals;
+  completed replay still validates the exact recorded terminal. Do not add a second finalization path.
 - Reconstruct terminal outputs from committed records without requiring the finished consumer to
   reattach. Open agent-RPC outputs still require an active attachment before production.
 - Stream entries are hints and must stay hints: they take part in no `Start`/terminal pairing and
@@ -175,11 +211,13 @@ not add a feature-specific recovery path or immediate restart.
   not put a host task or a buffer between that durable input and the guest: what a host takes ahead
   of the body has no place among the body's recorded calls, and a replay then hands it over too
   early or, after a restart, in another order. In completed replay a read past the recorded journal
-  stays pending. A reader that is dropped cancels nothing; the end of the session cancels the unread
-  input. The records keep the session's attribution, so `has_visible_scope_descendant` consults the
-  cursor's `stream_observations` to see that such a body has started; do not send it through the
-  empty-scope shortcut. Only a native body (`EntityActivationSource::Host`) gets an attachment that
-  a host task fills.
+  stays pending. In incomplete replay it takes live input only after the natural replay tail and
+  after the body claimed every call it recorded: the cursor moves past an unclaimed `Start`, so the
+  tail alone can come before a call that the body still makes. A reader that is dropped cancels
+  nothing; the end of the session cancels the unread input. The records keep the session's
+  attribution, so `has_visible_scope_descendant` consults the cursor's `stream_observations` to see
+  that such a body has started; do not send it through the empty-scope shortcut. Only a native
+  body (`EntityActivationSource::Host`) gets an attachment that a host task fills.
 
 ## Entity bodies and tool invocations
 
@@ -212,9 +250,9 @@ rather than replaced by a recorded result.
   under the original `Start` index.
 - Trapped replay also rebuilds shared filesystem effects and partial stdout, then validates the
   exact terminal and descendants. `permanent_tool_guest_trap` in `worker/invocation.rs` accepts
-  only fixed Wasm instruction traps, not typed quotas, exhausted host policy, OOM, infrastructure
-  or lifecycle failures, regardless of retry exhaustion. Physical Store destruction retains the
-  original `Ctx` for cleanup. Supervisors independent of the caller Store cancel a failed parent's
+  only fixed Wasm instruction traps and uncaught Wasm exceptions, not typed quotas, exhausted host
+  policy, OOM, infrastructure or lifecycle failures, regardless of retry exhaustion. Physical Store
+  destruction retains the original `Ctx` for cleanup. Supervisors independent of the caller Store cancel a failed parent's
   descendants, preserve selected outcomes and unrelated siblings, and settle before result release.
   Stream completion is independent: a completed stream does not become failed with the result.
 - An entity Store's liveness is its own (`store_is_live`): `ReplayingCompleted` is never live;
@@ -244,11 +282,60 @@ Failure to load a manual-update snapshot is terminal and retains the underlying 
 Tasks spawned on the store (`tail_work.rs`) may park across invocation settlement at guest-driven
 waits, passive markerless-completion replay-tail waits after durable finalization, or a destructor's
 passive wait for sibling history. A recorded-marker wait also parks its passive progress wait
-while an `AgentInvocationFinished` lies between the cursor and the marker: a reader retained across
+while an invocation boundary (a terminal, an `AgentInvocationSettled` or another invocation's
+`AgentInvocationStarted`) lies between the cursor and the marker: a reader retained across
 invocations is consumed in a later invocation, which cannot replay until this one settles. Cursor
 operations and waits for a marker in the current invocation remain active.
-A destructor whose terminal is missing can repair only after the natural replay-to-live transition;
-if recovery returns before its Store task resumes, the next invocation can drive that repair.
-The task becomes active before performing effects or appending a terminal, and settlement waits
-for it before finishing that invocation. Work that must survive a restart belongs in the oplog,
-not in a task.
+A destructor whose terminal is missing can repair only after the natural replay-to-live transition,
+and only once the loop runs an invocation that the recorded history has not closed
+(`ReplayState::await_unclosed_invocation`).
+The task becomes active before performing effects or appending a terminal. A task keeps the
+attribution of the invocation that spawned it, also when it resumes in a later invocation, and
+counts on that invocation while it is open; work that starts or resumes after its invocation
+settled is agent-level work (`TailWorkTracker::counts`). An invocation whose result was recorded
+at the export's return settles at its own end, when its export task group exited and its own
+work is settled, or when the agent is idle; agent-level work and the work of other invocations
+never hold its `AgentInvocationSettled`. They hold only idle: on a serial agent the serial gate
+runs the Store until the agent is idle after `AgentInvocationSettled` and before the next
+`AgentInvocationStarted`, live and in replay, so every entry they record lies before the next
+start and replays there. On an agent that is not serial there is no serial gate, but the last
+invocation of a busy period waits for idle after its settlement (`InFlightPhase::AwaitingIdle`),
+so such work runs without another invocation, live and in replay. Replay runs the
+busy period's event loop, which runs such work where its entries lie, and reads the next
+`AgentInvocationStarted` only when it is at the cursor's head
+(`ReplayState::wait_for_agent_invocation_started_at_head`, which consumes nothing but hints that
+no work owns) and, while other invocations are in flight, the guest then blocks
+(`RuntimeStore::next_guest_block`), where the live start was recorded. Agent-level work reads
+the agent-level entry, never the entry of the invocation the loop focuses
+(`Invocations::key`). A stream read observer, which Wasmtime runs later and
+outside the reading task, runs under the attribution captured when the read registered it, and a
+host stream that the event loop polls keeps the invocation of the guest thread that last polled it
+(`Attributed`), so a read records for the invocation that made it, whichever invocation the loop
+runs. Other host work that the event loop polls outside any task runs as the invocation the loop
+runs (`run_event_loop_until`). The settled path settles that work before `AgentInvocationFinished`.
+Work that must survive a restart belongs in the oplog, not in a task.
+
+## Invocation anchors and the authority cut-off
+
+The result of a successful constructor and of an agent method that uses no streams is recorded
+when the guest calls `task.return`; the invocation's background work drains after it. Replay mirrors this: the
+invocation's replay anchor opens at its `AgentInvocationStarted`, replay consumes its terminal at
+the return, and the anchor closes at its `AgentInvocationSettled` or at the replay tail, where
+the Store settles it live. The invocation's `Start`/`End` entries may follow its terminal, so
+abandoned-`Start` checks and the closed-anchor rule run when the anchor closes, never at the
+terminal. The walk to the recorded `AgentInvocationSettled` runs inside the Store's event loop
+(`SettlementWalk`), so other work of the agent whose entries lie before it keeps running.
+
+The return also ends the invocation's lent authority. The export call's return signal marks the
+invocation's `ExportReturned` inside `task.return`, and the Store's `CallingHost` hook applies the
+final outcome before the next host call. From then on the authority view (`authority()`) hides
+the lent scope card: a call made after the return sees no lent card, and refuses a handle to that
+card, or to a card derived from it, for lending or as a derivation parent. Cards the agent
+derived from its own wallet stay usable. A call made before the return keeps its admitted
+authority after its awaits: read authority only through the view, and run every synchronous
+Store access of an accessor's host code that can follow an await through `with_import_access`,
+so store tasks it spawns capture the same cut-off state
+(`CapturedAttribution`). Attribution is not cut off: `invocation-id()` and the invocation key of
+background work stay the method's, and the scope card stays installed until the drain ends.
+Code that must see the installed card regardless of the caller, such as replay application of
+root cards, uses the admitted card explicitly.

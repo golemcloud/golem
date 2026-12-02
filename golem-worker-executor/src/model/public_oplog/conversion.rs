@@ -13,18 +13,261 @@
 // limitations under the License.
 
 use super::*;
+use crate::services::oplog::{
+    OplogPayloadDownloadError, OplogReadError, OplogReadSource, UnreadableOplog,
+};
+use golem_common::model::durable_stream::StreamSessionRecord;
+use golem_common::model::oplog::payload::types::{
+    PublicRpcResponse, PublicSecretDisguised, PublicToolOperationTerminal, RecordedRpcResult,
+    RecordedToolResult, RemoteResultReference, SerializableCustomToolError, SerializableToolError,
+    SerializableToolOperationTerminal, SerializableToolResultValue, SerializableToolRpcError,
+    SerializableToolStructuredResult,
+};
+use golem_common::schema::FromSchema;
+use prost::Message;
 
 pub(super) fn host_response_to_public_value(
     response: HostResponse,
 ) -> Result<TypedSchemaValue, String> {
     match response {
-        HostResponse::EntityInvocation(HostResponseEntityInvocation { result: Ok(value) }) => {
-            Ok(value)
+        HostResponse::GolemRpcInvokeAndAwait(response) => PublicRpcResponse {
+            result: response.result.into_inline()?,
         }
+        .into_typed_schema_value()
+        .map_err(|error| error.to_string()),
+        HostResponse::EntityInvocation(HostResponseEntityInvocation { result: Ok(value) }) => {
+            let terminal = SerializableToolOperationTerminal::from_value(value.value())
+                .map_err(|error| error.to_string())?;
+            PublicToolOperationTerminal {
+                body_execution: terminal.body_execution,
+                result: terminal.result.into_inline()?,
+                admission_refusal: terminal.admission_refusal,
+            }
+            .into_typed_schema_value()
+            .map_err(|error| error.to_string())
+        }
+        HostResponse::SecretDisguised(response) => PublicSecretDisguised {
+            result: response
+                .result
+                .map(|reference| format!("‹secret {}›", reference.path.join("."))),
+        }
+        .into_typed_schema_value()
+        .map_err(|error| error.to_string()),
         response => response
             .into_typed_schema_value()
             .map_err(|error| error.to_string()),
     }
+}
+
+/// Why an oplog entry has no public form.
+#[derive(Debug)]
+pub enum PublicEntryError {
+    /// A stored value of the entry does not read. It keeps the entry index and the read class.
+    Unreadable(UnreadableOplog),
+    /// The entry has no public form.
+    Other(String),
+}
+
+impl PublicEntryError {
+    /// The error of a stored payload of the entry at `index` in the oplog of `owned_agent_id`.
+    pub(super) fn unreadable(
+        owned_agent_id: &OwnedAgentId,
+        index: OplogIndex,
+        error: OplogPayloadDownloadError,
+    ) -> Self {
+        Self::Unreadable(UnreadableOplog::of_payload(
+            &owned_agent_id.agent_id,
+            "public oplog entry",
+            index,
+            error,
+        ))
+    }
+}
+
+impl From<String> for PublicEntryError {
+    fn from(error: String) -> Self {
+        Self::Other(error)
+    }
+}
+
+impl From<UnreadableOplog> for PublicEntryError {
+    fn from(error: UnreadableOplog) -> Self {
+        Self::Unreadable(error)
+    }
+}
+
+impl std::fmt::Display for PublicEntryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unreadable(error) => write!(f, "{error}"),
+            Self::Other(error) => f.write_str(error),
+        }
+    }
+}
+
+/// An unreadable oplog is `OplogFailed`, or `RecoveryRequired` when a later read can pass. Any
+/// other error is unknown.
+impl From<PublicEntryError> for WorkerExecutorError {
+    fn from(error: PublicEntryError) -> Self {
+        match error {
+            PublicEntryError::Unreadable(error) => error.into(),
+            PublicEntryError::Other(error) => WorkerExecutorError::unknown(error),
+        }
+    }
+}
+
+/// The value of the remote result that `reference` names, for the terminal at `terminal`. A read
+/// of the referenced entry or of its payload keeps its class. Any other failure is corrupt history
+/// at the terminal; its text shows no stored value.
+async fn public_remote_result(
+    reference: &RemoteResultReference,
+    terminal: OplogIndex,
+    parent: Option<OplogIndex>,
+    oplog_service: &Arc<dyn OplogService>,
+    owned_agent_id: &OwnedAgentId,
+    agent_mode: AgentMode,
+) -> Result<SchemaValue, PublicEntryError> {
+    let corrupt = |detail: String| {
+        PublicEntryError::Unreadable(UnreadableOplog::new(
+            &owned_agent_id.agent_id,
+            OplogReadError::corruption(
+                OplogReadSource::Other("public remote result"),
+                format!("invalid remote result at oplog index {terminal}: {detail}"),
+            ),
+        ))
+    };
+    let index = reference.index;
+    if index >= terminal {
+        return Err(corrupt(format!(
+            "reference {index} does not precede its terminal"
+        )));
+    }
+    let entry = oplog_service
+        .read_exact(owned_agent_id, agent_mode, index, 1)
+        .await?
+        .remove(&index)
+        .ok_or_else(|| corrupt(format!("referenced entry {index} is missing")))?;
+    let OplogEntry::StreamSession {
+        record,
+        entity_parent_start_index,
+        ..
+    } = entry
+    else {
+        return Err(corrupt(format!(
+            "reference {index} is not a session record"
+        )));
+    };
+    if entity_parent_start_index != parent {
+        return Err(corrupt(format!("reference {index} names another entity")));
+    }
+    let record: StreamSessionRecord = oplog_service
+        .download_payload(owned_agent_id, agent_mode, record)
+        .await
+        .map_err(|error| PublicEntryError::unreadable(owned_agent_id, index, error))?;
+    if !record.has_supported_format() {
+        return Err(corrupt(format!(
+            "reference {index} has an unsupported format"
+        )));
+    }
+    let StreamSessionRecord::RemoteResult(record) = record else {
+        return Err(corrupt(format!("reference {index} is not RemoteResult")));
+    };
+    if record.session_key != reference.session_key {
+        return Err(corrupt(format!("reference {index} names another session")));
+    }
+    let undecodable = || corrupt(format!("the value at {index} does not decode"));
+    let value = golem_schema::proto::golem::schema::SchemaValue::decode(record.result.as_slice())
+        .map_err(|_| undecodable())?;
+    let mut unknown_binding = None;
+    let value =
+        golem_common::schema::streaming::decode_recursive_stream_value(value, |handle, _| {
+            if handle as u128 >= record.stream_mappings.len() as u128 {
+                unknown_binding = Some(handle);
+                return Err(String::new());
+            }
+            Ok(golem_common::schema::stream::SchemaValueStream::from_host_endpoint(()))
+        })
+        .map_err(|_| match unknown_binding {
+            Some(handle) => corrupt(format!("unknown stream binding {handle} at {index}")),
+            None => undecodable(),
+        })?;
+    Ok(crate::durable_host::durable_session::strip_streams(value))
+}
+
+async fn public_host_response(
+    mut response: HostResponse,
+    terminal: OplogIndex,
+    start: OplogIndex,
+    oplog_service: &Arc<dyn OplogService>,
+    owned_agent_id: &OwnedAgentId,
+    agent_mode: AgentMode,
+) -> Result<TypedSchemaValue, PublicEntryError> {
+    match &mut response {
+        HostResponse::GolemRpcInvokeAndAwait(response) => {
+            if let RecordedRpcResult::Remote(reference) = &response.result {
+                let entry = oplog_service
+                    .read_exact(owned_agent_id, agent_mode, start, 1)
+                    .await?
+                    .remove(&start);
+                let Some(OplogEntry::Start {
+                    parent_start_index, ..
+                }) = entry
+                else {
+                    return Err(PublicEntryError::Other(
+                        "remote result response has no Start".into(),
+                    ));
+                };
+                response.result = RecordedRpcResult::Inline(Ok(public_remote_result(
+                    reference,
+                    terminal,
+                    parent_start_index,
+                    oplog_service,
+                    owned_agent_id,
+                    agent_mode,
+                )
+                .await?));
+            }
+        }
+        HostResponse::EntityInvocation(HostResponseEntityInvocation { result: Ok(value) }) => {
+            let mut tool = SerializableToolOperationTerminal::from_value(value.value())
+                .map_err(|error| error.to_string())?;
+            if let RecordedToolResult::Remote {
+                reference,
+                graph,
+                custom_error,
+            } = tool.result
+            {
+                let result = TypedSchemaValue::new(
+                    graph,
+                    public_remote_result(
+                        &reference,
+                        terminal,
+                        Some(start),
+                        oplog_service,
+                        owned_agent_id,
+                        agent_mode,
+                    )
+                    .await?,
+                );
+                tool.result = RecordedToolResult::Inline(match custom_error {
+                    Some(name) => Err(SerializableToolRpcError::RemoteToolError(Box::new(
+                        SerializableToolError::CustomError(Box::new(SerializableCustomToolError {
+                            name,
+                            payload: result,
+                        })),
+                    ))),
+                    None => Ok(SerializableToolStructuredResult {
+                        result: Some(SerializableToolResultValue::from_typed(&result)?),
+                    }),
+                });
+                *value = tool
+                    .into_typed_schema_value()
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+        _ => {}
+    }
+    Ok(host_response_to_public_value(response)?)
 }
 
 #[async_trait]
@@ -40,7 +283,10 @@ impl PublicOplogEntryOps for PublicOplogEntry {
         owner_kind: OwnerKind,
         agent_type_name: Option<&AgentTypeName>,
         component_revision: ComponentRevision,
-    ) -> Result<Self, String> {
+        claims: ClaimVisibility,
+        pinned_plugins: Option<&[InstalledPlugin]>,
+    ) -> Result<Self, PublicEntryError> {
+        let standalone = owner_kind == OwnerKind::StandaloneTool;
         let value = match value {
             golem_common::model::oplog::OplogEnrichmentEntry::CreateProjection {
                 timestamp,
@@ -48,6 +294,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
             } => {
                 let golem_common::model::oplog::CreateProjectionParameters {
                     agent_id,
+                    agent_type_name: created_agent_type_name,
                     owner_kind,
                     agent_mode,
                     component_revision,
@@ -59,20 +306,37 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                     initial_total_linear_memory_size,
                     initial_active_plugins,
                     local_agent_config,
-                    original_phantom_id,
                     instance_id,
+                    never_live,
+                    mut standalone_tool,
                 } = *parameters;
+                if !claims.is_shown()
+                    && let Some(tool) = &mut standalone_tool
+                {
+                    use golem_common::model::caller::PublicPrincipal;
+                    for principal in [&mut tool.caller.original, &mut tool.caller.immediate] {
+                        if let PublicPrincipal::User(user) = principal {
+                            user.claims = None;
+                        }
+                    }
+                }
                 let metadata = components
                     .get_metadata(owner_component_id, Some(component_revision))
                     .await
                     .map_err(|err| err.to_string())?;
 
-                let initial_plugins = metadata
-                    .metadata
-                    .owner_plugins(owner_kind, agent_type_name)
-                    .unwrap_or_default()
+                let plugins = if standalone {
+                    pinned_plugins
+                        .ok_or_else(|| "standalone owner has no activation".to_string())?
+                } else {
+                    metadata
+                        .metadata
+                        .owner_plugins(owner_kind, agent_type_name)
+                        .unwrap_or_default()
+                };
+                let initial_plugins = plugins
                     .iter()
-                    .filter(|&p| initial_active_plugins.contains(&p.environment_plugin_grant_id))
+                    .filter(|&p| initial_active_plugins.contains(&p.installation_id))
                     .cloned()
                     .map(make_plugin_installation_description)
                     .collect();
@@ -92,6 +356,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                 return Ok(PublicOplogEntry::Create(CreateParams {
                     timestamp,
                     agent_id,
+                    agent_type_name: created_agent_type_name,
                     owner_kind,
                     agent_mode,
                     component_revision,
@@ -103,16 +368,17 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                     initial_total_linear_memory_size,
                     initial_active_plugins: initial_plugins,
                     local_agent_config,
-                    original_phantom_id,
                     instance_id,
+                    never_live,
+                    standalone_tool,
                 }));
             }
             golem_common::model::oplog::OplogEnrichmentEntry::Other(value) => value,
         };
         match value {
-            OplogEntry::Create { .. } => {
-                Err("Create must be projected before enrichment".to_string())
-            }
+            OplogEntry::Create { .. } => Err(PublicEntryError::Other(
+                "Create must be projected before enrichment".to_string(),
+            )),
             OplogEntry::Start {
                 timestamp,
                 parent_start_index,
@@ -124,33 +390,18 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                 span_started,
                 denial,
             } => {
-                let request_value = if let Some(request_payload) = request {
-                    let host_request: HostRequest = oplog_service
-                        .download_payload(owned_agent_id, agent_mode, request_payload)
-                        .await?;
-
-                    let request_value = match host_request {
-                        HostRequest::EntityInvocation(request) => request.input,
-                        HostRequest::McpToolCall(request) => request.input,
-                        HostRequest::GolemRpcInvoke(inner) => HostRequest::GolemRpcInvoke(
-                            enrich_golem_rpc_invoke(components, inner).await,
+                let request_value = match request {
+                    Some(request_payload) => Some(
+                        public_host_request(
+                            oplog_index,
+                            request_payload,
+                            &oplog_service,
+                            owned_agent_id,
+                            agent_mode,
                         )
-                        .into_typed_schema_value()
-                        .map_err(|error| error.to_string())?,
-                        HostRequest::GolemRpcScheduledInvocation(inner) => {
-                            HostRequest::GolemRpcScheduledInvocation(
-                                enrich_golem_rpc_scheduled_invocation(components, inner).await,
-                            )
-                            .into_typed_schema_value()
-                            .map_err(|error| error.to_string())?
-                        }
-                        other => other
-                            .into_typed_schema_value()
-                            .map_err(|error| error.to_string())?,
-                    };
-                    Some(request_value)
-                } else {
-                    None
+                        .await?,
+                    ),
+                    None => None,
                 };
 
                 Ok(PublicOplogEntry::Start(StartParams {
@@ -176,8 +427,21 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                 let response_value = if let Some(response_payload) = response {
                     let host_response: HostResponse = oplog_service
                         .download_payload(owned_agent_id, agent_mode, response_payload)
-                        .await?;
-                    Some(host_response_to_public_value(host_response)?)
+                        .await
+                        .map_err(|error| {
+                            PublicEntryError::unreadable(owned_agent_id, oplog_index, error)
+                        })?;
+                    Some(
+                        public_host_response(
+                            host_response,
+                            oplog_index,
+                            start_index,
+                            &oplog_service,
+                            owned_agent_id,
+                            agent_mode,
+                        )
+                        .await?,
+                    )
                 } else {
                     None
                 };
@@ -200,8 +464,21 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                 let partial_value = if let Some(partial_payload) = partial {
                     let host_response: HostResponse = oplog_service
                         .download_payload(owned_agent_id, agent_mode, partial_payload)
-                        .await?;
-                    Some(host_response_to_public_value(host_response)?)
+                        .await
+                        .map_err(|error| {
+                            PublicEntryError::unreadable(owned_agent_id, oplog_index, error)
+                        })?;
+                    Some(
+                        public_host_response(
+                            host_response,
+                            oplog_index,
+                            start_index,
+                            &oplog_service,
+                            owned_agent_id,
+                            agent_mode,
+                        )
+                        .await?,
+                    )
                 } else {
                     None
                 };
@@ -231,18 +508,34 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                     start_index,
                 },
             )),
+            OplogEntry::FilesystemOrderingPoint {
+                timestamp,
+                anchor,
+                point,
+            } => Ok(PublicOplogEntry::FilesystemOrderingPoint(
+                FilesystemOrderingPointParams {
+                    timestamp,
+                    anchor,
+                    point,
+                },
+            )),
             OplogEntry::AgentInvocationStarted {
                 timestamp,
-                idempotency_key,
+                invocation_id: idempotency_key,
+                operation,
                 payload,
                 trace_id,
                 trace_states,
                 invocation_context,
                 wallet_pin,
             } => {
-                let invocation_payload: AgentInvocationPayload = oplog_service
+                let invocation_payload = oplog_service
                     .download_payload(owned_agent_id, agent_mode, payload)
-                    .await?;
+                    .await
+                    .map_err(|error| {
+                        PublicEntryError::unreadable(owned_agent_id, oplog_index, error)
+                    })?
+                    .with_operation(*operation)?;
 
                 let invocation_context_stack = InvocationContextStack::from_oplog_data(
                     trace_id,
@@ -260,6 +553,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                     agent_type_name,
                     component_revision,
                     invocation,
+                    claims,
                 )
                 .await?;
 
@@ -274,16 +568,65 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                     },
                 ))
             }
+            OplogEntry::AgentInvocationReturned {
+                timestamp,
+                invocation_id,
+                result,
+                method_name,
+                component_revision,
+            } => {
+                let result = oplog_service
+                    .download_payload(owned_agent_id, agent_mode, result)
+                    .await
+                    .map_err(|error| {
+                        PublicEntryError::unreadable(owned_agent_id, oplog_index, error)
+                    })?;
+                Ok(PublicOplogEntry::AgentInvocationReturned(
+                    golem_common::model::oplog::public_oplog_entry::AgentInvocationReturnedParams {
+                        timestamp,
+                        invocation_id,
+                        result: result
+                            .into_typed_schema_value()
+                            .map_err(|error| error.to_string())?,
+                        method_name,
+                        component_revision,
+                    },
+                ))
+            }
             OplogEntry::AgentInvocationFinished {
                 timestamp,
+                invocation_id,
                 result,
                 method_name,
                 consumed_fuel,
                 component_revision: entry_component_revision,
+                awaits_settlement: _,
             } => {
-                let invocation_result: AgentInvocationResult = oplog_service
-                    .download_payload(owned_agent_id, agent_mode, result)
-                    .await?;
+                let invocation_result: AgentInvocationResult = match result {
+                    golem_common::model::oplog::FinishedResult::Payload(payload) => oplog_service
+                        .download_payload(owned_agent_id, agent_mode, payload)
+                        .await
+                        .map_err(|error| {
+                            PublicEntryError::unreadable(owned_agent_id, oplog_index, error)
+                        })?,
+                    golem_common::model::oplog::FinishedResult::Returned(reference) => {
+                        crate::services::oplog::resolve_finished_result(
+                            &(oplog_service.as_ref(), owned_agent_id, agent_mode),
+                            oplog_index,
+                            invocation_id,
+                            golem_common::model::oplog::FinishedResult::Returned(reference),
+                        )
+                        .await
+                        .map_err(|error| {
+                            crate::services::oplog::unreadable_invocation_result(
+                                &owned_agent_id.agent_id,
+                                oplog_index,
+                                reference,
+                                error,
+                            )
+                        })?
+                    }
+                };
 
                 let public_result = agent_invocation_result_to_public(
                     components.clone(),
@@ -298,6 +641,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                 Ok(PublicOplogEntry::AgentInvocationFinished(
                     AgentInvocationFinishedParams {
                         timestamp,
+                        invocation_id,
                         result: public_result,
                         method_name,
                         consumed_fuel,
@@ -305,29 +649,57 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                     },
                 ))
             }
+            OplogEntry::AgentInvocationFailed {
+                timestamp,
+                invocation_id,
+                error,
+                start_index,
+                ..
+            } => Ok(PublicOplogEntry::AgentInvocationFailed(
+                AgentInvocationFailedParams {
+                    timestamp,
+                    invocation_id,
+                    error: error.to_string(""),
+                    start_index,
+                },
+            )),
+            OplogEntry::AgentInvocationSettled {
+                timestamp,
+                invocation_id,
+                consumed_fuel,
+            } => Ok(PublicOplogEntry::AgentInvocationSettled(
+                AgentInvocationSettledParams {
+                    timestamp,
+                    invocation_id,
+                    consumed_fuel,
+                },
+            )),
             OplogEntry::Suspend { timestamp } => {
                 Ok(PublicOplogEntry::Suspend(SuspendParams { timestamp }))
             }
             OplogEntry::Error {
                 timestamp,
                 kind,
+                invocation_id,
                 error,
                 retry_from,
                 retry_policy_state,
+                retry_at,
+                retrying_start_index,
                 ..
             } => Ok(PublicOplogEntry::Error(ErrorParams {
                 timestamp,
                 kind,
+                invocation_id,
                 error: error.to_string(""),
                 retry_from,
                 retry_policy_state: retry_policy_state.map(Into::into),
+                retry_at,
+                retrying_start_index,
             })),
             OplogEntry::RecoverySucceeded { timestamp } => Ok(PublicOplogEntry::RecoverySucceeded(
                 RecoverySucceededParams { timestamp },
             )),
-            OplogEntry::Jump {
-                timestamp, jump, ..
-            } => Ok(PublicOplogEntry::Jump(JumpParams { timestamp, jump })),
             OplogEntry::Interrupted { timestamp } => {
                 Ok(PublicOplogEntry::Interrupted(InterruptedParams {
                     timestamp,
@@ -339,15 +711,20 @@ impl PublicOplogEntryOps for PublicOplogEntry {
             OplogEntry::PendingAgentInvocation {
                 timestamp,
                 not_before,
-                idempotency_key,
+                invocation_id: idempotency_key,
+                operation,
                 payload,
                 trace_id,
                 trace_states,
                 invocation_context,
             } => {
-                let invocation_payload: AgentInvocationPayload = oplog_service
+                let invocation_payload = oplog_service
                     .download_payload(owned_agent_id, agent_mode, payload)
-                    .await?;
+                    .await
+                    .map_err(|error| {
+                        PublicEntryError::unreadable(owned_agent_id, oplog_index, error)
+                    })?
+                    .with_operation(*operation)?;
 
                 let invocation_context_stack = InvocationContextStack::from_oplog_data(
                     trace_id,
@@ -365,6 +742,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                     agent_type_name,
                     component_revision,
                     invocation,
+                    claims,
                 )
                 .await?;
 
@@ -380,6 +758,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                 timestamp,
                 description,
                 update_attempt_index,
+                requester,
             } => {
                 let target_revision = *description.target_revision();
                 let public_description = match description {
@@ -399,7 +778,10 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                     } => {
                         let bytes = oplog_service
                             .download_payload(owned_agent_id, agent_mode, payload)
-                            .await?;
+                            .await
+                            .map_err(|error| {
+                                PublicEntryError::unreadable(owned_agent_id, oplog_index, error)
+                            })?;
                         PublicUpdateDescription::SnapshotBased(SnapshotBasedUpdateParameters {
                             payload: bytes,
                             mime_type,
@@ -412,6 +794,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                     target_revision,
                     description: public_description,
                     update_attempt_index: update_attempt_index.unwrap_or(oplog_index),
+                    requester: PublicCaller::new(&requester, claims),
                 }))
             }
             OplogEntry::SuccessfulUpdate {
@@ -421,6 +804,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                 new_total_linear_memory_size: _,
                 new_active_plugins,
                 snapshot_assisted_details,
+                bootstrap,
             } => {
                 let metadata = components
                     .get_metadata(owner_component_id, Some(target_revision))
@@ -432,7 +816,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                     .owner_plugins(owner_kind, agent_type_name)
                     .unwrap_or_default()
                     .iter()
-                    .filter(|&p| new_active_plugins.contains(&p.environment_plugin_grant_id))
+                    .filter(|&p| new_active_plugins.contains(&p.installation_id))
                     .cloned()
                     .map(make_plugin_installation_description)
                     .collect();
@@ -450,6 +834,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                             snapshot_index: details.snapshot_index,
                         }
                     }),
+                    bootstrap,
                 }))
             }
             OplogEntry::FailedUpdate {
@@ -459,11 +844,26 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                 snapshot_assisted_details,
                 update_attempt_index,
                 snapshot_fault: _,
+                failure_class,
+                divergence,
             } => Ok(PublicOplogEntry::FailedUpdate(FailedUpdateParams {
                 timestamp,
                 target_revision,
                 details,
                 update_attempt_index,
+                failure_class,
+                divergence: match divergence {
+                    Some(divergence) => Some(
+                        with_expected_request(
+                            divergence,
+                            &oplog_service,
+                            owned_agent_id,
+                            agent_mode,
+                        )
+                        .await,
+                    ),
+                    None => None,
+                },
                 snapshot_assisted_details: snapshot_assisted_details.map(|details| {
                     PublicFailedSnapshotAssistedUpdateDetails {
                         pending_update_index: details.pending_update_index,
@@ -478,6 +878,14 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                     timestamp,
                     delta,
                 }))
+            }
+            OplogEntry::MemorySizeReconciled { timestamp, bytes } => {
+                Ok(PublicOplogEntry::MemorySizeReconciled(
+                    golem_common::model::oplog::public_oplog_entry::MemorySizeReconciledParams {
+                        timestamp,
+                        bytes,
+                    },
+                ))
             }
             OplogEntry::CreateResource {
                 timestamp,
@@ -524,7 +932,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
             }
             OplogEntry::ActivatePlugin {
                 timestamp,
-                plugin_grant_id,
+                installation_id,
             } => {
                 let metadata = components
                     .get_metadata(owner_component_id, Some(component_revision))
@@ -537,7 +945,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                     .and_then(|plugins| {
                         plugins
                             .iter()
-                            .find(|p| p.environment_plugin_grant_id == plugin_grant_id)
+                            .find(|p| p.installation_id == installation_id)
                     })
                     .cloned()
                     .ok_or("plugin not found in metadata".to_string())?;
@@ -550,7 +958,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
             }
             OplogEntry::DeactivatePlugin {
                 timestamp,
-                plugin_grant_id,
+                installation_id,
             } => {
                 let metadata = components
                     .get_metadata(owner_component_id, Some(component_revision))
@@ -563,7 +971,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                     .and_then(|plugins| {
                         plugins
                             .iter()
-                            .find(|p| p.environment_plugin_grant_id == plugin_grant_id)
+                            .find(|p| p.installation_id == installation_id)
                     })
                     .cloned()
                     .ok_or("plugin not found in metadata".to_string())?;
@@ -583,11 +991,11 @@ impl PublicOplogEntryOps for PublicOplogEntry {
             })),
             OplogEntry::CancelPendingInvocation {
                 timestamp,
-                idempotency_key,
+                invocation_id,
             } => Ok(PublicOplogEntry::CancelPendingInvocation(
                 CancelPendingInvocationParams {
                     timestamp,
-                    idempotency_key,
+                    invocation_id,
                 },
             )),
             OplogEntry::BeginRemoteTransaction {
@@ -641,11 +1049,15 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                 data,
                 mime_type,
                 filesystem_snapshot,
+                bootstrap,
                 ..
             } => {
                 let bytes: Vec<u8> = oplog_service
                     .download_payload(owned_agent_id, agent_mode, data)
-                    .await?;
+                    .await
+                    .map_err(|error| {
+                        PublicEntryError::unreadable(owned_agent_id, oplog_index, error)
+                    })?;
 
                 let snapshot_data = raw_snapshot_to_public(RawSnapshotData {
                     data: bytes,
@@ -656,6 +1068,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                     timestamp,
                     data: snapshot_data,
                     filesystem_snapshot: filesystem_snapshot.map(String::from),
+                    bootstrap,
                 }))
             }
             OplogEntry::SnapshotConfirmed {
@@ -679,33 +1092,40 @@ impl PublicOplogEntryOps for PublicOplogEntry {
             })),
             OplogEntry::OplogProcessorCheckpoint {
                 timestamp,
-                plugin_grant_id,
+                installation_id,
+                source_component_revision,
                 target_agent_id,
                 confirmed_up_to,
                 sending_up_to,
                 last_batch_start,
+                ..
             } => {
-                let metadata = components
-                    .get_metadata(owner_component_id, Some(component_revision))
-                    .await
-                    .map_err(|err| err.to_string())?;
-
-                let plugin_installation = metadata
-                    .metadata
-                    .owner_plugins(owner_kind, agent_type_name)
-                    .and_then(|plugins| {
-                        plugins
-                            .iter()
-                            .find(|p| p.environment_plugin_grant_id == plugin_grant_id)
-                    })
-                    .cloned()
-                    .ok_or("plugin not found in metadata".to_string())?;
+                let plugin_installation = if standalone {
+                    pinned_plugins
+                        .ok_or_else(|| "standalone owner has no activation".to_string())?
+                        .iter()
+                        .find(|p| p.installation_id == installation_id)
+                        .cloned()
+                } else {
+                    components
+                        .get_metadata(owner_component_id, Some(source_component_revision))
+                        .await
+                        .map_err(|err| err.to_string())?
+                        .metadata
+                        .owner_plugins(owner_kind, agent_type_name)
+                        .unwrap_or_default()
+                        .iter()
+                        .find(|p| p.installation_id == installation_id)
+                        .cloned()
+                }
+                .ok_or("plugin not found in metadata".to_string())?;
 
                 let desc = make_plugin_installation_description(plugin_installation);
                 Ok(PublicOplogEntry::OplogProcessorCheckpoint(
                     OplogProcessorCheckpointParams {
                         timestamp,
                         plugin: desc,
+                        source_component_revision,
                         target_agent_id,
                         confirmed_up_to,
                         sending_up_to,
@@ -714,15 +1134,26 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                 ))
             }
             OplogEntry::SetRetryPolicy {
-                timestamp, policy, ..
+                timestamp,
+                invocation_id,
+                policy,
+                ..
             } => Ok(PublicOplogEntry::SetRetryPolicy(SetRetryPolicyParams {
                 timestamp,
+                invocation_id,
                 policy: (*policy).into(),
             })),
             OplogEntry::RemoveRetryPolicy {
-                timestamp, name, ..
+                timestamp,
+                invocation_id,
+                name,
+                ..
             } => Ok(PublicOplogEntry::RemoveRetryPolicy(
-                RemoveRetryPolicyParams { timestamp, name },
+                RemoveRetryPolicyParams {
+                    timestamp,
+                    invocation_id,
+                    name,
+                },
             )),
             OplogEntry::CardRevoked {
                 timestamp,
@@ -754,7 +1185,10 @@ impl PublicOplogEntryOps for PublicOplogEntry {
             } => {
                 let host_request: HostRequest = oplog_service
                     .download_payload(owned_agent_id, agent_mode, payload)
-                    .await?;
+                    .await
+                    .map_err(|error| {
+                        PublicEntryError::unreadable(owned_agent_id, oplog_index, error)
+                    })?;
 
                 Ok(PublicOplogEntry::HostStreamFrame(HostStreamFrameParams {
                     timestamp,
@@ -770,7 +1204,10 @@ impl PublicOplogEntryOps for PublicOplogEntry {
             } => {
                 let record = oplog_service
                     .download_payload(owned_agent_id, agent_mode, record)
-                    .await?;
+                    .await
+                    .map_err(|error| {
+                        PublicEntryError::unreadable(owned_agent_id, oplog_index, error)
+                    })?;
                 Ok(PublicOplogEntry::StreamRegistered(StreamRegisteredParams {
                     timestamp,
                     record: record
@@ -804,7 +1241,10 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                     Some(payload) => Some(
                         oplog_service
                             .download_payload(owned_agent_id, agent_mode, payload)
-                            .await?,
+                            .await
+                            .map_err(|error| {
+                                PublicEntryError::unreadable(owned_agent_id, oplog_index, error)
+                            })?,
                     ),
                     None => None,
                 };
@@ -823,7 +1263,10 @@ impl PublicOplogEntryOps for PublicOplogEntry {
             } => {
                 let record = oplog_service
                     .download_payload(owned_agent_id, agent_mode, record)
-                    .await?;
+                    .await
+                    .map_err(|error| {
+                        PublicEntryError::unreadable(owned_agent_id, oplog_index, error)
+                    })?;
                 Ok(PublicOplogEntry::StreamItems(StreamItemsParams {
                     timestamp,
                     record: record
@@ -831,26 +1274,16 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                         .map_err(|e| e.to_string())?,
                 }))
             }
-            OplogEntry::StreamEnd {
+            OplogEntry::StreamTerminal {
                 timestamp, record, ..
             } => {
                 let record = oplog_service
                     .download_payload(owned_agent_id, agent_mode, record)
-                    .await?;
-                Ok(PublicOplogEntry::StreamEnd(StreamEndParams {
-                    timestamp,
-                    record: record
-                        .into_typed_schema_value()
-                        .map_err(|e| e.to_string())?,
-                }))
-            }
-            OplogEntry::StreamCancel {
-                timestamp, record, ..
-            } => {
-                let record = oplog_service
-                    .download_payload(owned_agent_id, agent_mode, record)
-                    .await?;
-                Ok(PublicOplogEntry::StreamCancel(StreamCancelParams {
+                    .await
+                    .map_err(|error| {
+                        PublicEntryError::unreadable(owned_agent_id, oplog_index, error)
+                    })?;
+                Ok(PublicOplogEntry::StreamTerminal(StreamTerminalParams {
                     timestamp,
                     record: record
                         .into_typed_schema_value()
@@ -862,7 +1295,10 @@ impl PublicOplogEntryOps for PublicOplogEntry {
             } => {
                 let record = oplog_service
                     .download_payload(owned_agent_id, agent_mode, record)
-                    .await?;
+                    .await
+                    .map_err(|error| {
+                        PublicEntryError::unreadable(owned_agent_id, oplog_index, error)
+                    })?;
                 Ok(PublicOplogEntry::StreamSession(StreamSessionParams {
                     timestamp,
                     record: record
@@ -902,6 +1338,12 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                     reason,
                 },
             )),
+            OplogEntry::SecretStandInCreated { timestamp, mapping } => Ok(
+                PublicOplogEntry::SecretStandInCreated(SecretStandInCreatedParams {
+                    timestamp,
+                    secret: format!("‹secret {}›", mapping.path.join(".")),
+                }),
+            ),
             OplogEntry::CardDerived {
                 timestamp,
                 card,
@@ -981,10 +1423,90 @@ fn make_plugin_installation_description(
     installation: InstalledPlugin,
 ) -> PluginInstallationDescription {
     PluginInstallationDescription {
-        environment_plugin_grant_id: installation.environment_plugin_grant_id,
+        installation_id: installation.installation_id,
+        installation_name: installation.installation_name,
         plugin_priority: installation.priority,
         plugin_name: installation.plugin_name,
         plugin_version: installation.plugin_version,
         parameters: installation.parameters,
     }
+}
+
+/// The public value of the request of the recorded `Start` at `oplog_index`.
+async fn public_host_request(
+    oplog_index: OplogIndex,
+    request_payload: OplogPayload<HostRequest>,
+    oplog_service: &Arc<dyn OplogService>,
+    owned_agent_id: &OwnedAgentId,
+    agent_mode: AgentMode,
+) -> Result<TypedSchemaValue, PublicEntryError> {
+    let host_request: HostRequest = oplog_service
+        .download_payload(owned_agent_id, agent_mode, request_payload)
+        .await
+        .map_err(|error| PublicEntryError::unreadable(owned_agent_id, oplog_index, error))?;
+
+    match host_request {
+        HostRequest::EntityInvocation(request) => Ok(request.input),
+        HostRequest::McpToolCall(request) => Ok(request.input),
+        // The enrich request of an oplog processor holds the raw entries of its batch, with the
+        // claims of their callers. The public form keeps only the entry indexes, so no reader of
+        // the processor's oplog gets the claims.
+        HostRequest::GolemApiOplogEnrich(mut inner) => {
+            for (_, entry) in &mut inner.entries {
+                entry.clear();
+            }
+            Ok(HostRequest::GolemApiOplogEnrich(inner)
+                .into_typed_schema_value()
+                .map_err(|error| error.to_string())?)
+        }
+        other => Ok(other
+            .into_typed_schema_value()
+            .map_err(|error| error.to_string())?),
+    }
+}
+
+/// `divergence` with the request of its expected host call, which the recorded `Start` at the
+/// index of the divergence holds, projected like the request of a public `Start`. The request
+/// stays unknown when the entry at the index is not a `Start` of the same function or its
+/// request does not read.
+pub(crate) async fn with_expected_request(
+    mut divergence: Box<ReplayDivergence>,
+    oplog_service: &Arc<dyn OplogService>,
+    owned_agent_id: &OwnedAgentId,
+    agent_mode: AgentMode,
+) -> Box<ReplayDivergence> {
+    let ReplayStep::HostCall(expected) = &mut divergence.expected else {
+        return divergence;
+    };
+    if expected.request.is_some() || !expected.carries_request {
+        return divergence;
+    }
+    let index = divergence.oplog_index;
+    let request = match oplog_service
+        .read_exact(owned_agent_id, agent_mode, index, 1)
+        .await
+        .map(|mut entries| entries.remove(&index))
+    {
+        Ok(Some(OplogEntry::Start {
+            function_name,
+            request: Some(request),
+            ..
+        })) if function_name.to_string() == expected.function_name => {
+            public_host_request(index, request, oplog_service, owned_agent_id, agent_mode)
+                .await
+                .map_err(|error| error.to_string())
+        }
+        Ok(_) => Err(format!(
+            "the entry at {index} is not a Start of {} with a request",
+            expected.function_name
+        )),
+        Err(error) => Err(error.to_string()),
+    };
+    match request {
+        Ok(request) => expected.request = Some(Box::new(request)),
+        Err(error) => {
+            tracing::error!(%index, %error, "Failed to read the expected request of a replay divergence")
+        }
+    }
+    divergence
 }

@@ -14,45 +14,21 @@
 
 //! S19 — one executor's clock moved half a minute behind the cluster.
 //!
-//! [`crate::chaos::skew`] carries the argument: why a uniformly wrong clock is
-//! invisible from inside, why the quota lease is the only place two clocks are
-//! compared, why the offset is negative and why it is thirty seconds. This
-//! module is the choreography that produces the numbers that argument needs.
+//! [`crate::chaos::skew`] explains the clock probes and quota latency report.
 //!
 //! ### What is expected to happen
 //!
-//! Read out of `quota_state.rs` and `services/quota.rs`, and it is worth stating
-//! ahead of the run because it decides what the phases have to be long enough to
-//! contain.
-//!
-//! The shard-manager keeps one lease per pod per resource. The executor renews
-//! when it believes fewer than `RENEWAL_THRESHOLD` remain of a
-//! `LEASE_DURATION`-long lease, and it makes that judgement by subtracting its
-//! own clock from an `expires_at` the shard-manager minted. A pod running thirty
-//! seconds behind therefore believes it has thirty seconds more headroom than it
-//! has, and renews after its lease has already expired by the granting clock.
-//!
-//! What happens next depends on whether anyone else touched the resource in
-//! between, because expiry is lazy: `reclaim_expired` runs only inside
-//! `acquire_lease` and `renew_lease`. If the healthy executor renews the same
-//! resource inside that window, the skewed pod's lease is reclaimed and its own
-//! renewal comes back `LeaseNotFound`. The executor marks the lease `Lost`, and
-//! reservations queued against it park until the next loop re-acquires. That
-//! park is the observable: a latency spike on the skewed executor's quota agents
-//! and nothing at all on the other executor's.
-//!
-//! This is why the quota population spans **both** executors rather than being
-//! pinned to the skewed one, which is where the scenario departs from the
-//! ticket. A skewed pod alone renews late, rescues its own lease and nothing
-//! ever notices.
+//! The executor uses its monotonic clock to check quota lease expiry and
+//! renewal eligibility. The backward wall clock step does not defer renewal
+//! by 30 seconds. The wall clock can still affect waiter credit and scheduled
+//! actions. Quota agents in both placement groups provide latency samples.
 //!
 //! ### The choreography
 //!
 //! 1. **Warm up** the quota agents, the durable agents and the schedule
 //!    targets, so the skew lands on a live population.
 //! 2. **Select** the executor owning the largest share of the *quota* agents,
-//!    and name it for the workflow. Quota rather than anything else because that
-//!    is the population the fault can actually reach.
+//!    and name it for the workflow.
 //! 3. **Baseline** — mixed workload and registrations together, then a round of
 //!    clock probes that should read about zero on both sides. Those are archived
 //!    rather than judged, and they are what separates a broken probe from a
@@ -85,7 +61,7 @@ use crate::chaos::summary::{
 };
 use crate::chaos::workload::{PhaseMarker, WorkloadContext};
 use crate::chaos::{ScenarioCode, ScenarioConfig, probe, scheduled, skew, workload};
-use chrono::Utc;
+
 use golem_test_framework::config::{BenchmarkTestDependencies, TestDependencies};
 use golem_test_framework::dsl::TestDsl;
 use std::collections::BTreeSet;
@@ -95,14 +71,7 @@ use tracing::{info, warn};
 /// Where in the fault window the clock probes are taken, as fractions of it.
 ///
 /// Three rather than one, because the reading is a median and one probe round
-/// that happened to catch a slow invocation would decide the run. Spread rather
-/// than bunched, because the renewal cycle this scenario disturbs is tens of
-/// seconds long and a burst of readings inside one cycle is one reading.
-///
-/// None of them is at the very start: Chaos Mesh reports `AllInjected` when the
-/// pod's clock has been stepped, but the executor only acts on it at its next
-/// renewal, and a probe before then would read the skew correctly while the
-/// quota cells around it described an undisturbed pod.
+/// that happened to catch a slow invocation would decide the run.
 const PROBE_FRACTIONS: [f64; 3] = [0.25, 0.5, 0.75];
 
 /// Where in the fault window the assignment is sampled, as a fraction of it.
@@ -120,7 +89,7 @@ pub async fn run(
     signals: &FaultSignals,
     outputs: &OutputPaths,
 ) -> anyhow::Result<ChaosResult> {
-    let started_at = Utc::now();
+    let started_at = jiff::Timestamp::now();
     let workload_config = config.require_workload()?;
     let scheduled_config = config.require_scheduled()?;
     let skew_config = config.require_skew()?;
@@ -240,11 +209,8 @@ pub async fn run(
 
     // ── Aim ─────────────────────────────────────────────────────────────────
     //
-    // On the quota agents, because they are the only population the fault can
-    // reach: a lease is the one thing here that one machine mints and another
-    // judges. The schedule targets are classified against whichever executor
-    // this picks rather than choosing it, since they are along to measure what
-    // the skew cost, not to decide where it lands.
+    // Select the faulted executor from the quota agents. The schedule targets
+    // are classified against the selected executor.
     let subject = split::quota_subject(&ctx);
     let split = match split::select(subject, deps, &quota_agents).await {
         Ok(split) => split,
@@ -265,11 +231,7 @@ pub async fn run(
     };
     selection = Some(split.clone());
 
-    // The healthy executor has to hold quota agents too, or the fault is inert
-    // by construction: the shard-manager only reclaims an expired lease when
-    // some *other* pod touches the same resource, so with every agent on one
-    // executor the skewed pod renews late, rescues its own lease and nothing
-    // disagrees. Refused before the window rather than reported after it.
+    // Require quota agents in the control group before starting the fault.
     if split.elsewhere.is_empty() {
         warn!("S19: every quota agent landed on one executor, so nothing can contend for a lease");
         let records = history.snapshot();
@@ -336,7 +298,7 @@ pub async fn run(
         targets.len(),
         config.phases.baseline()
     );
-    phases.baseline = Some(PhaseWindow::started(Utc::now()));
+    phases.baseline = Some(PhaseWindow::started(jiff::Timestamp::now()));
     let mixed = workload::start(ctx.clone(), workload_config);
     let registrations = scheduled::start(ctx.clone(), &targets, scheduled_config);
     tokio::time::sleep(config.phases.baseline()).await;
@@ -351,7 +313,7 @@ pub async fn run(
     probes.extend(skew::probe_round(&ctx, &split, skew_config.probes_per_round).await);
 
     if let Some(window) = phases.baseline.as_mut() {
-        window.end(Utc::now());
+        window.end(jiff::Timestamp::now());
     }
 
     let baseline_operations = history.confirmed_in_phase(Phase::Baseline);
@@ -418,7 +380,7 @@ pub async fn run(
     );
     signals.write_baseline_ready(&BaselineReady {
         scenario_code: ScenarioCode::S19.as_str().to_string(),
-        ready_at: Utc::now(),
+        ready_at: jiff::Timestamp::now(),
         baseline_operations,
         fault_target: Some(FaultTarget {
             pod_address: split.pod_address.clone(),
@@ -517,7 +479,7 @@ pub async fn run(
 
     // ── Recovery ────────────────────────────────────────────────────────────
     ctx.phase.set(Phase::Recovery);
-    phases.recovery = Some(PhaseWindow::started(Utc::now()));
+    phases.recovery = Some(PhaseWindow::started(jiff::Timestamp::now()));
     info!(
         "S19: recovery phase, running for {:?}",
         config.phases.recovery()
@@ -528,7 +490,7 @@ pub async fn run(
     mixed.stop().await;
     registrations.stop().await;
     if let Some(window) = phases.recovery.as_mut() {
-        window.end(Utc::now());
+        window.end(jiff::Timestamp::now());
     }
     if skipped > 0 {
         attention_extra.push(Note::attention(format!(

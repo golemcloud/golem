@@ -14,13 +14,17 @@
 
 use crate::base_model::account::AccountId;
 use crate::base_model::agent::{AgentMode, OwnerKind};
-use crate::base_model::environment_plugin_grant::EnvironmentPluginGrantId;
-use crate::base_model::{AgentId, OplogIndex};
+use crate::base_model::caller::Caller;
+use crate::base_model::component::PluginInstallationId;
+use crate::base_model::regions::OplogRegion;
+use crate::base_model::{AgentId, IdempotencyKey, OplogIndex};
 use crate::model::Timestamp;
 use crate::model::agent::UntypedAgentConfigEntry;
 use crate::model::component::ComponentRevision;
 use crate::model::environment::EnvironmentId;
-use crate::model::invocation_context::{AttributeValue, InvocationContextSpan, SpanId, TraceId};
+use crate::model::invocation_context::{
+    AttributeValue, InvocationContextSpan, InvocationContextStack, SpanId, TraceId,
+};
 use crate::model::oplog::{OplogEntry, OplogPayload};
 use crate::model::quota::ResourceName;
 use desert_rust::{
@@ -28,20 +32,45 @@ use desert_rust::{
     SerializationContext,
 };
 use nonempty_collections::NEVec;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::{Display, Formatter};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use uuid::Uuid;
+
+/// The value returned before an invocation's output streams end.
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    BinaryCodec,
+    golem_schema_derive::IntoSchema,
+    golem_schema_derive::FromSchema,
+)]
+pub struct ReturnedValue {
+    pub value: Vec<u8>,
+    pub stream_bindings: Vec<crate::model::durable_stream::StreamBindingRecord>,
+}
+
+/// A completed invocation owns its scalar payload or refers to its stream-bearing return.
+#[derive(Clone, Debug, PartialEq, BinaryCodec)]
+pub enum FinishedResult {
+    Payload(OplogPayload<crate::model::AgentInvocationResult>),
+    Returned(OplogIndex),
+}
 
 #[derive(Clone, Debug, PartialEq, BinaryCodec)]
 #[desert(evolution())]
 pub struct CreateParameters {
     pub component_id: crate::model::component::ComponentId,
     pub agent_type_name: Option<crate::model::agent::AgentTypeName>,
-    /// Full structural type and parameter text, without a phantom suffix.
-    /// Phantom, ephemeral, fork and component-baseline owners have no canonical key.
+    /// Full structural `Type(params)` text of the key that the agent owns. Only a keyed
+    /// durable agent owns its key; agents created without a key, ephemeral agents, forks
+    /// and other owners have none.
     pub canonical_key: Option<String>,
+    /// The canonical constructor parameter text of a component agent, without its type
+    /// name. Every component agent has it, keyed or not.
+    pub constructor_parameters: Option<String>,
     pub agent_id: AgentId,
     pub owner_kind: OwnerKind,
     pub agent_mode: AgentMode,
@@ -52,10 +81,91 @@ pub struct CreateParameters {
     pub parent: Option<AgentId>,
     pub component_size: u64,
     pub initial_total_linear_memory_size: u64,
-    pub initial_active_plugins: HashSet<EnvironmentPluginGrantId>,
+    pub initial_active_plugins: HashSet<PluginInstallationId>,
     pub local_agent_config: Vec<UntypedAgentConfigEntry>,
-    pub original_phantom_id: Option<Uuid>,
     pub instance_id: Uuid,
+    pub create_request: CreateRequest,
+    pub standalone_tool: Option<Box<StandaloneToolInvocation>>,
+    /// Whether the owner is a never-live sandbox. A marked owner reports the `Sandboxed` status.
+    /// The mark never changes after the `Create` entry.
+    pub never_live: bool,
+}
+
+/// The identity of the standalone invocation that owns this oplog.
+#[derive(Clone, Debug, PartialEq, BinaryCodec)]
+#[desert(evolution())]
+pub struct StandaloneToolInvocation {
+    pub tool_name: crate::model::tool::ToolName,
+    pub command_path: Vec<String>,
+    pub invocation_id: crate::model::InvocationId,
+    pub caller: Caller,
+    pub activation: crate::model::tool::ToolActivationSnapshot,
+}
+
+impl StandaloneToolInvocation {
+    pub fn public(
+        &self,
+        claims: crate::model::caller::ClaimVisibility,
+    ) -> crate::model::oplog::PublicStandaloneToolInvocation {
+        crate::model::oplog::PublicStandaloneToolInvocation {
+            tool_name: self.tool_name.clone(),
+            command_path: self.command_path.clone(),
+            invocation_id: self.invocation_id,
+            caller: crate::model::caller::PublicCaller::new(&self.caller, claims),
+        }
+    }
+}
+
+/// The request that created an owner: its kind, its idempotency key, and the caller and
+/// invocation context of its creator.
+#[derive(Clone, Debug, PartialEq, BinaryCodec)]
+#[desert(evolution())]
+pub struct CreateRequest {
+    pub kind: CreateRequestKind,
+    pub idempotency_key: Option<IdempotencyKey>,
+    pub caller: Caller,
+    pub trace_id: TraceId,
+    pub trace_states: Vec<String>,
+    pub invocation_context: Vec<SpanData>,
+}
+
+impl CreateRequest {
+    pub fn new(
+        kind: CreateRequestKind,
+        idempotency_key: Option<IdempotencyKey>,
+        caller: Caller,
+        invocation_context: &InvocationContextStack,
+    ) -> Self {
+        Self {
+            kind,
+            idempotency_key,
+            caller,
+            trace_id: invocation_context.trace_id.clone(),
+            trace_states: invocation_context.trace_states.clone(),
+            invocation_context: invocation_context.to_oplog_data(),
+        }
+    }
+
+    pub fn invocation_context(&self) -> InvocationContextStack {
+        InvocationContextStack::from_oplog_data(
+            self.trace_id.clone(),
+            self.trace_states.clone(),
+            self.invocation_context.clone(),
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, BinaryCodec)]
+#[desert(evolution())]
+pub enum CreateRequestKind {
+    /// Creates the owner unless it exists, and otherwise joins it.
+    GetOrCreate,
+    /// Creates the owner only if it does not exist yet.
+    Exclusive,
+    /// Creates an owner without a key.
+    Unkeyed,
+    /// Copies another owner's history.
+    Fork,
 }
 
 /// Supplied oplog observations do not establish ownership of a canonical key.
@@ -73,6 +183,7 @@ pub enum OplogEnrichmentEntry {
 #[desert(evolution())]
 pub struct CreateProjectionParameters {
     pub agent_id: AgentId,
+    pub agent_type_name: Option<crate::model::agent::AgentTypeName>,
     pub owner_kind: OwnerKind,
     pub agent_mode: AgentMode,
     pub component_revision: ComponentRevision,
@@ -82,18 +193,20 @@ pub struct CreateProjectionParameters {
     pub parent: Option<AgentId>,
     pub component_size: u64,
     pub initial_total_linear_memory_size: u64,
-    pub initial_active_plugins: HashSet<EnvironmentPluginGrantId>,
+    pub initial_active_plugins: HashSet<PluginInstallationId>,
     pub local_agent_config: Vec<UntypedAgentConfigEntry>,
-    pub original_phantom_id: Option<Uuid>,
     pub instance_id: Uuid,
+    pub never_live: bool,
+    pub standalone_tool: Option<crate::model::oplog::PublicStandaloneToolInvocation>,
 }
 
 impl From<CreateParameters> for CreateProjectionParameters {
     fn from(value: CreateParameters) -> Self {
         let CreateParameters {
             component_id: _,
-            agent_type_name: _,
+            agent_type_name,
             canonical_key: _,
+            constructor_parameters: _,
             agent_id,
             owner_kind,
             agent_mode,
@@ -106,11 +219,14 @@ impl From<CreateParameters> for CreateProjectionParameters {
             initial_total_linear_memory_size,
             initial_active_plugins,
             local_agent_config,
-            original_phantom_id,
             instance_id,
+            create_request: _,
+            standalone_tool,
+            never_live,
         } = value;
         Self {
             agent_id,
+            agent_type_name,
             owner_kind,
             agent_mode,
             component_revision,
@@ -122,8 +238,10 @@ impl From<CreateParameters> for CreateProjectionParameters {
             initial_total_linear_memory_size,
             initial_active_plugins,
             local_agent_config,
-            original_phantom_id,
             instance_id,
+            never_live,
+            standalone_tool: standalone_tool
+                .map(|tool| tool.public(crate::model::caller::ClaimVisibility::Shown)),
         }
     }
 }
@@ -146,17 +264,23 @@ impl From<OplogEntry> for OplogEnrichmentEntry {
 /// A map of attributes, serialized as WIT `list<attribute>` where attribute is a record `{ key: string, value: attribute-value }`
 #[derive(Debug, Clone, PartialEq, BinaryCodec)]
 #[desert(transparent)]
-pub struct AttributeMap(pub HashMap<String, AttributeValue>);
+pub struct AttributeMap(pub BTreeMap<String, AttributeValue>);
 
 #[derive(Clone, Debug, PartialEq, Eq, BinaryCodec)]
 #[desert(evolution())]
 pub enum DurableStreamEventSummary {
     Registered,
-    Items { item_count: u64 },
-    End { outcome: DurableStreamOutcome },
-    Cancelled,
+    Items {
+        item_count: u64,
+    },
+    Terminal {
+        outcome: DurableStreamTerminalOutcome,
+        origin: crate::model::durable_stream::StreamTerminalOrigin,
+    },
     SessionResult,
-    SessionFinished { outcome: DurableStreamOutcome },
+    SessionFinished {
+        outcome: DurableStreamOutcome,
+    },
     SessionCancellation,
     SessionExpired,
 }
@@ -168,6 +292,14 @@ pub enum DurableStreamOutcome {
     Error,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, BinaryCodec)]
+#[desert(evolution())]
+pub enum DurableStreamTerminalOutcome {
+    Finished,
+    Failed,
+    ConsumerCancelled,
+}
+
 impl DurableStreamEventSummary {
     pub fn items(record: &crate::model::durable_stream::StreamItemsRecord) -> Self {
         Self::Items {
@@ -175,15 +307,16 @@ impl DurableStreamEventSummary {
         }
     }
 
-    pub fn end(record: &crate::model::durable_stream::StreamEndRecord) -> Self {
-        Self::End {
-            outcome: if matches!(
-                record.result,
-                crate::model::durable_stream::StreamEndResult::Ok
-            ) {
-                DurableStreamOutcome::Success
-            } else {
-                DurableStreamOutcome::Error
+    pub fn terminal(record: &crate::model::durable_stream::StreamTerminalRecord) -> Self {
+        use crate::model::durable_stream::StreamTerminal;
+        Self::Terminal {
+            origin: record.origin,
+            outcome: match &record.terminal {
+                StreamTerminal::Finished => DurableStreamTerminalOutcome::Finished,
+                StreamTerminal::Failed(_) => DurableStreamTerminalOutcome::Failed,
+                StreamTerminal::ConsumerCancelled { .. } => {
+                    DurableStreamTerminalOutcome::ConsumerCancelled
+                }
             },
         }
     }
@@ -191,7 +324,7 @@ impl DurableStreamEventSummary {
     pub fn session(record: &crate::model::durable_stream::StreamSessionRecord) -> Option<Self> {
         use crate::model::durable_stream::StreamSessionRecord;
         match record {
-            StreamSessionRecord::InvocationResult(_) => Some(Self::SessionResult),
+            StreamSessionRecord::RemoteResult(_) => Some(Self::SessionResult),
             StreamSessionRecord::Finished(record) => Some(Self::SessionFinished {
                 outcome: if record.result.is_ok() {
                     DurableStreamOutcome::Success
@@ -263,19 +396,19 @@ pub struct SpanAttributes {
 }
 
 impl std::ops::Deref for AttributeMap {
-    type Target = HashMap<String, AttributeValue>;
+    type Target = BTreeMap<String, AttributeValue>;
     fn deref(&self) -> &Self::Target {
         &self.0
     }
 }
 
-impl From<HashMap<String, AttributeValue>> for AttributeMap {
-    fn from(map: HashMap<String, AttributeValue>) -> Self {
+impl From<BTreeMap<String, AttributeValue>> for AttributeMap {
+    fn from(map: BTreeMap<String, AttributeValue>) -> Self {
         Self(map)
     }
 }
 
-impl From<AttributeMap> for HashMap<String, AttributeValue> {
+impl From<AttributeMap> for BTreeMap<String, AttributeValue> {
     fn from(map: AttributeMap) -> Self {
         map.0
     }
@@ -401,7 +534,7 @@ pub enum SpanData {
         start: Timestamp,
         parent_id: Option<SpanId>,
         linked_context: Option<Vec<SpanData>>,
-        attributes: HashMap<String, AttributeValue>,
+        attributes: BTreeMap<String, AttributeValue>,
         inherited: bool,
     },
     ExternalSpan {
@@ -543,6 +676,8 @@ pub enum UpdateDescription {
         snapshot_revision: ComponentRevision,
         /// The filesystem snapshot of the selected record. `None` when the record has no name.
         filesystem_snapshot: Option<FilesystemSnapshotName>,
+        /// The bootstrap range that the selected record names.
+        snapshot_bootstrap: Option<OplogRegion>,
     },
 
     /// Custom update by loading a given snapshot on the new version

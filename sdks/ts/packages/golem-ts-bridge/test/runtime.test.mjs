@@ -6,19 +6,27 @@ import { createServer as createHttpServer } from 'node:http';
 import { WebSocketServer } from 'ws';
 import {
   agentStream,
+  assertJsonValue,
+  stringifyJsonValue,
   createAgent,
   createStreamingRemoteMethod,
+  decodeStreamSessionEnd,
   Datetime,
   encodeOption,
   encodeStreamSessionBinaryEnvelope,
   encodeStreamSessionTextFrame,
+  getAgent,
+  GolemConflictError,
+  GolemServiceError,
   invokeAgent,
+  lookupAgent,
   parseStreamSessionTextFrame,
   publicValueCodec,
   schemaGraphFromWire,
   schemaType,
   StreamingProtocolError,
   StreamingUnreachableError,
+  upsertAgent,
   Uuid,
 } from '../dist/index.mjs';
 import { createServer as createTcpServer } from 'node:net';
@@ -423,11 +431,9 @@ test('text codec matches the frozen canonical JSON messages', async () => {
     await readFile('../../../../golem-client/tests/fixtures/stream-session-v1/json-messages.json'),
   );
   for (const vector of fixture.vectors) {
-    assert.equal(
-      encodeStreamSessionTextFrame(parseStreamSessionTextFrame(vector.canonical)),
-      vector.canonical,
-      vector.name,
-    );
+    const parsed = parseStreamSessionTextFrame(vector.canonical);
+    if (parsed.type === 'stream-end') decodeStreamSessionEnd(parsed);
+    assert.equal(encodeStreamSessionTextFrame(parsed), vector.canonical, vector.name);
   }
 });
 
@@ -445,6 +451,769 @@ test('strict text codec directly rejects frozen malformed JSON syntax', async ()
     );
   }
 });
+
+test('terminal decoder rejects every shared malformed terminal vector', async () => {
+  const fixture = JSON.parse(
+    await readFile('../../../../golem-client/tests/fixtures/stream-session-v1/malformed.json'),
+  );
+  for (const vector of fixture.vectors.filter(
+    ({ lane, input, state }) => lane === 'text' && input?.includes('stream-end') && !state,
+  )) {
+    assert.throws(
+      () => decodeStreamSessionEnd(parseStreamSessionTextFrame(vector.input)),
+      { code: vector.expectedCode },
+      vector.name,
+    );
+  }
+  const frame = {
+    version: 1,
+    type: 'stream-end',
+    channel: 2,
+    direction: 'output',
+    sequence: '0',
+    outcome: { kind: 'finished' },
+  };
+  for (const invalid of [
+    { ...frame, direction: undefined },
+    { ...frame, direction: 'sideways' },
+    { ...frame, type: 'outputStreamEnd' },
+    { ...frame, outcome: { kind: 'finished', error: {} } },
+    { ...frame, outcome: { kind: 'consumer-cancelled', details: 42 } },
+    { ...frame, outcome: { kind: 'failed', error: { kind: 'trapped' } } },
+    { ...frame, outcome: { kind: 'failed', error: { kind: 'cancelled', message: 'extra' } } },
+  ])
+    assert.throws(() => decodeStreamSessionEnd(invalid), { code: 'malformed-message' });
+});
+
+const terminalOutcomes = [
+  { kind: 'finished' },
+  {
+    kind: 'failed',
+    error: { kind: 'failed', value: { graph: u32Graph, value: { kind: 'u32', value: 7 } } },
+  },
+  ...['trapped', 'interrupted', 'resource-exhausted'].map((kind) => ({
+    kind: 'failed',
+    error: { kind, message: `${kind} diagnostic` },
+  })),
+  ...['cancelled', 'abandoned'].map((kind) => ({ kind: 'failed', error: { kind } })),
+  { kind: 'consumer-cancelled' },
+  { kind: 'consumer-cancelled', details: null },
+  { kind: 'consumer-cancelled', details: 'consumer diagnostic' },
+];
+
+for (const outcome of terminalOutcomes) {
+  test(`output terminal preserves complete outcome ${JSON.stringify(outcome)}`, async () => {
+    const local = await server((socket) => {
+      socket.once('message', (data) => {
+        const start = JSON.parse(data);
+        socket.send(JSON.stringify(accepted(start, [outputMapping])));
+        socket.send(
+          JSON.stringify({
+            version: 1,
+            type: 'invocationResult',
+            mappings: [],
+            result: {
+              kind: 'value',
+              graph: outputStreamGraph,
+              value: { kind: 'stream', value: { streamToken: 'output' } },
+            },
+          }),
+        );
+        socket.send(
+          JSON.stringify({
+            version: 1,
+            type: 'stream-end',
+            direction: 'output',
+            channel: 2,
+            sequence: '0',
+            outcome,
+          }),
+        );
+        socket.send(
+          JSON.stringify({ version: 1, type: 'invocationFinished', outcome: { kind: 'success' } }),
+        );
+      });
+    });
+    try {
+      const method = createStreamingRemoteMethod(
+        () => ({ server: local.endpoint }),
+        () => descriptor,
+        () => ({}),
+        (value, stream) => stream(value.value.value.streamToken, (item) => item, 'terminal-test'),
+      );
+      const output = await method();
+      const iterator = output[Symbol.asyncIterator]();
+      if (outcome.kind === 'finished')
+        assert.deepEqual(await iterator.next(), { done: true, value: undefined });
+      else
+        await assert.rejects(iterator.next(), (error) => {
+          assert.ok(error instanceof StreamingProtocolError);
+          assert.deepEqual(error.outcome, outcome);
+          assert.equal(error.code, outcome.error?.kind ?? outcome.kind);
+          return true;
+        });
+    } finally {
+      await local.close();
+    }
+  });
+}
+
+const MiB = 1024 * 1024;
+
+function typedTerminalFrame(channel, bytes, sequence = '0') {
+  const frame = {
+    version: 1,
+    type: 'stream-end',
+    direction: 'output',
+    channel,
+    sequence,
+    outcome: {
+      kind: 'failed',
+      error: {
+        kind: 'failed',
+        value: {
+          graph: { root: { kind: 'string', value: {} } },
+          value: { kind: 'string', value: '' },
+        },
+      },
+    },
+  };
+  const remaining = bytes - Buffer.byteLength(JSON.stringify(frame));
+  frame.outcome.error.value.value.value =
+    'é'.repeat(Math.floor(remaining / 2)) + 'x'.repeat(remaining % 2);
+  assert.equal(Buffer.byteLength(JSON.stringify(frame)), bytes);
+  return frame;
+}
+
+async function terminalBudgetSession(count) {
+  let socket;
+  const mappings = Array.from({ length: count + 1 }, (_, index) => ({
+    channel: index + 1,
+    direction: 'output',
+    streamToken: `budget-${index}`,
+  }));
+  const local = await server((connected) => {
+    socket = connected;
+    socket.once('message', (data) => {
+      const start = JSON.parse(data);
+      socket.send(JSON.stringify(accepted(start, mappings)));
+      socket.send(
+        JSON.stringify({
+          version: 1,
+          type: 'invocationResult',
+          mappings: [],
+          result: {
+            kind: 'value',
+            graph: { root: { kind: 'list', value: { element: outputStreamGraph.root } } },
+            value: {
+              kind: 'list',
+              value: {
+                elements: mappings.map(({ streamToken }) => ({
+                  kind: 'stream',
+                  value: { streamToken },
+                })),
+              },
+            },
+          },
+        }),
+      );
+    });
+  });
+  const method = createStreamingRemoteMethod(
+    () => ({ server: local.endpoint }),
+    () => descriptor,
+    () => ({}),
+    (value, stream) =>
+      value.value.value.elements.map((item) =>
+        stream(item.value.streamToken, (item) => item)[Symbol.asyncIterator](),
+      ),
+  );
+  const controller = new AbortController();
+  const outputs = await method.abortable(controller.signal);
+  const marker = outputs.pop();
+  let sequence = 0;
+  const markerFrame = () => ({
+    version: 1,
+    type: 'outputStreamItem',
+    channel: count + 1,
+    sequence: String(sequence),
+    cursorToken: `budget-cursor-${sequence}`,
+    mappings: [],
+    value: 'marker',
+  });
+  const markerBytes = Buffer.byteLength(JSON.stringify(markerFrame()));
+  const barrier = () => {
+    const frame = markerFrame();
+    sequence += 1;
+    socket.send(JSON.stringify(frame));
+    return marker.next();
+  };
+  return {
+    outputs,
+    send: (frame) => socket.send(JSON.stringify(frame)),
+    barrier,
+    markerBytes,
+    close: async () => {
+      controller.abort();
+      await local.close();
+    },
+  };
+}
+
+test('terminal budget rejects unread prefix plus large typed terminal', async () => {
+  const session = await terminalBudgetSession(1);
+  try {
+    const prefix = {
+      version: 1,
+      type: 'outputStreamItem',
+      channel: 1,
+      sequence: '0',
+      cursorToken: 'prefix',
+      mappings: [],
+      value: 'p'.repeat(8 * MiB),
+    };
+    session.send(prefix);
+    session.send(
+      typedTerminalFrame(1, 16 * MiB - Buffer.byteLength(JSON.stringify(prefix)) + 1, '1'),
+    );
+    await assert.rejects(session.barrier(), {
+      code: 'resource-exhausted',
+      message: 'output delivery queue limit exceeded',
+    });
+  } finally {
+    await session.close();
+  }
+});
+
+test('terminal budget rejects combined typed terminals above the session limit', async () => {
+  const session = await terminalBudgetSession(3);
+  try {
+    for (let channel = 1; channel <= 3; channel += 1)
+      session.send(typedTerminalFrame(channel, channel === 3 ? 8 * MiB + 1 : 12 * MiB));
+    await assert.rejects(session.barrier(), {
+      code: 'resource-exhausted',
+      message: 'session output delivery queue limit exceeded',
+    });
+  } finally {
+    await session.close();
+  }
+});
+
+test('terminal budget releases full UTF-8 charge on delivery and disposal without changing typed payload', async () => {
+  const session = await terminalBudgetSession(4);
+  try {
+    const frames = [1, 2, 3, 4].map((channel) =>
+      typedTerminalFrame(channel, 16 * MiB - (channel % 2 === 0 ? session.markerBytes : 0)),
+    );
+    session.send(frames[0]);
+    session.send(frames[1]);
+    assert.equal((await session.barrier()).value, 'marker');
+    await assert.rejects(session.outputs[0].next(), (error) => {
+      assert.deepEqual(error.outcome, frames[0].outcome);
+      return error.code === 'failed';
+    });
+    session.send(frames[2]);
+    assert.equal((await session.barrier()).value, 'marker');
+    await session.outputs[1].return();
+    session.send(frames[3]);
+    assert.equal((await session.barrier()).value, 'marker');
+    for (const index of [2, 3])
+      await assert.rejects(session.outputs[index].next(), (error) => {
+        assert.deepEqual(error.outcome, frames[index].outcome);
+        return error.code === 'failed';
+      });
+    assert.deepEqual(await session.outputs[0].next(), { done: true, value: undefined });
+    assert.equal((await session.barrier()).value, 'marker');
+  } finally {
+    await session.close();
+  }
+});
+
+for (const count of [1, 2]) {
+  test(`input diagnostic budget rejects ${count === 1 ? 'oversized diagnostic' : 'combined unacknowledged diagnostics'}`, async () => {
+    const local = await server((socket) => {
+      socket.once('message', (data) => {
+        const start = JSON.parse(data);
+        socket.send(
+          JSON.stringify(
+            accepted(
+              start,
+              start.methodParameters.inputs.map((input, index) => ({
+                channel: index + 1,
+                direction: 'input',
+                streamToken: `input-${index}`,
+                provisionalRef: input.value.provisionalRef,
+                inputHighWater: { sequence: '0', terminal: false },
+              })),
+            ),
+          ),
+        );
+      });
+    });
+    try {
+      const diagnostic = 'é'.repeat(((count === 1 ? 16 : 9) * MiB) / 2);
+      const inputs = Array.from({ length: count }, () =>
+        agentStream({
+          [Symbol.asyncIterator]() {
+            return {
+              next: async () => {
+                throw new Error(diagnostic);
+              },
+            };
+          },
+        }),
+      );
+      const method = createStreamingRemoteMethod(
+        () => ({ server: local.endpoint }),
+        () => descriptor,
+        ([inputs], register) => ({
+          inputs: inputs.map((input) => register(input, (value) => value)),
+        }),
+        () => undefined,
+      );
+      await assert.rejects(method(inputs), {
+        code: 'resource-exhausted',
+        message:
+          count === 1
+            ? 'input logical value limit exceeded'
+            : 'unacknowledged input limit exceeded',
+      });
+    } finally {
+      await local.close();
+    }
+  });
+}
+
+for (const mode of ['synchronous', 'delayed', 'combined']) {
+  test(`packed speculative diagnostic budget rejects ${mode} failure before prefix ACK`, async () => {
+    const count = mode === 'combined' ? 2 : 1;
+    const prefixes = [];
+    const local = await server((socket) => {
+      socket.once('message', (data) => {
+        const start = JSON.parse(data);
+        socket.send(
+          JSON.stringify(
+            accepted(
+              start,
+              start.methodParameters.inputs.map((input, index) => ({
+                channel: index + 1,
+                direction: 'input',
+                streamToken: `packed-${index}`,
+                provisionalRef: input.value.provisionalRef,
+                inputHighWater: { sequence: '0', terminal: false },
+              })),
+            ),
+          ),
+        );
+        socket.on('message', (data, binary) => {
+          assert.equal(binary, true, 'an unadmitted terminal must not be sent');
+          const length = data.readUInt32BE(0);
+          prefixes.push([...data.subarray(4 + length)]);
+        });
+      });
+    });
+    const controller = new AbortController();
+    let timer;
+    try {
+      const inputs = Array.from({ length: count }, () => {
+        let pulls = 0;
+        return agentStream({
+          [Symbol.asyncIterator]() {
+            return {
+              next() {
+                pulls += 1;
+                if (pulls === 1) return Promise.resolve({ done: false, value: 7 });
+                const error = new Error(
+                  mode === 'combined' ? 'é'.repeat((9 * MiB) / 2) : '\0'.repeat(3 * MiB),
+                );
+                if (mode === 'synchronous') throw error;
+                return waitFor(() => prefixes.length === count).then(() => {
+                  throw error;
+                });
+              },
+            };
+          },
+        });
+      });
+      const method = createStreamingRemoteMethod(
+        () => ({ server: local.endpoint }),
+        () => descriptor,
+        ([inputs], register) => ({
+          inputs: inputs.map((input) =>
+            register(input, (value) => ({ kind: 'u8', value }), 'u8', 'u8'),
+          ),
+        }),
+        () => undefined,
+      );
+      const call = method.abortable(controller.signal, inputs);
+      await assert.rejects(
+        Promise.race([
+          call,
+          new Promise((_, reject) => {
+            timer = setTimeout(
+              () => reject(new Error('failure remained uncharged while prefix ACK was withheld')),
+              1000,
+            );
+          }),
+        ]),
+        {
+          code: 'resource-exhausted',
+          message:
+            mode === 'combined'
+              ? 'unacknowledged input limit exceeded'
+              : 'input logical value limit exceeded',
+        },
+      );
+      if (mode !== 'synchronous')
+        assert.deepEqual(
+          prefixes,
+          Array.from({ length: count }, () => [7]),
+        );
+    } finally {
+      clearTimeout(timer);
+      controller.abort();
+      await local.close();
+    }
+  });
+}
+
+function controlledPackedSource() {
+  let pulls = 0;
+  let returned = 0;
+  let rejectPull;
+  return {
+    source: agentStream({
+      [Symbol.asyncIterator]() {
+        return {
+          next() {
+            pulls += 1;
+            if (pulls === 1) return Promise.resolve({ done: false, value: 7 });
+            return new Promise((_, reject) => {
+              rejectPull = reject;
+            });
+          },
+          return: async () => {
+            returned += 1;
+            return { done: true };
+          },
+        };
+      },
+    }),
+    reject: (message) => rejectPull(new Error(message)),
+    pulls: () => pulls,
+    returned: () => returned,
+  };
+}
+
+async function speculativeInputSession(sources) {
+  let socket;
+  let idempotencyKey;
+  let connections = 0;
+  const frames = [];
+  const local = await server((connected) => {
+    socket = connected;
+    connections += 1;
+    socket.once('message', (data) => {
+      const operation = JSON.parse(data);
+      idempotencyKey ??= operation.idempotencyKey;
+      const mappings = sources.map((_, index) => ({
+        channel: connections === 1 ? index + 1 : index + 101,
+        direction: 'input',
+        streamToken: `packed-${index}`,
+        ...(connections === 1
+          ? { provisionalRef: operation.methodParameters.inputs[index].value.provisionalRef }
+          : {}),
+        inputHighWater: { sequence: '0', terminal: false },
+      }));
+      socket.send(
+        JSON.stringify(
+          accepted(
+            operation,
+            [...mappings, { channel: 200, direction: 'output', streamToken: 'marker' }],
+            idempotencyKey,
+          ),
+        ),
+      );
+      if (connections === 1)
+        socket.send(
+          JSON.stringify({
+            version: 1,
+            type: 'invocationResult',
+            mappings: [],
+            result: {
+              kind: 'value',
+              graph: outputStreamGraph,
+              value: { kind: 'stream', value: { streamToken: 'marker' } },
+            },
+          }),
+        );
+      socket.on('message', (data, binary) => {
+        if (binary) {
+          const length = data.readUInt32BE(0);
+          frames.push({
+            ...JSON.parse(data.subarray(4, 4 + length)),
+            bytes: [...data.subarray(4 + length)],
+          });
+        } else frames.push(JSON.parse(data));
+      });
+    });
+  });
+  const controller = new AbortController();
+  const method = createStreamingRemoteMethod(
+    () => ({ server: local.endpoint }),
+    () => descriptor,
+    ([inputs], register) => ({
+      inputs: inputs.map((input) =>
+        register(input, (value) => ({ kind: 'u8', value }), 'u8', 'u8'),
+      ),
+    }),
+    (value, stream) =>
+      stream(value.value.value.streamToken, (item) => item)[Symbol.asyncIterator](),
+  );
+  const marker = await method.abortable(
+    controller.signal,
+    sources.map(({ source }) => source),
+  );
+  let sequence = 0;
+  const send = (frame) => socket.send(JSON.stringify(frame));
+  return {
+    frames,
+    send,
+    disconnect: () => socket.terminate(),
+    connections: () => connections,
+    barrier: async () => {
+      send({
+        version: 1,
+        type: 'outputStreamItem',
+        channel: 200,
+        sequence: String(sequence),
+        cursorToken: `input-marker-${sequence}`,
+        mappings: [],
+        value: 'marker',
+      });
+      sequence += 1;
+      assert.equal((await marker.next()).value, 'marker');
+    },
+    close: async () => {
+      controller.abort();
+      await local.close();
+    },
+  };
+}
+
+for (const stage of ['reserved', 'late']) {
+  test(`packed speculative cancellation before ACK releases ${stage} failure ownership`, async () => {
+    const sources = [controlledPackedSource(), controlledPackedSource()];
+    const session = await speculativeInputSession(sources);
+    try {
+      await waitFor(() => session.frames.length === 2);
+      const diagnostic = 'é'.repeat((9 * MiB) / 2);
+      if (stage === 'reserved') {
+        sources[0].reject(diagnostic);
+        await session.barrier();
+      }
+      session.send({
+        version: 1,
+        type: 'stream-end',
+        channel: 1,
+        direction: 'input',
+        sequence: '0',
+        outcome: { kind: 'consumer-cancelled' },
+      });
+      await session.barrier();
+      assert.equal(sources[0].returned(), 1);
+      if (stage === 'late') {
+        sources[0].reject('\0'.repeat(3 * MiB));
+        await session.barrier();
+      }
+      sources[1].reject(diagnostic);
+      await session.barrier();
+      assert.equal(session.frames.length, 2, 'failure must wait behind its unacknowledged prefix');
+      session.send({
+        version: 1,
+        type: 'inputStreamAck',
+        channel: 2,
+        highestContiguousSequence: '1',
+        terminal: false,
+        mappings: [],
+      });
+      await waitFor(() => session.frames.length === 3);
+      assert.deepEqual(session.frames[2], {
+        version: 1,
+        type: 'stream-end',
+        channel: 2,
+        direction: 'input',
+        sequence: '1',
+        outcome: { kind: 'failed', error: { kind: 'interrupted', message: diagnostic } },
+      });
+      await session.barrier();
+      session.send({
+        version: 1,
+        type: 'inputStreamAck',
+        channel: 2,
+        highestContiguousSequence: '1',
+        terminal: true,
+        mappings: [],
+      });
+      await session.barrier();
+      assert.deepEqual(
+        sources.map((source) => source.pulls()),
+        [2, 2],
+      );
+    } finally {
+      await session.close();
+    }
+  });
+}
+
+test('packed speculative failure reservation survives prefix replay on reconnect without a double charge', async () => {
+  const source = controlledPackedSource();
+  const session = await speculativeInputSession([source]);
+  try {
+    await waitFor(() => session.frames.length === 1);
+    const diagnostic = 'é'.repeat((9 * MiB) / 2);
+    source.reject(diagnostic);
+    await session.barrier();
+    session.disconnect();
+    await waitFor(() => session.connections() === 2 && session.frames.length === 2);
+    assert.deepEqual(
+      session.frames.map(({ channel, sequence, bytes }) => ({ channel, sequence, bytes })),
+      [
+        { channel: 1, sequence: '0', bytes: [7] },
+        { channel: 101, sequence: '0', bytes: [7] },
+      ],
+    );
+    session.send({
+      version: 1,
+      type: 'inputStreamAck',
+      channel: 101,
+      highestContiguousSequence: '1',
+      terminal: false,
+      mappings: [],
+    });
+    await waitFor(() => session.frames.length === 3);
+    assert.deepEqual(session.frames[2], {
+      version: 1,
+      type: 'stream-end',
+      channel: 101,
+      direction: 'input',
+      sequence: '1',
+      outcome: { kind: 'failed', error: { kind: 'interrupted', message: diagnostic } },
+    });
+    await session.barrier();
+    session.send({
+      version: 1,
+      type: 'inputStreamAck',
+      channel: 101,
+      highestContiguousSequence: '1',
+      terminal: true,
+      mappings: [],
+    });
+    await session.barrier();
+    assert.equal(source.pulls(), 2);
+  } finally {
+    await session.close();
+  }
+});
+
+test('packed speculative failure keeps ownership when prefix ACK starts awaiting the pull', async () => {
+  const source = controlledPackedSource();
+  const session = await speculativeInputSession([source]);
+  try {
+    await waitFor(() => session.frames.length === 1);
+    session.send({
+      version: 1,
+      type: 'inputStreamAck',
+      channel: 1,
+      highestContiguousSequence: '1',
+      terminal: false,
+      mappings: [],
+    });
+    await session.barrier();
+    const diagnostic = 'é'.repeat((9 * MiB) / 2);
+    source.reject(diagnostic);
+    await waitFor(() => session.frames.length === 2);
+    assert.deepEqual(session.frames[1], {
+      version: 1,
+      type: 'stream-end',
+      channel: 1,
+      direction: 'input',
+      sequence: '1',
+      outcome: { kind: 'failed', error: { kind: 'interrupted', message: diagnostic } },
+    });
+    await session.barrier();
+    assert.equal(source.pulls(), 2);
+  } finally {
+    await session.close();
+  }
+});
+
+test('session cleanup invalidates a speculative pull before its late rejection', async () => {
+  const source = controlledPackedSource();
+  const session = await speculativeInputSession([source]);
+  await waitFor(() => session.frames.length === 1);
+  await session.close();
+  source.reject('\0'.repeat(3 * MiB));
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(source.returned(), 1);
+  assert.equal(source.pulls(), 2);
+  assert.equal(session.frames.length, 1);
+});
+
+for (const terminal of [
+  { direction: 'input', outcome: { kind: 'finished' }, code: 'invalid-channel' },
+  { direction: 'input', outcome: { kind: 'consumer-cancelled' }, code: 'invalid-channel' },
+  { direction: 'invalid', outcome: { kind: 'finished' }, code: 'malformed-message' },
+  { direction: 'output', outcome: { kind: 'future-terminal' }, code: 'malformed-message' },
+  {
+    direction: 'output',
+    outcome: { kind: 'failed', error: { kind: 'future-error' } },
+    code: 'malformed-message',
+  },
+]) {
+  test(`invalid output terminal fails rather than EOF: ${JSON.stringify(terminal)}`, async () => {
+    const local = await server((socket) => {
+      socket.once('message', (data) => {
+        const start = JSON.parse(data);
+        socket.send(JSON.stringify(accepted(start, [outputMapping])));
+        socket.send(
+          JSON.stringify({
+            version: 1,
+            type: 'invocationResult',
+            mappings: [],
+            result: {
+              kind: 'value',
+              graph: outputStreamGraph,
+              value: { kind: 'stream', value: { streamToken: 'output' } },
+            },
+          }),
+        );
+        socket.send(
+          JSON.stringify({
+            version: 1,
+            type: 'stream-end',
+            channel: 2,
+            sequence: '0',
+            direction: terminal.direction,
+            outcome: terminal.outcome,
+          }),
+        );
+      });
+    });
+    try {
+      const method = createStreamingRemoteMethod(
+        () => ({ server: local.endpoint }),
+        () => descriptor,
+        () => ({}),
+        (value, stream) => stream(value.value.value.streamToken, (item) => item),
+      );
+      const output = await method();
+      await assert.rejects(output[Symbol.asyncIterator]().next(), { code: terminal.code });
+    } finally {
+      await local.close();
+    }
+  });
+}
 
 test('strict WebSocket JSON parsing retains collection and depth budgets', () => {
   assert.throws(() => parseStreamSessionTextFrame(`[${'null,'.repeat(100_000)}null]`), {
@@ -478,34 +1247,113 @@ test('AgentStream rejects a second iterator deterministically', async () => {
   assert.throws(() => stream[Symbol.asyncIterator](), /only be iterated once/);
 });
 
+const TEST_ACCOUNT_ID = '00000000-0000-0000-0000-0000000000a1';
+const OTHER_ACCOUNT_ID = '00000000-0000-0000-0000-0000000000a2';
+const TEST_ENVIRONMENT_ID = '00000000-0000-0000-0000-0000000000e1';
+const OTHER_ENVIRONMENT_ID = '00000000-0000-0000-0000-0000000000e2';
+const TEST_AGENT_ID = '00000007-0000-8000-8000-000000000004';
+const TEST_FINGERPRINT = '00000000-0000-4000-8000-00000000f001';
+const TEST_AGENT_URL = `/v1/runtime/envs/${TEST_ENVIRONMENT_ID}/agent-types/agent`;
+
+/**
+ * Answers the environment resolution requests of the bridge: a token of `TEST_ACCOUNT_ID`, which
+ * sees the named environment in its own account and in another one.
+ */
+function environmentResponse(url) {
+  const { pathname, searchParams } = new URL(url, 'http://localhost');
+  if (pathname === '/v1/me/token')
+    return Response.json({
+      id: '00000000-0000-0000-0000-0000000000t1',
+      accountId: TEST_ACCOUNT_ID,
+      createdAt: '2026-01-01T00:00:00Z',
+      expiresAt: '2027-01-01T00:00:00Z',
+    });
+  if (pathname === '/v1/me/visible-environments') {
+    const environment = (id, accountId) => ({
+      environment: { id, name: searchParams.get('env_name') },
+      application: { name: searchParams.get('app_name') },
+      account: { id: accountId, name: 'account', email: 'account@example.test' },
+    });
+    return Response.json({
+      values: [
+        environment(OTHER_ENVIRONMENT_ID, OTHER_ACCOUNT_ID),
+        environment(TEST_ENVIRONMENT_ID, TEST_ACCOUNT_ID),
+      ],
+    });
+  }
+  return undefined;
+}
+
+/** A `fetch` that answers environment resolution and passes every other request to `handler`. */
+function restFetch(handler) {
+  return async (url, init) => environmentResponse(url) ?? handler(url, init);
+}
+
+/** Answers the environment resolution of a Node HTTP server; returns whether it did. */
+async function answerEnvironment(request, response) {
+  const answer = environmentResponse(request.url);
+  if (answer === undefined) return false;
+  response.writeHead(answer.status, { 'content-type': 'application/json' });
+  response.end(await answer.text());
+  return true;
+}
+
+async function withFetch(handler, run) {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = restFetch(handler);
+  try {
+    return await run();
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+}
+
+const restServer = { type: 'custom', url: 'http://example.test', token: 'test' };
+const agentKey = {
+  appName: 'app',
+  envName: 'env',
+  agentTypeName: 'agent',
+  parameters: { kind: 'record', value: { fields: [] } },
+};
+const invocation = {
+  appName: 'app',
+  envName: 'env',
+  agentTypeName: 'agent',
+  parameters: { kind: 'record', value: { fields: [] } },
+  methodName: 'run',
+  methodParameters: { kind: 'record', value: { fields: [] } },
+  mode: 'await',
+};
+const invocationResult = (result) => ({
+  agentId: TEST_AGENT_ID,
+  idempotencyKey: '00000000-0000-4000-8000-000000000001',
+  componentRevision: 1,
+  result,
+});
+
 test('REST request JSON preserves canonical string-form u64 values', async () => {
   let body = '';
-  const http = createHttpServer((request, response) => {
+  let path = '';
+  const http = createHttpServer(async (request, response) => {
+    if (await answerEnvironment(request, response)) return;
+    path = request.url;
     request.setEncoding('utf8');
     request.on('data', (chunk) => (body += chunk));
     request.on('end', () => {
-      response.writeHead(200, { 'content-type': 'application/json' });
-      response.end(
-        JSON.stringify({
-          agentId: { componentId: 'component', agentId: 'agent' },
-          componentRevision: 1,
-        }),
-      );
+      response.writeHead(201, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ agentId: TEST_AGENT_ID, agentFingerprint: TEST_FINGERPRINT }));
     });
   });
   http.listen(0, '127.0.0.1');
   await once(http, 'listening');
   try {
-    await createAgent(
+    const reference = await createAgent(
       { type: 'custom', url: `http://127.0.0.1:${http.address().port}`, token: 'test' },
-      {
-        appName: 'app',
-        envName: 'env',
-        agentTypeName: 'agent',
-        parameters: { kind: 'u64', value: '18446744073709551615' },
-      },
+      { ...agentKey, parameters: { kind: 'u64', value: '18446744073709551615' } },
     );
+    assert.equal(path, `${TEST_AGENT_URL}/agents`);
     assert.match(body, /"value":"18446744073709551615"/u);
+    assert.deepEqual(reference, { agentId: TEST_AGENT_ID, agentFingerprint: TEST_FINGERPRINT });
   } finally {
     await new Promise((resolve) => http.close(resolve));
   }
@@ -513,39 +1361,27 @@ test('REST request JSON preserves canonical string-form u64 values', async () =>
 
 test('REST request JSON preserves native f32 and f64 negative zero values', async () => {
   const bodies = [];
-  const originalFetch = globalThis.fetch;
-  globalThis.fetch = async (_url, init) => {
-    bodies.push(init.body);
-    return Response.json({
-      agentId: { agentId: 'agent', componentId: 'component' },
-      idempotencyKey: 'key',
-      componentRevision: 1,
-      result: {
-        kind: 'value',
-        graph: { root: { kind: 'record', value: { fields: [] } } },
-        value: { kind: 'record', value: { fields: [] } },
-      },
-    });
-  };
-  try {
-    await createAgent(
-      { type: 'custom', url: 'http://example.test', token: 'test' },
-      {
-        appName: 'app',
-        envName: 'env',
-        agentTypeName: 'agent',
+  await withFetch(
+    async (_url, init) => {
+      bodies.push(init.body);
+      return Response.json(
+        bodies.length === 1
+          ? { agentId: TEST_AGENT_ID, agentFingerprint: TEST_FINGERPRINT }
+          : invocationResult({
+              kind: 'value',
+              graph: { root: { kind: 'record', value: { fields: [] } } },
+              value: { kind: 'record', value: { fields: [] } },
+            }),
+      );
+    },
+    async () => {
+      await createAgent(restServer, {
+        ...agentKey,
         parameters: { kind: 'f32', value: -0 },
-      },
-    );
-    await invokeAgent(
-      { type: 'custom', url: 'http://example.test', token: 'test' },
-      {
-        appName: 'app',
-        envName: 'env',
-        agentTypeName: 'agent',
-        parameters: { kind: 'record', value: { fields: [] } },
         config: [{ path: ['float-shaped'], value: { kind: 'f32', value: -0 } }],
-        methodName: 'run',
+      });
+      await invokeAgent(restServer, {
+        ...invocation,
         methodParameters: {
           kind: 'record',
           value: {
@@ -555,17 +1391,292 @@ test('REST request JSON preserves native f32 and f64 negative zero values', asyn
             ],
           },
         },
-        mode: 'await',
+      });
+    },
+  );
+  assert.match(bodies[0], /"parameters":\{"kind":"f32","value":-0\}/u);
+  assert.match(
+    bodies[0],
+    /"config":\[\{"path":\["float-shaped"\],"value":\{"kind":"f32","value":0\}\}\]/u,
+  );
+  assert.match(
+    bodies[1],
+    /"methodParameters":\{"kind":"record","value":\{"fields":\[\{"kind":"f64","value":-0\},\{"kind":"u32","value":0\}\]\}\}/u,
+  );
+});
+
+test('createAgent posts keyed, config and env to the agents of the agent type', async () => {
+  const requests = [];
+  await withFetch(
+    async (url, init) => {
+      requests.push({ url, method: init.method, body: JSON.parse(init.body) });
+      return Response.json(
+        { agentId: TEST_AGENT_ID, agentFingerprint: TEST_FINGERPRINT },
+        { status: 201 },
+      );
+    },
+    async () => {
+      const keyed = await createAgent(restServer, {
+        ...agentKey,
+        keyed: true,
+        config: [{ path: ['greeting'], value: { kind: 'string', value: 'hello' } }],
+        env: { MODE: 'test' },
+      });
+      assert.deepEqual(keyed, { agentId: TEST_AGENT_ID, agentFingerprint: TEST_FINGERPRINT });
+      await createAgent(restServer, agentKey);
+    },
+  );
+  assert.deepEqual(requests, [
+    {
+      url: `http://example.test${TEST_AGENT_URL}/agents`,
+      method: 'POST',
+      body: {
+        parameters: agentKey.parameters,
+        config: [{ path: ['greeting'], value: { kind: 'string', value: 'hello' } }],
+        env: { MODE: 'test' },
+        keyed: true,
       },
-    );
-    assert.match(bodies[0], /"parameters":\{"kind":"f32","value":-0\}/u);
-    assert.match(
-      bodies[1],
-      /"config":\[\{"path":\["float-shaped"\],"value":\{"kind":"f32","value":0\}\}\]/u,
-    );
-    assert.match(
-      bodies[1],
-      /"methodParameters":\{"kind":"record","value":\{"fields":\[\{"kind":"f64","value":-0\},\{"kind":"u32","value":0\}\]\}\}/u,
+    },
+    {
+      url: `http://example.test${TEST_AGENT_URL}/agents`,
+      method: 'POST',
+      body: { parameters: agentKey.parameters, config: [], env: {}, keyed: false },
+    },
+  ]);
+});
+
+test('createAgent reports a keyed conflict as a GolemConflictError', async () => {
+  await withFetch(
+    async () =>
+      Response.json(
+        { code: 'conflict', error: 'the keyed agent exists' },
+        { status: 409, statusText: 'Conflict' },
+      ),
+    async () => {
+      const error = await createAgent(restServer, { ...agentKey, keyed: true }).then(
+        () => assert.fail('a conflicting keyed create succeeded'),
+        (error) => error,
+      );
+      assert.ok(error instanceof GolemConflictError);
+      assert.ok(error instanceof GolemServiceError);
+      assert.equal(error._tag, 'GolemConflictError');
+      assert.equal(error.operation, 'createAgent');
+      assert.equal(error.status, 409);
+      assert.deepEqual(error.body, { code: 'conflict', error: 'the keyed agent exists' });
+      assert.match(error.message, /^Agent creation failed: 409 Conflict/u);
+    },
+  );
+});
+
+test('createAgent does not classify an idempotency conflict as a keyed conflict', async () => {
+  await withFetch(
+    async () => Response.json({ code: 'idempotency-conflict' }, { status: 422 }),
+    async () => {
+      await assert.rejects(createAgent(restServer, { ...agentKey, keyed: true }), (error) => {
+        assert.ok(error instanceof GolemServiceError);
+        assert.ok(!(error instanceof GolemConflictError));
+        assert.equal(error.status, 422);
+        return true;
+      });
+    },
+  );
+});
+
+test('upsertAgent and lookupAgent post the constructor parameters of the key', async () => {
+  const requests = [];
+  await withFetch(
+    async (url, init) => {
+      requests.push({ url, body: JSON.parse(init.body) });
+      if (url.endsWith('/lookup') && requests.length > 2)
+        return Response.json({ code: 'not-found', error: 'no agent' }, { status: 404 });
+      return Response.json({ agentId: TEST_AGENT_ID, agentFingerprint: TEST_FINGERPRINT });
+    },
+    async () => {
+      const reference = { agentId: TEST_AGENT_ID, agentFingerprint: TEST_FINGERPRINT };
+      assert.deepEqual(await upsertAgent(restServer, agentKey), reference);
+      assert.deepEqual(await lookupAgent(restServer, agentKey), reference);
+      assert.equal(await lookupAgent(restServer, agentKey), undefined);
+    },
+  );
+  assert.deepEqual(
+    requests.map(({ url }) => url),
+    [
+      `http://example.test${TEST_AGENT_URL}/agents/upsert`,
+      `http://example.test${TEST_AGENT_URL}/agents/lookup`,
+      `http://example.test${TEST_AGENT_URL}/agents/lookup`,
+    ],
+  );
+  for (const { body } of requests) assert.deepEqual(body, { parameters: agentKey.parameters });
+});
+
+const agentType = { appName: 'app', envName: 'env', agentTypeName: 'agent' };
+const TEST_AGENT_METADATA_URL = `http://example.test/v1/runtime/envs/${TEST_ENVIRONMENT_ID}/agents/${TEST_AGENT_ID}`;
+
+/** Agent metadata as the agent metadata endpoint returns it, reduced to the fields the bridge reads. */
+const agentMetadata = (agentTypeName) => ({
+  agentId: TEST_AGENT_ID,
+  ownerKind: 'agent',
+  agentTypeName,
+  environmentId: TEST_ENVIRONMENT_ID,
+  status: 'Idle',
+  fingerprint: TEST_FINGERPRINT,
+});
+
+test('getAgent returns the ID and fingerprint of an agent of the agent type', async () => {
+  const requests = [];
+  await withFetch(
+    async (url, init) => {
+      requests.push({ url, method: init.method ?? 'GET', body: init.body });
+      return Response.json(agentMetadata('agent'));
+    },
+    async () => {
+      assert.deepEqual(await getAgent(restServer, agentType, TEST_AGENT_ID), {
+        agentId: TEST_AGENT_ID,
+        agentFingerprint: TEST_FINGERPRINT,
+      });
+    },
+  );
+  assert.deepEqual(requests, [{ url: TEST_AGENT_METADATA_URL, method: 'GET', body: undefined }]);
+});
+
+test('getAgent reports an agent of another agent type as not found', async () => {
+  await withFetch(
+    async () => Response.json(agentMetadata('other')),
+    async () => {
+      const error = await getAgent(restServer, agentType, TEST_AGENT_ID).then(
+        () => assert.fail('an agent of another type was returned'),
+        (error) => error,
+      );
+      assert.equal(error.name, 'GolemServiceError');
+      assert.equal(error.operation, 'getAgent');
+      assert.equal(error.status, 404);
+      assert.equal(error.body.code, 'AGENT_NOT_FOUND');
+      assert.match(error.message, /^Agent retrieval failed: 404 Not Found/u);
+      assert.match(error.message, /is not of the agent type 'agent'/u);
+    },
+  );
+});
+
+test('getAgent reports an unknown agent as not found', async () => {
+  await withFetch(
+    async () =>
+      Response.json(
+        { code: 'AGENT_NOT_FOUND', error: 'agent not found' },
+        { status: 404, statusText: 'Not Found' },
+      ),
+    async () => {
+      const error = await getAgent(restServer, agentType, TEST_AGENT_ID).then(
+        () => assert.fail('an unknown agent was returned'),
+        (error) => error,
+      );
+      assert.equal(error.name, 'GolemServiceError');
+      assert.equal(error.operation, 'getAgent');
+      assert.equal(error.status, 404);
+      assert.deepEqual(error.body, { code: 'AGENT_NOT_FOUND', error: 'agent not found' });
+    },
+  );
+});
+
+test('invokeAgent addresses the agent by exactly one of agentId or parameters', async () => {
+  const requests = [];
+  await withFetch(
+    async (url, init) => {
+      requests.push({ url, headers: init.headers, body: JSON.parse(init.body) });
+      return Response.json(invocationResult(undefined));
+    },
+    async () => {
+      const byId = await invokeAgent(restServer, {
+        ...invocation,
+        parameters: undefined,
+        agentId: TEST_AGENT_ID,
+        expectedFingerprint: TEST_FINGERPRINT,
+        mode: 'schedule',
+        scheduleAt: '2026-01-01T00:00:00Z',
+        idempotencyKey: 'retry-key',
+      });
+      assert.equal(byId.agentId, TEST_AGENT_ID);
+      await invokeAgent(restServer, invocation);
+      for (const request of [
+        { ...invocation, agentId: TEST_AGENT_ID },
+        { ...invocation, parameters: undefined },
+      ])
+        await assert.rejects(invokeAgent(restServer, request), {
+          name: 'TypeError',
+          message: /exactly one of agentId or parameters/u,
+        });
+    },
+  );
+  assert.equal(requests.length, 2);
+  assert.equal(requests[0].url, `http://example.test${TEST_AGENT_URL}/invoke`);
+  assert.equal(requests[0].headers['Idempotency-Key'], 'retry-key');
+  assert.deepEqual(requests[0].body, {
+    agentId: TEST_AGENT_ID,
+    method: 'run',
+    methodParameters: invocation.methodParameters,
+    mode: 'schedule',
+    scheduleAt: '2026-01-01T00:00:00Z',
+    expectedFingerprint: TEST_FINGERPRINT,
+  });
+  assert.equal(requests[1].headers['Idempotency-Key'], undefined);
+  assert.deepEqual(requests[1].body, {
+    parameters: invocation.parameters,
+    method: 'run',
+    methodParameters: invocation.methodParameters,
+    mode: 'await',
+  });
+});
+
+test('the environment resolves in the account of the token and is cached', async () => {
+  const resolutions = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    const answer = environmentResponse(url);
+    if (answer !== undefined) {
+      resolutions.push(url);
+      return answer;
+    }
+    return Response.json({ agentId: TEST_AGENT_ID, agentFingerprint: TEST_FINGERPRINT });
+  };
+  const server = { type: 'custom', url: 'http://cache.example.test', token: 'cache' };
+  try {
+    await upsertAgent(server, agentKey);
+    await upsertAgent(server, { ...agentKey, agentTypeName: 'other' });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+  assert.deepEqual(resolutions, [
+    'http://cache.example.test/v1/me/token',
+    'http://cache.example.test/v1/me/visible-environments?app_name=app&env_name=env',
+  ]);
+});
+
+test('an environment outside the account of the token does not resolve', async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const { pathname } = new URL(url);
+    if (pathname === '/v1/me/token')
+      return Response.json({
+        id: 'token',
+        accountId: TEST_ACCOUNT_ID,
+        createdAt: '',
+        expiresAt: '',
+      });
+    if (pathname === '/v1/me/visible-environments')
+      return Response.json({
+        values: [
+          {
+            environment: { id: OTHER_ENVIRONMENT_ID, name: 'env' },
+            application: { name: 'app' },
+            account: { id: OTHER_ACCOUNT_ID, name: 'other', email: 'other@example.test' },
+          },
+        ],
+      });
+    return assert.fail(`unexpected request ${url}`);
+  };
+  try {
+    await assert.rejects(
+      upsertAgent({ type: 'custom', url: 'http://shared.example.test', token: 'shared' }, agentKey),
+      /Environment 'env' of application 'app' does not exist in the account of the token/u,
     );
   } finally {
     globalThis.fetch = originalFetch;
@@ -573,10 +1684,10 @@ test('REST request JSON preserves native f32 and f64 negative zero values', asyn
 });
 
 test('invokeAgent losslessly parses nested 64-bit schema integers', async () => {
-  const originalFetch = globalThis.fetch;
-  globalThis.fetch = async () =>
-    new Response(`{
-      "agentId": { "agentId": "agent", "componentId": "component" },
+  await withFetch(
+    async () =>
+      new Response(`{
+      "agentId": "${TEST_AGENT_ID}",
       "idempotencyKey": "key",
       "componentRevision": 7,
       "result": {
@@ -594,43 +1705,31 @@ test('invokeAgent losslessly parses nested 64-bit schema integers', async () => 
           ] } }
         ] }, "kind": "record" }
       }
-    }`);
-
-  try {
-    const response = await invokeAgent(
-      { type: 'custom', url: 'http://example.test', token: 'test' },
-      {
-        appName: 'app',
-        envName: 'env',
-        agentTypeName: 'agent',
-        parameters: { kind: 'record', value: { fields: [] } },
-        methodName: 'run',
-        methodParameters: { kind: 'record', value: { fields: [] } },
-        mode: 'await',
-      },
-    );
-    const fields = response.result.value.value.fields;
-    assert.equal(fields[0].value, '18446744073709551615');
-    assert.equal(fields[1].value, '-9223372036854775808');
-    assert.equal(fields[2].value.elements[0].value, '42');
-    assert.equal(fields[2].value.elements[1].value.fields[0].value, '9');
-    assert.equal(fields[2].value.elements[1].value.fields[1].value, 3.5);
-    assert.equal(
-      fields[2].value.elements[1].value.fields[2].value,
-      'escaped: {"kind":"u64","value":18446744073709551615}',
-    );
-    assert.equal(response.componentRevision, 7);
-    assert.equal(response.result.graph.root.kind, 'record');
-  } finally {
-    globalThis.fetch = originalFetch;
-  }
+    }`),
+    async () => {
+      const response = await invokeAgent(restServer, invocation);
+      const fields = response.result.value.value.fields;
+      assert.equal(fields[0].value, '18446744073709551615');
+      assert.equal(fields[1].value, '-9223372036854775808');
+      assert.equal(fields[2].value.elements[0].value, '42');
+      assert.equal(fields[2].value.elements[1].value.fields[0].value, '9');
+      assert.equal(fields[2].value.elements[1].value.fields[1].value, 3.5);
+      assert.equal(
+        fields[2].value.elements[1].value.fields[2].value,
+        'escaped: {"kind":"u64","value":18446744073709551615}',
+      );
+      assert.equal(response.agentId, TEST_AGENT_ID);
+      assert.equal(response.componentRevision, 7);
+      assert.equal(response.result.graph.root.kind, 'record');
+    },
+  );
 });
 
 test('invokeAgent preserves canonical string-form 64-bit integers', async () => {
-  const originalFetch = globalThis.fetch;
-  globalThis.fetch = async () =>
-    new Response(`{
-      "agentId": { "agentId": "agent", "componentId": "component" },
+  await withFetch(
+    async () =>
+      new Response(`{
+      "agentId": "${TEST_AGENT_ID}",
       "idempotencyKey": "key",
       "componentRevision": 1,
       "result": { "kind": "value", "graph": ${JSON.stringify(numericFormsGraph)}, "value": { "kind": "record", "value": { "fields": [
@@ -641,106 +1740,65 @@ test('invokeAgent preserves canonical string-form 64-bit integers', async () => 
         { "kind": "u64", "value": "9007199254740993" },
         { "kind": "f64", "value": -0 }
       ] } } }
-    }`);
-  try {
-    const response = await invokeAgent(
-      { type: 'custom', url: 'http://example.test', token: 'test' },
-      {
-        appName: 'app',
-        envName: 'env',
-        agentTypeName: 'agent',
-        parameters: { kind: 'record', value: { fields: [] } },
-        methodName: 'run',
-        methodParameters: { kind: 'record', value: { fields: [] } },
-        mode: 'await',
-      },
-    );
-    const fields = response.result.value.value.fields;
-    assert.equal(fields[0].value, '1000');
-    assert.equal(fields[1].value, '-200');
-    assert.equal(fields[2].value, '18446744073709551615');
-    assert.equal(fields[3].value, '-9223372036854775808');
-    assert.equal(fields[4].value, '9007199254740993');
-    assert.equal(Object.is(fields[5].value, -0), true);
-  } finally {
-    globalThis.fetch = originalFetch;
-  }
+    }`),
+    async () => {
+      const response = await invokeAgent(restServer, invocation);
+      const fields = response.result.value.value.fields;
+      assert.equal(fields[0].value, '1000');
+      assert.equal(fields[1].value, '-200');
+      assert.equal(fields[2].value, '18446744073709551615');
+      assert.equal(fields[3].value, '-9223372036854775808');
+      assert.equal(fields[4].value, '9007199254740993');
+      assert.equal(Object.is(fields[5].value, -0), true);
+    },
+  );
 });
 
 test('invokeAgent rejects nonintegral and out-of-range 64-bit numeric forms', async () => {
-  const originalFetch = globalThis.fetch;
-  const request = {
-    appName: 'app',
-    envName: 'env',
-    agentTypeName: 'agent',
-    parameters: { kind: 'record', value: { fields: [] } },
-    methodName: 'run',
-    methodParameters: { kind: 'record', value: { fields: [] } },
-    mode: 'await',
-  };
-  try {
-    for (const [kind, numericForm, expected] of [
-      ['s64', '1e-1', /not an integer/u],
-      ['u64', '1.5', /not an integer/u],
-      ['s64', '9223372036854775808', /out of range/u],
-      ['u64', '18446744073709551616e0', /out of range/u],
-      ['u64', '1e1000000000000000', /out of range/u],
-      ['s64', '1e-1000000000000000', /not an integer/u],
-    ]) {
-      globalThis.fetch = async () =>
+  for (const [kind, numericForm, expected] of [
+    ['s64', '1e-1', /not an integer/u],
+    ['u64', '1.5', /not an integer/u],
+    ['s64', '9223372036854775808', /out of range/u],
+    ['u64', '18446744073709551616e0', /out of range/u],
+    ['u64', '1e1000000000000000', /out of range/u],
+    ['s64', '1e-1000000000000000', /not an integer/u],
+  ]) {
+    await withFetch(
+      async () =>
         new Response(`{
-          "agentId": { "agentId": "agent", "componentId": "component" },
+          "agentId": "${TEST_AGENT_ID}",
           "idempotencyKey": "key",
           "componentRevision": 1,
           "result": { "kind": "value", "graph": { "root": { "kind": "${kind}", "value": {} } }, "value": { "kind": "${kind}", "value": ${numericForm} } }
-        }`);
-      await assert.rejects(
-        invokeAgent({ type: 'custom', url: 'http://example.test', token: 'test' }, request),
-        expected,
-        `${kind} ${numericForm}`,
-      );
-    }
-  } finally {
-    globalThis.fetch = originalFetch;
+        }`),
+      () => assert.rejects(invokeAgent(restServer, invocation), expected, `${kind} ${numericForm}`),
+    );
   }
 });
 
 test('invokeAgent accepts REST results exceeding WebSocket collection budgets', async () => {
-  const originalFetch = globalThis.fetch;
   const elements = Array.from({ length: 40_000 }, (_, value) => ({ kind: 'u32', value }));
-  globalThis.fetch = async () =>
-    Response.json({
-      agentId: { agentId: 'agent', componentId: 'component' },
-      idempotencyKey: 'key',
-      componentRevision: 1,
-      result: { kind: 'value', graph: u32ListGraph, value: { kind: 'list', value: { elements } } },
-    });
-
-  try {
-    const response = await invokeAgent(
-      { type: 'custom', url: 'http://example.test', token: 'test' },
-      {
-        appName: 'app',
-        envName: 'env',
-        agentTypeName: 'agent',
-        parameters: { kind: 'record', value: { fields: [] } },
-        methodName: 'run',
-        methodParameters: { kind: 'record', value: { fields: [] } },
-        mode: 'await',
-      },
-    );
-    assert.equal(response.result.value.value.elements.length, 40_000);
-    assert.deepEqual(response.result.value.value.elements.at(-1), {
-      kind: 'u32',
-      value: 39_999,
-    });
-  } finally {
-    globalThis.fetch = originalFetch;
-  }
+  await withFetch(
+    async () =>
+      Response.json(
+        invocationResult({
+          kind: 'value',
+          graph: u32ListGraph,
+          value: { kind: 'list', value: { elements } },
+        }),
+      ),
+    async () => {
+      const response = await invokeAgent(restServer, invocation);
+      assert.equal(response.result.value.value.elements.length, 40_000);
+      assert.deepEqual(response.result.value.value.elements.at(-1), {
+        kind: 'u32',
+        value: 39_999,
+      });
+    },
+  );
 });
 
 test('invokeAgent accepts REST results exceeding WebSocket depth budgets', async () => {
-  const originalFetch = globalThis.fetch;
   let deepType = { kind: 'u32', value: {} };
   for (let depth = 0; depth < 70; depth += 1)
     deepType = { kind: 'list', value: { element: deepType } };
@@ -748,56 +1806,55 @@ test('invokeAgent accepts REST results exceeding WebSocket depth budgets', async
     defs: [{ id: 'unused.deep', body: deepType }],
     root: { kind: 'u32', value: {} },
   };
-  globalThis.fetch = async () =>
-    Response.json({
-      agentId: { agentId: 'agent', componentId: 'component' },
-      idempotencyKey: 'key',
-      componentRevision: 1,
-      result: { kind: 'value', value: { kind: 'u32', value: 1 }, graph },
-    });
-
-  try {
-    const response = await invokeAgent(
-      { type: 'custom', url: 'http://example.test', token: 'test' },
-      {
-        appName: 'app',
-        envName: 'env',
-        agentTypeName: 'agent',
-        parameters: { kind: 'record', value: { fields: [] } },
-        methodName: 'run',
-        methodParameters: { kind: 'record', value: { fields: [] } },
-        mode: 'await',
-      },
-    );
-    let nested = response.result.graph.defs[0].body;
-    for (let depth = 0; depth < 70; depth += 1) nested = nested.value.element;
-    assert.equal(nested.kind, 'u32');
-  } finally {
-    globalThis.fetch = originalFetch;
-  }
+  await withFetch(
+    async () =>
+      Response.json(invocationResult({ kind: 'value', value: { kind: 'u32', value: 1 }, graph })),
+    async () => {
+      const response = await invokeAgent(restServer, invocation);
+      let nested = response.result.graph.defs[0].body;
+      for (let depth = 0; depth < 70; depth += 1) nested = nested.value.element;
+      assert.equal(nested.kind, 'u32');
+    },
+  );
 });
 
 const descriptor = {
   application: 'app',
   environment: 'env',
   agentType: 'agent',
-  constructorParameters: {},
+  target: { kind: 'key', constructorParameters: {} },
   config: [],
   method: 'run',
 };
 
-async function server(handler) {
-  const wss = new WebSocketServer({ port: 0, handleProtocols: (protocols) => [...protocols][0] });
-  await once(wss, 'listening');
-  const port = wss.address().port;
-  wss.on('connection', handler);
+/** An HTTP server that answers environment resolution and upgrades WebSocket requests. */
+async function environmentServer(options = {}) {
+  const http = createHttpServer(async (request, response) => {
+    if (!(await answerEnvironment(request, response))) {
+      response.writeHead(404);
+      response.end();
+    }
+  });
+  const wss = new WebSocketServer({ server: http, ...options });
+  http.listen(0, '127.0.0.1');
+  await once(http, 'listening');
   return {
-    endpoint: { type: 'custom', url: `http://127.0.0.1:${port}`, token: 'test' },
+    wss,
+    endpoint: { type: 'custom', url: `http://127.0.0.1:${http.address().port}`, token: 'test' },
     close: () => {
       for (const client of wss.clients) client.terminate();
-      return new Promise((resolve) => wss.close(resolve));
+      http.closeAllConnections();
+      return new Promise((resolve) => wss.close(() => http.close(resolve)));
     },
   };
+}
+
+async function server(handler) {
+  const local = await environmentServer({
+    handleProtocols: (protocols) => [...protocols][0],
+  });
+  local.wss.on('connection', handler);
+  return local;
 }
 
 async function waitFor(predicate, message = 'condition was not reached') {
@@ -813,11 +1870,112 @@ function accepted(start, mappings = [], idempotencyKey = start.idempotencyKey) {
     version: 1,
     type: 'invocationAccepted',
     attemptId: start.attemptId,
+    invocationId: `${TEST_AGENT_ID}.${idempotencyKey}`,
+    agentId: TEST_AGENT_ID,
     idempotencyKey,
     sessionToken: 'session',
     mappings,
   };
 }
+
+test('a session opens on the environment of its descriptor and selects the agent by key', async () => {
+  let path;
+  let start;
+  const local = await server((socket, request) => {
+    path = request.url;
+    socket.once('message', (data) => {
+      start = JSON.parse(data);
+      finishWith(socket, start, 5);
+    });
+  });
+  try {
+    const value = await plainMethod({ server: local.endpoint })();
+    assert.equal(value, 5);
+    assert.equal(path, `/v1/runtime/envs/${TEST_ENVIRONMENT_ID}/invoke-agent-session`);
+    assert.deepEqual(start.selector, {
+      application: 'app',
+      environment: 'env',
+      agentType: 'agent',
+      target: { kind: 'key', constructorParameters: {} },
+      method: 'run',
+    });
+  } finally {
+    await local.close();
+  }
+});
+
+test('a session targets an ID and fingerprint without constructor parameters', async () => {
+  let start;
+  const local = await server((socket) => {
+    socket.once('message', (data) => {
+      start = JSON.parse(data);
+      finishWith(socket, start, 7);
+    });
+  });
+  const target = { kind: 'id', agentId: TEST_AGENT_ID, expectedFingerprint: TEST_FINGERPRINT };
+  try {
+    const invoke = createStreamingRemoteMethod(
+      () => ({ server: local.endpoint }),
+      () => ({ ...descriptor, target }),
+      () => ({}),
+      (value) => value.value.value,
+    );
+    assert.equal(await invoke(), 7);
+    assert.deepEqual(start.selector.target, target);
+    assert.ok(!('constructorParameters' in start.selector));
+  } finally {
+    await local.close();
+  }
+});
+
+test('an accepted agent ID that is not a UUID is malformed', async () => {
+  const local = await server((socket) => {
+    socket.once('message', (data) => {
+      const start = JSON.parse(data);
+      socket.send(JSON.stringify({ ...accepted(start), agentId: 'agent()' }));
+    });
+  });
+  try {
+    await assert.rejects(plainMethod({ server: local.endpoint })(), {
+      code: 'malformed-message',
+      message: /invalid accepted invocation identity/u,
+    });
+  } finally {
+    await local.close();
+  }
+});
+
+test('acceptance keeps the final identity separate from a non-UUID request seed', async () => {
+  const local = await server((socket) => {
+    socket.once('message', (data) => {
+      const start = JSON.parse(data);
+      assert.equal(start.idempotencyKey, 'non-uuid-request-seed');
+      socket.send(JSON.stringify(accepted(start, [], '00000000-0000-0000-0000-000000000009')));
+      socket.send(
+        JSON.stringify({
+          version: 1,
+          type: 'invocationResult',
+          mappings: [],
+          result: { kind: 'value', graph: u32Graph, value: { kind: 'u32', value: 42 } },
+        }),
+      );
+      socket.send(
+        JSON.stringify({ version: 1, type: 'invocationFinished', outcome: { kind: 'success' } }),
+      );
+    });
+  });
+  try {
+    const method = createStreamingRemoteMethod(
+      () => ({ server: local.endpoint }),
+      () => ({ ...descriptor, idempotencyKey: 'non-uuid-request-seed' }),
+      () => ({}),
+      (value) => value.value.value,
+    );
+    assert.equal(await method(), 42);
+  } finally {
+    await local.close();
+  }
+});
 
 test('uncertain pre-acceptance close exact-retries the frozen start', async () => {
   const starts = [];
@@ -867,9 +2025,10 @@ test('packed u8 input uses native nodes and a v1 binary envelope', async () => {
     socket.once('message', (data) => {
       const start = JSON.parse(data);
       const provisionalRef = start.methodParameters.input.value.provisionalRef;
+      socket.send(JSON.stringify(accepted(start)));
       socket.send(
-        JSON.stringify(
-          accepted(start, [
+        JSON.stringify({
+          ...accepted(start, [
             {
               channel: 1,
               direction: 'input',
@@ -878,7 +2037,8 @@ test('packed u8 input uses native nodes and a v1 binary envelope', async () => {
               inputHighWater: { sequence: '0', terminal: false },
             },
           ]),
-        ),
+          type: 'invocationReady',
+        }),
       );
       socket.send(
         JSON.stringify({
@@ -1125,7 +2285,9 @@ test('input ACK high-water replays the unaccepted range without pulling ahead', 
     for (let i = 0; i < 100 && frames.length < 2; i += 1)
       await new Promise((r) => setTimeout(r, 5));
     assert.equal(frames.length, 2);
-    assert.equal(frames[1].type, 'inputStreamEnd');
+    assert.equal(frames[1].type, 'stream-end');
+    assert.equal(frames[1].direction, 'input');
+    assert.deepEqual(frames[1].outcome, { kind: 'finished' });
     assert.equal(frames[1].sequence, '1');
   } finally {
     await local.close();
@@ -1199,7 +2361,9 @@ test('resume remaps and trims a partially accepted packed u8 input batch', async
           };
           socket.once('message', (end) => {
             const terminal = JSON.parse(end);
-            assert.equal(terminal.type, 'inputStreamEnd');
+            assert.equal(terminal.type, 'stream-end');
+            assert.equal(terminal.direction, 'input');
+            assert.deepEqual(terminal.outcome, { kind: 'finished' });
             socket.send(
               JSON.stringify({
                 version: 1,
@@ -1318,11 +2482,12 @@ test('resume checkpoints output only after language-level delivery', async () =>
         socket.send(
           JSON.stringify({
             version: 1,
-            type: 'outputStreamEnd',
+            type: 'stream-end',
+            direction: 'output',
             channel: 2,
             sequence: '1',
             cursorToken: 'cursor-end',
-            outcome: { kind: 'ok' },
+            outcome: { kind: 'finished' },
           }),
         );
         socket.send(
@@ -1397,11 +2562,12 @@ test('packed u8 cursor advances only after the final byte is delivered', async (
         socket.send(
           JSON.stringify({
             version: 1,
-            type: 'outputStreamEnd',
+            type: 'stream-end',
+            direction: 'output',
             channel: 2,
             sequence: '3',
             cursorToken: 'packed-end',
-            outcome: { kind: 'ok' },
+            outcome: { kind: 'finished' },
           }),
         );
         socket.send(
@@ -1516,6 +2682,102 @@ function codec(body) {
   return publicValueCodec({ defs: new Map(), root: schemaType(body) });
 }
 
+test('JSON native acceptance uses the host depth boundary', () => {
+  const json = codec({ tag: 'json' });
+  for (const depth of [126, 127, 128, 200]) {
+    for (const empty of [false, true]) {
+      let value = empty ? [] : 'quoted \\" [{}] \\ brackets'.repeat(200);
+      for (let i = empty ? 1 : 0; i < depth; i++) value = i % 2 === 0 ? [value] : { child: value };
+      const text = JSON.stringify(value);
+      const wire = { kind: 'json', value: text };
+      if (depth <= 127) {
+        assert.equal(stringifyJsonValue(value), text);
+        assert.deepEqual(json.validate(wire, 'none'), wire);
+        assert.deepEqual(json.application(wire), value);
+      } else {
+        assert.throws(() => stringifyJsonValue(value), /maximum depth of 127/);
+        assert.throws(() => json.validate(wire, 'none'), /maximum depth of 127/);
+        assert.throws(() => json.application(wire), /maximum depth of 127/);
+      }
+    }
+  }
+});
+
+test('JSON projection preserves native values and rejects malformed text and wrong tags', () => {
+  const json = codec({ tag: 'json' });
+  const overwritten = (depth) => ({
+    kind: 'json',
+    value: `{"x":${'['.repeat(depth)}0${']'.repeat(depth)},"x":0}`,
+  });
+  assert.deepEqual(json.application(overwritten(126)), { x: 0 });
+  assert.throws(() => json.application(overwritten(127)), /maximum depth of 127/);
+  for (const value of [
+    { b: [1, null, { x: 'y' }], a: false },
+    [null, true],
+    'text 😀',
+    1.5,
+    false,
+    null,
+  ]) {
+    const wire = { kind: 'json', value: JSON.stringify(value) };
+    assert.deepEqual(json.validate(wire, 'none'), wire);
+    assert.deepEqual(json.application(wire), value);
+  }
+  for (const value of [
+    '{',
+    '',
+    'null trailing',
+    '1e400',
+    '"\\ud800"',
+    '{"key":"\\udfff"}',
+    '{"\\ud800":true}',
+    null,
+    1,
+  ]) {
+    assert.throws(() => json.validate({ kind: 'json', value }, 'none'));
+  }
+  assert.throws(() => json.validate({ kind: 'string', value: '{}' }, 'none'));
+  const proxied = new Proxy(
+    { x: [1, null, { y: 'nested' }] },
+    {
+      get() {
+        throw new Error('Property getters must not run');
+      },
+    },
+  );
+  assert.deepEqual(JSON.parse(stringifyJsonValue(proxied)), { x: [1, null, { y: 'nested' }] });
+  const disguisedSparse = new Array(1);
+  Object.defineProperty(disguisedSparse, '4294967295', { value: 7, enumerable: true });
+  assert.throws(() => assertJsonValue(disguisedSparse));
+  class HookedArray extends Array {
+    toJSON() {
+      assert.fail('JSON serialization hooks must not run');
+    }
+  }
+  assert.throws(() => assertJsonValue(new HookedArray(1, 2)), /serialization hooks/);
+  const original = Object.getOwnPropertyDescriptor(Array.prototype, 'toJSON');
+  let hookCalls = 0;
+  let rejected = false;
+  try {
+    Object.defineProperty(Array.prototype, 'toJSON', {
+      configurable: true,
+      value() {
+        hookCalls++;
+        return 'replaced';
+      },
+    });
+    try {
+      assertJsonValue([1, 2]);
+    } catch {
+      rejected = true;
+    }
+  } finally {
+    if (original) Object.defineProperty(Array.prototype, 'toJSON', original);
+    else Reflect.deleteProperty(Array.prototype, 'toJSON');
+  }
+  assert.deepEqual({ rejected, hookCalls }, { rejected: true, hookCalls: 0 });
+});
+
 test('public value codec enforces canonical values, restrictions, and strict shapes', () => {
   const u64 = codec({
     tag: 'u64',
@@ -1575,6 +2837,12 @@ test('public value codec enforces canonical values, restrictions, and strict sha
   assert.throws(() => binary.validate({ kind: 'binary', value: { bytes: [256] } }, 'none'), {
     code: 'validation-error',
   });
+  // Only the server checks restrictions; the bridge checks the wire form.
+  const outsideRestrictions = {
+    kind: 'binary',
+    value: { bytes: [1, 2, 3], mimeType: 'image/png' },
+  };
+  assert.deepEqual(binary.validate(outsideRestrictions, 'none'), outsideRestrictions);
   assert.throws(() => binary.validate({ bytes: '+/8=', mimeType: 'image/png' }, 'none'), {
     code: 'validation-error',
   });
@@ -1732,19 +3000,13 @@ test('wire schema graphs validate their own values before local decoding', () =>
 
 test('definitive WebSocket handshake failure does not retry', async () => {
   let attempts = 0;
-  const wss = new WebSocketServer({
-    port: 0,
+  const local = await environmentServer({
     verifyClient: (_info, done) => {
       attempts += 1;
       done(false, 401, 'Unauthorized');
     },
   });
-  await once(wss, 'listening');
-  const endpoint = {
-    type: 'custom',
-    url: `http://127.0.0.1:${wss.address().port}`,
-    token: 'test',
-  };
+  const endpoint = local.endpoint;
   try {
     const method = createStreamingRemoteMethod(
       () => ({ server: endpoint }),
@@ -1756,7 +3018,7 @@ test('definitive WebSocket handshake failure does not retry', async () => {
     await new Promise((resolve) => setTimeout(resolve, 100));
     assert.equal(attempts, 1);
   } finally {
-    await new Promise((resolve) => wss.close(resolve));
+    await local.close();
   }
 });
 
@@ -1927,11 +3189,12 @@ for (const secondRejection of [undefined, false, true]) {
           socket.send(
             JSON.stringify({
               version: 1,
-              type: 'outputStreamEnd',
+              type: 'stream-end',
+              direction: 'output',
               channel: 9,
               sequence: '2',
               cursorToken: 'delivered-end',
-              outcome: { kind: 'ok' },
+              outcome: { kind: 'finished' },
             }),
           );
           socket.send(
@@ -2059,9 +3322,137 @@ test('mapping installation rejects duplicate channels without accepting the sess
   }
 });
 
-test('input cancellation is replayed on the remapped channel after reconnect', async () => {
+for (const outcome of [
+  {
+    kind: 'failed',
+    error: { kind: 'interrupted', message: 'input item 1 does not satisfy the element schema' },
+  },
+  { kind: 'consumer-cancelled', details: 'consumer-drop' },
+]) {
+  test(`a resumed client gets the input outcome that the server selected: ${outcome.kind}`, async () => {
+    let connection = 0;
+    let idempotencyKey;
+    let returned = 0;
+    const local = await server((socket) => {
+      connection += 1;
+      socket.once('message', (data) => {
+        const operation = JSON.parse(data);
+        if (connection === 1) {
+          idempotencyKey = operation.idempotencyKey;
+          const provisionalRef = operation.methodParameters.input.value.provisionalRef;
+          socket.send(
+            JSON.stringify(
+              accepted(operation, [
+                {
+                  channel: 1,
+                  direction: 'input',
+                  streamToken: 'input',
+                  provisionalRef,
+                  inputHighWater: { sequence: '0', terminal: false },
+                },
+              ]),
+            ),
+          );
+          let items = 0;
+          socket.on('message', (message) => {
+            if (JSON.parse(message).type !== 'inputStreamItem') return;
+            items += 1;
+            if (items === 1)
+              socket.send(
+                JSON.stringify({
+                  version: 1,
+                  type: 'inputStreamAck',
+                  channel: 1,
+                  highestContiguousSequence: '1',
+                  mappings: [],
+                  terminal: false,
+                }),
+              );
+            // The server ends the input at item 1, and the connection is lost
+            // before its stream-end reaches the client.
+            else socket.terminate();
+          });
+          return;
+        }
+        assert.equal(operation.type, 'resumeAttach');
+        socket.send(
+          JSON.stringify(
+            accepted(
+              operation,
+              [
+                {
+                  channel: 9,
+                  direction: 'input',
+                  streamToken: 'input',
+                  inputHighWater: { sequence: '1', terminal: true, outcome },
+                },
+              ],
+              idempotencyKey,
+            ),
+          ),
+        );
+        if (outcome.kind !== 'failed') {
+          socket.send(
+            JSON.stringify({
+              version: 1,
+              type: 'invocationResult',
+              mappings: [],
+              result: { kind: 'none' },
+            }),
+          );
+          socket.send(
+            JSON.stringify({
+              version: 1,
+              type: 'invocationFinished',
+              outcome: { kind: 'success' },
+            }),
+          );
+        }
+      });
+    });
+    try {
+      let pulls = 0;
+      const source = agentStream({
+        [Symbol.asyncIterator]() {
+          return {
+            next: async () => {
+              pulls += 1;
+              if (pulls <= 2) return { done: false, value: { kind: 'u32', value: pulls } };
+              return new Promise(() => {});
+            },
+            return: async () => {
+              returned += 1;
+              return { done: true };
+            },
+          };
+        },
+      });
+      const method = createStreamingRemoteMethod(
+        () => ({ server: local.endpoint }),
+        () => descriptor,
+        ([input], register) => ({ input: register(input, (value) => value) }),
+        () => undefined,
+      );
+      if (outcome.kind === 'failed')
+        await assert.rejects(method(source), (error) => {
+          assert.ok(error instanceof StreamingProtocolError);
+          assert.equal(error.code, 'interrupted');
+          assert.match(error.message, /item 1: input item 1 does not satisfy the element schema/u);
+          return true;
+        });
+      else await method(source);
+      assert.equal(connection, 2);
+      assert.ok(returned >= 1);
+    } finally {
+      await local.close();
+    }
+  });
+}
+
+test('input source failure terminal is replayed on the remapped channel after reconnect', async () => {
   const cancellations = [];
   let connection = 0;
+  let pulls = 0;
   let idempotencyKey;
   const local = await server((socket) => {
     connection += 1;
@@ -2105,7 +3496,7 @@ test('input cancellation is replayed on the remapped channel after reconnect', a
                   channel: 9,
                   direction: 'input',
                   streamToken: 'input',
-                  inputHighWater: { sequence: '0', terminal: false },
+                  inputHighWater: { sequence: '1', terminal: false },
                 },
               ],
               idempotencyKey,
@@ -2115,7 +3506,21 @@ test('input cancellation is replayed on the remapped channel after reconnect', a
       }
       socket.on('message', (message) => {
         const parsed = JSON.parse(message);
-        if (parsed.type !== 'streamCancel') return;
+        if (parsed.type === 'inputStreamItem') {
+          assert.equal(parsed.sequence, '0');
+          socket.send(
+            JSON.stringify({
+              version: 1,
+              type: 'inputStreamAck',
+              channel: 1,
+              highestContiguousSequence: '1',
+              mappings: [],
+              terminal: false,
+            }),
+          );
+          return;
+        }
+        if (parsed.type !== 'stream-end') return;
         cancellations.push(parsed);
         if (connection === 1) socket.terminate();
         else {
@@ -2124,7 +3529,7 @@ test('input cancellation is replayed on the remapped channel after reconnect', a
               version: 1,
               type: 'inputStreamAck',
               channel: 9,
-              highestContiguousSequence: '0',
+              highestContiguousSequence: '1',
               mappings: [],
               terminal: true,
             }),
@@ -2145,6 +3550,8 @@ test('input cancellation is replayed on the remapped channel after reconnect', a
       [Symbol.asyncIterator]() {
         return {
           next: async () => {
+            pulls += 1;
+            if (pulls === 1) return { done: false, value: { kind: 'u32', value: 7 } };
             throw new Error('source failed');
           },
         };
@@ -2159,12 +3566,294 @@ test('input cancellation is replayed on the remapped channel after reconnect', a
     await method(source);
     await waitFor(() => cancellations.length === 2);
     assert.deepEqual(
-      cancellations.map(({ channel, reason }) => ({ channel, reason })),
+      cancellations.map(({ channel, direction, sequence, outcome }) => ({
+        channel,
+        direction,
+        sequence,
+        outcome,
+      })),
       [
-        { channel: 1, reason: 'source-unavailable' },
-        { channel: 9, reason: 'source-unavailable' },
+        {
+          channel: 1,
+          direction: 'input',
+          sequence: '1',
+          outcome: { kind: 'failed', error: { kind: 'interrupted', message: 'source failed' } },
+        },
+        {
+          channel: 9,
+          direction: 'input',
+          sequence: '1',
+          outcome: { kind: 'failed', error: { kind: 'interrupted', message: 'source failed' } },
+        },
       ],
     );
+    assert.equal(pulls, 2);
+  } finally {
+    await local.close();
+  }
+});
+
+test('packed u8 source failure follows already-read bytes with a sequenced interrupted terminal', async () => {
+  const frames = [];
+  let pulls = 0;
+  const local = await server((socket) => {
+    socket.once('message', (data) => {
+      const start = JSON.parse(data);
+      socket.send(
+        JSON.stringify(
+          accepted(start, [
+            {
+              channel: 1,
+              direction: 'input',
+              streamToken: 'input',
+              provisionalRef: start.methodParameters.input.value.provisionalRef,
+              inputHighWater: { sequence: '0', terminal: false },
+            },
+          ]),
+        ),
+      );
+      socket.on('message', (data, binary) => {
+        if (binary) {
+          const length = data.readUInt32BE(0);
+          const metadata = JSON.parse(data.subarray(4, 4 + length));
+          frames.push({ metadata, bytes: [...data.subarray(4 + length)] });
+          socket.send(
+            JSON.stringify({
+              version: 1,
+              type: 'inputStreamAck',
+              channel: 1,
+              highestContiguousSequence: '2',
+              terminal: false,
+              mappings: [],
+            }),
+          );
+        } else {
+          frames.push(JSON.parse(data));
+          socket.send(
+            JSON.stringify({
+              version: 1,
+              type: 'inputStreamAck',
+              channel: 1,
+              highestContiguousSequence: '2',
+              terminal: true,
+              mappings: [],
+            }),
+          );
+          socket.send(
+            JSON.stringify({
+              version: 1,
+              type: 'invocationResult',
+              mappings: [],
+              result: { kind: 'none' },
+            }),
+          );
+          socket.send(
+            JSON.stringify({
+              version: 1,
+              type: 'invocationFinished',
+              outcome: { kind: 'success' },
+            }),
+          );
+        }
+      });
+    });
+  });
+  try {
+    const source = agentStream({
+      [Symbol.asyncIterator]() {
+        return {
+          next: async () => {
+            pulls += 1;
+            if (pulls <= 2) return { done: false, value: pulls };
+            throw new StreamingProtocolError('local-code', 'packed source failed');
+          },
+        };
+      },
+    });
+    const method = createStreamingRemoteMethod(
+      () => ({ server: local.endpoint }),
+      () => descriptor,
+      ([input], register) => ({
+        input: register(input, (value) => ({ kind: 'u8', value }), 'u8', 'u8'),
+      }),
+      () => undefined,
+    );
+    await method(source);
+    assert.equal(pulls, 3);
+    assert.deepEqual(frames[0].bytes, [1, 2]);
+    assert.equal(frames[0].metadata.sequence, '0');
+    assert.deepEqual(frames[1], {
+      version: 1,
+      type: 'stream-end',
+      direction: 'input',
+      channel: 1,
+      sequence: '2',
+      outcome: { kind: 'failed', error: { kind: 'interrupted', message: 'packed source failed' } },
+    });
+  } finally {
+    await local.close();
+  }
+});
+
+for (const outcome of [
+  { kind: 'consumer-cancelled', details: null },
+  { kind: 'failed', error: { kind: 'trapped', message: 'callee trapped' } },
+  { kind: 'failed', error: { kind: 'interrupted', message: 'protocol failure' } },
+]) {
+  test(`server input terminal stops an in-flight source pull without a client terminal: ${JSON.stringify(outcome)}`, async () => {
+    let returned = 0;
+    const frames = [];
+    let resolvePull;
+    const local = await server((socket) => {
+      socket.once('message', (data) => {
+        const start = JSON.parse(data);
+        socket.send(
+          JSON.stringify(
+            accepted(start, [
+              {
+                channel: 1,
+                direction: 'input',
+                streamToken: 'input',
+                provisionalRef: start.methodParameters.input.value.provisionalRef,
+                inputHighWater: { sequence: '0', terminal: false },
+              },
+            ]),
+          ),
+        );
+        socket.on('message', (data) => frames.push(JSON.parse(data)));
+        socket.send(
+          JSON.stringify({
+            version: 1,
+            type: 'stream-end',
+            direction: 'input',
+            channel: 1,
+            sequence: '0',
+            outcome,
+          }),
+        );
+        socket.send(
+          JSON.stringify({
+            version: 1,
+            type: 'invocationResult',
+            mappings: [],
+            result: { kind: 'none' },
+          }),
+        );
+        socket.send(
+          JSON.stringify({ version: 1, type: 'invocationFinished', outcome: { kind: 'success' } }),
+        );
+      });
+    });
+    try {
+      const source = agentStream({
+        [Symbol.asyncIterator]() {
+          return {
+            next: () =>
+              new Promise((resolve) => {
+                resolvePull = resolve;
+              }),
+            return: async () => {
+              returned += 1;
+              resolvePull({ done: true });
+              return { done: true };
+            },
+          };
+        },
+      });
+      const method = createStreamingRemoteMethod(
+        () => ({ server: local.endpoint }),
+        () => descriptor,
+        ([input], register) => ({ input: register(input, (value) => value) }),
+        () => undefined,
+      );
+      if (outcome.kind === 'failed')
+        // A failed input end is at an item the caller sent, so the call fails with it.
+        await assert.rejects(method(source), (error) => {
+          assert.ok(error instanceof StreamingProtocolError);
+          assert.equal(error.code, outcome.error.kind);
+          assert.deepEqual(error.outcome, outcome);
+          return true;
+        });
+      else await method(source);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      assert.equal(returned, 1);
+      assert.deepEqual(frames, []);
+    } finally {
+      await local.close();
+    }
+  });
+}
+
+test('an input that the server ends with a failure fails the call with that failure', async () => {
+  const local = await server((socket) => {
+    let items = 0;
+    socket.on('message', (data) => {
+      const message = JSON.parse(data);
+      if (message.type === 'invocationStart') {
+        const provisionalRef = message.methodParameters.input.value.provisionalRef;
+        socket.send(
+          JSON.stringify(
+            accepted(message, [
+              {
+                channel: 1,
+                direction: 'input',
+                streamToken: 'input',
+                provisionalRef,
+                inputHighWater: { sequence: '0', terminal: false },
+              },
+            ]),
+          ),
+        );
+      } else if (message.type === 'inputStreamItem' && ++items === 1) {
+        socket.send(
+          JSON.stringify({
+            version: 1,
+            type: 'inputStreamAck',
+            channel: 1,
+            highestContiguousSequence: '1',
+            mappings: [],
+            terminal: false,
+          }),
+        );
+      } else if (message.type === 'inputStreamItem') {
+        socket.send(
+          JSON.stringify({
+            version: 1,
+            type: 'stream-end',
+            channel: 1,
+            direction: 'input',
+            sequence: '1',
+            outcome: {
+              kind: 'failed',
+              error: {
+                kind: 'interrupted',
+                message: 'input item 1 does not satisfy the element schema',
+              },
+            },
+          }),
+        );
+      }
+    });
+  });
+  try {
+    const source = agentStream(
+      (async function* () {
+        yield { kind: 'u32', value: 1 };
+        yield { kind: 'u32', value: 2 };
+      })(),
+    );
+    const method = createStreamingRemoteMethod(
+      () => ({ server: local.endpoint }),
+      () => descriptor,
+      ([input], register) => ({ input: register(input, (value) => value) }),
+      () => undefined,
+    );
+    await assert.rejects(method(source), (error) => {
+      assert.ok(error instanceof StreamingProtocolError);
+      assert.equal(error.code, 'interrupted');
+      assert.match(error.message, /item 1: input item 1 does not satisfy the element schema/u);
+      return true;
+    });
   } finally {
     await local.close();
   }
@@ -2201,16 +3890,17 @@ test('consumer drop sends cancellation and remains distinct from protocol termin
       );
       socket.on('message', (message) => {
         const parsed = JSON.parse(message);
-        if (parsed.type !== 'streamCancel') return;
+        if (parsed.type !== 'stream-end') return;
         cancellation = parsed;
         socket.send(
           JSON.stringify({
             version: 1,
-            type: 'outputStreamEnd',
+            type: 'stream-end',
+            direction: 'output',
             channel: 2,
             sequence: '1',
             cursorToken: 'cancelled',
-            outcome: { kind: 'cancelled', reason: 'consumer-drop' },
+            outcome: { kind: 'consumer-cancelled', details: 'consumer-drop' },
           }),
         );
         socket.send(
@@ -2235,10 +3925,14 @@ test('consumer drop sends cancellation and remains distinct from protocol termin
     assert.equal((await iterator.next()).value, 'first');
     assert.deepEqual(await iterator.return(), { done: true, value: undefined });
     await waitFor(() => cancellation !== undefined);
-    assert.deepEqual(
-      { channel: cancellation.channel, reason: cancellation.reason },
-      { channel: 2, reason: 'consumer-drop' },
-    );
+    assert.deepEqual(cancellation, {
+      version: 1,
+      type: 'stream-end',
+      direction: 'output',
+      sequence: '0',
+      channel: 2,
+      outcome: { kind: 'consumer-cancelled', details: 'consumer-drop' },
+    });
   } finally {
     await local.close();
   }
@@ -2329,11 +4023,12 @@ test('packed u8 output larger than the queue item limit is delivered lazily', as
       socket.send(
         JSON.stringify({
           version: 1,
-          type: 'outputStreamEnd',
+          type: 'stream-end',
+          direction: 'output',
           channel: 2,
           sequence: payload.length.toString(),
           cursorToken: 'large-end',
-          outcome: { kind: 'ok' },
+          outcome: { kind: 'finished' },
         }),
       );
       socket.send(
@@ -2395,11 +4090,12 @@ test('binary output passes a native binary node to the generated decoder', async
       socket.send(
         JSON.stringify({
           version: 1,
-          type: 'outputStreamEnd',
+          type: 'stream-end',
+          direction: 'output',
           channel: 2,
           sequence: '1',
           cursorToken: 'binary-end',
-          outcome: { kind: 'ok' },
+          outcome: { kind: 'finished' },
         }),
       );
       socket.send(
@@ -2440,6 +4136,78 @@ test('binary output passes a native binary node to the generated decoder', async
   }
 });
 
+test('backend attachment failure resumes open output before authoritative completion', async () => {
+  const operations = [];
+  let idempotencyKey;
+  const local = await server((socket) => {
+    socket.once('message', (data) => {
+      const operation = JSON.parse(data);
+      operations.push(operation);
+      if (operations.length === 1) idempotencyKey = operation.idempotencyKey;
+      socket.send(JSON.stringify(accepted(operation, [outputMapping], idempotencyKey)));
+      if (operations.length === 1) {
+        socket.send(
+          JSON.stringify({
+            version: 1,
+            type: 'invocationResult',
+            mappings: [],
+            result: {
+              kind: 'value',
+              graph: outputStreamGraph,
+              value: { kind: 'stream', value: { streamToken: 'output' } },
+            },
+          }),
+          () => socket.close(1011, 'session attachment failed'),
+        );
+      } else {
+        socket.send(
+          JSON.stringify({
+            version: 1,
+            type: 'stream-end',
+            direction: 'output',
+            channel: 2,
+            sequence: '0',
+            cursorToken: 'recorded-terminal',
+            outcome: {
+              kind: 'failed',
+              error: { kind: 'trapped', message: 'recorded stream failure' },
+            },
+          }),
+        );
+        socket.send(
+          JSON.stringify({
+            version: 1,
+            type: 'invocationFinished',
+            outcome: {
+              kind: 'failure',
+              code: 'invocation-failed',
+              message: 'recorded invocation failure',
+            },
+          }),
+        );
+      }
+    });
+  });
+  try {
+    const method = createStreamingRemoteMethod(
+      () => ({ server: local.endpoint }),
+      () => descriptor,
+      () => ({}),
+      (value, stream) => stream(value.value.value.streamToken, (item) => item, 'string'),
+    );
+    const output = await method();
+    const iterator = output[Symbol.asyncIterator]();
+    await assert.rejects(iterator.next(), /recorded stream failure/);
+    assert.deepEqual(await iterator.next(), { done: true, value: undefined });
+    assert.equal(operations.length, 2);
+    assert.equal(operations[1].type, 'resumeAttach');
+    assert.equal(operations[1].sessionToken, 'session');
+    assert.notEqual(operations[1].attemptId, operations[0].attemptId);
+  } finally {
+    await local.close();
+  }
+});
+
 test('invocation failure preserves an already-received output terminal', async () => {
   const local = await server((socket) => {
     socket.once('message', (data) => {
@@ -2460,11 +4228,12 @@ test('invocation failure preserves an already-received output terminal', async (
       socket.send(
         JSON.stringify({
           version: 1,
-          type: 'outputStreamEnd',
+          type: 'stream-end',
+          direction: 'output',
           channel: 2,
           sequence: '0',
           cursorToken: 'output-error-cursor',
-          outcome: { kind: 'error', code: 'stream-broke', message: 'stream failed first' },
+          outcome: { kind: 'failed', error: { kind: 'trapped', message: 'stream failed first' } },
         }),
       );
       socket.send(
@@ -2531,11 +4300,12 @@ test('concurrent output pulls each settle in stream order', async () => {
         socket.send(
           JSON.stringify({
             version: 1,
-            type: 'outputStreamEnd',
+            type: 'stream-end',
+            direction: 'output',
             channel: 2,
             sequence: '2',
             cursorToken: 'cursor-end',
-            outcome: { kind: 'ok' },
+            outcome: { kind: 'finished' },
           }),
         );
         socket.send(
@@ -2581,7 +4351,7 @@ async function refusingServer(statuses, handler) {
   });
   wss.on('connection', handler);
   let upgrades = 0;
-  const http = createHttpServer();
+  const http = createHttpServer(answerEnvironment);
   http.on('upgrade', (request, socket, head) => {
     const status = statuses[upgrades++];
     if (status !== undefined) {
@@ -2655,13 +4425,14 @@ test('a start against a closed port fails with StreamingUnreachableError after t
 
 test('an upgrade that never completes is abandoned within the window', async () => {
   const held = [];
-  const tcp = createTcpServer((socket) => held.push(socket));
-  tcp.listen(0, '127.0.0.1');
-  await once(tcp, 'listening');
+  const http = createHttpServer(answerEnvironment);
+  http.on('upgrade', (_request, socket) => held.push(socket));
+  http.listen(0, '127.0.0.1');
+  await once(http, 'listening');
   try {
     const started = Date.now();
     const error = await plainMethod({
-      server: { type: 'custom', url: `http://127.0.0.1:${tcp.address().port}`, token: 'test' },
+      server: { type: 'custom', url: `http://127.0.0.1:${http.address().port}`, token: 'test' },
       reconnectWindowMs: 400,
     })().then(
       () => assert.fail('an upgrade that never completed connected'),
@@ -2672,7 +4443,124 @@ test('an upgrade that never completes is abandoned within the window', async () 
     assert.match(error.lastCause.message, /no WebSocket connection within/);
   } finally {
     for (const socket of held) socket.destroy();
+    http.closeAllConnections();
+    await new Promise((resolve) => http.close(resolve));
+  }
+});
+
+test('an environment resolution that is never answered is abandoned within the window', async () => {
+  const held = [];
+  const tcp = createTcpServer((socket) => held.push(socket));
+  tcp.listen(0, '127.0.0.1');
+  await once(tcp, 'listening');
+  try {
+    const started = Date.now();
+    const error = await plainMethod({
+      server: { type: 'custom', url: `http://127.0.0.1:${tcp.address().port}`, token: 'test' },
+      reconnectWindowMs: 400,
+    })().then(
+      () => assert.fail('an unanswered environment resolution connected'),
+      (error) => error,
+    );
+    assert.ok(Date.now() - started < 3000);
+    assert.ok(error instanceof StreamingUnreachableError, String(error));
+    assert.match(error.lastCause.message, /no environment resolution within/);
+  } finally {
+    for (const socket of held) socket.destroy();
     await new Promise((resolve) => tcp.close(resolve));
+  }
+});
+
+/**
+ * A session server that answers `path` of the environment resolution with each of `statuses` in
+ * turn before it answers normally, and finishes each start with 9.
+ */
+async function lookupRefusingServer(statuses, path = '/v1/me/token') {
+  let lookups = 0;
+  const http = createHttpServer(async (request, response) => {
+    if (new URL(request.url, 'http://localhost').pathname === path) {
+      const status = statuses[lookups++];
+      if (status !== undefined) {
+        response.writeHead(status, { 'content-type': 'application/json' });
+        response.end(JSON.stringify({ code: 'REFUSED', error: `refused with ${status}` }));
+        return;
+      }
+    }
+    if (!(await answerEnvironment(request, response))) {
+      response.writeHead(404);
+      response.end();
+    }
+  });
+  const wss = new WebSocketServer({
+    server: http,
+    handleProtocols: (protocols) => [...protocols][0],
+  });
+  wss.on('connection', (socket) => {
+    socket.once('message', (data) => finishWith(socket, JSON.parse(data), 9));
+  });
+  http.listen(0, '127.0.0.1');
+  await once(http, 'listening');
+  return {
+    endpoint: { type: 'custom', url: `http://127.0.0.1:${http.address().port}`, token: 'test' },
+    lookups: () => lookups,
+    close: () => {
+      for (const client of wss.clients) client.terminate();
+      http.closeAllConnections();
+      return new Promise((resolve) => wss.close(() => http.close(resolve)));
+    },
+  };
+}
+
+test('an environment resolution answered 503 is retried', async () => {
+  const local = await lookupRefusingServer([503]);
+  try {
+    assert.equal(await plainMethod({ server: local.endpoint, reconnectWindowMs: 10_000 })(), 9);
+    assert.equal(local.lookups(), 2);
+  } finally {
+    await local.close();
+  }
+});
+
+test('an environment resolution answered 429 is retried', async () => {
+  const local = await lookupRefusingServer([429], '/v1/me/visible-environments');
+  try {
+    assert.equal(await plainMethod({ server: local.endpoint, reconnectWindowMs: 10_000 })(), 9);
+    assert.equal(local.lookups(), 2);
+  } finally {
+    await local.close();
+  }
+});
+
+test('an environment resolution answered 403 fails at once', async () => {
+  const local = await lookupRefusingServer([403]);
+  try {
+    const error = await plainMethod({ server: local.endpoint, reconnectWindowMs: 10_000 })().then(
+      () => assert.fail('a forbidden environment resolution connected'),
+      (error) => error,
+    );
+    assert.equal(error.name, 'GolemServiceError');
+    assert.equal(error.operation, 'resolveEnvironment');
+    assert.equal(error.status, 403);
+    assert.equal(local.lookups(), 1);
+  } finally {
+    await local.close();
+  }
+});
+
+test('an environment resolution answered 503 past the window is unreachable', async () => {
+  const local = await lookupRefusingServer(Array(1000).fill(503));
+  try {
+    const error = await plainMethod({ server: local.endpoint, reconnectWindowMs: 300 })().then(
+      () => assert.fail('connected through a refusing environment resolution'),
+      (error) => error,
+    );
+    assert.ok(error instanceof StreamingUnreachableError, String(error));
+    assert.equal(error.lastCause.name, 'GolemServiceError');
+    assert.equal(error.lastCause.operation, 'resolveEnvironment');
+    assert.equal(error.lastCause.status, 503);
+    assert.ok(local.lookups() > 1);
+  } finally {
+    await local.close();
   }
 });
 
@@ -2774,7 +4662,7 @@ test('a retryable rejection before acceptance starts a new attempt', async () =>
       );
       socket.on('message', (frame) => {
         const message = JSON.parse(frame);
-        const end = message.type === 'inputStreamEnd';
+        const end = message.type === 'stream-end';
         socket.send(
           JSON.stringify({
             version: 1,
@@ -2855,6 +4743,76 @@ test('retryable rejections past the window are unreachable', async () => {
     assert.equal(error.lastCause.code, 'routing-miss');
   } finally {
     await local.close();
+  }
+});
+
+test('agent failures surface stderr and still reject unknown members', async () => {
+  const rejection = (start, extra = {}) => ({
+    version: 1,
+    type: 'invocationRejected',
+    attemptId: start.attemptId,
+    code: 'previous-invocation-failed',
+    message: 'intentional invocation failure',
+    retryable: false,
+    stderr: 'rejection stderr\n',
+    ...extra,
+  });
+  const failure = (extra = {}) => ({
+    version: 1,
+    type: 'invocationFinished',
+    outcome: {
+      kind: 'failure',
+      code: 'invocation-failed',
+      message: 'intentional invocation failure',
+      stderr: 'failure stderr\n',
+      ...extra,
+    },
+  });
+  const cases = [
+    {
+      reply: (start) => [rejection(start)],
+      expected: { code: 'previous-invocation-failed', stderr: 'rejection stderr\n' },
+    },
+    {
+      reply: (start) => [accepted(start), failure()],
+      expected: { code: 'invocation-failed', stderr: 'failure stderr\n' },
+    },
+    {
+      reply: (start) => [rejection(start, { stderr: undefined })],
+      expected: { code: 'previous-invocation-failed', stderr: undefined },
+    },
+    {
+      reply: (start) => [rejection(start, { extra: 'unknown' })],
+      expected: { code: 'malformed-message', stderr: undefined },
+    },
+    {
+      reply: (start) => [accepted(start), failure({ extra: 'unknown' })],
+      expected: { code: 'malformed-message', stderr: undefined },
+    },
+    {
+      reply: (start) => [rejection(start, { stderr: 7 })],
+      expected: { code: 'malformed-message', stderr: undefined },
+    },
+  ];
+  for (const { reply, expected } of cases) {
+    const local = await server((socket) => {
+      socket.once('message', (data) => {
+        for (const message of reply(JSON.parse(data))) socket.send(JSON.stringify(message));
+      });
+    });
+    try {
+      const error = await plainMethod({ server: local.endpoint })().then(
+        () => assert.fail('a failed invocation succeeded'),
+        (error) => error,
+      );
+      assert.ok(error instanceof StreamingProtocolError, String(error));
+      assert.equal(error.code, expected.code);
+      assert.equal(error.stderr, expected.stderr);
+      if (expected.stderr !== undefined)
+        assert.equal(error.message, 'intentional invocation failure');
+    } finally {
+      await local.close();
+    }
   }
 });
 
@@ -3025,6 +4983,33 @@ test('stable connections keep a call alive past the reconnect window', async () 
   }
 });
 
+test('aborting a pending connection preserves the abort reason', async () => {
+  const controller = new AbortController();
+  const reason = new Error('stop the pending connection');
+  const held = new Set();
+  const tcp = createTcpServer((socket) => {
+    held.add(socket);
+    controller.abort(reason);
+  });
+  tcp.listen(0, '127.0.0.1');
+  await once(tcp, 'listening');
+  try {
+    const error = await plainMethod({
+      server: { type: 'custom', url: `http://127.0.0.1:${tcp.address().port}`, token: 'test' },
+      reconnectWindowMs: 'unlimited',
+    })
+      .abortable(controller.signal)
+      .then(
+        () => assert.fail('an aborted connection succeeded'),
+        (error) => error,
+      );
+    assert.equal(error, reason);
+  } finally {
+    for (const socket of held) socket.destroy();
+    await new Promise((resolve) => tcp.close(resolve));
+  }
+});
+
 test('aborting a start that cannot connect stops its retries', async () => {
   const local = await refusingServer(Array(1000).fill(503), () => assert.fail('upgraded'));
   try {
@@ -3045,3 +5030,74 @@ test('aborting a start that cannot connect stops its retries', async () => {
     await local.close();
   }
 });
+
+const lookupDescriptor = {
+  application: 'app',
+  environment: 'env',
+  agentType: 'agent',
+  target: { kind: 'key', constructorParameters: {} },
+  config: [],
+  method: 'run',
+};
+
+/** Answers both lookup requests with HTTP 200 and the given JSON bodies. */
+async function malformedLookupServer(tokenBody, environmentsBody) {
+  let lookups = 0;
+  const http = createHttpServer((request, response) => {
+    const { pathname } = new URL(request.url, 'http://localhost');
+    if (pathname === '/v1/me/token') {
+      lookups++;
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify(tokenBody));
+      return;
+    }
+    if (pathname === '/v1/me/visible-environments') {
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify(environmentsBody));
+      return;
+    }
+    response.writeHead(404);
+    response.end();
+  });
+  http.listen(0, '127.0.0.1');
+  await once(http, 'listening');
+  return {
+    endpoint: {
+      type: 'custom',
+      url: `http://127.0.0.1:${http.address().port}`,
+      token: 'malformed-lookup',
+    },
+    lookups: () => lookups,
+    close: () => {
+      http.closeAllConnections();
+      return new Promise((resolve) => http.close(resolve));
+    },
+  };
+}
+
+for (const [name, tokenBody, environmentsBody] of [
+  ['an environment list without values', { accountId: 'a' }, {}],
+  ['an environment entry without an account', { accountId: 'a' }, { values: [{}] }],
+]) {
+  test(`an environment resolution answered with ${name} fails at once`, async () => {
+    const local = await malformedLookupServer(tokenBody, environmentsBody);
+    try {
+      const error = await createStreamingRemoteMethod(
+        () => ({ server: local.endpoint, reconnectWindowMs: 1_500 }),
+        () => lookupDescriptor,
+        () => ({}),
+        (value) => value.value.value,
+      )().then(
+        () => assert.fail('connected without an environment'),
+        (error) => error,
+      );
+      assert.ok(
+        !(error instanceof StreamingUnreachableError),
+        `an undecodable lookup answer was retried until the window ended: ${error}`,
+      );
+      assert.equal(local.lookups(), 1);
+    } finally {
+      await local.close();
+    }
+  });
+}

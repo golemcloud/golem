@@ -78,12 +78,25 @@ interface types {
         uuid: uuid,
     }
 
-    /// Represents a Golem agent
+    /// Represents a Golem agent: an RFC 9562 version 8 UUID that Golem issues. Its first
+    /// 32 bits are the agent type's type ID. It holds no component and no environment;
+    /// an agent ID names an agent within one environment.
     record agent-id {
-        /// Identifies the component the agent belongs to
-        component-id: component-id,
-        /// String representation of the agent ID (agent type and constructor parameters)
-        agent-id: string,
+        uuid: uuid,
+    }
+
+    /// The owner whose oplog records an invocation
+    variant invocation-owner {
+        /// An agent. A tool invocation is owned by the agent of its external-tool owner.
+        agent(agent-id),
+        /// A tool. The runtime does not produce this case yet.
+        tool(string),
+    }
+
+    /// Identifies one invocation. With an agent owner, its text form is `<agent>.<uuid>`, where `<agent>` is the owner's agent ID as a UUID.
+    record invocation-id {
+        owner: invocation-owner,
+        id: uuid,
     }
 
     /// Represents a Golem account
@@ -104,6 +117,10 @@ interface types {
     /// agents can await for this completion.
     record promise-id {
         agent-id: agent-id,
+        /// Fingerprint of the agent incarnation that created the promise. A deleted and
+        /// re-created agent keeps its agent ID but gets a new fingerprint, so the promise IDs
+        /// of the deleted incarnation do not reach the new one.
+        fingerprint: uuid,
         oplog-idx: oplog-index,
     }
 
@@ -129,11 +146,14 @@ interface types {
     /// values. The indirection lets a stream occur anywhere in a recursive
     /// `schema-value-tree` while preserving the native stream endpoint.
     resource schema-value-stream {
-        /// Wraps any native schema-value reader for placement in a value tree.
-        wrap: static async func(reader: stream<schema-value-tree>) -> own<schema-value-stream>;
+        /// Wraps items and their producer's explicit outcome for placement in a value tree.
+        /// Producers may supply only ok or failed. None means no explicit outcome:
+        /// body settlement supplies abandoned on normal return or trapped on a trap.
+        wrap: static async func(reader: stream<schema-value-tree>, outcome: future<option<stream-outcome>>) -> own<schema-value-stream>;
 
-        /// Consumes a schema-value-stream wrapper and returns its native reader.
-        unwrap: static async func(value: own<schema-value-stream>) -> stream<schema-value-tree>;
+        /// Consumes the wrapper. Completion resolves only after the reader consumes EOF.
+        /// Readers must await completion at EOF; a failed outcome is not a clean end.
+        unwrap: static async func(value: own<schema-value-stream>) -> tuple<stream<schema-value-tree>, future<stream-outcome>>;
     }
 
     /// An unforgeable handle to a permission card held by the runtime. The
@@ -206,6 +226,10 @@ interface types {
         unstructured-text,
         /// `variant { inline: binary, url: url }` ergonomic unstructured-binary wrapper.
         unstructured-binary,
+        /// Reserved for the standard A2A multimodal value.
+        standard-multimodal,
+        /// Reserved for the standard A2A task-update value.
+        task-update,
         /// Any other producer-defined role, preserved verbatim.
         other(string),
     }
@@ -279,6 +303,7 @@ interface types {
         path-type(path-spec),
         url-type(url-restrictions),
         uuid-type,
+        json-type,
         datetime-type,
         duration-type,
         quantity-type(quantity-spec),
@@ -571,6 +596,8 @@ interface types {
         path-value(string),
         url-value(string),
         uuid-value(uuid),
+        /// JSON text; accepts every JSON top-level value.
+        json-value(string),
         datetime-value(datetime),
         duration-value(duration-value-payload),
         quantity-value-node(quantity-value),
@@ -643,6 +670,20 @@ interface types {
         graph: schema-graph,
         value: schema-value-tree,
     }
+
+    /// The producer's failure, independent of a reader dropping its stream.
+    variant stream-error {
+        failed(typed-schema-value),
+        trapped(string),
+        /// An invocation cancellation request was recorded and honoured.
+        cancelled,
+        /// The producing invocation completed with its writer still open.
+        abandoned,
+        interrupted(string),
+        resource-exhausted(string),
+    }
+
+    type stream-outcome = result<_, stream-error>;
 
     /// A declared tool failure shared by invocation and oplog interfaces.
     record custom-tool-error {

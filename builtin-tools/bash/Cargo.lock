@@ -181,7 +181,6 @@ dependencies = [
  "brush-builtins",
  "brush-core",
  "brush-parser",
- "chrono",
  "clap",
  "diffutils",
  "diffy",
@@ -191,6 +190,7 @@ dependencies = [
  "jaq-core",
  "jaq-json",
  "jaq-std",
+ "jiff 1.0.2",
  "libc",
  "log",
  "parse_datetime",
@@ -600,7 +600,6 @@ dependencies = [
  "iana-time-zone",
  "js-sys",
  "num-traits",
- "serde",
  "wasm-bindgen",
  "windows-link",
 ]
@@ -932,7 +931,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c54e03a951783e8b327515db3f2a2fd0e3bed362a96b066f341ce66ed49b4ead"
 dependencies = [
  "data-encoding",
- "syn 2.0.119",
+ "syn 3.0.9",
 ]
 
 [[package]]
@@ -1456,8 +1455,9 @@ version = "0.0.0"
 dependencies = [
  "base64",
  "blake3",
- "chrono",
  "golem-schema-derive",
+ "http",
+ "jiff 1.0.2",
  "serde",
  "serde_json",
  "thiserror",
@@ -2200,7 +2200,7 @@ dependencies = [
  "base64",
  "bstr",
  "jaq-core",
- "jiff",
+ "jiff 0.2.37",
  "libm",
  "log",
  "regex-bites",
@@ -2214,9 +2214,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0ab1baf72f08796de0260609515130699b890ac25f30e610ad894bc5856cafdb"
 dependencies = [
  "defmt",
- "jiff-core",
- "jiff-static",
- "jiff-tzdb-platform",
+ "jiff-core 0.1.1",
+ "jiff-static 0.2.37",
+ "jiff-tzdb-platform 0.1.3",
+ "log",
+ "portable-atomic",
+ "portable-atomic-util",
+ "serde_core",
+ "windows-link",
+]
+
+[[package]]
+name = "jiff"
+version = "1.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c5e77cbfb9fff4798e283c2d69dff39fc2c45e7da017e5ce95b654e46ea41236"
+dependencies = [
+ "jiff-core 1.0.1",
+ "jiff-static 1.0.2",
+ "jiff-tzdb-platform 1.0.0",
  "log",
  "portable-atomic",
  "portable-atomic-util",
@@ -2235,6 +2251,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "jiff-core"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b6b46a105a9874634dd96231021526bf24ca04955a5998c59a9c7666e634b7b8"
+dependencies = [
+ "log",
+]
+
+[[package]]
 name = "jiff-icu"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2242,7 +2267,7 @@ checksum = "0e67c2beaae8b10a82d849b9aabb698a43a682f32b17bcdc035d5ecadb44d646"
 dependencies = [
  "icu_calendar",
  "icu_time",
- "jiff",
+ "jiff 0.2.37",
 ]
 
 [[package]]
@@ -2251,10 +2276,22 @@ version = "0.2.37"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "378268a1116ad67ae6228701118ac9f491d78fda38a40a1f1a9e1348de6f7212"
 dependencies = [
- "jiff-core",
+ "jiff-core 0.1.1",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "jiff-static"
+version = "1.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e9067a0b23e5be3147d56b2dcf652b18e6b1364caca93fb157653b6fbcab23a9"
+dependencies = [
+ "jiff-core 1.0.1",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.9",
 ]
 
 [[package]]
@@ -2264,12 +2301,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "142bd39932ad231f10513df9ab62661fead8719872150b7ad02a2df79f4e141e"
 
 [[package]]
+name = "jiff-tzdb"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "12e71a1b68a875a44a33bb7a1dd84392cb77145a3367a552a3cfe6a4f5cf3afc"
+
+[[package]]
 name = "jiff-tzdb-platform"
 version = "0.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "875a5a69ac2bab1a891711cf5eccbec1ce0341ea805560dcd90b7a2e925132e8"
 dependencies = [
- "jiff-tzdb",
+ "jiff-tzdb 0.1.8",
+]
+
+[[package]]
+name = "jiff-tzdb-platform"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc65b284afcfa8f6cf189c7274c805505314a7ab975c60e1f548bff56525420e"
+dependencies = [
+ "jiff-tzdb 1.0.0",
 ]
 
 [[package]]
@@ -2686,7 +2738,7 @@ version = "0.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "503fd4c8b0685e5eb32a8276533611f63e3b44768e9e8724e73f6852c2542f82"
 dependencies = [
- "jiff",
+ "jiff 0.2.37",
  "num-traits",
  "winnow",
 ]
@@ -3972,7 +4024,7 @@ checksum = "06abde3611657adf66d383f00b093d7faecc7fa57071cce2578660c9f1010821"
 [[package]]
 name = "uu_b2sum"
 version = "0.13.0"
-source = "git+https://github.com/golemcloud/coreutils?rev=3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620#3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620"
+source = "git+https://github.com/golemcloud/coreutils?rev=a90e83807f50171501d5d8f7da29469543b42e83#a90e83807f50171501d5d8f7da29469543b42e83"
 dependencies = [
  "clap",
  "fluent",
@@ -3983,7 +4035,7 @@ dependencies = [
 [[package]]
 name = "uu_base32"
 version = "0.13.0"
-source = "git+https://github.com/golemcloud/coreutils?rev=3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620#3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620"
+source = "git+https://github.com/golemcloud/coreutils?rev=a90e83807f50171501d5d8f7da29469543b42e83#a90e83807f50171501d5d8f7da29469543b42e83"
 dependencies = [
  "clap",
  "fluent",
@@ -3994,7 +4046,7 @@ dependencies = [
 [[package]]
 name = "uu_base64"
 version = "0.13.0"
-source = "git+https://github.com/golemcloud/coreutils?rev=3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620#3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620"
+source = "git+https://github.com/golemcloud/coreutils?rev=a90e83807f50171501d5d8f7da29469543b42e83#a90e83807f50171501d5d8f7da29469543b42e83"
 dependencies = [
  "clap",
  "fluent",
@@ -4005,7 +4057,7 @@ dependencies = [
 [[package]]
 name = "uu_basename"
 version = "0.13.0"
-source = "git+https://github.com/golemcloud/coreutils?rev=3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620#3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620"
+source = "git+https://github.com/golemcloud/coreutils?rev=a90e83807f50171501d5d8f7da29469543b42e83#a90e83807f50171501d5d8f7da29469543b42e83"
 dependencies = [
  "clap",
  "fluent",
@@ -4015,7 +4067,7 @@ dependencies = [
 [[package]]
 name = "uu_basenc"
 version = "0.13.0"
-source = "git+https://github.com/golemcloud/coreutils?rev=3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620#3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620"
+source = "git+https://github.com/golemcloud/coreutils?rev=a90e83807f50171501d5d8f7da29469543b42e83#a90e83807f50171501d5d8f7da29469543b42e83"
 dependencies = [
  "clap",
  "fluent",
@@ -4026,7 +4078,7 @@ dependencies = [
 [[package]]
 name = "uu_cat"
 version = "0.13.0"
-source = "git+https://github.com/golemcloud/coreutils?rev=3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620#3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620"
+source = "git+https://github.com/golemcloud/coreutils?rev=a90e83807f50171501d5d8f7da29469543b42e83#a90e83807f50171501d5d8f7da29469543b42e83"
 dependencies = [
  "clap",
  "fluent",
@@ -4040,7 +4092,7 @@ dependencies = [
 [[package]]
 name = "uu_checksum_common"
 version = "0.13.0"
-source = "git+https://github.com/golemcloud/coreutils?rev=3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620#3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620"
+source = "git+https://github.com/golemcloud/coreutils?rev=a90e83807f50171501d5d8f7da29469543b42e83#a90e83807f50171501d5d8f7da29469543b42e83"
 dependencies = [
  "clap",
  "fluent",
@@ -4050,7 +4102,7 @@ dependencies = [
 [[package]]
 name = "uu_cksum"
 version = "0.13.0"
-source = "git+https://github.com/golemcloud/coreutils?rev=3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620#3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620"
+source = "git+https://github.com/golemcloud/coreutils?rev=a90e83807f50171501d5d8f7da29469543b42e83#a90e83807f50171501d5d8f7da29469543b42e83"
 dependencies = [
  "clap",
  "fluent",
@@ -4061,7 +4113,7 @@ dependencies = [
 [[package]]
 name = "uu_comm"
 version = "0.13.0"
-source = "git+https://github.com/golemcloud/coreutils?rev=3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620#3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620"
+source = "git+https://github.com/golemcloud/coreutils?rev=a90e83807f50171501d5d8f7da29469543b42e83#a90e83807f50171501d5d8f7da29469543b42e83"
 dependencies = [
  "clap",
  "fluent",
@@ -4071,7 +4123,7 @@ dependencies = [
 [[package]]
 name = "uu_cp"
 version = "0.13.0"
-source = "git+https://github.com/golemcloud/coreutils?rev=3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620#3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620"
+source = "git+https://github.com/golemcloud/coreutils?rev=a90e83807f50171501d5d8f7da29469543b42e83#a90e83807f50171501d5d8f7da29469543b42e83"
 dependencies = [
  "clap",
  "filetime",
@@ -4089,7 +4141,7 @@ dependencies = [
 [[package]]
 name = "uu_csplit"
 version = "0.13.0"
-source = "git+https://github.com/golemcloud/coreutils?rev=3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620#3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620"
+source = "git+https://github.com/golemcloud/coreutils?rev=a90e83807f50171501d5d8f7da29469543b42e83#a90e83807f50171501d5d8f7da29469543b42e83"
 dependencies = [
  "clap",
  "fluent",
@@ -4101,7 +4153,7 @@ dependencies = [
 [[package]]
 name = "uu_cut"
 version = "0.13.0"
-source = "git+https://github.com/golemcloud/coreutils?rev=3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620#3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620"
+source = "git+https://github.com/golemcloud/coreutils?rev=a90e83807f50171501d5d8f7da29469543b42e83#a90e83807f50171501d5d8f7da29469543b42e83"
 dependencies = [
  "bstr",
  "clap",
@@ -4113,12 +4165,12 @@ dependencies = [
 [[package]]
 name = "uu_date"
 version = "0.13.0"
-source = "git+https://github.com/golemcloud/coreutils?rev=3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620#3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620"
+source = "git+https://github.com/golemcloud/coreutils?rev=a90e83807f50171501d5d8f7da29469543b42e83#a90e83807f50171501d5d8f7da29469543b42e83"
 dependencies = [
  "clap",
  "fluent",
- "jiff",
- "jiff-tzdb",
+ "jiff 0.2.37",
+ "jiff-tzdb 0.1.8",
  "libc",
  "parse_datetime",
  "rustix",
@@ -4130,7 +4182,7 @@ dependencies = [
 [[package]]
 name = "uu_dd"
 version = "0.13.0"
-source = "git+https://github.com/golemcloud/coreutils?rev=3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620#3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620"
+source = "git+https://github.com/golemcloud/coreutils?rev=a90e83807f50171501d5d8f7da29469543b42e83#a90e83807f50171501d5d8f7da29469543b42e83"
 dependencies = [
  "clap",
  "fluent",
@@ -4144,7 +4196,7 @@ dependencies = [
 [[package]]
 name = "uu_dirname"
 version = "0.13.0"
-source = "git+https://github.com/golemcloud/coreutils?rev=3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620#3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620"
+source = "git+https://github.com/golemcloud/coreutils?rev=a90e83807f50171501d5d8f7da29469543b42e83#a90e83807f50171501d5d8f7da29469543b42e83"
 dependencies = [
  "clap",
  "fluent",
@@ -4154,7 +4206,7 @@ dependencies = [
 [[package]]
 name = "uu_du"
 version = "0.13.0"
-source = "git+https://github.com/golemcloud/coreutils?rev=3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620#3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620"
+source = "git+https://github.com/golemcloud/coreutils?rev=a90e83807f50171501d5d8f7da29469543b42e83#a90e83807f50171501d5d8f7da29469543b42e83"
 dependencies = [
  "clap",
  "fluent",
@@ -4168,7 +4220,7 @@ dependencies = [
 [[package]]
 name = "uu_env"
 version = "0.13.0"
-source = "git+https://github.com/golemcloud/coreutils?rev=3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620#3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620"
+source = "git+https://github.com/golemcloud/coreutils?rev=a90e83807f50171501d5d8f7da29469543b42e83#a90e83807f50171501d5d8f7da29469543b42e83"
 dependencies = [
  "clap",
  "fluent",
@@ -4180,7 +4232,7 @@ dependencies = [
 [[package]]
 name = "uu_expand"
 version = "0.13.0"
-source = "git+https://github.com/golemcloud/coreutils?rev=3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620#3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620"
+source = "git+https://github.com/golemcloud/coreutils?rev=a90e83807f50171501d5d8f7da29469543b42e83#a90e83807f50171501d5d8f7da29469543b42e83"
 dependencies = [
  "clap",
  "fluent",
@@ -4192,7 +4244,7 @@ dependencies = [
 [[package]]
 name = "uu_expr"
 version = "0.13.0"
-source = "git+https://github.com/golemcloud/coreutils?rev=3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620#3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620"
+source = "git+https://github.com/golemcloud/coreutils?rev=a90e83807f50171501d5d8f7da29469543b42e83#a90e83807f50171501d5d8f7da29469543b42e83"
 dependencies = [
  "clap",
  "fancy-regex 0.19.2",
@@ -4206,7 +4258,7 @@ dependencies = [
 [[package]]
 name = "uu_factor"
 version = "0.13.0"
-source = "git+https://github.com/golemcloud/coreutils?rev=3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620#3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620"
+source = "git+https://github.com/golemcloud/coreutils?rev=a90e83807f50171501d5d8f7da29469543b42e83#a90e83807f50171501d5d8f7da29469543b42e83"
 dependencies = [
  "clap",
  "fluent",
@@ -4219,7 +4271,7 @@ dependencies = [
 [[package]]
 name = "uu_fmt"
 version = "0.13.0"
-source = "git+https://github.com/golemcloud/coreutils?rev=3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620#3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620"
+source = "git+https://github.com/golemcloud/coreutils?rev=a90e83807f50171501d5d8f7da29469543b42e83#a90e83807f50171501d5d8f7da29469543b42e83"
 dependencies = [
  "clap",
  "fluent",
@@ -4230,7 +4282,7 @@ dependencies = [
 [[package]]
 name = "uu_fold"
 version = "0.13.0"
-source = "git+https://github.com/golemcloud/coreutils?rev=3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620#3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620"
+source = "git+https://github.com/golemcloud/coreutils?rev=a90e83807f50171501d5d8f7da29469543b42e83#a90e83807f50171501d5d8f7da29469543b42e83"
 dependencies = [
  "clap",
  "fluent",
@@ -4241,7 +4293,7 @@ dependencies = [
 [[package]]
 name = "uu_head"
 version = "0.13.0"
-source = "git+https://github.com/golemcloud/coreutils?rev=3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620#3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620"
+source = "git+https://github.com/golemcloud/coreutils?rev=a90e83807f50171501d5d8f7da29469543b42e83#a90e83807f50171501d5d8f7da29469543b42e83"
 dependencies = [
  "clap",
  "fluent",
@@ -4253,7 +4305,7 @@ dependencies = [
 [[package]]
 name = "uu_join"
 version = "0.13.0"
-source = "git+https://github.com/golemcloud/coreutils?rev=3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620#3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620"
+source = "git+https://github.com/golemcloud/coreutils?rev=a90e83807f50171501d5d8f7da29469543b42e83#a90e83807f50171501d5d8f7da29469543b42e83"
 dependencies = [
  "clap",
  "fluent",
@@ -4265,7 +4317,7 @@ dependencies = [
 [[package]]
 name = "uu_link"
 version = "0.13.0"
-source = "git+https://github.com/golemcloud/coreutils?rev=3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620#3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620"
+source = "git+https://github.com/golemcloud/coreutils?rev=a90e83807f50171501d5d8f7da29469543b42e83#a90e83807f50171501d5d8f7da29469543b42e83"
 dependencies = [
  "clap",
  "fluent",
@@ -4275,7 +4327,7 @@ dependencies = [
 [[package]]
 name = "uu_ln"
 version = "0.13.0"
-source = "git+https://github.com/golemcloud/coreutils?rev=3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620#3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620"
+source = "git+https://github.com/golemcloud/coreutils?rev=a90e83807f50171501d5d8f7da29469543b42e83#a90e83807f50171501d5d8f7da29469543b42e83"
 dependencies = [
  "clap",
  "fluent",
@@ -4287,7 +4339,7 @@ dependencies = [
 [[package]]
 name = "uu_ls"
 version = "0.13.0"
-source = "git+https://github.com/golemcloud/coreutils?rev=3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620#3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620"
+source = "git+https://github.com/golemcloud/coreutils?rev=a90e83807f50171501d5d8f7da29469543b42e83#a90e83807f50171501d5d8f7da29469543b42e83"
 dependencies = [
  "ansi-width",
  "clap",
@@ -4305,7 +4357,7 @@ dependencies = [
 [[package]]
 name = "uu_md5sum"
 version = "0.13.0"
-source = "git+https://github.com/golemcloud/coreutils?rev=3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620#3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620"
+source = "git+https://github.com/golemcloud/coreutils?rev=a90e83807f50171501d5d8f7da29469543b42e83#a90e83807f50171501d5d8f7da29469543b42e83"
 dependencies = [
  "clap",
  "fluent",
@@ -4316,7 +4368,7 @@ dependencies = [
 [[package]]
 name = "uu_mkdir"
 version = "0.13.0"
-source = "git+https://github.com/golemcloud/coreutils?rev=3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620#3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620"
+source = "git+https://github.com/golemcloud/coreutils?rev=a90e83807f50171501d5d8f7da29469543b42e83#a90e83807f50171501d5d8f7da29469543b42e83"
 dependencies = [
  "clap",
  "fluent",
@@ -4327,7 +4379,7 @@ dependencies = [
 [[package]]
 name = "uu_mktemp"
 version = "0.13.0"
-source = "git+https://github.com/golemcloud/coreutils?rev=3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620#3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620"
+source = "git+https://github.com/golemcloud/coreutils?rev=a90e83807f50171501d5d8f7da29469543b42e83#a90e83807f50171501d5d8f7da29469543b42e83"
 dependencies = [
  "clap",
  "fluent",
@@ -4340,7 +4392,7 @@ dependencies = [
 [[package]]
 name = "uu_mv"
 version = "0.13.0"
-source = "git+https://github.com/golemcloud/coreutils?rev=3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620#3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620"
+source = "git+https://github.com/golemcloud/coreutils?rev=a90e83807f50171501d5d8f7da29469543b42e83#a90e83807f50171501d5d8f7da29469543b42e83"
 dependencies = [
  "clap",
  "fluent",
@@ -4357,7 +4409,7 @@ dependencies = [
 [[package]]
 name = "uu_nl"
 version = "0.13.0"
-source = "git+https://github.com/golemcloud/coreutils?rev=3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620#3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620"
+source = "git+https://github.com/golemcloud/coreutils?rev=a90e83807f50171501d5d8f7da29469543b42e83#a90e83807f50171501d5d8f7da29469543b42e83"
 dependencies = [
  "clap",
  "fluent",
@@ -4369,7 +4421,7 @@ dependencies = [
 [[package]]
 name = "uu_nproc"
 version = "0.13.0"
-source = "git+https://github.com/golemcloud/coreutils?rev=3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620#3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620"
+source = "git+https://github.com/golemcloud/coreutils?rev=a90e83807f50171501d5d8f7da29469543b42e83#a90e83807f50171501d5d8f7da29469543b42e83"
 dependencies = [
  "clap",
  "fluent",
@@ -4381,7 +4433,7 @@ dependencies = [
 [[package]]
 name = "uu_numfmt"
 version = "0.13.0"
-source = "git+https://github.com/golemcloud/coreutils?rev=3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620#3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620"
+source = "git+https://github.com/golemcloud/coreutils?rev=a90e83807f50171501d5d8f7da29469543b42e83#a90e83807f50171501d5d8f7da29469543b42e83"
 dependencies = [
  "clap",
  "fluent",
@@ -4393,7 +4445,7 @@ dependencies = [
 [[package]]
 name = "uu_od"
 version = "0.13.0"
-source = "git+https://github.com/golemcloud/coreutils?rev=3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620#3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620"
+source = "git+https://github.com/golemcloud/coreutils?rev=a90e83807f50171501d5d8f7da29469543b42e83#a90e83807f50171501d5d8f7da29469543b42e83"
 dependencies = [
  "clap",
  "fluent",
@@ -4406,7 +4458,7 @@ dependencies = [
 [[package]]
 name = "uu_paste"
 version = "0.13.0"
-source = "git+https://github.com/golemcloud/coreutils?rev=3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620#3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620"
+source = "git+https://github.com/golemcloud/coreutils?rev=a90e83807f50171501d5d8f7da29469543b42e83#a90e83807f50171501d5d8f7da29469543b42e83"
 dependencies = [
  "clap",
  "fluent",
@@ -4416,7 +4468,7 @@ dependencies = [
 [[package]]
 name = "uu_printf"
 version = "0.13.0"
-source = "git+https://github.com/golemcloud/coreutils?rev=3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620#3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620"
+source = "git+https://github.com/golemcloud/coreutils?rev=a90e83807f50171501d5d8f7da29469543b42e83#a90e83807f50171501d5d8f7da29469543b42e83"
 dependencies = [
  "clap",
  "fluent",
@@ -4426,7 +4478,7 @@ dependencies = [
 [[package]]
 name = "uu_readlink"
 version = "0.13.0"
-source = "git+https://github.com/golemcloud/coreutils?rev=3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620#3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620"
+source = "git+https://github.com/golemcloud/coreutils?rev=a90e83807f50171501d5d8f7da29469543b42e83#a90e83807f50171501d5d8f7da29469543b42e83"
 dependencies = [
  "clap",
  "fluent",
@@ -4436,7 +4488,7 @@ dependencies = [
 [[package]]
 name = "uu_realpath"
 version = "0.13.0"
-source = "git+https://github.com/golemcloud/coreutils?rev=3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620#3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620"
+source = "git+https://github.com/golemcloud/coreutils?rev=a90e83807f50171501d5d8f7da29469543b42e83#a90e83807f50171501d5d8f7da29469543b42e83"
 dependencies = [
  "clap",
  "fluent",
@@ -4446,7 +4498,7 @@ dependencies = [
 [[package]]
 name = "uu_rm"
 version = "0.13.0"
-source = "git+https://github.com/golemcloud/coreutils?rev=3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620#3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620"
+source = "git+https://github.com/golemcloud/coreutils?rev=a90e83807f50171501d5d8f7da29469543b42e83#a90e83807f50171501d5d8f7da29469543b42e83"
 dependencies = [
  "clap",
  "fluent",
@@ -4459,7 +4511,7 @@ dependencies = [
 [[package]]
 name = "uu_rmdir"
 version = "0.13.0"
-source = "git+https://github.com/golemcloud/coreutils?rev=3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620#3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620"
+source = "git+https://github.com/golemcloud/coreutils?rev=a90e83807f50171501d5d8f7da29469543b42e83#a90e83807f50171501d5d8f7da29469543b42e83"
 dependencies = [
  "clap",
  "fluent",
@@ -4470,7 +4522,7 @@ dependencies = [
 [[package]]
 name = "uu_sha1sum"
 version = "0.13.0"
-source = "git+https://github.com/golemcloud/coreutils?rev=3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620#3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620"
+source = "git+https://github.com/golemcloud/coreutils?rev=a90e83807f50171501d5d8f7da29469543b42e83#a90e83807f50171501d5d8f7da29469543b42e83"
 dependencies = [
  "clap",
  "fluent",
@@ -4481,7 +4533,7 @@ dependencies = [
 [[package]]
 name = "uu_sha256sum"
 version = "0.13.0"
-source = "git+https://github.com/golemcloud/coreutils?rev=3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620#3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620"
+source = "git+https://github.com/golemcloud/coreutils?rev=a90e83807f50171501d5d8f7da29469543b42e83#a90e83807f50171501d5d8f7da29469543b42e83"
 dependencies = [
  "clap",
  "fluent",
@@ -4492,7 +4544,7 @@ dependencies = [
 [[package]]
 name = "uu_sha512sum"
 version = "0.13.0"
-source = "git+https://github.com/golemcloud/coreutils?rev=3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620#3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620"
+source = "git+https://github.com/golemcloud/coreutils?rev=a90e83807f50171501d5d8f7da29469543b42e83#a90e83807f50171501d5d8f7da29469543b42e83"
 dependencies = [
  "clap",
  "fluent",
@@ -4503,7 +4555,7 @@ dependencies = [
 [[package]]
 name = "uu_shuf"
 version = "0.13.0"
-source = "git+https://github.com/golemcloud/coreutils?rev=3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620#3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620"
+source = "git+https://github.com/golemcloud/coreutils?rev=a90e83807f50171501d5d8f7da29469543b42e83#a90e83807f50171501d5d8f7da29469543b42e83"
 dependencies = [
  "clap",
  "fluent",
@@ -4518,7 +4570,7 @@ dependencies = [
 [[package]]
 name = "uu_sleep"
 version = "0.13.0"
-source = "git+https://github.com/golemcloud/coreutils?rev=3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620#3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620"
+source = "git+https://github.com/golemcloud/coreutils?rev=a90e83807f50171501d5d8f7da29469543b42e83#a90e83807f50171501d5d8f7da29469543b42e83"
 dependencies = [
  "clap",
  "fluent",
@@ -4528,7 +4580,7 @@ dependencies = [
 [[package]]
 name = "uu_sort"
 version = "0.13.0"
-source = "git+https://github.com/golemcloud/coreutils?rev=3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620#3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620"
+source = "git+https://github.com/golemcloud/coreutils?rev=a90e83807f50171501d5d8f7da29469543b42e83#a90e83807f50171501d5d8f7da29469543b42e83"
 dependencies = [
  "bigdecimal",
  "clap",
@@ -4550,7 +4602,7 @@ dependencies = [
 [[package]]
 name = "uu_split"
 version = "0.13.0"
-source = "git+https://github.com/golemcloud/coreutils?rev=3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620#3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620"
+source = "git+https://github.com/golemcloud/coreutils?rev=a90e83807f50171501d5d8f7da29469543b42e83#a90e83807f50171501d5d8f7da29469543b42e83"
 dependencies = [
  "clap",
  "fluent",
@@ -4563,7 +4615,7 @@ dependencies = [
 [[package]]
 name = "uu_tail"
 version = "0.13.0"
-source = "git+https://github.com/golemcloud/coreutils?rev=3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620#3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620"
+source = "git+https://github.com/golemcloud/coreutils?rev=a90e83807f50171501d5d8f7da29469543b42e83#a90e83807f50171501d5d8f7da29469543b42e83"
 dependencies = [
  "clap",
  "fluent",
@@ -4578,7 +4630,7 @@ dependencies = [
 [[package]]
 name = "uu_tee"
 version = "0.13.0"
-source = "git+https://github.com/golemcloud/coreutils?rev=3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620#3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620"
+source = "git+https://github.com/golemcloud/coreutils?rev=a90e83807f50171501d5d8f7da29469543b42e83#a90e83807f50171501d5d8f7da29469543b42e83"
 dependencies = [
  "clap",
  "fluent",
@@ -4589,12 +4641,12 @@ dependencies = [
 [[package]]
 name = "uu_touch"
 version = "0.13.0"
-source = "git+https://github.com/golemcloud/coreutils?rev=3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620#3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620"
+source = "git+https://github.com/golemcloud/coreutils?rev=a90e83807f50171501d5d8f7da29469543b42e83#a90e83807f50171501d5d8f7da29469543b42e83"
 dependencies = [
  "clap",
  "filetime",
  "fluent",
- "jiff",
+ "jiff 0.2.37",
  "libc",
  "parse_datetime",
  "rustix",
@@ -4606,7 +4658,7 @@ dependencies = [
 [[package]]
 name = "uu_tr"
 version = "0.13.0"
-source = "git+https://github.com/golemcloud/coreutils?rev=3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620#3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620"
+source = "git+https://github.com/golemcloud/coreutils?rev=a90e83807f50171501d5d8f7da29469543b42e83#a90e83807f50171501d5d8f7da29469543b42e83"
 dependencies = [
  "bytecount",
  "clap",
@@ -4618,7 +4670,7 @@ dependencies = [
 [[package]]
 name = "uu_truncate"
 version = "0.13.0"
-source = "git+https://github.com/golemcloud/coreutils?rev=3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620#3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620"
+source = "git+https://github.com/golemcloud/coreutils?rev=a90e83807f50171501d5d8f7da29469543b42e83#a90e83807f50171501d5d8f7da29469543b42e83"
 dependencies = [
  "clap",
  "fluent",
@@ -4628,7 +4680,7 @@ dependencies = [
 [[package]]
 name = "uu_tsort"
 version = "0.13.0"
-source = "git+https://github.com/golemcloud/coreutils?rev=3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620#3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620"
+source = "git+https://github.com/golemcloud/coreutils?rev=a90e83807f50171501d5d8f7da29469543b42e83#a90e83807f50171501d5d8f7da29469543b42e83"
 dependencies = [
  "clap",
  "fluent",
@@ -4644,7 +4696,7 @@ dependencies = [
 [[package]]
 name = "uu_uname"
 version = "0.13.0"
-source = "git+https://github.com/golemcloud/coreutils?rev=3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620#3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620"
+source = "git+https://github.com/golemcloud/coreutils?rev=a90e83807f50171501d5d8f7da29469543b42e83#a90e83807f50171501d5d8f7da29469543b42e83"
 dependencies = [
  "clap",
  "fluent",
@@ -4655,7 +4707,7 @@ dependencies = [
 [[package]]
 name = "uu_unexpand"
 version = "0.13.0"
-source = "git+https://github.com/golemcloud/coreutils?rev=3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620#3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620"
+source = "git+https://github.com/golemcloud/coreutils?rev=a90e83807f50171501d5d8f7da29469543b42e83#a90e83807f50171501d5d8f7da29469543b42e83"
 dependencies = [
  "clap",
  "fluent",
@@ -4667,7 +4719,7 @@ dependencies = [
 [[package]]
 name = "uu_uniq"
 version = "0.13.0"
-source = "git+https://github.com/golemcloud/coreutils?rev=3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620#3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620"
+source = "git+https://github.com/golemcloud/coreutils?rev=a90e83807f50171501d5d8f7da29469543b42e83#a90e83807f50171501d5d8f7da29469543b42e83"
 dependencies = [
  "clap",
  "fluent",
@@ -4677,7 +4729,7 @@ dependencies = [
 [[package]]
 name = "uu_unlink"
 version = "0.13.0"
-source = "git+https://github.com/golemcloud/coreutils?rev=3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620#3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620"
+source = "git+https://github.com/golemcloud/coreutils?rev=a90e83807f50171501d5d8f7da29469543b42e83#a90e83807f50171501d5d8f7da29469543b42e83"
 dependencies = [
  "clap",
  "fluent",
@@ -4687,7 +4739,7 @@ dependencies = [
 [[package]]
 name = "uu_wc"
 version = "0.13.0"
-source = "git+https://github.com/golemcloud/coreutils?rev=3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620#3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620"
+source = "git+https://github.com/golemcloud/coreutils?rev=a90e83807f50171501d5d8f7da29469543b42e83#a90e83807f50171501d5d8f7da29469543b42e83"
 dependencies = [
  "bytecount",
  "clap",
@@ -4727,7 +4779,7 @@ dependencies = [
 [[package]]
 name = "uucore"
 version = "0.13.0"
-source = "git+https://github.com/golemcloud/coreutils?rev=3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620#3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620"
+source = "git+https://github.com/golemcloud/coreutils?rev=a90e83807f50171501d5d8f7da29469543b42e83#a90e83807f50171501d5d8f7da29469543b42e83"
 dependencies = [
  "base64-simd",
  "bigdecimal",
@@ -4751,7 +4803,7 @@ dependencies = [
  "icu_locale",
  "icu_provider",
  "itertools 0.15.0",
- "jiff",
+ "jiff 0.2.37",
  "jiff-icu",
  "libc",
  "md-5",
@@ -4792,7 +4844,7 @@ dependencies = [
 [[package]]
 name = "uucore_procs"
 version = "0.13.0"
-source = "git+https://github.com/golemcloud/coreutils?rev=3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620#3b0f34b05e7ba4accb51bb9e9a0c1e502bd04620"
+source = "git+https://github.com/golemcloud/coreutils?rev=a90e83807f50171501d5d8f7da29469543b42e83#a90e83807f50171501d5d8f7da29469543b42e83"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5478,7 +5530,7 @@ dependencies = [
 [[package]]
 name = "wit-bindgen"
 version = "0.63.0"
-source = "git+https://github.com/golemcloud/wit-bindgen?rev=6f161c1bce440d7b0506950ee38338ce36742957#6f161c1bce440d7b0506950ee38338ce36742957"
+source = "git+https://github.com/golemcloud/wit-bindgen?rev=d3b26c17256b958ef02094ef2a2e90f9fcec46e2#d3b26c17256b958ef02094ef2a2e90f9fcec46e2"
 dependencies = [
  "bitflags 2.13.2",
  "futures",
@@ -5498,7 +5550,7 @@ dependencies = [
 [[package]]
 name = "wit-bindgen-core"
 version = "0.63.0"
-source = "git+https://github.com/golemcloud/wit-bindgen?rev=6f161c1bce440d7b0506950ee38338ce36742957#6f161c1bce440d7b0506950ee38338ce36742957"
+source = "git+https://github.com/golemcloud/wit-bindgen?rev=d3b26c17256b958ef02094ef2a2e90f9fcec46e2#d3b26c17256b958ef02094ef2a2e90f9fcec46e2"
 dependencies = [
  "anyhow",
  "heck 0.5.0",
@@ -5531,7 +5583,7 @@ dependencies = [
 [[package]]
 name = "wit-bindgen-rust"
 version = "0.63.0"
-source = "git+https://github.com/golemcloud/wit-bindgen?rev=6f161c1bce440d7b0506950ee38338ce36742957#6f161c1bce440d7b0506950ee38338ce36742957"
+source = "git+https://github.com/golemcloud/wit-bindgen?rev=d3b26c17256b958ef02094ef2a2e90f9fcec46e2#d3b26c17256b958ef02094ef2a2e90f9fcec46e2"
 dependencies = [
  "anyhow",
  "heck 0.5.0",
@@ -5560,7 +5612,7 @@ dependencies = [
 [[package]]
 name = "wit-bindgen-rust-macro"
 version = "0.63.0"
-source = "git+https://github.com/golemcloud/wit-bindgen?rev=6f161c1bce440d7b0506950ee38338ce36742957#6f161c1bce440d7b0506950ee38338ce36742957"
+source = "git+https://github.com/golemcloud/wit-bindgen?rev=d3b26c17256b958ef02094ef2a2e90f9fcec46e2#d3b26c17256b958ef02094ef2a2e90f9fcec46e2"
 dependencies = [
  "anyhow",
  "macro-string",

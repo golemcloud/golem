@@ -27,9 +27,9 @@
 
 use super::*;
 use anyhow::Context;
-use golem_common::model::AgentId;
-use golem_common::model::agent::ParsedAgentId;
+use golem_common::model::agent::ParsedAgentKey;
 use golem_common::model::component::ComponentDto;
+use golem_worker_executor_test_utils::callers;
 use golem_worker_executor_test_utils::{ReplayAdmissionGateHandle, ReplayAdmissionStage};
 use std::time::Instant;
 use test_r::test;
@@ -48,7 +48,7 @@ inherit_test_dep!(
 
 const NAP_MS: u32 = 300;
 const WATCHDOG_MS: u32 = 600_000;
-const CHECKPOINT_RESPONSE: &str = "checkpoint";
+pub(super) const CHECKPOINT_RESPONSE: &str = "checkpoint";
 const FIRST_GET_TIMEOUT: Duration = Duration::from_secs(30);
 const RESENT_GET_TIMEOUT: Duration = Duration::from_secs(30);
 const COMPLETION_TIMEOUT: Duration = Duration::from_secs(60);
@@ -77,7 +77,7 @@ fn repetitions() -> usize {
 }
 
 /// Holds every `GET /checkpoint` until released and records each arrival.
-struct HeldCheckpointServer {
+pub(super) struct HeldCheckpointServer {
     port: u16,
     started: Instant,
     arrivals: tokio::sync::watch::Receiver<Vec<Duration>>,
@@ -106,7 +106,7 @@ async fn held_checkpoint(State(state): State<HeldCheckpointState>) -> &'static s
 }
 
 impl HeldCheckpointServer {
-    async fn start() -> anyhow::Result<Self> {
+    pub(super) async fn start() -> anyhow::Result<Self> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
         let started = Instant::now();
@@ -133,15 +133,19 @@ impl HeldCheckpointServer {
         })
     }
 
-    fn authority(&self) -> String {
+    pub(super) fn authority(&self) -> String {
         format!("127.0.0.1:{}", self.port)
     }
 
-    fn arrival_count(&self) -> usize {
+    pub(super) fn arrival_count(&self) -> usize {
         self.arrivals.borrow().len()
     }
 
-    async fn wait_for_arrivals(&mut self, count: usize, timeout: Duration) -> anyhow::Result<()> {
+    pub(super) async fn wait_for_arrivals(
+        &mut self,
+        count: usize,
+        timeout: Duration,
+    ) -> anyhow::Result<()> {
         let arrivals = &mut self.arrivals;
         let reached = tokio::time::timeout(timeout, async move {
             arrivals
@@ -159,7 +163,7 @@ impl HeldCheckpointServer {
         }
     }
 
-    fn release(&self) {
+    pub(super) fn release(&self) {
         self.release.send_replace(true);
     }
 
@@ -185,7 +189,7 @@ struct Fixture {
     owner_component: ComponentDto,
     owner_type: &'static str,
     clock_race: Option<golem_common::schema::tool::Tool>,
-    principal: Principal,
+    caller: golem_common::model::caller::Caller,
 }
 
 async fn fixture(
@@ -265,13 +269,11 @@ async fn fixture(
         owner_component,
         owner_type,
         clock_race,
-        principal: Principal::GolemUser(GolemUserPrincipal {
-            account_id: context.account_id,
-        }),
+        caller: callers::account(context.account_id),
     })
 }
 
-fn clock_race_input(
+pub(super) fn clock_race_input(
     definition: &golem_common::schema::tool::Tool,
     command: &str,
     values: Vec<(&str, SchemaValue)>,
@@ -305,7 +307,7 @@ fn clock_race_input(
     ))
 }
 
-fn external_tool_string(output: AgentInvocationResult) -> anyhow::Result<String> {
+pub(super) fn external_tool_string(output: AgentInvocationResult) -> anyhow::Result<String> {
     let AgentInvocationResult::ExternalTool { result: Ok(result) } = output else {
         anyhow::bail!("expected a successful external tool result, got {output:?}");
     };
@@ -316,8 +318,8 @@ fn external_tool_string(output: AgentInvocationResult) -> anyhow::Result<String>
 }
 
 impl Fixture {
-    async fn start_owner(&self, name: &str) -> anyhow::Result<(ParsedAgentId, AgentId)> {
-        let agent = agent_id!(self.owner_type, name.to_string());
+    async fn start_owner(&self, name: &str) -> anyhow::Result<(ParsedAgentKey, OwnedAgentId)> {
+        let agent = agent_key!(self.owner_type, name.to_string());
         let worker_id = self
             .executor
             .start_agent(&self.owner_component.id, agent.clone())
@@ -327,7 +329,7 @@ impl Fixture {
 
     async fn invoke_tool(
         &self,
-        worker_id: &AgentId,
+        worker_id: &OwnedAgentId,
         key: IdempotencyKey,
         command: &str,
         input: TypedSchemaValue,
@@ -340,14 +342,14 @@ impl Fixture {
         let output = self
             .executor
             .invoke_external_tool(
-                worker_id,
+                &worker_id.agent_id,
                 fingerprint,
                 key,
                 ToolName::try_from("clock-race").unwrap(),
                 vec![command.to_string()],
                 input,
                 InvocationContextStack::fresh(),
-                self.principal.clone(),
+                self.caller.clone(),
                 None,
             )
             .await?;
@@ -375,8 +377,8 @@ impl Fixture {
     async fn trigger(
         &self,
         form: Form,
-        agent: &ParsedAgentId,
-        worker_id: &AgentId,
+        agent: &ParsedAgentKey,
+        worker_id: &OwnedAgentId,
         key: &IdempotencyKey,
         nap_ms: u32,
         authority: &str,
@@ -400,19 +402,19 @@ impl Fixture {
                 let executor = self.executor.clone();
                 let worker_id = worker_id.clone();
                 let key = key.clone();
-                let principal = self.principal.clone();
+                let caller = self.caller.clone();
                 Ok(Some(tokio::spawn(async move {
                     let fingerprint = executor.get_worker_metadata(&worker_id).await?.fingerprint;
                     let output = executor
                         .invoke_external_tool(
-                            &worker_id,
+                            &worker_id.agent_id,
                             fingerprint,
                             key,
                             ToolName::try_from("clock-race").unwrap(),
                             vec!["nap-then-fetch".to_string()],
                             input,
                             InvocationContextStack::fresh(),
-                            principal,
+                            caller,
                             None,
                         )
                         .await?;
@@ -426,8 +428,8 @@ impl Fixture {
     async fn await_original(
         &self,
         form: Form,
-        agent: &ParsedAgentId,
-        worker_id: &AgentId,
+        agent: &ParsedAgentKey,
+        worker_id: &OwnedAgentId,
         key: &IdempotencyKey,
         nap_ms: u32,
         authority: &str,
@@ -456,8 +458,8 @@ impl Fixture {
     async fn follow_up(
         &self,
         form: Form,
-        agent: &ParsedAgentId,
-        worker_id: &AgentId,
+        agent: &ParsedAgentKey,
+        worker_id: &OwnedAgentId,
     ) -> anyhow::Result<String> {
         match form {
             Form::AgentMethod => Ok(self
@@ -479,7 +481,7 @@ impl Fixture {
 
     async fn diagnostics(
         &self,
-        worker_id: &AgentId,
+        worker_id: &OwnedAgentId,
         server: &HeldCheckpointServer,
         pre_crash_oplog: &Option<Vec<PublicOplogEntryWithIndex>>,
     ) -> String {
@@ -524,13 +526,13 @@ impl Fixture {
     /// delivered, and the watchdog wait is still open.
     async fn persist_in_flight_window(
         &self,
-        worker_id: &AgentId,
+        worker_id: &OwnedAgentId,
         nap_ms: u32,
         watchdog_ms: u32,
     ) -> anyhow::Result<Vec<PublicOplogEntryWithIndex>> {
         let deadline = Instant::now() + IN_FLIGHT_START_TIMEOUT;
         loop {
-            self.executor.commit_oplog(worker_id).await?;
+            self.executor.commit_oplog(&worker_id.agent_id).await?;
             let oplog = self
                 .executor
                 .get_oplog(worker_id, OplogIndex::INITIAL)
@@ -591,10 +593,10 @@ impl Fixture {
 
     /// Arms the replay gates of [`ClaimOrder::WatchdogFirst`] before the crash, so that no
     /// replayed wait can pass its claim before the gates are in place.
-    fn arm_watchdog_first_gates(&self, worker_id: &AgentId) -> WatchdogFirstGates {
+    fn arm_watchdog_first_gates(&self, worker_id: &OwnedAgentId) -> WatchdogFirstGates {
         let wait = |stage| {
             self.executor.gate_next_replay_access_admission(
-                worker_id,
+                &worker_id.agent_id,
                 "monotonic-clock::wait-for",
                 stage,
             )

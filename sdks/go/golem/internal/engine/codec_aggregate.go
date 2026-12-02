@@ -16,7 +16,9 @@ package engine
 
 import (
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
+	core "github.com/golemcloud/golem/sdks/go/core/schema"
 	"github.com/golemcloud/golem/sdks/go/core/values"
 	"reflect"
 	"slices"
@@ -32,10 +34,6 @@ import (
 func (d *Engine) compileRecord(c *Codec) {
 	c.record = true
 	fields := d.StructFields(c.Typ)
-	if slices.ContainsFunc(fields, func(f Field) bool { return f.AutoInjected }) {
-		MarkInvalid(c, "%s", MisplacedPrincipal)
-		return
-	}
 	// The record would carry none of the struct's state: it would travel as
 	// record {} and arrive as a zero value.
 	if len(fields) == 0 && c.Typ.NumField() > 0 {
@@ -441,6 +439,31 @@ func compileEnum(c *Codec, d *EnumDef) {
 // each has a Go representation indistinguishable from a primitive, so only the
 // named type reveals the intent.
 var namedTypeCodecs = map[reflect.Type]func(*Codec){
+	reflect.TypeFor[json.RawMessage](): func(c *Codec) {
+		ref := core.NewRef(core.SchemaGraph{Root: core.SchemaType{Body: core.JsonType{}}})
+		c.Body = func(*GraphBuilder) types.SchemaTypeBody { return types.MakeSchemaTypeBodyJsonType() }
+		c.Encode = func(b *ValBuilder, v reflect.Value) int32 {
+			text := string(v.Bytes())
+			if err := ref.Validate(core.JsonValue{Value: text}); err != nil {
+				panic(err)
+			}
+			return b.Push(types.MakeSchemaValueNodeJsonValue(text))
+		}
+		c.Decode = func(d *Decoder, dst reflect.Value, idx int32) error {
+			n, err := d.Node(idx)
+			if err != nil {
+				return err
+			}
+			if n.Tag() != types.SchemaValueNodeJsonValue {
+				return fmt.Errorf("cannot decode value node (tag %d) into %s", n.Tag(), c.Typ)
+			}
+			if err := ref.Validate(core.JsonValue{Value: n.JsonValue()}); err != nil {
+				return err
+			}
+			dst.SetBytes([]byte(n.JsonValue()))
+			return nil
+		}
+	},
 	reflect.TypeFor[values.Char](): func(c *Codec) {
 		scalar(c, types.MakeSchemaTypeBodyCharType(), types.SchemaValueNodeCharValue,
 			func(b *ValBuilder, v reflect.Value) int32 {
@@ -533,6 +556,15 @@ var namedTypeCodecs = map[reflect.Type]func(*Codec){
 			},
 			func(dst reflect.Value, n types.SchemaValueNode) {
 				dst.Set(reflect.ValueOf(UUIDFromWit(n.UuidValue())))
+			})
+	},
+	reflect.TypeFor[values.AgentID](): func(c *Codec) {
+		scalar(c, types.MakeSchemaTypeBodyUuidType(), types.SchemaValueNodeUuidValue,
+			func(b *ValBuilder, v reflect.Value) int32 {
+				return b.Push(types.MakeSchemaValueNodeUuidValue(UUIDToWit(v.Interface().(values.AgentID).UUID())))
+			},
+			func(dst reflect.Value, n types.SchemaValueNode) {
+				dst.Set(reflect.ValueOf(values.AgentIDFromUUID(UUIDFromWit(n.UuidValue()))))
 			})
 	},
 }

@@ -14,6 +14,7 @@
 
 #[cfg(feature = "tui-preview")]
 mod preview_fixture;
+mod session;
 
 #[cfg(feature = "tui-preview")]
 pub(super) use preview_fixture::render_preview_buffer;
@@ -35,7 +36,7 @@ use crate::log::Output;
 use crate::model::agent::oplog::OplogEntryGroupKey;
 #[cfg(test)]
 use crate::model::agent::{AgentListMode, AgentMetadataView, AgentsMetadataResponseView};
-use crate::model::agent::{AgentListPageCursor, AgentListRequest, RawAgentId};
+use crate::model::agent::{AgentListRequest, RawAgentId};
 use crate::model::app::ApplicationSourceMode;
 use crate::model::app_raw::{BuiltinServer, Server};
 use crate::model::environment::{EnvironmentReference, EnvironmentResolveMode};
@@ -186,6 +187,8 @@ pub async fn run(ctx: Arc<Context>, global_flags: GolemCliGlobalFlags) -> anyhow
     let context_executor = Arc::new(TuiContextExecutor::new(ctx.clone()));
     let mut app = TuiApp::from_launch(TuiLaunchConfig::new(ctx.clone(), global_flags));
     app.context_executor = Some(context_executor);
+    let mut session = session::SessionFile::from_environment(&mut app)?;
+    let mut session_tick = tokio::time::interval(Duration::from_millis(200));
     let mut terminal = TerminalGuard::enter()?;
     let (control_tx, mut control_rx) = mpsc::channel::<TuiEvent>(TUI_EVENT_CHANNEL_CAPACITY);
     let (output_tx, mut output_rx) = mpsc::channel::<TuiEvent>(TUI_OUTPUT_CHANNEL_CAPACITY);
@@ -193,14 +196,27 @@ pub async fn run(ctx: Arc<Context>, global_flags: GolemCliGlobalFlags) -> anyhow
     let event_tx = TuiEventSender::new(control_tx, output_tx);
     spawn_terminal_event_reader(terminal_tx);
     app.refresh_agents(Some(&event_tx));
+    if session.is_some() && app.active_workspace == Workspace::Ops {
+        app.refresh_active_ops_destination(Some(&event_tx));
+    }
     spawn_metrics_auto_refresh(event_tx.clone());
 
     terminal.draw(|frame| render(frame, &app))?;
     app.sync_nested_session_sizes();
 
     while !app.should_quit {
-        let Some(event) = next_tui_event(&mut terminal_rx, &mut control_rx, &mut output_rx).await
-        else {
+        let event = tokio::select! {
+            event = next_tui_event(&mut terminal_rx, &mut control_rx, &mut output_rx) => event,
+            _ = session_tick.tick(), if session.is_some() => {
+                let session = session.as_mut().expect("session tick is enabled");
+                session.update(&app)?;
+                if session.take_reload_request(&app)? {
+                    app.should_quit = true;
+                }
+                continue;
+            }
+        };
+        let Some(event) = event else {
             break;
         };
         match event {
@@ -242,6 +258,9 @@ pub async fn run(ctx: Arc<Context>, global_flags: GolemCliGlobalFlags) -> anyhow
         }
     }
 
+    if let Some(session) = session.as_mut() {
+        session.update(&app)?;
+    }
     app.save_preferences();
     app.cleanup_running_command();
     Ok(())
@@ -6941,9 +6960,9 @@ impl TuiApp {
         let mode = self.ops.agents.mode;
         let environment_reference = self.selected_target.environment_reference.clone();
         let dataset_scope = self.ops.agents.dataset_scope.clone();
-        let page_cursor = append.then(|| AgentListPageCursor {
-            components: self.ops.agents.paging.cursors().clone(),
-        });
+        let page_cursor = append
+            .then(|| self.ops.agents.paging.cursor().cloned())
+            .flatten();
         let max_count = self.ops.agents.paging.request_limit(append);
         let auth_presenter = Some(tui_auth_presenter(&event_tx));
         context_executor.spawn(
@@ -7034,7 +7053,7 @@ impl TuiApp {
                     .filtered_agents()
                     .get(self.ops.agents.selected)
                     .map(|agent| agent.identity());
-                let cursors = payload.cursor.components;
+                let cursor = payload.cursor;
                 let mut items = agents::items_from_metadata_response(payload.agents);
                 if append {
                     let mut seen = self
@@ -7057,7 +7076,7 @@ impl TuiApp {
                 } else {
                     self.ops.agents.agents = items;
                 }
-                self.ops.agents.paging.finish_request(append, cursors);
+                self.ops.agents.paging.finish_request(append, cursor);
                 if let Some(agent_types) = payload.agent_types {
                     match agent_types {
                         Ok(agent_types) => {
@@ -10398,8 +10417,11 @@ fn context_targets_from_launch(launch: &TuiLaunchConfig) -> anyhow::Result<Vec<T
     let current_context = TuiContextInfo::from_context(launch.initial_context.as_ref());
 
     let app_source_mode = app_source_mode_from_global_flags(&launch.base_flags);
-    let preload =
-        ApplicationContext::preload_application(app_source_mode, launch.base_flags.dev_mode)?;
+    let preload = ApplicationContext::preload_application(
+        app_source_mode,
+        &crate::fs::current_dir_lexical()?,
+        launch.base_flags.dev_mode,
+    )?;
     if let Some(application) = preload.application_preload {
         let application_name = application.application_name.value.0.clone();
         for (environment_name, environment) in application.environments {

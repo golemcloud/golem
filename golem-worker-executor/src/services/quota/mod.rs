@@ -14,7 +14,7 @@
 
 use super::golem_config::QuotaServiceConfig;
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::quota::{
     EnforcementAction, LeaseEpoch, ResourceDefinitionId, ResourceLimit, ResourceName,
@@ -29,6 +29,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::Duration;
 use tokio::sync::{Mutex, RwLock, oneshot};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 use tracing::{Instrument, info, info_span};
@@ -62,7 +63,7 @@ pub struct LeaseInterest {
     /// Credit value at `last_credit_value_at`
     pub last_credit_value: i64,
     /// When `last_credit_value` was last updated
-    pub last_credit_value_at: DateTime<Utc>,
+    pub last_credit_value_at: jiff::Timestamp,
     /// Credits earned per millisecond while waiting
     pub credit_rate: f64,
     /// Maximum credit that can accumulate
@@ -73,8 +74,8 @@ pub struct LeaseInterest {
 
 impl LeaseInterest {
     pub fn current_credit(&self) -> i64 {
-        let elapsed_ms = (Utc::now() - self.last_credit_value_at)
-            .num_milliseconds()
+        let elapsed_ms = (jiff::Timestamp::now() - self.last_credit_value_at)
+            .as_millis()
             .max(0) as f64;
         let accrued =
             (elapsed_ms * self.credit_rate).clamp(i64::MIN as f64, i64::MAX as f64) as i64;
@@ -86,7 +87,7 @@ impl LeaseInterest {
     fn debit(&mut self, amount: u64) {
         let amount_i64 = amount.min(i64::MAX as u64) as i64;
         self.last_credit_value = self.current_credit().saturating_sub(amount_i64);
-        self.last_credit_value_at = Utc::now();
+        self.last_credit_value_at = jiff::Timestamp::now();
     }
 
     fn credit_back(&mut self, amount: u64) {
@@ -95,7 +96,7 @@ impl LeaseInterest {
             .current_credit()
             .saturating_add(amount_i64)
             .min(self.max_credit);
-        self.last_credit_value_at = Utc::now();
+        self.last_credit_value_at = jiff::Timestamp::now();
     }
 
     /// Split off a child `LeaseInterest` with `child_expected_use` units.
@@ -118,7 +119,7 @@ impl LeaseInterest {
         }
 
         let parent_expected_use = self.expected_use - child_expected_use;
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let current = self.current_credit();
 
         // Proportional credit split: child gets its share, parent keeps the rest.
@@ -166,7 +167,7 @@ impl LeaseInterest {
             ));
         }
 
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
         let merged_expected_use = self.expected_use.saturating_add(other.expected_use);
         let merged_credit = self.current_credit().saturating_add(other.current_credit());
 
@@ -206,7 +207,7 @@ pub trait QuotaService: Send + Sync {
         resource_name: ResourceName,
         expected_use: u64,
         previous_credit: i64,
-        previous_credit_at: Option<DateTime<Utc>>,
+        previous_credit_at: Option<jiff::Timestamp>,
     ) -> LeaseInterest;
 
     /// Try to reserve `amount` units from the local allocation.
@@ -256,6 +257,7 @@ impl LazyQuotaService {
 }
 
 #[async_trait]
+#[golem_async_trait::region_simple]
 impl QuotaService for LazyQuotaService {
     async fn initialize(&self, endpoint: ExecutorEndpoint) {
         let make_inner = self
@@ -274,7 +276,7 @@ impl QuotaService for LazyQuotaService {
         resource_name: ResourceName,
         expected_use: u64,
         previous_credit: i64,
-        previous_credit_at: Option<DateTime<Utc>>,
+        previous_credit_at: Option<jiff::Timestamp>,
     ) -> LeaseInterest {
         let lock = self.inner.read().await;
         lock.as_ref()
@@ -324,7 +326,7 @@ enum WaiterOutcome {
 struct Waiter {
     amount: u64,
     last_credit_value: i64,
-    last_credit_value_at: DateTime<Utc>,
+    last_credit_value_at: jiff::Timestamp,
     credit_rate: f64,
     max_credit: i64,
     tx: oneshot::Sender<WaiterOutcome>,
@@ -348,8 +350,8 @@ impl Waiter {
 
     /// Current credit, recomputed from the waiter's accumulated state.
     fn current_credit(&self) -> i64 {
-        let elapsed_ms = (Utc::now() - self.last_credit_value_at)
-            .num_milliseconds()
+        let elapsed_ms = (jiff::Timestamp::now() - self.last_credit_value_at)
+            .as_millis()
             .max(0) as f64;
         let accrued = (elapsed_ms * self.credit_rate) as i64;
         (self.last_credit_value + accrued).min(self.max_credit)
@@ -370,7 +372,7 @@ impl Waiter {
         Self {
             amount,
             last_credit_value: credit,
-            last_credit_value_at: Utc::now(),
+            last_credit_value_at: jiff::Timestamp::now(),
             credit_rate: 0.0,
             max_credit: i64::MAX,
             tx,
@@ -415,16 +417,23 @@ struct BoundedLease {
     resource_definition_id: ResourceDefinitionId,
     epoch: LeaseEpoch,
     remaining: u64,
-    expires_at: DateTime<Utc>,
+    expires_at: Instant,
     resource_limit: ResourceLimit,
     enforcement_action: EnforcementAction,
     total_available_amount: u64,
 }
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 struct UnlimitedLease {
-    expires_at: DateTime<Utc>,
+    expires_at: Instant,
+}
+
+fn can_grant_reservation(now: Instant, expires_at: Instant) -> bool {
+    now < expires_at
+}
+
+fn needs_periodic_renewal(now: Instant, expires_at: Instant, threshold: Duration) -> bool {
+    !can_grant_reservation(now, expires_at) || expires_at.duration_since(now) < threshold
 }
 
 pub struct GrpcQuotaService {
@@ -513,13 +522,13 @@ impl GrpcQuotaService {
                 resource_definition_id: *resource_definition_id,
                 epoch: *epoch,
                 remaining: *allocation,
-                expires_at: *expires_at,
+                expires_at: Instant::from_std(*expires_at),
                 resource_limit: resource_limit.clone(),
                 enforcement_action: *enforcement_action,
                 total_available_amount: *total_available_amount,
             }),
             QuotaLease::Unlimited { expires_at, .. } => TrackedLease::Unlimited(UnlimitedLease {
-                expires_at: *expires_at,
+                expires_at: Instant::from_std(*expires_at),
             }),
         }
     }
@@ -581,11 +590,14 @@ impl GrpcQuotaService {
         info!("processing quota waiters");
         let lease = match &mut slot.lease {
             TrackedLease::Bounded(b) => b,
-            TrackedLease::Unlimited(_) => {
-                // drain waiters — unlimited means everyone succeeds.
-                for w in slot.waiters.drain(..) {
-                    let _ = w.tx.send(WaiterOutcome::Granted(Reservation::Unlimited));
-                }
+            TrackedLease::Unlimited(lease) => {
+                slot.waiters
+                    .extract_if(.., |_| {
+                        can_grant_reservation(Instant::now(), lease.expires_at)
+                    })
+                    .for_each(|w| {
+                        let _ = w.tx.send(WaiterOutcome::Granted(Reservation::Unlimited));
+                    });
                 return;
             }
             TrackedLease::Lost => {
@@ -597,11 +609,13 @@ impl GrpcQuotaService {
         let total_available = lease.total_available_amount;
         let resource_limit = lease.resource_limit.clone();
         let resource_definition_id = lease.resource_definition_id;
+        let live_at_selection = can_grant_reservation(Instant::now(), lease.expires_at);
 
         // sort by descending priority, computed fresh at dispatch time so
         // that time spent waiting is correctly reflected in ordering.
         let waiters: Vec<Waiter> = std::mem::take(&mut slot.waiters)
             .into_iter()
+            .filter(|w| !live_at_selection || !w.tx.is_closed())
             .map(|w| (w.priority(), w))
             .sorted_unstable_by(|(a, _), (b, _)| b.total_cmp(a))
             .map(|(_, w)| w)
@@ -610,10 +624,16 @@ impl GrpcQuotaService {
         let mut remaining_waiters: Vec<Waiter> = Vec::with_capacity(waiters.len());
 
         for waiter in waiters {
+            if !can_grant_reservation(Instant::now(), lease.expires_at) {
+                remaining_waiters.push(waiter);
+                continue;
+            }
             if let Some(reservation) =
                 Self::try_grant(lease, key, waiter.amount, resource_definition_id)
             {
-                let _ = waiter.tx.send(WaiterOutcome::Granted(reservation));
+                if waiter.tx.send(WaiterOutcome::Granted(reservation)).is_err() {
+                    lease.remaining += waiter.amount;
+                }
             } else {
                 let estimated_wait_time =
                     Self::estimated_wait(waiter.amount, total_available, &resource_limit);
@@ -652,7 +672,7 @@ impl GrpcQuotaService {
         let (environment_id, resource_name) = key;
         match &slot.lease {
             TrackedLease::Unlimited(_) => {
-                // Unlimited leases always succeed — no demand notification needed.
+                // The renewal loop reacquires unlimited leases by name.
             }
             TrackedLease::Lost => {
                 // Re-acquire immediately so waiters can be served sooner.
@@ -801,24 +821,19 @@ impl GrpcQuotaService {
 
             for (key, slot_mutex) in &entries_to_renew {
                 let slot = slot_mutex.inner.lock().await;
+                let now = Instant::now();
                 match &slot.lease {
-                    TrackedLease::Bounded(b) => {
-                        if (b.expires_at - Utc::now()).to_std().unwrap_or_default()
-                            >= self.renewal_threshold
-                        {
-                            continue; // Plenty of time left — skip until closer to expiry.
-                        }
+                    TrackedLease::Bounded(b)
+                        if needs_periodic_renewal(now, b.expires_at, self.renewal_threshold) =>
+                    {
                         bounded_to_renew.push((key.clone(), slot_mutex.clone()));
                     }
-                    TrackedLease::Unlimited(u) => {
-                        if (u.expires_at - Utc::now()).to_std().unwrap_or_default()
-                            >= self.renewal_threshold
-                        {
-                            continue;
-                        }
+                    TrackedLease::Unlimited(u)
+                        if needs_periodic_renewal(now, u.expires_at, self.renewal_threshold) =>
+                    {
                         unlimited_to_renew.push((key.clone(), slot_mutex.clone()));
                     }
-                    TrackedLease::Lost => continue,
+                    _ => {}
                 }
             }
 
@@ -827,32 +842,40 @@ impl GrpcQuotaService {
             // results. This prevents concurrent try_reserve/commit/notify_demand
             // from modifying state between when we snapshot it and when we write
             // the new allocation back.
-            if !bounded_to_renew.is_empty() {
-                let mut locked: Vec<(ResourceKey, tokio::sync::MutexGuard<LeaseInner>)> =
-                    Vec::with_capacity(bounded_to_renew.len());
-                for (key, entry) in &bounded_to_renew {
-                    locked.push((key.clone(), entry.inner.lock().await));
-                }
+            let mut locked = Vec::with_capacity(bounded_to_renew.len());
+            for (key, entry) in &bounded_to_renew {
+                locked.push((key, entry.inner.lock().await));
+            }
 
-                let mut batch: Vec<BatchRenewalEntry> = Vec::with_capacity(locked.len());
-                for (_, slot) in &locked {
-                    if let TrackedLease::Bounded(b) = &slot.lease {
-                        batch.push(BatchRenewalEntry {
-                            resource_definition_id: b.resource_definition_id,
-                            epoch: b.epoch.0,
-                            unused: b.remaining,
-                            pending_reservations: slot
-                                .waiters
-                                .iter()
-                                .map(|w| PendingReservation {
-                                    amount: w.amount,
-                                    priority: w.priority(),
-                                })
-                                .collect(),
-                        });
+            let now = Instant::now();
+            let (destinations, batch): (Vec<_>, Vec<_>) = locked
+                .into_iter()
+                .filter_map(|(key, slot)| {
+                    let TrackedLease::Bounded(b) = &slot.lease else {
+                        return None;
+                    };
+                    if !needs_periodic_renewal(now, b.expires_at, self.renewal_threshold) {
+                        return None;
                     }
-                }
+                    let request = BatchRenewalEntry {
+                        resource_definition_id: b.resource_definition_id,
+                        epoch: b.epoch.0,
+                        unused: b.remaining,
+                        pending_reservations: slot
+                            .waiters
+                            .iter()
+                            .map(|w| PendingReservation {
+                                amount: w.amount,
+                                priority: w.priority(),
+                            })
+                            .collect(),
+                    };
+                    let destination = (key, b.expires_at, b.resource_definition_id, slot);
+                    Some((destination, request))
+                })
+                .unzip();
 
+            if !batch.is_empty() {
                 let rpc_result = self
                     .client
                     .batch_renew_quota_leases(self.endpoint, batch)
@@ -860,13 +883,9 @@ impl GrpcQuotaService {
 
                 match rpc_result {
                     Ok(results) => {
-                        for ((key, mut slot), result) in locked.into_iter().zip(results) {
-                            let (expires_at, resource_definition_id) =
-                                if let TrackedLease::Bounded(b) = &slot.lease {
-                                    (b.expires_at, b.resource_definition_id)
-                                } else {
-                                    continue;
-                                };
+                        for ((key, expires_at, resource_definition_id, mut slot), result) in
+                            destinations.into_iter().zip(results)
+                        {
                             match result {
                                 Ok(new_lease) => {
                                     if let QuotaLease::Bounded {
@@ -884,7 +903,7 @@ impl GrpcQuotaService {
                                         );
                                     }
                                     slot.lease = Self::from_quota_lease(&new_lease);
-                                    self.process_waiters(&mut slot, &key);
+                                    self.process_waiters(&mut slot, key);
                                 }
                                 Err(QuotaError::LeaseNotFound(_) | QuotaError::StaleEpoch(_)) => {
                                     tracing::warn!(
@@ -899,7 +918,7 @@ impl GrpcQuotaService {
                                         error = %err,
                                         "Failed to renew bounded quota lease in batch"
                                     );
-                                    if Utc::now() >= expires_at {
+                                    if Instant::now() >= expires_at {
                                         slot.lease = TrackedLease::Lost;
                                     }
                                 }
@@ -907,6 +926,7 @@ impl GrpcQuotaService {
                         }
                     }
                     Err(err) => {
+                        drop(destinations);
                         tracing::error!(error = %err, "batch_renew_quota_leases failed entirely");
                     }
                 }
@@ -926,10 +946,16 @@ impl GrpcQuotaService {
                         Ok(new_lease) => {
                             slot.lease = Self::from_quota_lease(&new_lease);
                             self.process_waiters(&mut slot, key);
+                            if !slot.waiters.is_empty()
+                                && matches!(&slot.lease, TrackedLease::Bounded(lease)
+                                    if can_grant_reservation(Instant::now(), lease.expires_at))
+                            {
+                                self.demand_renewal(key, &mut slot).await;
+                            }
                         }
                         Err(err) => {
                             tracing::error!(error = %err, "Failed to renew unlimited quota lease");
-                            if Utc::now() >= expires_at {
+                            if Instant::now() >= expires_at {
                                 slot.lease = TrackedLease::Lost;
                             }
                         }
@@ -1012,6 +1038,7 @@ impl GrpcQuotaService {
 }
 
 #[async_trait]
+#[golem_async_trait::region_simple]
 impl QuotaService for GrpcQuotaService {
     async fn acquire(
         &self,
@@ -1019,7 +1046,7 @@ impl QuotaService for GrpcQuotaService {
         resource_name: ResourceName,
         expected_use: u64,
         previous_credit: i64,
-        previous_credit_at: Option<DateTime<Utc>>,
+        previous_credit_at: Option<jiff::Timestamp>,
     ) -> LeaseInterest {
         debug!("acquiring lease for {}/{}", environment_id, resource_name);
 
@@ -1032,7 +1059,7 @@ impl QuotaService for GrpcQuotaService {
             resource_name: key.1.clone(),
             expected_use,
             last_credit_value: previous_credit.min(max_credit),
-            last_credit_value_at: previous_credit_at.unwrap_or_else(Utc::now),
+            last_credit_value_at: previous_credit_at.unwrap_or_else(jiff::Timestamp::now),
             credit_rate,
             max_credit,
             _token: arc,
@@ -1168,6 +1195,7 @@ impl QuotaService for GrpcQuotaService {
 pub struct UnlimitedQuotaService;
 
 #[async_trait]
+#[golem_async_trait::region_simple]
 impl QuotaService for UnlimitedQuotaService {
     async fn acquire(
         &self,
@@ -1175,7 +1203,7 @@ impl QuotaService for UnlimitedQuotaService {
         resource_name: ResourceName,
         expected_use: u64,
         previous_credit: i64,
-        previous_credit_at: Option<DateTime<Utc>>,
+        previous_credit_at: Option<jiff::Timestamp>,
     ) -> LeaseInterest {
         let max_credit = max_credit_for(expected_use);
         LeaseInterest {
@@ -1183,7 +1211,7 @@ impl QuotaService for UnlimitedQuotaService {
             resource_name,
             expected_use,
             last_credit_value: previous_credit.min(max_credit),
-            last_credit_value_at: previous_credit_at.unwrap_or_else(Utc::now),
+            last_credit_value_at: previous_credit_at.unwrap_or_else(jiff::Timestamp::now),
             credit_rate: expected_use as f64 * CREDIT_RATE_FACTOR,
             max_credit,
             _token: Arc::new(()),

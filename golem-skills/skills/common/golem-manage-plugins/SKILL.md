@@ -22,7 +22,7 @@ Golem ships with the following built-in plugins, automatically registered and av
 | `endpoint` | Yes | OTLP collector endpoint URL (must start with `http://` or `https://`) |
 | `headers` | No | Comma-separated `key=value` pairs sent as HTTP headers (e.g., `x-api-key=secret,auth=token`) |
 | `signals` | No | Comma-separated telemetry types to export: `traces`, `logs`, `metrics`. Default: `traces` |
-| `service-name-mode` | No | How to set the `service.name` attribute: `agent-id` (default) uses `<component UUID>/<agent identity>`, `agent-type` extracts the agent type name from the identity |
+| `service-name-mode` | No | How to set the `service.name` attribute: `agent-id` (default) uses the agent ID (a UUID), `agent-type` uses the agent type name |
 
 ## Installing Plugins via golem.yaml
 
@@ -32,7 +32,8 @@ Add plugins to a component or agent in `golem.yaml` using the `plugins` field:
 components:
   my-app:service:
     plugins:
-      - name: golem-otlp-exporter
+      - installationName: golem-otlp-exporter
+        name: golem-otlp-exporter
         version: "1.5.8"
         parameters:
           endpoint: "http://localhost:4318"
@@ -41,7 +42,8 @@ components:
 agents:
   MyAgent:
     plugins:
-      - name: golem-otlp-exporter
+      - installationName: golem-otlp-exporter
+        name: golem-otlp-exporter
         version: "1.5.8"
         parameters:
           endpoint: "https://otel-collector.example.com:4318"
@@ -65,7 +67,8 @@ Plugin parameter values support **Jinja-style template substitution** using `{{ 
 
 ```yaml
 plugins:
-  - name: golem-otlp-exporter
+  - installationName: golem-otlp-exporter
+    name: golem-otlp-exporter
     version: "1.5.8"
     parameters:
       endpoint: "{{ OTLP_ENDPOINT }}"
@@ -82,7 +85,8 @@ Plugins can be defined in `componentTemplates` and inherited via the cascade sys
 componentTemplates:
   observability:
     plugins:
-      - name: golem-otlp-exporter
+      - installationName: golem-otlp-exporter
+        name: golem-otlp-exporter
         version: "1.5.8"
         parameters:
           endpoint: "http://localhost:4318"
@@ -124,7 +128,8 @@ CLI output masking depends on the **parameter name**, not its value or the envir
 components:
   my-app:service:
     plugins:
-      - name: golem-otlp-exporter
+      - installationName: golem-otlp-exporter
+        name: golem-otlp-exporter
         version: "1.5.8"
         parameters:
           endpoint: "http://localhost:4318"
@@ -132,7 +137,8 @@ components:
       app-env:production:
         pluginsMergeMode: replace
         plugins:
-          - name: golem-otlp-exporter
+          - installationName: golem-otlp-exporter
+            name: golem-otlp-exporter
             version: "1.5.8"
             parameters:
               endpoint: "https://otel.prod.example.com:4318"

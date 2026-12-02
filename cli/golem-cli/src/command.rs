@@ -22,6 +22,8 @@ use crate::command::card::CardSubcommand;
 use crate::command::component::ComponentSubcommand;
 use crate::command::environment::EnvironmentSubcommand;
 use crate::command::exec::ExecSubcommand;
+use crate::command::invocation::InvocationSubcommand;
+use crate::command::mcp::McpSubcommand;
 use crate::command::plugin::PluginSubcommand;
 use crate::command::profile::ProfileSubcommand;
 use crate::command::resource_definition::ResourceDefinitionSubcommand;
@@ -90,6 +92,7 @@ impl GolemCliCommand {
                     vec!["clean"],
                     vec!["completion"],
                     vec!["generate-bridge"],
+                    vec!["mcp"],
                     vec!["new"],
                     vec!["output-schema"],
                     vec!["plugin"],
@@ -693,6 +696,25 @@ pub enum GolemCliSubcommand {
         #[command(flatten)]
         build: BuildArgs,
     },
+    /// Work with local Golem packages
+    Package {
+        #[command(subcommand)]
+        subcommand: PackageSubcommand,
+    },
+    /// Install and pin a package without running its code
+    Install {
+        /// Archive path, HTTP(S) URL, or oci:// registry reference
+        source: String,
+        /// Replace the bundled OCI signer trust store with this PEM public key file
+        #[arg(long, value_name = "PATH")]
+        trust_store: Option<PathBuf>,
+    },
+    /// Preview a package's OCI manifest digest and omitted exports without contacting a server
+    Publish {
+        /// Compute the digest locally without saving an archive or publishing it
+        #[arg(long, required = true)]
+        dry_run: bool,
+    },
     /// Generate Bridge SDK(s) for the selected agent(s).
     ///
     /// A "Bridge SDK" is generated, language-specific client code that wraps
@@ -944,6 +966,11 @@ pub enum GolemCliSubcommand {
         #[clap(subcommand)]
         subcommand: AgentSubcommand,
     },
+    /// Inspect and cancel agent invocations
+    Invocation {
+        #[clap(subcommand)]
+        subcommand: InvocationSubcommand,
+    },
     /// Manage deployed agent types
     AgentType {
         #[clap(subcommand)]
@@ -1000,6 +1027,11 @@ pub enum GolemCliSubcommand {
         #[clap(subcommand)]
         subcommand: ResourceDefinitionSubcommand,
     },
+    /// Serve Golem management over the Model Context Protocol (MCP)
+    Mcp {
+        #[clap(subcommand)]
+        subcommand: McpSubcommand,
+    },
     /// Print the structured CLI output JSON schema to stdout
     #[command(after_help = crate::command_examples::OUTPUT_SCHEMA)]
     OutputSchema {
@@ -1018,6 +1050,18 @@ pub enum GolemCliSubcommand {
     Completion {
         /// Select shell
         shell: clap_complete::Shell,
+    },
+}
+
+#[derive(clap::Subcommand, Debug, Clone)]
+pub enum PackageSubcommand {
+    /// Pack the application's built components into a local OCI archive
+    ///
+    /// HTTP API and MCP deployments are omitted and reported by kind and domain.
+    Pack {
+        /// Destination tar file
+        #[arg(short, long, default_value = "golem-package.tar")]
+        output: PathBuf,
     },
 }
 
@@ -1099,6 +1143,7 @@ pub mod shared_args {
         /// Write the oplog into a self-contained interactive HTML viewer at the given path instead of printing it.
         /// The page embeds every selected entry; use `--serve` for very large oplogs.
         /// Structured formats still emit one output document per oplog entry.
+        /// With `--obfuscate`, structured formats emit one header document, one document per entry and one coverage document.
         #[arg(long, value_name = "FILE", conflicts_with = "serve")]
         pub html: Option<std::path::PathBuf>,
         /// Serve the interactive oplog viewer on a local port. The viewer loads the oplog page by page
@@ -1115,6 +1160,37 @@ pub mod shared_args {
         /// Do not open the served viewer in the default browser.
         #[arg(long, requires = "serve")]
         pub no_open: bool,
+    }
+
+    /// Options of the obfuscated oplog export.
+    #[derive(Debug, Args)]
+    pub struct OplogExportArgs {
+        /// Export an obfuscated report: customer values become tokens. Tokens are equal only inside
+        /// one export, because each CLI process draws a new random key. The report is for reading,
+        /// not for replay. Agent IDs, the agent type name of the exported agent and fingerprints
+        /// are shown in clear. A reader who knows the environment ID can test a guessed key of a
+        /// keyed agent against its agent ID.
+        #[arg(long)]
+        pub obfuscate: bool,
+        /// Show numbers, bools, datetimes, durations and the mantissa, scale and unit of quantities
+        /// in clear. Never byte lists, discriminants, lengths or text.
+        #[arg(long, requires = "obfuscate")]
+        pub keep_scalars: bool,
+        /// Show discriminants, presence, and list, map and byte lengths.
+        #[arg(long, requires = "obfuscate")]
+        pub keep_shape: bool,
+        /// Keep the free text of error messages. It can contain any customer value.
+        #[arg(long, requires = "obfuscate")]
+        pub keep_error_text: bool,
+        /// Read an entry that the oplog page omitted only when its size is at most N bytes. A
+        /// larger entry stays omitted with its size.
+        #[arg(
+            long,
+            value_name = "N",
+            default_value_t = crate::oplog_export::export::DEFAULT_MAX_ENTRY_BYTES,
+            requires = "obfuscate"
+        )]
+        pub max_entry_bytes: u64,
     }
 
     #[derive(Debug, Args)]
@@ -1283,7 +1359,6 @@ pub mod environment {
 
 pub mod tool {
     use crate::model::agent::RawAgentId;
-    use chrono::{DateTime, Utc};
     use clap::{ArgGroup, Args, Subcommand};
     use golem_common::base_model::account::{AccountEmail, AccountId};
     use golem_common::base_model::environment_tool_grant::EnvironmentToolGrantId;
@@ -1294,6 +1369,7 @@ pub mod tool {
     use golem_common::base_model::tool_release::ToolReleaseId;
     use golem_common::model::IdempotencyKey;
     use golem_common::model::component::ComponentName;
+    use jiff::Timestamp;
 
     #[derive(Debug, Subcommand)]
     pub enum ToolSubcommand {
@@ -1418,10 +1494,10 @@ pub mod tool {
     #[derive(Debug, Args)]
     #[command(group(ArgGroup::new("target").required(true).multiple(false).args(["agent", "component"])))]
     pub struct ToolInvokeArgs {
-        /// Existing agent that owns the invocation
+        /// Existing agent
         #[arg(long)]
         pub agent: Option<RawAgentId>,
-        /// Component used to create a fresh ephemeral invocation owner without constructing an agent
+        /// Component used as the baseline of a standalone tool invocation
         #[arg(long)]
         pub component: Option<ComponentName>,
         /// Deployed tool name
@@ -1445,14 +1521,11 @@ pub mod tool {
         #[arg(long, requires = "stderr")]
         pub stderr_output: Option<std::path::PathBuf>,
         /// Enqueue without waiting
-        #[arg(long, conflicts_with_all = ["lookup", "stdin", "stdout", "output", "stderr", "stderr_output"])]
+        #[arg(long, conflicts_with_all = ["stdin", "stdout", "output", "stderr", "stderr_output"])]
         pub trigger: bool,
-        /// Look up an existing invocation without starting execution or input
-        #[arg(long, conflicts_with_all = ["trigger", "schedule_at", "stdin", "stdout", "output", "stderr", "stderr_output"])]
-        pub lookup: bool,
         /// Schedule execution at an RFC 3339 timestamp
         #[arg(long, requires = "trigger", conflicts_with_all = ["stdin", "stdout", "output", "stderr", "stderr_output"])]
-        pub schedule_at: Option<DateTime<Utc>>,
+        pub schedule_at: Option<Timestamp>,
         /// Idempotency key; `-` generates a fresh key
         #[arg(long, short)]
         pub idempotency_key: Option<IdempotencyKey>,
@@ -1578,6 +1651,10 @@ pub mod component {
         ManifestTrace {
             #[command(flatten)]
             component_name: OptionalComponentNames,
+            /// Build the selected components first, so that the trace includes the agent types of
+            /// every component. Up-to-date components are not rebuilt.
+            #[clap(long, default_value = "false")]
+            build: bool,
         },
     }
 }
@@ -1587,17 +1664,17 @@ pub mod worker {
     use crate::args::parse_cursor;
     use crate::args::parse_key_val;
     use crate::command::shared_args::{
-        AgentFunctionArgument, AgentFunctionName, AgentIdArgs, OplogViewerArgs, PostDeployArgs,
-        StreamArgs,
+        AgentFunctionArgument, AgentFunctionName, AgentIdArgs, OplogExportArgs, OplogViewerArgs,
+        PostDeployArgs, StreamArgs,
     };
-    use crate::model::agent::{AgentListMode, AgentUpdateMode};
-    use chrono::{DateTime, Utc};
+    use crate::model::agent::{AgentListCursor, AgentListMode, AgentUpdateMode};
     use clap::{Subcommand, ValueEnum};
-    use golem_client::model::ScanCursor;
     use golem_common::model::IdempotencyKey;
     use golem_common::model::agent::AgentConfigEntryDto;
     use golem_common::model::agent::AgentTypeName;
     use golem_common::model::component::{ComponentName, ComponentRevision};
+    use golem_common::model::oplog::OplogCursor;
+    use jiff::Timestamp;
     use uuid::Uuid;
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -1614,11 +1691,19 @@ pub mod worker {
 
     #[derive(Debug, Subcommand)]
     pub enum AgentSubcommand {
-        /// Create new agent
-        #[command(after_help = crate::command_examples::AGENT_NEW)]
-        New {
+        /// Create an agent. Without `--keyed`, each call creates a new agent without a key.
+        #[command(after_help = crate::command_examples::AGENT_CREATE)]
+        Create {
             #[command(flatten)]
             agent_id: AgentIdArgs,
+            /// Create the keyed agent of the constructor parameters. Fails when the keyed agent
+            /// already exists.
+            #[clap(long)]
+            keyed: bool,
+            /// Idempotency key of the create. A create retried with the same key returns the
+            /// agent of the first create.
+            #[clap(long, short)]
+            idempotency_key: Option<IdempotencyKey>,
             /// Environment variables visible for the agent
             #[arg(short, long, value_parser = parse_key_val, value_name = "ENV=VAL")]
             env: Vec<(String, String)>,
@@ -1630,7 +1715,14 @@ pub mod worker {
             #[arg(short, long, value_parser = parse_agent_config, verbatim_doc_comment)]
             config: Vec<AgentConfigEntryDto>,
         },
-        /// Invoke (or enqueue invocation for) agent
+        /// Get the keyed agent of constructor parameters, and create it when it does not exist
+        #[command(after_help = crate::command_examples::AGENT_UPSERT)]
+        Upsert {
+            #[command(flatten)]
+            agent_id: AgentIdArgs,
+        },
+        /// Invoke (or enqueue invocation for) agent. Addressed by its key, the agent is created
+        /// when it does not exist.
         #[command(after_help = crate::command_examples::AGENT_INVOKE)]
         Invoke {
             #[command(flatten)]
@@ -1687,7 +1779,10 @@ pub mod worker {
             post_deploy_args: Option<PostDeployArgs>,
             /// Schedule the invocation at a specific time (ISO 8601 / RFC 3339 format, e.g. 2026-03-15T10:30:00Z)
             #[clap(long, requires = "trigger")]
-            schedule_at: Option<DateTime<Utc>>,
+            schedule_at: Option<Timestamp>,
+            /// Fail, and run nothing, unless the agent is the incarnation with this fingerprint
+            #[clap(long)]
+            expected_fingerprint: Option<Uuid>,
         },
         /// Get agent metadata
         #[command(after_help = crate::command_examples::AGENT_GET)]
@@ -1712,17 +1807,25 @@ pub mod worker {
             #[arg(long, conflicts_with = "agent_type_name")]
             component_name: Option<ComponentName>,
 
-            /// Filter for agent metadata in form of `property op value`.
+            /// Filter for agent metadata in form of `property op value`, combined with
+            /// `and`, `or`, `not` and parentheses.
             ///
-            /// Supported properties: `name`, `revision`, `status`, `mode`, `created_at`,
-            /// `env.<KEY>`, `config.<PATH>`.
+            /// Supported properties: `key`, `id`, `revision`, `status`, `mode`, `created_at`,
+            /// `env.<KEY>`, `config.<PATH>`. `key` compares the canonical key text
+            /// `Type(parameters)` of a keyed agent; an agent without a key never matches it.
+            /// `id` compares the agent ID, a UUID.
             /// Supported operators: `==`/`=`, `!=`, `>=`, `>`, `<=`, `<`
             /// (string properties additionally support `like`, `notlike`, `startswith`).
-            /// Operator and value are case-insensitive; spaces around the operator are required
-            /// and the value itself must not contain spaces.
+            /// Spaces around the operator are required. `not` binds tightest, then `and`,
+            /// then `or`; keywords are case-insensitive.
+            /// Quote a value with `"` when it contains whitespace outside parentheses, starts
+            /// with `(` or `"`, or has unbalanced parentheses or quotes; inside quotes use `\"`
+            /// and `\\`. Keys such as `Counter("a b", 2)` need no extra quotes.
             ///
-            /// Filter examples: `name == CounterAgent("c1")`, `revision >= 0`,
-            /// `status == Running`, `env.var1 == value`, `name like %worker%`.
+            /// Filter examples: `key == CounterAgent("c1")`, `revision >= 0`,
+            /// `status == Running`, `env.var1 == value`, `key like worker`,
+            /// `id == 00000007-0000-8000-8000-000000000001`,
+            /// `(status == Failed or status == Retrying) and not env.MODE == test`.
             /// Can be used multiple times (AND condition is applied between them).
             #[arg(long)]
             filter: Vec<String>,
@@ -1736,19 +1839,35 @@ pub mod worker {
             /// in the previous response.
             /// The cursor is an opaque string and must be passed back unchanged.
             ///
-            /// Returned cursors: in `--format json/yaml/toon` the response includes a
-            /// `cursors` map of the form `{ "<component-name>": "<opaque-cursor>", ... }`
-            /// (one entry per component that still has more results). Pass any of
-            /// those values back as `--scan-cursor` to fetch the next page.
-            /// An entry being absent means that component has been fully scanned.
+            /// One cursor covers every listed agent type: pass it back with the same agent
+            /// type or component selection to get the next page of each type that still has
+            /// more results. In `--format json/yaml/toon` the response has a `cursor` field,
+            /// which is null when every listed agent type has been fully listed.
+            ///
+            /// With `--page`, pass back the `cursor` of the previous page instead, with the
+            /// same component selection and filters.
             ///
             /// Mutually exclusive with `--refresh`.
             #[arg(long, short, value_parser = parse_cursor)]
-            scan_cursor: Option<ScanCursor>,
+            scan_cursor: Option<AgentListCursor>,
             /// The maximum number of returned agents; returns all values if not specified.
-            /// When multiple components are selected, the limit is applied separately.
+            /// When multiple agent types are listed, the limit is applied to each separately.
+            /// With `--page`, the limit is the size of the page.
             #[arg(long, short)]
             max_count: Option<u64>,
+            /// Read one page of agents: at most `--max-count` agents (default: the HTTP batch
+            /// size, 50), from the selected components in the order of their names. The output
+            /// has the `cursor` of the next page when there can be more agents; pass it back as
+            /// `--scan-cursor`. One page
+            /// shares one scan budget of the server across its agent types: it makes at most the
+            /// server's configured number of page calls, each with a share of the keys of the
+            /// budget, within the server's scan time. So a page with a cursor can have fewer
+            /// agents, or none; follow the cursor. A page call is not retried: a page that failed
+            /// can be read again with the same cursor.
+            ///
+            /// Mutually exclusive with `--refresh`.
+            #[arg(long, conflicts_with = "refresh")]
+            page: bool,
             /// When set to true it queries for most up-to-date status for each agent, default is false
             #[arg(long, default_value_t = false)]
             precise: bool,
@@ -1774,17 +1893,13 @@ pub mod worker {
             #[command(flatten)]
             stream_args: StreamArgs,
         },
-        /// Like stream, but for helping Bridge SDK-based REPLs
+        /// Like stream, but for helping Bridge SDK-based REPLs. Shows the output of the
+        /// invocation whose accepted ID, `<AGENT_ID>.<INVOCATION_ID>`, arrives as the first line
+        /// of stdin, then exits.
         #[clap(hide = true)]
         ReplStream {
             /// Agent type name
             agent_type_name: AgentTypeName,
-            /// Agent parameters in UntypedDataValue JSON format
-            parameters: String,
-            /// Idempotency key, used for filtering
-            idempotency_key: IdempotencyKey,
-            /// Phantom ID
-            phantom_id: Option<Uuid>,
             #[command(flatten)]
             stream_args: StreamArgs,
         },
@@ -1824,14 +1939,18 @@ pub mod worker {
             #[command(flatten)]
             agent_id: AgentIdArgs,
         },
-        /// Queries and streams an agent's full oplog.
-        /// Structured formats emit one output document per oplog entry.
+        /// Queries and streams an agent's oplog. An obfuscated export first requests a page at
+        /// index 1. If the retained start is later, the request expires before `--from` is used.
+        /// The export's data pages honor `--from`.
+        /// Structured formats emit one output document per oplog entry; with `--page`, one
+        /// `agent.oplog-page` document with one page of entries and the cursor of the next page.
+        /// With `--obfuscate`, structured formats emit one header document, one document per entry and one coverage document.
         #[command(after_help = crate::command_examples::AGENT_OPLOG)]
         Oplog {
             #[command(flatten)]
             agent_id: AgentIdArgs,
-            /// Index of the first oplog entry to get. If missing, the whole oplog is returned. Mutually exclusive with search filters.
-            #[arg(long, conflicts_with_all = ["query", "from_time", "to_time"])]
+            /// Index of the first oplog entry to get. If missing, the oplog is returned from its retained start, the first entry that the oplog keeps. An index below the retained start is expired. Mutually exclusive with --query and --cursor.
+            #[arg(long, conflicts_with_all = ["query", "cursor", "from_time", "to_time"])]
             from: Option<u64>,
             #[arg(
                 long,
@@ -1842,19 +1961,39 @@ pub mod worker {
             )]
             query: Option<String>,
             /// Include entries at or after this time (ISO 8601 / RFC 3339).
-            #[arg(long, conflicts_with = "from")]
-            from_time: Option<DateTime<Utc>>,
+            #[arg(long, conflicts_with_all = ["from", "obfuscate"])]
+            from_time: Option<Timestamp>,
             /// Include entries at or before this time (ISO 8601 / RFC 3339).
-            #[arg(long, conflicts_with = "from")]
-            to_time: Option<DateTime<Utc>>,
+            #[arg(long, conflicts_with_all = ["from", "obfuscate"])]
+            to_time: Option<Timestamp>,
             /// Show the entries that oplog pages omit only by their type, timestamp and size.
             /// Oplog pages omit an entry whose encoded form is larger than a server limit (1 MiB by
             /// default), for example an entry with a large snapshot, invocation input or host call
             /// response. By default the CLI reads each omitted entry in full.
-            #[arg(long)]
+            #[arg(long, conflicts_with = "obfuscate")]
             omit_payloads: bool,
+            /// Show the verified claims of the users among the callers of each invocation. The
+            /// server shows them only to a reader who may read the oplog. An obfuscated export
+            /// never shows claims.
+            #[arg(long, conflicts_with = "obfuscate")]
+            show_claims: bool,
+            /// Read one page of at most the HTTP batch size (50) entries and print it as one
+            /// `agent.oplog-page` document, with the `cursor` of the next page when the oplog has
+            /// entries after the page. A search page ends early when the server's scan budget ends
+            /// the search, so a page with a cursor can have fewer entries, or none.
+            #[arg(long, conflicts_with_all = ["html", "serve", "obfuscate"])]
+            page: bool,
+            /// The `cursor` of the previous page: reads the page after it. Pass it back unchanged,
+            /// with the same `--query`. The cursor is opaque; use `--from` to start at an oplog
+            /// index. A cursor of another query, or one past the end of the oplog, is refused as
+            /// stale (`STALE_CURSOR`). A cursor below the retained start of the oplog is expired
+            /// (`OPLOG_EXPIRED`).
+            #[arg(long, requires = "page")]
+            cursor: Option<OplogCursor>,
             #[command(flatten)]
             viewer: OplogViewerArgs,
+            #[command(flatten)]
+            export: OplogExportArgs,
         },
         /// DESTRUCTIVE: Rewrites the agent's oplog by undoing recent operations. Reverted entries are lost. This action is irreversible. Use `-Y/--yes` to skip the interactive confirmation.
         #[command(after_help = crate::command_examples::AGENT_REVERT)]
@@ -1879,14 +2018,6 @@ pub mod worker {
                 required_unless_present = "last_oplog_index"
             )]
             number_of_invocations: Option<u64>,
-        },
-        /// Cancels an enqueued invocation if it has not started yet
-        #[command(after_help = crate::command_examples::AGENT_CANCEL_INVOCATION)]
-        CancelInvocation {
-            #[command(flatten)]
-            agent_id: AgentIdArgs,
-            /// Idempotency key of the invocation to be cancelled
-            idempotency_key: IdempotencyKey,
         },
         /// List files in an agent's directory.
         ///
@@ -1954,6 +2085,38 @@ pub mod worker {
             #[arg(long)]
             plugin_priority: Option<i32>,
         },
+    }
+}
+
+pub mod mcp {
+    use clap::Subcommand;
+
+    #[derive(Debug, Subcommand)]
+    pub enum McpSubcommand {
+        /// Serve the management commands as MCP tools over stdio, for coding agents.
+        ///
+        /// This is the management server: one tool for each `golem agent` command and each
+        /// other management command that does not need a terminal, such as `golem agent list`
+        /// and `golem agent oplog`. A tool takes the command's arguments, runs the command as the
+        /// CLI does, with the CLI's signed-in identity, and returns the command's JSON output.
+        /// It is not the application MCP server that a deployment serves for its agents' tools.
+        ///
+        /// The server works in one environment, the one this command selects, for example with
+        /// `golem -E app/prod mcp serve` or from the application manifest. No tool takes an
+        /// environment, and a tool refuses an agent or component of another environment. Start
+        /// one server for each environment.
+        ///
+        /// One tool has no command: `agent_oplog_export` returns one complete obfuscated
+        /// report of the oplog entries from `from` to `to`, inclusive. It reads the range
+        /// within one scan budget of the server, and fails with `scan-budget-exceeded` or
+        /// `output-too-large` instead of returning a part of the report.
+        ///
+        /// The tool of a destructive command takes `confirm`, which confirms that one call as
+        /// `--yes` does on the CLI. Neither `--yes` nor `cli.autoConfirm` confirms a tool call.
+        /// stdin and stdout carry JSON-RPC; logs and progress go to stderr, and the server never
+        /// asks a question.
+        #[command(after_help = crate::command_examples::MCP_SERVE)]
+        Serve,
     }
 }
 
@@ -2127,7 +2290,7 @@ pub mod api {
     }
 
     pub mod secret {
-        use crate::args::parse_secret_path;
+        use crate::args::{parse_secret_destination, parse_secret_path};
         use clap::Subcommand;
         use golem_common::model::agent_secret::{AgentSecretId, AgentSecretPath};
 
@@ -2169,6 +2332,11 @@ pub mod api {
                 /// Create the secret without a value
                 #[arg(long, conflicts_with_all = ["value", "value_stdin"])]
                 no_value: bool,
+                /// Allowed destination for the secret. Repeat to supply multiple destinations.
+                /// With `--update-existing`, replaces destinations when supplied; otherwise keeps them.
+                /// New secrets default to no destinations.
+                #[arg(long = "destination", value_parser = parse_secret_destination)]
+                destinations: Vec<String>,
                 /// If a secret already exists at the path, update its value instead of failing.
                 /// Fails if the existing secret has a different type, unless
                 /// `--replace-on-type-change` is also given.
@@ -2181,7 +2349,7 @@ pub mod api {
                 replace_on_type_change: bool,
             },
 
-            /// Get Secret by path or ID
+            /// Get Secret metadata by path or ID. Secret values are never returned.
             #[command(after_help = crate::command_examples::SECRET_GET)]
             Get {
                 /// Path of the secret (dot-separated). Mutually exclusive with `--id`.
@@ -2192,7 +2360,7 @@ pub mod api {
                 id: Option<AgentSecretId>,
             },
 
-            /// Update Secret value
+            /// Update Secret value or destinations
             #[command(after_help = crate::command_examples::SECRET_UPDATE)]
             Update {
                 /// Path of the secret (dot-separated). Mutually exclusive with `--id`.
@@ -2202,8 +2370,8 @@ pub mod api {
                 #[arg(long, required_unless_present = "path", conflicts_with = "path")]
                 id: Option<AgentSecretId>,
                 /// New value of the secret (e.g. "my-key" for strings, 42 for numbers). Uses the
-                /// project's language syntax or JSON. When no value option is given, the value is
-                /// prompted for with hidden input.
+                /// project's language syntax or JSON. When neither a value option nor
+                /// `--destination` is given, the value is prompted for with hidden input.
                 #[arg(long, conflicts_with_all = ["value_stdin", "unset"])]
                 value: Option<String>,
                 /// Read the new value of the secret from STDIN (one trailing newline is removed)
@@ -2212,6 +2380,11 @@ pub mod api {
                 /// Remove the value of the secret
                 #[arg(long, conflicts_with_all = ["value", "value_stdin"])]
                 unset: bool,
+                /// Replace the allowed destinations. Repeat to supply multiple destinations.
+                /// Without a value option, keeps the current value and does not prompt.
+                /// If omitted, keeps the current destinations.
+                #[arg(long = "destination", value_parser = parse_secret_destination)]
+                destinations: Vec<String>,
             },
 
             /// DESTRUCTIVE: Permanently deletes the secret. Any agent or API binding referencing it will start failing. This action is irreversible. Use `-Y/--yes` to skip the interactive confirmation.
@@ -2555,6 +2728,122 @@ pub mod resource_definition {
     }
 }
 
+pub mod invocation {
+    use crate::model::agent::RawAgentId;
+    use clap::{Args, Subcommand, ValueEnum};
+    use jiff::Timestamp;
+
+    #[derive(Debug, Subcommand)]
+    pub enum InvocationSubcommand {
+        /// Show an invocation, its state and its result
+        ///
+        /// Select the invocation by its ID, or by its agent and idempotency key. Exits with code
+        /// 130 when the invocation was cancelled.
+        #[command(after_help = crate::command_examples::INVOCATION_GET)]
+        Get {
+            #[command(flatten)]
+            selector: InvocationSelector,
+        },
+        /// List the invocations of an agent, newest change first
+        #[command(after_help = crate::command_examples::INVOCATION_LIST)]
+        List {
+            /// The agent whose invocations are listed
+            #[arg(
+                long,
+                help = crate::command_glossary::AGENT_ID_SHORT,
+                long_help = crate::command_glossary::AGENT_ID_LONG,
+                verbatim_doc_comment,
+            )]
+            agent: RawAgentId,
+            /// Only invocations of this method name, or of `tool:<tool>/<command path>`
+            #[arg(long)]
+            operation: Option<String>,
+            /// Only invocations in one of these states; can be repeated
+            #[arg(long, value_enum)]
+            status: Vec<InvocationStateArg>,
+            /// Only invocations of this kind
+            #[arg(long, value_enum)]
+            kind: Option<InvocationKindArg>,
+            /// Only invocations whose last change is at or after this time (RFC 3339)
+            #[arg(long)]
+            since: Option<Timestamp>,
+            /// Only invocations whose last change is at or before this time (RFC 3339)
+            #[arg(long)]
+            until: Option<Timestamp>,
+            /// Invocations per page, at most 1000; the server default is 100
+            #[arg(long)]
+            page_size: Option<u32>,
+            /// Continue from the cursor printed by an earlier page
+            #[arg(long)]
+            cursor: Option<String>,
+        },
+        /// Cancel a pending or scheduled invocation
+        ///
+        /// Select the invocation by its ID, or by its agent and idempotency key. A running
+        /// invocation cannot be cancelled. Prints the invocation's state after the cancel.
+        #[command(after_help = crate::command_examples::INVOCATION_CANCEL)]
+        Cancel {
+            #[command(flatten)]
+            selector: InvocationSelector,
+        },
+    }
+
+    #[derive(Debug, Args)]
+    pub struct InvocationSelector {
+        /// Invocation ID, `<agent ID>.<UUID>` or `<tool name>.<UUID>`.
+        /// It is resolved in the current environment; select another one with
+        /// `--environment`. Mutually exclusive with `--agent` and `--idempotency-key`.
+        #[arg(
+            required_unless_present_any = ["agent", "tool"],
+            conflicts_with_all = ["agent", "tool", "idempotency_key", "method", "command"]
+        )]
+        pub invocation_id: Option<String>,
+        /// The agent that received the invocation; requires `--idempotency-key`
+        #[arg(
+            long,
+            requires = "idempotency_key",
+            help = crate::command_glossary::AGENT_ID_SHORT,
+            long_help = crate::command_glossary::AGENT_ID_LONG,
+            verbatim_doc_comment,
+        )]
+        pub agent: Option<RawAgentId>,
+        /// The tool; with `--agent`, finds invocations hosted on that agent
+        #[arg(long, requires = "idempotency_key", conflicts_with = "method")]
+        pub tool: Option<String>,
+        /// The tool command path, for example `x y`; without it, finds every matching command
+        #[arg(long, requires = "tool")]
+        pub command: Option<String>,
+        /// The idempotency key the invocation was made with
+        #[arg(long)]
+        pub idempotency_key: Option<String>,
+        /// The method or `tool:<tool>/<command path>`, when the same key was used for more than
+        /// one operation on the agent
+        #[arg(long, requires = "idempotency_key")]
+        pub method: Option<String>,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+    pub enum InvocationStateArg {
+        Scheduled,
+        Pending,
+        Running,
+        Waiting,
+        Retrying,
+        Interrupted,
+        Completed,
+        BackgroundFailed,
+        Failed,
+        Cancelled,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+    pub enum InvocationKindArg {
+        Method,
+        Constructor,
+        Tool,
+    }
+}
+
 pub mod retry_policy {
     use clap::Subcommand;
     use golem_common::model::retry_policy::RetryPolicyId;
@@ -2821,9 +3110,9 @@ pub mod profile {
 
 pub mod api_token {
     use crate::args::parse_instant;
-    use chrono::{DateTime, Utc};
     use clap::Subcommand;
     use golem_common::model::auth::TokenId;
+    use jiff::Timestamp;
 
     #[derive(Debug, Subcommand)]
     pub enum ApiTokenSubcommand {
@@ -2839,7 +3128,7 @@ pub mod api_token {
             /// relative durations like `30d` are NOT accepted. Defaults to
             /// the year-2100 sentinel below.
             #[arg(long, value_parser = parse_instant, default_value = "2100-01-01T00:00:00Z")]
-            expires_at: DateTime<Utc>,
+            expires_at: Timestamp,
         },
         /// Delete an existing token
         #[command(after_help = crate::command_examples::API_TOKEN_DELETE)]
@@ -3110,16 +3399,16 @@ pub mod server {
 
     #[derive(Debug, Args, Default)]
     pub struct RunArgs {
-        /// TOML configuration file for the server. It has a `router` section and one section per
-        /// service (`registry_service`, `shard_manager`, `worker_service`, `worker_executor`,
-        /// `component_compilation_service`) with the same shape as that service's own config.
-        /// `GOLEM__<SECTION>__<FIELD>` environment variables override the file, and the flags
-        /// below override both.
+        /// TOML configuration file with the common server settings. Unsupported settings go
+        /// under `advanced.<service>`, with their service paths unchanged.
+        /// `GOLEM__<SETTING>` and `GOLEM_ADVANCED__<SERVICE>__<PATH>` environment variables
+        /// override the file within their channel. Advanced settings override supported settings,
+        /// even when the advanced value comes from the file. The flags below override both.
         #[clap(long, value_name = "FILE")]
         pub config: Option<PathBuf>,
 
         /// Override detected system memory for agent admission and eviction (e.g. 2GiB or 500MB).
-        /// Overrides worker_executor.memory.system_memory_override and
+        /// Overrides advanced.worker_executor.memory.system_memory_override and
         /// localServer.systemMemoryOverride. The executor reserves 20% for host overhead. This is
         /// not a hard RSS limit.
         #[clap(long, value_parser = golem_common::config::byte_size::parse_positive)]
@@ -3253,12 +3542,14 @@ mod test {
         AccountLimitsSubcommand, AccountSubcommand, AccountUsageSubcommand,
     };
     use crate::command::shared_args::PostDeployArgs;
+    use crate::command::worker::AgentSubcommand;
     use crate::command::{
         GolemCliCommand, GolemCliSubcommand, builtin_exec_subcommands,
         help_target_to_subcommand_names, parse_agent_stream_ping_interval,
     };
     use crate::error::ShowClapHelpTarget;
     use crate::model::agent::AgentUpdateMode;
+    use crate::model::format::Format;
     use clap::builder::StyledStr;
     use clap::{Command, CommandFactory, Parser};
     use itertools::Itertools;
@@ -3309,8 +3600,129 @@ mod test {
     }
 
     #[test]
+    fn format_flag_accepts_the_names_profile_config_accepts() {
+        for (name, expected) in [
+            ("pretty", Format::PrettyJson),
+            ("pretty-json", Format::PrettyJson),
+            ("pretty-yaml", Format::PrettyYaml),
+            ("toon", Format::Toon),
+        ] {
+            let command = GolemCliCommand::try_parse_from(["golem", "--format", name, "build"])
+                .unwrap_or_else(|error| panic!("--format {name}: {error}"));
+            assert_eq!(
+                command.global_flags.format,
+                Some(expected),
+                "--format {name}"
+            );
+            let config: Format = serde_json::from_value(serde_json::json!(name)).unwrap();
+            assert_eq!(config, expected, "profile default format {name}");
+        }
+        assert!(
+            GolemCliCommand::try_parse_from(["golem", "--format", "pretty-text", "build"]).is_err()
+        );
+    }
+
+    #[test]
     fn command_debug_assert() {
         GolemCliCommand::command().debug_assert();
+    }
+
+    fn parse_oplog(extra: &[&str]) -> Result<GolemCliCommand, clap::Error> {
+        GolemCliCommand::try_parse_from(
+            ["golem", "agent", "oplog", "A(\"x\")"]
+                .into_iter()
+                .chain(extra.iter().copied()),
+        )
+    }
+
+    fn oplog_export_args(command: GolemCliCommand) -> crate::command::shared_args::OplogExportArgs {
+        match command.subcommand {
+            GolemCliSubcommand::Agent {
+                subcommand: crate::command::worker::AgentSubcommand::Oplog { export, .. },
+            } => export,
+            _ => panic!("expected agent oplog"),
+        }
+    }
+
+    #[test]
+    fn oplog_keep_flags_and_max_entry_bytes_require_obfuscate() {
+        for flag in [
+            vec!["--keep-scalars"],
+            vec!["--keep-shape"],
+            vec!["--keep-error-text"],
+            vec!["--max-entry-bytes", "10"],
+        ] {
+            let error = parse_oplog(&flag).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::MissingRequiredArgument,
+                "{flag:?}"
+            );
+            let with_obfuscate: Vec<&str> = flag.iter().copied().chain(["--obfuscate"]).collect();
+            assert!(parse_oplog(&with_obfuscate).is_ok(), "{flag:?}");
+        }
+        let plain = oplog_export_args(parse_oplog(&[]).unwrap());
+        assert!(!plain.obfuscate);
+        let export = oplog_export_args(parse_oplog(&["--obfuscate"]).unwrap());
+        assert!(export.obfuscate);
+        assert_eq!(export.max_entry_bytes, 16_777_216);
+        assert!(!export.keep_scalars && !export.keep_shape && !export.keep_error_text);
+    }
+
+    #[test]
+    fn oplog_omit_payloads_and_page_conflict_with_obfuscate() {
+        for flag in ["--omit-payloads", "--page"] {
+            let error = parse_oplog(&[flag, "--obfuscate"]).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "{flag}"
+            );
+            assert!(parse_oplog(&[flag]).is_ok(), "{flag}");
+        }
+    }
+
+    #[test]
+    fn oplog_show_claims_conflicts_only_with_obfuscate() {
+        // An obfuscated export never shows claims.
+        let error = parse_oplog(&["--show-claims", "--obfuscate"]).unwrap_err();
+        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+        // Every other output of the oplog takes the flag: the text and structured output, one
+        // page, a search, the HTML export and the live viewer.
+        for allowed in [
+            vec!["--show-claims"],
+            vec!["--show-claims", "--page"],
+            vec!["--show-claims", "--query", "error"],
+            vec!["--show-claims", "--html", "report.html"],
+            vec!["--show-claims", "--serve"],
+        ] {
+            assert!(parse_oplog(&allowed).is_ok(), "{allowed:?}");
+        }
+    }
+
+    #[test]
+    fn oplog_obfuscate_parses_with_from_query_html_serve() {
+        for extra in [
+            vec!["--from", "5"],
+            vec!["--query", "error"],
+            vec!["--html", "report.html", "--open"],
+            vec!["--serve", "--port", "0", "--no-open"],
+            vec![
+                "--keep-scalars",
+                "--keep-shape",
+                "--keep-error-text",
+                "--max-entry-bytes",
+                "400000",
+            ],
+        ] {
+            let args: Vec<&str> = extra.iter().copied().chain(["--obfuscate"]).collect();
+            let export = oplog_export_args(parse_oplog(&args).unwrap_or_else(|e| {
+                panic!("{args:?}: {e}");
+            }));
+            assert!(export.obfuscate);
+        }
+        assert!(parse_oplog(&["--obfuscate", "--from", "5", "--query", "x"]).is_err());
+        assert!(parse_oplog(&["--obfuscate", "--html", "a.html", "--serve"]).is_err());
     }
 
     #[test]
@@ -3373,9 +3785,7 @@ mod test {
             &["--trigger", "--stdin", "-"][..],
             &["--trigger", "--stdout"][..],
             &["--trigger", "--stderr"][..],
-            &["--lookup", "--input", "{}"][..],
-            &["--lookup", "--stdin", "-"][..],
-            &["--lookup", "--stderr-output", "errors.bin"][..],
+            &["--lookup"][..],
             &["--output", "result.bin"][..],
             &["--stderr-output", "errors.bin"][..],
         ] {
@@ -4146,5 +4556,177 @@ mod test {
         assert!(cli_args.redeploy_agents(&env_args));
         assert!(!cli_args.delete_agents(&env_args));
         assert!(!cli_args.allow_incompatible_changes(&env_args));
+    }
+
+    fn agent_subcommand<'a>(args: impl IntoIterator<Item = &'a str>) -> AgentSubcommand {
+        let command = GolemCliCommand::try_parse_from(["golem", "agent"].into_iter().chain(args))
+            .unwrap_or_else(|error| panic!("{error}"));
+        let GolemCliSubcommand::Agent { subcommand } = command.subcommand else {
+            panic!("expected an agent command");
+        };
+        subcommand
+    }
+
+    #[test]
+    fn agent_create_parses_keyed_idempotency_key_env_and_config() {
+        let AgentSubcommand::Create {
+            agent_id,
+            keyed,
+            idempotency_key,
+            env,
+            config,
+        } = agent_subcommand([
+            "create",
+            r#"CounterAgent("c1")"#,
+            "--keyed",
+            "-i",
+            "create-1",
+            "-e",
+            "FOO=bar",
+            "--env",
+            "EQ=a=b",
+            "-c",
+            "limits.max=10",
+            "--config",
+            r#"name="x""#,
+        ])
+        else {
+            panic!("expected agent create");
+        };
+        assert_eq!(agent_id.agent_id.0, r#"CounterAgent("c1")"#);
+        assert!(keyed);
+        assert_eq!(idempotency_key.unwrap().value, "create-1");
+        assert_eq!(
+            env,
+            vec![
+                ("FOO".to_string(), "bar".to_string()),
+                ("EQ".to_string(), "a=b".to_string())
+            ]
+        );
+        assert_eq!(
+            config
+                .iter()
+                .map(|entry| (entry.path.join("."), entry.value.0.clone()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("limits.max".to_string(), serde_json::json!(10)),
+                ("name".to_string(), serde_json::json!("x")),
+            ]
+        );
+
+        let AgentSubcommand::Create {
+            keyed,
+            idempotency_key,
+            env,
+            config,
+            ..
+        } = agent_subcommand(["create", r#"CounterAgent("c1")"#])
+        else {
+            panic!("expected agent create");
+        };
+        assert!(!keyed);
+        assert!(idempotency_key.is_none());
+        assert!(env.is_empty());
+        assert!(config.is_empty());
+
+        let AgentSubcommand::Create {
+            idempotency_key, ..
+        } = agent_subcommand(["create", r#"CounterAgent("c1")"#, "--idempotency-key", "k"])
+        else {
+            panic!("expected agent create");
+        };
+        assert_eq!(idempotency_key.unwrap().value, "k");
+
+        for invalid in [
+            vec!["create"],
+            vec!["create", r#"CounterAgent("c1")"#, "-e", "NO_EQUALS"],
+            vec!["create", r#"CounterAgent("c1")"#, "-c", "path=not json"],
+            vec!["new", r#"CounterAgent("c1")"#],
+        ] {
+            assert!(
+                GolemCliCommand::try_parse_from(
+                    ["golem", "agent"].into_iter().chain(invalid.clone())
+                )
+                .is_err(),
+                "{invalid:?} must not parse"
+            );
+        }
+    }
+
+    #[test]
+    fn agent_upsert_takes_only_an_address() {
+        let AgentSubcommand::Upsert { agent_id } =
+            agent_subcommand(["upsert", r#"CounterAgent("c1")"#])
+        else {
+            panic!("expected agent upsert");
+        };
+        assert_eq!(agent_id.agent_id.0, r#"CounterAgent("c1")"#);
+
+        for invalid in [
+            vec!["upsert"],
+            vec!["upsert", r#"CounterAgent("c1")"#, "--keyed"],
+            vec!["upsert", r#"CounterAgent("c1")"#, "-e", "FOO=bar"],
+            vec!["upsert", r#"CounterAgent("c1")"#, "-c", "a=1"],
+            vec!["upsert", r#"CounterAgent("c1")"#, "-i", "k"],
+        ] {
+            assert!(
+                GolemCliCommand::try_parse_from(
+                    ["golem", "agent"].into_iter().chain(invalid.clone())
+                )
+                .is_err(),
+                "{invalid:?} must not parse"
+            );
+        }
+    }
+
+    #[test]
+    fn agent_invoke_parses_the_expected_fingerprint() {
+        let fingerprint = "0f8e2c3a-41d5-4b7e-9c2a-6d1e5f4a3b2c";
+        let AgentSubcommand::Invoke {
+            agent_id,
+            function_name,
+            expected_fingerprint,
+            ..
+        } = agent_subcommand([
+            "invoke",
+            "CounterAgent[00000007-0000-8000-8000-00000000002a]",
+            "increment",
+            "--expected-fingerprint",
+            fingerprint,
+        ])
+        else {
+            panic!("expected agent invoke");
+        };
+        assert_eq!(
+            agent_id.agent_id.0,
+            "CounterAgent[00000007-0000-8000-8000-00000000002a]"
+        );
+        assert_eq!(function_name, "increment");
+        assert_eq!(
+            expected_fingerprint,
+            Some(uuid::Uuid::parse_str(fingerprint).unwrap())
+        );
+
+        let AgentSubcommand::Invoke {
+            expected_fingerprint,
+            ..
+        } = agent_subcommand(["invoke", r#"CounterAgent("c1")"#, "increment"])
+        else {
+            panic!("expected agent invoke");
+        };
+        assert_eq!(expected_fingerprint, None);
+
+        assert!(
+            GolemCliCommand::try_parse_from([
+                "golem",
+                "agent",
+                "invoke",
+                r#"CounterAgent("c1")"#,
+                "increment",
+                "--expected-fingerprint",
+                "not-a-uuid",
+            ])
+            .is_err()
+        );
     }
 }

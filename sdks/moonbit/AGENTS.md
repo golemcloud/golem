@@ -55,7 +55,7 @@ sdks/moonbit/
 │   ├── interface/                     # WIT-generated MoonBit types and host-import bindings
 │   │   └── golem/
 │   │       ├── core/types/            # The schema model WIT types (golem:core/types@2.0.0)
-│   │       ├── agent/common/          # AgentType, AgentError, Principal, HTTP details, etc.
+│   │       ├── agent/common/          # AgentType, AgentError, Caller, Principal, HTTP details, etc.
 │   │       ├── agent/host/            # Host import: get_all_agent_types
 │   │       ├── api/                   # host, context, oplog, retry bindings
 │   │       ├── durability/durability/ # Durability host imports
@@ -97,7 +97,8 @@ sdks/moonbit/
 │   │   ├── agents.mbt                # AgentState, RegisteredAgent, RawAgent/Snapshottable traits, register_agent
 │   │   ├── agent_type.mbt            # AgentTypeDef/Method/Constructor/Config defs -> @common.AgentType
 │   │   ├── dispatch.mbt              # encode/decode invocation input/output via @schema
-│   │   └── principal_json.mbt        # Principal/UUID <-> JSON helpers
+│   │   └── legacy_principal.mbt      # validates and drops the 1.6 snapshot principal
+│   ├── caller/                        # Caller, Principal, PrincipalRef, TokenProvenance, InvocationContext
 │   ├── config/                        # Code-first configuration (Config[T], Secret[T])
 │   ├── errors/                        # AgentError construction/decoding helpers
 │   ├── rpc/                           # Agent-to-agent RPC client helpers (AgentClient)
@@ -105,6 +106,7 @@ sdks/moonbit/
 │   ├── logging/                       # Structured logging (named loggers, level filtering)
 │   ├── http/                          # HTTP types re-exported from WIT
 │   ├── webhook/                       # Webhook helper (create/await incoming POST via promise)
+│   ├── websocket/                     # Outbound WebSocket client with a reconstruction policy
 │   ├── api/                           # Golem host API re-exports (agents, idempotency, …)
 │   ├── quota/                         # Quota-token helpers
 │   ├── permissions/                   # Typed permission-card API (@permissions)
@@ -125,7 +127,7 @@ sdks/moonbit/
 │   │   ├── multimodal_emit.mbt       # MultimodalModality impl emitter
 │   │   ├── config_emit.mbt           # Config declaration emitter
 │   │   ├── clients_emit.mbt          # RPC client stub emitter
-│   │   ├── http_validation.mbt       # HTTP mount/endpoint validation (Principal rules, path vars)
+│   │   ├── http_validation.mbt       # HTTP mount/endpoint validation (InvocationContext rules, path vars)
 │   │   ├── ast_helpers.mbt           # AST construction helpers
 │   │   ├── pkg.mbt                   # moon.pkg parser/updater (link section, imports)
 │   │   └── *_test.mbt                # Tests for parsing, emission, validation
@@ -143,7 +145,7 @@ sdks/moonbit/
         ├── config_agent.mbt          # ConfiguredAgent + #derive.config + @config.Secret
         ├── http_agent.mbt            # WeatherAgent (HTTP mount + endpoints)
         ├── multimodal_agent.mbt      # VisionAgent + TextOrImage (#derive.multimodal)
-        ├── audit_agent.mbt           # AuditLog (constructor Principal injection)
+        ├── audit_agent.mbt           # AuditLog (constructor InvocationContext injection)
         ├── rpc_example.mbt           # RpcExampleAgent (calls generated client stubs)
         ├── webhook_agent.mbt         # WebhookAgent (@logging + @webhook)
         ├── golem_reexports.mbt       # Generated — re-exports WASM entry points from SDK gen package
@@ -189,7 +191,7 @@ cd golem_sdk
 The script (`scripts/regen-bindings.sh`):
 1. Refuses to run unless the generator version matches the Golem fork build recorded by
    `scripts/install-wit-bindgen.sh` from the pinned fork revision.
-2. Runs `wit-bindgen moonbit ./wit --derive-debug --derive-eq --derive-error --project-name golemcloud/golem_sdk --ignore-stub` directly against the P3 WIT. Async exports remain async.
+2. Generates both `wasm` and `wasm-gc` bindings against the P3 WIT, then merges them with `scripts/merge-backend-bindings.py`. Equal files are shared; differing GC implementations use `_gc.mbt` files selected by package target rules. Async exports remain async.
 3. Fixes an `s8`/`s16` double sign-extension bug (the generated code does a signed
    load *and* subtracts `0x100`/`0x10000`; the spurious subtraction is stripped).
 4. Removes an emitted `moon.pkg.json` only where a sibling hand-maintained `moon.pkg` owns the
@@ -216,12 +218,20 @@ The core pattern (in `agents/agents.mbt`):
    `AgentInstance?`.
 2. Each agent type calls `register_agent(...)` during the generated `fn init {}` to register itself.
 3. When the host calls `initialize(agent_type, input)`, the SDK looks up the registered agent by
-   name, calls its `construct` function with the decoded constructor input + `Principal`, and stores
+   name, calls its `construct` function with the decoded constructor input + the `InvocationContext`, and stores
    the resulting `AgentInstance`.
 4. When the host calls `invoke(method_name, input)`, the SDK delegates to the instance's
    `RawAgent::invoke`.
 5. `discover_agent_types()` returns all registered agent types.
 6. `get_definition()` returns the current instance's type.
+
+The guest exports take no caller. The export entry points (`agent-exports`, `tool-exports`,
+`tool-middleware-exports`) build a lazy `InvocationContext` that reads `caller()` from
+`golem:agent/invocation-context` only when the code asks for it, and pass it to `construct`,
+`RawAgent::invoke`, tool invokers, and middleware invocations. A method or constructor reads it with
+an `InvocationContext` parameter and `ctx.caller()`; `Principal`, `Caller` and `TokenProvenance` are
+live values and are refused in any signature or value type. Store `ctx.caller().original.principal_ref()`
+(a `PrincipalRef`) when an identity must be kept as data.
 
 ### The RawAgent Trait
 
@@ -231,7 +241,7 @@ pub(open) trait RawAgent {
     Self,
     method_name : String,
     input : @types.SchemaValueTree,
-    principal : @common.Principal,
+    context : InvocationContext,
   ) -> Result[@types.SchemaValueTree?, @common.AgentError]
 }
 ```
@@ -291,11 +301,15 @@ pub(open) trait FromSchema {
   `Result[T, E]`, `Map[K, V]`, and tuples of arity 2–8; the rich types `Path`, `Url`, `Text[S]`,
   `Duration`, `Quantity[U]`, `Uuid`, and `Datetime`; and `UnstructuredText[L]` /
   `UnstructuredBinary[M]` (see below).
-- `Uuid` is the SDK's UUID type, used by every user-facing API (phantom ids, idempotency keys,
+- `Uuid` is the SDK's UUID type, used by every user-facing API (agent IDs, idempotency keys,
   permission holders). It has `parse` (hyphenated, case-insensitive), `Show` (lowercase
   hyphenated), `Eq`/`Compare`/`Hash`, `random` (version 4 from `wasi:random/random`, which Golem
   records durably), and `from_wit`/`to_wit`. The raw `@types.Uuid` record appears only at WIT
   boundaries and in `@model.SchemaValue::Uuid`.
+- `AgentId` is the SDK's agent ID: an opaque UUID that Golem issues. Its text form (`Show`,
+  `to_string`, `parse`) is the UUID; it has `from_uuid`/`uuid` and `from_wit`/`to_wit`. Clients
+  return it from `agent_id()`, invocation metadata carries it, and `@api` agent operations take it.
+  It carries no agent type and no constructor parameters, so the SDK never derives an ID offline.
 - `Datetime` is the SDK's point in time (seconds since the Unix epoch plus nanoseconds, UTC year
   `0000..9999`). It has `new`, `parse` (RFC 3339 with any offset, converted to UTC), `Show`
   (canonical UTC `Z` form with up to nine fraction digits), `Eq`/`Compare`/`Hash`, and
@@ -332,6 +346,21 @@ pub(open) trait MultimodalModality {
 list of `Variant(case_idx, Some(payload))`. Nesting a multimodal type inside
 `Option`/`Array`/`Result`/`Tuple`/derived fields is rejected by the code generator
 (`value_types.mbt` / `http_validation.mbt`).
+
+The same package holds the **standard multimodal value** `@multimodal.Standard` (an array of
+`Part`s: `Text`, `Binary` with `Inline(Bytes)` or `Url` content, and `Data(Json)`, each with
+`PartAnnotations` for the optional media type, filename and metadata) and `@multimodal.TaskUpdate`
+(`Progress` or `Artifact(id~, parts~, append~, last~)`). Their schema types are
+`@model.standard_multimodal_type()` and `@model.task_update_type()`, which match the host's
+`golem_schema::schema::multimodal`; `validate_graph` accepts the `standard-multimodal` and
+`task-update` roles only on a type with that shape, and reports them on a field, a case or a union
+branch as `MisplacedRole`. Unlike `Multimodal[T]`, both may be nested, for example in a stream.
+
+`#derive.a2a(handler="on_message", accepts("text/plain"), produces(...), skill(id="...",
+name="...", description="...", tags(...), examples(...)))` on an agent struct publishes the agent
+type's `a2a` details. Code generation fails when the handler is not a method or does not take
+exactly one `@multimodal.Standard` parameter; the host checks the rest of the handler's shape at
+deploy time.
 
 ### Unstructured text and binary (`schema/unstructured.mbt`)
 
@@ -416,8 +445,22 @@ Generates, from source annotations:
    Both subcommands are required, including for empty and tool-only components. There is no role
    argument or role-specific world. Generated imports are removed when a category disappears.
 
-Awaited RPC methods and scoped client helpers are generated as `async`; trigger and scheduling
-methods remain synchronous because they only enqueue work.
+Each `<Name>Client` connects through `upsert(params)` (the keyed agent, created when missing; the
+only entry point of an ephemeral agent). A durable client also has `get_by_id(agent_id)` (never
+creates; an unknown or wrong-type ID raises `RpcError::NotFound`), async
+`create(params, keyed?, config?, env?)` (a keyed create of an existing key raises
+`RpcError::Conflict`; `config?` exists only when the agent has overridable config), async
+`agent_id()`, `bind_self()` and the `scoped_upsert` / `scoped_get_by_id` / `scoped_create`
+helpers. `upsert` takes no overrides, and no client copies the caller's environment.
+
+Awaited RPC methods and scoped client helpers are generated as `async`. `trigger_<m>` and
+`schedule_<m>` are `async` too: they wait until the target has durably accepted the invocation and
+return an `@rpc.Invocation[T]` handle (`id`, `status`, `await_result`, `cancel`, `drop`), and
+`get_<m>_invocation(id)` rebuilds a handle from its ID. The ID only locates the invocation; the
+target authorizes every operation for the recorded starter or a manager. Dropping a handle only
+detaches, a running invocation cannot be cancelled (`RpcError::CannotCancelRunning`), and trigger
+and schedule never attach a scope card and are not generated for stream-bearing methods. A remote
+RPC failure raises the typed `@agentHost.RpcError`.
 
 **Source annotations recognized:**
 - `#derive.agent` on a struct — marks it as a Golem agent (`#derive.agent("ephemeral")` for
@@ -565,13 +608,20 @@ SDK and library code should normally use `@api.durable` or `@api.durable_async`.
 own the live resource, run the body only for a live invocation, finish it after the body completes,
 and decode the recorded response during replay.
 
-**Custom durability is sequential-only.** Both combinators support properly nested calls. An async
-body may await host calls when no unrelated guest work runs during the wait. Do not overlap it with
-other tasks, including ordinary host calls: sibling effects can acquire the wrong scope and cause
-incorrect replay or invocation failure. Misuse is not reliably detected. Await each nested
-operation; do not detach tasks. Stop and join outstanding work before the body exits, including on
-failure or cancellation. Joining at the end does not make concurrent custom scopes supported.
-Ordinary built-in durability is not subject to this restriction when no custom operation is active.
+**Custom durability scopes follow the task that runs the body.** Both combinators support nested
+calls, and `durable_async` bodies may run concurrently with other tasks of the same invocation:
+while a body waits, sibling tasks, their ordinary host calls, and other custom operations with the
+same name and request are not attributed to it. A task spawned inside a body, including a stream or
+future producer, runs in that body's scope. Join every task spawned in a body before it returns,
+for example with a `@async_core.with_task_group` opened inside the body. A task spawned in a body
+that is still running when the body returns is cancelled, and the combinator raises
+`@api.DurabilityError::TaskOutlivedScope`; `@api.durable` runs a synchronous body, so any task it
+spawns gives this error. On success, `durable_async` waits for the stream and future producers its
+body started. When the body fails or is cancelled, the combinator cancels the tasks and producers
+of the scope and propagates the error at once. A producer that does not end at cancellation, such
+as a future producer that waits for a value the body never supplied, keeps the scope open until it
+ends; an agent invocation that returns while a scope is still open fails. Agent invocations
+themselves still run one at a time.
 
 ## Current State & What Works
 
@@ -664,7 +714,7 @@ package imports in `moon.pkg`. Golem prepares sources with `moon tree --package 
 - Files generated by `wit-bindgen` are marked `// Generated by wit-bindgen ... DO NOT EDIT!`.
 - Files generated by `golem_sdk_tools` are marked `// Generated by golem_sdk_tools — DO NOT EDIT!`.
 - SDK stub files (`gen/interface/*/stub.mbt`) ARE maintained by hand despite living in `gen/`.
-- The SDK library targets WASM only — use `moon check --target wasm` frequently.
+- The SDK supports `wasm` and `wasm-gc`; check affected packages on both targets. Keep `wasm` as the default.
 - Prefer `inspect()` snapshot tests (`moon test --update`); use `assert_eq` for structural checks.
 - Run `moon fmt` for changed MoonBit source and `moon info` when public interfaces change; review generated `.mbti` diffs.
 - Run targeted `./scripts/run-sdk-tests.sh <package-or-file>` commands first. Use the script without
@@ -672,11 +722,9 @@ package imports in `moon.pkg`. Golem prepares sources with `moon tree --package 
 
 ## Important Technical Notes
 
-- The SDK library targets **WASM only** (`preferred_target = "wasm"` in `moon.mod`).
+- The SDK targets `wasm` by default (`preferred_target = "wasm"` in `moon.mod`); `wasm-gc` is opt-in.
 - String encoding is **UTF-16** (passed to `wasm-tools component embed --encoding utf16`).
-- Memory management uses `mbt_ffi_malloc`/`mbt_ffi_free` for WASM linear memory; MoonBit's GC manages
-  MoonBit objects. `mbt_ffi_cabi_realloc` in `gen/ffi.mbt` is the Component Model canonical ABI
-  allocator.
+- `wasm` uses the linear MoonBit runtime for canonical ABI buffers. `wasm-gc` uses `gen/cabi` for linear buffers and copies values to and from GC objects. Use `@gen.mbt_ffi_cabi_realloc` in handwritten ABI fixtures, not object addresses or private linear-runtime allocation functions.
 - The `agents` package holds module-level mutable state (a singleton `AgentState`).
 - WASM exports are linked via `moon.pkg` `link` config — auto-generated by the `reexports` tool.
 - Generated files (`golem_reexports.mbt`, `golem_agents.mbt`, `golem_derive.mbt`, `golem_clients.mbt`)

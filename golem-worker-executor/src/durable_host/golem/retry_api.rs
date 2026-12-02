@@ -20,17 +20,19 @@ use crate::preview2::golem_api_1_x::retry::{
 };
 use crate::services::HasWorker;
 use crate::workerctx::WorkerCtx;
+use golem_common::model::oplog::OplogIndex;
 use golem_common::model::oplog::host_functions::{
     GolemApiRetryGetRetryPolicies, GolemApiRetryGetRetryPolicyByName,
     GolemApiRetryResolveRetryPolicy,
 };
 use golem_common::model::oplog::payload::types::SerializableToolPositionalRequest;
 use golem_common::model::oplog::{
-    DurableFunctionType, HostRequestGolemRetryPolicyByName, HostRequestGolemRetryResolvePolicy,
-    HostRequestNoInput, HostResponseGolemRetryNamedPolicy, HostResponseGolemRetryPolicies,
-    HostResponseGolemRetryResolvedPolicy, OplogEntry,
+    DurableFunctionType, DurableInvocationId, HostRequestGolemRetryPolicyByName,
+    HostRequestGolemRetryResolvePolicy, HostRequestNoInput, HostResponseGolemRetryNamedPolicy,
+    HostResponseGolemRetryPolicies, HostResponseGolemRetryResolvedPolicy, OplogEntry,
 };
 use golem_common::model::retry_policy::{NamedRetryPolicy, PredicateValue, RetryContext};
+use golem_service_base::error::worker_executor::WorkerExecutorError;
 
 impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
     async fn next_retry_delay(
@@ -203,24 +205,28 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
 
         if self.state.durability_is_suppressed() {
             // Apply the in-memory change without creating durable history.
-        } else if let Some((_, entry)) = self
-            .get_oplog_entry_or_continue_live(SerializableToolPositionalRequest::SetRetryPolicy)
-            .await?
-        {
-            if !matches!(entry, OplogEntry::SetRetryPolicy { .. }) {
-                return Err(golem_service_base::error::worker_executor::WorkerExecutorError::unexpected_oplog_entry(
-                    "SetRetryPolicy",
-                    format!("{entry:?}"),
-                ).into());
-            }
         } else {
-            self.public_state
-                .worker()
-                .add_and_commit_oplog(OplogEntry::set_retry_policy(
-                    self.entity_parent_start_index(),
-                    Box::new(named_policy.clone()),
-                ))
-                .await?;
+            let invocation_id = self.direct_call_invocation_id()?;
+            if let Some((index, entry)) = self
+                .get_oplog_entry_or_continue_live(SerializableToolPositionalRequest::SetRetryPolicy)
+                .await?
+            {
+                check_recorded_change(
+                    index,
+                    &entry,
+                    SerializableToolPositionalRequest::SetRetryPolicy,
+                    invocation_id,
+                )?;
+            } else {
+                self.public_state
+                    .worker()
+                    .add_and_commit_oplog(OplogEntry::set_retry_policy(
+                        self.entity_parent_start_index(),
+                        invocation_id,
+                        Box::new(named_policy.clone()),
+                    ))
+                    .await?;
+            }
         }
 
         self.state.apply_set_retry_policy(named_policy);
@@ -232,27 +238,135 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
 
         if self.state.durability_is_suppressed() {
             // Apply the in-memory change without creating durable history.
-        } else if let Some((_, entry)) = self
-            .get_oplog_entry_or_continue_live(SerializableToolPositionalRequest::RemoveRetryPolicy)
-            .await?
-        {
-            if !matches!(entry, OplogEntry::RemoveRetryPolicy { .. }) {
-                return Err(golem_service_base::error::worker_executor::WorkerExecutorError::unexpected_oplog_entry(
-                    "RemoveRetryPolicy",
-                    format!("{entry:?}"),
-                ).into());
-            }
         } else {
-            self.public_state
-                .worker()
-                .add_and_commit_oplog(OplogEntry::remove_retry_policy(
-                    self.entity_parent_start_index(),
-                    name.clone(),
-                ))
-                .await?;
+            let invocation_id = self.direct_call_invocation_id()?;
+            if let Some((index, entry)) = self
+                .get_oplog_entry_or_continue_live(
+                    SerializableToolPositionalRequest::RemoveRetryPolicy,
+                )
+                .await?
+            {
+                check_recorded_change(
+                    index,
+                    &entry,
+                    SerializableToolPositionalRequest::RemoveRetryPolicy,
+                    invocation_id,
+                )?;
+            } else {
+                self.public_state
+                    .worker()
+                    .add_and_commit_oplog(OplogEntry::remove_retry_policy(
+                        self.entity_parent_start_index(),
+                        invocation_id,
+                        name.clone(),
+                    ))
+                    .await?;
+            }
         }
 
         self.state.apply_remove_retry_policy(&name);
         Ok(())
+    }
+}
+
+/// Checks that the recorded `entry` at `index` is the retry-policy change that the replay makes,
+/// made by the guest import whose durable invocation id is `invocation_id`.
+fn check_recorded_change(
+    index: OplogIndex,
+    entry: &OplogEntry,
+    replayed: SerializableToolPositionalRequest,
+    invocation_id: Option<DurableInvocationId>,
+) -> Result<(), WorkerExecutorError> {
+    match (&replayed, entry) {
+        (
+            SerializableToolPositionalRequest::SetRetryPolicy,
+            OplogEntry::SetRetryPolicy {
+                invocation_id: recorded,
+                ..
+            },
+        )
+        | (
+            SerializableToolPositionalRequest::RemoveRetryPolicy,
+            OplogEntry::RemoveRetryPolicy {
+                invocation_id: recorded,
+                ..
+            },
+        ) if *recorded == invocation_id => Ok(()),
+        _ => Err(WorkerExecutorError::unexpected_oplog_entry(
+            index,
+            format!("{entry:?}"),
+            match invocation_id {
+                Some(id) => format!("{replayed:?} by the guest call {id}"),
+                None => format!("{replayed:?}"),
+            },
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use golem_common::model::oplog::ReplayStep;
+    use test_r::test;
+
+    #[test]
+    fn a_replayed_change_that_differs_from_the_recorded_one_is_the_actual_step() {
+        let id = |ordinal| Some(DurableInvocationId::new(OplogIndex::from_u64(2), ordinal));
+        let recorded = OplogEntry::remove_retry_policy(None, id(1), "http-transient".to_string());
+
+        let error = check_recorded_change(
+            OplogIndex::from_u64(7),
+            &recorded,
+            SerializableToolPositionalRequest::SetRetryPolicy,
+            id(1),
+        )
+        .unwrap_err();
+
+        let WorkerExecutorError::UnexpectedOplogEntry { divergence } = error else {
+            panic!("expected a replay divergence, got {error}");
+        };
+        assert_eq!(divergence.oplog_index, OplogIndex::from_u64(7));
+        let (ReplayStep::Other(expected), ReplayStep::Other(actual)) =
+            (&divergence.expected, &divergence.actual)
+        else {
+            panic!("expected described steps, got {divergence}");
+        };
+        assert!(
+            expected.description.starts_with("RemoveRetryPolicy"),
+            "the recorded entry is the expected step: {}",
+            expected.description
+        );
+        assert_eq!(actual.description, "SetRetryPolicy by the guest call 2#1");
+        assert!(
+            check_recorded_change(
+                OplogIndex::from_u64(7),
+                &recorded,
+                SerializableToolPositionalRequest::RemoveRetryPolicy,
+                id(1),
+            )
+            .is_ok()
+        );
+    }
+
+    /// A change of the same kind that another guest call recorded, such as a change of an
+    /// overlapping invocation, is a divergence too.
+    #[test]
+    fn a_replayed_change_of_another_guest_call_is_a_divergence() {
+        let id = |ordinal| Some(DurableInvocationId::new(OplogIndex::from_u64(2), ordinal));
+        let recorded = OplogEntry::remove_retry_policy(None, id(1), "http-transient".to_string());
+        for replayed in [id(0), None] {
+            assert!(
+                matches!(
+                    check_recorded_change(
+                        OplogIndex::from_u64(7),
+                        &recorded,
+                        SerializableToolPositionalRequest::RemoveRetryPolicy,
+                        replayed,
+                    ),
+                    Err(WorkerExecutorError::UnexpectedOplogEntry { .. })
+                ),
+                "replayed by {replayed:?}"
+            );
+        }
     }
 }

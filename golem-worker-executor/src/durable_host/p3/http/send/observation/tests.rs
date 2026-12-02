@@ -19,6 +19,7 @@ use crate::services::oplog::Oplog;
 use golem_common::model::Timestamp;
 use golem_common::model::invocation_context::TraceId;
 use golem_common::model::oplog::{HostPayloadPair, HostRequestNoInput, OplogEntry, OplogPayload};
+use std::collections::BTreeMap;
 use test_r::test;
 
 fn opening() -> OplogEntry {
@@ -37,7 +38,7 @@ fn opening() -> OplogEntry {
             parent_span_id: None,
             links: Vec::new(),
             started_at: "2025-03-12T13:14:00Z".parse().unwrap(),
-            attributes: AttributeMap(HashMap::new()),
+            attributes: AttributeMap(BTreeMap::new()),
             kind: SpanKind::Client,
         })),
         denial: None,
@@ -167,9 +168,7 @@ async fn assert_send_abandonment_after_live_tail(recorded_end: bool, completed_e
     use crate::durable_host::concurrent::{
         Resolution, ResolutionOutcome, cleanup_recorder_for_store,
     };
-    use crate::durable_host::replay_state::{
-        ReplayStartClaimOutcome, ReplayState, ReplayToLiveRole, StartClaim,
-    };
+    use crate::durable_host::replay_state::{ReplayStartClaimOutcome, ReplayState, StartClaim};
     use golem_common::model::entity::InvocationExecutionMode;
     use golem_common::model::{AgentId, OwnedAgentId};
 
@@ -205,6 +204,7 @@ async fn assert_send_abandonment_after_live_tail(recorded_end: bool, completed_e
                 timestamp: Timestamp::now_utc(),
                 entity_parent_start_index: None,
                 name: "http-tail-sentinel".to_string(),
+                invocation_id: None,
             })
             .await
             .unwrap();
@@ -212,10 +212,7 @@ async fn assert_send_abandonment_after_live_tail(recorded_end: bool, completed_e
     let replay = ReplayState::new_for_owner(
         OwnedAgentId {
             environment_id: golem_common::model::environment::EnvironmentId::new(),
-            agent_id: AgentId {
-                component_id: golem_common::model::component::ComponentId::new(),
-                agent_id: "http-repair".to_string(),
-            },
+            agent_id: AgentId::from_parts(7, 1),
         },
         oplog.clone(),
         golem_common::model::regions::DeletedRegions::default(),
@@ -223,14 +220,16 @@ async fn assert_send_abandonment_after_live_tail(recorded_end: bool, completed_e
         crate::durable_host::tool::operation::OwnerToolOperations::new(),
         oplog.current_oplog_index().await,
         None,
+        crate::durable_host::replay_state::ReplayOverlap::SERIAL,
     )
     .await
     .unwrap();
     let (recorder, mut events) = cleanup_recorder_for_store(
         oplog.clone(),
         replay.clone(),
-        completed_entity.then_some(InvocationExecutionMode::ReplayingCompleted),
-        Arc::new(AtomicBool::new(false)),
+        crate::durable_host::StoreReplayState::new(
+            completed_entity.then_some(InvocationExecutionMode::ReplayingCompleted),
+        ),
         true,
     );
     let lifecycle = Arc::new(P3SendSpanLifecycle::new(recorder));
@@ -276,10 +275,12 @@ async fn assert_send_abandonment_after_live_tail(recorded_end: bool, completed_e
             if name == "http-tail-sentinel")
         );
     }
+    let now = std::time::Instant::now();
     let memory = crate::services::linear_memory::LinearMemoryTracker::new(
         2,
         2,
         golem_common::model::agent::AgentMode::Durable,
+        true,
         true,
         Arc::new(crate::services::resource_limits::AtomicResourceEntry::new(
             0, 10, 0, 0, 0,
@@ -287,12 +288,10 @@ async fn assert_send_abandonment_after_live_tail(recorded_end: bool, completed_e
         Arc::new(Mutex::new(
             crate::services::active_agents::MemoryGrant::inert(2),
         )),
-        std::time::Instant::now(),
+        now,
     );
-    replay
-        .switch_to_live(&memory, ReplayToLiveRole::PrimaryAgent)
-        .await
-        .unwrap();
+    memory.grow(2, now);
+    replay.publish_primary_live(&memory).await.unwrap();
     assert!(replay.is_live_published());
     let mut delivery = if let Some(delivery) = delivery.take() {
         delivery

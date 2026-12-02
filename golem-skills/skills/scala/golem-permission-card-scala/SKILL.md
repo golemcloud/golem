@@ -31,7 +31,7 @@ import golem.host.PermissionsApi._
 - `Lifespan(duration: FiniteDuration)` or `Lifespan.iso8601("P30D")`: the duration must be
   positive. The host accepts only the `PnDTnHnMnS` form: days and time units, such as `"P2DT3H"`
   or `"PT90.5S"`.
-- `Holder.Agent(agentId)`, `Holder.agent(componentId, agentIdString)`, `Holder.Account(uuid)`,
+- `Holder.Agent(agentId)` (a `golem.AgentId`, such as the one a client's `agentId()` returns), `Holder.Account(uuid)`,
   `Holder.App(uuid)`: the target of `install`. The host accepts only agent targets now and returns
   `PermissionError.NotPermitted` for account and app targets.
 - `CardId`: opaque. It supports only equality and hashing, to compare `card.id` with
@@ -60,7 +60,7 @@ card.inspect()                                  // Either[PermissionError, CardV
 // PermissionCard and PolymorphicPermissionCard
 card.derive(Bounds(...), Some(Lifespan(10.minutes)))  // Either[PermissionError, PersistentCard]
 card.revoke()                                   // moves the card; Either[PermissionError, Long]: revoked card count
-card.install(Holder.agent(componentId, "Target(\"b\")"))  // moves the card
+card.install(Holder.Agent(targetAgentId))     // moves the card; targetAgentId: golem.AgentId
 
 card.release()                                  // any Card: drop a handle that you do not keep
 ```
@@ -115,10 +115,9 @@ an awaited call of a generated client; only a `ScopeCard` can be attached. Attac
 card; it stays usable after the call.
 
 ```scala
-val target = TargetClient.get("b")
+val target = TargetClient.upsert("b")
 
 target.work.withScopeCard(scope)(input)           // one call
-target.work.withScopeCard(scope).cancelable(input)
 
 val scoped = target.withDefaultScopeCard(scope)   // every awaited call of this client
 scoped.work(input)
@@ -139,8 +138,8 @@ is sent: argument cards, quota tokens and secrets stay with the caller (a card r
 dropped), and stream arguments are closed. The reflection clients report this case as
 `Left(GolemReflectError.Validation(...))`.
 
-Only the awaited calls (`apply` and `cancelable`) carry a scope card. `trigger`, `scheduleAt` and
-`scheduleCancelableAt` never carry one. The reflection clients take an optional `scopeCard` on
+Only the awaited call (`apply`) carries a scope card. `trigger` and `scheduleAt`, which return an
+`Invocation` handle, never carry one. The reflection clients take an optional `scopeCard` on
 their awaited `invoke`, `invokeJson` and `invokeValue`. Bridge clients that `golem` generates for
 Scala guests offer the same `withScopeCard` and `withDefaultScopeCard` members. They map a
 `permission-card { polymorphic: true }` parameter or result to `PolymorphicPermissionCard` and a

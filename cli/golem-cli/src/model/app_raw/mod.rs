@@ -30,6 +30,7 @@ use golem_common::model::security_scheme::SecuritySchemeName;
 use golem_common::model::tool::{ToolFilesystemAccess, ToolName};
 use golem_common::model::tool_middleware::{ToolMiddlewareMergeMode, ToolMiddlewareName};
 use golem_common::schema::ComponentConfigSchema;
+pub use golem_package::{ManifestInitialCard, ManifestInitialCardBound, PluginInstallation};
 use indexmap::IndexMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -65,6 +66,7 @@ static JSON_SCHEMA_VALIDATOR: LazyLock<jsonschema::Validator> = LazyLock::new(||
 pub struct ApplicationWithSource {
     pub source: PathBuf,
     pub application: Application,
+    pub(crate) development_root: Option<(PathBuf, Option<String>)>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -90,6 +92,7 @@ impl ApplicationWithSource {
         Ok(Self {
             source,
             application: Application::from_yaml_str(string)?,
+            development_root: None,
         })
     }
 
@@ -105,6 +108,14 @@ pub struct Application {
     pub manifest_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<golem_package::PackageIdentity>,
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "crate::package::deserialize_pins"
+    )]
+    pub packages: BTreeMap<String, crate::package::PackageEntry>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub includes: Vec<String>,
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
@@ -158,6 +169,14 @@ impl ToolDeclarations {
         self.0.into_iter()
     }
 
+    pub(crate) fn extract_package_tools(
+        &mut self,
+    ) -> impl Iterator<Item = (String, serde_json::Value)> + '_ {
+        self.0.extract_if(.., |name, value| {
+            name != "middleware" && value.get("package").is_some()
+        })
+    }
+
     pub fn into_tools_and_middleware(
         mut self,
     ) -> (
@@ -178,6 +197,7 @@ impl<'de> Deserialize<'de> for ToolDeclarations {
         if let Some(serde_json::Value::Object(value)) = declarations.get("middleware")
             && [
                 "component",
+                "package",
                 "release",
                 "templates",
                 "config",
@@ -1161,6 +1181,8 @@ impl ComponentPreset {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Agent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<String>,
     #[serde(default, skip_serializing_if = "LenientTokenList::is_empty")]
     pub templates: LenientTokenList,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1790,24 +1812,6 @@ pub struct InitialComponentFile {
     pub permissions: Option<AgentFilePermissions>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ManifestInitialCard {
-    #[serde(default)]
-    pub lower_bound: ManifestInitialCardBound,
-    #[serde(default)]
-    pub upper_bound: ManifestInitialCardBound,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ManifestInitialCardBound {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub positive: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub negative: Vec<String>,
-}
-
 // Common component-level fields merged from templates/components/presets.
 // This helper intentionally stays outside serde parsing: using flatten here would weaken
 // strict unknown-field checks on manifest-facing structs that use deny_unknown_fields.
@@ -1946,21 +1950,12 @@ pub struct InjectToPrebuiltQuickJs {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PreinitializeJs {
-    /// The path to the input WASM component to pre-initialize
+    /// The path to the prebuilt QuickJS WASM template
     pub preinitialize_js: String,
+    /// The path to the JS module passed to the template's initializer
+    pub module: String,
     /// The path to the pre-initialized output WASM component
     pub into: String,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct PluginInstallation {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub account: Option<String>,
-    pub name: String,
-    pub version: String,
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    pub parameters: HashMap<String, String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

@@ -96,6 +96,8 @@ private[macros] final class CompiledWireMetadata[C <: ToolMacroCore](val core: C
         return Unstructured.textType(allowList(ty, "UnstructuredText language type"))
       if (ty.typeSymbol.fullName == "golem.schema.UnstructuredBinary")
         return Unstructured.binaryType(allowList(ty, "UnstructuredBinary MIME type"))
+      if (ty.typeSymbol.fullName == "golem.schema.Multimodal") return StandardShapes.multimodalType
+      if (ty.typeSymbol.fullName == "golem.schema.TaskUpdate") return StandardShapes.taskUpdateType
       if (ty.typeSymbol.fullName == "golem.schema.Quantity")
         return QuantityUnitMacro.spec(using q)(ty.typeArgs.head) match {
           case Right(spec) => SchemaType(SchemaTypeBody.QuantityType(spec))
@@ -122,6 +124,7 @@ private[macros] final class CompiledWireMetadata[C <: ToolMacroCore](val core: C
         case '[java.time.Instant]                  => SchemaType(SchemaTypeBody.DatetimeType)
         case '[java.time.Duration]                 => SchemaType(SchemaTypeBody.DurationType)
         case '[java.util.UUID]                     => t.uuid
+        case '[zio.blocks.schema.json.Json]        => t.json
         case '[Array[Byte]]                        => t.list(t.u8)
         case '[Option[a]]                          => exact[Option[Any]](ty, "Option[A]"); t.option(body(TypeRepr.of[a]))
         case '[Either[e, a]]                       =>
@@ -244,7 +247,8 @@ private[macros] final class CompiledWireMetadata[C <: ToolMacroCore](val core: C
                   )
               }
             )
-          )
+          ),
+          core.commandHttp(m.sym)
         )
       }
       val root = ir.rootMethod
@@ -261,11 +265,12 @@ private[macros] final class CompiledWireMetadata[C <: ToolMacroCore](val core: C
               Option.when(m.doc.summary.nonEmpty || m.doc.description.nonEmpty || m.doc.examples.nonEmpty)(m.doc),
               Option.when(m.aliases.nonEmpty)(m.aliases),
               GlobalsBuild(c.parentOptions.map(option), c.parentFlags),
-              descriptor(c.childTrait, next)
+              descriptor(c.childTrait, next),
+              core.commandHttp(m.sym)
             )
         }
       }
-      ToolDescriptorBuilder.build(ir.identity, ir.version, ir.requiresFilesystem, root, children)
+      ToolDescriptorBuilder.build(ir.identity, ir.version, ir.requiresFilesystem, root, children, ir.httpMount)
     }
     descriptor(traitRepr, Set.empty)(new ToolBuildCtx) match {
       case Right(tool) =>

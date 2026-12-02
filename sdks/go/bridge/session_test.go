@@ -44,6 +44,16 @@ type fakeServer struct {
 	conns int
 	// refusals are the HTTP statuses the next upgrade requests get.
 	refusals []int
+	// lookup answers the requests of the environment lookup; nil refuses
+	// them like any other unexpected request.
+	lookup http.HandlerFunc
+}
+
+// answerLookups makes the server answer the environment lookup with h.
+func (f *fakeServer) answerLookups(h http.HandlerFunc) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.lookup = h
 }
 
 func (f *fakeServer) connections() int {
@@ -55,7 +65,14 @@ func (f *fakeServer) connections() int {
 func newFakeServer(t *testing.T, scripts ...func(*fakeConn)) *fakeServer {
 	f := &fakeServer{t: t, scripts: scripts}
 	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != sessionEndpoint || r.Header.Get("Authorization") != "Bearer token" {
+		f.mu.Lock()
+		lookup := f.lookup
+		f.mu.Unlock()
+		if lookup != nil && (r.URL.Path == tokenPath || r.URL.Path == visibleEnvPath) {
+			lookup(w, r)
+			return
+		}
+		if r.URL.Path != "/v1/runtime/envs/"+testEnvironmentID+sessionEndpoint || r.Header.Get("Authorization") != "Bearer token" {
 			http.Error(w, "unexpected request", http.StatusBadRequest)
 			return
 		}
@@ -99,23 +116,37 @@ func (f *fakeServer) agentWithin(t *testing.T, window time.Duration) *Agent {
 	return agentAt(t, f.srv.URL, window)
 }
 
-func agentAt(t *testing.T, url string, window time.Duration) *Agent {
-	a, err := NewAgent("Target", schema.RecordValue{Fields: []schema.SchemaValue{schema.StringValue{Value: "t1"}}},
-		WithConfiguration(Configuration{Server: Custom(url, "token"), AppName: "app", EnvName: "env", ReconnectWindow: window}))
+// sessionAgent is an upsert agent whose environment ID is already known, so a
+// session opens without a lookup.
+func sessionAgent(t *testing.T, c Configuration) *Agent {
+	a, err := Upsert("Target", schema.RecordValue{Fields: []schema.SchemaValue{schema.StringValue{Value: "t1"}}}, WithConfiguration(c))
 	if err != nil {
 		t.Fatal(err)
 	}
+	environmentIDs.Store(environmentKeyOf(c), testEnvironmentID)
 	return a
+}
+
+// unresolvedAgentAt is an upsert agent whose environment ID is not cached, so
+// its session looks the environment up first.
+func unresolvedAgentAt(t *testing.T, url string, window time.Duration) *Agent {
+	c := Configuration{Server: Custom(url, "token"), AppName: "app", EnvName: "env", ReconnectWindow: window}
+	a, err := Upsert("Target", schema.RecordValue{Fields: []schema.SchemaValue{schema.StringValue{Value: "t1"}}}, WithConfiguration(c))
+	if err != nil {
+		t.Fatal(err)
+	}
+	environmentIDs.Delete(environmentKeyOf(c))
+	t.Cleanup(func() { environmentIDs.Delete(environmentKeyOf(c)) })
+	return a
+}
+
+func agentAt(t *testing.T, url string, window time.Duration) *Agent {
+	return sessionAgent(t, Configuration{Server: Custom(url, "token"), AppName: "app", EnvName: "env", ReconnectWindow: window})
 }
 
 // agentWith is an agent of the server that sends its requests with client.
 func (f *fakeServer) agentWith(t *testing.T, client *http.Client) *Agent {
-	a, err := NewAgent("Target", schema.RecordValue{Fields: []schema.SchemaValue{schema.StringValue{Value: "t1"}}},
-		WithConfiguration(Configuration{Server: Custom(f.srv.URL, "token"), AppName: "app", EnvName: "env", HTTPClient: client}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	return a
+	return sessionAgent(t, Configuration{Server: Custom(f.srv.URL, "token"), AppName: "app", EnvName: "env", HTTPClient: client})
 }
 
 type fakeConn struct {
@@ -227,7 +258,9 @@ func acceptAs(c *fakeConn, op received, key any, session string, mappings ...map
 	}
 	c.send("invocationAccepted", map[string]any{
 		"attemptId": op.m["attemptId"], "idempotencyKey": key,
-		"mappings": mappings, "sessionToken": session,
+		"invocationId": testAgentID + "." + key.(string),
+		"agentId":      testAgentID,
+		"mappings":     mappings, "sessionToken": session,
 	})
 }
 
@@ -272,7 +305,10 @@ func consumeInput(c *fakeConn, channel uint32) []any {
 				items = append(items, float64(b))
 			}
 			ack(c, channel, uint64(len(items)), false)
-		case "inputStreamEnd":
+		case "stream-end":
+			if r.m["direction"] != "input" || r.m["outcome"].(map[string]any)["kind"] != "finished" {
+				c.t.Fatalf("unexpected input terminal: %v", r.m)
+			}
 			ack(c, channel, uint64(len(items)), true)
 			return items
 		default:
@@ -303,11 +339,11 @@ func outputItem(c *fakeConn, channel uint32, sequence uint64, cursor string, val
 }
 
 func outputEnd(c *fakeConn, channel uint32, sequence uint64, cursor string, outcome map[string]any) {
-	m := map[string]any{"channel": channel, "outcome": outcome, "sequence": itoa(sequence)}
+	m := map[string]any{"channel": channel, "direction": "output", "outcome": outcome, "sequence": itoa(sequence)}
 	if cursor != "" {
 		m["cursorToken"] = cursor
 	}
-	c.send("outputStreamEnd", m)
+	c.send("stream-end", m)
 }
 
 func finished(c *fakeConn) {
@@ -324,21 +360,50 @@ func ctxT(t *testing.T) context.Context {
 	return ctx
 }
 
+func TestAcceptedIdentityCanDifferFromTheRequestSeed(t *testing.T) {
+	final := "00000000-0000-0000-0000-000000000009"
+	server := newFakeServer(t, func(c *fakeConn) {
+		start := c.expect("invocationStart")
+		if start.m["idempotencyKey"] == final {
+			t.Fatal("the test must distinguish the request seed from the final UUID")
+		}
+		acceptAs(c, start, final, "session")
+		c.send("invocationResult", map[string]any{"mappings": []any{}, "result": map[string]any{"kind": "none"}})
+		finished(c)
+		c.waitClose()
+	})
+	if err := InvokeStreaming(ctxT(t), server.agent(t), "consume", schema.RecordValue{}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestStreamsFlowBothWays(t *testing.T) {
 	var got []any
 	server := newFakeServer(t, func(c *fakeConn) {
 		start := c.expect("invocationStart")
 		selector := start.m["selector"].(map[string]any)
-		if selector["method"] != "transform" || selector["agentType"] != "Target" || selector["application"] != "app" {
+		if selector["method"] != "transform" || selector["agentType"] != "Target" || selector["application"] != "app" || selector["environment"] != "env" || len(selector) != 5 {
 			t.Errorf("selector %v", selector)
 		}
+		wantTarget := map[string]any{"kind": "key", "constructorParameters": map[string]any{
+			"kind": "record", "value": map[string]any{"fields": []any{map[string]any{"kind": "string", "value": "t1"}}},
+		}}
+		if !reflect.DeepEqual(selector["target"], wantTarget) {
+			t.Errorf("target = %#v, want %#v", selector["target"], wantTarget)
+		}
 		refs := provisionalRefs(t, start)
-		accept(c, start, "sess", inputMapping(1, refs[0], "in", 0, false))
+		accept(c, start, "queued")
+		c.send("invocationReady", map[string]any{
+			"attemptId": start.m["attemptId"], "idempotencyKey": start.m["idempotencyKey"],
+			"invocationId": testAgentID + "." + start.m["idempotencyKey"].(string),
+			"agentId":      testAgentID, "sessionToken": "sess",
+			"mappings": []map[string]any{inputMapping(1, refs[0], "in", 0, false)},
+		})
 		got = consumeInput(c, 1)
 		streamResult(c, 2, "out", u32StreamGraph)
 		outputItem(c, 2, 0, "c0", 10)
 		outputItem(c, 2, 1, "c1", 20)
-		outputEnd(c, 2, 2, "c2", map[string]any{"kind": "ok"})
+		outputEnd(c, 2, 2, "c2", map[string]any{"kind": "finished"})
 		finished(c)
 		c.waitClose()
 	})
@@ -384,7 +449,7 @@ func TestAResumedSessionContinuesAfterTheLastDeliveredItem(t *testing.T) {
 			}
 			acceptAs(c, resume, key, "sess2", inputMapping(5, "", "in", 1, true), outputMapping(6, "out"))
 			outputItem(c, 6, 1, "c1", 20)
-			outputEnd(c, 6, 2, "c2", map[string]any{"kind": "ok"})
+			outputEnd(c, 6, 2, "c2", map[string]any{"kind": "finished"})
 			finished(c)
 			c.waitClose()
 		},
@@ -434,7 +499,7 @@ func TestPackedBytesResumeMidBatch(t *testing.T) {
 			}
 			acceptAs(c, resume, key, "sess", inputMapping(5, "", "in", 3, true), outputMapping(6, "out"))
 			c.sendBinary("output-u8", 6, 0, "c4", []byte{1, 2, 3, 4})
-			outputEnd(c, 6, 4, "c5", map[string]any{"kind": "ok"})
+			outputEnd(c, 6, 4, "c5", map[string]any{"kind": "finished"})
 			finished(c)
 			c.waitClose()
 		},
@@ -482,6 +547,61 @@ func TestARejectedCallReportsItsCode(t *testing.T) {
 	}
 }
 
+// A rejection or a failed invocation caused by the agent carries what the
+// agent wrote to stderr, and the caller sees it on the error.
+func TestAnAgentFailureReportsItsStderr(t *testing.T) {
+	failures := map[string]func(c *fakeConn, failure map[string]any){
+		"rejected": func(c *fakeConn, failure map[string]any) {
+			start := c.expect("invocationStart")
+			failure["attemptId"], failure["retryable"] = start.m["attemptId"], false
+			c.send("invocationRejected", failure)
+		},
+		"finished": func(c *fakeConn, failure map[string]any) {
+			start := c.expect("invocationStart")
+			accept(c, start, "sess")
+			failure["kind"] = "failure"
+			c.send("invocationFinished", map[string]any{"outcome": failure})
+		},
+	}
+	for name, send := range failures {
+		for _, code := range []string{"invocation-failed", "previous-invocation-failed"} {
+			t.Run(name+"/"+code, func(t *testing.T) {
+				server := newFakeServer(t, func(c *fakeConn) {
+					send(c, map[string]any{"code": code, "message": "boom", "stderr": "trace\n"})
+					c.waitClose()
+				})
+				_, err := CallStreaming(ctxT(t), server.agent(t), "produce", schema.RecordValue{}, DecodeStream(DecodeU32))
+				var failed *SessionError
+				if !errors.As(err, &failed) || failed.Code != code || failed.Message != "boom" || failed.Stderr != "trace\n" {
+					t.Fatalf("got %#v", err)
+				}
+			})
+		}
+		t.Run(name+"/without-stderr", func(t *testing.T) {
+			server := newFakeServer(t, func(c *fakeConn) {
+				send(c, map[string]any{"code": "invocation-failed", "message": "boom"})
+				c.waitClose()
+			})
+			_, err := CallStreaming(ctxT(t), server.agent(t), "produce", schema.RecordValue{}, DecodeStream(DecodeU32))
+			var failed *SessionError
+			if !errors.As(err, &failed) || failed.Stderr != "" {
+				t.Fatalf("got %#v", err)
+			}
+		})
+		t.Run(name+"/unknown-member", func(t *testing.T) {
+			server := newFakeServer(t, func(c *fakeConn) {
+				send(c, map[string]any{"code": "invocation-failed", "message": "boom", "stderr": "trace\n", "stdout": "x"})
+				c.waitClose()
+			})
+			_, err := CallStreaming(ctxT(t), server.agent(t), "produce", schema.RecordValue{}, DecodeStream(DecodeU32))
+			var protocol *protocolError
+			if !errors.As(err, &protocol) || !strings.Contains(protocol.Error(), `unknown member "stdout"`) {
+				t.Fatalf("got %#v", err)
+			}
+		})
+	}
+}
+
 // A routing miss before acceptance is retried as a new attempt: a new attempt
 // id and new provisional references, the same idempotency key.
 func TestARoutingMissStartsANewAttempt(t *testing.T) {
@@ -522,7 +642,7 @@ func TestAProducerFailureEndsTheStream(t *testing.T) {
 		accept(c, start, "sess")
 		streamResult(c, 2, "out", u32StreamGraph)
 		outputItem(c, 2, 0, "c0", 1)
-		outputEnd(c, 2, 1, "c1", map[string]any{"kind": "error", "code": "producer-error", "message": "boom"})
+		outputEnd(c, 2, 1, "c1", map[string]any{"kind": "failed", "error": map[string]any{"kind": "trapped", "message": "boom"}})
 		finished(c)
 		c.waitClose()
 	})
@@ -546,8 +666,8 @@ func TestClosingAStreamCancelsIt(t *testing.T) {
 		accept(c, start, "sess")
 		streamResult(c, 2, "out", u32StreamGraph)
 		outputItem(c, 2, 0, "c0", 1)
-		cancelled <- c.expect("streamCancel").m
-		outputEnd(c, 2, 1, "", map[string]any{"kind": "cancelled", "reason": "consumer-drop"})
+		cancelled <- c.expect("stream-end").m
+		outputEnd(c, 2, 1, "", map[string]any{"kind": "consumer-cancelled", "details": "consumer-drop"})
 		finished(c)
 		c.waitClose()
 	})
@@ -563,7 +683,7 @@ func TestClosingAStreamCancelsIt(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := <-cancelled
-	if m["channel"] != float64(2) || m["reason"] != "consumer-drop" {
+	if m["channel"] != float64(2) || m["direction"] != "output" || m["sequence"] != "0" || !reflect.DeepEqual(m["outcome"], map[string]any{"kind": "consumer-cancelled", "details": "consumer-drop"}) {
 		t.Fatalf("cancelled with %v", m)
 	}
 }
@@ -577,7 +697,7 @@ func TestAFailingSourceIsUnavailable(t *testing.T) {
 		accept(c, start, "sess", inputMapping(1, refs[0], "in", 0, false))
 		c.expect("inputStreamItem")
 		ack(c, 1, 1, false)
-		cancelled <- c.expect("streamCancel").m
+		cancelled <- c.expect("stream-end").m
 		c.send("invocationFinished", map[string]any{"outcome": map[string]any{
 			"kind": "failure", "code": "invocation-failed", "message": "input unavailable",
 		}})
@@ -594,16 +714,16 @@ func TestAFailingSourceIsUnavailable(t *testing.T) {
 	if !errors.As(err, &failed) || failed.Code != "invocation-failed" {
 		t.Fatalf("got %v", err)
 	}
-	if m := <-cancelled; m["reason"] != "source-unavailable" {
-		t.Fatalf("cancelled with %v", m)
+	if m := <-cancelled; m["direction"] != "input" || m["sequence"] != "1" || !reflect.DeepEqual(m["outcome"], map[string]any{"kind": "failed", "error": map[string]any{"kind": "interrupted", "message": "disk gone"}}) {
+		t.Fatalf("failed with %v", m)
 	}
 }
 
-// A caller that gives up before the result cancels the streams it sent.
+// A caller that gives up detaches without authoring stream terminals.
 func TestGivingUpCancelsTheCall(t *testing.T) {
 	cancelled := make(chan map[string]any, 1)
 	// The client sends input items only once it holds the acceptance, so the
-	// first item tells the test that giving up now must cancel the stream.
+	// first item tells the test that the attachment is live.
 	streaming := make(chan struct{})
 	server := newFakeServer(t, func(c *fakeConn) {
 		start := c.expect("invocationStart")
@@ -611,17 +731,18 @@ func TestGivingUpCancelsTheCall(t *testing.T) {
 		accept(c, start, "sess", inputMapping(1, refs[0], "in", 0, false))
 		first := true
 		for {
-			r := c.read()
+			r := c.readUntilClose()
 			switch r.kind {
 			case "inputStreamItem":
 				if first {
 					first = false
 					close(streaming)
 				}
-			case "streamCancel":
+			case "stream-end":
 				cancelled <- r.m
 				return
 			case "":
+				cancelled <- nil
 				return
 			}
 		}
@@ -645,11 +766,11 @@ func TestGivingUpCancelsTheCall(t *testing.T) {
 	}
 	select {
 	case m := <-cancelled:
-		if m["reason"] != "cancelled" {
-			t.Fatalf("cancelled with %v", m)
+		if m != nil {
+			t.Fatalf("detach authored a terminal: %v", m)
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("the server never heard the cancellation")
+		t.Fatal("the socket did not detach")
 	}
 }
 
@@ -664,17 +785,18 @@ func TestARefusedSecondClaimLeavesTheRunningCallAlone(t *testing.T) {
 		accept(c, start, "sess", inputMapping(1, refs[0], "in", 0, false))
 		first := true
 		for {
-			r := c.read()
+			r := c.readUntilClose()
 			switch r.kind {
 			case "inputStreamItem":
 				if first {
 					first = false
 					close(streaming)
 				}
-			case "streamCancel":
+			case "stream-end":
 				cancelled <- r.m
 				return
 			case "":
+				cancelled <- nil
 				return
 			}
 		}
@@ -706,11 +828,11 @@ func TestARefusedSecondClaimLeavesTheRunningCallAlone(t *testing.T) {
 	}
 	select {
 	case m := <-cancelled:
-		if m["reason"] != "cancelled" {
-			t.Fatalf("cancelled with %v", m)
+		if m != nil {
+			t.Fatalf("detach authored a terminal: %v", m)
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("the server never heard the cancellation")
+		t.Fatal("the socket did not detach")
 	}
 	if n := server.connections(); n != 1 {
 		t.Fatalf("the refused call connected: %d connections", n)
@@ -823,9 +945,9 @@ func TestAnItemItsSchemaRefusesFailsTheCall(t *testing.T) {
 					t.Errorf("the server got %v", v)
 				}
 				ack(c, 1, 1, false)
-			case "streamCancel":
-				if r.m["reason"] != "source-unavailable" {
-					t.Errorf("cancelled with %v", r.m)
+			case "stream-end":
+				if r.m["direction"] != "input" || r.m["outcome"].(map[string]any)["error"].(map[string]any)["kind"] != "interrupted" {
+					t.Errorf("failed with %v", r.m)
 				}
 			}
 		}
@@ -843,7 +965,7 @@ func TestAnItemItsSchemaRefusesFailsTheCall(t *testing.T) {
 	}
 	select {
 	case kinds := <-seen:
-		if !reflect.DeepEqual(kinds, []string{"inputStreamItem", "streamCancel"}) {
+		if !reflect.DeepEqual(kinds, []string{"inputStreamItem", "stream-end"}) {
 			t.Fatalf("the server got %v", kinds)
 		}
 	case <-time.After(10 * time.Second):
@@ -950,7 +1072,7 @@ func TestAPartlyAcknowledgedBatchStaysInFlight(t *testing.T) {
 		}
 		ack(c, 1, 2, false)
 		ack(c, 1, 5, false)
-		if end := c.expect("inputStreamEnd"); end.m["sequence"] != "5" {
+		if end := c.expect("stream-end"); end.m["sequence"] != "5" {
 			t.Errorf("the end came at %v", end.m["sequence"])
 		}
 		ack(c, 1, 5, true)
@@ -990,10 +1112,10 @@ func TestANestedInputStreamFlowsOnItsOwnChannel(t *testing.T) {
 			case r.kind == "inputStreamItem" && r.m["channel"] == float64(3):
 				nested = append(nested, r.m["value"].(map[string]any)["value"])
 				ack(c, 3, uint64(len(nested)), false)
-			case r.kind == "inputStreamEnd" && r.m["channel"] == float64(1):
+			case r.kind == "stream-end" && r.m["channel"] == float64(1):
 				ack(c, 1, 1, true)
 				outerEnded = true
-			case r.kind == "inputStreamEnd" && r.m["channel"] == float64(3):
+			case r.kind == "stream-end" && r.m["channel"] == float64(3):
 				ack(c, 3, uint64(len(nested)), true)
 				nestedEnded = true
 			default:
@@ -1045,9 +1167,9 @@ func TestAReplayedUnreadItemBindsItsInnerStreamAgain(t *testing.T) {
 				"channel": 5, "cursorToken": "c0", "mappings": []any{}, "sequence": "0",
 				"value": map[string]any{"kind": "stream", "value": map[string]any{"streamToken": "inner"}},
 			})
-			outputEnd(c, 5, 1, "c1", map[string]any{"kind": "ok"})
+			outputEnd(c, 5, 1, "c1", map[string]any{"kind": "finished"})
 			outputItem(c, 6, 0, "i0", 7)
-			outputEnd(c, 6, 1, "i1", map[string]any{"kind": "ok"})
+			outputEnd(c, 6, 1, "i1", map[string]any{"kind": "finished"})
 			finished(c)
 			c.waitClose()
 		},
@@ -1080,9 +1202,9 @@ func TestClosingAStreamWakesItsWaitingReader(t *testing.T) {
 		start := c.expect("invocationStart")
 		accept(c, start, "sess")
 		streamResult(c, 2, "out", u32StreamGraph)
-		c.expect("streamCancel")
+		c.expect("stream-end")
 		<-checked
-		outputEnd(c, 2, 0, "", map[string]any{"kind": "cancelled", "reason": "consumer-drop"})
+		outputEnd(c, 2, 0, "", map[string]any{"kind": "consumer-cancelled", "details": "consumer-drop"})
 		finished(c)
 		c.waitClose()
 	})
@@ -1156,7 +1278,7 @@ func TestAReplayedItemThatWaitedForSpaceBindsItsInnerStreamAgain(t *testing.T) {
 			for i := range items {
 				sendItem(c, 5, i, []any{})
 			}
-			outputEnd(c, 5, items, "end", map[string]any{"kind": "ok"})
+			outputEnd(c, 5, items, "end", map[string]any{"kind": "finished"})
 			finished(c)
 			<-closed.Done()
 		},
@@ -1209,7 +1331,7 @@ func TestARefusedResumeIsRetriedAsATakeover(t *testing.T) {
 			takeover = c.expect("resumeAttach")
 			acceptAs(c, takeover, key, "sess2", outputMapping(6, "out"))
 			outputItem(c, 6, 1, "c1", 20)
-			outputEnd(c, 6, 2, "c2", map[string]any{"kind": "ok"})
+			outputEnd(c, 6, 2, "c2", map[string]any{"kind": "finished"})
 			finished(c)
 			c.waitClose()
 		},
@@ -1396,8 +1518,8 @@ func TestAnInnerItemMayArriveBeforeItsOuterItemIsReplayed(t *testing.T) {
 				"channel": 5, "cursorToken": "c0", "mappings": []any{}, "sequence": "0",
 				"value": map[string]any{"kind": "stream", "value": map[string]any{"streamToken": "inner"}},
 			})
-			outputEnd(c, 5, 1, "c1", map[string]any{"kind": "ok"})
-			outputEnd(c, 6, 1, "i1", map[string]any{"kind": "ok"})
+			outputEnd(c, 5, 1, "c1", map[string]any{"kind": "finished"})
+			outputEnd(c, 6, 1, "i1", map[string]any{"kind": "finished"})
 			finished(c)
 			c.waitClose()
 		},
@@ -1435,7 +1557,7 @@ func TestAReplayAfterCloseDoesNotFailTheSession(t *testing.T) {
 				"channel": 2, "cursorToken": "c0", "mappings": []any{outputMapping(3, "inner")}, "sequence": "0",
 				"value": map[string]any{"kind": "stream", "value": map[string]any{"streamToken": "inner"}},
 			})
-			c.expect("streamCancel")
+			c.expect("stream-end")
 			c.drop()
 		},
 		func(c *fakeConn) {
@@ -1481,11 +1603,11 @@ func TestClosingAStreamStopsTheStreamsItsUnreadItemsCarried(t *testing.T) {
 				"channel": 2, "cursorToken": "c0", "mappings": []any{outputMapping(3, "inner")}, "sequence": "0",
 				"value": map[string]any{"kind": "stream", "value": map[string]any{"streamToken": "inner"}},
 			})
-			c.expect("streamCancel")
+			c.expect("stream-end")
 			for i := 0; i < maxQueuedItems+2; i++ {
 				outputItem(c, 3, uint64(i), "i"+itoa(uint64(i)), uint32(i))
 			}
-			outputEnd(c, 2, 1, "", map[string]any{"kind": "cancelled", "reason": "consumer-drop"})
+			outputEnd(c, 2, 1, "", map[string]any{"kind": "consumer-cancelled", "details": "consumer-drop"})
 			close(gotEnd)
 			c.waitClose()
 		},
@@ -1531,12 +1653,12 @@ func TestAStreamHoldsItsItemsUntilAValueReturnsIt(t *testing.T) {
 			close(resumed)
 			outputItem(c, 6, 0, "i0", 7)
 			outputItem(c, 6, 1, "i1", 8)
-			outputEnd(c, 6, 2, "i2", map[string]any{"kind": "ok"})
+			outputEnd(c, 6, 2, "i2", map[string]any{"kind": "finished"})
 			c.send("outputStreamItem", map[string]any{
 				"channel": 5, "cursorToken": "c0", "mappings": []any{}, "sequence": "0",
 				"value": map[string]any{"kind": "stream", "value": map[string]any{"streamToken": "inner"}},
 			})
-			outputEnd(c, 5, 1, "c1", map[string]any{"kind": "ok"})
+			outputEnd(c, 5, 1, "c1", map[string]any{"kind": "finished"})
 			finished(c)
 			c.waitClose()
 		},
@@ -1590,7 +1712,7 @@ func TestHeldFramesOfAStreamAStoppedStreamTypesKeepItsSequence(t *testing.T) {
 			key = start.m["idempotencyKey"]
 			accept(c, start, "sess")
 			streamResult(c, 2, "out", nestedU32StreamGraph)
-			c.expect("streamCancel")
+			c.expect("stream-end")
 			c.drop()
 		},
 		func(c *fakeConn) {
@@ -1693,7 +1815,7 @@ func TestAStreamNeverReturnedDoesNotKeepTheInvocationOpen(t *testing.T) {
 			key = start.m["idempotencyKey"]
 			accept(c, start, "sess")
 			streamResult(c, 2, "out", nestedU32StreamGraph)
-			c.expect("streamCancel")
+			c.expect("stream-end")
 			c.drop()
 		},
 		func(c *fakeConn) {
@@ -1701,8 +1823,8 @@ func TestAStreamNeverReturnedDoesNotKeepTheInvocationOpen(t *testing.T) {
 			acceptAs(c, resume, key, "sess2", outputMapping(5, "out"), outputMapping(6, "inner"))
 			close(resumed)
 			outputItem(c, 6, 0, "i0", 7)
-			outputEnd(c, 6, 1, "i1", map[string]any{"kind": "ok"})
-			outputEnd(c, 5, 0, "", map[string]any{"kind": "cancelled", "reason": "consumer-drop"})
+			outputEnd(c, 6, 1, "i1", map[string]any{"kind": "finished"})
+			outputEnd(c, 5, 0, "", map[string]any{"kind": "consumer-cancelled", "details": "consumer-drop"})
 			finished(c)
 			c.waitClose()
 		},
@@ -1793,7 +1915,7 @@ func TestASlowReaderKeepsItsConnection(t *testing.T) {
 		for i := range items {
 			outputItem(c, 2, uint64(i), "c"+itoa(uint64(i)), uint32(i))
 		}
-		outputEnd(c, 2, uint64(items), "end", map[string]any{"kind": "ok"})
+		outputEnd(c, 2, uint64(items), "end", map[string]any{"kind": "finished"})
 		finished(c)
 		<-closed.Done()
 	})
@@ -1908,7 +2030,7 @@ func TestReconnectsAfterAnImmediateCloseBackOff(t *testing.T) {
 		start := c.expect("invocationStart")
 		accept(c, start, "sess")
 		streamResult(c, 2, "out", u32StreamGraph)
-		outputEnd(c, 2, 0, "end", map[string]any{"kind": "ok"})
+		outputEnd(c, 2, 0, "end", map[string]any{"kind": "finished"})
 		finished(c)
 		c.waitClose()
 	})
@@ -1944,8 +2066,8 @@ func faultyItemCall(t *testing.T, arg schema.SchemaValue) ([]string, error) {
 				break
 			}
 			got = append(got, r.kind)
-			if r.kind == "streamCancel" && r.m["reason"] != "source-unavailable" {
-				t.Errorf("cancelled with %v", r.m)
+			if r.kind == "stream-end" && r.m["outcome"].(map[string]any)["error"].(map[string]any)["kind"] != "interrupted" {
+				t.Errorf("failed with %v", r.m)
 			}
 		}
 		seen <- got
@@ -2042,8 +2164,142 @@ func TestAnItemTheCallCannotSendFailsTheCall(t *testing.T) {
 			if tc.is != nil && !errors.Is(err, tc.is) {
 				t.Fatalf("got %v, want one that is %v", err, tc.is)
 			}
-			if !reflect.DeepEqual(got, []string{"streamCancel"}) {
+			if !reflect.DeepEqual(got, []string{"stream-end"}) {
 				t.Fatalf("the server got %v", got)
+			}
+		})
+	}
+}
+
+// An input that the server ends with a failure, such as at an item that does
+// not satisfy its element schema, fails the call with a StreamItemError that
+// names the item. A consumer cancellation of an input only stops the input.
+func TestAnInputTheServerEndsWithAFailureFailsTheCall(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		outcome map[string]any
+		fails   bool
+	}{
+		{
+			name: "failed",
+			outcome: map[string]any{"kind": "failed", "error": map[string]any{
+				"kind": "interrupted", "message": "input item 1 does not satisfy the element schema",
+			}},
+			fails: true,
+		},
+		{
+			name:    "consumer cancelled",
+			outcome: map[string]any{"kind": "consumer-cancelled", "details": "consumer-drop"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := newFakeServer(t, func(c *fakeConn) {
+				start := c.expect("invocationStart")
+				refs := provisionalRefs(t, start)
+				accept(c, start, "sess", inputMapping(1, refs[0], "in", 0, false))
+				c.expect("inputStreamItem")
+				ack(c, 1, 1, false)
+				c.expect("inputStreamItem")
+				c.send("stream-end", map[string]any{
+					"channel": 1, "direction": "input", "sequence": "1", "outcome": tc.outcome,
+				})
+				if !tc.fails {
+					noResult(c)
+					finished(c)
+				}
+				for c.readUntilClose().kind != "" {
+				}
+			})
+			err := InvokeStreaming(ctxT(t), server.agent(t), "consume",
+				streamParams(EncodeStream(EncodeU32)(StreamOf[uint32](1, 2))))
+			if !tc.fails {
+				if err != nil {
+					t.Fatalf("a consumer cancellation failed the call: %v", err)
+				}
+				return
+			}
+			var rejected *StreamItemError
+			var failure *StreamError
+			if !errors.As(err, &rejected) || !errors.As(err, &failure) || failure.Kind != StreamErrorInterrupted ||
+				!strings.Contains(err.Error(), "item 1") ||
+				!strings.Contains(err.Error(), "does not satisfy the element schema") {
+				t.Fatalf("got %v, want a *StreamItemError naming item 1", err)
+			}
+		})
+	}
+}
+
+// A client that resumes after the server ended its input gets the outcome on
+// the input's high-water: a failure fails the call, a consumer cancellation
+// only stops the input. Items the server did not accept are dropped.
+func TestAResumedInputGetsTheOutcomeTheServerSelected(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		outcome map[string]any
+		fails   bool
+	}{
+		{
+			name: "failed",
+			outcome: map[string]any{"kind": "failed", "error": map[string]any{
+				"kind": "interrupted", "message": "input item 1 does not satisfy the element schema",
+			}},
+			fails: true,
+		},
+		{
+			name:    "consumer cancelled",
+			outcome: map[string]any{"kind": "consumer-cancelled", "details": "consumer-drop"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var key any
+			server := newFakeServer(t,
+				func(c *fakeConn) {
+					start := c.expect("invocationStart")
+					key = start.m["idempotencyKey"]
+					refs := provisionalRefs(t, start)
+					accept(c, start, "sess", inputMapping(1, refs[0], "in", 0, false))
+					c.expect("inputStreamItem")
+					ack(c, 1, 1, false)
+					c.expect("inputStreamItem")
+					// The server ends the input at item 1; the connection is lost
+					// before the stream-end reaches the client.
+					c.drop()
+				},
+				func(c *fakeConn) {
+					resume := c.expect("resumeAttach")
+					mapping := inputMapping(9, "", "in", 1, true)
+					mapping["inputHighWater"].(map[string]any)["outcome"] = tc.outcome
+					acceptAs(c, resume, key, "sess2", mapping)
+					if !tc.fails {
+						noResult(c)
+						finished(c)
+					}
+					for r := c.readUntilClose(); r.kind != ""; r = c.readUntilClose() {
+						if r.kind == "inputStreamItem" || r.kind == "stream-end" {
+							t.Errorf("the client sent %s after the server ended its input", r.kind)
+						}
+					}
+				},
+			)
+			source := ProduceStream(func(w *AgentStreamWriter[uint32]) error {
+				for i := uint32(0); ; i++ {
+					if err := w.Write(i); err != nil {
+						return err
+					}
+				}
+			})
+			err := InvokeStreaming(ctxT(t), server.agent(t), "consume", streamParams(EncodeStream(EncodeU32)(source)))
+			if !tc.fails {
+				if err != nil {
+					t.Fatalf("a consumer cancellation failed the call: %v", err)
+				}
+				return
+			}
+			var rejected *StreamItemError
+			var failure *StreamError
+			if !errors.As(err, &rejected) || !errors.As(err, &failure) || failure.Kind != StreamErrorInterrupted ||
+				!strings.Contains(err.Error(), "does not satisfy the element schema") {
+				t.Fatalf("got %v, want a *StreamItemError with the interrupted failure", err)
 			}
 		})
 	}
@@ -2059,7 +2315,7 @@ func TestAFailingSourceDoesNotFailTheCall(t *testing.T) {
 		accept(c, start, "sess", inputMapping(1, refs[0], "in", 0, false))
 		c.expect("inputStreamItem")
 		ack(c, 1, 1, false)
-		cancelled <- c.expect("streamCancel").m
+		cancelled <- c.expect("stream-end").m
 		noResult(c)
 		finished(c)
 		c.waitClose()
@@ -2073,8 +2329,8 @@ func TestAFailingSourceDoesNotFailTheCall(t *testing.T) {
 	if err := InvokeStreaming(ctxT(t), server.agent(t), "consume", streamParams(EncodeStream(EncodeU32)(source))); err != nil {
 		t.Fatalf("a failing source failed the call: %v", err)
 	}
-	if m := <-cancelled; m["reason"] != "source-unavailable" {
-		t.Fatalf("cancelled with %v", m)
+	if m := <-cancelled; m["direction"] != "input" || m["sequence"] != "1" || !reflect.DeepEqual(m["outcome"], map[string]any{"kind": "failed", "error": map[string]any{"kind": "interrupted", "message": "disk gone"}}) {
+		t.Fatalf("failed with %v", m)
 	}
 }
 
@@ -2103,6 +2359,213 @@ func TestAStartAgainstAClosedPortIsUnreachable(t *testing.T) {
 	}
 	if elapsed < 300*time.Millisecond || elapsed > 3*time.Second {
 		t.Fatalf("gave up after %v", elapsed)
+	}
+}
+
+// Without a cached environment ID, a server that answers nothing makes the
+// environment lookup fail on every attempt, and the start fails once the
+// window passes, with the last lookup failure as the cause.
+func TestAStartWithAnUnresolvedEnvironmentAgainstAClosedPortIsUnreachable(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	url := "http://" + listener.Addr().String()
+	_ = listener.Close()
+	started := time.Now()
+	_, err = CallStreaming(ctxT(t), unresolvedAgentAt(t, url, 300*time.Millisecond), "numbers",
+		schema.RecordValue{}, DecodeStream(DecodeU32))
+	elapsed := time.Since(started)
+	var unreachable *UnreachableError
+	if !errors.As(err, &unreachable) {
+		t.Fatalf("got %v", err)
+	}
+	if unreachable.Window != 300*time.Millisecond || !strings.HasPrefix(unreachable.Endpoint, "ws://"+listener.Addr().String()) {
+		t.Fatalf("unreachable %+v", unreachable)
+	}
+	var cause *Error
+	if !errors.As(err, &cause) || cause.Status != 0 || cause.Endpoint != "token" {
+		t.Fatalf("cause %v", unreachable.Cause)
+	}
+	if elapsed < 300*time.Millisecond || elapsed > 3*time.Second {
+		t.Fatalf("gave up after %v", elapsed)
+	}
+}
+
+// lookupAnswers answers the environment lookup with tokenStatus for the token
+// request, and with the given environments for the visible ones. It counts
+// the token requests.
+func lookupAnswers(tokenStatus func() int, environments string, tokens *atomic.Int32) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer token" {
+			http.Error(w, "unexpected request", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == tokenPath {
+			tokens.Add(1)
+			if status := tokenStatus(); status != http.StatusOK {
+				http.Error(w, "refused", status)
+				return
+			}
+			_, _ = w.Write([]byte(tokenAnswer))
+			return
+		}
+		_, _ = w.Write([]byte(`{"values":[` + environments + `]}`))
+	}
+}
+
+// A lookup answered with HTTP 503 is retried like a failed connection, and
+// the call goes on once the lookup succeeds.
+func TestARetryableLookupStatusIsRetried(t *testing.T) {
+	server := newFakeServer(t, func(c *fakeConn) {
+		start := c.expect("invocationStart")
+		accept(c, start, "sess")
+		streamResult(c, 2, "out", u32StreamGraph)
+		outputEnd(c, 2, 0, "end", map[string]any{"kind": "finished"})
+		finished(c)
+		c.waitClose()
+	})
+	var tokens atomic.Int32
+	refused := []int{http.StatusServiceUnavailable, http.StatusServiceUnavailable}
+	server.answerLookups(lookupAnswers(func() int {
+		if n := int(tokens.Load()); n <= len(refused) {
+			return refused[n-1]
+		}
+		return http.StatusOK
+	}, ownEnvironment, &tokens))
+	ctx := ctxT(t)
+	out, err := CallStreaming(ctx, unresolvedAgentAt(t, server.srv.URL, 5*time.Second), "numbers",
+		schema.RecordValue{}, DecodeStream(DecodeU32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := out.Collect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := tokens.Load(); n != 3 {
+		t.Fatalf("looked up the token %d times", n)
+	}
+	if n := server.connections(); n != 1 {
+		t.Fatalf("connected %d times", n)
+	}
+}
+
+// A lookup answer cut off in its body never arrived, so it is retried like a
+// failed connection.
+func TestALookupAnswerCutOffIsRetried(t *testing.T) {
+	server := newFakeServer(t, func(c *fakeConn) {
+		start := c.expect("invocationStart")
+		accept(c, start, "sess")
+		streamResult(c, 2, "out", u32StreamGraph)
+		outputEnd(c, 2, 0, "end", map[string]any{"kind": "finished"})
+		finished(c)
+		c.waitClose()
+	})
+	var tokens atomic.Int32
+	answer := lookupAnswers(func() int { return http.StatusOK }, ownEnvironment, &tokens)
+	server.answerLookups(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == tokenPath && tokens.Load() == 0 {
+			tokens.Add(1)
+			conn, buffered, err := w.(http.Hijacker).Hijack()
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			_, _ = buffered.WriteString("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"accountId\"")
+			_ = buffered.Flush()
+			_ = conn.Close()
+			return
+		}
+		answer(w, r)
+	})
+	ctx := ctxT(t)
+	out, err := CallStreaming(ctx, unresolvedAgentAt(t, server.srv.URL, 5*time.Second), "numbers",
+		schema.RecordValue{}, DecodeStream(DecodeU32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := out.Collect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := tokens.Load(); n != 2 {
+		t.Fatalf("looked up the token %d times", n)
+	}
+	if n := server.connections(); n != 1 {
+		t.Fatalf("connected %d times", n)
+	}
+}
+
+// A lookup the server answers with anything but HTTP 429 or 5xx fails the call
+// at once with that answer.
+func TestARefusedLookupFailsAtOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		tokenStatus  int
+		environments string
+		check        func(error) bool
+	}{
+		{"no environment", http.StatusOK, "", func(err error) bool { return errors.Is(err, ErrNotFound) }},
+		{"another account's environment", http.StatusOK, sharedEnvironment, func(err error) bool { return errors.Is(err, ErrNotFound) }},
+		{"forbidden", http.StatusForbidden, ownEnvironment, func(err error) bool {
+			var failure *Error
+			return errors.As(err, &failure) && failure.Status == http.StatusForbidden && failure.Endpoint == "token"
+		}},
+		{"unauthorized", http.StatusUnauthorized, ownEnvironment, func(err error) bool {
+			var failure *Error
+			return errors.As(err, &failure) && failure.Status == http.StatusUnauthorized
+		}},
+		{"undecodable", http.StatusOK, `{"not an environment"`, func(err error) bool {
+			var failure *Error
+			return errors.As(err, &failure) && failure.Status == http.StatusOK && failure.Endpoint == "visible-environments"
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := newFakeServer(t)
+			var tokens atomic.Int32
+			server.answerLookups(lookupAnswers(func() int { return tc.tokenStatus }, tc.environments, &tokens))
+			started := time.Now()
+			_, err := CallStreaming(ctxT(t), unresolvedAgentAt(t, server.srv.URL, 5*time.Second), "numbers",
+				schema.RecordValue{}, DecodeStream(DecodeU32))
+			elapsed := time.Since(started)
+			var unreachable *UnreachableError
+			if !tc.check(err) || errors.As(err, &unreachable) {
+				t.Fatalf("got %v", err)
+			}
+			if n := tokens.Load(); n != 1 || elapsed > time.Second {
+				t.Fatalf("looked up the token %d times in %v", n, elapsed)
+			}
+			if n := server.connections(); n != 0 {
+				t.Fatalf("connected %d times", n)
+			}
+		})
+	}
+}
+
+// A lookup the server accepts but never answers is abandoned when the window
+// ends, and the call fails with an *UnreachableError.
+func TestALookupTheServerNeverAnswersIsUnreachable(t *testing.T) {
+	server := newFakeServer(t)
+	var tokens atomic.Int32
+	server.answerLookups(func(w http.ResponseWriter, r *http.Request) {
+		tokens.Add(1)
+		<-r.Context().Done()
+	})
+	started := time.Now()
+	_, err := CallStreaming(ctxT(t), unresolvedAgentAt(t, server.srv.URL, 300*time.Millisecond), "numbers",
+		schema.RecordValue{}, DecodeStream(DecodeU32))
+	elapsed := time.Since(started)
+	var unreachable *UnreachableError
+	var cause *Error
+	if !errors.As(err, &unreachable) || !errors.Is(err, context.DeadlineExceeded) ||
+		!errors.As(err, &cause) || cause.Endpoint != "token" {
+		t.Fatalf("got %v", err)
+	}
+	if elapsed < 300*time.Millisecond || elapsed > 3*time.Second {
+		t.Fatalf("gave up after %v", elapsed)
+	}
+	if n := tokens.Load(); n != 1 {
+		t.Fatalf("looked up the token %d times", n)
 	}
 }
 
@@ -2146,7 +2609,7 @@ func TestARetryableUpgradeStatusIsRetried(t *testing.T) {
 		start := c.expect("invocationStart")
 		accept(c, start, "sess")
 		streamResult(c, 2, "out", u32StreamGraph)
-		outputEnd(c, 2, 0, "end", map[string]any{"kind": "ok"})
+		outputEnd(c, 2, 0, "end", map[string]any{"kind": "finished"})
 		finished(c)
 		c.waitClose()
 	})
@@ -2265,7 +2728,7 @@ func TestTheWindowStartsAgainAfterAcceptance(t *testing.T) {
 			resume := c.expect("resumeAttach")
 			acceptAs(c, resume, key, "sess2", outputMapping(6, "out"))
 			outputItem(c, 6, 1, "c1", 20)
-			outputEnd(c, 6, 2, "c2", map[string]any{"kind": "ok"})
+			outputEnd(c, 6, 2, "c2", map[string]any{"kind": "finished"})
 			finished(c)
 			c.waitClose()
 		},
@@ -2288,7 +2751,7 @@ func TestNoReconnectLimitKeepsRetrying(t *testing.T) {
 		start := c.expect("invocationStart")
 		accept(c, start, "sess")
 		streamResult(c, 2, "out", u32StreamGraph)
-		outputEnd(c, 2, 0, "end", map[string]any{"kind": "ok"})
+		outputEnd(c, 2, 0, "end", map[string]any{"kind": "finished"})
 		finished(c)
 		c.waitClose()
 	})
@@ -2335,7 +2798,7 @@ func TestARetryableRejectionAfterAcceptanceResumes(t *testing.T) {
 			}
 			acceptAs(c, resume, key, "sess2", outputMapping(6, "out"))
 			outputItem(c, 6, 1, "c1", 20)
-			outputEnd(c, 6, 2, "c2", map[string]any{"kind": "ok"})
+			outputEnd(c, 6, 2, "c2", map[string]any{"kind": "finished"})
 			finished(c)
 			c.waitClose()
 		},
@@ -2449,7 +2912,7 @@ func TestStableConnectionsKeepTheCallAlivePastTheWindow(t *testing.T) {
 			resume := c.expect("resumeAttach")
 			acceptAs(c, resume, k, "sess", outputMapping(2, "out"))
 			outputItem(c, 2, 1, "c1", 20)
-			outputEnd(c, 2, 2, "c2", map[string]any{"kind": "ok"})
+			outputEnd(c, 2, 2, "c2", map[string]any{"kind": "finished"})
 			finished(c)
 			c.waitClose()
 		},

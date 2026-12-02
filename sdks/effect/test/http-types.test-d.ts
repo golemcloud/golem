@@ -14,7 +14,7 @@
  */
 
 import { Effect, Schema } from "effect"
-import { defineAgent, method, Method, Principal } from "../src/index.js"
+import { defineAgent, method, Method } from "../src/index.js"
 import * as Http from "../src/Http.js"
 import type {
   BindableKeys,
@@ -23,30 +23,30 @@ import type {
 } from "../src/internal/httpTypes.js"
 import { multimodal } from "../src/Multimodal.js"
 import { UnstructuredText } from "../src/Unstructured.js"
+import * as Wit from "../src/WitTypes.js"
 
-const selectedMount: Http.MountDef<"name"> = Http.mount("/c/{name}/{instance}", {
-  phantomId: Http.phantomId.path("instance", { optional: true }),
+const selectedMount = Http.mount("/c/{instance}", {
+  agentIdBinding: Http.agentId.path("instance"),
 })
 void selectedMount
 // @ts-expect-error a literal path selector must refer to a mount capture
-void Http.mount("/c/{name}", { phantomId: Http.phantomId.path("missing") })
+void Http.mount("/c/{name}", { agentIdBinding: Http.agentId.path("missing") })
 // @ts-expect-error system variables cannot be selectors
-void Http.mount("/c/{agent-type}", { phantomId: Http.phantomId.path("agent-type") })
+void Http.mount("/c/{agent-type}", { agentIdBinding: Http.agentId.path("agent-type") })
 defineAgent({
-  name: "SelectedConstructorHole",
+  name: "SelectedConstructorIndependent",
   id: { name: Schema.String, missing: Schema.String },
-  // @ts-expect-error selection cannot hide an uncovered constructor parameter
   http: selectedMount,
   methods: { read: method({ input: {}, success: Schema.String, http: [Http.get("/read")] }) },
 })
 // @ts-expect-error only the declared capture is exempt
 const extraCapture: Http.MountDef<"name"> = Http.mount("/c/{name}/{instance}/{other}", {
-  phantomId: Http.phantomId.path("instance"),
+  agentIdBinding: Http.agentId.path("instance"),
 })
 void extraCapture
 // @ts-expect-error query selection does not exempt a path capture
 const queryCapture: Http.MountDef<"name"> = Http.mount("/c/{name}/{instance}", {
-  phantomId: Http.phantomId.query("instance"),
+  agentIdBinding: Http.agentId.query("instance"),
 })
 void queryCapture
 
@@ -56,9 +56,6 @@ const durableStreams: Http.DurableStreamOptions = {
     { source: "input", slot: "input", name: "messages" },
     { source: "output", slot: "$result", contentType: "application/json" },
   ],
-  allowExternalWrites: false,
-  allowStreamDelete: false,
-  allowInvocationDelete: false,
   load: {
     maxConcurrentReadersPerStream: 8,
     maxAppendRequestsPerSecondPerStream: 25,
@@ -68,8 +65,8 @@ void Http.post("/streams", { durableStreams })
 void Http.endpoint("POST", "/streams", { durableStreams })
 void Http.post("/streams").pipe(Http.withDurableStreams(durableStreams))
 
-// @ts-expect-error slots are required
-void Http.post("/streams", { durableStreams: { allowExternalWrites: true } })
+// @ts-expect-error operation switches are not route options
+void Http.post("/streams", { durableStreams: { slots: [], allowExternalWrites: true } })
 // @ts-expect-error source is a closed input/output discriminator
 void Http.post("/streams", { durableStreams: { slots: [{ source: "result", slot: "x" }] } })
 // @ts-expect-error canonical slot is required
@@ -79,7 +76,7 @@ void Http.post("/streams", {
   durableStreams: { slots: [], load: { maxConcurrentReadersPerStream: "8" } },
 })
 
-// Principal-sensitive read-only dispatch is inferred exclusively from a PrincipalSchema input.
+// The read-only config has no `usesPrincipal` option: the caller comes from InvocationContext.
 void method({
   input: {},
   success: Schema.String,
@@ -902,16 +899,79 @@ void method({
 // request body.
 // ---------------------------------------------------------------------------
 
-// Injected principals do not require client bindings on bodyless endpoints.
 void method({
-  input: { principal: Principal.PrincipalSchema },
+  input: {
+    first: Schema.Union([Schema.Null, Schema.String]),
+    second: Schema.Union([Schema.Undefined, Schema.Array(Schema.Number)]),
+  },
+  success: Schema.String,
+  http: [Http.get("/optional-order"), Http.post("/optional-order?a={first}&b={second}")],
+})
+void method({
+  input: {
+    tags: Schema.UndefinedOr(Schema.Array(Schema.String)),
+    labels: Wit.Map(Schema.String, Schema.Number),
+    optionalLabels: Schema.NullOr(Wit.Map(Schema.String, Schema.Boolean)),
+  },
+  success: Schema.String,
+  http: [Http.get("/collections"), Http.del("/collections")],
+})
+void method({
+  input: { events: Wit.AgentStream(Schema.String), limit: Schema.Number },
+  success: Schema.String,
+  http: [Http.get("/stream")],
+})
+void method({
+  input: { values: Schema.Tuple([Schema.String, Schema.Number]) },
+  success: Schema.String,
+  // @ts-expect-error tuples are not lists
+  http: [Http.get("/tuple")],
+})
+void method({
+  input: { value: Schema.Union([Schema.String, Schema.Number]) },
+  success: Schema.String,
+  // @ts-expect-error a heterogeneous union is a variant, not a scalar
+  http: [Http.post("/union?value={value}")],
+})
+void method({
+  input: { value: Wit.Text() },
+  success: Schema.String,
+  // @ts-expect-error rich text retains its wire kind despite its string value type
+  http: [Http.get("/rich")],
+})
+void method({
+  input: { value: Wit.Flags(["read", "write"]) },
+  success: Schema.String,
+  // @ts-expect-error flags have a rich wire kind, not a scalar list
+  http: [Http.get("/flags")],
+})
+void method({
+  input: { value: Schema.Struct({ count: Schema.Number }) },
+  success: Schema.String,
+  // @ts-expect-error a declared literal GET has the same schema check as Http.get
+  http: [Http.endpoint("GET", "/record")],
+})
+void method({
+  input: { labels: Schema.NullOr(Wit.Map(Schema.String, Schema.Number)) },
+  success: Schema.String,
+  // @ts-expect-error maps are query-only, including through optional wrappers
+  http: [Http.post("/headers", { headers: { "X-Labels": "labels" } })],
+})
+void method({
+  input: { events: Wit.AgentStream(Schema.String) },
+  success: Schema.String,
+  // @ts-expect-error stream slots cannot bind explicitly from query
+  http: [Http.get("/stream?events={events}")],
+})
+// A bodyless endpoint with no input needs no client bindings; the caller is injected.
+void method({
+  input: {},
   success: Schema.Struct({ secret: Schema.String }),
   http: [Http.get("/admin", { auth: true }), Http.head("/admin", { auth: true })],
 })
 
 void method({
   input: {
-    principal: Principal.PrincipalSchema,
     id: Schema.String,
     q: Schema.String,
     token: Schema.String,
@@ -924,23 +984,20 @@ void method({
 })
 
 void method({
-  input: { principal: Principal.PrincipalSchema, payload: Schema.String },
+  input: { payload: Schema.String },
   success: Schema.String,
-  // @ts-expect-error injected principal does not exempt unbound client input on GET
   http: [Http.get("/admin", { auth: true })],
 })
 
 void method({
-  input: { principal: Principal.PrincipalSchema, payload: Schema.String },
+  input: { payload: Schema.String },
   success: Schema.String,
-  // @ts-expect-error injected principal does not exempt unbound client input on HEAD
   http: [Http.head("/admin", { auth: true })],
 })
 
 void method({
   input: { principal: Schema.String },
   success: Schema.String,
-  // @ts-expect-error a client input named principal is not injected
   http: [Http.get("/admin")],
 })
 
@@ -1002,30 +1059,30 @@ void method({
 // Negative — `Http.get` with an unbound method parameter (no path /
 // query / header binding for `payload`).
 void method({
-  input: { payload: Schema.String },
+  input: { payload: Schema.Struct({ value: Schema.String }) },
   success: Schema.String,
   http: [
-    // @ts-expect-error — bodyless GET cannot have unbound 'payload'
+    // @ts-expect-error a record cannot bind implicitly from query
     Http.get("/op"),
   ],
 })
 
 // Negative — `Http.head` with an unbound method parameter.
 void method({
-  input: { payload: Schema.String },
+  input: { payload: Schema.Array(Schema.Array(Schema.String)) },
   success: Schema.String,
   http: [
-    // @ts-expect-error — bodyless HEAD cannot have unbound 'payload'
+    // @ts-expect-error nested collections cannot bind implicitly from query
     Http.head("/op"),
   ],
 })
 
 // Negative — bodyless endpoint binds SOME but not all parameters.
 void method({
-  input: { id: Schema.String, name: Schema.String },
+  input: { id: Schema.String, name: Schema.Struct({ first: Schema.String }) },
   success: Schema.String,
   http: [
-    // @ts-expect-error — bodyless GET only binds 'id', leaves 'name' unbound
+    // @ts-expect-error path binding does not make the remaining record query-bindable
     Http.get("/items/{id}"),
   ],
 })
@@ -1034,11 +1091,11 @@ void method({
 // AND a bodyless endpoint with an unbound parameter (which is not).
 // The error fires on the bodyless element only.
 void method({
-  input: { payload: Schema.String },
+  input: { payload: Schema.Struct({ value: Schema.String }) },
   success: Schema.String,
   http: [
     Http.post("/op"),
-    // @ts-expect-error — bodyless GET cannot have unbound 'payload'
+    // @ts-expect-error a record can use POST but cannot bind from query on GET
     Http.get("/op"),
   ],
 })
@@ -1122,6 +1179,49 @@ void defineAgent({
   init: () => Effect.void,
   methods: () => Effect.succeed({ value: () => Effect.succeed(0) }),
 })
+
+// ID mounts do not bind constructor input, including non-URL schemas.
+void defineAgent({
+  name: "IdMounted",
+  id: { customer: Schema.Struct({ name: Schema.String }) },
+  http: Http.mount("/agents/{id}", {
+    agentIdBinding: Http.agentId.path("id"),
+    createRoute: "/{agent-type}/create",
+    exposeFiles: [{ route: "/file", path: "/file" }],
+  }).pipe(Http.withAuth(true)),
+  methods: { read: method({ input: {}, success: Schema.String, http: [Http.get("/read")] }) },
+})
+void Http.mount("/agents", { agentIdBinding: Http.agentId.query("id"), createRoute: "/" })
+void defineAgent({
+  name: "IdMountedNonPhantom",
+  id: { customer: Schema.Struct({ name: Schema.String }) },
+  http: Http.mount("/{id}", { agentIdBinding: Http.agentId.path("id") }).pipe(
+    Http.withPhantomAgent(false),
+  ),
+  methods: { read: method({ input: {}, success: Schema.String, http: [Http.get("/read")] }) },
+})
+void defineAgent({
+  name: "IdMountedWebhook",
+  id: { customer: Schema.String },
+  http: Http.mount("/agents", { agentIdBinding: Http.agentId.query("id") }).pipe(
+    Http.withWebhookSuffix("/inbox/{customer}"),
+  ),
+  methods: {},
+})
+// @ts-expect-error ID selection is required, with no optional fallback
+void Http.agentId.query("id", { optional: true })
+// @ts-expect-error path binding must name a mount capture
+void Http.mount("/agents", { agentIdBinding: Http.agentId.path("id") })
+// @ts-expect-error ID mounts cannot also bind constructor captures
+void Http.mount("/agents/{customer}/{id}", { agentIdBinding: Http.agentId.path("id") })
+// @ts-expect-error query-ID mounts cannot bind constructor captures
+void Http.mount("/agents/{customer}", { agentIdBinding: Http.agentId.query("id") })
+// @ts-expect-error create is only available on ID mounts
+void Http.mount("/agents", { createRoute: "/create" })
+// @ts-expect-error create paths cannot capture application inputs
+void Http.mount("/agents", { agentIdBinding: Http.agentId.query("id"), createRoute: "/{id}" })
+// @ts-expect-error ID binding excludes phantomAgent
+void Http.mount("/agents", { agentIdBinding: Http.agentId.query("id"), phantomAgent: true })
 
 // Positive — agent with NO HTTP methods may also omit `http` even when
 // `withHttp` is NOT used. Confirms `HasHttp = false` is the default.

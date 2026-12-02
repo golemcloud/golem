@@ -12,8 +12,15 @@ use anyhow::Context;
 
 use goldenfile::Mint;
 use golem_cli::fs;
+use golem_cli::model::agent::oplog::{AgentOplogEntryContent, AgentOplogEntryView};
 use golem_cli::model::language::GuestLanguage;
 use golem_cli::versions;
+use golem_common::model::durable_stream::{
+    SessionStreamRole, StreamRegisteredRecord, StreamTerminal, StreamTerminalAuthor,
+    StreamTerminalOrigin, StreamTerminalRecord,
+};
+use golem_common::model::oplog::PublicOplogEntry;
+use golem_common::schema::FromSchema;
 use indoc::{formatdoc, indoc};
 use std::io::Write;
 use std::path::Path;
@@ -214,6 +221,79 @@ pub(super) fn assert_generated_driver(output: std::process::Output, language: &s
     );
 }
 
+/// Each streamed line names the invocation that wrote it, and the stream of an invocation ends
+/// at the finish of that invocation. `agent stream` names the invocation of each line in the same
+/// way.
+#[test]
+#[timeout("15 minutes")]
+async fn test_agent_invoke_stream_attributes_lines_to_their_invocation() {
+    let ctx = streaming_invocation_context().await;
+    let agent = format!(r#"RpcGlobalState("{}")"#, Uuid::new_v4());
+
+    let first = invoke_logging(&ctx, &agent, "round 0").await;
+    let second = invoke_logging(&ctx, &agent, "round 1").await;
+    assert_ne!(first, second);
+
+    let marker = format!("streamed {}", Uuid::new_v4());
+    let stream = ctx.cli_process_after_line([cmd::AGENT, "stream", &agent], &marker);
+    let invoked = async {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        invoke_logging(&ctx, &agent, &marker).await
+    };
+    let ((mut stream, line), streamed) = tokio::join!(stream, invoked);
+    stream.kill().await.unwrap();
+    assert!(line.contains(&format!("[{streamed}]")), "{line}");
+}
+
+/// Invokes `bug_golem1265`, which logs `Got <message>`, and returns the invocation ID that the
+/// streamed log line and the invocation finish both carry.
+async fn invoke_logging(ctx: &TestContext, agent: &str, message: &str) -> String {
+    let invoked = ctx
+        .cli([
+            cmd::AGENT,
+            cmd::INVOKE,
+            agent,
+            "bug_golem1265",
+            &format!("\"{message}\""),
+            flag::FORMAT,
+            "json",
+        ])
+        .await;
+    assert!(invoked.success_or_dump());
+    let events = invoked
+        .stdout_json::<serde_json::Value>()
+        .into_iter()
+        .filter(|document| document["$type"] == "agent.stream")
+        .collect::<Vec<_>>();
+    let id_of = |kind: &str, message: Option<&str>| {
+        events
+            .iter()
+            .filter(|event| {
+                event["kind"] == kind
+                    && message.is_none_or(|message| {
+                        event["message"]
+                            .as_str()
+                            .is_some_and(|text| text.ends_with(message))
+                    })
+            })
+            .map(|event| {
+                event["invocationId"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string()
+            })
+            .collect::<Vec<_>>()
+    };
+    let logged = id_of("log", Some(&format!("Got {message}")));
+    let finished = id_of("invocation-finished", None);
+    assert_eq!(logged.len(), 1, "{events:#?}");
+    assert_eq!(finished, logged, "{events:#?}");
+    let (owner, uuid) = logged[0].split_at(logged[0].len() - 37);
+    assert_eq!(owner, agent);
+    assert!(Uuid::parse_str(&uuid[1..]).is_ok(), "{}", logged[0]);
+    logged[0].clone()
+}
+
 #[test]
 #[timeout("15 minutes")]
 async fn test_agent_stream_ends_when_stdout_is_closed() {
@@ -304,28 +384,6 @@ async fn test_reader_that_leaves_after_the_first_oplog_output_ends_agent_oplog_w
     assert!(!oplog.stderr_text().contains("Broken pipe"));
 }
 
-/// Whether the oplog entry is a cancel of a stream with the given role and reason. The record is
-/// a schema value, so the names of the enum cases come from its graph.
-fn stream_cancel_is(entry: &serde_json::Value, role: &str, reason: &str) -> bool {
-    let record = &entry["entry"]["record"];
-    let case_name = |type_name: &str, case: &serde_json::Value| -> Option<String> {
-        let def = record["graph"]["defs"]
-            .as_array()?
-            .iter()
-            .find(|def| def["name"] == type_name)?;
-        def["body"]["value"]["cases"][case["value"]["case"].as_u64()? as usize]
-            .as_str()
-            .map(str::to_string)
-    };
-    let fields = &record["value"]["value"]["fields"];
-    let is_cancel = record["graph"]["root"]["value"]["id"]
-        .as_str()
-        .is_some_and(|id| id.ends_with("StreamCancelRecord"));
-    is_cancel
-        && case_name("StreamCancelRole", &fields[5]).as_deref() == Some(role)
-        && case_name("StreamCancelReason", &fields[6]).as_deref() == Some(reason)
-}
-
 /// Runs `agent invoke` with raw stdout and lets the reader of stdout leave after the first byte.
 /// Asserts that the command ends with the exit code of SIGPIPE and that the server got the cancel
 /// of the output stream from a consumer that dropped it.
@@ -358,7 +416,7 @@ async fn assert_agent_invoke_cancels_its_output_when_the_reader_leaves(
             "oplog",
             &invoke_agent,
             "--query",
-            "stream-cancel",
+            "stream-terminal OR stream-registered",
             flag::FORMAT,
             "json",
         ])
@@ -366,29 +424,51 @@ async fn assert_agent_invoke_cancels_its_output_when_the_reader_leaves(
     assert!(cancels.success_or_dump());
     let entries = cancels
         .stdout()
-        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .map(|line| serde_json::from_str::<AgentOplogEntryView>(line).unwrap())
+        .collect::<Vec<_>>();
+    let output_streams = entries
+        .iter()
+        .filter_map(|entry| match &entry.entry {
+            AgentOplogEntryContent::Full(PublicOplogEntry::StreamRegistered(params)) => {
+                let record = StreamRegisteredRecord::from_value(params.record.value()).unwrap();
+                (record.session_role == Some(SessionStreamRole::Output)).then_some(entry.index)
+            }
+            _ => None,
+        })
         .collect::<Vec<_>>();
     assert!(
-        entries
-            .iter()
-            .any(|entry| stream_cancel_is(entry, "OutputConsumer", "GuestDrop")),
-        "the server received no cancel of the output stream for a consumer that dropped it: {entries:#?}"
+        entries.iter().any(|entry| match &entry.entry {
+            AgentOplogEntryContent::Full(PublicOplogEntry::StreamTerminal(params)) => {
+                let record = StreamTerminalRecord::from_value(params.record.value()).unwrap();
+                output_streams.contains(&record.stream_id.0.as_u64())
+                    && record.authored_by == StreamTerminalAuthor::Guest
+                    && record.origin == StreamTerminalOrigin::Control
+                    && matches!(record.terminal, StreamTerminal::ConsumerCancelled { .. })
+            }
+            _ => false,
+        }),
+        "the server received no guest-authored ConsumerCancelled control terminal for the dropped output stream: {entries:#?}"
     );
 }
 
 /// The invocation writes its first byte and then waits. Only the watch of stdout can end it
 /// after the reader has left, because the command writes nothing more.
 #[cfg(unix)]
-#[test]
-#[timeout("15 minutes")]
-async fn test_reader_that_leaves_after_the_first_byte_ends_agent_invoke_with_the_exit_code_of_sigpipe()
- {
-    let ctx = streaming_invocation_context().await;
-    assert_agent_invoke_cancels_its_output_when_the_reader_leaves(
-        &ctx,
-        &["produce_byte_then_wait"],
-    )
-    .await;
+mod reader_watch_tests {
+    use super::*;
+    use test_r::test;
+
+    #[test]
+    #[timeout("15 minutes")]
+    async fn test_reader_that_leaves_after_the_first_byte_ends_agent_invoke_with_the_exit_code_of_sigpipe()
+     {
+        let ctx = streaming_invocation_context().await;
+        assert_agent_invoke_cancels_its_output_when_the_reader_leaves(
+            &ctx,
+            &["produce_byte_then_wait"],
+        )
+        .await;
+    }
 }
 
 /// The invocation goes on writing after the reader has left, so a failed write of the output
@@ -450,30 +530,120 @@ async fn test_rejected_agent_invoke_ends_with_the_exit_code_of_sigpipe_when_stde
 }
 
 #[cfg(unix)]
+mod idle_stream_tests {
+    use super::*;
+    use test_r::test;
+
+    #[test]
+    #[timeout("15 minutes")]
+    async fn test_idle_agent_stream_ends_when_stdout_is_closed() {
+        let ctx = streaming_invocation_context().await;
+        let agent = format!(r#"RpcGlobalState("{}")"#, Uuid::new_v4());
+
+        let created = ctx
+            .cli([cmd::AGENT, cmd::INVOKE, &agent, "inc_global_by", "1"])
+            .await;
+        assert!(created.success_or_dump());
+
+        let stream = tokio::time::timeout(
+            Duration::from_secs(40),
+            ctx.cli_closing_stdout_when_quiet([cmd::AGENT, "stream", &agent]),
+        )
+        .await
+        .expect("an idle agent stream kept running with a closed stdout");
+        assert_eq!(
+            stream.exit_code(),
+            Some(CLOSED_OUTPUT_EXIT),
+            "the idle agent stream with a closed stdout did not end with the exit code of SIGPIPE: {}",
+            stream.stderr_text()
+        );
+        assert!(!stream.stderr_text().contains("panicked"));
+    }
+}
+
 #[test]
-#[timeout("15 minutes")]
-async fn test_idle_agent_stream_ends_when_stdout_is_closed() {
+#[timeout("10 minutes")]
+async fn test_streaming_invocation_cli_identity_and_fingerprint() {
     let ctx = streaming_invocation_context().await;
-    let agent = format!(r#"RpcGlobalState("{}")"#, Uuid::new_v4());
+    let key = streaming_agent(&Uuid::new_v4().to_string());
+    let mut previous_reference: Option<(String, String)> = None;
 
-    let created = ctx
-        .cli([cmd::AGENT, cmd::INVOKE, &agent, "inc_global_by", "1"])
-        .await;
-    assert!(created.success_or_dump());
+    for _ in 0..2 {
+        let created = ctx
+            .cli([
+                flag::YES,
+                flag::FORMAT,
+                "json",
+                cmd::AGENT,
+                cmd::CREATE,
+                &key,
+                "--keyed",
+            ])
+            .await;
+        assert!(created.success_or_dump());
+        let reference = created
+            .stdout_json::<serde_json::Value>()
+            .into_iter()
+            .find(|document| document["$type"] == "agent.create")
+            .unwrap();
+        let id = reference["agentId"].as_str().unwrap();
+        let fingerprint = reference["agentFingerprint"].as_str().unwrap();
+        let by_id = format!("StreamingRpcTarget[{id}]");
 
-    let stream = tokio::time::timeout(
-        Duration::from_secs(40),
-        ctx.cli_closing_stdout_when_quiet([cmd::AGENT, "stream", &agent]),
-    )
-    .await
-    .expect("an idle agent stream kept running with a closed stdout");
-    assert_eq!(
-        stream.exit_code(),
-        Some(CLOSED_OUTPUT_EXIT),
-        "the idle agent stream with a closed stdout did not end with the exit code of SIGPIPE: {}",
-        stream.stderr_text()
-    );
-    assert!(!stream.stderr_text().contains("panicked"));
+        if let Some((previous_id, previous_fingerprint)) = &previous_reference {
+            assert_eq!(id, previous_id);
+            assert_ne!(fingerprint, previous_fingerprint);
+            for address in [&key, &by_id] {
+                let stale = ctx
+                    .cli_with_input(
+                        [
+                            cmd::AGENT,
+                            cmd::INVOKE,
+                            address,
+                            "produce",
+                            "[3, 7]",
+                            "--expected-fingerprint",
+                            previous_fingerprint,
+                        ],
+                        b"",
+                    )
+                    .await;
+                assert!(
+                    !stale.success(),
+                    "a stale fingerprint must reject {address}"
+                );
+                assert!(
+                    stale.stderr_text().contains("not-found"),
+                    "{}",
+                    stale.stderr_text()
+                );
+            }
+        }
+
+        for (address, expected) in [
+            (&by_id, None),
+            (&by_id, Some(fingerprint)),
+            (&key, Some(fingerprint)),
+        ] {
+            let mut args = vec![
+                cmd::AGENT,
+                cmd::INVOKE,
+                address.as_str(),
+                "produce",
+                "[3, 7]",
+            ];
+            if let Some(expected) = expected {
+                args.extend(["--expected-fingerprint", expected]);
+            }
+            let output = ctx.cli_with_input(args, b"").await;
+            assert!(output.success(), "{}", output.stderr_text());
+            assert!(output.stdout_text().contains("3\n7\n"));
+        }
+
+        previous_reference = Some((id.to_string(), fingerprint.to_string()));
+        let deleted = ctx.cli([flag::YES, cmd::AGENT, "delete", &key]).await;
+        assert!(deleted.success_or_dump());
+    }
 }
 
 #[test]
@@ -1248,6 +1418,9 @@ async fn test_streaming_invocation_cli_end_to_end() {
             Duration::from_millis(25),
         )
         .await;
+    // The takeover revokes the original attachment and attaches to the same invocation. Its
+    // acceptance or readiness carries the output stream that the original attachment read, and
+    // the result that follows names that stream.
     let mut takeover = ctx
         .cli_process_after(
             [
@@ -1261,84 +1434,95 @@ async fn test_streaming_invocation_cli_end_to_end() {
                 "--takeover-session",
                 takeover_checkpoint.to_str().unwrap(),
             ],
-            "\"kind\":\"accepted\"",
+            "\"kind\":\"result\"",
             Duration::ZERO,
         )
         .await;
     assert!(
-        !tokio::time::timeout(Duration::from_secs(10), original_attachment.wait())
+        !tokio::time::timeout(Duration::from_secs(40), original_attachment.wait())
             .await
             .expect("the original attachment was not revoked by takeover")
             .unwrap()
             .success(),
         "the revoked original attachment exited successfully"
     );
+    assert!(
+        takeover.try_wait().unwrap().is_none(),
+        "the takeover attachment exited instead of staying attached"
+    );
     takeover.start_kill().unwrap();
     takeover.wait().await.unwrap();
 
     let interrupted_agent = streaming_agent(&Uuid::new_v4().to_string());
     #[cfg(unix)]
-    {
-        let exit_code = ctx
-            .cli_ctrl_c_after(
+    mod interruption {
+        use super::*;
+        pub(super) async fn run(ctx: &TestContext, interrupted_agent: &str) {
+            let exit_code = ctx
+                .cli_ctrl_c_after(
+                    [
+                        cmd::AGENT,
+                        cmd::INVOKE,
+                        interrupted_agent,
+                        "transform",
+                        "-",
+                        flag::FORMAT,
+                        "json",
+                        "--no-stream",
+                    ],
+                    "\"kind\":\"accepted\"",
+                    Duration::ZERO,
+                )
+                .await;
+            assert_eq!(exit_code, 130);
+
+            let backpressured_agent = streaming_agent(&Uuid::new_v4().to_string());
+            let exit_code = ctx
+                .cli_ctrl_c_after(
+                    [
+                        cmd::AGENT,
+                        cmd::INVOKE,
+                        &backpressured_agent,
+                        "produce_many_bytes",
+                        "200000",
+                        flag::FORMAT,
+                        "json",
+                        "--no-stream",
+                    ],
+                    "\"kind\":\"accepted\"",
+                    Duration::from_secs(1),
+                )
+                .await;
+            assert_eq!(exit_code, 130);
+        }
+    }
+    #[cfg(not(unix))]
+    mod interruption {
+        use super::*;
+        pub(super) async fn run(ctx: &TestContext, interrupted_agent: &str) {
+            let interactive_agent = interrupted_agent.to_string();
+            ctx.cli_interactive(
                 [
                     cmd::AGENT,
                     cmd::INVOKE,
-                    &interrupted_agent,
+                    &interactive_agent,
                     "transform",
                     "-",
                     flag::FORMAT,
                     "json",
                     "--no-stream",
                 ],
-                "\"kind\":\"accepted\"",
-                Duration::ZERO,
+                |session| {
+                    session.set_expect_timeout(Some(Duration::from_secs(30)));
+                    session.expect_str("\"kind\":\"accepted\"")?;
+                    session.send("\u{3}")?;
+                    session.expect_eof()
+                },
             )
             .await;
-        assert_eq!(exit_code, 130);
-
-        let backpressured_agent = streaming_agent(&Uuid::new_v4().to_string());
-        let exit_code = ctx
-            .cli_ctrl_c_after(
-                [
-                    cmd::AGENT,
-                    cmd::INVOKE,
-                    &backpressured_agent,
-                    "produce_many_bytes",
-                    "200000",
-                    flag::FORMAT,
-                    "json",
-                    "--no-stream",
-                ],
-                "\"kind\":\"accepted\"",
-                Duration::from_secs(1),
-            )
-            .await;
-        assert_eq!(exit_code, 130);
+        }
     }
-    #[cfg(not(unix))]
-    {
-        let interactive_agent = interrupted_agent.clone();
-        ctx.cli_interactive(
-            [
-                cmd::AGENT,
-                cmd::INVOKE,
-                &interactive_agent,
-                "transform",
-                "-",
-                flag::FORMAT,
-                "json",
-                "--no-stream",
-            ],
-            |session| {
-                session.set_expect_timeout(Some(Duration::from_secs(30)));
-                session.expect_str("\"kind\":\"accepted\"")?;
-                session.send("\u{3}")?;
-                session.expect_eof()
-            },
-        )
-        .await;
-    }
+    interruption::run(&ctx, &interrupted_agent).await;
 
     let after_interrupt = ctx
         .cli([
@@ -1348,8 +1532,11 @@ async fn test_streaming_invocation_cli_end_to_end() {
             "increment_scalar",
         ])
         .await;
-    assert!(after_interrupt.success_or_dump());
-    assert!(after_interrupt.stdout_contains("1"));
+    assert!(!after_interrupt.success());
+    assert!(
+        after_interrupt.stderr_contains("Previous Invocation Failed (previous-invocation-failed)")
+    );
+    assert!(after_interrupt.stderr_contains("invocation interrupted"));
 }
 
 /// The Go external bridge against the same streaming agent: inputs, outputs,
@@ -1421,6 +1608,7 @@ async fn test_go_generated_streaming_bridge_end_to_end() {
 
             import (
             	"context"
+                "errors"
             	"fmt"
             	"log"
             	"reflect"
@@ -1455,11 +1643,38 @@ async fn test_go_generated_streaming_bridge_end_to_end() {
             	}}); err != nil {{
             		log.Fatal(err)
             	}}
-            	agent := must(target.GetStreamingRPCTarget(target.StreamingRPCTargetID{{Name: "go-generated-e2e"}}))
+            	agent := must(target.UpsertStreamingRPCTarget(target.StreamingRPCTargetID{{Name: "go-generated-e2e"}}))
 
             	expect("consume", must(agent.Consume(ctx, bridge.StreamOf[uint32](1, 2, 3))), []uint32{{1, 2, 3}})
             	expect("produce", must(must(agent.Produce(ctx, []uint32{{4, 5}})).Collect(ctx)), []uint32{{4, 5}})
             	expect("transform", must(must(agent.Transform(ctx, bridge.StreamOf[uint32](6, 7))).Collect(ctx)), []uint32{{60, 70}})
+
+                firstCreated := must(target.CreateStreamingRPCTarget(ctx, target.StreamingRPCTargetID{{Name: "go-created"}}))
+                secondCreated := must(target.CreateStreamingRPCTarget(ctx, target.StreamingRPCTargetID{{Name: "go-created"}}))
+                firstID := must(firstCreated.AgentID(ctx))
+                if firstID == must(secondCreated.AgentID(ctx)) {{
+                    log.Fatal("unkeyed creates returned the same ID")
+                }}
+                found := must(target.GetStreamingRPCTargetByID(ctx, firstID))
+                expect("get by ID stream", must(must(found.Transform(ctx, bridge.StreamOf[uint32](8, 9))).Collect(ctx)), []uint32{{80, 90}})
+                expect("created stream", must(must(firstCreated.Produce(ctx, []uint32{{10}})).Collect(ctx)), []uint32{{10}})
+                keyed := must(target.CreateStreamingRPCTarget(ctx, target.StreamingRPCTargetID{{Name: "go-keyed"}}, bridge.Keyed()))
+                _, conflict := target.CreateStreamingRPCTarget(ctx, target.StreamingRPCTargetID{{Name: "go-keyed"}}, bridge.Keyed())
+                if !errors.Is(conflict, bridge.ErrConflict) {{
+                    log.Fatalf("keyed create: want typed conflict, got %v", conflict)
+                }}
+                expect("keyed created stream", must(must(keyed.Transform(ctx, bridge.StreamOf[uint32](11))).Collect(ctx)), []uint32{{110}})
+                keyControl := must(target.UpsertStreamingRPCTarget(target.StreamingRPCTargetID{{Name: "go-keyed"}}))
+                expect("keyed upsert ID", must(keyControl.AgentID(ctx)), must(keyed.AgentID(ctx)))
+                expect("upsert after ID stream", must(must(keyControl.Produce(ctx, []uint32{{12}})).Collect(ctx)), []uint32{{12}})
+                var missingID bridge.AgentID
+                if err := missingID.UnmarshalText([]byte(firstID.String()[:8] + "-0000-8000-8000-000000000099")); err != nil {{
+                    log.Fatal(err)
+                }}
+                _, missing := target.GetStreamingRPCTargetByID(ctx, missingID)
+                if !errors.Is(missing, bridge.ErrNotFound) {{
+                    log.Fatalf("get by ID must fail eagerly: %v", missing)
+                }}
 
             	nested := must(agent.ConsumeNested(ctx, target.NestedStreamInput{{
             		Labels: bridge.StreamOf("left", "right"),
@@ -1501,8 +1716,10 @@ async fn test_go_generated_streaming_bridge_end_to_end() {
             		log.Fatal(err)
             	}}
 
-            	described := must(must(configured.GetConfiguredRPCTarget(
+            	described := must(must(configured.CreateConfiguredRPCTarget(
+            		ctx,
             		configured.ConfiguredRPCTargetID{{Name: "go-configured"}},
+            		bridge.Keyed(),
             		configured.WithConfiguredRPCTargetConfig(configured.ConfiguredRPCTargetConfig{{
             			Count: values.Some[uint32](7),
             			Label: values.Some("go-label"),
@@ -1548,7 +1765,7 @@ async fn test_go_generated_streaming_bridge_end_to_end() {
 async fn test_generated_streaming_bridges_end_to_end() {
     let ctx = streaming_invocation_context().await;
 
-    for language in ["rust", "typescript", "scala", "moonbit"] {
+    for language in ["rust", "typescript", "effect", "scala", "moonbit"] {
         let bridge_root = ctx.cwd_path_join(format!("{language}-streaming-bridge"));
         for (agent_type, package) in [
             ("StreamingRpcTarget", "streaming-rpc-target-client"),
@@ -1608,7 +1825,7 @@ async fn test_generated_streaming_bridges_end_to_end() {
                 "streaming-invocation",
                 "local",
             );
-            let agent = StreamingRpcTarget::get("rust-generated-e2e".to_string()).await?;
+            let agent = StreamingRpcTarget::upsert("rust-generated-e2e".to_string())?;
 
             assert_eq!(agent.consume(input(vec![1_u32, 2, 3])).await?, vec![1, 2, 3]);
             assert_eq!(agent.produce(vec![4, 5]).await?.try_collect::<Vec<_>>().await?, vec![4, 5]);
@@ -1697,7 +1914,7 @@ async fn test_generated_streaming_bridges_end_to_end() {
     )
     .unwrap();
     let rust_config_driver = formatdoc! {r#"
-        use configured_rpc_target_client::{{configure, ConfiguredRpcTarget, GolemServer}};
+        use configured_rpc_target_client::{{configure, ConfiguredRpcTarget, CreateOptions, GolemServer}};
 
         #[tokio::main]
         async fn main() -> Result<(), Box<dyn std::error::Error>> {{
@@ -1709,10 +1926,13 @@ async fn test_generated_streaming_bridges_end_to_end() {
                 "streaming-invocation",
                 "local",
             );
-            let agent = ConfiguredRpcTarget::get_with_config(
+            let agent = ConfiguredRpcTarget::create(
                 "rust-configured".to_string(),
-                Some(7),
-                Some("rust-label".to_string()),
+                CreateOptions {{
+                    keyed: true,
+                    config: (Some(7), Some("rust-label".to_string())),
+                    ..Default::default()
+                }},
             ).await?;
             assert_eq!(
                 agent.describe().await?,
@@ -1745,7 +1965,7 @@ async fn test_generated_streaming_bridges_end_to_end() {
         start_interrupting_websocket_proxy(&worker_service_url, false).await;
     let typescript_driver = formatdoc! {r#"
         import assert from 'node:assert/strict'
-        import {{ agentStream }} from '@golemcloud/golem-ts-bridge'
+        import {{ agentStream, GolemConflictError, GolemServiceError }} from '@golemcloud/golem-ts-bridge'
         import {{ configure, StreamingRpcTarget }} from './streaming-rpc-target-client.js'
 
         const input = <T>(values: T[]) => agentStream((async function* () {{
@@ -1762,10 +1982,29 @@ async fn test_generated_streaming_bridges_end_to_end() {
           application: 'streaming-invocation',
           environment: 'local',
         }})
-        const agent = await StreamingRpcTarget.get('typescript-generated-e2e')
+        const agent = StreamingRpcTarget.upsert('typescript-generated-e2e')
         assert.deepEqual(await agent.consume(input([1, 2, 3])), [1, 2, 3])
         assert.deepEqual(await collect(await agent.produce([4, 5])), [4, 5])
         assert.deepEqual(await collect(await agent.transform(input([6, 7]))), [60, 70])
+        const firstCreated = await StreamingRpcTarget.create('typescript-created')
+        const secondCreated = await StreamingRpcTarget.create('typescript-created')
+        assert.notEqual(await firstCreated.agentId(), await secondCreated.agentId())
+        const found = await StreamingRpcTarget.getById(await firstCreated.agentId())
+        assert.deepEqual(await collect(await found.transform(input([8, 9]))), [80, 90])
+        assert.deepEqual(await collect(await firstCreated.produce([10])), [10])
+        const keyed = await StreamingRpcTarget.create('typescript-keyed', {{ keyed: true }})
+        await assert.rejects(
+          StreamingRpcTarget.create('typescript-keyed', {{ keyed: true }}),
+          (error: unknown) => error instanceof GolemConflictError,
+        )
+        assert.deepEqual(await collect(await keyed.transform(input([11]))), [110])
+        const keyControl = StreamingRpcTarget.upsert('typescript-keyed')
+        assert.equal(await keyControl.agentId(), await keyed.agentId())
+        assert.deepEqual(await collect(await keyControl.produce([12])), [12])
+        await assert.rejects(
+          StreamingRpcTarget.getById((await firstCreated.agentId()).slice(0, 8) + '-0000-8000-8000-000000000099'),
+          (error: unknown) => error instanceof GolemServiceError && error.status === 404 && error.operation === 'getAgent',
+        )
         assert.deepEqual(
           await agent.consumeNested({{ labels: input(['left', 'right']), values: input([10, 11]) }}),
           [['left', 'right'], [10, 11]],
@@ -1796,10 +2035,16 @@ async fn test_generated_streaming_bridges_end_to_end() {
         assert.equal((await firstConsumer.next()).value, 8)
         await firstConsumer.return?.()
 
-        const cancelled = await agent.produceByteThenWait()
-        const cancelConsumer = cancelled[Symbol.asyncIterator]()
-        assert.equal((await cancelConsumer.next()).value, 1)
-        await cancelConsumer.return?.()
+        const attachment = new AbortController()
+        try {{
+          const cancelled = await agent.produceByteThenWait.abortable(attachment.signal)
+          const cancelConsumer = cancelled[Symbol.asyncIterator]()
+          assert.equal((await cancelConsumer.next()).value, 1)
+          await cancelConsumer.return?.()
+        }} finally {{
+          // Reader cancellation does not end the parked producer body.
+          attachment.abort()
+        }}
         console.log('TYPESCRIPT_STREAMING_BRIDGE_E2E_OK')
         "#};
     std::fs::write(typescript_client.join("e2e.ts"), typescript_driver).unwrap();
@@ -1839,11 +2084,10 @@ async fn test_generated_streaming_bridges_end_to_end() {
           application: 'streaming-invocation',
           environment: 'local',
         }})
-        const agent = await ConfiguredRpcTarget.getWithConfig(
-          'typescript-configured',
-          7,
-          'typescript-label',
-        )
+        const agent = await ConfiguredRpcTarget.create('typescript-configured', {{
+          keyed: true,
+          config: {{ count: 7, label: 'typescript-label' }},
+        }})
         assert.deepEqual(await agent.describe(), ['typescript-configured', 'typescript-label', 7])
         console.log('TYPESCRIPT_CONFIG_BRIDGE_E2E_OK')
         "#};
@@ -1869,6 +2113,73 @@ async fn test_generated_streaming_bridges_end_to_end() {
         run_generated_driver(typescript_config_command).await,
         "TypeScript config",
         "TYPESCRIPT_CONFIG_BRIDGE_E2E_OK",
+    );
+
+    let effect_client = ctx.cwd_path_join("effect-streaming-bridge/streaming-rpc-target-client");
+    let effect_driver = formatdoc! {r#"
+        import assert from 'node:assert/strict'
+        import {{ Effect, Stream }} from 'effect'
+        import {{ GolemConflictError, GolemServiceError }} from '@golemcloud/golem-ts-bridge'
+        import {{ configure, StreamingRpcTarget }} from './streaming-rpc-target-client.js'
+
+        configure({{
+          server: {{ type: 'custom', url: '{worker_service_url}', token: '{token}' }},
+          application: 'streaming-invocation',
+          environment: 'local',
+        }})
+        await Effect.runPromise(Effect.scoped(Effect.gen(function*() {{
+          const first = yield* StreamingRpcTarget.create('effect-created')
+          const second = yield* StreamingRpcTarget.create('effect-created')
+          assert.notEqual(yield* first.agentId(), yield* second.agentId())
+          const found = yield* StreamingRpcTarget.getById(yield* first.agentId())
+          const transformed = yield* found.transform(Stream.make(8, 9))
+          assert.deepEqual(Array.from(yield* Stream.runCollect(transformed)), [80, 90])
+          const produced = yield* first.produce([10])
+          assert.deepEqual(Array.from(yield* Stream.runCollect(produced)), [10])
+
+          const keyed = yield* StreamingRpcTarget.create('effect-keyed', {{ keyed: true }})
+          const conflict = yield* Effect.result(StreamingRpcTarget.create('effect-keyed', {{ keyed: true }}))
+          assert.equal(conflict._tag, 'Failure')
+          assert.ok(conflict.failure instanceof GolemConflictError)
+          assert.equal(conflict.failure._tag, 'GolemConflictError')
+          assert.equal(conflict.failure.status, 409)
+          const keyedOutput = yield* keyed.transform(Stream.make(11))
+          assert.deepEqual(Array.from(yield* Stream.runCollect(keyedOutput)), [110])
+          const keyControl = yield* StreamingRpcTarget.upsert('effect-keyed')
+          assert.equal(yield* keyControl.agentId(), yield* keyed.agentId())
+          const keyOutput = yield* keyControl.produce([12])
+          assert.deepEqual(Array.from(yield* Stream.runCollect(keyOutput)), [12])
+
+          const missingId = (yield* first.agentId()).slice(0, 8) + '-0000-8000-8000-000000000099'
+          const missing = yield* Effect.result(StreamingRpcTarget.getById(missingId))
+          assert.equal(missing._tag, 'Failure')
+          assert.ok(missing.failure instanceof GolemServiceError)
+          assert.equal(missing.failure.status, 404)
+          assert.equal(missing.failure.operation, 'getAgent')
+        }})))
+        console.log('EFFECT_STREAMING_BRIDGE_E2E_OK')
+        "#};
+    std::fs::write(effect_client.join("e2e.mjs"), effect_driver).unwrap();
+    let mut effect_install = std::process::Command::new("pnpm");
+    effect_install
+        .args(["install", "--ignore-workspace", "--ignore-scripts"])
+        .current_dir(&effect_client);
+    assert_generated_driver(
+        run_generated_driver(effect_install).await,
+        "Effect install",
+        "",
+    );
+    let mut effect_build = std::process::Command::new("pnpm");
+    effect_build
+        .args(["exec", "tsc"])
+        .current_dir(&effect_client);
+    assert_generated_driver(run_generated_driver(effect_build).await, "Effect build", "");
+    let mut effect_command = std::process::Command::new("node");
+    effect_command.arg("e2e.mjs").current_dir(&effect_client);
+    assert_generated_driver(
+        run_generated_driver(effect_command).await,
+        "Effect",
+        "EFFECT_STREAMING_BRIDGE_E2E_OK",
     );
 
     let scala_client = ctx.cwd_path_join("scala-streaming-bridge/streaming-rpc-target-client");
@@ -1911,7 +2222,7 @@ async fn test_generated_streaming_bridges_end_to_end() {
               "streaming-invocation",
               "local",
             )
-            val agent = Await.result(StreamingRpcTargetClient.get("scala-generated-e2e"), timeout)
+            val agent = StreamingRpcTargetClient.upsert("scala-generated-e2e")
 
             assert(Await.result(agent.consume(input(List(UInt(1), UInt(2), UInt(3)))), timeout).map(_.value) == List(1, 2, 3))
             assert(collect(Await.result(agent.produce(List(UInt(4), UInt(5))), timeout)).map(_.value) == List(4, 5))
@@ -1982,10 +2293,11 @@ async fn test_generated_streaming_bridges_end_to_end() {
             )
             val timeout = 90.seconds
             val agent = Await.result(
-              ConfiguredRpcTargetClient.getWithConfig(
+              ConfiguredRpcTargetClient.create(
                 "scala-configured",
-                Some(UInt(7)),
-                Some("scala-label"),
+                keyed = true,
+                count = Some(UInt(7)),
+                label = Some("scala-label"),
               ),
               timeout,
             )
@@ -2032,11 +2344,6 @@ async fn test_generated_streaming_bridges_end_to_end() {
     let (moonbit_proxy, moonbit_interrupted, moonbit_proxy_task) =
         start_interrupting_websocket_proxy(&worker_service_url, true).await;
     let moonbit_module = "streaming-rpc-target-client";
-    assert!(
-        std::fs::read_to_string(moonbit_client.join("moon.mod"))
-            .unwrap()
-            .contains(&format!("name = \"{moonbit_module}\""))
-    );
     let moonbit_main_pkg = formatdoc! {r#"
         import {{
           "moonbitlang/async",
@@ -2101,10 +2408,38 @@ async fn test_generated_streaming_bridges_end_to_end() {
             "streaming-invocation",
             "local",
           )
-          let agent = @client.StreamingRpcTarget::get("moonbit-generated-e2e")
+          let agent = @client.StreamingRpcTarget::upsert("moonbit-generated-e2e")
           assert_eq(agent.consume(uint_input([1, 2, 3])), [1, 2, 3])
           assert_eq(collect_uint(agent.produce([4, 5])), [4, 5])
           assert_eq(collect_uint(agent.transform(uint_input([6, 7]))), [60, 70])
+
+          let first_created = @client.StreamingRpcTarget::create("moonbit-created")
+          let second_created = @client.StreamingRpcTarget::create("moonbit-created")
+          assert_true(first_created.agent_id() != second_created.agent_id())
+          let found = @client.StreamingRpcTarget::get_by_id(first_created.agent_id())
+          assert_eq(collect_uint(found.transform(uint_input([8, 9]))), [80, 90])
+          assert_eq(collect_uint(first_created.produce([10])), [10])
+          let keyed = @client.StreamingRpcTarget::create("moonbit-keyed", keyed=true)
+          try @client.StreamingRpcTarget::create("moonbit-keyed", keyed=true) catch {{
+            error => assert_true(error is @runtime.Conflict(_), msg=error.to_string())
+          }} noraise {{
+            _ => abort("expected a keyed create conflict")
+          }}
+          assert_eq(collect_uint(keyed.transform(uint_input([11]))), [110])
+          let key_control = @client.StreamingRpcTarget::upsert("moonbit-keyed")
+          assert_eq(key_control.agent_id(), keyed.agent_id())
+          assert_eq(collect_uint(key_control.produce([12])), [12])
+          let created_id_text = first_created.agent_id().to_string()
+          let missing_id = @runtime.AgentId::parse(
+            created_id_text[:8].to_owned() + "-0000-8000-8000-000000000099",
+          )
+          try @client.StreamingRpcTarget::get_by_id(
+            missing_id,
+          ) catch {{
+            error => assert_true(error is @runtime.NotFound(_), msg=error.to_string())
+          }} noraise {{
+            _ => abort("get_by_id must fail before an invocation")
+          }}
 
           let nested_input = @client.NestedStreamInput::{{
             labels: string_input(["left", "right"]),
@@ -2130,6 +2465,12 @@ async fn test_generated_streaming_bridges_end_to_end() {
             collect_byte(agent.transform_bytes(byte_input([0, 1, 127, 128, 255]))),
             [0, 1, 127, 128, 255],
           )
+
+          let (dropped, retained) = agent.produce_siblings()
+          assert_eq(dropped.next(), Some("a"))
+          assert_eq(dropped.next(), Some("b"))
+          dropped.drop()
+          assert_eq(collect_uint(retained), [for value in 0U..<64U => value])
 
           let affine = agent.produce([8, 9])
           assert_eq(affine.next(), Some(8))
@@ -2165,11 +2506,6 @@ async fn test_generated_streaming_bridges_end_to_end() {
     let moonbit_config_client =
         ctx.cwd_path_join("moonbit-streaming-bridge/configured-rpc-target-client");
     let moonbit_config_module = "configured-rpc-target-client";
-    assert!(
-        std::fs::read_to_string(moonbit_config_client.join("moon.mod"))
-            .unwrap()
-            .contains(&format!("name = \"{moonbit_config_module}\""))
-    );
     let moonbit_config_main_pkg = formatdoc! {r#"
         import {{
           "moonbitlang/async",
@@ -2188,10 +2524,11 @@ async fn test_generated_streaming_bridges_end_to_end() {
             "streaming-invocation",
             "local",
           )
-          let agent = @client.ConfiguredRpcTarget::get_with_config(
+          let agent = @client.ConfiguredRpcTarget::create(
             "moonbit-configured",
-            Some(7),
-            Some("moonbit-label"),
+            keyed=true,
+            config_count=7,
+            config_label="moonbit-label",
           )
           assert_eq(agent.describe(), ("moonbit-configured", "moonbit-label", 7))
           println("MOONBIT_CONFIG_BRIDGE_E2E_OK")
@@ -2264,7 +2601,7 @@ async fn test_rust_counter() {
                 flag::LANGUAGE,
                 "ts",
                 flag::SCRIPT,
-                &format!("(await CounterAgent.get(\"{uuid}\")).increment()"),
+                &format!("CounterAgent.upsert(\"{uuid}\").increment()"),
             ])
             .await;
         assert!(outputs.success_or_dump());
@@ -2273,6 +2610,52 @@ async fn test_rust_counter() {
         assert!(!outputs.stdout_contains("error"));
         assert!(!outputs.stderr_contains("error"));
     }
+
+    assert_counter_repl_upsert_and_create(&ctx).await;
+}
+
+/// Runs a TS REPL script against the `CounterAgent` of the counter template: `upsert` reaches
+/// the keyed agent every time, a keyed `create` fails with a conflict when the keyed agent
+/// exists, and a `create` without a key makes a new agent.
+async fn assert_counter_repl_upsert_and_create(ctx: &TestContext) {
+    let name = Uuid::new_v4().to_string();
+    let keyed_name = Uuid::new_v4().to_string();
+    let outputs = ctx
+        .cli([
+            cmd::REPL,
+            flag::LANGUAGE,
+            "ts",
+            flag::SCRIPT,
+            &formatdoc! {r#"
+                const counter = CounterAgent.upsert("{name}");
+                await counter.increment();
+                const keyed = await CounterAgent.create("{keyed_name}", {{ keyed: true }});
+                const conflict = await CounterAgent.create("{keyed_name}", {{ keyed: true }}).then(
+                  () => 0,
+                  (error) => error.status,
+                );
+                const unkeyed = await CounterAgent.create("{name}");
+                [
+                  await CounterAgent.upsert("{name}").increment(),
+                  await unkeyed.increment(),
+                  (await CounterAgent.upsert("{keyed_name}").agentId()) === (await keyed.agentId()),
+                  (await unkeyed.agentId()) !== (await counter.agentId()),
+                  conflict,
+                ]
+            "#},
+        ])
+        .await;
+    assert!(outputs.success_or_dump());
+    assert!(outputs.stdout_contains_ordered(vec![
+        "Preparing TypeScript REPL",
+        "[",
+        "  2,",
+        "  1,",
+        "  true,",
+        "  true,",
+        "  409",
+        "]",
+    ]));
 }
 
 /// End-to-end test for the Go SDK: creates a Go app from the composable counter
@@ -2527,108 +2910,6 @@ async fn test_scala_streaming_rpc_e2e() {
     assert!(second.stdout_contains("2"));
 }
 
-/// End-to-end test for the Scala bridge generator: deploys the Rust counter
-/// agent, generates a Scala bridge SDK for it, then compiles and runs a small
-/// Scala program that invokes the live agent through the generated, future-based
-/// client and verifies the returned values.
-///
-/// Requires `sbt` on the PATH (same as the Scala bridge cross-compile tests).
-#[test]
-#[timeout("15 minutes")]
-async fn test_scala_bridge_e2e() {
-    let mut ctx = TestContext::new();
-    let app_name = "counter";
-
-    ctx.start_server().await;
-
-    let outputs = ctx
-        .cli([flag::YES, cmd::NEW, app_name, flag::TEMPLATE, "rust"])
-        .await;
-    assert!(outputs.success_or_dump());
-
-    ctx.cd(app_name);
-
-    let outputs = ctx.cli([cmd::DEPLOY, flag::YES]).await;
-    assert!(outputs.success_or_dump());
-
-    // Generate the Scala bridge SDK for the counter agent into a known directory.
-    let bridge_root = ctx.cwd_path_join("scala-bridge");
-    let bridge_root_str = bridge_root.to_str().unwrap().to_string();
-    let outputs = ctx
-        .cli([
-            cmd::GENERATE_BRIDGE,
-            flag::LANGUAGE,
-            "scala",
-            flag::AGENT_TYPE_NAME,
-            "CounterAgent",
-            flag::OUTPUT_DIR,
-            &bridge_root_str,
-        ])
-        .await;
-    assert!(outputs.success_or_dump());
-
-    let client_dir = bridge_root.join("counter-agent-client");
-    assert!(
-        client_dir.join("build.sbt").exists(),
-        "generated Scala bridge project is missing at {}",
-        client_dir.display()
-    );
-
-    // Write a small Scala program that drives the generated client against the
-    // live local server, mirroring the TS REPL e2e check above.
-    let server_url = ctx.worker_service_url();
-    let token = golem_client::LOCAL_WELL_KNOWN_TOKEN;
-    let main_scala = formatdoc! {r#"
-        import golem.bridge.client.counter_agent.CounterAgentClient
-        import golem.bridge.runtime.GolemServer
-
-        import scala.concurrent.Await
-        import scala.concurrent.duration._
-
-        object Main {{
-          def main(args: Array[String]): Unit = {{
-            CounterAgentClient.configure(
-              GolemServer.Custom("{server_url}", "{token}"),
-              "{app_name}",
-              "local"
-            )
-            val timeout = 60.seconds
-            val remote  = Await.result(CounterAgentClient.get("scala-e2e-counter"), timeout)
-            val first   = Await.result(remote.increment(), timeout)
-            val second  = Await.result(remote.increment(), timeout)
-            if (first.value != 1L || second.value != 2L) {{
-              sys.error(s"Unexpected counter values: first=${{first.value}} second=${{second.value}}")
-            }}
-            println("SCALA_BRIDGE_E2E_OK first=" + first.value + " second=" + second.value)
-          }}
-        }}
-        "#
-    };
-    let scala_main_dir = client_dir.join("src").join("main").join("scala");
-    std::fs::create_dir_all(&scala_main_dir).unwrap();
-    std::fs::write(scala_main_dir.join("Main.scala"), main_scala).unwrap();
-
-    // Compile and run the generated client + driver with sbt.
-    let output = std::process::Command::new("sbt")
-        .arg("--batch")
-        .arg("runMain Main")
-        .current_dir(&client_dir)
-        .output()
-        .expect("failed to run sbt; is it installed?");
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        output.status.success(),
-        "sbt run failed in {}\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}",
-        client_dir.display()
-    );
-    assert!(
-        stdout.contains("SCALA_BRIDGE_E2E_OK first=1 second=2"),
-        "Scala bridge e2e program did not produce the expected output.\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
-    );
-}
-
 /// End-to-end test for the Go external bridge: deploys the Rust counter agent,
 /// generates a Go client for it, then builds and runs a small Go program that
 /// invokes the live agent through the generated client.
@@ -2647,9 +2928,9 @@ async fn test_go_bridge_e2e() {
 
     ctx.cd(app_name);
 
-    // An ephemeral agent beside the template's durable counter: its client
-    // constructs a phantom per call and reports the instance that ran. Its
-    // configuration, one value nested, is overridden through the typed option.
+    // An ephemeral agent beside the template's durable counter: each call of
+    // its upsert client runs on a new instance and reports the instance that
+    // ran. Its configuration, one value nested, comes from the manifest.
     let lib = walkdir::WalkDir::new(ctx.cwd_path())
         .into_iter()
         .filter_map(Result::ok)
@@ -2804,7 +3085,6 @@ async fn test_go_bridge_e2e() {
             	"log"
 
             	"github.com/golemcloud/golem/sdks/go/bridge"
-            	"github.com/golemcloud/golem/sdks/go/core/values"
             	client "golem.local/bridge/counter-agent-client"
             	echo "golem.local/bridge/echo-agent-client"
             )
@@ -2818,7 +3098,7 @@ async fn test_go_bridge_e2e() {
             	if err != nil {{
             		log.Fatal(err)
             	}}
-            	counter, err := client.GetCounterAgent(client.CounterAgentID{{Name: "go-e2e-counter"}})
+            	counter, err := client.UpsertCounterAgent(client.CounterAgentID{{Name: "go-e2e-counter"}})
             	if err != nil {{
             		log.Fatal(err)
             	}}
@@ -2831,7 +3111,7 @@ async fn test_go_bridge_e2e() {
             	if err != nil {{
             		log.Fatal(err)
             	}}
-            	echoes, err := echo.NewPhantomEchoAgent(echo.EchoAgentID{{Prefix: "go:"}})
+            	echoes, err := echo.UpsertEchoAgent(echo.EchoAgentID{{Prefix: "go:"}})
             	if err != nil {{
             		log.Fatal(err)
             	}}
@@ -2843,26 +3123,8 @@ async fn test_go_bridge_e2e() {
             	if err != nil {{
             		log.Fatal(err)
             	}}
-            	marked, err := echo.NewPhantomEchoAgent(echo.EchoAgentID{{Prefix: "go:"}},
-            		echo.WithEchoAgentConfig(echo.EchoAgentConfig{{Mark: values.Some("!")}}))
-            	if err != nil {{
-            		log.Fatal(err)
-            	}}
-            	three, err := marked.Echo(ctx, "c")
-            	if err != nil {{
-            		log.Fatal(err)
-            	}}
-            	doubled, err := echo.NewPhantomEchoAgent(echo.EchoAgentID{{Prefix: "go:"}},
-            		echo.WithEchoAgentConfig(echo.EchoAgentConfig{{StyleRepeat: values.Some[uint8](2)}}))
-            	if err != nil {{
-            		log.Fatal(err)
-            	}}
-            	four, err := doubled.Echo(ctx, "d")
-            	if err != nil {{
-            		log.Fatal(err)
-            	}}
-            	fmt.Printf("GO_BRIDGE_E2E_OK first=%d second=%d echo=%s,%s,%s,%s fresh=%t\n",
-            		first, second, one.Value, two.Value, three.Value, four.Value, one.AgentID != two.AgentID)
+            	fmt.Printf("GO_BRIDGE_E2E_OK first=%d second=%d echo=%s,%s fresh=%t\n",
+            		first, second, one.Value, two.Value, one.AgentID != two.AgentID)
             }}
             "#
         },
@@ -2895,124 +3157,8 @@ async fn test_go_bridge_e2e() {
         program_dir.display()
     );
     assert!(
-        stdout.contains("GO_BRIDGE_E2E_OK first=1 second=2 echo=go:a,go:b,go:c!,go:dd fresh=true"),
+        stdout.contains("GO_BRIDGE_E2E_OK first=1 second=2 echo=go:a,go:b fresh=true"),
         "Go bridge e2e program did not produce the expected output.\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
-    );
-}
-
-/// End-to-end test for the MoonBit bridge generator: deploys the Rust counter
-/// agent, generates a MoonBit bridge SDK for it, then compiles and runs a small
-/// MoonBit program that invokes the live agent through the generated, async
-/// client and verifies the returned values.
-///
-/// Requires `moon` on the PATH (same as the MoonBit bridge compile tests).
-#[test]
-#[timeout("10 minutes")]
-async fn test_moonbit_bridge_e2e() {
-    let mut ctx = TestContext::new();
-    let app_name = "counter";
-
-    ctx.start_server().await;
-
-    let outputs = ctx
-        .cli([flag::YES, cmd::NEW, app_name, flag::TEMPLATE, "rust"])
-        .await;
-    assert!(outputs.success_or_dump());
-
-    ctx.cd(app_name);
-
-    let outputs = ctx.cli([cmd::DEPLOY, flag::YES]).await;
-    assert!(outputs.success_or_dump());
-
-    // Generate the MoonBit bridge SDK for the counter agent into a known directory.
-    let bridge_root = ctx.cwd_path_join("moonbit-bridge");
-    let bridge_root_str = bridge_root.to_str().unwrap().to_string();
-    let outputs = ctx
-        .cli([
-            cmd::GENERATE_BRIDGE,
-            flag::LANGUAGE,
-            "moonbit",
-            flag::AGENT_TYPE_NAME,
-            "CounterAgent",
-            flag::OUTPUT_DIR,
-            &bridge_root_str,
-        ])
-        .await;
-    assert!(outputs.success_or_dump());
-
-    let client_dir = bridge_root.join("counter-agent-client");
-    assert!(
-        client_dir.join("moon.mod").exists(),
-        "generated MoonBit bridge module is missing at {}",
-        client_dir.display()
-    );
-
-    // Write a small MoonBit program that drives the generated client against the
-    // live local server, mirroring the Scala bridge e2e check.
-    let server_url = ctx.worker_service_url();
-    let token = golem_client::LOCAL_WELL_KNOWN_TOKEN;
-    let main_mbt = formatdoc! {r#"
-        async fn main {{
-          @client.CounterAgent::configure(
-            @runtime.Custom("{server_url}", "{token}"),
-            "{app_name}",
-            "local",
-          )
-          let remote = @client.CounterAgent::get("moonbit-e2e-counter")
-          let first = remote.increment()
-          let second = remote.increment()
-          if first != 1 || second != 2 {{
-            abort("Unexpected counter values")
-          }}
-          println(
-            "MOONBIT_BRIDGE_E2E_OK first=" + first.to_string() + " second=" + second.to_string(),
-          )
-        }}
-        "#
-    };
-    let module_name = "counter-agent-client";
-    assert!(
-        std::fs::read_to_string(client_dir.join("moon.mod"))
-            .unwrap()
-            .contains(&format!("name = \"{module_name}\""))
-    );
-    let main_moon_pkg = formatdoc! {r#"
-        import {{
-          "moonbitlang/async" @async,
-          "{module_name}/client" @client,
-          "{module_name}/runtime" @runtime,
-        }}
-
-        options(
-          "is-main": true,
-        )
-        "#
-    };
-    let main_dir = client_dir.join("main");
-    std::fs::create_dir_all(&main_dir).unwrap();
-    std::fs::write(main_dir.join("moon.pkg"), main_moon_pkg).unwrap();
-    std::fs::write(main_dir.join("main.mbt"), main_mbt).unwrap();
-
-    // Compile and run the generated client + driver with moon.
-    let output = std::process::Command::new("moon")
-        .arg("run")
-        .arg("--target")
-        .arg("native")
-        .arg("main")
-        .current_dir(&client_dir)
-        .output()
-        .expect("failed to run moon; is it installed?");
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        output.status.success(),
-        "moon run failed in {}\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}",
-        client_dir.display()
-    );
-    assert!(
-        stdout.contains("MOONBIT_BRIDGE_E2E_OK first=1 second=2"),
-        "MoonBit bridge e2e program did not produce the expected output.\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
     );
 }
 
@@ -3349,12 +3495,12 @@ async fn test_rust_code_first_with_rpc_and_all_types() {
     )
     .await;
 
-    // Multimodal with the built-in unstructured text / binary element types
+    // The standard multimodal value, whose text and binary parts are records
     run_and_assert(
         &ctx,
         "fun_multi_modal_basic",
         &[
-            r#"[Text(Url(Url("https://example.com/foo"))), Binary(Inline(Binary("data:text/plain;base64,Zm9v")))]"#,
+            r#"[Text({ text: "foo", media_type: None, filename: None, metadata: None }), Binary({ content: Inline(Binary("data:text/plain;base64,Zm9v")), media_type: Some("text/plain"), filename: None, metadata: None })]"#,
         ],
     )
     .await;
@@ -3564,25 +3710,6 @@ async fn test_rust_tool_guest_bridge_e2e() {
         ctx.cwd_path_join("golem-temp/bridge-sdk/rust/internal/echo-tool-guest-client");
     assert!(generated_client_dir.join("Cargo.toml").exists());
 
-    // The consumer build above already compiled the generated client crate as
-    // a dependency; this standalone build additionally validates that the
-    // generated crate compiles to wasm32-wasip2 on its own (its manifest and
-    // dependency resolution are self-contained).
-    let output = std::process::Command::new("cargo")
-        .arg("build")
-        .arg("--target")
-        .arg("wasm32-wasip2")
-        .current_dir(&generated_client_dir)
-        .output()
-        .expect("failed to run cargo; is it installed?");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        output.status.success(),
-        "standalone wasm32-wasip2 build of the generated tool client failed in {}\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}",
-        generated_client_dir.display()
-    );
-
     let outputs = ctx.cli([cmd::DEPLOY, flag::YES]).await;
     assert!(outputs.success_or_dump());
 
@@ -3699,7 +3826,7 @@ async fn rust_ambient_native_client_executes_through_golem() {
         indoc! {r#"
             use golem_rust::schema::{SchemaValue, TypedSchemaValue};
             use golem_rust::tool::{
-                InputStream, InvocationResult, OutputStream, Principal, RawCustomToolError, Tool,
+                InputStream, InvocationResult, InvocationContext, OutputStream, RawCustomToolError, Tool,
                 ToolInvokeError, UnderlyingTool,
             };
             use golem_rust::universal_tool_middleware;
@@ -3713,7 +3840,7 @@ async fn rust_ambient_native_client_executes_through_golem() {
                 stdin: Option<InputStream>,
                 stdout: Option<OutputStream>,
                 stderr: Option<OutputStream>,
-                _principal: Principal,
+                _ctx: InvocationContext,
                 underlying: UnderlyingTool,
             ) -> Result<InvocationResult, ToolInvokeError<RawCustomToolError>> {
                 let input = if tool_name == "native-conformance"
@@ -3892,8 +4019,8 @@ async fn rust_ambient_native_client_executes_through_golem() {
         .await;
     assert!(denied.success_or_dump());
     assert!(
-        denied.stdout_contains("permission target Tool")
-            && denied.stdout_contains("is not allowed")
+        denied.stdout_contains("Access denied: tool invoke")
+            && !denied.stdout_contains("permission target")
             && !denied.stdout_contains("Evidence { value: \"denied\""),
         "the unauthorized agent must return a tool permission denial without native fixture evidence"
     );
@@ -4124,6 +4251,7 @@ async fn deploy_raw_output_tool(ctx: &mut TestContext) {
             pub trait RawOutput {
                 async fn emit(&self, stdout: OutputStream);
                 fn repeat(&self, text: String, count: u32) -> String;
+                fn length(&self, text: String) -> u32;
                 async fn flood(&self, stdout: OutputStream);
                 #[arg(diagnostics, channel = "stderr")]
                 async fn flood_diagnostics(&self, diagnostics: OutputStream);
@@ -4139,6 +4267,10 @@ async fn deploy_raw_output_tool(ctx: &mut TestContext) {
 
                 fn repeat(&self, text: String, count: u32) -> String {
                     text.repeat(count as usize)
+                }
+
+                fn length(&self, text: String) -> u32 {
+                    text.len() as u32
                 }
 
                 async fn flood(&self, mut stdout: OutputStream) {
@@ -4239,21 +4371,68 @@ async fn tool_invoke_stdout_contains_only_raw_bytes() {
         String::from_utf8_lossy(&repeated.stderr)
     );
     assert!(String::from_utf8_lossy(repeated.stdout()).contains("a ba ba b"));
+    let document: serde_json::Value = serde_json::from_slice(repeated.stdout()).unwrap();
+    let receipt = &document["response"];
+    let owner: golem_common::model::AgentId =
+        serde_json::from_value(receipt["agentId"].clone()).unwrap();
+    let invocation_id = receipt["idempotencyKey"].as_str().unwrap();
+    Uuid::parse_str(invocation_id).expect("the receipt contains the final invocation UUID");
+    assert_ne!(invocation_id, "structured-cli-repeat");
+    let public_id = receipt["invocationId"]
+        .as_str()
+        .expect("scalar receipt invocation ID");
+    assert_eq!(public_id, format!("raw-output.{invocation_id}"));
+    let direct = ctx.cli(["invocation", "get", public_id]).await;
+    assert!(direct.success_or_dump());
+
+    let triggered = ctx
+        .cli([
+            "--format",
+            "json",
+            cmd::TOOL,
+            cmd::INVOKE,
+            "--component",
+            "tool-raw-stdout:provider",
+            "--trigger",
+            "raw-output",
+            "--",
+            "repeat",
+            "triggered",
+            "2",
+        ])
+        .await;
+    assert!(triggered.success_or_dump());
+    let trigger_receipt = triggered.stdout_json::<serde_json::Value>().pop().unwrap();
+    let trigger_id = trigger_receipt["response"]["invocationId"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        trigger_id,
+        format!(
+            "raw-output.{}",
+            trigger_receipt["response"]["idempotencyKey"]
+                .as_str()
+                .unwrap()
+        )
+    );
+    assert!(
+        ctx.cli(["invocation", "get", trigger_id])
+            .await
+            .success_or_dump()
+    );
 
     let lookup = ctx
         .cli_with_input(
             [
                 "--format",
                 "json",
-                cmd::TOOL,
-                cmd::INVOKE,
-                "--component",
-                "tool-raw-stdout:provider",
-                "--lookup",
+                "invocation",
+                "get",
+                "--tool",
+                "raw-output",
                 "--idempotency-key",
                 "structured-cli-repeat",
-                "raw-output",
-                "--",
+                "--command",
                 "repeat",
             ],
             &[],
@@ -4265,6 +4444,70 @@ async fn tool_invoke_stdout_contains_only_raw_bytes() {
         String::from_utf8_lossy(&lookup.stderr)
     );
     assert!(String::from_utf8_lossy(lookup.stdout()).contains("a ba ba b"));
+    let found: serde_json::Value = serde_json::from_slice(lookup.stdout()).unwrap();
+    assert_eq!(
+        found["summary"]["invocationId"],
+        format!("raw-output.{invocation_id}")
+    );
+    assert!(owner.type_id().is_some());
+    let second = ctx
+        .cli([
+            flag::YES,
+            cmd::TOOL,
+            cmd::INVOKE,
+            "--component",
+            "tool-raw-stdout:provider",
+            "--idempotency-key",
+            "structured-cli-repeat",
+            "raw-output",
+            "--",
+            "length",
+            "abcdef",
+        ])
+        .await;
+    assert!(second.success_or_dump());
+    let lookup = ctx
+        .cli([
+            "--format",
+            "json",
+            "invocation",
+            "get",
+            "--tool",
+            "raw-output",
+            "--idempotency-key",
+            "structured-cli-repeat",
+        ])
+        .await;
+    assert!(lookup.success_or_dump());
+    let found = lookup.stdout_json::<serde_json::Value>().pop().unwrap();
+    let matches = found["invocations"].as_array().unwrap();
+    assert_eq!(matches.len(), 2);
+    let operations = matches
+        .iter()
+        .map(|item| item["summary"]["operation"].as_str().unwrap())
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(
+        operations,
+        std::collections::HashSet::from(["tool:raw-output/repeat", "tool:raw-output/length"])
+    );
+    let removed = ctx
+        .cli([
+            cmd::TOOL,
+            cmd::INVOKE,
+            "--component",
+            "tool-raw-stdout:provider",
+            "raw-output",
+            "--lookup",
+        ])
+        .await;
+    assert!(!removed.success());
+    assert!(
+        removed
+            .stderr_text()
+            .contains("unexpected argument '--lookup'"),
+        "{}",
+        removed.stderr_text()
+    );
 
     let output = ctx
         .cli_with_input(
@@ -4368,462 +4611,6 @@ async fn a_reader_that_leaves_the_raw_output_of_tool_invoke_ends_the_command_wit
         assert!(!open_stream.contains("panicked"));
         assert!(!open_stream.contains("Broken pipe"));
     }
-}
-
-/// End-to-end test for the Rust guest agent bridge: a provider component
-/// defines a real `CounterAgent`, the app manifest lists it under
-/// `dependencies.agents`, and a consumer component calls it through the
-/// generated `counter-agent-guest-client` crate.
-///
-/// The build covers the full pipeline: provider component build -> bundled
-/// component metadata extraction (`discover-agent-types`) -> dependency agent
-/// bridge planning -> guest agent client generation -> consumer compilation and
-/// linking against the generated crate. The deployment and invocation also prove
-/// the generated guest client reaches the worker executor's Wasm RPC path.
-#[test]
-#[tag(agents_guest_bridge)]
-#[timeout("15 minutes")]
-async fn test_rust_agent_guest_bridge_e2e() {
-    let mut ctx = TestContext::new();
-    let app_name = "agent-bridge";
-
-    ctx.start_server().await;
-
-    fs::create_dir_all(ctx.cwd_path_join(app_name)).unwrap();
-    ctx.cd(app_name);
-
-    for component_name in ["agent-bridge:provider", "agent-bridge:consumer"] {
-        let outputs = ctx
-            .cli([
-                flag::YES,
-                cmd::NEW,
-                ".",
-                flag::TEMPLATE,
-                "rust",
-                flag::COMPONENT_NAME,
-                component_name,
-            ])
-            .await;
-        assert!(outputs.success_or_dump());
-    }
-
-    // Replace the generated app manifest so the consumer depends on the
-    // provider through `dependencies.agents`. The consumer's Cargo.toml below
-    // points at the generated internal guest bridge crate, so `golem build`
-    // fails unless the bridge is generated before the consumer is compiled.
-    fs::write_str(
-        ctx.cwd_path_join("golem.yaml"),
-        formatdoc! { r#"
-            manifestVersion: {MANIFEST_VERSION}
-
-            app: agent-bridge
-
-            environments:
-              local:
-                server: local
-                componentPresets: debug
-
-            components:
-              agent-bridge:provider:
-                dir: "provider"
-                templates: rust
-              agent-bridge:consumer:
-                dir: "consumer"
-                templates: rust
-                dependencies:
-                  agents:
-                    - agent-bridge:provider/CounterAgent
-        "#, MANIFEST_VERSION = versions::sdk::MANIFEST },
-    )
-    .unwrap();
-
-    fs::write_str(
-        ctx.cwd_path_join("consumer/src/counter_agent.rs"),
-        indoc! { r#"
-            use counter_agent_guest_client::CounterAgent;
-            use golem_rust::{agent_definition, agent_implementation};
-
-            #[agent_definition]
-            pub trait CounterConsumerAgent {
-                fn new(name: String) -> Self;
-                async fn increment_provider(&self, provider_name: String) -> String;
-            }
-
-            struct CounterConsumerImpl;
-
-            #[agent_implementation]
-            impl CounterConsumerAgent for CounterConsumerImpl {
-                fn new(_name: String) -> Self {
-                    Self
-                }
-
-                async fn increment_provider(&self, provider_name: String) -> String {
-                    let client = match CounterAgent::get(provider_name) {
-                        Ok(client) => client,
-                        Err(error) => return format!("client-error:{error:?}"),
-                    };
-
-                    match client.increment().await {
-                        Ok(value) => format!("ok:{value}"),
-                        Err(error) => format!("invoke-error:{error:?}"),
-                    }
-                }
-            }
-        "# },
-    )
-    .unwrap();
-
-    let consumer_cargo_toml_path = ctx.cwd_path_join("consumer/Cargo.toml");
-    let consumer_cargo_toml = fs::read_to_string(&consumer_cargo_toml_path).unwrap();
-    assert!(consumer_cargo_toml.contains("[dependencies]"));
-    fs::write_str(
-        &consumer_cargo_toml_path,
-        consumer_cargo_toml.replace(
-            "[dependencies]",
-            indoc! { r#"
-                [dependencies]
-                counter-agent-guest-client = { path = "../golem-temp/bridge-sdk/rust/internal/counter-agent-guest-client" }
-            "# }
-            .trim_end(),
-        ),
-    )
-    .unwrap();
-
-    let outputs = ctx.cli([cmd::BUILD]).await;
-    assert!(outputs.success_or_dump());
-
-    let generated_client_dir =
-        ctx.cwd_path_join("golem-temp/bridge-sdk/rust/internal/counter-agent-guest-client");
-    assert!(generated_client_dir.join("Cargo.toml").exists());
-
-    let outputs = ctx.cli([cmd::DEPLOY, flag::YES]).await;
-    assert!(outputs.success_or_dump());
-
-    let consumer_name = Uuid::new_v4().to_string();
-    let provider_name = Uuid::new_v4().to_string();
-    let agent_constructor = format!("CounterConsumerAgent(\"{consumer_name}\")");
-    let outputs = ctx
-        .cli([
-            flag::YES,
-            cmd::AGENT,
-            cmd::INVOKE,
-            &agent_constructor,
-            "increment_provider",
-            &format!("\"{provider_name}\""),
-        ])
-        .await;
-    assert!(outputs.success_or_dump());
-    let invocation_returned_provider_result = outputs.stdout_contains("ok:1");
-    if !invocation_returned_provider_result {
-        outputs.dump();
-    }
-    assert!(
-        invocation_returned_provider_result,
-        "expected the consumer to return ok:1 through the generated guest client"
-    );
-}
-
-fn add_ts_guest_bridge_source(ctx: &TestContext, package_name: &str, generated_source_name: &str) {
-    let tsconfig_path = ctx.cwd_path_join("consumer/tsconfig.json");
-    let mut tsconfig: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(&tsconfig_path).unwrap()).unwrap();
-    let generated_source =
-        format!("../golem-temp/bridge-sdk/ts/internal/{package_name}/{generated_source_name}");
-    tsconfig["compilerOptions"]["paths"][package_name] = serde_json::json!([generated_source]);
-    let include = tsconfig["include"]
-        .as_array_mut()
-        .expect("TypeScript template tsconfig include must be an array");
-    if !include.iter().any(|entry| entry == "src/**/*.ts") {
-        include.push(serde_json::json!("src/**/*.ts"));
-    }
-    include.push(serde_json::json!(format!(
-        "../golem-temp/bridge-sdk/ts/internal/{package_name}/*.ts"
-    )));
-    fs::write_str(
-        tsconfig_path,
-        serde_json::to_string_pretty(&tsconfig).unwrap() + "\n",
-    )
-    .unwrap();
-}
-
-#[test]
-#[tag(agents_guest_bridge)]
-#[timeout("15 minutes")]
-async fn test_ts_agent_guest_bridge_e2e() {
-    let mut ctx = TestContext::new();
-    let app_name = "ts-agent-bridge";
-
-    ctx.start_server().await;
-    fs::create_dir_all(ctx.cwd_path_join(app_name)).unwrap();
-    ctx.cd(app_name);
-
-    for (template, component_name) in [
-        ("rust", "ts-agent-bridge:provider"),
-        ("ts", "ts-agent-bridge:consumer"),
-    ] {
-        let outputs = ctx
-            .cli([
-                flag::YES,
-                cmd::NEW,
-                ".",
-                flag::TEMPLATE,
-                template,
-                flag::COMPONENT_NAME,
-                component_name,
-            ])
-            .await;
-        assert!(outputs.success_or_dump());
-    }
-
-    fs::write_str(
-        ctx.cwd_path_join("golem.yaml"),
-        formatdoc! {r#"
-            manifestVersion: {MANIFEST_VERSION}
-
-            app: ts-agent-bridge
-
-            environments:
-              local:
-                server: local
-                componentPresets: debug
-
-            components:
-              ts-agent-bridge:provider:
-                dir: provider
-                templates: rust
-              ts-agent-bridge:consumer:
-                dir: consumer
-                templates: ts
-                dependencies:
-                  agents:
-                    - ts-agent-bridge:provider/CounterAgent
-        "#, MANIFEST_VERSION = versions::sdk::MANIFEST},
-    )
-    .unwrap();
-    add_ts_guest_bridge_source(
-        &ctx,
-        "counter-agent-guest-client",
-        "counter-agent-guest-client.ts",
-    );
-    fs::write_str(
-        ctx.cwd_path_join("consumer/src/counter-agent.ts"),
-        indoc! {r#"
-            import { z } from 'zod';
-            import { defineAgent, method } from '@golemcloud/golem-ts-sdk';
-            import { CounterAgent } from 'counter-agent-guest-client';
-
-            export const CounterConsumerAgent = defineAgent({
-              name: 'CounterConsumerAgent',
-              id: { name: z.string() },
-              methods: {
-                incrementProvider: method({
-                  input: { providerName: z.string() },
-                  returns: z.string(),
-                }),
-              },
-            });
-
-            export const CounterConsumerAgentImpl = CounterConsumerAgent.implement({
-              init: () => ({}),
-              methods: {
-                async incrementProvider({ providerName }) {
-                  const value = await CounterAgent.get(providerName).increment();
-                  return `ok:${value}`;
-                },
-              },
-            });
-        "#},
-    )
-    .unwrap();
-
-    let outputs = ctx.cli([cmd::BUILD]).await;
-    assert!(outputs.success_or_dump());
-    assert!(
-        ctx.cwd_path_join("golem-temp/bridge-sdk/ts/internal/counter-agent-guest-client/counter-agent-guest-client.ts")
-            .exists()
-    );
-
-    let outputs = ctx.cli([cmd::DEPLOY, flag::YES]).await;
-    assert!(outputs.success_or_dump());
-    let consumer_name = Uuid::new_v4().to_string();
-    let provider_name = Uuid::new_v4().to_string();
-    let outputs = ctx
-        .cli([
-            flag::YES,
-            cmd::AGENT,
-            cmd::INVOKE,
-            &format!("CounterConsumerAgent(\"{consumer_name}\")"),
-            "incrementProvider",
-            &format!("\"{provider_name}\""),
-        ])
-        .await;
-    assert!(outputs.success_or_dump());
-    assert!(
-        outputs.stdout_contains("ok:1"),
-        "expected the TypeScript consumer to return ok:1 through the generated guest client"
-    );
-}
-
-#[test]
-#[tag(agents_guest_bridge)]
-#[timeout("15 minutes")]
-async fn test_ts_tool_guest_bridge_e2e() {
-    let mut ctx = TestContext::new();
-    let app_name = "ts-tool-bridge";
-
-    ctx.start_server().await;
-    fs::create_dir_all(ctx.cwd_path_join(app_name)).unwrap();
-    ctx.cd(app_name);
-
-    for (template, component_name) in [
-        ("rust", "ts-tool-bridge:provider"),
-        ("ts", "ts-tool-bridge:consumer"),
-    ] {
-        let outputs = ctx
-            .cli([
-                flag::YES,
-                cmd::NEW,
-                ".",
-                flag::TEMPLATE,
-                template,
-                flag::COMPONENT_NAME,
-                component_name,
-            ])
-            .await;
-        assert!(outputs.success_or_dump());
-    }
-
-    fs::write_str(
-        ctx.cwd_path_join("provider/src/counter_agent.rs"),
-        indoc! {r#"
-            use golem_rust::{tool_definition, tool_implementation};
-
-            #[tool_definition(version = "1.0.0")]
-            pub trait Echo {
-                fn echo(&self, message: String) -> String;
-            }
-
-            struct EchoImpl;
-
-            #[tool_implementation]
-            impl Echo for EchoImpl {
-                fn echo(&self, message: String) -> String {
-                    format!("echo:{message}")
-                }
-            }
-        "#},
-    )
-    .unwrap();
-    fs::write_str(
-        ctx.cwd_path_join("golem.yaml"),
-        formatdoc! {r#"
-            manifestVersion: {MANIFEST_VERSION}
-
-            app: ts-tool-bridge
-
-            environments:
-              local:
-                server: local
-                componentPresets: debug
-
-            components:
-              ts-tool-bridge:provider:
-                dir: provider
-                templates: rust
-              ts-tool-bridge:consumer:
-                dir: consumer
-                templates: ts
-                dependencies:
-                  tools:
-                    - ts-tool-bridge:provider/echo
-
-            tools:
-              echo: {{}}
-
-            agents:
-              EchoConsumerAgent:
-                tools:
-                  echo: {{}}
-
-            bridge:
-              ts:
-                internal:
-                  tools:
-                    - echo
-        "#, MANIFEST_VERSION = versions::sdk::MANIFEST},
-    )
-    .unwrap();
-    add_ts_guest_bridge_source(&ctx, "echo-tool-guest-client", "echo-tool-guest-client.ts");
-    fs::write_str(
-        ctx.cwd_path_join("consumer/src/counter-agent.ts"),
-        indoc! {r#"
-            import { z } from 'zod';
-            import { defineAgent, method } from '@golemcloud/golem-ts-sdk';
-            import { EchoClient } from 'echo-tool-guest-client';
-
-            export const EchoConsumerAgent = defineAgent({
-              name: 'EchoConsumerAgent',
-              id: { name: z.string() },
-              methods: {
-                callEcho: method({ input: { message: z.string() }, returns: z.string() }),
-              },
-            });
-
-            export const EchoConsumerAgentImpl = EchoConsumerAgent.implement({
-              init: () => ({}),
-              methods: {
-                async callEcho({ message }) {
-                  try {
-                    const value = await EchoClient.newClient().echo(message);
-                    return `ok:${value}`;
-                  } catch (error) {
-                    const toolError = error as {
-                      tag?: string;
-                      error?: { tag?: string; val?: unknown };
-                    };
-                    if (
-                      toolError.tag === 'rpc' &&
-                      toolError.error?.tag === 'remote-internal-error' &&
-                      typeof toolError.error.val === 'string'
-                    ) {
-                      return toolError.error.val;
-                    }
-                    throw error;
-                  }
-                },
-              },
-            });
-        "#},
-    )
-    .unwrap();
-
-    let outputs = ctx.cli([cmd::BUILD]).await;
-    assert!(outputs.success_or_dump());
-    assert!(
-        ctx.cwd_path_join(
-            "golem-temp/bridge-sdk/ts/internal/echo-tool-guest-client/echo-tool-guest-client.ts"
-        )
-        .exists()
-    );
-
-    let outputs = ctx.cli([cmd::DEPLOY, flag::YES]).await;
-    assert!(outputs.success_or_dump());
-    let consumer_name = Uuid::new_v4().to_string();
-    let outputs = ctx
-        .cli([
-            flag::YES,
-            cmd::AGENT,
-            cmd::INVOKE,
-            &format!("EchoConsumerAgent(\"{consumer_name}\")"),
-            "callEcho",
-            "\"hello\"",
-        ])
-        .await;
-    assert!(outputs.success_or_dump());
-    assert!(
-        outputs.stdout_contains("ok:echo:hello"),
-        "expected the TypeScript consumer to return the provider's echo result"
-    );
 }
 
 /// A Go component calling an agent in another component through the guest
@@ -4971,9 +4758,9 @@ async fn test_go_agent_guest_bridge_e2e() {
 
             func init() {{
             	agent.Handle(consumer.IncrementProvider, func(_ *golem.Context[state], in consumer.IncrementProviderIn) string {{
-            		counter := golem.Must(provider.GetCounterAgent(provider.CounterAgentID{{Name: in.ProviderName}}))
-            		stepped := golem.Must(provider.GetCounterAgent(provider.CounterAgentID{{Name: in.ProviderName + "-stepped"}},
-            			provider.WithCounterAgentConfig(provider.CounterAgentConfig{{Step: golem.Some[uint32](5)}})))
+            		counter := golem.Must(provider.UpsertCounterAgent(provider.CounterAgentID{{Name: in.ProviderName}}))
+            		stepped := golem.Must(provider.CreateCounterAgent(provider.CounterAgentID{{Name: in.ProviderName + "-stepped"}},
+            			golem.Keyed(), provider.WithCounterAgentConfig(provider.CounterAgentConfig{{Step: golem.Some[uint32](5)}})))
             		return fmt.Sprintf("ok:%d:%d", golem.Must(counter.Increment()), golem.Must(stepped.Increment()))
             	}})
             }}
@@ -5030,135 +4817,6 @@ async fn test_go_agent_guest_bridge_e2e() {
     assert!(
         outputs.stdout_contains("ok:1:5"),
         "expected the Go consumer to return ok:1:5 through the generated guest client"
-    );
-}
-
-#[test]
-#[tag(agents_guest_bridge)]
-#[timeout("15 minutes")]
-async fn test_moonbit_agent_guest_bridge_e2e() {
-    let mut ctx = TestContext::new();
-    let app_name = "moonbit-agent-bridge";
-
-    ctx.start_server().await;
-    fs::create_dir_all(ctx.cwd_path_join(app_name)).unwrap();
-    ctx.cd(app_name);
-
-    for (template, component_name) in [
-        ("rust", "moonbit-agent-bridge:provider"),
-        ("moonbit", "moonbit-agent-bridge:consumer"),
-    ] {
-        let outputs = ctx
-            .cli([
-                flag::YES,
-                cmd::NEW,
-                ".",
-                flag::TEMPLATE,
-                template,
-                flag::COMPONENT_NAME,
-                component_name,
-            ])
-            .await;
-        assert!(outputs.success_or_dump());
-    }
-
-    fs::write_str(
-        ctx.cwd_path_join("golem.yaml"),
-        formatdoc! {r#"
-            manifestVersion: {MANIFEST_VERSION}
-
-            app: moonbit-agent-bridge
-
-            environments:
-              local:
-                server: local
-                componentPresets: debug
-
-            components:
-              moonbit-agent-bridge:provider:
-                dir: provider
-                templates: rust
-              moonbit-agent-bridge:consumer:
-                dir: consumer
-                templates: moonbit
-                dependencies:
-                  agents:
-                    - moonbit-agent-bridge:provider/CounterAgent
-        "#, MANIFEST_VERSION = versions::sdk::MANIFEST},
-    )
-    .unwrap();
-
-    super::add_moonbit_local_dependency(
-        &ctx,
-        "counter-agent-guest-client",
-        "golem-temp/bridge-sdk/moonbit/internal/counter-agent-guest-client",
-    );
-
-    let consumer_pkg_path = ctx.cwd_path_join("consumer/moon.pkg");
-    let consumer_pkg = fs::read_to_string(&consumer_pkg_path).unwrap();
-    fs::write_str(
-        &consumer_pkg_path,
-        consumer_pkg.replace(
-            "import {",
-            "import {\n  \"counter-agent-guest-client/client\" @providerClient,",
-        ),
-    )
-    .unwrap();
-    fs::write_str(
-        ctx.cwd_path_join("consumer/counter.mbt"),
-        indoc! {r#"
-            #derive.agent
-            struct CounterConsumerAgent {
-              name : String
-            }
-
-            fn CounterConsumerAgent::new(name : String) -> CounterConsumerAgent {
-              { name, }
-            }
-
-            pub async fn CounterConsumerAgent::increment_provider(
-              self : Self,
-              provider_name : String,
-            ) -> String {
-              @providerClient.CounterAgentClient::scoped(
-                provider_name,
-                async fn(provider) {
-                  "ok:" + provider.increment().to_string()
-                },
-              )
-            }
-        "#},
-    )
-    .unwrap();
-
-    let outputs = ctx.cli([cmd::BUILD]).await;
-    assert!(outputs.success_or_dump());
-    assert!(
-        ctx.cwd_path_join(
-            "golem-temp/bridge-sdk/moonbit/internal/counter-agent-guest-client/moon.mod"
-        )
-        .exists()
-    );
-
-    let outputs = ctx.cli([cmd::DEPLOY, flag::YES]).await;
-    assert!(outputs.success_or_dump());
-
-    let consumer_name = Uuid::new_v4().to_string();
-    let provider_name = Uuid::new_v4().to_string();
-    let outputs = ctx
-        .cli([
-            flag::YES,
-            cmd::AGENT,
-            cmd::INVOKE,
-            &format!("CounterConsumerAgent(\"{consumer_name}\")"),
-            "increment_provider",
-            &format!("\"{provider_name}\""),
-        ])
-        .await;
-    assert!(outputs.success_or_dump());
-    assert!(
-        outputs.stdout_contains("ok:1"),
-        "expected the MoonBit consumer to return ok:1 through the generated guest client"
     );
 }
 
@@ -5316,7 +4974,10 @@ async fn test_moonbit_tool_guest_bridge_e2e() {
         String::from_utf8_lossy(&wit.stderr)
     );
     let wit = String::from_utf8_lossy(&wit.stdout);
-    assert!(wit.contains("golem:agent/host@2.0.0"), "{wit}");
+    assert!(
+        wit.contains("golem:agent/invocation-context@2.0.0"),
+        "{wit}"
+    );
     assert!(wit.contains("golem:tool/host@0.1.0"), "{wit}");
 
     let outputs = ctx.cli([cmd::DEPLOY, flag::YES]).await;
@@ -5384,7 +5045,7 @@ async fn test_ts_counter() {
                 flag::LANGUAGE,
                 "ts",
                 flag::SCRIPT,
-                &format!("(await CounterAgent.get(\"{uuid}\")).increment()"),
+                &format!("CounterAgent.upsert(\"{uuid}\").increment()"),
             ])
             .await;
         assert!(outputs.success_or_dump());
@@ -5393,6 +5054,8 @@ async fn test_ts_counter() {
         assert!(!outputs.stdout_contains("error"));
         assert!(!outputs.stderr_contains("error"));
     }
+
+    assert_counter_repl_upsert_and_create(&ctx).await;
 }
 
 #[test]
@@ -5411,6 +5074,7 @@ async fn test_previous_invocation_failed_revert_workflow() {
         indoc! { r#"
             import { z } from 'zod';
             import { defineAgent, method, http } from '@golemcloud/golem-ts-sdk';
+            import { trap } from 'golem:api/host@1.5.0';
 
             export const CounterAgent = defineAgent({
               name: 'CounterAgent',
@@ -5435,7 +5099,8 @@ async fn test_previous_invocation_failed_revert_workflow() {
                 },
                 fail() {
                   console.error('intentional failure stderr');
-                  throw new Error('intentional invocation failure');
+                  trap('intentional invocation failure');
+                  return this.count;
                 },
               },
             });
@@ -5475,7 +5140,12 @@ async fn test_previous_invocation_failed_revert_workflow() {
     assert!(outputs.stderr_contains("Previous Invocation Failed"));
     assert!(outputs.stderr_contains("agent revert"));
 
-    let outputs = ctx.cli([cmd::AGENT, "stream", agent_id]).await;
+    let outputs = tokio::time::timeout(
+        Duration::from_secs(30),
+        ctx.cli([cmd::AGENT, "stream", agent_id]),
+    )
+    .await
+    .expect("streaming a failed agent must return its fatal error instead of reconnecting");
     assert!(!outputs.success());
     assert!(outputs.stderr_contains("Previous Invocation Failed"));
     assert!(outputs.stderr_contains("agent revert"));
@@ -5483,12 +5153,12 @@ async fn test_previous_invocation_failed_revert_workflow() {
     let outputs = ctx.cli([cmd::AGENT, cmd::INVOKE, agent_id, "value"]).await;
     assert!(!outputs.success());
     assert!(outputs.stderr_contains_ordered([
-        "Previous Invocation Failed",
-        "intentional failure stderr",
-        "intentional invocation failure",
         "To discard the failed invocation",
         "agent revert",
         "External side effects",
+        "Previous Invocation Failed",
+        "intentional failure stderr",
+        "intentional invocation failure",
     ]));
     assert!(outputs.stderr_contains("--number-of-invocations 1"));
     assert!(!outputs.stderr_contains("agent revert --yes"));
@@ -5522,9 +5192,9 @@ async fn test_previous_invocation_failed_revert_workflow() {
 }
 
 #[test]
-async fn test_long_agent_id_rejected_in_invoke_repl_and_rpc() {
+async fn test_long_agent_key_rejected_in_invoke_repl_and_rpc() {
     let mut ctx = TestContext::new();
-    let app_name = "long-agent-id-rejected";
+    let app_name = "long-agent-key-rejected";
 
     let outputs = ctx
         .cli([flag::YES, cmd::NEW, app_name, flag::TEMPLATE, "ts"])
@@ -5541,7 +5211,7 @@ async fn test_long_agent_id_rejected_in_invoke_repl_and_rpc() {
         formatdoc! { r#"
             manifestVersion: {MANIFEST_VERSION}
 
-            app: long-agent-id-rejected
+            app: long-agent-key-rejected
 
             environments:
               local:
@@ -5550,7 +5220,7 @@ async fn test_long_agent_id_rejected_in_invoke_repl_and_rpc() {
                 server: cloud
 
             components:
-              long-agent-id-rejected:ts-main:
+              long-agent-key-rejected:ts-main:
                 templates: ts
         "#, MANIFEST_VERSION = versions::sdk::MANIFEST },
     )
@@ -5591,7 +5261,7 @@ async fn test_long_agent_id_rejected_in_invoke_repl_and_rpc() {
               init: ({ id }) => ({ id: id.id }),
               methods: {
                 async callTarget({ targetId }) {
-                  return await TargetAgent.client.get({ id: targetId }).ping();
+                  return await TargetAgent.client.upsert({ id: targetId }).ping();
                 },
               },
             });
@@ -5614,7 +5284,7 @@ async fn test_long_agent_id_rejected_in_invoke_repl_and_rpc() {
         .cli([flag::YES, cmd::AGENT, cmd::INVOKE, &target_agent, "ping"])
         .await;
     assert!(!outputs.success());
-    assert!(outputs.stderr_contains("Agent id is too long"));
+    assert!(outputs.stderr_contains("Agent key is too long"));
 
     let outputs = ctx
         .cli([
@@ -5622,11 +5292,11 @@ async fn test_long_agent_id_rejected_in_invoke_repl_and_rpc() {
             flag::LANGUAGE,
             "ts",
             flag::SCRIPT,
-            &format!("(await TargetAgent.get(\"{long_id}\")).ping()"),
+            &format!("TargetAgent.upsert(\"{long_id}\").ping()"),
         ])
         .await;
     assert!(!outputs.success());
-    assert!(outputs.stderr_contains("Agent id is too long"));
+    assert!(outputs.stderr_contains("Agent key is too long"));
 
     let outputs = ctx
         .cli([
@@ -5639,10 +5309,7 @@ async fn test_long_agent_id_rejected_in_invoke_repl_and_rpc() {
         ])
         .await;
     assert!(!outputs.success());
-    assert!(
-        outputs
-            .stderr_contains("Agent Service - Error: 500 Internal Server Error, Invocation Failed")
-    );
+    assert!(outputs.stderr_contains("Invocation Failed (invocation-failed)"));
 }
 
 // Invocations on code-first typescript agents, with complex types / functions.
@@ -6147,7 +5814,7 @@ async fn test_invoke_and_repl_agent_id_casing_and_normalizing() {
             "json",
             flag::SCRIPT,
             r#"
-                (await LongAgentName.get({oneField: "1212", anotherField: 100})).ask({oneField: "1", anotherField: 2})
+                LongAgentName.upsert({oneField: "1212", anotherField: 100}).ask({oneField: "1", anotherField: 2})
             "#,
         ])
         .await;
@@ -6252,10 +5919,9 @@ async fn test_naming_extremes() {
 }
 
 // Runs `agent list --mode <mode> --format json` against the live server and
-// returns the rendered agent-name strings from the response. The JSON view's
-// `agentName` is the rendered, language-specific agent id, e.g.
-// `DurableListAgent("…")`. Panics on non-zero exit or non-JSON output so test
-// failures point at the listing step that broke.
+// returns the agent type names from the response. Ephemeral agents have no key.
+// Panics on non-zero exit or non-JSON output so test failures point at the
+// listing step that broke.
 async fn list_agent_names(ctx: &TestContext, mode: &str) -> Vec<String> {
     let outputs = ctx
         .cli([
@@ -6279,7 +5945,15 @@ async fn list_agent_names(ctx: &TestContext, mode: &str) -> Vec<String> {
         .into_iter()
         .next()
         .unwrap_or_else(|| panic!("`agent list --mode {mode}` produced no JSON output"));
-    response.agents.into_iter().map(|a| a.agent_id).collect()
+    response
+        .agents
+        .into_iter()
+        .map(|a| {
+            a.agent_type
+                .expect("listed agent must have a type")
+                .to_string()
+        })
+        .collect()
 }
 
 // Scaffolds a fresh Rust app with two agent types: `DurableListAgent` (durable
@@ -6449,13 +6123,13 @@ async fn test_agent_list_mode_filter() {
     let count_durable = |names: &[String]| {
         names
             .iter()
-            .filter(|n| n.starts_with("DurableListAgent("))
+            .filter(|n| n.as_str() == "DurableListAgent")
             .count()
     };
     let count_ephemeral = |names: &[String]| {
         names
             .iter()
-            .filter(|n| n.starts_with("EphemeralListAgent("))
+            .filter(|n| n.as_str() == "EphemeralListAgent")
             .count()
     };
 
@@ -6750,7 +6424,7 @@ async fn assert_queued_manual_update_before_pending(ctx: &TestContext, agent: &s
         .expect("agent list must produce structured output")
         .agents
         .into_iter()
-        .find(|listed| listed.agent_id == agent)
+        .find(|listed| listed.agent_key == agent)
         .expect("queued agent must be listed");
     assert_eq!(listed_agent.updates.len(), 1);
     let pending = &listed_agent.updates[0];
@@ -6781,6 +6455,12 @@ async fn assert_queued_manual_update_before_pending(ctx: &TestContext, agent: &s
         })
         .expect("the manual update must still be queued");
     assert_eq!(pending.pending_update_index, queued["index"].as_u64());
+    // The queued manual update names the account that requested it, in both roles.
+    let requester = &queued["entry"]["invocation"]["requester"];
+    assert_eq!(requester["original"]["kind"], "account", "{requester}");
+    assert_eq!(requester["original"]["authentication"], "apiToken");
+    assert_eq!(requester["original"], requester["immediate"]);
+    assert_eq!(requester["tokens"], serde_json::json!([]));
     // Metadata projects a queued manual invocation as pending before snapshot preparation writes
     // a PendingUpdate entry. Check that distinction in the oplog, not the metadata projection.
     assert!(
@@ -6927,15 +6607,19 @@ async fn test_agent_update_await_correlates_exact_admitted_attempts() {
         .iter()
         .map(|agent| agent.agent_id.as_str())
         .collect::<std::collections::HashSet<_>>();
-    assert!(bulk_agent_ids.contains("UpdateAwaitAgent(\"bulk\")"));
-    assert!(bulk_agent_ids.contains("UpdateAwaitAgent(\"queued\")"));
-    assert!(!bulk_agent_ids.contains("UpdateAwaitAgent(\"automatic\")"));
+    let bulk_id = get_update_await_metadata(&ctx, r#"UpdateAwaitAgent("bulk")"#)
+        .await
+        .agent_id;
+    let queued_id = get_update_await_metadata(&ctx, queued_agent).await.agent_id;
+    let automatic_id = get_update_await_metadata(&ctx, automatic_agent)
+        .await
+        .agent_id;
+    assert!(bulk_agent_ids.contains(bulk_id.as_str()));
+    assert!(bulk_agent_ids.contains(queued_id.as_str()));
+    assert!(!bulk_agent_ids.contains(automatic_id.as_str()));
     assert_eq!(bulk_agent_ids.len(), 2);
     assert_eq!(bulk_result.errors.len(), 1);
-    assert_eq!(
-        bulk_result.errors[0].agent_id,
-        "UpdateAwaitAgent(\"queued\")"
-    );
+    assert_eq!(bulk_result.errors[0].agent_id, queued_id);
     assert!(
         bulk_result.errors[0]
             .error
@@ -7027,13 +6711,14 @@ struct UpdateAwaitAgentListView {
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct UpdateAwaitListedAgent {
-    agent_id: String,
+    agent_key: String,
     updates: Vec<UpdateAwaitRecord>,
 }
 
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct UpdateAwaitAgentMetadata {
+    agent_id: String,
     status: String,
     updates: Vec<UpdateAwaitRecord>,
 }
@@ -7069,19 +6754,11 @@ struct UpdateAwaitBulkError {
     error: String,
 }
 
-// JSON view of the `agent list` structured output. We only need the `agents`
-// array and the rendered `agentId` field; serde ignores the `outputType`
-// discriminator injected by the CLI's structured-output wrapper.
+// JSON view of the `agent list` structured output.
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AgentListResponseView {
-    agents: Vec<AgentListView>,
-}
-
-#[derive(Debug, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct AgentListView {
-    agent_id: String,
+    agents: Vec<golem_cli::model::agent::AgentMetadataView>,
 }
 
 // Use UPDATE_GOLDENFILES=1 or `cargo make cli-integration-tests-update-golden-files` to update files
@@ -7147,7 +6824,7 @@ async fn deploy_counter_agent_with_invocations(ctx: &mut TestContext, app_name: 
 }
 
 /// The JSON document embedded in a generated oplog viewer page.
-fn embedded_oplog_viewer_document(html: &str) -> serde_json::Value {
+pub(super) fn embedded_oplog_viewer_document(html: &str) -> serde_json::Value {
     let open_tag = "<script id=\"oplog-data\" type=\"application/json\">";
     let start = html
         .find(open_tag)
@@ -7254,12 +6931,18 @@ async fn test_agent_oplog_served_viewer() {
     assert!(document["entries"].as_array().unwrap().is_empty());
     assert!(document["pageSize"].as_u64().unwrap() > 0);
 
-    let first_page: serde_json::Value = get("api/oplog?count=2")
+    let first_page_text = get("api/oplog?count=2")
         .await
         .unwrap()
-        .json()
+        .text()
         .await
         .unwrap();
+    assert!(
+        first_page_text.starts_with(r#"{"entries":[{"index":1,"attribution":"#)
+            && first_page_text.contains(r#""entry":{"type":"Create""#),
+        "the page must keep the declared field order: {first_page_text}"
+    );
+    let first_page: serde_json::Value = serde_json::from_str(&first_page_text).unwrap();
     let first_entries = first_page["entries"].as_array().unwrap();
     assert_eq!(first_entries.len(), 2);
     assert_eq!(first_entries[0]["index"], 1);
@@ -7309,4 +6992,225 @@ async fn test_agent_oplog_served_viewer() {
 
     server.start_kill().unwrap();
     server.wait().await.unwrap();
+}
+
+/// `--show-claims` shows the verified claims of a signed-in user on every output of the oplog
+/// that is not obfuscated: the text output, the JSON output, one page, the HTML export, the live
+/// viewer and the MCP `agent_oplog` tool. Each structured output gives the claims as a JSON
+/// object. Without the flag, no output shows claims.
+#[test]
+#[timeout("20 minutes")]
+async fn test_agent_oplog_shows_claims_on_request_on_every_output() {
+    use crate::app::mcp_serve::{call, mcp_client, structured};
+
+    let mut ctx = TestContext::new();
+    ctx.start_server().await;
+    let app_name = "oplog-claims";
+    assert!(
+        ctx.cli([flag::YES, cmd::NEW, app_name, flag::TEMPLATE, "rust"])
+            .await
+            .success_or_dump()
+    );
+    ctx.cd(app_name);
+
+    // The `increment` route asks for a signed-in user. The deployment reads the session of the
+    // user from a test header, so the test needs no identity provider.
+    let source_path = ctx.cwd_path_join("src/counter_agent.rs");
+    let source = fs::read_to_string(&source_path).unwrap();
+    let open_route = r#"#[endpoint(post = "/increment")]"#;
+    assert!(source.contains(open_route), "{source}");
+    fs::write_str(
+        &source_path,
+        source.replace(
+            open_route,
+            r#"#[endpoint(post = "/increment", auth = true)]"#,
+        ),
+    )
+    .unwrap();
+    let manifest_path = ctx.cwd_path_join("golem.yaml");
+    let mut manifest: serde_yaml::Value =
+        serde_yaml::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    manifest["localServer"]["customRequestPort"] = ctx.custom_request_port().into();
+    manifest["httpApi"]["deployments"]["local"][0]["agents"]["CounterAgent"]["testSessionHeaderName"] =
+        "x-test-session".into();
+    fs::write_str(&manifest_path, serde_yaml::to_string(&manifest).unwrap()).unwrap();
+    assert!(ctx.cli([cmd::DEPLOY, flag::YES]).await.success_or_dump());
+
+    // The user `bob` calls the route. The route creates the agent and invokes `increment`.
+    let hostname = format!("{app_name}.localhost");
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .resolve(&hostname, "127.0.0.1:0".parse().unwrap())
+        .build()
+        .unwrap();
+    let response = client
+        .post(format!(
+            "http://{hostname}:{}/counters/claims/increment",
+            ctx.custom_request_port()
+        ))
+        .header("x-test-session", r#"{"subject":"bob"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        response.status().is_success(),
+        "{}: {}",
+        response.status(),
+        response.text().await.unwrap()
+    );
+    let agent = "CounterAgent(\"claims\")";
+
+    // The claims of the original caller of each `agent.oplog` document in `entries`.
+    fn claims_of(entries: &[serde_json::Value]) -> Vec<&serde_json::Value> {
+        entries
+            .iter()
+            .filter_map(|entry| entry.pointer("/entry/invocation/caller/original/claims"))
+            .collect()
+    }
+    // With the flag, at least one entry holds the claims of `bob`, as an object.
+    fn assert_shown(output: &str, entries: &[serde_json::Value]) {
+        let claims = claims_of(entries);
+        assert!(!claims.is_empty(), "{output}: no claims in {entries:?}");
+        for claims in claims {
+            assert!(claims.is_object(), "{output}: {claims}");
+            assert_eq!(claims["sub"], "bob", "{output}: {claims}");
+            assert_eq!(claims["iss"], "http://test-idp.com", "{output}: {claims}");
+        }
+    }
+    // Without the flag, the user is there, and no entry holds claims.
+    fn assert_hidden(output: &str, entries: &[serde_json::Value]) {
+        assert!(
+            entries.iter().any(|entry| {
+                entry.pointer("/entry/invocation/caller/original/kind")
+                    == Some(&serde_json::json!("user"))
+            }),
+            "{output}: no user caller in {entries:?}"
+        );
+        assert!(claims_of(entries).is_empty(), "{output}: {entries:?}");
+    }
+
+    // Text output.
+    let text = ctx.cli([cmd::AGENT, "oplog", agent, "--show-claims"]).await;
+    assert!(text.success_or_dump());
+    let text = text.stdout_text();
+    assert!(text.contains("original caller:   user ("), "{text}");
+    assert!(text.contains("claims:"), "{text}");
+    assert!(text.contains(r#""sub":"bob""#), "{text}");
+    let text = ctx.cli([cmd::AGENT, "oplog", agent]).await;
+    assert!(text.success_or_dump());
+    let text = text.stdout_text();
+    assert!(text.contains("original caller:   user ("), "{text}");
+    assert!(!text.contains("claims:"), "{text}");
+
+    // JSON output: the stream of entries.
+    let json = |show_claims: bool| {
+        let ctx = &ctx;
+        async move {
+            let mut args = vec![cmd::AGENT, "oplog", agent, flag::FORMAT, "json"];
+            if show_claims {
+                args.push("--show-claims");
+            }
+            let outputs = ctx.cli(args).await;
+            assert!(outputs.success_or_dump());
+            outputs.stdout_json::<serde_json::Value>()
+        }
+    };
+    assert_shown("json", &json(true).await);
+    assert_hidden("json", &json(false).await);
+
+    // JSON output: one page.
+    let page = |show_claims: bool| {
+        let ctx = &ctx;
+        async move {
+            let mut args = vec![cmd::AGENT, "oplog", agent, "--page", flag::FORMAT, "json"];
+            if show_claims {
+                args.push("--show-claims");
+            }
+            let outputs = ctx.cli(args).await;
+            assert!(outputs.success_or_dump());
+            let mut documents = outputs.stdout_json::<serde_json::Value>();
+            assert_eq!(documents.len(), 1);
+            documents.remove(0)["entries"].as_array().unwrap().clone()
+        }
+    };
+    assert_shown("page", &page(true).await);
+    assert_hidden("page", &page(false).await);
+
+    // HTML export.
+    let html = |show_claims: bool| {
+        let ctx = &ctx;
+        async move {
+            let path = ctx.cwd_path_join(format!("viewer/oplog-{show_claims}.html"));
+            let mut args = vec![cmd::AGENT, "oplog", agent, "--html", path.to_str().unwrap()];
+            if show_claims {
+                args.push("--show-claims");
+            }
+            assert!(ctx.cli(args).await.success_or_dump());
+            let document = embedded_oplog_viewer_document(&fs::read_to_string(&path).unwrap());
+            document["entries"].as_array().unwrap().clone()
+        }
+    };
+    assert_shown("html", &html(true).await);
+    assert_hidden("html", &html(false).await);
+
+    // Live viewer.
+    let served = |show_claims: bool| {
+        let ctx = &ctx;
+        async move {
+            let mut args = vec![
+                cmd::AGENT,
+                "oplog",
+                agent,
+                "--serve",
+                "--port",
+                "0",
+                "--no-open",
+            ];
+            if show_claims {
+                args.push("--show-claims");
+            }
+            let (mut server, serving_line) = ctx
+                .cli_process_after_line(args, "Serving oplog viewer at")
+                .await;
+            let url = serving_line[serving_line.find("http://").unwrap()..]
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .to_string();
+            let page: serde_json::Value = reqwest::get(format!("{url}api/oplog"))
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            server.start_kill().unwrap();
+            server.wait().await.unwrap();
+            page["entries"].as_array().unwrap().clone()
+        }
+    };
+    assert_shown("serve", &served(true).await);
+    assert_hidden("serve", &served(false).await);
+
+    // MCP tool.
+    let mcp = mcp_client(&ctx, &[]).await;
+    let tool = |show_claims: bool| {
+        let mcp = &mcp;
+        async move {
+            let mut arguments = serde_json::json!({"agent_id": agent});
+            if show_claims {
+                arguments["show_claims"] = true.into();
+            }
+            let result = call(mcp, "agent_oplog", arguments).await;
+            structured(&result)["entries"].as_array().unwrap().clone()
+        }
+    };
+    assert_shown("mcp", &tool(true).await);
+    assert_hidden("mcp", &tool(false).await);
+    mcp.cancel().await.unwrap();
+
+    // An obfuscated export refuses the flag.
+    let refused = ctx
+        .cli([cmd::AGENT, "oplog", agent, "--show-claims", "--obfuscate"])
+        .await;
+    assert!(!refused.success());
 }

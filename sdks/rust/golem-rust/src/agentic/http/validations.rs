@@ -12,29 +12,27 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::agentic::{
-    AutoInjectedParamType, EnrichedAgentMethod, EnrichedParameterSchema, ExtendedAgentConstructor,
-};
+use crate::agentic::{EnrichedAgentMethod, EnrichedParameterSchema, ExtendedAgentConstructor};
 use crate::golem_agentic::golem::agent::common::{
-    HttpEndpointDetails, HttpMountDetails, PathSegment, PhantomIdBinding,
+    AgentIdBinding, HttpEndpointDetails, HttpMountDetails, PathSegment,
 };
+use golem_schema::http::wit::wire as http;
 use std::collections::HashSet;
 
 #[doc(hidden)]
 pub fn validate_wire_agent_http(
     agent: &crate::golem_agentic::golem::agent::common::AgentType,
 ) -> Result<(), String> {
-    use crate::golem_agentic::golem::agent::common::{FieldSource, InputSchema};
+    use crate::golem_agentic::golem::agent::common::{FieldSource, InputSchema, OutputSchema};
     use crate::schema::wit::wire::Role;
-    let names = |input: &InputSchema, principal: bool| {
+    let names = |input: &InputSchema| {
         let InputSchema::Parameters(fields) = input;
         fields
             .iter()
-            .filter(|field| matches!(field.source, FieldSource::AutoInjected(_)) == principal)
             .map(|field| field.name.clone())
             .collect::<HashSet<_>>()
     };
-    let roles = |input: &InputSchema, role: Role| {
+    let roles = |input: &InputSchema, wanted: &[Role]| {
         let InputSchema::Parameters(fields) = input;
         fields
             .iter()
@@ -45,7 +43,9 @@ pub fn validate_wire_agent_http(
                         .role
                         .as_ref()
                         .is_some_and(|actual| {
-                            std::mem::discriminant(actual) == std::mem::discriminant(&role)
+                            wanted.iter().any(|role| {
+                                std::mem::discriminant(actual) == std::mem::discriminant(role)
+                            })
                         })
             })
             .map(|field| field.name.clone())
@@ -53,35 +53,42 @@ pub fn validate_wire_agent_http(
     };
     if let Some(mount) = &agent.http_mount {
         let input = &agent.constructor.input_schema;
-        let parameters = names(input, false);
-        validate_phantom_selector(
-            mount,
-            &names(input, false)
-                .union(&names(input, true))
-                .cloned()
-                .collect(),
-        )?;
-        if mount.phantom_id_binding.is_some()
+        let parameters = names(input);
+        validate_agent_id_binding(mount)?;
+        if mount.agent_id_binding.is_some()
             && (agent.mode == crate::golem_agentic::golem::agent::common::AgentMode::Ephemeral
                 || agent.kind
                     == crate::golem_agentic::golem::agent::common::AgentTypeKind::HttpRouter)
         {
-            return Err("Phantom selectors require a regular durable agent".into());
+            return Err("Agent ID bindings require a regular durable agent".into());
+        }
+        if !mount.filesystem_bindings.is_empty()
+            && (agent.mode != crate::golem_agentic::golem::agent::common::AgentMode::Durable
+                || agent.kind != crate::golem_agentic::golem::agent::common::AgentTypeKind::Regular
+                || mount.phantom_agent)
+        {
+            return Err(
+                "Filesystem bindings require a regular durable owner without phantom_agent".into(),
+            );
         }
         validate_no_catch_all_in_http_mount(&agent.type_name, mount)?;
         for (role, kind) in [
-            (Role::UnstructuredText, "UnstructuredText"),
-            (Role::UnstructuredBinary, "UnstructuredBinary"),
-            (Role::Multimodal, "Multimodal"),
+            (&[Role::UnstructuredText][..], "UnstructuredText"),
+            (&[Role::UnstructuredBinary][..], "UnstructuredBinary"),
+            (
+                &[Role::Multimodal, Role::StandardMultimodal][..],
+                "Multimodal",
+            ),
         ] {
-            if let Some(name) = roles(input, role).iter().next() {
+            if mount.agent_id_binding.is_none()
+                && let Some(name) = roles(input, role).iter().next()
+            {
                 return Err(format!(
                     "Agent '{}' constructor parameter '{}' cannot be of type '{}' when used with HTTP mount",
                     agent.type_name, name, kind
                 ));
             }
         }
-        validate_mount_variables_are_not_principal(mount, &names(input, true))?;
         validate_mount_variables_exist_in_constructor(mount, &parameters)?;
         validate_constructor_vars_are_satisfied(mount, &parameters)?;
     }
@@ -96,15 +103,49 @@ pub fn validate_wire_agent_http(
             ));
         }
         let input = &method.input_schema;
+        let decoder = crate::schema::wit::GraphDecoder::new(&agent.schema)
+            .map_err(|error| error.to_string())?;
+        let defs = decoder.decode_defs().map_err(|error| error.to_string())?;
+        let InputSchema::Parameters(fields) = input;
+        let mut implicit_query_vars = names(input);
+        let mut uses_streams = false;
+        for field in fields {
+            let graph = crate::schema::SchemaGraph {
+                root: decoder
+                    .decode_type_at(field.schema)
+                    .map_err(|error| error.to_string())?,
+                defs: defs.clone(),
+            };
+            if matches!(field.source, FieldSource::UserSupplied) {
+                uses_streams |=
+                    crate::agentic::schema_type_contains_stream(&graph.root, &graph.defs);
+            }
+            if matches!(
+                graph.resolve_ref(&graph.root),
+                Ok(crate::schema::SchemaType::Stream { .. })
+            ) {
+                implicit_query_vars.remove(&field.name);
+            }
+        }
+        if let OutputSchema::Single(index) = method.output_schema {
+            let root = decoder
+                .decode_type_at(index)
+                .map_err(|error| error.to_string())?;
+            uses_streams |= crate::agentic::schema_type_contains_stream(&root, &defs);
+        }
         for endpoint in &method.http_endpoint {
-            validate_phantom_endpoint(agent.http_mount.as_ref().unwrap(), endpoint)?;
+            validate_agent_id_endpoint(
+                agent.http_mount.as_ref().unwrap(),
+                endpoint,
+                &implicit_query_vars,
+                uses_streams,
+            )?;
             validate_endpoint_variables(
                 endpoint,
-                &names(input, false),
-                &names(input, true),
-                &roles(input, Role::UnstructuredBinary),
-                &roles(input, Role::UnstructuredText),
-                &roles(input, Role::Multimodal),
+                &names(input),
+                &roles(input, &[Role::UnstructuredBinary]),
+                &roles(input, &[Role::UnstructuredText]),
+                &roles(input, &[Role::Multimodal, Role::StandardMultimodal]),
             )?;
         }
     }
@@ -117,18 +158,14 @@ pub fn validate_http_mount(
     agent_class_name: &str,
     agent_mount: &HttpMountDetails,
     agent_constructor: &ExtendedAgentConstructor,
-    parameters_for_principal: &HashSet<String>,
 ) -> Result<(), String> {
     let constructor_input_params = collect_constructor_input_parameter_names(agent_constructor);
 
-    let all_parameters = constructor_input_params
-        .union(parameters_for_principal)
-        .cloned()
-        .collect();
-    validate_phantom_selector(agent_mount, &all_parameters)?;
+    validate_agent_id_binding(agent_mount)?;
     validate_no_catch_all_in_http_mount(agent_class_name, agent_mount)?;
-    validate_constructor_params_are_http_safe(agent_class_name, agent_constructor)?;
-    validate_mount_variables_are_not_principal(agent_mount, parameters_for_principal)?;
+    if agent_mount.agent_id_binding.is_none() {
+        validate_constructor_params_are_http_safe(agent_class_name, agent_constructor)?;
+    }
     validate_mount_variables_exist_in_constructor(agent_mount, &constructor_input_params)?;
     validate_constructor_vars_are_satisfied(agent_mount, &constructor_input_params)?;
 
@@ -150,21 +187,45 @@ pub fn validate_http_endpoint(
         http_mount_details,
     )?;
 
-    let method_vars_without_auto_injected_variables =
-        collect_method_input_vars(&agent_method.input_schema);
-
-    let principal_params = collect_principal_parameter_names(&agent_method.input_schema);
+    let method_vars = collect_method_input_vars(&agent_method.input_schema);
 
     let unstructured_binary_params = collect_unstructured_binary_params(&agent_method.input_schema);
     let unstructured_text_params = collect_unstructured_text_params(&agent_method.input_schema);
     let multimodal_params = collect_multimodal_params(&agent_method.input_schema);
 
+    let implicit_query_vars = agent_method
+        .input_schema
+        .iter()
+        .filter_map(|(name, param)| match param {
+            EnrichedParameterSchema::Value(graph)
+                if !matches!(
+                    graph.resolve_ref(&graph.root),
+                    Ok(crate::schema::SchemaType::Stream { .. })
+                ) =>
+            {
+                Some(name.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    let uses_streams = agent_method
+        .input_schema
+        .iter()
+        .map(|(_, param)| match param {
+            EnrichedParameterSchema::Value(graph) => graph,
+        })
+        .chain(agent_method.output_schema.iter().map(|(_, graph)| graph))
+        .any(|graph| crate::agentic::schema_type_contains_stream(&graph.root, &graph.defs));
     for endpoint in &agent_method.http_endpoint {
-        validate_phantom_endpoint(http_mount_details.unwrap(), endpoint)?;
+        validate_agent_id_endpoint(
+            http_mount_details.unwrap(),
+            endpoint,
+            &implicit_query_vars,
+            uses_streams,
+        )?;
         validate_endpoint_variables(
             endpoint,
-            &method_vars_without_auto_injected_variables,
-            &principal_params,
+            &method_vars,
             &unstructured_binary_params,
             &unstructured_text_params,
             &multimodal_params,
@@ -172,24 +233,6 @@ pub fn validate_http_endpoint(
     }
 
     Ok(())
-}
-
-fn collect_principal_parameter_names(
-    input_schema: &[(String, EnrichedParameterSchema)],
-) -> HashSet<String> {
-    let mut principal_params = HashSet::new();
-
-    for (param_name, param_schema) in input_schema {
-        if let EnrichedParameterSchema::AutoInject(auto_injected_schema) = param_schema {
-            match auto_injected_schema {
-                AutoInjectedParamType::Principal => {
-                    principal_params.insert(param_name.clone());
-                }
-            }
-        }
-    }
-
-    principal_params
 }
 
 fn collect_unstructured_binary_params(
@@ -240,20 +283,11 @@ fn collect_multimodal_params(
     multimodal_params
 }
 
-// Collects method input variable names, excluding auto-injected variables.
+// Collects method input variable names.
 fn collect_method_input_vars(
     input_schema: &[(String, EnrichedParameterSchema)],
 ) -> HashSet<String> {
-    let mut param_names = HashSet::new();
-
-    for (param_name, param_schema) in input_schema {
-        if let EnrichedParameterSchema::AutoInject(_) = param_schema {
-            continue;
-        }
-        param_names.insert(param_name.clone());
-    }
-
-    param_names
+    input_schema.iter().map(|(name, _)| name.clone()).collect()
 }
 
 fn is_unstructured_text_schema(schema: &crate::schema::SchemaGraph) -> bool {
@@ -265,13 +299,15 @@ fn is_unstructured_binary_schema(schema: &crate::schema::SchemaGraph) -> bool {
 }
 
 fn is_multimodal_schema(schema: &crate::schema::SchemaGraph) -> bool {
-    schema.root.metadata().role.as_ref() == Some(&crate::schema::Role::Multimodal)
+    matches!(
+        schema.root.metadata().role,
+        Some(crate::schema::Role::Multimodal | crate::schema::Role::StandardMultimodal)
+    )
 }
 
 fn validate_endpoint_variables(
     endpoint: &HttpEndpointDetails,
     method_vars: &HashSet<String>,
-    principal_params: &HashSet<String>,
     unstructured_binary_params: &HashSet<String>,
     unstructured_text_params: &HashSet<String>,
     multimodal_params: &HashSet<String>,
@@ -279,7 +315,6 @@ fn validate_endpoint_variables(
     fn validate_variable(
         variable_name: &str,
         location: &str,
-        principal_params: &HashSet<String>,
         unstructured_binary_params: &HashSet<String>,
         unstructured_text_params: &HashSet<String>,
         multimodal_params: &HashSet<String>,
@@ -288,13 +323,6 @@ fn validate_endpoint_variables(
         text_error: &str,
         multimodal_error: &str,
     ) -> Result<(), String> {
-        if principal_params.contains(variable_name) {
-            return Err(format!(
-                "HTTP endpoint {} variable '{}' cannot be used for parameters of type 'Principal'",
-                location, variable_name
-            ));
-        }
-
         if unstructured_binary_params.contains(variable_name) {
             return Err(binary_error.to_string());
         }
@@ -321,7 +349,6 @@ fn validate_endpoint_variables(
         validate_variable(
             &var.variable_name,
             "header",
-            principal_params,
             unstructured_binary_params,
             unstructured_text_params,
             multimodal_params,
@@ -345,7 +372,6 @@ fn validate_endpoint_variables(
         validate_variable(
             &var.variable_name,
             "query",
-            principal_params,
             unstructured_binary_params,
             unstructured_text_params,
             multimodal_params,
@@ -367,13 +393,14 @@ fn validate_endpoint_variables(
 
     for segment in &endpoint.path_suffix {
         match segment {
-            PathSegment::RemainingPathVariable(path_variable)
-            | PathSegment::PathVariable(path_variable) => {
+            PathSegment::Segment(
+                http::PathSegment::RemainingPathVariable(path_variable)
+                | http::PathSegment::PathVariable(path_variable),
+            ) => {
                 let name = &path_variable.variable_name;
                 validate_variable(
                     name,
                     "path",
-                    principal_params,
                     unstructured_binary_params,
                     unstructured_text_params,
                     multimodal_params,
@@ -392,7 +419,7 @@ fn validate_endpoint_variables(
                     ),
                 )?;
             }
-            PathSegment::Literal(_) => {}
+            PathSegment::Segment(http::PathSegment::Literal(_)) => {}
             PathSegment::SystemVariable(_) => {}
         }
     }
@@ -440,7 +467,9 @@ fn validate_no_catch_all_in_http_mount(
             .path_prefix
             .iter()
             .find_map(|segment| match segment {
-                PathSegment::RemainingPathVariable(variable) => Some(&variable.variable_name),
+                PathSegment::Segment(http::PathSegment::RemainingPathVariable(variable)) => {
+                    Some(&variable.variable_name)
+                }
                 _ => None,
             })
     {
@@ -457,7 +486,7 @@ fn collect_http_mount_variables(agent_mount: &HttpMountDetails) -> HashSet<Strin
     let mut vars = HashSet::new();
 
     for segment in &agent_mount.path_prefix {
-        if let PathSegment::PathVariable(path_variable) = segment {
+        if let PathSegment::Segment(http::PathSegment::PathVariable(path_variable)) = segment {
             vars.insert(path_variable.variable_name.clone());
         }
     }
@@ -470,10 +499,8 @@ fn collect_constructor_input_parameter_names(
 ) -> HashSet<String> {
     let mut param_names = HashSet::new();
 
-    for (name, schema) in &agent_constructor.input_schema {
-        if let EnrichedParameterSchema::Value(_) = schema {
-            param_names.insert(name.clone());
-        }
+    for (name, _) in &agent_constructor.input_schema {
+        param_names.insert(name.clone());
     }
 
     param_names
@@ -484,45 +511,24 @@ fn validate_constructor_params_are_http_safe(
     agent_constructor: &ExtendedAgentConstructor,
 ) -> Result<(), String> {
     for (name, schema) in &agent_constructor.input_schema {
-        if let EnrichedParameterSchema::Value(schema) = schema {
-            if is_unstructured_text_schema(schema) {
-                return Err(format!(
-                    "Agent '{}' constructor parameter '{}' cannot be of type 'UnstructuredText' when used with HTTP mount",
-                    agent_class_name, name
-                ));
-            }
-            if is_unstructured_binary_schema(schema) {
-                return Err(format!(
-                    "Agent '{}' constructor parameter '{}' cannot be of type 'UnstructuredBinary' when used with HTTP mount",
-                    agent_class_name, name
-                ));
-            }
-            if is_multimodal_schema(schema) {
-                return Err(format!(
-                    "Agent '{}' constructor parameter '{}' cannot be of type 'Multimodal' when used with HTTP mount",
-                    agent_class_name, name
-                ));
-            }
+        let EnrichedParameterSchema::Value(schema) = schema;
+        if is_unstructured_text_schema(schema) {
+            return Err(format!(
+                "Agent '{}' constructor parameter '{}' cannot be of type 'UnstructuredText' when used with HTTP mount",
+                agent_class_name, name
+            ));
         }
-    }
-
-    Ok(())
-}
-
-fn validate_mount_variables_are_not_principal(
-    agent_mount: &HttpMountDetails,
-    parameters_for_principal: &HashSet<String>,
-) -> Result<(), String> {
-    for segment in &agent_mount.path_prefix {
-        if let PathSegment::PathVariable(variable) = segment {
-            let variable_name = &variable.variable_name;
-
-            if parameters_for_principal.contains(variable_name) {
-                return Err(format!(
-                    "HTTP mount path variable '{}' cannot be used for constructor parameters of type 'Principal'",
-                    variable_name,
-                ));
-            }
+        if is_unstructured_binary_schema(schema) {
+            return Err(format!(
+                "Agent '{}' constructor parameter '{}' cannot be of type 'UnstructuredBinary' when used with HTTP mount",
+                agent_class_name, name
+            ));
+        }
+        if is_multimodal_schema(schema) {
+            return Err(format!(
+                "Agent '{}' constructor parameter '{}' cannot be of type 'Multimodal' when used with HTTP mount",
+                agent_class_name, name
+            ));
         }
     }
 
@@ -534,10 +540,10 @@ fn validate_mount_variables_exist_in_constructor(
     constructor_vars: &std::collections::HashSet<String>,
 ) -> Result<(), String> {
     for (segment_index, segment) in agent_mount.path_prefix.iter().enumerate() {
-        if let PathSegment::PathVariable(path_variable) = segment {
+        if let PathSegment::Segment(http::PathSegment::PathVariable(path_variable)) = segment {
             let variable_name = &path_variable.variable_name;
 
-            if matches!(&agent_mount.phantom_id_binding, Some(PhantomIdBinding::Path(binding)) if &binding.name == variable_name)
+            if matches!(&agent_mount.agent_id_binding, Some(AgentIdBinding::Path(binding)) if &binding.name == variable_name)
             {
                 continue;
             }
@@ -553,36 +559,78 @@ fn validate_mount_variables_exist_in_constructor(
     Ok(())
 }
 
-fn validate_phantom_selector(
-    mount: &HttpMountDetails,
-    constructor_vars: &HashSet<String>,
-) -> Result<(), String> {
-    let Some(selector) = &mount.phantom_id_binding else {
+fn validate_agent_id_binding(mount: &HttpMountDetails) -> Result<(), String> {
+    if let Some(path) = &mount.create_route {
+        if mount.agent_id_binding.is_none() {
+            return Err("HTTP create route requires an agent ID binding".into());
+        }
+        if path.iter().any(|segment| {
+            !matches!(
+                segment,
+                PathSegment::SystemVariable(_)
+                    | PathSegment::Segment(http::PathSegment::Literal(_))
+            )
+        }) {
+            return Err("HTTP create route can contain only literals and system variables".into());
+        }
+    }
+    let Some(selector) = &mount.agent_id_binding else {
         return Ok(());
     };
-    let (PhantomIdBinding::Path(binding) | PhantomIdBinding::Query(binding)) = selector;
-    if binding.name.is_empty() || !mount.filesystem_bindings.is_empty() {
-        return Err("Phantom selectors require a nonempty name and no filesystem exposure".into());
+    let (AgentIdBinding::Path(binding) | AgentIdBinding::Query(binding)) = selector;
+    if binding.name.trim().is_empty() {
+        return Err("Agent ID binding requires a nonempty name".into());
     }
-    if matches!(selector, PhantomIdBinding::Path(_)) &&
-        (constructor_vars.contains(&binding.name) || mount.path_prefix.iter().filter(|s| matches!(s, PathSegment::PathVariable(v) if v.variable_name == binding.name)).count() != 1) {
-        return Err("Phantom path selector must name exactly one mount capture, not a constructor parameter".into());
+    if mount.phantom_agent {
+        return Err("Agent ID binding cannot be combined with phantom_agent".into());
+    }
+    if matches!(selector, AgentIdBinding::Path(_)) &&
+        mount.path_prefix.iter().filter(|s| matches!(s, PathSegment::Segment(http::PathSegment::PathVariable(v)) if v.variable_name == binding.name)).count() != 1 {
+        return Err("Agent ID path binding must name exactly one ordinary mount capture".into());
+    }
+    for segment in &mount.path_prefix {
+        if let PathSegment::Segment(
+            http::PathSegment::PathVariable(variable)
+            | http::PathSegment::RemainingPathVariable(variable),
+        ) = segment
+            && !matches!(selector, AgentIdBinding::Path(binding) if binding.name == variable.variable_name)
+        {
+            return Err(format!(
+                "Agent ID binding cannot be combined with constructor URL binding '{}'",
+                variable.variable_name
+            ));
+        }
     }
     Ok(())
 }
 
-fn validate_phantom_endpoint(
+fn validate_agent_id_endpoint(
     mount: &HttpMountDetails,
     endpoint: &HttpEndpointDetails,
+    method_vars: &HashSet<String>,
+    uses_streams: bool,
 ) -> Result<(), String> {
-    let conflict = match &mount.phantom_id_binding {
-        Some(PhantomIdBinding::Path(binding)) => endpoint.path_suffix.iter().any(|s| matches!(s, PathSegment::PathVariable(v) | PathSegment::RemainingPathVariable(v) if v.variable_name == binding.name)),
-        Some(PhantomIdBinding::Query(binding)) => endpoint.query_vars.iter().any(|q| q.query_param_name == binding.name) || (endpoint.durable_streams.is_some() && ["offset", "cursor", "live"].contains(&binding.name.as_str())),
+    let durable_streams = match endpoint.mode {
+        Some(http::HttpRouteMode::DurableStreams) => true,
+        None => uses_streams || endpoint.durable_streams.is_some(),
+        _ => false,
+    };
+    let conflict = match &mount.agent_id_binding {
+        Some(AgentIdBinding::Path(binding)) => endpoint.path_suffix.iter().any(|s| matches!(s, PathSegment::Segment(http::PathSegment::PathVariable(v) | http::PathSegment::RemainingPathVariable(v)) if v.variable_name == binding.name)),
+        Some(AgentIdBinding::Query(binding)) => {
+            let implicit_query = matches!(endpoint.http_method, crate::golem_agentic::golem::agent::common::HttpMethod::Method(http::HttpMethod::Get | http::HttpMethod::Head | http::HttpMethod::Delete));
+            let explicitly_bound = endpoint.header_vars.iter().any(|v| v.variable_name == binding.name)
+                || endpoint.query_vars.iter().any(|v| v.variable_name == binding.name)
+                || endpoint.path_suffix.iter().any(|s| matches!(s, PathSegment::Segment(http::PathSegment::PathVariable(v) | http::PathSegment::RemainingPathVariable(v)) if v.variable_name == binding.name));
+            endpoint.query_vars.iter().any(|q| q.query_param_name == binding.name)
+                || (implicit_query && method_vars.contains(&binding.name) && !explicitly_bound)
+                || (durable_streams && ["offset", "cursor", "live"].contains(&binding.name.as_str()))
+        },
         None => false,
     };
     if conflict {
         return Err(
-            "Phantom selector conflicts with an endpoint binding or durable-stream control".into(),
+            "Agent ID binding conflicts with an endpoint input or durable-stream control".into(),
         );
     }
     Ok(())
@@ -592,6 +640,9 @@ fn validate_constructor_vars_are_satisfied(
     agent_mount: &HttpMountDetails,
     constructor_vars: &std::collections::HashSet<String>,
 ) -> Result<(), String> {
+    if agent_mount.agent_id_binding.is_some() {
+        return Ok(());
+    }
     let provided_vars = collect_http_mount_variables(agent_mount);
 
     for constructor_var in constructor_vars {
@@ -613,26 +664,17 @@ mod tests {
 
     use super::*;
     use crate::agentic::{Schema, StructuredSchema, UnstructuredBinary, UnstructuredText};
-    use crate::golem_agentic::golem::agent::common::{
-        AuthDetails, CorsOptions, HeaderVariable, HttpMethod, PathVariable, QueryVariable,
-    };
+    use crate::golem_agentic::golem::agent::common::{AuthDetails, CorsOptions, HttpMethod};
     use golem_rust_macro::{AllowedLanguages, AllowedMimeTypes};
-    use std::collections::HashSet;
-
-    fn principal_params(names: &[&str]) -> HashSet<String> {
-        names.iter().map(|s| s.to_string()).collect()
-    }
+    use golem_schema::http::wit::wire::{
+        self as http, HeaderVariable, PathVariable, QueryVariable,
+    };
 
     fn constructor_with_params(params: Vec<(&str, StructuredSchema)>) -> ExtendedAgentConstructor {
         let input_schema = params
             .into_iter()
             .map(|(name, schema)| {
-                let schema = match schema {
-                    StructuredSchema::Default(schema) => schema,
-                    StructuredSchema::AutoInject(_) => {
-                        panic!("AutoInjected schema not supported in this test constructor")
-                    }
-                };
+                let StructuredSchema::Default(schema) = schema;
 
                 (name.to_string(), EnrichedParameterSchema::Value(schema))
             })
@@ -651,7 +693,8 @@ mod tests {
             path_prefix: segments,
             auth_details: Some(AuthDetails { required: true }),
             phantom_agent: false,
-            phantom_id_binding: None,
+            agent_id_binding: None,
+            create_route: None,
             cors_options: CorsOptions {
                 allowed_patterns: vec![],
             },
@@ -664,61 +707,318 @@ mod tests {
     }
 
     fn path_var(name: &str) -> PathSegment {
-        PathSegment::PathVariable(PathVariable {
+        PathSegment::Segment(http::PathSegment::PathVariable(PathVariable {
             variable_name: name.to_string(),
-        })
+        }))
     }
 
     fn catch_all(name: &str) -> PathSegment {
-        PathSegment::RemainingPathVariable(PathVariable {
+        PathSegment::Segment(http::PathSegment::RemainingPathVariable(PathVariable {
             variable_name: name.to_string(),
-        })
+        }))
     }
 
     fn literal() -> PathSegment {
-        PathSegment::Literal("literal".to_string())
+        PathSegment::Segment(http::PathSegment::Literal("literal".to_string()))
     }
 
     #[test]
-    fn phantom_capture_is_not_a_constructor_binding() {
-        use crate::golem_agentic::golem::agent::common::PhantomIdBindingDetails;
+    fn agent_id_capture_is_exclusive_and_does_not_require_constructor_values() {
+        use crate::golem_agentic::golem::agent::common::AgentIdBindingDetails;
         let constructor = constructor_with_params(vec![("customer", String::get_type())]);
-        let mut mount =
-            mount_with_segments(vec![literal(), path_var("customer"), path_var("instance")]);
-        mount.phantom_id_binding = Some(PhantomIdBinding::Path(PhantomIdBindingDetails {
+        let mut mount = mount_with_segments(vec![literal(), path_var("instance")]);
+        mount.agent_id_binding = Some(AgentIdBinding::Path(AgentIdBindingDetails {
             name: "instance".into(),
-            optional: true,
         }));
-        assert!(validate_http_mount("Selected", &mount, &constructor, &HashSet::new()).is_ok());
-        mount.path_prefix.push(path_var("other"));
+        assert!(validate_http_mount("Selected", &mount, &constructor).is_ok());
+        mount.path_prefix.push(path_var("customer"));
         assert!(
-            validate_http_mount("Selected", &mount, &constructor, &HashSet::new())
+            validate_http_mount("Selected", &mount, &constructor)
                 .unwrap_err()
-                .contains("other")
+                .contains("constructor URL binding")
         );
         mount.path_prefix.pop();
-        let colliding = constructor_with_params(vec![
+        let same_name = constructor_with_params(vec![
             ("customer", String::get_type()),
             ("instance", String::get_type()),
         ]);
-        assert!(
-            validate_http_mount("Selected", &mount, &colliding, &HashSet::new())
-                .unwrap_err()
-                .contains("constructor parameter")
-        );
+        assert!(validate_http_mount("Selected", &mount, &same_name).is_ok());
         mount.path_prefix.pop();
         assert!(
-            validate_http_mount("Selected", &mount, &constructor, &HashSet::new())
+            validate_http_mount("Selected", &mount, &constructor)
                 .unwrap_err()
                 .contains("exactly one")
         );
-        mount.phantom_id_binding = Some(PhantomIdBinding::Query(PhantomIdBindingDetails {
+        mount.agent_id_binding = Some(AgentIdBinding::Query(AgentIdBindingDetails {
             name: "instance".into(),
-            optional: false,
         }));
-        assert!(validate_http_mount("Selected", &mount, &constructor, &HashSet::new()).is_ok());
+        assert!(validate_http_mount("Selected", &mount, &constructor).is_ok());
         mount.path_prefix.push(path_var("instance"));
-        assert!(validate_http_mount("Selected", &mount, &constructor, &HashSet::new()).is_err());
+        assert!(validate_http_mount("Selected", &mount, &constructor).is_err());
+    }
+
+    #[test]
+    fn create_route_requires_id_and_literal_or_system_path() {
+        use crate::golem_agentic::golem::agent::common::{AgentIdBindingDetails, SystemVariable};
+        let constructor = constructor_with_params(vec![("customer", String::get_type())]);
+        let mut mount = mount_with_segments(vec![literal()]);
+        mount.create_route = Some(vec![literal()]);
+        assert!(
+            validate_http_mount("Selected", &mount, &constructor)
+                .unwrap_err()
+                .contains("requires an agent ID")
+        );
+        mount.agent_id_binding = Some(AgentIdBinding::Query(AgentIdBindingDetails {
+            name: "id".into(),
+        }));
+        mount.create_route = Some(vec![
+            literal(),
+            PathSegment::SystemVariable(SystemVariable::AgentType),
+        ]);
+        assert!(validate_http_mount("Selected", &mount, &constructor).is_ok());
+        mount.create_route = Some(vec![]);
+        assert!(validate_http_mount("Selected", &mount, &constructor).is_ok());
+        for capture in [path_var("id"), path_var("customer"), catch_all("rest")] {
+            mount.create_route = Some(vec![capture]);
+            assert!(
+                validate_http_mount("Selected", &mount, &constructor)
+                    .unwrap_err()
+                    .contains("only literals")
+            );
+        }
+        mount.create_route = None;
+        mount.phantom_agent = true;
+        assert!(
+            validate_http_mount("Selected", &mount, &constructor)
+                .unwrap_err()
+                .contains("phantom_agent")
+        );
+    }
+
+    #[test]
+    fn query_id_is_reserved_from_implicit_and_explicit_method_inputs() {
+        use crate::golem_agentic::golem::agent::common::AgentIdBindingDetails;
+        let mut mount = mount_with_segments(vec![literal()]);
+        mount.agent_id_binding = Some(AgentIdBinding::Query(AgentIdBindingDetails {
+            name: "id".into(),
+        }));
+        let endpoint = make_endpoint(
+            HttpMethod::Method(http::HttpMethod::Get),
+            vec![],
+            vec![],
+            vec![],
+            None,
+            vec![],
+        );
+        let method = make_agent_method(
+            "read",
+            make_schema(vec!["id"], vec![]),
+            vec![endpoint.clone()],
+        );
+        assert!(
+            validate_http_endpoint("Selected", &method, Some(&mount))
+                .unwrap_err()
+                .contains("conflicts")
+        );
+        let mut method =
+            make_agent_method("read", make_schema(vec!["filter"], vec![]), vec![endpoint]);
+        assert!(validate_http_endpoint("Selected", &method, Some(&mount)).is_ok());
+        method.http_endpoint[0].query_vars.push(QueryVariable {
+            query_param_name: "id".into(),
+            variable_name: "filter".into(),
+        });
+        assert!(
+            validate_http_endpoint("Selected", &method, Some(&mount))
+                .unwrap_err()
+                .contains("conflicts")
+        );
+        for http_method in [
+            http::HttpMethod::Get,
+            http::HttpMethod::Head,
+            http::HttpMethod::Delete,
+        ] {
+            let mut method = make_agent_method(
+                "read",
+                make_schema(vec!["id"], vec![]),
+                vec![make_endpoint(
+                    HttpMethod::Method(http_method),
+                    vec![],
+                    vec![],
+                    vec![],
+                    None,
+                    vec![],
+                )],
+            );
+            assert!(validate_http_endpoint("Selected", &method, Some(&mount)).is_err());
+            method.http_endpoint[0].header_vars.push(HeaderVariable {
+                header_name: "x-filter".into(),
+                variable_name: "id".into(),
+            });
+            assert!(validate_http_endpoint("Selected", &method, Some(&mount)).is_ok());
+            method.http_endpoint[0].header_vars.clear();
+            method.http_endpoint[0].path_suffix.push(path_var("id"));
+            assert!(validate_http_endpoint("Selected", &method, Some(&mount)).is_ok());
+            method.http_endpoint[0].path_suffix.clear();
+            method.http_endpoint[0].query_vars.push(QueryVariable {
+                query_param_name: "filter".into(),
+                variable_name: "id".into(),
+            });
+            assert!(validate_http_endpoint("Selected", &method, Some(&mount)).is_ok());
+        }
+        let method = make_agent_method(
+            "write",
+            make_schema(vec!["id"], vec![]),
+            vec![make_endpoint(
+                HttpMethod::Method(http::HttpMethod::Post),
+                vec![],
+                vec![],
+                vec![],
+                None,
+                vec![],
+            )],
+        );
+        assert!(validate_http_endpoint("Selected", &method, Some(&mount)).is_ok());
+    }
+
+    #[test]
+    fn wire_id_mounts_allow_files_and_preserve_metadata() {
+        use crate::agentic::ExtendedAgentType;
+        use crate::golem_agentic::golem::agent::common::{
+            AgentIdBindingDetails, AgentMode, AgentTypeKind, Snapshotting,
+        };
+        use http::{ExactFileMapping, FileMapping};
+        let mut mount = mount_with_segments(vec![literal(), path_var("id")]);
+        mount.agent_id_binding = Some(AgentIdBinding::Path(AgentIdBindingDetails {
+            name: "id".into(),
+        }));
+        mount.create_route = Some(vec![literal()]);
+        mount.filesystem_bindings = vec![FileMapping::Exact(ExactFileMapping {
+            public_path: vec!["state".into()],
+            file_path: "/state".into(),
+        })];
+        let mut extended = ExtendedAgentType {
+            type_name: "Selected".into(),
+            kind: AgentTypeKind::Regular,
+            description: String::new(),
+            source_language: "rust".into(),
+            constructor: constructor_with_params(vec![("customer", String::get_type())]),
+            methods: vec![],
+            dependencies: vec![],
+            mode: AgentMode::Durable,
+            serial: true,
+            http_mount: Some(mount),
+            snapshotting: Snapshotting::Disabled,
+            config: vec![],
+            sorted_method_indices: vec![],
+            a2a: None,
+        };
+        for binding in [
+            AgentIdBinding::Path(AgentIdBindingDetails { name: "id".into() }),
+            AgentIdBinding::Query(AgentIdBindingDetails { name: "id".into() }),
+        ] {
+            let mount = extended.http_mount.as_mut().unwrap();
+            mount.path_prefix = if matches!(binding, AgentIdBinding::Path(_)) {
+                vec![literal(), path_var("id")]
+            } else {
+                vec![literal()]
+            };
+            mount.agent_id_binding = Some(binding);
+            let wire = extended.to_agent_type();
+            assert!(validate_wire_agent_http(&wire).is_ok());
+            let decoded = ExtendedAgentType::from_agent_type(wire).unwrap();
+            let mount = decoded.http_mount.unwrap();
+            assert!(mount.agent_id_binding.is_some());
+            assert_eq!(mount.create_route.unwrap().len(), 1);
+            assert_eq!(mount.filesystem_bindings.len(), 1);
+            for (kind, mode) in [
+                (AgentTypeKind::HttpRouter, AgentMode::Durable),
+                (AgentTypeKind::Regular, AgentMode::Ephemeral),
+            ] {
+                let mut wire = extended.to_agent_type();
+                wire.kind = kind;
+                wire.mode = mode;
+                assert!(
+                    validate_wire_agent_http(&wire)
+                        .unwrap_err()
+                        .contains("regular durable")
+                );
+            }
+        }
+        for name in ["offset", "cursor", "live"] {
+            extended.http_mount.as_mut().unwrap().agent_id_binding =
+                Some(AgentIdBinding::Query(AgentIdBindingDetails {
+                    name: name.into(),
+                }));
+            for output in [false, true] {
+                let stream =
+                    crate::schema::SchemaGraph::anonymous(crate::schema::SchemaType::stream(None));
+                let mut method = make_agent_method(
+                    "events",
+                    vec![],
+                    vec![make_endpoint(
+                        HttpMethod::Method(http::HttpMethod::Post),
+                        vec![],
+                        vec![],
+                        vec![],
+                        None,
+                        vec![],
+                    )],
+                );
+                if output {
+                    method.output_schema.push(("events".into(), stream));
+                } else {
+                    method
+                        .input_schema
+                        .push(("events".into(), EnrichedParameterSchema::Value(stream)));
+                }
+                for (mode, conflict) in [
+                    (None, true),
+                    (Some(http::HttpRouteMode::DurableStreams), true),
+                    (Some(http::HttpRouteMode::Sse), false),
+                    (Some(http::HttpRouteMode::WebSocket), false),
+                ] {
+                    method.http_endpoint[0].mode = mode;
+                    assert_eq!(
+                        validate_http_endpoint("Selected", &method, extended.http_mount.as_ref())
+                            .is_err(),
+                        conflict,
+                        "{name}, output={output}, mode={mode:?}"
+                    );
+                    extended.methods = vec![method.clone()];
+                    assert_eq!(
+                        validate_wire_agent_http(&extended.to_agent_type()).is_err(),
+                        conflict,
+                        "wire {name}, output={output}, mode={mode:?}"
+                    );
+                }
+            }
+        }
+        extended.methods.clear();
+        let mount = extended.http_mount.as_mut().unwrap();
+        mount.agent_id_binding = None;
+        mount.create_route = None;
+        mount.path_prefix.push(path_var("customer"));
+        mount.phantom_agent = true;
+        assert!(
+            validate_wire_agent_http(&extended.to_agent_type())
+                .unwrap_err()
+                .contains("durable owner")
+        );
+        extended.http_mount.as_mut().unwrap().phantom_agent = false;
+        extended.mode = AgentMode::Ephemeral;
+        assert!(
+            validate_wire_agent_http(&extended.to_agent_type())
+                .unwrap_err()
+                .contains("durable owner")
+        );
+        extended.mode = AgentMode::Durable;
+        assert!(validate_wire_agent_http(&extended.to_agent_type()).is_ok());
+        let mount = extended.http_mount.as_mut().unwrap();
+        mount.filesystem_bindings.clear();
+        mount.phantom_agent = true;
+        assert!(validate_wire_agent_http(&extended.to_agent_type()).is_ok());
+        extended.mode = AgentMode::Ephemeral;
+        assert!(validate_wire_agent_http(&extended.to_agent_type()).is_ok());
     }
 
     #[test]
@@ -730,9 +1030,7 @@ mod tests {
 
         let mount = mount_with_segments(vec![literal(), path_var("user_id"), path_var("org_id")]);
 
-        let principal_params = principal_params(&[]);
-
-        let result = validate_http_mount("MyAgent", &mount, &constructor, &principal_params);
+        let result = validate_http_mount("MyAgent", &mount, &constructor);
 
         assert!(result.is_ok());
     }
@@ -743,8 +1041,7 @@ mod tests {
 
         let mount = mount_with_segments(vec![path_var("id"), catch_all("rest")]);
 
-        let err =
-            validate_http_mount("MyAgent", &mount, &constructor, &HashSet::new()).unwrap_err();
+        let err = validate_http_mount("MyAgent", &mount, &constructor).unwrap_err();
 
         assert_eq!(
             err,
@@ -766,29 +1063,11 @@ mod tests {
 
         let mount = mount_with_segments(vec![path_var("blob")]);
 
-        let err =
-            validate_http_mount("MyAgent", &mount, &constructor, &HashSet::new()).unwrap_err();
+        let err = validate_http_mount("MyAgent", &mount, &constructor).unwrap_err();
 
         assert_eq!(
             err,
             "Agent 'MyAgent' constructor parameter 'blob' cannot be of type 'UnstructuredBinary' when used with HTTP mount"
-        );
-    }
-
-    #[test]
-    fn fails_when_mount_variable_is_principal() {
-        let constructor = constructor_with_params(vec![("user", String::get_type())]);
-
-        let mount = mount_with_segments(vec![path_var("user")]);
-
-        let principal_params = principal_params(&["user"]);
-
-        let err =
-            validate_http_mount("MyAgent", &mount, &constructor, &principal_params).unwrap_err();
-
-        assert_eq!(
-            err,
-            "HTTP mount path variable 'user' cannot be used for constructor parameters of type 'Principal'"
         );
     }
 
@@ -798,8 +1077,7 @@ mod tests {
 
         let mount = mount_with_segments(vec![path_var("missing")]);
 
-        let err =
-            validate_http_mount("MyAgent", &mount, &constructor, &HashSet::new()).unwrap_err();
+        let err = validate_http_mount("MyAgent", &mount, &constructor).unwrap_err();
 
         assert_eq!(
             err,
@@ -816,8 +1094,7 @@ mod tests {
 
         let mount = mount_with_segments(vec![path_var("id")]);
 
-        let err =
-            validate_http_mount("MyAgent", &mount, &constructor, &HashSet::new()).unwrap_err();
+        let err = validate_http_mount("MyAgent", &mount, &constructor).unwrap_err();
 
         assert_eq!(
             err,
@@ -827,15 +1104,13 @@ mod tests {
 
     fn make_schema(
         normal_vars: Vec<&str>,
-        principal_vars: Vec<&str>,
         unstructured_vars: Vec<&str>,
     ) -> Vec<(String, EnrichedParameterSchema)> {
-        make_schema_with_text(normal_vars, principal_vars, unstructured_vars, vec![])
+        make_schema_with_text(normal_vars, unstructured_vars, vec![])
     }
 
     fn make_schema_with_text(
         normal_vars: Vec<&str>,
-        principal_vars: Vec<&str>,
         unstructured_binary_vars: Vec<&str>,
         unstructured_text_vars: Vec<&str>,
     ) -> Vec<(String, EnrichedParameterSchema)> {
@@ -845,13 +1120,6 @@ mod tests {
             fields.push((
                 name.to_string(),
                 EnrichedParameterSchema::Value(String::get_type().get_schema_graph().unwrap()),
-            ));
-        }
-
-        for name in principal_vars {
-            fields.push((
-                name.to_string(),
-                EnrichedParameterSchema::AutoInject(AutoInjectedParamType::Principal),
             ));
         }
 
@@ -889,9 +1157,9 @@ mod tests {
             path_suffix: path_vars
                 .into_iter()
                 .map(|name| {
-                    PathSegment::PathVariable(PathVariable {
+                    PathSegment::Segment(http::PathSegment::PathVariable(PathVariable {
                         variable_name: name.to_string(),
-                    })
+                    }))
                 })
                 .collect(),
             header_vars: header_vars
@@ -912,6 +1180,7 @@ mod tests {
             cors_options: CorsOptions {
                 allowed_patterns: cors.into_iter().map(|s| s.to_string()).collect(),
             },
+            mode: None,
             durable_streams: None,
         }
     }
@@ -934,25 +1203,21 @@ mod tests {
 
     #[test]
     fn test_no_http_endpoints() {
-        let agent_method = make_agent_method("foo", make_schema(vec!["x"], vec![], vec![]), vec![]);
+        let agent_method = make_agent_method("foo", make_schema(vec!["x"], vec![]), vec![]);
         assert!(validate_http_endpoint("AgentA", &agent_method, None).is_ok());
     }
 
     #[test]
     fn test_http_endpoint_without_mount() {
         let endpoint = make_endpoint(
-            HttpMethod::Get,
+            HttpMethod::Method(http::HttpMethod::Get),
             vec!["x"],
             vec![],
             vec![],
             Some(true),
             vec![],
         );
-        let agent_method = make_agent_method(
-            "foo",
-            make_schema(vec!["x"], vec![], vec![]),
-            vec![endpoint],
-        );
+        let agent_method = make_agent_method("foo", make_schema(vec!["x"], vec![]), vec![endpoint]);
         let err = validate_http_endpoint("AgentA", &agent_method, None).unwrap_err();
         assert!(err.contains("defines HTTP endpoints but the agent is not mounted over HTTP"));
     }
@@ -960,57 +1225,29 @@ mod tests {
     #[test]
     fn test_valid_endpoint() {
         let endpoint = make_endpoint(
-            HttpMethod::Get,
+            HttpMethod::Method(http::HttpMethod::Get),
             vec!["x"],
             vec![("X-Test", "x")],
             vec!["x"],
             Some(true),
             vec!["*"],
         );
-        let agent_method = make_agent_method(
-            "foo",
-            make_schema(vec!["x"], vec![], vec![]),
-            vec![endpoint],
-        );
+        let agent_method = make_agent_method("foo", make_schema(vec!["x"], vec![]), vec![endpoint]);
         let mount = mount_with_segments(vec![path_var("foo")]);
         assert!(validate_http_endpoint("AgentA", &agent_method, Some(&mount)).is_ok());
     }
 
     #[test]
-    fn test_header_principal_error() {
-        let endpoint = make_endpoint(
-            HttpMethod::Get,
-            vec![],
-            vec![("X-Test", "p")],
-            vec![],
-            Some(true),
-            vec![],
-        );
-        let agent_method = make_agent_method(
-            "foo",
-            make_schema(vec![], vec!["p"], vec![]),
-            vec![endpoint],
-        );
-        let mount = mount_with_segments(vec![path_var("foo")]);
-        let err = validate_http_endpoint("AgentA", &agent_method, Some(&mount)).unwrap_err();
-        assert!(err.contains("cannot be used for parameters of type 'Principal'"));
-    }
-
-    #[test]
     fn test_header_unstructured_binary_error() {
         let endpoint = make_endpoint(
-            HttpMethod::Get,
+            HttpMethod::Method(http::HttpMethod::Get),
             vec![],
             vec![("X-Test", "b")],
             vec![],
             Some(true),
             vec![],
         );
-        let agent_method = make_agent_method(
-            "foo",
-            make_schema(vec![], vec![], vec!["b"]),
-            vec![endpoint],
-        );
+        let agent_method = make_agent_method("foo", make_schema(vec![], vec!["b"]), vec![endpoint]);
         let mount = mount_with_segments(vec![path_var("foo")]);
         let err = validate_http_endpoint("AgentA", &agent_method, Some(&mount)).unwrap_err();
         assert!(err.contains("cannot be used for method parameters of type 'UnstructuredBinary'"));
@@ -1019,18 +1256,14 @@ mod tests {
     #[test]
     fn test_path_variable_not_in_method_params() {
         let endpoint = make_endpoint(
-            HttpMethod::Get,
+            HttpMethod::Method(http::HttpMethod::Get),
             vec!["y"],
             vec![],
             vec![],
             Some(true),
             vec![],
         );
-        let agent_method = make_agent_method(
-            "foo",
-            make_schema(vec!["x"], vec![], vec![]),
-            vec![endpoint],
-        );
+        let agent_method = make_agent_method("foo", make_schema(vec!["x"], vec![]), vec![endpoint]);
         let mount = mount_with_segments(vec![path_var("foo")]);
         let err = validate_http_endpoint("AgentA", &agent_method, Some(&mount)).unwrap_err();
         assert!(err.contains("is not defined in method input parameters"));
@@ -1051,8 +1284,7 @@ mod tests {
 
         let mount = mount_with_segments(vec![path_var("body")]);
 
-        let err =
-            validate_http_mount("MyAgent", &mount, &constructor, &HashSet::new()).unwrap_err();
+        let err = validate_http_mount("MyAgent", &mount, &constructor).unwrap_err();
 
         assert_eq!(
             err,
@@ -1063,7 +1295,7 @@ mod tests {
     #[test]
     fn test_header_unstructured_text_error() {
         let endpoint = make_endpoint(
-            HttpMethod::Get,
+            HttpMethod::Method(http::HttpMethod::Get),
             vec![],
             vec![("X-Test", "t")],
             vec![],
@@ -1072,7 +1304,7 @@ mod tests {
         );
         let agent_method = make_agent_method(
             "foo",
-            make_schema_with_text(vec![], vec![], vec![], vec!["t"]),
+            make_schema_with_text(vec![], vec![], vec!["t"]),
             vec![endpoint],
         );
         let mount = mount_with_segments(vec![path_var("foo")]);
@@ -1083,7 +1315,7 @@ mod tests {
     #[test]
     fn test_query_unstructured_text_error() {
         let endpoint = make_endpoint(
-            HttpMethod::Get,
+            HttpMethod::Method(http::HttpMethod::Get),
             vec![],
             vec![],
             vec!["t"],
@@ -1092,7 +1324,7 @@ mod tests {
         );
         let agent_method = make_agent_method(
             "foo",
-            make_schema_with_text(vec![], vec![], vec![], vec!["t"]),
+            make_schema_with_text(vec![], vec![], vec!["t"]),
             vec![endpoint],
         );
         let mount = mount_with_segments(vec![path_var("foo")]);
@@ -1103,7 +1335,7 @@ mod tests {
     #[test]
     fn test_path_unstructured_text_error() {
         let endpoint = make_endpoint(
-            HttpMethod::Get,
+            HttpMethod::Method(http::HttpMethod::Get),
             vec!["t"],
             vec![],
             vec![],
@@ -1112,7 +1344,7 @@ mod tests {
         );
         let agent_method = make_agent_method(
             "foo",
-            make_schema_with_text(vec![], vec![], vec![], vec!["t"]),
+            make_schema_with_text(vec![], vec![], vec!["t"]),
             vec![endpoint],
         );
         let mount = mount_with_segments(vec![path_var("foo")]);

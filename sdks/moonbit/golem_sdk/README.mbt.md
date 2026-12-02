@@ -6,6 +6,43 @@ Build durable, fault-tolerant agents on the [Golem](https://golem.cloud) platfor
 
 This SDK lets you write Golem agents in MoonBit with minimal boilerplate. Agents are compiled to WebAssembly components and run on Golem, which provides automatic durable execution, persistent state, and agent-to-agent communication.
 
+## WebAssembly backends
+
+The SDK supports `wasm` and the opt-in `wasm-gc` backend in the same package.
+`wasm` remains the preferred target. Regenerating the bindings produces both
+implementations; MoonBit selects the source files for the requested target.
+The code generation tools emit exports for both targets without applying the
+linear runtime's heap-start setting to `wasm-gc`.
+
+Use `moon build --target wasm-gc` to select the GC backend in a consumer with
+generated Golem exports. Component embedding still uses UTF-16. GC objects live
+outside linear memory; the generated bindings copy canonical ABI values across
+that boundary. No Wasmtime changes are required.
+
+GC components can have smaller code without compiling or starting faster.
+Keep `wasm` unless measurements of your workload justify opting in.
+
+New CLI applications provide `debug-gc` and `release-gc` component presets.
+Use `golem build --preset release-gc --yes` to build GC components and
+`golem deploy --preset release-gc --yes` to deploy them. Pass the preset again
+for each command that builds, or set the environment's `componentPresets` to
+`release-gc`; a build does not change the environment's default. The existing
+`debug` and `release` presets still build `wasm`. Both presets use the same SDK
+package and generated exports; switching targets needs no source rewrite.
+
+In this repository, `cargo make validate-sdk-moonbit` checks and tests both
+backends, including empty, agent-only, tool-only, and mixed components.
+`cargo make validate-sdk-moonbit-replay` builds the worker fixture with each
+backend and requires all four coroutine and crash-recovery cases to pass. It
+requires the worker test dependencies, including Redis. The backends use separate
+fixture files. Main validation builds both through `build-components.sh moonbit`
+and runs the same cases in worker executor test group 4.
+
+Run SDK tests with `GOLEM_MOONBIT_TARGET=wasm-gc scripts/run-sdk-tests.sh` to
+exercise GC, or omit the variable for `wasm`. Packages whose tests use the fake
+host explicitly export their canonical ABI memory on GC; the compiler does not
+export it by default for that backend.
+
 ## Persistent permission derivation
 
 `@permissions.derive_from_wallet` and both typed cards' `derive_child` methods
@@ -49,14 +86,28 @@ Pure initialization does not implicitly read self metadata. Keep metadata reads 
 of an untrusted evaluator instead of granting self-view for bootstrap. Declare no
 tools or secrets and admit only the host operations the evaluator needs.
 Self metadata is a host operation, not a pure source of identity. Snapshot restoration reads
-`GOLEM_AGENT_ID` through the WASI environment API rather than self metadata, so it
-requires the separate environment-read permission for that variable. Granting
+`GOLEM_AGENT_ID` and `GOLEM_AGENT_TYPE` through the WASI environment API rather than self
+metadata, so it requires the separate environment-read permission for those variables. Granting
 self-view does not grant environment-read permission, and granting environment-read
 permission does not grant self-view.
 
 Self metadata contains the full stored environment and configuration. Those fields
 are not filtered per key like WASI environment reads. Treat self-view as authority
 to read those complete fields, and do not log the metadata to diagnose a denial.
+
+## Caller identity
+
+A constructor or method reads who is calling from an `@agents.InvocationContext` parameter. The SDK
+supplies it; it is not part of the input schema, and callers do not pass it.
+
+```moonbit nocheck
+pub fn MyAgent::who_am_i(self : Self, ctx : @agents.InvocationContext) -> String {
+  // A signed-in user prints as `user ("<issuer>","<subject>")`, never with its claims.
+  ctx.caller().original.to_string()
+}
+```
+
+`ctx.caller().original` is the principal that started the call chain (for example the signed-in user), and `ctx.caller().immediate` is the principal that made this call. A `Principal` or `Caller` is a live value: it cannot appear in a method, constructor or tool signature or inside a value type, and the build fails with a message that points to `ctx.caller()`. To keep an identity as data, store `ctx.caller().original.principal_ref()`, a `PrincipalRef`: an issuer and a subject that grant nothing by themselves. Compare it with `equals_ref`. `PrincipalRef::parse` reads the text form `("<issuer>","<subject>")`.
 
 ## Quick Start
 
@@ -235,7 +286,7 @@ recoverable error terminal. For recoverable application errors, stream `Result` 
 `@schema.AgentStream[Result[Reading, SensorError]]` and keep producing subsequent items as needed.
 
 Generated native RPC clients expose awaited methods for direct or recursively stream-bearing
-signatures. They do not generate `trigger_*`, `schedule_*`, or `schedule_cancelable_*` variants for
+signatures. They do not generate `trigger_*`, `schedule_*`, or `get_*_invocation` variants for
 those methods, and reject stream-bearing agent constructors because native client construction is
 synchronous.
 
@@ -304,7 +355,7 @@ let current : Result[String, @tool.ToolError[WeatherError]] =
 client.drop()
 ```
 
-Parameters typed as `@tool.Principal` or `@tool.ProviderOutput` are provided by the runtime and
+Parameters typed as `@tool.InvocationContext` or `@tool.ProviderOutput` are provided by the runtime and
 omitted from typed client inputs; select stderr with `#derive.arg("parameter-name", channel="stderr")`.
 An `@asyncCore.Stream[Byte]` input becomes a client parameter. Either declared output selects the
 started-invocation result shape, with independent optional stdout/stderr streams, structured result,
@@ -428,7 +479,7 @@ pub async fn audit(
 ] {
   ignore(invocation.tool_name())
   ignore(invocation.tool_metadata())
-  ignore(invocation.principal())
+  ignore(invocation.invocation_context())
   underlying.invoke_raw(
     invocation.command_path(),
     invocation.input(),

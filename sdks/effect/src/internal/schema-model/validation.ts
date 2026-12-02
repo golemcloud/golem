@@ -19,6 +19,7 @@
 
 import type {
   DiscriminatorRule,
+  MetadataEnvelope,
   NumericBound,
   NumericRestrictions,
   QuantityValue,
@@ -27,6 +28,7 @@ import type {
   TypeId,
   UnionBranch,
 } from "./model.js"
+import { checkRoleShape } from "./multimodalShape.js"
 
 export type SchemaValidationErrorCode =
   | "dangling-ref"
@@ -59,6 +61,8 @@ export type SchemaValidationErrorCode =
   | "invalid-text-length-range"
   | "invalid-binary-byte-range"
   | "invalid-numeric-restriction"
+  | "role-shape-mismatch"
+  | "misplaced-role"
   | "nullable-nesting"
 
 export interface SchemaValidationError {
@@ -134,6 +138,7 @@ function checkType(
   }
   onPath.add(type)
   try {
+    checkTypeRole(graph, type, errors)
     const body = type.body
     switch (body.tag) {
       case "ref": {
@@ -155,7 +160,10 @@ function checkType(
           body.fields.map((field) => field.name),
           (name) => issue(errors, "duplicate-field-name", `duplicate field \`${name}\``),
         )
-        body.fields.forEach((field) => checkType(graph, field.body, errors, onPath))
+        body.fields.forEach((field) => {
+          checkRole(field.metadata, errors)
+          checkType(graph, field.body, errors, onPath)
+        })
         break
       case "variant":
         if (body.cases.length === 0) issue(errors, "empty-variant", "variant has no cases")
@@ -164,6 +172,7 @@ function checkType(
           (name) => issue(errors, "duplicate-variant-case", `duplicate variant case \`${name}\``),
         )
         body.cases.forEach((entry) => {
+          checkRole(entry.metadata, errors)
           if (entry.payload) checkType(graph, entry.payload, errors, onPath)
         })
         break
@@ -249,6 +258,7 @@ function checkType(
       case "path":
       case "url":
       case "uuid":
+      case "json":
       case "datetime":
       case "duration":
       case "quota-token":
@@ -546,6 +556,23 @@ function checkQuantity(
   }
 }
 
+/** The shape roles belong to a type, never to a field or a case. */
+function checkRole(metadata: MetadataEnvelope, errors: Errors): void {
+  const role = metadata.role?.tag
+  if (role === "standard-multimodal" || role === "task-update")
+    issue(errors, "misplaced-role", `role '${role}' must be on a type, not a field or a case`)
+}
+
+function checkTypeRole(graph: SchemaGraph, type: SchemaType, errors: Errors): void {
+  const role = type.metadata.role?.tag
+  if (role !== "standard-multimodal" && role !== "task-update") return
+  // An unresolvable reference is reported by the reference check itself.
+  if (type.body.tag === "ref" && resolveAlias(graph, type).tag !== "concrete") return
+  const reason = checkRoleShape(graph, type)
+  if (reason !== undefined)
+    issue(errors, "role-shape-mismatch", `role '${role}' does not have its shape: ${reason}`)
+}
+
 function checkUnion(
   graph: SchemaGraph,
   branches: readonly UnionBranch[],
@@ -558,6 +585,7 @@ function checkUnion(
     (tag) => issue(errors, "duplicate-union-tag", `duplicate union branch tag \`${tag}\``),
   )
   for (const branch of branches) {
+    checkRole(branch.metadata, errors)
     checkUnionBranch(graph, branch, errors)
     checkType(graph, branch.body, errors, onPath)
   }

@@ -14,10 +14,13 @@
 
 // Repos
 pub mod account;
+pub mod account_guard;
 pub mod account_resource_override;
+pub mod account_tree;
 pub mod account_usage;
 pub mod agent_secret;
 pub mod application;
+pub mod audit_staging;
 pub mod card;
 pub mod component;
 pub mod deployment;
@@ -27,12 +30,15 @@ pub mod environment_plugin_grant;
 pub mod environment_tool_grant;
 pub mod environment_tool_middleware_grant;
 pub mod http_api_deployment;
+pub mod installation;
 pub mod mcp_deployment;
 pub mod mcp_oauth;
 pub mod oauth2_token;
 pub mod oauth2_webflow_state;
+pub mod package;
 pub mod permission_share;
 pub mod plan;
+pub mod plan_storage;
 pub mod plugin;
 pub mod registry_change;
 pub(crate) mod release_grant_lifecycle;

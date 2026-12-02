@@ -6,6 +6,7 @@ import "golem/common/account_id.proto";
 import "golem/common/environment.proto";
 import "golem/common/uuid.proto";
 import "golem/component/agent.proto";
+import "golem/component/component_id.proto";
 import "golem/worker/agent_config.proto";
 import "golem/worker/public_oplog.proto";
 import "golem/worker/update_mode.proto";
@@ -29,7 +30,7 @@ message AgentMetadata {
   uint64 component_size = 12;
   uint64 total_linear_memory_size = 13;
   repeated ResourceDescription owned_resources = 14;
-  repeated golem.component.EnvironmentPluginGrantId active_plugins = 15;
+  repeated golem.component.PluginInstallationId active_plugins = 15;
   repeated OplogRegion skipped_regions = 16;
   repeated OplogRegion deleted_regions = 17;
   golem.common.EnvironmentId environment_id = 18;
@@ -43,6 +44,32 @@ message AgentMetadata {
   OwnerKind owner_kind = 21;
   // Identifies whether last_error came from an invocation or from startup/recovery.
   optional OplogErrorKind last_error_kind = 22;
+  // The name of the agent's type. Owners without an agent type have none.
+  optional string agent_type_name = 23;
+  // The component of the agent's Create entry. Internal callers authorize against it; the
+  // public agent metadata has no component.
+  golem.component.ComponentId component_id = 24;
+  // The canonical key text of a keyed agent, `Type(parameters)`.
+  optional string canonical_key = 25;
+  // The canonical constructor parameter text of a component agent, without its type name.
+  // Agents without a key have it too.
+  optional string constructor_parameters = 26;
+  // The folded status underneath `status`. Set only when `status` is SANDBOXED.
+  optional AgentStatus underlying_status = 27;
+  // The index of the latest entry other than an invocation settlement. Read-only HTTP
+  // validators name it; the public agent metadata has no such index.
+  uint64 state_oplog_idx = 28;
+  // How the agent came to exist.
+  AgentOrigin origin = 29;
+}
+
+enum AgentOrigin {
+  // A keyed agent, created by an upsert or a keyed create.
+  AGENT_ORIGIN_KEYED = 0;
+  // Created without a key.
+  AGENT_ORIGIN_CREATED = 1;
+  // A fork of another agent.
+  AGENT_ORIGIN_FORKED = 2;
 }
 
 message UpdateRecord {
@@ -71,6 +98,8 @@ message PendingUpdate {
 
 message FailedUpdate {
   optional string details = 3;
+  UpdateFailureClass failure_class = 4;
+  optional ReplayDivergence divergence = 5;
 }
 
 message SuccessfulUpdate {
@@ -81,9 +110,4 @@ message ResourceDescription {
   uint64 resource_id = 2;
   string resource_owner = 3;
   string resource_name = 4;
-}
-
-message OplogRegion {
-  uint64 start = 1;
-  uint64 end = 2;
 }

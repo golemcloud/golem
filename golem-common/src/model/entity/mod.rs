@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::base_model::agent::Principal;
+use crate::base_model::OwnedInvocationId;
+use crate::base_model::caller::{Caller, Principal};
 use crate::model::card::{ScopeCard, StoredCard};
 use crate::model::component::{ComponentId, ComponentRevision};
 use crate::model::deployment::DeploymentRevision;
@@ -22,7 +23,7 @@ use crate::model::tool::{
     CompiledToolBinding, HostToolId, SecretKeyScope, ToolFilesystemAccess, ToolName,
     ToolProvisionConfig,
 };
-use crate::model::{IdempotencyKey, OwnedAgentId};
+use crate::model::{InvocationId, OwnedAgentId};
 use crate::schema::TypedSchemaValue;
 use crate::schema::tool::Tool;
 use crate::schema::tool::compatibility::CompiledToolCompatibility;
@@ -610,6 +611,37 @@ impl EntityActivation {
     pub fn fingerprint(&self) -> EntityActivationFingerprint {
         self.fingerprint
     }
+
+    /// This activation without the parameters of the processor installations that its policy's
+    /// provision pins, with a fingerprint over the changed policy, so the activation stays valid.
+    /// `None` when no pinned installation has parameters.
+    ///
+    /// Only the copy of an entry that an oplog processor receives uses it. The stored oplog keeps
+    /// the activation as it ran.
+    pub(crate) fn without_installation_parameters(&self) -> Result<Option<Self>, String> {
+        let mut policy = self.policy.clone();
+        let (EntityActivationPolicy::Tool { provision, .. }
+        | EntityActivationPolicy::ToolMiddleware { provision, .. }) = &mut policy;
+        let mut changed = false;
+        for plugin in provision
+            .plugins
+            .iter_mut()
+            .filter(|plugin| !plugin.parameters.is_empty())
+        {
+            plugin.parameters.clear();
+            changed = true;
+        }
+        if !changed {
+            return Ok(None);
+        }
+        Self::new_with_source(
+            self.source.clone(),
+            self.deployment_revision,
+            policy,
+            self.filesystem,
+        )
+        .map(Some)
+    }
 }
 
 #[derive(Deserialize)]
@@ -766,6 +798,26 @@ impl EntityInvocationPlan {
     pub fn is_empty(&self) -> bool {
         self.layers.is_empty()
     }
+
+    /// This plan with each layer's activation without the parameters of the processor
+    /// installations that it pins (see [`EntityActivation::without_installation_parameters`]).
+    /// `None` when no layer changes.
+    pub(crate) fn without_installation_parameters(&self) -> Result<Option<Self>, String> {
+        let mut layers = self.layers.clone();
+        let mut changed = false;
+        for layer in &mut layers {
+            let (EntityInvocationPlanLayer::Middleware { activation, .. }
+            | EntityInvocationPlanLayer::Tool { activation }) = layer;
+            if let Some(cleaned) = activation.without_installation_parameters()? {
+                *activation = cleaned;
+                changed = true;
+            }
+        }
+        if !changed {
+            return Ok(None);
+        }
+        Self::new(layers).map(Some)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, BinaryCodec)]
@@ -849,14 +901,15 @@ pub enum ToolInputDecodeFailure {
 
 /// Binary owner-oplog request metadata for one entity invocation. The host payload wraps this as
 /// opaque bytes because it is an executor control record rather than a guest-facing schema value.
-/// The calling principal is the owner agent and is derived from the execution context.
+/// The calling principal of the invocation scope is the owner agent and is derived from the
+/// execution context. The caller is the one recorded for the invocation.
 #[derive(Clone, Debug, PartialEq, BinaryCodec)]
 #[desert(evolution())]
 pub struct EntityInvocationRequest {
     pub entity: AgentEntity,
     pub call_mode: EntityCallMode,
     pub operation: EntityInvocationDescriptor,
-    pub principal: Principal,
+    pub caller: Caller,
     pub plan: EntityInvocationPlanReference,
     pub authority_wallet: Vec<StoredCard>,
 }
@@ -874,17 +927,31 @@ impl PartialEq for ResidentEntitySpan {
 
 impl Eq for ResidentEntitySpan {}
 
+/// The calling principal as recorded: two scopes are the same exactly when the principals are the
+/// same record, which is stricter than the same identity.
+#[derive(Clone, Debug, Serialize)]
+#[serde(transparent)]
+struct RecordedPrincipal(Principal);
+
+impl PartialEq for RecordedPrincipal {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.same_record(&other.0)
+    }
+}
+
+impl Eq for RecordedPrincipal {}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EntityInvocationScope {
     invocation_id: EntityInvocationId,
     parent_start_index: OplogIndex,
     activation: Arc<EntityActivation>,
-    calling_principal: CallingAgentPrincipal,
+    calling_principal: RecordedPrincipal,
     mode: InvocationExecutionMode,
-    idempotency_key: IdempotencyKey,
+    idempotency_key: InvocationId,
     logical_key_positions: bool,
-    stream_session_idempotency_key: IdempotencyKey,
+    stream_session_idempotency_key: InvocationId,
     /// Wallet snapshot pinned in the immutable entity invocation `Start`.
     #[serde(skip)]
     authority_wallet: Vec<StoredCard>,
@@ -893,6 +960,9 @@ pub struct EntityInvocationScope {
     /// so the scope is resident state and is not part of the entity invocation `Start`.
     #[serde(skip)]
     invocation_scope_card: Option<ScopeCard>,
+    /// The agent invocation that encloses this invocation, as the calling Store reports it.
+    #[serde(skip)]
+    enclosing_invocation_id: Option<OwnedInvocationId>,
     /// Resident tracing context restored from the immutable entity invocation `Start`.
     #[serde(skip)]
     span_started: Option<ResidentEntitySpan>,
@@ -905,9 +975,9 @@ impl EntityInvocationScope {
         activation: Arc<EntityActivation>,
         calling_principal: CallingAgentPrincipal,
         mode: InvocationExecutionMode,
-        idempotency_key: IdempotencyKey,
+        idempotency_key: InvocationId,
         logical_key_positions: bool,
-        stream_session_idempotency_key: IdempotencyKey,
+        stream_session_idempotency_key: InvocationId,
     ) -> Result<Self, String> {
         if parent_start_index == OplogIndex::NONE {
             return Err("Entity invocation parent Start index cannot be zero".to_string());
@@ -932,7 +1002,7 @@ impl EntityInvocationScope {
         }
         match &calling_principal {
             Principal::Agent(principal)
-                if principal.agent_id == invocation_id.owner_id().agent_id => {}
+                if principal.address == invocation_id.owner_id().agent_id => {}
             _ => {
                 return Err(
                     "Entity invocation calling principal must be its owner agent".to_string(),
@@ -943,13 +1013,14 @@ impl EntityInvocationScope {
             invocation_id,
             parent_start_index,
             activation,
-            calling_principal,
+            calling_principal: RecordedPrincipal(calling_principal),
             mode,
             idempotency_key,
             logical_key_positions,
             stream_session_idempotency_key,
             authority_wallet: Vec::new(),
             invocation_scope_card: None,
+            enclosing_invocation_id: None,
             span_started: None,
         })
     }
@@ -972,6 +1043,18 @@ impl EntityInvocationScope {
         self.invocation_scope_card.as_ref()
     }
 
+    pub fn with_enclosing_invocation_id(
+        mut self,
+        enclosing_invocation_id: Option<OwnedInvocationId>,
+    ) -> Self {
+        self.enclosing_invocation_id = enclosing_invocation_id;
+        self
+    }
+
+    pub fn enclosing_invocation_id(&self) -> Option<&OwnedInvocationId> {
+        self.enclosing_invocation_id.as_ref()
+    }
+
     pub fn owner_id(&self) -> &OwnedAgentId {
         self.invocation_id.owner_id()
     }
@@ -989,14 +1072,14 @@ impl EntityInvocationScope {
     }
 
     pub fn calling_principal(&self) -> &CallingAgentPrincipal {
-        &self.calling_principal
+        &self.calling_principal.0
     }
 
     pub fn mode(&self) -> InvocationExecutionMode {
         self.mode
     }
 
-    pub fn idempotency_key(&self) -> &IdempotencyKey {
+    pub fn idempotency_key(&self) -> &InvocationId {
         &self.idempotency_key
     }
 
@@ -1004,7 +1087,7 @@ impl EntityInvocationScope {
         self.logical_key_positions
     }
 
-    pub fn stream_session_idempotency_key(&self) -> &IdempotencyKey {
+    pub fn stream_session_idempotency_key(&self) -> &InvocationId {
         &self.stream_session_idempotency_key
     }
 
@@ -1026,9 +1109,9 @@ struct EntityInvocationScopeWire {
     activation: Arc<EntityActivation>,
     calling_principal: CallingAgentPrincipal,
     mode: InvocationExecutionMode,
-    idempotency_key: IdempotencyKey,
+    idempotency_key: InvocationId,
     logical_key_positions: bool,
-    stream_session_idempotency_key: IdempotencyKey,
+    stream_session_idempotency_key: InvocationId,
 }
 
 impl<'de> Deserialize<'de> for EntityInvocationScope {
@@ -1469,7 +1552,7 @@ impl From<EntityInvocationScope> for golem_api_grpc::proto::golem::worker::Entit
             invocation_id: Some(value.invocation_id.into()),
             parent_start_index: value.parent_start_index.as_u64(),
             activation: Some(Arc::unwrap_or_clone(value.activation).into()),
-            calling_principal: Some(value.calling_principal.into()),
+            calling_principal: Some(value.calling_principal.0.into()),
             mode: golem_api_grpc::proto::golem::worker::InvocationExecutionMode::from(value.mode)
                 as i32,
             idempotency_key: Some(value.idempotency_key.into()),

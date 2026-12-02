@@ -12,14 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::components::ChildProcessLogger;
 use crate::components::rdb::Rdb;
 use crate::components::registry_service::RegistryService;
 use crate::components::shard_manager::ShardManager;
 use crate::components::worker_executor::{WorkerExecutor, wait_for_startup};
 use crate::components::worker_service::WorkerService;
+use crate::components::{ChildProcessLogger, SupportedServiceLaunch};
 use async_trait::async_trait;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -35,14 +35,23 @@ pub struct SpawnedWorkerExecutor {
     reaped: AtomicBool,
     generation: AtomicU64,
     lifecycle: Arc<tokio::sync::Mutex<()>>,
-    executable: PathBuf,
-    working_directory: PathBuf,
+    recipe: ExecutorLaunch,
+    out_level: Level,
+    err_level: Level,
+}
+
+enum ExecutorLaunch {
+    Suite(Box<SuiteInputs>),
+    Supported(SupportedServiceLaunch),
+}
+
+struct SuiteInputs {
+    executable: Box<Path>,
+    working_directory: Box<Path>,
     rdb: Arc<dyn Rdb>,
     shard_manager: Arc<dyn ShardManager>,
     worker_service: Arc<dyn WorkerService>,
     verbosity: Level,
-    out_level: Level,
-    err_level: Level,
     registry_service: Arc<dyn RegistryService>,
     environment_state_cache_capacity: Option<usize>,
     oplog_archive_interval: Option<Duration>,
@@ -74,25 +83,47 @@ impl SpawnedWorkerExecutor {
             panic!("Expected to have precompiled golem-worker-executor at {executable:?}");
         }
 
-        let (child, logger) = Self::start(
-            executable,
-            working_directory,
-            http_port,
-            grpc_port,
-            &rdb,
-            &shard_manager,
-            &worker_service,
+        let recipe = ExecutorLaunch::Suite(Box::new(SuiteInputs {
+            executable: executable.into(),
+            working_directory: working_directory.into(),
+            rdb,
+            shard_manager,
+            worker_service,
             verbosity,
-            out_level,
-            err_level,
-            &registry_service,
+            registry_service,
             environment_state_cache_capacity,
             oplog_archive_interval,
             enable_fs_cache,
             otlp,
-            &[],
+        }));
+        Self::from_recipe(recipe, http_port, grpc_port, out_level, err_level).await
+    }
+
+    pub(crate) async fn new_supported(
+        launch: SupportedServiceLaunch,
+        out_level: Level,
+        err_level: Level,
+    ) -> Self {
+        let [http_port, grpc_port] = launch.listeners("worker_executor");
+        Self::from_recipe(
+            ExecutorLaunch::Supported(launch),
+            http_port,
+            grpc_port,
+            out_level,
+            err_level,
         )
-        .await;
+        .await
+    }
+
+    async fn from_recipe(
+        recipe: ExecutorLaunch,
+        http_port: u16,
+        grpc_port: u16,
+        out_level: Level,
+        err_level: Level,
+    ) -> Self {
+        let command = Self::prepare_command(&recipe, http_port, grpc_port, &[]).await;
+        let (child, logger) = Self::start(command, grpc_port, out_level, err_level).await;
 
         Self {
             http_port,
@@ -102,65 +133,54 @@ impl SpawnedWorkerExecutor {
             reaped: AtomicBool::new(false),
             generation: AtomicU64::new(0),
             lifecycle: Arc::new(tokio::sync::Mutex::new(())),
-            executable: executable.to_path_buf(),
-            working_directory: working_directory.to_path_buf(),
-            rdb,
-            shard_manager,
-            worker_service,
-            verbosity,
+            recipe,
             out_level,
             err_level,
-            registry_service,
-            environment_state_cache_capacity,
-            oplog_archive_interval,
-            enable_fs_cache,
-            otlp,
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn start(
-        executable: &Path,
-        working_directory: &Path,
+    async fn prepare_command(
+        recipe: &ExecutorLaunch,
         http_port: u16,
         grpc_port: u16,
-        rdb: &Arc<dyn Rdb>,
-        shard_manager: &Arc<dyn ShardManager>,
-        worker_service: &Arc<dyn WorkerService>,
-        verbosity: Level,
-        out_level: Level,
-        err_level: Level,
-        registry_service: &Arc<dyn RegistryService>,
-        environment_state_cache_capacity: Option<usize>,
-        oplog_archive_interval: Option<Duration>,
-        enable_fs_cache: bool,
-        otlp: bool,
         extra_env_vars: &[(String, String)],
-    ) -> (Child, ChildProcessLogger) {
+    ) -> Command {
+        let suite = match recipe {
+            ExecutorLaunch::Supported(launch) => return launch.command(extra_env_vars),
+            ExecutorLaunch::Suite(suite) => suite,
+        };
         let mut env = super::env_vars(
             http_port,
             grpc_port,
-            shard_manager,
-            worker_service,
-            rdb,
-            registry_service,
-            environment_state_cache_capacity,
-            oplog_archive_interval,
-            verbosity,
-            enable_fs_cache,
-            otlp,
+            &suite.shard_manager,
+            &suite.worker_service,
+            &suite.rdb,
+            &suite.registry_service,
+            suite.environment_state_cache_capacity,
+            suite.oplog_archive_interval,
+            suite.verbosity,
+            suite.enable_fs_cache,
+            suite.otlp,
         )
         .await;
-        // Per-restart overrides win over the baseline configuration. Scoped to
-        // this child process only — we never touch the parent test runner's
-        // process-wide environment.
         for (key, value) in extra_env_vars {
             env.insert(key.clone(), value.clone());
         }
 
-        let mut child = Command::new(executable)
-            .current_dir(working_directory)
-            .envs(env)
+        let mut command = Command::new(suite.executable.as_ref());
+        command
+            .current_dir(suite.working_directory.as_ref())
+            .envs(env);
+        command
+    }
+
+    async fn start(
+        mut command: Command,
+        grpc_port: u16,
+        out_level: Level,
+        err_level: Level,
+    ) -> (Child, ChildProcessLogger) {
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -192,54 +212,94 @@ impl SpawnedWorkerExecutor {
         }
         let _logger = self.logger.lock().unwrap().take();
     }
+}
 
-    #[cfg(unix)]
-    fn signal_child(&self, signal: libc::c_int, action: &str) {
-        // The guard is held across the liveness check and the signal: `is_running` and
-        // `blocking_kill`, the only other reapers of this child, both take the same lock.
-        let mut child_field = self.child.lock().unwrap();
-        let child = child_field.as_mut().unwrap_or_else(|| {
-            panic!(
-                "Cannot {action} golem-worker-executor {}: it is not running",
-                self.grpc_port
-            )
-        });
-        signal_unreaped_child(
-            child,
-            signal,
-            &format!("{action} golem-worker-executor {}", self.grpc_port),
+#[cfg(unix)]
+pub mod unix {
+    use super::SpawnedWorkerExecutor;
+    use std::process::Child;
+    use tracing::info;
+
+    impl SpawnedWorkerExecutor {
+        fn signal_child(&self, signal: libc::c_int, action: &str) {
+            // The guard is held across the liveness check and the signal: `is_running` and
+            // `blocking_kill`, the only other reapers of this child, both take the same lock.
+            let mut child_field = self.child.lock().unwrap();
+            let child = child_field.as_mut().unwrap_or_else(|| {
+                panic!(
+                    "Cannot {action} golem-worker-executor {}: it is not running",
+                    self.grpc_port
+                )
+            });
+            signal_unreaped_child(
+                child,
+                signal,
+                &format!("{action} golem-worker-executor {}", self.grpc_port),
+            );
+        }
+
+        pub(super) fn pause_child(&self) {
+            info!("Pausing golem-worker-executor {}", self.grpc_port);
+            self.signal_child(libc::SIGSTOP, "pause");
+        }
+
+        pub(super) fn resume_child(&self) {
+            info!("Resuming golem-worker-executor {}", self.grpc_port);
+            self.signal_child(libc::SIGCONT, "resume");
+        }
+    }
+
+    /// Sends `signal` to `child`, refusing to if the child has already been reaped. `what` names the
+    /// action and the process for the panic messages.
+    ///
+    /// A reaped child's pid is free for the OS to hand to an unrelated process, and `is_running`'s
+    /// `try_wait` reaps an exited child while leaving it in place, so a raw `kill` on `child.id()`
+    /// alone could signal a stranger. `Child::kill` has this guard built in; `kill(2)` does not.
+    ///
+    /// `pub` so its process-supervision behavior can be pinned by an integration test under
+    /// `golem-test-framework/tests/` rather than a `--lib` unit test that would spawn a process.
+    pub fn signal_unreaped_child(child: &mut Child, signal: libc::c_int, what: &str) {
+        match child.try_wait() {
+            Ok(None) => {}
+            Ok(Some(status)) => panic!("Cannot {what}: it has already exited ({status})"),
+            Err(err) => panic!("Cannot {what}: its state is unknown: {err}"),
+        }
+        let pid = libc::pid_t::try_from(child.id()).expect("child pid does not fit into pid_t");
+        // SAFETY: `kill` has no memory-safety preconditions. `try_wait` has just reported the child
+        // alive, and reaping it needs the `&mut Child` held here, so it has not been reaped and its pid
+        // cannot belong to another process. If it exited since, it is a zombie still holding that pid,
+        // and the signal changes nothing.
+        let result = unsafe { libc::kill(pid, signal) };
+        assert_eq!(
+            result,
+            0,
+            "Failed to {what}: {}",
+            std::io::Error::last_os_error()
         );
     }
 }
 
-/// Sends `signal` to `child`, refusing to if the child has already been reaped. `what` names the
-/// action and the process for the panic messages.
-///
-/// A reaped child's pid is free for the OS to hand to an unrelated process, and `is_running`'s
-/// `try_wait` reaps an exited child while leaving it in place, so a raw `kill` on `child.id()`
-/// alone could signal a stranger. `Child::kill` has this guard built in; `kill(2)` does not.
-///
-/// `pub` so its process-supervision behavior can be pinned by an integration test under
-/// `golem-test-framework/tests/` rather than a `--lib` unit test that would spawn a process.
-#[cfg(unix)]
-pub fn signal_unreaped_child(child: &mut Child, signal: libc::c_int, what: &str) {
-    match child.try_wait() {
-        Ok(None) => {}
-        Ok(Some(status)) => panic!("Cannot {what}: it has already exited ({status})"),
-        Err(err) => panic!("Cannot {what}: its state is unknown: {err}"),
+#[cfg(not(unix))]
+mod other {
+    use super::SpawnedWorkerExecutor;
+
+    impl SpawnedWorkerExecutor {
+        // Without these the trait default would claim this is not a SpawnedWorkerExecutor,
+        // when the real reason is the platform.
+        pub(super) fn pause_child(&self) {
+            panic!(
+                "Cannot pause golem-worker-executor {}: pausing is SIGSTOP, which this platform does not have",
+                self.grpc_port
+            );
+        }
+
+        pub(super) fn resume_child(&self) {
+            panic!(
+                "Cannot resume golem-worker-executor {}: resuming is SIGCONT, which this platform does not have",
+                self.grpc_port
+            );
+        }
     }
-    let pid = libc::pid_t::try_from(child.id()).expect("child pid does not fit into pid_t");
-    // SAFETY: `kill` has no memory-safety preconditions. `try_wait` has just reported the child
-    // alive, and reaping it needs the `&mut Child` held here, so it has not been reaped and its pid
-    // cannot belong to another process. If it exited since, it is a zombie still holding that pid,
-    // and the signal changes nothing.
-    let result = unsafe { libc::kill(pid, signal) };
-    assert_eq!(
-        result,
-        0,
-        "Failed to {what}: {}",
-        std::io::Error::last_os_error()
-    );
 }
 
 #[async_trait]
@@ -249,6 +309,9 @@ impl WorkerExecutor for SpawnedWorkerExecutor {
     }
     fn grpc_port(&self) -> u16 {
         self.grpc_port
+    }
+    fn http_port(&self) -> Option<u16> {
+        Some(self.http_port)
     }
 
     async fn kill_and_wait(&self, deadline: tokio::time::Instant) -> anyhow::Result<()> {
@@ -300,6 +363,10 @@ impl WorkerExecutor for SpawnedWorkerExecutor {
         Ok(Box::new(guard))
     }
 
+    fn pid(&self) -> Option<u32> {
+        self.child.lock().unwrap().as_ref().map(Child::id)
+    }
+
     fn metrics_endpoint(&self) -> Option<(String, u64)> {
         Some((
             format!("http://localhost:{}/metrics", self.http_port),
@@ -317,8 +384,6 @@ impl WorkerExecutor for SpawnedWorkerExecutor {
             self.child.lock().unwrap().is_none(),
             "cannot restart an unreaped executor"
         );
-        self.reaped.store(false, Ordering::Release);
-        self.generation.fetch_add(1, Ordering::AcqRel);
         if extra_env_vars.is_empty() {
             info!("Restarting golem-worker-executor {}", self.grpc_port);
         } else {
@@ -329,25 +394,17 @@ impl WorkerExecutor for SpawnedWorkerExecutor {
             );
         }
 
-        let (child, logger) = Self::start(
-            &self.executable,
-            &self.working_directory,
+        let command = Self::prepare_command(
+            &self.recipe,
             self.http_port,
             self.grpc_port,
-            &self.rdb,
-            &self.shard_manager,
-            &self.worker_service,
-            self.verbosity,
-            self.out_level,
-            self.err_level,
-            &self.registry_service,
-            self.environment_state_cache_capacity,
-            self.oplog_archive_interval,
-            self.enable_fs_cache,
-            self.otlp,
             &extra_env_vars,
         )
         .await;
+        self.reaped.store(false, Ordering::Release);
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        let (child, logger) =
+            Self::start(command, self.grpc_port, self.out_level, self.err_level).await;
 
         info!("Restarted golem-worker-executor {}", self.grpc_port);
 
@@ -372,34 +429,12 @@ impl WorkerExecutor for SpawnedWorkerExecutor {
         }
     }
 
-    #[cfg(unix)]
     async fn pause(&self) {
-        info!("Pausing golem-worker-executor {}", self.grpc_port);
-        self.signal_child(libc::SIGSTOP, "pause");
+        self.pause_child();
     }
 
-    #[cfg(unix)]
     async fn resume(&self) {
-        info!("Resuming golem-worker-executor {}", self.grpc_port);
-        self.signal_child(libc::SIGCONT, "resume");
-    }
-
-    // Without these the trait default would panic claiming this is not a SpawnedWorkerExecutor,
-    // when the real reason is the platform.
-    #[cfg(not(unix))]
-    async fn pause(&self) {
-        panic!(
-            "Cannot pause golem-worker-executor {}: pausing is SIGSTOP, which this platform does not have",
-            self.grpc_port
-        );
-    }
-
-    #[cfg(not(unix))]
-    async fn resume(&self) {
-        panic!(
-            "Cannot resume golem-worker-executor {}: resuming is SIGCONT, which this platform does not have",
-            self.grpc_port
-        );
+        self.resume_child();
     }
 }
 

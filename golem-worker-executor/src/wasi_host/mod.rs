@@ -15,6 +15,7 @@
 use std::time::Duration;
 
 use crate::durable_host::DurableWorkerCtx;
+use crate::durable_host::sockets::policy::SocketPolicy;
 use crate::workerctx::WorkerCtx;
 use wasmtime::Engine;
 use wasmtime::component::{HasSelf, Linker};
@@ -195,6 +196,16 @@ pub fn create_linker<Ctx: WorkerCtx + Send + Sync>(
         get,
     )?;
 
+    crate::preview2::golem::network::dns::add_to_linker::<_, HasSelf<DurableWorkerCtx<Ctx>>>(
+        &mut linker,
+        get,
+    )?;
+
+    crate::preview2::golem::file_lock::locks::add_to_linker::<_, HasSelf<DurableWorkerCtx<Ctx>>>(
+        &mut linker,
+        get,
+    )?;
+
     crate::preview2::golem::quota::types::add_to_linker::<_, HasSelf<DurableWorkerCtx<Ctx>>>(
         &mut linker,
         get,
@@ -205,6 +216,10 @@ pub fn create_linker<Ctx: WorkerCtx + Send + Sync>(
         get,
     )?;
     crate::preview2::golem::secrets::reveal::add_to_linker::<_, HasSelf<DurableWorkerCtx<Ctx>>>(
+        &mut linker,
+        get,
+    )?;
+    crate::preview2::golem::secrets::disguise::add_to_linker::<_, HasSelf<DurableWorkerCtx<Ctx>>>(
         &mut linker,
         get,
     )?;
@@ -219,7 +234,7 @@ pub fn create_context(
     stderr: impl StdoutStream + Sized + 'static,
     suspend_signal: impl Fn(Duration) -> wasmtime::Error + Send + Sync + 'static,
     suspend_threshold: Option<Duration>,
-    agent_sockets_enabled: bool,
+    agent_sockets: Option<SocketPolicy>,
 ) -> Result<(WasiCtx, IoCtx, ResourceTable), anyhow::Error> {
     let table = ResourceTable::new();
     let mut builder = WasiCtxBuilder::new();
@@ -232,14 +247,17 @@ pub fn create_context(
         .stdout(stdout)
         .stderr(stderr)
         .monotonic_clock(helpers::clocks::monotonic_clock());
-    // Without `inherit_network`, wasmtime's default socket address check refuses every connect,
-    // bind and outgoing datagram with `access-denied`.
-    if agent_sockets_enabled {
+    // Without a socket address check, wasmtime refuses every connect, bind and outgoing datagram
+    // with `access-denied`.
+    if let Some(policy) = agent_sockets {
         builder
             .allow_tcp(true)
             .allow_udp(true)
             .allow_ip_name_lookup(true)
-            .inherit_network();
+            .socket_addr_check(move |address, usage| {
+                let allowed = policy.allows(address, usage);
+                Box::pin(async move { allowed })
+            });
     }
     let (wasi, io_ctx) = builder.build();
 
@@ -257,6 +275,7 @@ mod tests {
     struct Ready;
 
     #[async_trait::async_trait]
+    #[golem_async_trait::region_simple]
     impl wasmtime_wasi::Pollable for Ready {
         async fn ready(&mut self) {}
     }
@@ -276,7 +295,7 @@ mod tests {
                     wasmtime::Error::msg("ephemeral deadline")
                 },
                 threshold,
-                false,
+                None,
             )
             .unwrap();
             let parent = table.push(Ready).unwrap();

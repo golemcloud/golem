@@ -137,11 +137,9 @@ impl MetricsRange {
 }
 
 fn range_endpoint_label(timestamp_unix_nanos: i64) -> String {
-    let seconds = timestamp_unix_nanos.div_euclid(1_000_000_000);
-    let nanos = timestamp_unix_nanos.rem_euclid(1_000_000_000) as u32;
-    chrono::DateTime::<chrono::Utc>::from_timestamp(seconds, nanos)
-        .map(|timestamp| timestamp.format("%Y-%m-%d %H:%M:%SZ").to_string())
-        .unwrap_or_else(|| format!("{timestamp_unix_nanos}ns"))
+    jiff::Timestamp::from_nanosecond(timestamp_unix_nanos.into())
+        .map(|timestamp| timestamp.strftime("%Y-%m-%d %H:%M:%SZ").to_string())
+        .unwrap_or_else(|_| format!("{timestamp_unix_nanos}ns"))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

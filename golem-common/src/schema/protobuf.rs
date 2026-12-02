@@ -14,16 +14,18 @@
 
 //! Conversions between common agent schema types and their protobuf mirror.
 
-use crate::base_model::agent::{AgentConfigSource, AgentTypeName, Snapshotting};
-use crate::model::Empty as ModelEmpty;
+use crate::base_model::agent::{
+    A2aDetails, A2aSkill, AgentConfigSource, AgentTypeName, Snapshotting,
+};
 use crate::schema::agent::{
     AgentConfigDeclarationSchema, AgentConstructorSchema, AgentDependencySchema, AgentMethodSchema,
-    AgentTypeKind, AgentTypeSchema, AutoInjectedKind, ComponentConfigSchema, FieldSource,
-    InputSchema, NamedField, OutputSchema, RegisteredAgentTypeSchema,
+    AgentTypeKind, AgentTypeSchema, ComponentConfigSchema, FieldSource, InputSchema, NamedField,
+    OutputSchema, RegisteredAgentTypeSchema,
 };
 use crate::schema::graph::SchemaGraph;
 use crate::schema::metadata::MetadataEnvelope;
 use golem_api_grpc::proto::golem::schema as proto;
+use golem_schema::Empty as ModelEmpty;
 use golem_schema::proto::golem::common::Empty as ProtoEmpty;
 use golem_schema::proto::golem::schema::MetadataEnvelope as ProtoMetadataEnvelope;
 
@@ -128,9 +130,6 @@ impl From<FieldSource> for proto::FieldSource {
         use proto::field_source::Source;
         let source = match value {
             FieldSource::UserSupplied => Source::UserSupplied(ProtoEmpty {}),
-            FieldSource::AutoInjected(kind) => {
-                Source::AutoInjected(proto::AutoInjectedKind::from(kind) as i32)
-            }
         };
         Self {
             source: Some(source),
@@ -145,31 +144,7 @@ impl TryFrom<proto::FieldSource> for FieldSource {
         use proto::field_source::Source;
         match value.source {
             Some(Source::UserSupplied(_)) => Ok(FieldSource::UserSupplied),
-            Some(Source::AutoInjected(kind)) => {
-                let kind = proto::AutoInjectedKind::try_from(kind)
-                    .map_err(|_| format!("Invalid AutoInjectedKind: {kind}"))?;
-                Ok(FieldSource::AutoInjected(kind.try_into()?))
-            }
             None => Err("Missing field: FieldSource.source".to_string()),
-        }
-    }
-}
-
-impl From<AutoInjectedKind> for proto::AutoInjectedKind {
-    fn from(value: AutoInjectedKind) -> Self {
-        match value {
-            AutoInjectedKind::Principal => proto::AutoInjectedKind::Principal,
-        }
-    }
-}
-
-impl TryFrom<proto::AutoInjectedKind> for AutoInjectedKind {
-    type Error = String;
-
-    fn try_from(value: proto::AutoInjectedKind) -> Result<Self, Self::Error> {
-        match value {
-            proto::AutoInjectedKind::Principal => Ok(AutoInjectedKind::Principal),
-            proto::AutoInjectedKind::Unspecified => Err("Unspecified AutoInjectedKind".to_string()),
         }
     }
 }
@@ -295,9 +270,26 @@ impl From<AgentTypeSchema> for proto::AgentTypeSchema {
             methods: value.methods.into_iter().map(Into::into).collect(),
             dependencies: value.dependencies.into_iter().map(Into::into).collect(),
             mode: golem_api_grpc::proto::golem::component::AgentMode::from(value.mode) as i32,
+            serial: value.serial,
             http_mount: value.http_mount.map(Into::into),
             snapshotting: Some(value.snapshotting.into()),
             config: value.config.into_iter().map(Into::into).collect(),
+            a2a: value.a2a.map(|a2a| proto::A2aDetails {
+                handler: a2a.handler,
+                accepts: a2a.accepts,
+                produces: a2a.produces,
+                skills: a2a
+                    .skills
+                    .into_iter()
+                    .map(|skill| proto::A2aSkill {
+                        id: skill.id,
+                        name: skill.name,
+                        description: skill.description,
+                        tags: skill.tags,
+                        examples: skill.examples,
+                    })
+                    .collect(),
+            }),
         }
     }
 }
@@ -337,6 +329,7 @@ impl TryFrom<proto::AgentTypeSchema> for AgentTypeSchema {
                 .map(TryInto::try_into)
                 .collect::<Result<_, _>>()?,
             mode,
+            serial: value.serial,
             http_mount: value.http_mount.map(TryInto::try_into).transpose()?,
             snapshotting: value
                 .snapshotting
@@ -348,6 +341,22 @@ impl TryFrom<proto::AgentTypeSchema> for AgentTypeSchema {
                 .into_iter()
                 .map(TryInto::try_into)
                 .collect::<Result<_, _>>()?,
+            a2a: value.a2a.map(|a2a| A2aDetails {
+                handler: a2a.handler,
+                accepts: a2a.accepts,
+                produces: a2a.produces,
+                skills: a2a
+                    .skills
+                    .into_iter()
+                    .map(|skill| A2aSkill {
+                        id: skill.id,
+                        name: skill.name,
+                        description: skill.description,
+                        tags: skill.tags,
+                        examples: skill.examples,
+                    })
+                    .collect(),
+            }),
         })
     }
 }

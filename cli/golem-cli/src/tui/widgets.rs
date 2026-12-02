@@ -28,7 +28,6 @@ use ratatui::widgets::{
     Block, Borders, Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Widget, Wrap,
 };
 use serde_json::Value;
-use std::collections::BTreeMap;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub(super) fn fit(text: &str, width: usize) -> String {
@@ -426,7 +425,7 @@ pub(super) struct PaneTableState {
 pub(super) struct CursorCollectionState<C> {
     batch_size: u64,
     loaded_depth: u64,
-    cursors: BTreeMap<String, C>,
+    cursor: Option<C>,
 }
 
 impl<C> CursorCollectionState<C> {
@@ -434,17 +433,17 @@ impl<C> CursorCollectionState<C> {
         Self {
             batch_size,
             loaded_depth: 1,
-            cursors: BTreeMap::new(),
+            cursor: None,
         }
     }
 
     pub fn reset(&mut self) {
         self.loaded_depth = 1;
-        self.cursors.clear();
+        self.cursor = None;
     }
 
     pub fn has_more(&self) -> bool {
-        !self.cursors.is_empty()
+        self.cursor.is_some()
     }
 
     pub fn request_limit(&self, append: bool) -> u64 {
@@ -455,15 +454,15 @@ impl<C> CursorCollectionState<C> {
         }
     }
 
-    pub fn cursors(&self) -> &BTreeMap<String, C> {
-        &self.cursors
+    pub fn cursor(&self) -> Option<&C> {
+        self.cursor.as_ref()
     }
 
-    pub fn finish_request(&mut self, append: bool, cursors: BTreeMap<String, C>) {
+    pub fn finish_request(&mut self, append: bool, cursor: Option<C>) {
         if append {
             self.loaded_depth = self.loaded_depth.saturating_add(1);
         }
-        self.cursors = cursors;
+        self.cursor = cursor;
     }
 
     #[cfg(test)]
@@ -3825,20 +3824,16 @@ mod tests {
 
     #[test]
     fn cursor_collection_state_tracks_continuations_and_loaded_depth() {
-        let mut state = CursorCollectionState::<Option<u64>>::new(200);
+        let mut state = CursorCollectionState::<u64>::new(200);
         assert_eq!(state.request_limit(false), 200);
         assert!(!state.has_more());
 
-        state.finish_request(
-            false,
-            BTreeMap::from([("cart".to_string(), Some(17)), ("orders".to_string(), None)]),
-        );
+        state.finish_request(false, Some(17));
         assert!(state.has_more());
         assert_eq!(state.request_limit(true), 200);
-        assert_eq!(state.cursors().get("cart"), Some(&Some(17)));
-        assert_eq!(state.cursors().get("orders"), Some(&None));
+        assert_eq!(state.cursor(), Some(&17));
 
-        state.finish_request(true, BTreeMap::from([("cart".to_string(), Some(42))]));
+        state.finish_request(true, Some(42));
         assert_eq!(state.loaded_depth(), 2);
         assert_eq!(state.request_limit(false), 400);
 

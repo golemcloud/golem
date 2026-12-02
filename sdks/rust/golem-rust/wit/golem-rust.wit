@@ -5,8 +5,10 @@ world golem-rust {
   import golem:api/oplog@1.5.0;
   import golem:api/context@1.5.0;
   import golem:api/retry@1.5.0;
+  import golem:api/retry-scope@1.5.0;
 
   import golem:agent/host@2.0.0;
+  import golem:agent/invocation-context@2.0.0;
   import golem:agent/durable-streams@2.0.0;
   import golem:tool/host@0.1.0;
   import golem:permissions/types@0.1.0;
@@ -20,6 +22,7 @@ world golem-rust {
   import golem:quota/types@1.5.0;
   import golem:secrets/types@0.1.0;
   import golem:secrets/reveal@0.1.0;
+  import golem:secrets/disguise@0.1.0;
   import golem:rdbms/ignite2@1.5.0;
   import golem:rdbms/mysql@1.5.0;
   import golem:rdbms/postgres@1.5.0;
@@ -32,6 +35,7 @@ world golem-rust {
   import wasi:logging/logging;
   import wasi:config/store@0.2.0-draft;
   import golem:websocket/client@1.5.0;
+  import golem:network/dns@0.1.0;
 }
 
 world golem-rust-load-snapshot {

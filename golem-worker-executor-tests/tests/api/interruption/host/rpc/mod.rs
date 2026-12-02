@@ -7,12 +7,13 @@ mod refund_ordering;
 use super::*;
 use crate::api::interruption::support::{FUEL_BUDGET, Resource, check_accounting};
 use anyhow::{Context as _, ensure};
+use golem_common::model::InterruptKind;
 use golem_common::model::Timestamp;
 use golem_common::model::agent::AgentMode;
 use golem_common::model::oplog::{AgentError, OplogEntry};
-use golem_service_base::error::worker_executor::InterruptKind;
 use golem_worker_executor::services::{HasActiveAgents, HasOplog, HasPromiseService, UsesAllDeps};
 use golem_worker_executor::worker::Worker;
+use golem_worker_executor_test_utils::callers;
 use golem_worker_executor_test_utils::{RecordingRpc, start_with_resource_limits_and_overrides};
 use test_r::test;
 
@@ -20,10 +21,10 @@ const METHOD: &str = "await_counter";
 const STOP_BOUND: Duration = Duration::from_secs(8);
 
 macro_rules! pending_case {
-    ($name:ident, Storage, $mode:ident, $asynchronous:expr) => {
-        pending_case!(#[cfg(target_os = "linux")] #[ignore = "requires the privileged managed XFS test runner"] $name, Storage, $mode, $asynchronous);
+    ($name:ident, Storage, $mode:ident) => {
+        pending_case!(#[ignore = "requires the privileged managed XFS test runner"] $name, Storage, $mode);
     };
-    ($(#[$attr:meta])* $name:ident, $resource:ident, $mode:ident, $asynchronous:expr) => {
+    ($(#[$attr:meta])* $name:ident, $resource:ident, $mode:ident) => {
         $(#[$attr])*
         #[test]
         #[timeout("2m")]
@@ -39,7 +40,6 @@ macro_rules! pending_case {
                 fixture,
                 Resource::$resource,
                 AgentMode::$mode,
-                $asynchronous,
                 false,
             )
             .await
@@ -47,57 +47,22 @@ macro_rules! pending_case {
     };
 }
 
-pending_case!(durable_sync_rpc_memory_quota, Memory, Durable, false);
-pending_case!(ephemeral_sync_rpc_memory_quota, Memory, Ephemeral, false);
-pending_case!(
-    durable_sync_rpc_compute_quota_prepaid,
-    Compute,
-    Durable,
-    false
-);
-pending_case!(
-    ephemeral_sync_rpc_compute_quota_prepaid,
-    Compute,
-    Ephemeral,
-    false
-);
-pending_case!(
-    durable_sync_rpc_managed_xfs_storage_quota,
-    Storage,
-    Durable,
-    false
-);
-pending_case!(
-    ephemeral_sync_rpc_managed_xfs_storage_quota,
-    Storage,
-    Ephemeral,
-    false
-);
+pending_case!(durable_rpc_memory_quota, Memory, Durable);
+pending_case!(ephemeral_rpc_memory_quota, Memory, Ephemeral);
+pending_case!(durable_rpc_compute_quota_prepaid, Compute, Durable);
+pending_case!(ephemeral_rpc_compute_quota_prepaid, Compute, Ephemeral);
+#[cfg(target_os = "linux")]
+mod storage {
+    use super::*;
+    use test_r::test;
 
-pending_case!(durable_async_rpc_memory_quota, Memory, Durable, true);
-pending_case!(ephemeral_async_rpc_memory_quota, Memory, Ephemeral, true);
-pending_case!(
-    ephemeral_async_rpc_compute_quota_prepaid,
-    Compute,
-    Ephemeral,
-    true
-);
-pending_case!(
-    durable_async_rpc_managed_xfs_storage_quota,
-    Storage,
-    Durable,
-    true
-);
-pending_case!(
-    ephemeral_async_rpc_managed_xfs_storage_quota,
-    Storage,
-    Ephemeral,
-    true
-);
+    pending_case!(durable_rpc_managed_xfs_storage_quota, Storage, Durable);
+    pending_case!(ephemeral_rpc_managed_xfs_storage_quota, Storage, Ephemeral);
+}
 
 #[test]
 #[timeout("2m")]
-async fn durable_sync_rpc_result_before_quota_stop_and_completed_history(
+async fn durable_rpc_result_before_quota_stop_and_completed_history(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_rpc_rust")] fixture: &PrecompiledComponent,
@@ -109,7 +74,6 @@ async fn durable_sync_rpc_result_before_quota_stop_and_completed_history(
         fixture,
         Resource::Memory,
         AgentMode::Durable,
-        false,
         true,
     )
     .await
@@ -121,7 +85,6 @@ async fn pending_rpc(
     fixture: &PrecompiledComponent,
     resource: Resource,
     mode: AgentMode,
-    asynchronous: bool,
     completion_first: bool,
 ) -> anyhow::Result<()> {
     pending_rpc_scenario(
@@ -130,7 +93,6 @@ async fn pending_rpc(
         fixture,
         resource,
         mode,
-        asynchronous,
         refund_ordering::Scenario::Quota { completion_first },
     )
     .await
@@ -142,7 +104,6 @@ async fn pending_rpc_scenario(
     fixture: &PrecompiledComponent,
     resource: Resource,
     mode: AgentMode,
-    asynchronous: bool,
     scenario: refund_ordering::Scenario,
 ) -> anyhow::Result<()> {
     let completion_first = match scenario {
@@ -154,7 +115,7 @@ async fn pending_rpc_scenario(
     let hold_target_acceptance = resource == Resource::Compute && !held_growth && !completion_first;
     if held_growth {
         ensure!(resource == Resource::Compute && mode == AgentMode::Durable);
-        ensure!(asynchronous && !completion_first);
+        ensure!(!completion_first);
     }
     let mut policy = resource.policy();
     // Both the caller and its durable target need a real prepaid reservation.
@@ -209,8 +170,9 @@ async fn pending_rpc_scenario(
         .store()
         .await?;
     let target_name = "monthly-rpc-target";
-    let target_name_id = agent_id!("RpcBlockingCounter", target_name);
-    let expected_target_id = AgentId::from_agent_id(component.id, &target_name_id).unwrap();
+    let target_name_id = agent_key!("RpcBlockingCounter", target_name);
+    let expected_target_id =
+        crate::agent::keyed_agent_id(component.environment_id, &target_name_id).agent_id;
     let mut target_growth = if held_growth || hold_target_acceptance {
         Some(
             executor
@@ -223,12 +185,9 @@ async fn pending_rpc_scenario(
     let target_id = executor
         .start_agent(&component.id, target_name_id.clone())
         .await?;
-    ensure!(target_id == expected_target_id);
+    ensure!(target_id.agent_id == expected_target_id);
     let target = executor
-        .production_active_agent(&OwnedAgentId::new(
-            context.default_environment_id,
-            &target_id,
-        ))
+        .production_active_agent(&target_id.clone())
         .await
         .unwrap()
         .primary();
@@ -236,6 +195,16 @@ async fn pending_rpc_scenario(
         .invoke_and_await_agent(&component, &target_name_id, "create_promise", data_value!())
         .await?
         .into_typed::<PromiseId>()?;
+    // The core initializer grows the memory while the component is instantiated, which is not a
+    // lifecycle-actor job, so an invocation grows it for the gate.
+    let target_invocations = if target_growth.is_some() {
+        executor
+            .invoke_and_await_agent(&component, &target_name_id, "grow_memory", data_value!())
+            .await?;
+        4
+    } else {
+        3
+    };
     executor
         .wait_for_status(&target_id, AgentStatus::Idle, Duration::from_secs(10))
         .await?;
@@ -245,19 +214,19 @@ async fn pending_rpc_scenario(
     }
     let durable = mode == AgentMode::Durable;
     let name = if durable {
-        agent_id!("CancelTester", "monthly-rpc-caller")
+        agent_key!("CancelTester", "monthly-rpc-caller")
     } else {
-        agent_id!("EphemeralRpcCaller", "monthly-rpc-caller")
+        agent_key!("EphemeralRpcCaller", "monthly-rpc-caller")
     };
     let key = IdempotencyKey::fresh();
-    let physical = if durable {
-        name.clone()
-    } else {
-        name.clone()
-            .with_ephemeral_invocation_phantom(&key)
-            .unwrap()
-    };
-    let id = AgentId::from_agent_id(component.id, &physical).unwrap();
+    let id = invocation_agent_id(
+        &executor,
+        component.environment_id,
+        &name,
+        durable,
+        &key,
+        METHOD,
+    );
     let owned = OwnedAgentId::new(context.default_environment_id, &id);
     let mut caller_growth = if held_growth {
         Some(executor.gate_next_memory_growth_append(&id).await)
@@ -265,16 +234,18 @@ async fn pending_rpc_scenario(
         None
     };
     if held_growth {
-        let started = executor
-            .start_agent(&component.id, physical.clone())
-            .await?;
-        ensure!(started == id);
+        let started = executor.start_agent(&component.id, name.clone()).await?;
+        ensure!(started.agent_id == id);
         wait_for_invocation_pair(&executor, &id, OplogIndex::INITIAL).await?;
         executor
-            .wait_for_status(&id, AgentStatus::Idle, Duration::from_secs(10))
+            .invoke_and_await_agent(&component, &name, "grow_memory", data_value!())
+            .await?;
+        executor
+            .wait_for_status(&owned, AgentStatus::Idle, Duration::from_secs(10))
             .await?;
     }
-    let worker = Worker::get_or_create_suspended(
+    let caller_invocations = if held_growth { 3 } else { 2 };
+    let worker = Worker::get_or_create_suspended_with_freshness(
         target.all(),
         &owned,
         None,
@@ -282,9 +253,12 @@ async fn pending_rpc_scenario(
         None,
         None,
         &InvocationContextStack::fresh(),
-        Principal::anonymous(),
+        callers::anonymous(),
+        golem_common::model::agent::InvocationFreshnessDisposition::MayExist,
+        invocation_create_intent(&executor, component.id, &name, durable, &key, METHOD),
     )
     .await?;
+    let stored_key = executor.external_invocation_key(&id, &key, METHOD).await?;
     let (_caller_usage, mut caller_flushes) = refund_ordering::observe_usage(&worker);
     let mut invocation = tokio::spawn({
         let executor = executor.clone();
@@ -299,7 +273,7 @@ async fn pending_rpc_scenario(
                     &name,
                     &key,
                     METHOD,
-                    data_value!(target_name, promise, asynchronous),
+                    data_value!(target_name, promise),
                 )
                 .await
         }
@@ -307,18 +281,20 @@ async fn pending_rpc_scenario(
     let mut caller_waiter_joined = false;
     let mut refreshes = Vec::new();
     let result = async {
-        let (original, target_wait) = tokio::time::timeout(Duration::from_secs(15), async {
+        let (original, target_wait, target_key) = tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 executor.commit_oplog(&id).await?;
-                executor.commit_oplog(&target_id).await?;
-                let caller_entries = executor.get_oplog(&id, OplogIndex::INITIAL).await?;
+                executor.commit_oplog(&target_id.agent_id).await?;
+                let caller_entries = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
                 let target_entries = executor.get_oplog(&target_id, OplogIndex::INITIAL).await?;
-                if let Some(call) = history::caller(&caller_entries, &key, &target_id, asynchronous, false, 0)?
-                    && let Some(wait) = history::target(&target_entries, &call.target_key, false)? {
-                    ensure!(count_agent_invocation_pair_since(&caller_entries, OplogIndex::INITIAL) == (2, 1));
-                    ensure!(count_agent_invocation_pair_since(&target_entries, OplogIndex::INITIAL) == (3, 2));
+                if let Some(call) = history::caller(&caller_entries, &stored_key, &target_id.agent_id, false, 0)? {
+                    let target_key = executor.finalized_invocation_key(&target_id.agent_id, &golem_common::model::InvocationRequestKey::Internal(call.target_key.clone()), "inc_after_promise").await?;
+                    if let Some(wait) = history::target(&target_entries, &target_key, false)? {
+                    ensure!(count_agent_invocation_pair_since(&caller_entries, OplogIndex::INITIAL) == (caller_invocations, caller_invocations - 1));
+                    ensure!(count_agent_invocation_pair_since(&target_entries, OplogIndex::INITIAL) == (target_invocations, target_invocations - 1));
                     info!(?call, ?wait, ?caller_entries, ?target_entries, "Committed caller RPC Start and target accepted invocation with open promise result");
-                    return Ok::<_, anyhow::Error>((call, wait));
+                    return Ok::<_, anyhow::Error>((call, wait, target_key));
+                    }
                 }
                 ensure!(!invocation.is_finished(), "caller returned before target accepted pending result: {caller_entries:?} {target_entries:?}");
                 tokio::task::yield_now().await;
@@ -332,7 +308,7 @@ async fn pending_rpc_scenario(
         ensure!(initial.exhaustion.is_none());
         ensure!(worker.is_loaded().await && !invocation.is_finished());
         let promises = worker.all().promise_service();
-        let pending = promises.poll(promise.clone()).await?;
+        let pending = promises.poll(context.default_environment_id, promise.clone()).await?;
         ensure!(!pending.is_ready().await && pending.get().await.is_none());
         {
             let dispatches = dispatches.lock().unwrap();
@@ -347,7 +323,7 @@ async fn pending_rpc_scenario(
                     caller_growth.as_ref().unwrap().entry(),
                     target_growth.as_ref().unwrap().entry(),
                 ))
-            }).await.context("existing RPC Wasm did not produce both real GrowMemory predecessors")??;
+            }).await.context("the grow_memory invocations did not produce both real GrowMemory predecessors")??;
             for entry in [&caller_entry, &target_entry] {
                 ensure!(matches!(entry, OplogEntry::GrowMemory { delta, .. } if *delta > 0),
                     "not a real positive memory-growth append: {entry:?}");
@@ -378,19 +354,20 @@ async fn pending_rpc_scenario(
         }
         let release_result = if completion_first {
             let (selected, release) = executor.gate_next_invocation_outcome_append(&id).await;
-            ensure!(promises.complete(promise.clone(), vec![]).await?);
+            ensure!(promises.complete(context.default_environment_id, promise.clone(), vec![]).await?);
             tokio::time::timeout(Duration::from_secs(10), selected).await??;
             executor.commit_oplog(&id).await?;
-            executor.commit_oplog(&target_id).await?;
-            ensure!(history::caller(&executor.get_oplog(&id, OplogIndex::INITIAL).await?, &key, &target_id, asynchronous, true, 0)? == Some(original.clone()));
-            ensure!(history::target(&executor.get_oplog(&target_id, OplogIndex::INITIAL).await?, &original.target_key, true)? == Some(target_wait));
+            executor.commit_oplog(&target_id.agent_id).await?;
+            ensure!(history::caller(&executor.get_oplog(&owned, OplogIndex::INITIAL).await?, &stored_key, &target_id.agent_id, true, 0)? == Some(original.clone()));
+            ensure!(history::target(&executor.get_oplog(&target_id, OplogIndex::INITIAL).await?, &target_key, true)? == Some(target_wait));
             Some(release)
         } else { None };
         let mut raw = worker.raw_interrupt_for_test();
         if hold_target_acceptance {
-            // Invocation exit refunds unused fuel before its result append. Hold the target's
-            // existing real GrowMemory append instead, so its lifecycle actor cannot accept a
-            // quota stop and refund that reservation before caller acceptance.
+            // Invocation exit refunds unused fuel before its result append. Hold the real
+            // GrowMemory append of the target's grow_memory invocation instead, so its lifecycle
+            // actor cannot accept a quota stop and refund that reservation before caller
+            // acceptance.
             let growth = target_growth.as_mut().unwrap();
             tokio::time::timeout(Duration::from_secs(15), growth.entered()).await?;
             ensure!(matches!(growth.entry(), OplogEntry::GrowMemory { delta, .. } if delta > 0));
@@ -442,8 +419,8 @@ async fn pending_rpc_scenario(
                 refund_ordering::physical_cleanup(&target).await?;
                 refund_ordering::compute_suspension(&target).await?;
                 let target_stopped = executor.get_oplog(&target_id, OplogIndex::INITIAL).await?;
-                ensure!(count_agent_invocation_pair_since(&target_stopped, OplogIndex::INITIAL) == (3, 2));
-                ensure!(history::target(&target_stopped, &original.target_key, false)? == Some(target_wait));
+                ensure!(count_agent_invocation_pair_since(&target_stopped, OplogIndex::INITIAL) == (target_invocations, target_invocations - 1));
+                ensure!(history::target(&target_stopped, &target_key, false)? == Some(target_wait));
                 let (caller_entry, target_entry) = growth_entries.as_ref().unwrap();
                 refund_ordering::entry_count(&target, target_entry, 1).await?;
                 refund_ordering::entry_count(&worker, caller_entry, 0).await?;
@@ -495,14 +472,14 @@ async fn pending_rpc_scenario(
             if resource == Resource::Storage {
                 ensure!(!account.monthly_capacity_is_exhausted_for_test(if durable { AgentMode::Ephemeral } else { AgentMode::Durable }));
             }
-            info!(?resource, ?mode, asynchronous, completion_first, caller_user_stop, stop_elapsed = ?stop_started.elapsed(), "RPC stop retired caller");
+            info!(?resource, ?mode, completion_first, caller_user_stop, stop_elapsed = ?stop_started.elapsed(), "RPC stop retired caller");
             Ok::<_, anyhow::Error>(())
         }).await.context("RPC monthly stop exceeded 8s physical cleanup bound")??;
         if completion_first {
             ensure!(tokio::time::timeout(Duration::from_secs(5), &mut invocation).await???.into_typed::<u64>()? == 7);
         }
-        let stopped = executor.get_oplog(&id, OplogIndex::INITIAL).await?;
-        ensure!(history::caller(&stopped, &key, &target_id, asynchronous, completion_first, usize::from(completion_first))? == Some(original.clone()));
+        let stopped = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
+        ensure!(history::caller(&stopped, &stored_key, &target_id.agent_id, completion_first, usize::from(completion_first))? == Some(original.clone()));
         let entries = worker.oplog().read_exact(OplogIndex::INITIAL, worker.oplog().current_oplog_index().await.as_u64()).await?;
         let mut errors = Vec::new();
         let mut suspends = 0;
@@ -545,8 +522,8 @@ async fn pending_rpc_scenario(
         };
         ensure!(dispatches.lock().unwrap().as_slice() == [Some(original.target_key.clone())]);
         if !completion_first {
-            executor.commit_oplog(&target_id).await?;
-            ensure!(history::target(&executor.get_oplog(&target_id, OplogIndex::INITIAL).await?, &original.target_key, false)? == Some(target_wait));
+            executor.commit_oplog(&target_id.agent_id).await?;
+            ensure!(history::target(&executor.get_oplog(&target_id, OplogIndex::INITIAL).await?, &target_key, false)? == Some(target_wait));
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
         ensure!(!worker.is_loaded().await);
@@ -579,7 +556,7 @@ async fn pending_rpc_scenario(
         } else if resource != Resource::Compute {
             check_accounting(&updates, resource, durable, initial.policy_revision + u64::from(resource == Resource::Storage), initial.period)?;
         }
-        if !completion_first { ensure!(promises.complete(promise.clone(), vec![]).await?); }
+        if !completion_first { ensure!(promises.complete(context.default_environment_id, promise.clone(), vec![]).await?); }
         // A target continuation and a caller continuation are independent. Completion of
         // the target promise wakes the target, while caller demand repairs its RPC Start.
         let target_value = tokio::time::timeout(Duration::from_secs(15), executor.invoke_and_await_agent(&component, &target_name_id, "get_value", data_value!())).await??.into_typed::<u64>()?;
@@ -610,17 +587,17 @@ async fn pending_rpc_scenario(
             tokio::time::timeout(Duration::from_secs(5), refresh).await.context("join applied policy refresh after target completion")??;
         }
         let target_entries = executor.get_oplog(&target_id, OplogIndex::INITIAL).await?;
-        ensure!(history::target(&target_entries, &original.target_key, true)? == Some(target_wait));
+        ensure!(history::target(&target_entries, &target_key, true)? == Some(target_wait));
         history::settled(&target_entries)?;
         if durable {
             if !completion_first {
-                if caller_user_stop { executor.resume(&id, false).await?; }
-                let resumed = tokio::time::timeout(Duration::from_secs(15), executor.invoke_and_await_agent_with_key(&component, &name, &key, METHOD, data_value!(target_name, promise.clone(), asynchronous))).await??;
+                if caller_user_stop { executor.resume(&owned, false).await?; }
+                let resumed = tokio::time::timeout(Duration::from_secs(15), executor.invoke_and_await_agent_with_key(&component, &name, &key, METHOD, data_value!(target_name, promise.clone()))).await??;
                 ensure!(resumed.into_typed::<u64>()? == 7);
                 if !caller_user_stop { ensure!(tokio::time::timeout(Duration::from_secs(5), &mut invocation).await???.into_typed::<u64>()? == 7); }
             }
-            let recovered = executor.get_oplog(&id, OplogIndex::INITIAL).await?;
-            ensure!(history::caller(&recovered, &key, &target_id, asynchronous, true, 1)? == Some(original.clone()));
+            let recovered = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
+            ensure!(history::caller(&recovered, &stored_key, &target_id.agent_id, true, 1)? == Some(original.clone()));
             if let Some(index) = user_interrupt_index {
                 history::settled_after_user_interrupt(&recovered, index)?;
             } else { history::settled(&recovered)?; }
@@ -634,24 +611,26 @@ async fn pending_rpc_scenario(
                 worker.retained_cleanup_for_test().await
             }).await.context("idle unload before completed RPC replay")??;
             let fresh_key = IdempotencyKey::fresh();
-            let fresh = tokio::time::timeout(Duration::from_secs(15), executor.invoke_and_await_agent_with_key(&component, &name, &fresh_key, METHOD, data_value!(target_name, promise.clone(), asynchronous))).await??;
+            let fresh = tokio::time::timeout(Duration::from_secs(15), executor.invoke_and_await_agent_with_key(&component, &name, &fresh_key, METHOD, data_value!(target_name, promise.clone()))).await??;
             ensure!(fresh.into_typed::<u64>()? == 14);
             let after = dispatches.lock().unwrap().clone();
             ensure!(after.len() == attempts_before.len() + 1 && after[..attempts_before.len()] == attempts_before);
             let fresh_target_key = after.last().unwrap().as_ref().context("fresh RPC key")?;
             ensure!(fresh_target_key != &original.target_key);
-            let replayed = executor.get_oplog(&id, OplogIndex::INITIAL).await?;
-            history::invocation(&replayed, &key, METHOD, 1)?;
-            history::invocation(&replayed, &fresh_key, METHOD, 1)?;
-            history::terminal(&replayed, original.start, true, usize::from(asynchronous))?;
+            let replayed = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
+            history::invocation(&replayed, &stored_key, METHOD, 1)?;
+            let stored_fresh_key = executor.external_invocation_key(&id, &fresh_key, METHOD).await?;
+            history::invocation(&replayed, &stored_fresh_key, METHOD, 1)?;
+            history::terminal(&replayed, original.start, true, 1)?;
             if let Some(index) = user_interrupt_index {
                 history::settled_after_user_interrupt(&replayed, index)?;
             } else { history::settled(&replayed)?; }
             let value = executor.invoke_and_await_agent(&component, &target_name_id, "get_value", data_value!()).await?.into_typed::<u64>()?;
             ensure!(value == 14, "completed history must not repeat its target increment");
             let target_entries = executor.get_oplog(&target_id, OplogIndex::INITIAL).await?;
-            history::invocation(&target_entries, &original.target_key, "inc_after_promise", 1)?;
-            history::invocation(&target_entries, fresh_target_key, "inc_after_promise", 1)?;
+            history::invocation(&target_entries, &target_key, "inc_after_promise", 1)?;
+            let fresh_target_stored_key = executor.finalized_invocation_key(&target_id.agent_id, &golem_common::model::InvocationRequestKey::Internal(fresh_target_key.clone()), "inc_after_promise").await?;
+            history::invocation(&target_entries, &fresh_target_stored_key, "inc_after_promise", 1)?;
             history::settled(&target_entries)?;
             info!(?original, ?attempts_before, ?after, value, "Caller repaired one RPC Start; completed reconstruction dispatched only the fresh logical increment");
         } else {
@@ -661,9 +640,9 @@ async fn pending_rpc_scenario(
                 }
             }).await.context("terminal ephemeral caller must leave the active-agent cache")?;
             ensure!(worker.selected_owner_failure_for_test().await == Some(ToolOwnerFailureMetadata::Lifecycle));
-            ensure!(tokio::time::timeout(Duration::from_secs(5), executor.invoke_and_await_agent_with_key(&component, &name, &key, METHOD, data_value!(target_name, promise.clone(), asynchronous))).await?.is_err());
-            let failed = executor.get_oplog(&id, OplogIndex::INITIAL).await?;
-            ensure!(history::caller(&failed, &key, &target_id, asynchronous, false, 0)? == Some(original.clone()));
+            ensure!(tokio::time::timeout(Duration::from_secs(5), executor.invoke_and_await_agent_with_key(&component, &name, &key, METHOD, data_value!(target_name, promise.clone()))).await?.is_err());
+            let failed = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
+            ensure!(history::caller(&failed, &stored_key, &target_id.agent_id, false, 0)? == Some(original.clone()));
             ensure!(failed.iter().filter(|entry| matches!(entry.entry, PublicOplogEntry::Error(_))).count() == 1);
             ensure!(!worker.is_loaded().await);
             ensure!(worker.selected_owner_failure_for_test().await == Some(ToolOwnerFailureMetadata::Lifecycle));
@@ -680,7 +659,8 @@ async fn pending_rpc_scenario(
     {
         let mut cleanup_errors = Vec::new();
         if let Err(error) =
-            refund_ordering::cleanup(&executor, [&worker, &target], [&id, &target_id]).await
+            refund_ordering::cleanup(&executor, [&worker, &target], [&id, &target_id.agent_id])
+                .await
         {
             cleanup_errors.push(format!("{error:#}"));
         }
@@ -721,10 +701,17 @@ async fn pending_rpc_scenario(
     }
     if let Err(error) = &result {
         eprintln!(
-            "RPC case failed before test cleanup: resource={resource:?}, mode={mode:?}, asynchronous={asynchronous}, completion_first={completion_first}: {error:#}"
+            "RPC case failed before test cleanup: resource={resource:?}, mode={mode:?}, completion_first={completion_first}: {error:#}"
         );
-        for (id, worker) in [(&id, &worker), (&target_id, &target)] {
-            let _ = tokio::time::timeout(Duration::from_secs(5), executor.interrupt(id)).await;
+        for (id, worker) in [(&id, &worker), (&target_id.agent_id, &target)] {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(5),
+                executor.interrupt(&OwnedAgentId::new(
+                    executor.context.default_environment_id,
+                    id,
+                )),
+            )
+            .await;
             let _ = tokio::time::timeout(
                 Duration::from_secs(5),
                 worker.join_accepted_stops_for_test(),

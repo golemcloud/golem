@@ -13,6 +13,29 @@
 // limitations under the License.
 
 use super::*;
+use crate::services::oplog::{OplogReadError, OplogReadSource, UnreadableOplog};
+
+/// The error of a stored output item that does not decode: a failed read of the history of the
+/// producer of the item, which names the producer and the offset. The decoder text can hold stored
+/// values, so the error leaves it out. It is the failure of the read: of the `reader` agent, which
+/// it fails, when the item is in its own history, and otherwise of the operation that read the item.
+/// It is never a violation of the session protocol, so it does not settle the session.
+fn undecodable_output_value(
+    producer: golem_common::model::AgentId,
+    offset: golem_common::model::durable_stream::StreamOffset,
+) -> SessionError {
+    SessionError::Unreadable(UnreadableOplog::new(
+        &producer,
+        OplogReadError::corruption(
+            OplogReadSource::Other("durable output value"),
+            format!(
+                "invalid durable output value at oplog index {} item {}",
+                offset.producer_oplog_index(),
+                offset.sub_index()
+            ),
+        ),
+    ))
+}
 
 impl StreamSession {
     /// Drives output streams from committed producer history into transport callbacks.
@@ -119,10 +142,10 @@ impl StreamSession {
         Ok(())
     }
 
-    /// Sends the guest-authored cancellation of every callee-owned input stream to the attached
-    /// client. Inputs whose acceptance already announced a terminal high water are skipped: the
-    /// client learned about that cancellation from the acceptance, and re-sending the same
-    /// durable offset would violate the strictly increasing offset rule of the session protocol.
+    /// Sends authoritative control terminals of callee-owned inputs to the attached client.
+    /// Source terminals are acknowledged by the input path instead. Inputs whose acceptance
+    /// already announced a terminal high water are skipped: re-sending the same durable offset
+    /// would violate the strictly increasing offset rule of the session protocol.
     pub async fn pump_input_cancellations(
         &self,
         responses: &mpsc::Sender<InvocationResponse>,
@@ -155,20 +178,21 @@ impl StreamSession {
                 .map_err(SessionError::from)?;
             while let Some(event) = reader.next().await.map_err(SessionError::from)? {
                 match event.payload {
-                    CommittedProducerStreamEventPayload::Cancel {
-                        role: StreamCancelRole::InputConsumer,
-                        reason,
-                        details,
-                    } => {
+                    CommittedProducerStreamEventPayload::Terminal(terminal)
+                        if event.terminal_origin == Some(StreamTerminalOrigin::Control) =>
+                    {
+                        let authored_by = event
+                            .terminal_author
+                            .ok_or_else(|| "committed stream terminal has no author".to_string())?;
                         responses
                             .send(InvocationResponse {
-                                response: Some(invocation_response::Response::StreamCancel(
-                                    StreamCancel {
+                                response: Some(invocation_response::Response::StreamEnd(
+                                    StreamEnd {
                                         transport_stream_id,
                                         producer_sequence: event.producer_sequence,
-                                        role: golem_api_grpc::proto::golem::worker::StreamCancelRole::InputConsumer as i32,
-                                        reason: stream_cancel_reason_to_proto(reason) as i32,
-                                        details,
+                                        direction: StreamDirection::Input as i32,
+                                        outcome: Some(terminal.try_into()?),
+                                        authored_by: golem_api_grpc::proto::golem::worker::StreamTerminalAuthor::from(authored_by) as i32,
                                         durable_stream_id: Some(handle.stream_id.0.into()),
                                         epoch: self.attachment_epoch,
                                         durable_offset: event.offset.0.to_vec(),
@@ -179,8 +203,7 @@ impl StreamSession {
                             .map_err(|_| "invocation response stream closed".to_string())?;
                         break;
                     }
-                    CommittedProducerStreamEventPayload::End(_)
-                    | CommittedProducerStreamEventPayload::Cancel { .. } => break,
+                    CommittedProducerStreamEventPayload::Terminal(_) => break,
                     CommittedProducerStreamEventPayload::Value(_)
                     | CommittedProducerStreamEventPayload::PackedU8(_) => {}
                 }
@@ -197,6 +220,7 @@ impl StreamSession {
         responses: &mpsc::Sender<InvocationResponse>,
     ) -> Result<Vec<StreamSessionMappingRecord>, SessionError> {
         let durable_stream_id = handle.stream_id;
+        let item_producer = handle.producer;
         let role = self
             .mapping(transport_stream_id)
             .ok_or_else(|| format!("unknown durable output stream {transport_stream_id}"))?
@@ -257,9 +281,9 @@ impl StreamSession {
                             session.ensure_current_attachment().await?;
                             session.recover_session_mappings().await?;
                             let mut nested_streams = Vec::new();
-                            let value =
-                                ProtoSchemaValue::decode(bytes.as_slice()).map_err(|error| {
-                                    format!("invalid durable output value: {error}")
+                            let value = ProtoSchemaValue::decode(bytes.as_slice())
+                                .map_err(|_| {
+                                    undecodable_output_value(item_producer, event.offset)
                                 })?;
                             let handle_indices = preflight_proto_recursive_stream_value(&value)?;
                             let nested_handles = event.nested_handles.clone();
@@ -403,47 +427,26 @@ impl StreamSession {
                         packed_u8: bytes,
                     })
                 }
-                CommittedProducerStreamEventPayload::End(StreamEndResult::Ok) => {
-                    invocation_response::Response::OutputEnd(OutputStreamEnd {
+                CommittedProducerStreamEventPayload::Terminal(terminal) => {
+                    let authored_by = event
+                        .terminal_author
+                        .ok_or_else(|| "committed stream terminal has no author".to_string())?;
+                    invocation_response::Response::StreamEnd(StreamEnd {
                         transport_stream_id,
                         producer_sequence: event.producer_sequence,
                         durable_stream_id: Some(durable_stream_id.0.into()),
                         durable_offset: event.offset.0.to_vec(),
                         epoch: self.attachment_epoch,
+                        direction: StreamDirection::Output as i32,
+                        outcome: Some(terminal.try_into()?),
+                        authored_by:
+                            golem_api_grpc::proto::golem::worker::StreamTerminalAuthor::from(
+                                authored_by,
+                            ) as i32,
                     })
                 }
-                CommittedProducerStreamEventPayload::End(StreamEndResult::ErrorContext(
-                    details,
-                )) => invocation_response::Response::OutputError(OutputStreamError {
-                    transport_stream_id,
-                    producer_sequence: event.producer_sequence,
-                    details: String::from_utf8_lossy(&details).into_owned(),
-                    durable_stream_id: Some(durable_stream_id.0.into()),
-                    durable_offset: event.offset.0.to_vec(),
-                    epoch: self.attachment_epoch,
-                }),
-                CommittedProducerStreamEventPayload::Cancel {
-                    role: _,
-                    reason,
-                    details,
-                } => invocation_response::Response::StreamCancel(StreamCancel {
-                    transport_stream_id,
-                    producer_sequence: event.producer_sequence,
-                    role: golem_api_grpc::proto::golem::worker::StreamCancelRole::OutputProducer
-                        as i32,
-                    reason: stream_cancel_reason_to_proto(reason) as i32,
-                    details,
-                    durable_stream_id: Some(durable_stream_id.0.into()),
-                    epoch: self.attachment_epoch,
-                    durable_offset: event.offset.0.to_vec(),
-                }),
             };
-            let terminal = matches!(
-                response,
-                invocation_response::Response::OutputEnd(_)
-                    | invocation_response::Response::OutputError(_)
-                    | invocation_response::Response::StreamCancel(_)
-            );
+            let terminal = matches!(response, invocation_response::Response::StreamEnd(_));
             responses
                 .send(InvocationResponse {
                     response: Some(response),

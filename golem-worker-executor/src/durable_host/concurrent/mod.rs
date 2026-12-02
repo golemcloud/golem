@@ -34,22 +34,21 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::Error;
 use async_trait::async_trait;
+use golem_common::model::InterruptKind;
 use golem_common::model::invocation_context::SpanId;
 use golem_common::model::oplog::{
     DeniablePair, DurableFunctionType, HostPayloadPair, HostRequest, HostResponse, OplogEntry,
     OplogIndex, OplogPayload, host_functions::HostFunctionName,
 };
 use golem_common::model::{RetryProperties, Timestamp};
-use golem_service_base::error::worker_executor::{
-    GolemSpecificWasmTrap, InterruptKind, WorkerExecutorError,
-};
+use golem_service_base::error::worker_executor::{GolemSpecificWasmTrap, WorkerExecutorError};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 use wasmtime::component::{Accessor, HasData, TerminalConsumption};
 
 use crate::durable_host::durability::{
-    ClassifiedHostError, CustomBeginLifecycle, CustomInvocationContext, CustomInvocationScope,
-    DurabilityHost, DurableCallTrapContext, DurableCallTrapError, DurableExecutionState,
+    ClassifiedHostError, CustomBeginLifecycle, CustomInvocationScope, DurabilityHost,
+    DurableCallTrapContext, DurableCallTrapError, DurableExecutionState, GuestTaskContext,
     HostFailureKind, InFunctionRetryController, InFunctionRetryHost, InternalRetryResult,
     SemanticTrapRetryOverride, TaskRetryContext, TerminalCallError, mark_durable_call_trap_context,
     semantic_trap_retry_override_error, try_trigger_host_trap_retry,
@@ -58,7 +57,7 @@ use crate::durable_host::durable_session::DroppedDurableInput;
 use crate::durable_host::replay_state::{ReplayState, ReplayToLiveRole};
 use crate::durable_host::{
     BeginReplayToLive, DurableWorkerCtx, FinishReplayToLive, PendingReplayToLive,
-    PublicDurableWorkerState,
+    PublicDurableWorkerState, StoreReplayState,
 };
 use crate::services::oplog::{CommitLevel, Oplog, OplogOps, PendingUpload};
 use crate::services::{HasShutdownToken, HasWorker};
@@ -71,6 +70,8 @@ mod context;
 mod delivery;
 mod demand_stream;
 mod drop_events;
+pub(crate) mod initiation;
+pub(crate) mod initiation_owner;
 mod replay;
 
 pub(super) use super::call_coordinator::{
@@ -78,7 +79,8 @@ pub(super) use super::call_coordinator::{
     process_pending_replay_events_access,
 };
 pub(crate) use super::call_coordinator::{
-    authorize_live_permissions_at_serialized_access, try_agent_auth_ctx_at_serialized_access,
+    authorize_live_permissions_at_serialized_access,
+    authorize_live_permissions_at_serialized_access_with,
 };
 pub(in crate::durable_host) use access::prepare_access_terminal_effect;
 use access::*;
@@ -92,7 +94,7 @@ pub(crate) use context::{
 pub use delivery::*;
 pub(crate) use demand_stream::*;
 #[cfg(test)]
-pub(crate) use drop_events::tests::{cleanup_recorder, cleanup_recorder_for_store};
+pub(super) use drop_events::tests::{cleanup_recorder, cleanup_recorder_for_store};
 pub use drop_events::*;
 pub use replay::*;
 

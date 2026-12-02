@@ -15,15 +15,16 @@
 use super::probe::ConsumerJournalInspection;
 use super::registration::{registered_stream, registration_record};
 use super::{
-    AgentError, AttachedStreamSegmentSource, CommittedProducerStreamEvent,
-    CommittedProducerStreamEventPayload, ConsumerAttachmentStatus, ConsumerJournalSummary,
-    DurableCatchUpReader, DurableLiveStreamBus, DurableLiveStreamBusError, DurableStreamCommit,
-    DurableStreamStore, ExternalAppendOutcome, ExternalProducer, IndexedConsumerJournal,
-    NestedStreamWrite, ProducerMetadataKey, ProducerOutputRegistration, ProducerOutputSource,
-    ProducerRegistrationRequest, ProducerStreamIndex, RecoveryTopology, RegisteredStream,
-    ResultStreamRegistration, StreamAttachmentConsumerProbe, StreamAttachmentControl,
-    StreamAttachmentState, StreamSegmentSource, StreamStoreError,
+    AttachedStreamSegmentSource, CommittedProducerStreamEvent, CommittedProducerStreamEventPayload,
+    ConsumerAttachmentStatus, ConsumerJournalSummary, DurableCatchUpReader, DurableLiveStreamBus,
+    DurableLiveStreamBusError, DurableStreamCommit, DurableStreamStore, ExternalAppendOutcome,
+    ExternalProducer, IndexedConsumerJournal, NestedStreamWrite, ProducerMetadataKey,
+    ProducerOutputRegistration, ProducerOutputSource, ProducerRegistrationRequest,
+    ProducerStreamIndex, RecoveryTopology, RegisteredStream, ResultStreamRegistration,
+    StreamAttachmentConsumerProbe, StreamAttachmentControl, StreamAttachmentState,
+    StreamSegmentSource, StreamStoreError,
 };
+use crate::services::oplog::retention::OplogRetention;
 use crate::services::oplog::{
     CommitLevel, DurableStreamOplogRecord, Oplog, OplogAddReceipt, OplogOps, OplogReadSource,
     OrderedOplogStart, PendingUpload, RawDurableStreamSessionStatus, UnreadableOplog,
@@ -31,7 +32,7 @@ use crate::services::oplog::{
 };
 use async_trait::async_trait;
 use futures::FutureExt;
-use golem_common::base_model::component::{ComponentId, ComponentRevision};
+use golem_common::base_model::component::ComponentRevision;
 use golem_common::base_model::durable_stream::{
     AttachmentId, AttemptId, DURABLE_STREAM_FORMAT_VERSION, ExternalProducerId,
     InputStreamHighWater, LocalStreamId, LocalStreamReaderId, MAX_DURABLE_STREAM_ITEM_SIZE,
@@ -40,21 +41,22 @@ use golem_common::base_model::durable_stream::{
     PersistedStreamInvocationDescriptor, STREAM_ATTACHMENT_ABANDONED_PREPARE_MILLIS,
     STREAM_ATTACHMENT_LEASE_TTL_MILLIS, SessionStreamRole, StartAttemptDescriptor,
     StreamAttachmentFinalizationReason, StreamAttachmentKey, StreamBindingRecord,
-    StreamCancelReason, StreamCancelRole, StreamCascadeDependentResult,
-    StreamConsumerDeletingRecord, StreamConsumerItemValueRecord, StreamEndResult, StreamId,
-    StreamInvocationId, StreamItemsPayload, StreamItemsRecord, StreamOffset, StreamRecordReference,
-    StreamRegistrationCoordinate, StreamRegistrationInvocation, StreamRootKind,
-    StreamSessionExpiryPolicy, StreamSessionMapping, StreamSessionMappingRecord,
+    StreamCascadeDependentResult, StreamConsumerDeletingRecord, StreamConsumerItemValueRecord,
+    StreamError, StreamId, StreamInvocationId, StreamItemsPayload, StreamItemsRecord, StreamOffset,
+    StreamRecordReference, StreamRegistrationCoordinate, StreamRegistrationInvocation,
+    StreamRootKind, StreamSessionExpiryPolicy, StreamSessionMapping, StreamSessionMappingRecord,
     StreamSessionMappingUpdateRecord, StreamSessionPreparedRecord, StreamSessionRecord,
-    StreamSourceKind, StreamTerminalAuthor, StreamTopologyActivatedRecord,
-    StreamTopologyPreparedRecord, StreamValuePathStep,
+    StreamSourceKind, StreamTerminal, StreamTerminalAuthor, StreamTerminalOrigin,
+    StreamTopologyActivatedRecord, StreamTopologyPreparedRecord, StreamValuePathStep,
 };
 use golem_common::base_model::environment::EnvironmentId;
-use golem_common::base_model::{AgentFingerprint, AgentId, IdempotencyKey, OplogIndex};
+use golem_common::base_model::{AgentFingerprint, AgentId, OplogIndex};
+use golem_common::model::InvocationRequestOperation;
+use golem_common::model::OwnedAgentId;
+use golem_common::model::StoredAgentInvocationPayload;
 use golem_common::model::invocation_context::TraceId;
 use golem_common::model::oplog::payload::OplogPayload;
 use golem_common::model::oplog::{OplogEntry, PayloadId, RawOplogPayload};
-use golem_common::model::{AgentInvocationPayload, OwnedAgentId};
 use golem_schema::schema::SchemaFingerprintV1;
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Debug;
@@ -71,10 +73,10 @@ fn local_registration_record_is_owner_relative_and_remote_attribution_is_stable(
     let first = identity();
     let mut second = identity();
     second.environment_id = EnvironmentId(Uuid::from_u128(901));
-    second.agent_id.agent_id = "copied-owner".into();
+    second.agent_id = crate::test_agent_id("copied-owner");
     second.fingerprint = AgentFingerprint(Uuid::from_u128(902));
     second.invocation.callee_environment_id = second.environment_id;
-    second.invocation.callee = second.agent_id.clone();
+    second.invocation.callee = second.agent_id;
     second.invocation.callee_fingerprint = second.fingerprint;
     let index = OplogIndex::from_u64(17);
     let local_request = |invocation: &StreamInvocationId| ProducerRegistrationRequest {
@@ -83,7 +85,7 @@ fn local_registration_record_is_owner_relative_and_remote_attribution_is_stable(
             root_kind: StreamRootKind::MethodResult,
             recursive_value_path: vec![],
         },
-        source_invocation: StreamRegistrationInvocation::Local(invocation.idempotency_key.clone()),
+        source_invocation: StreamRegistrationInvocation::Local(invocation.idempotency_key),
         entity_parent_start_index: None,
         component_revision: ComponentRevision::INITIAL,
         element_schema_fingerprint: SchemaFingerprintV1([19; 32]),
@@ -102,7 +104,7 @@ fn local_registration_record_is_owner_relative_and_remote_attribution_is_stable(
     let first_record = registration_record(
         index,
         first.environment_id,
-        first.agent_id.clone(),
+        first.agent_id,
         first.fingerprint,
         local_request(&first.invocation),
         None,
@@ -110,7 +112,7 @@ fn local_registration_record_is_owner_relative_and_remote_attribution_is_stable(
     let second_record = registration_record(
         index,
         second.environment_id,
-        second.agent_id.clone(),
+        second.agent_id,
         second.fingerprint,
         local_request(&second.invocation),
         None,
@@ -147,7 +149,7 @@ fn local_registration_record_is_owner_relative_and_remote_attribution_is_stable(
     let explicitly_remote_record = registration_record(
         index,
         first.environment_id,
-        first.agent_id.clone(),
+        first.agent_id,
         first.fingerprint,
         ProducerRegistrationRequest {
             source_invocation: StreamRegistrationInvocation::Remote(first.invocation.clone()),
@@ -186,14 +188,14 @@ fn local_registration_record_is_owner_relative_and_remote_attribution_is_stable(
 
     let remote = StreamInvocationId {
         callee_environment_id: EnvironmentId(Uuid::from_u128(903)),
-        callee: second.agent_id.clone(),
+        callee: second.agent_id,
         callee_fingerprint: AgentFingerprint(Uuid::from_u128(904)),
-        idempotency_key: IdempotencyKey::new("remote-session".into()),
+        idempotency_key: uuid::Uuid::from_u128(101).into(),
     };
     let remote_record = registration_record(
         index,
         first.environment_id,
-        first.agent_id.clone(),
+        first.agent_id,
         first.fingerprint,
         ProducerRegistrationRequest {
             source_invocation: StreamRegistrationInvocation::Remote(remote.clone()),
@@ -221,14 +223,14 @@ async fn local_registration_rejects_foreign_coordinate_without_committing() {
     let StreamRegistrationCoordinate::Root { invocation_id, .. } = &mut request.coordinate else {
         unreachable!()
     };
-    invocation_id.callee.agent_id = "different-owner".into();
+    invocation_id.callee = crate::test_agent_id("different-owner");
     assert_eq!(
         store.register(None, request.clone()).await,
         Err(StreamStoreError::RegistrationDivergence),
     );
     assert_eq!(
         store
-            .register_result_streams(
+            .register_invocation_return(
                 None,
                 identity.invocation,
                 vec![],
@@ -239,6 +241,8 @@ async fn local_registration_rejects_foreign_coordinate_without_committing() {
                     role: SessionStreamRole::Output,
                 }],
                 None,
+                None,
+                ComponentRevision::INITIAL,
             )
             .await,
         Err(StreamStoreError::RegistrationDivergence),
@@ -277,6 +281,29 @@ impl Debug for TestOplog {
 }
 
 impl TestOplog {
+    pub(crate) fn session_acceptance(
+        &self,
+        key: &golem_common::model::InvocationId,
+    ) -> golem_common::model::durable_stream::StreamSessionAcceptance {
+        self.entries()
+            .into_iter()
+            .rev()
+            .find_map(|entry| {
+                if let OplogEntry::StreamSession {
+                    record: OplogPayload::Inline(record),
+                    ..
+                } = entry
+                    && let StreamSessionRecord::Prepared(prepared) = *record
+                    && prepared.session_key == *key
+                {
+                    Some(prepared.acceptance())
+                } else {
+                    None
+                }
+            })
+            .expect("fixture must prepare its session before attaching")
+    }
+
     pub(crate) fn take_read_ranges(&self) -> Vec<(OplogIndex, u64)> {
         std::mem::take(&mut *self.read_ranges.lock().unwrap())
     }
@@ -321,6 +348,7 @@ impl TestOplog {
 }
 
 #[async_trait]
+#[golem_async_trait::region_simple]
 impl Oplog for TestOplog {
     async fn add(
         &self,
@@ -418,12 +446,13 @@ impl Oplog for TestOplog {
                 continue;
             }
             if let OplogEntry::PendingAgentInvocation {
-                idempotency_key, ..
+                invocation_id: idempotency_key,
+                ..
             } = entry
                 && let Some(mut status) = statuses.get(idempotency_key).cloned()
             {
                 status.apply_pending_invocation(*index, idempotency_key);
-                statuses.insert(idempotency_key.clone(), status);
+                statuses.insert(*idempotency_key, status);
             }
             if let OplogEntry::StreamSession { record, .. } = entry {
                 let record = match record {
@@ -1185,7 +1214,7 @@ async fn session_finish_holds_its_lock_and_reserves_terminal_batch_bytes() {
     let live = DurableStreamStore::load_with_commit(
         oplog.clone(),
         identity.environment_id,
-        identity.agent_id.clone(),
+        identity.agent_id,
         identity.fingerprint,
         None,
         commit,
@@ -1195,12 +1224,15 @@ async fn session_finish_holds_its_lock_and_reserves_terminal_batch_bytes() {
     let session = crate::durable_host::durable_session::StreamSession::new(
         live.clone(),
         oplog.clone(),
-        StreamRegistrationInvocation::Local(identity.invocation.idempotency_key.clone()),
+        StreamRegistrationInvocation::Local(identity.invocation.idempotency_key),
         [],
     );
     let lock = live.session_lock(&identity.invocation);
     let guard = lock.lock().await;
-    let mut finish = Box::pin(session.fail("x".repeat(300 * 1024)));
+    let mut finish = Box::pin(session.fail(
+        golem_common::model::durable_stream::SessionFailure::Invocation,
+        "x".repeat(300 * 1024),
+    ));
     assert!(futures::poll!(finish.as_mut()).is_pending());
     // A 300 KiB error copied across the maximum terminal batch exhausts the byte lane.
     assert_eq!(live.lifecycle_operation_bytes.available_permits(), 0);
@@ -1408,20 +1440,17 @@ pub(crate) struct TestIdentity {
 
 pub(crate) fn identity() -> TestIdentity {
     let environment_id = EnvironmentId(Uuid::from_u128(1));
-    let agent_id = AgentId {
-        component_id: ComponentId(Uuid::from_u128(2)),
-        agent_id: "producer".to_string(),
-    };
+    let agent_id = AgentId::from_parts(7, 1);
     let fingerprint = AgentFingerprint(Uuid::from_u128(3));
     TestIdentity {
         environment_id,
-        agent_id: agent_id.clone(),
+        agent_id,
         fingerprint,
         invocation: StreamInvocationId {
             callee_environment_id: environment_id,
             callee: agent_id,
             callee_fingerprint: fingerprint,
-            idempotency_key: IdempotencyKey::new("invocation".to_string()),
+            idempotency_key: uuid::Uuid::from_u128(102).into(),
         },
     }
 }
@@ -1434,9 +1463,7 @@ pub(crate) fn registration(
     ProducerRegistrationRequest {
         entity_parent_start_index: None,
         coordinate,
-        source_invocation: StreamRegistrationInvocation::Local(
-            identity.invocation.idempotency_key.clone(),
-        ),
+        source_invocation: StreamRegistrationInvocation::Local(identity.invocation.idempotency_key),
         component_revision: ComponentRevision::INITIAL,
         element_schema_fingerprint: SchemaFingerprintV1([7; 32]),
         source_kind,
@@ -1461,16 +1488,13 @@ pub(crate) fn attachment_key(
     stream_id: golem_common::base_model::durable_stream::StreamId,
 ) -> StreamAttachmentKey {
     let consumer_environment_id = EnvironmentId(Uuid::from_u128(11));
-    let consumer = AgentId {
-        component_id: ComponentId(Uuid::from_u128(12)),
-        agent_id: "consumer".to_string(),
-    };
+    let consumer = AgentId::from_parts(7, 2);
     let expected_consumer_fingerprint = AgentFingerprint(Uuid::from_u128(13));
     let consumer_invocation = StreamInvocationId {
         callee_environment_id: consumer_environment_id,
-        callee: consumer.clone(),
+        callee: consumer,
         callee_fingerprint: expected_consumer_fingerprint,
-        idempotency_key: IdempotencyKey::new("consumer-invocation".to_string()),
+        idempotency_key: uuid::Uuid::from_u128(103).into(),
     };
     StreamAttachmentKey {
         attachment_id: AttachmentId::primary(
@@ -1483,7 +1507,7 @@ pub(crate) fn attachment_key(
         epoch: 1,
         session_key: consumer_invocation.clone(),
         producer_environment_id: identity.environment_id,
-        producer: identity.agent_id.clone(),
+        producer: identity.agent_id,
         expected_producer_fingerprint: identity.fingerprint,
         consumer_environment_id,
         consumer,
@@ -1523,9 +1547,12 @@ fn consumer_journal_rejects_malformed_records_without_partial_mutation() {
         binding_slot: 0,
     };
     let key = (identity.invocation.clone(), reader_id);
-    let mut index = ProducerStreamIndex::default();
+    let mut index = ProducerStreamIndex::retained_by(
+        crate::durable_host::durable_stream::tests::identity().agent_id,
+        OplogRetention::FULL,
+    );
     let empty_packed = consumer_item_record(
-        StreamRegistrationInvocation::Local(identity.invocation.idempotency_key.clone()),
+        StreamRegistrationInvocation::Local(identity.invocation.idempotency_key),
         reader_id,
         StreamOffset::new(OplogIndex::INITIAL, 0),
         0,
@@ -1570,7 +1597,7 @@ fn consumer_journal_rejects_malformed_records_without_partial_mutation() {
         },
     );
     let ordinal_overflow = consumer_item_record(
-        StreamRegistrationInvocation::Local(key.0.idempotency_key.clone()),
+        StreamRegistrationInvocation::Local(key.0.idempotency_key),
         reader_id,
         StreamOffset::new(OplogIndex::INITIAL, 0),
         u64::MAX,
@@ -1609,7 +1636,10 @@ fn consumer_journal_validates_terminal_order_and_duplicate_overlay_ordinal() {
             consumer_read_ordinal: 0,
         },
     );
-    let mut index = ProducerStreamIndex::default();
+    let mut index = ProducerStreamIndex::retained_by(
+        crate::durable_host::durable_stream::tests::identity().agent_id,
+        OplogRetention::FULL,
+    );
     index
         .apply_consumer_journal_record(
             &overlay,
@@ -1684,7 +1714,7 @@ async fn consumer_observation_commits_only_past_the_published_horizon() {
     let producer = DurableStreamStore::load_with_commit(
         oplog.clone(),
         owner.environment_id,
-        owner.agent_id.clone(),
+        owner.agent_id,
         owner.fingerprint,
         None,
         commit,
@@ -1696,7 +1726,7 @@ async fn consumer_observation_commits_only_past_the_published_horizon() {
         let published = published.clone();
         move || *published.lock().unwrap()
     }));
-    let session_key = StreamRegistrationInvocation::Local(owner.invocation.idempotency_key.clone());
+    let session_key = StreamRegistrationInvocation::Local(owner.invocation.idempotency_key);
     let reader = LocalStreamReaderId {
         introducing_oplog_index: OplogIndex::from_u64(5),
         binding_slot: 0,
@@ -1762,7 +1792,7 @@ async fn consumer_reobservation_retains_progress_and_nested_reader_identity() {
     let handle = registered_stream(
         OplogIndex::from_u64(5),
         owner.environment_id,
-        owner.agent_id.clone(),
+        owner.agent_id,
         owner.fingerprint,
         root_registration(&owner),
     )
@@ -1777,7 +1807,7 @@ async fn consumer_reobservation_retains_progress_and_nested_reader_identity() {
         handle,
         role: SessionStreamRole::Input,
     });
-    let reference = StreamRegistrationInvocation::Local(owner.invocation.idempotency_key.clone());
+    let reference = StreamRegistrationInvocation::Local(owner.invocation.idempotency_key);
     live.append_session_record(
         None,
         StreamSessionRecord::Mapping(StreamSessionMappingUpdateRecord {
@@ -1805,6 +1835,7 @@ async fn consumer_reobservation_retains_progress_and_nested_reader_identity() {
     };
     item.observation = StreamConsumerObservation::Guest {
         parent_start_index: None,
+        invocation: None,
     };
     item.recursive_mappings.push(nested.clone());
     live.append_session_record(None, original.clone())
@@ -1818,6 +1849,7 @@ async fn consumer_reobservation_retains_progress_and_nested_reader_identity() {
     item.reobserves = Some(original_index);
     item.observation = StreamConsumerObservation::Guest {
         parent_start_index: Some(OplogIndex::from_u64(42)),
+        invocation: None,
     };
     live.append_session_record(None, replacement.clone())
         .await
@@ -1891,7 +1923,7 @@ async fn consumer_source_unavailable_uses_the_warm_consumer_head_only() {
     let handle = registered_stream(
         OplogIndex::from_u64(5),
         source_identity.environment_id,
-        source_identity.agent_id.clone(),
+        source_identity.agent_id,
         source_identity.fingerprint,
         root_registration(&source_identity),
     )
@@ -1901,7 +1933,7 @@ async fn consumer_source_unavailable_uses_the_warm_consumer_head_only() {
     let consumer = DurableStreamStore::load(
         oplog.clone(),
         key.consumer_environment_id,
-        key.consumer.clone(),
+        key.consumer,
         key.expected_consumer_fingerprint,
         None,
     )
@@ -1913,9 +1945,7 @@ async fn consumer_source_unavailable_uses_the_warm_consumer_head_only() {
             None,
             StreamSessionRecord::Mapping(StreamSessionMappingUpdateRecord {
                 format_version: DURABLE_STREAM_FORMAT_VERSION,
-                session_key: StreamRegistrationInvocation::Local(
-                    key.session_key.idempotency_key.clone(),
-                ),
+                session_key: StreamRegistrationInvocation::Local(key.session_key.idempotency_key),
                 mapping: StreamBindingRecord {
                     transport_stream_id: 0,
                     source: StreamRecordReference::Foreign(handle),
@@ -1970,6 +2000,7 @@ async fn consumer_source_unavailable_uses_the_warm_consumer_head_only() {
 struct FixedConsumerProbe(ConsumerAttachmentStatus);
 
 #[async_trait]
+#[golem_async_trait::region_simple]
 impl StreamAttachmentConsumerProbe for FixedConsumerProbe {
     async fn status(
         &self,
@@ -1993,6 +2024,7 @@ fn cascade_reader_id() -> LocalStreamReaderId {
 }
 
 #[async_trait]
+#[golem_async_trait::region_simple]
 impl StreamAttachmentConsumerProbe for CascadeConsumerProbe {
     async fn status(
         &self,
@@ -2054,6 +2086,7 @@ struct FailingConsumerProbe {
 }
 
 #[async_trait]
+#[golem_async_trait::region_simple]
 impl StreamAttachmentConsumerProbe for FailingConsumerProbe {
     async fn status(
         &self,
@@ -2076,6 +2109,7 @@ struct AdvancingCascadeProbe {
 }
 
 #[async_trait]
+#[golem_async_trait::region_simple]
 impl StreamAttachmentConsumerProbe for AdvancingCascadeProbe {
     async fn status(
         &self,
@@ -2119,6 +2153,7 @@ struct AmbiguousOverlayCommitProbe {
 }
 
 #[async_trait]
+#[golem_async_trait::region_simple]
 impl StreamAttachmentConsumerProbe for AmbiguousOverlayCommitProbe {
     async fn status(
         &self,
@@ -2163,7 +2198,7 @@ async fn producer(
     DurableStreamStore::load(
         oplog,
         identity.environment_id,
-        identity.agent_id.clone(),
+        identity.agent_id,
         identity.fingerprint,
         capacity,
     )
@@ -2210,9 +2245,15 @@ async fn delayed_stream_records_retain_registration_entity_attribution() {
     live.prepare_attachment(attachment_key(&identity, handle.stream_id), 100)
         .await
         .unwrap();
-    live.end(None, handle.stream_id, 1, StreamEndResult::Ok)
-        .await
-        .unwrap();
+    live.end(
+        None,
+        handle.stream_id,
+        1,
+        StreamTerminalAuthor::Guest,
+        StreamTerminal::Finished,
+    )
+    .await
+    .unwrap();
 
     let attributed = oplog
         .entries()
@@ -2222,7 +2263,7 @@ async fn delayed_stream_records_retain_registration_entity_attribution() {
                 entry,
                 OplogEntry::StreamRegistered { .. }
                     | OplogEntry::StreamItems { .. }
-                    | OplogEntry::StreamEnd { .. }
+                    | OplogEntry::StreamTerminal { .. }
                     | OplogEntry::StreamSession { .. }
             )
         })
@@ -2371,6 +2412,7 @@ async fn retention_entry_budget_evicts_batches_instead_of_packed_items() {
             offset: StreamOffset::new(OplogIndex::from_u64(sequence + 1), 0),
             packed_u8_batch_end: None,
             terminal_author: None,
+            terminal_origin: None,
             nested_handles: Vec::new(),
             nested_references: Vec::new(),
             payload: CommittedProducerStreamEventPayload::Value(vec![1]),
@@ -2412,6 +2454,7 @@ async fn retained_segment_returns_prefix_at_encoded_byte_bound() {
             offset: StreamOffset::new(OplogIndex::from_u64(sequence + 1), 0),
             packed_u8_batch_end: None,
             terminal_author: None,
+            terminal_origin: None,
             nested_handles: Vec::new(),
             nested_references: Vec::new(),
             payload: CommittedProducerStreamEventPayload::Value(vec![
@@ -2500,7 +2543,13 @@ async fn cursor_validation_point_reads_without_historical_event_cache() {
             .expect("oplog write");
     }
     producer
-        .end(None, handle.stream_id, 3, StreamEndResult::Ok)
+        .end(
+            None,
+            handle.stream_id,
+            3,
+            StreamTerminalAuthor::Guest,
+            StreamTerminal::Finished,
+        )
         .await
         .unwrap();
     let high_water = producer.input_high_water(handle.stream_id).await.unwrap();
@@ -2709,13 +2758,10 @@ async fn absent_attachment_consumer_finalization_is_a_durable_epoch_tombstone() 
 
     let mut tombstone = sibling.clone();
     tombstone.consumer_environment_id = EnvironmentId(Uuid::from_u128(21));
-    tombstone.consumer = AgentId {
-        component_id: ComponentId(Uuid::from_u128(22)),
-        agent_id: "abandoned-fork-reader".to_string(),
-    };
+    tombstone.consumer = AgentId::from_parts(7, 3);
     tombstone.expected_consumer_fingerprint = AgentFingerprint(Uuid::from_u128(23));
     tombstone.consumer_invocation.callee_environment_id = tombstone.consumer_environment_id;
-    tombstone.consumer_invocation.callee = tombstone.consumer.clone();
+    tombstone.consumer_invocation.callee = tombstone.consumer;
     tombstone.consumer_invocation.callee_fingerprint = tombstone.expected_consumer_fingerprint;
     tombstone.epoch = 5;
 
@@ -2773,8 +2819,8 @@ async fn absent_attachment_consumer_finalization_is_a_durable_epoch_tombstone() 
     );
 
     let mut absent_other_reason = tombstone.clone();
-    absent_other_reason.consumer.agent_id = "other-absent-reader".to_string();
-    absent_other_reason.consumer_invocation.callee = absent_other_reason.consumer.clone();
+    absent_other_reason.consumer = crate::test_agent_id("other-absent-reader");
+    absent_other_reason.consumer_invocation.callee = absent_other_reason.consumer;
     assert_eq!(
         live.finalize_attachment(
             absent_other_reason,
@@ -2946,13 +2992,10 @@ async fn attachment_slots_are_isolated_by_consumer_identity() {
     let first = attachment_key(&identity, handle.stream_id);
     let mut second = first.clone();
     second.consumer_environment_id = EnvironmentId(Uuid::from_u128(21));
-    second.consumer = AgentId {
-        component_id: ComponentId(Uuid::from_u128(22)),
-        agent_id: "second-consumer".to_string(),
-    };
+    second.consumer = AgentId::from_parts(7, 4);
     second.expected_consumer_fingerprint = AgentFingerprint(Uuid::from_u128(23));
     second.consumer_invocation.callee_environment_id = second.consumer_environment_id;
-    second.consumer_invocation.callee = second.consumer.clone();
+    second.consumer_invocation.callee = second.consumer;
     second.consumer_invocation.callee_fingerprint = second.expected_consumer_fingerprint;
 
     for key in [&first, &second] {
@@ -3056,13 +3099,10 @@ async fn active_attachment_count_spans_distinct_consumer_slots() {
     .unwrap();
     let mut second = first.clone();
     second.consumer_environment_id = EnvironmentId(Uuid::from_u128(21));
-    second.consumer = AgentId {
-        component_id: ComponentId(Uuid::from_u128(22)),
-        agent_id: "second-consumer".to_string(),
-    };
+    second.consumer = AgentId::from_parts(7, 4);
     second.expected_consumer_fingerprint = AgentFingerprint(Uuid::from_u128(23));
     second.consumer_invocation.callee_environment_id = second.consumer_environment_id;
-    second.consumer_invocation.callee = second.consumer.clone();
+    second.consumer_invocation.callee = second.consumer;
     second.consumer_invocation.callee_fingerprint = second.expected_consumer_fingerprint;
 
     assert!(!live.has_reconcilable_attachments().await);
@@ -3144,9 +3184,8 @@ async fn replacing_a_source_cancellation_fences_the_old_drain_without_losing_the
         .cancel_open(
             None,
             handle.stream_id,
-            StreamCancelRole::OutputConsumer,
-            StreamCancelReason::GuestDrop,
-            None,
+            StreamTerminalAuthor::Host,
+            StreamTerminal::ConsumerCancelled { details: None },
         )
         .await
         .unwrap();
@@ -3167,8 +3206,7 @@ async fn producer_rejects_handles_with_altered_non_identity_metadata_before_atta
     let registration_length = oplog.current_oplog_index().await;
 
     let mut altered_source = handle.clone();
-    altered_source.source_invocation.idempotency_key =
-        IdempotencyKey::new("altered-source".to_string());
+    altered_source.source_invocation.idempotency_key = uuid::Uuid::from_u128(104).into();
     let mut altered_revision = handle.clone();
     altered_revision.component_revision = ComponentRevision::new(2).unwrap();
     let mut altered_schema = handle;
@@ -3223,7 +3261,7 @@ async fn deletion_is_fail_closed_for_prepared_and_quiet_active_references() {
     live.commit_deletion_barrier(1_000, true).await.unwrap();
 
     let second_session = StreamInvocationId {
-        idempotency_key: IdempotencyKey::new("second".to_string()),
+        idempotency_key: uuid::Uuid::from_u128(105).into(),
         ..identity.invocation.clone()
     };
     assert_eq!(
@@ -3617,6 +3655,11 @@ async fn cascade_retries_after_overlay_commit_before_outbox_commit() {
 #[test]
 #[test_r::timeout("30s")]
 async fn reobserved_input_allows_source_loss_overlay() {
+    use golem_common::model::durable_stream::{
+        STREAM_CONSUMER_RECORD_FORMAT_VERSION, StreamConsumerObservation,
+        StreamConsumerTerminalRecord,
+    };
+
     let source_identity = identity();
     let source = producer(Arc::new(TestOplog::default()), &source_identity, None).await;
     let handle = source
@@ -3637,12 +3680,13 @@ async fn reobserved_input_allows_source_loss_overlay() {
     let key = attachment_key(&source_identity, handle.stream_id);
     let consumer_identity = TestIdentity {
         environment_id: key.consumer_environment_id,
-        agent_id: key.consumer.clone(),
+        agent_id: key.consumer,
         fingerprint: key.expected_consumer_fingerprint,
         invocation: key.consumer_invocation.clone(),
     };
-    let consumer = producer(Arc::new(TestOplog::default()), &consumer_identity, None).await;
-    let reference = StreamRegistrationInvocation::Local(key.session_key.idempotency_key.clone());
+    let consumer_oplog = Arc::new(TestOplog::default());
+    let consumer = producer(consumer_oplog.clone(), &consumer_identity, None).await;
+    let reference = StreamRegistrationInvocation::Local(key.session_key.idempotency_key);
     consumer
         .append_session_record(
             None,
@@ -3668,28 +3712,29 @@ async fn reobserved_input_allows_source_loss_overlay() {
     };
     item.observation = golem_common::model::durable_stream::StreamConsumerObservation::Guest {
         parent_start_index: None,
+        invocation: None,
     };
     consumer
-        .append_session_record(None, record.clone())
+        .prepare_consumer_observation(None, record.clone())
+        .await
+        .unwrap()
+        .enqueue(None)
+        .unwrap()
         .await
         .unwrap();
     let original_index = consumer.oplog.current_oplog_index().await;
-    consumer
-        .oplog
-        .add(OplogEntry::Jump {
-            timestamp: golem_common::model::Timestamp::now_utc(),
-            entity_parent_start_index: None,
-            jump: golem_common::model::regions::OplogRegion::from_range(
-                original_index.as_u64()..=original_index.as_u64(),
-            ),
-        })
-        .await
-        .unwrap();
     let StreamSessionRecord::ConsumerItemValue(item) = &mut record else {
         unreachable!()
     };
     item.reobserves = Some(original_index);
-    consumer.append_session_record(None, record).await.unwrap();
+    consumer
+        .prepare_consumer_observation(None, record)
+        .await
+        .unwrap()
+        .enqueue(None)
+        .unwrap()
+        .await
+        .unwrap();
     let result = consumer
         .commit_source_unavailable_overlay(None, key.clone(), reader_id, offsets[1], 1)
         .await;
@@ -3705,6 +3750,40 @@ async fn reobserved_input_allows_source_loss_overlay() {
             .unwrap(),
         Some(offsets[1])
     );
+    consumer
+        .append_session_record(
+            None,
+            StreamSessionRecord::ConsumerTerminal(StreamConsumerTerminalRecord {
+                format_version: STREAM_CONSUMER_RECORD_FORMAT_VERSION,
+                observation: StreamConsumerObservation::Guest {
+                    parent_start_index: None,
+                    invocation: None,
+                },
+                reobserves: None,
+                session_key: StreamRegistrationInvocation::Local(key.session_key.idempotency_key),
+                reader_id,
+                source_offset: offsets[1],
+                consumer_read_ordinal: 1,
+                authored_by: StreamTerminalAuthor::Protocol,
+                terminal: StreamTerminal::Failed(StreamError::Interrupted(
+                    "durable stream source unavailable".into(),
+                )),
+            }),
+        )
+        .await
+        .unwrap();
+    for consumer in [
+        consumer.clone(),
+        producer(consumer_oplog, &consumer_identity, None).await,
+    ] {
+        assert_eq!(
+            consumer
+                .commit_source_unavailable_overlay(None, key.clone(), reader_id, offsets[1], 1)
+                .await,
+            Ok(true),
+            "retry after guest EOF must retain the original missing position"
+        );
+    }
 }
 
 #[test]
@@ -3729,7 +3808,7 @@ async fn source_unavailable_and_consumer_journal_append_are_serialized() {
     let key = attachment_key(&source_identity, handle.stream_id);
     let consumer_identity = TestIdentity {
         environment_id: key.consumer_environment_id,
-        agent_id: key.consumer.clone(),
+        agent_id: key.consumer,
         fingerprint: key.expected_consumer_fingerprint,
         invocation: key.consumer_invocation.clone(),
     };
@@ -3739,9 +3818,7 @@ async fn source_unavailable_and_consumer_journal_append_are_serialized() {
             None,
             StreamSessionRecord::Mapping(StreamSessionMappingUpdateRecord {
                 format_version: DURABLE_STREAM_FORMAT_VERSION,
-                session_key: StreamRegistrationInvocation::Local(
-                    key.session_key.idempotency_key.clone(),
-                ),
+                session_key: StreamRegistrationInvocation::Local(key.session_key.idempotency_key),
                 mapping: StreamBindingRecord {
                     transport_stream_id: 0,
                     source: StreamRecordReference::Foreign(handle),
@@ -3760,7 +3837,7 @@ async fn source_unavailable_and_consumer_journal_append_are_serialized() {
         format_version:
             golem_common::base_model::durable_stream::STREAM_CONSUMER_RECORD_FORMAT_VERSION,
         observation: golem_common::base_model::durable_stream::StreamConsumerObservation::Host,
-        session_key: StreamRegistrationInvocation::Local(key.session_key.idempotency_key.clone()),
+        session_key: StreamRegistrationInvocation::Local(key.session_key.idempotency_key),
         reader_id,
         source_offset: offsets[0],
         consumer_read_ordinal: 0,
@@ -3849,7 +3926,7 @@ async fn consumer_deleting_intent_fences_prepared_and_activated_topology() {
     let key = attachment_key(&source_identity, handle.stream_id);
     let consumer_identity = TestIdentity {
         environment_id: key.consumer_environment_id,
-        agent_id: key.consumer.clone(),
+        agent_id: key.consumer,
         fingerprint: key.expected_consumer_fingerprint,
         invocation: key.consumer_invocation.clone(),
     };
@@ -3924,7 +4001,13 @@ async fn complete_value_journal_releases_dependency_only_after_the_source_termin
         .unwrap()
         .value[0];
     let terminal_offset = live
-        .end(None, handle.stream_id, 1, StreamEndResult::Ok)
+        .end(
+            None,
+            handle.stream_id,
+            1,
+            StreamTerminalAuthor::Guest,
+            StreamTerminal::Finished,
+        )
         .await
         .unwrap()
         .value;
@@ -4008,7 +4091,7 @@ async fn reconciliation_adopts_rolls_back_and_fences_recreated_consumers() {
     );
 
     let second_session = StreamInvocationId {
-        idempotency_key: IdempotencyKey::new("abandoned".to_string()),
+        idempotency_key: uuid::Uuid::from_u128(106).into(),
         ..identity.invocation.clone()
     };
     let second = live
@@ -4175,7 +4258,7 @@ async fn session_record_commit_folds_a_pending_invocation_added_immediately_befo
     let producer = DurableStreamStore::load_with_commit(
         oplog.clone(),
         identity.environment_id,
-        identity.agent_id.clone(),
+        identity.agent_id,
         identity.fingerprint,
         None,
         commit,
@@ -4193,7 +4276,7 @@ async fn session_record_commit_folds_a_pending_invocation_added_immediately_befo
             StreamSessionRecord::Mapping(StreamSessionMappingUpdateRecord {
                 format_version: DURABLE_STREAM_FORMAT_VERSION,
                 session_key: StreamRegistrationInvocation::Local(
-                    identity.invocation.idempotency_key.clone(),
+                    identity.invocation.idempotency_key,
                 ),
                 mapping: StreamBindingRecord {
                     transport_stream_id: 0,
@@ -4213,8 +4296,11 @@ async fn session_record_commit_folds_a_pending_invocation_added_immediately_befo
     oplog
         .add(OplogEntry::pending_agent_invocation(
             None,
-            IdempotencyKey::new("pending-before-consumer-journal".to_string()),
-            OplogPayload::Inline(Box::new(AgentInvocationPayload::SaveSnapshot)),
+            uuid::Uuid::from_u128(107).into(),
+            Box::new(InvocationRequestOperation::SaveSnapshot),
+            OplogPayload::Inline(Box::new(StoredAgentInvocationPayload::SaveSnapshot {
+                caller: golem_common::model::caller::Caller::anonymous(),
+            })),
             TraceId::generate(),
             Vec::new(),
             Vec::new(),
@@ -4235,9 +4321,8 @@ async fn session_record_commit_folds_a_pending_invocation_added_immediately_befo
                     reader_id,
                     source_offset: StreamOffset::new(OplogIndex::INITIAL, 0),
                     consumer_read_ordinal: 0,
-                    terminal: golem_common::model::durable_stream::StreamConsumerTerminal::End(
-                        StreamEndResult::Ok,
-                    ),
+                    authored_by: StreamTerminalAuthor::Guest,
+                    terminal: StreamTerminal::Finished,
                 },
             ),
         )
@@ -4295,7 +4380,13 @@ async fn producer_journal_restarts_and_replays_without_appending() {
         })
     );
     let terminal = live_producer
-        .end(None, stream_id, 2, StreamEndResult::Ok)
+        .end(
+            None,
+            stream_id,
+            2,
+            StreamTerminalAuthor::Guest,
+            StreamTerminal::Finished,
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -4334,7 +4425,13 @@ async fn producer_journal_restarts_and_replays_without_appending() {
     );
     assert!(
         restarted
-            .end(None, stream_id, 2, StreamEndResult::Ok)
+            .end(
+                None,
+                stream_id,
+                2,
+                StreamTerminalAuthor::Guest,
+                StreamTerminal::Finished
+            )
             .await
             .unwrap()
             .replayed
@@ -4359,7 +4456,7 @@ async fn producer_journal_restarts_and_replays_without_appending() {
     );
     assert_eq!(
         reader.next().await.unwrap().unwrap().payload,
-        CommittedProducerStreamEventPayload::End(StreamEndResult::Ok)
+        CommittedProducerStreamEventPayload::Terminal(StreamTerminal::Finished)
     );
     assert!(reader.next().await.unwrap().is_none());
 }
@@ -4385,9 +4482,15 @@ async fn closed_export_reports_terminal_state_before_final_page() {
         .await
         .unwrap()
         .value;
-    live.end(None, handle.stream_id, 4, StreamEndResult::Ok)
-        .await
-        .unwrap();
+    live.end(
+        None,
+        handle.stream_id,
+        4,
+        StreamTerminalAuthor::Guest,
+        StreamTerminal::Finished,
+    )
+    .await
+    .unwrap();
     let read = live
         .read_by_handle(StreamHandleReadRequest {
             handle,
@@ -4403,6 +4506,91 @@ async fn closed_export_reports_terminal_state_before_final_page() {
     assert_eq!(read.events.len(), 2);
     assert_eq!(read.next_offset, Some(offsets[1]));
     assert!(read.next_offset < read.head_offset);
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn export_cancelled_flag_distinguishes_interim_terminal_outcomes_after_recovery() {
+    use golem_common::model::durable_stream::StreamHandleReadRequest;
+    use golem_schema::schema::{SchemaGraph, SchemaType, SchemaValue, TypedSchemaValue};
+
+    for (terminal, cancelled) in [
+        (StreamTerminal::Finished, false),
+        (StreamTerminal::ConsumerCancelled { details: None }, true),
+        (StreamTerminal::Failed(StreamError::Cancelled), true),
+        (
+            StreamTerminal::Failed(StreamError::Interrupted("deleted slot".into())),
+            true,
+        ),
+        (
+            StreamTerminal::Failed(StreamError::Trapped("producer trap".into())),
+            false,
+        ),
+        (StreamTerminal::Failed(StreamError::Abandoned), false),
+        (
+            StreamTerminal::Failed(StreamError::ResourceExhausted("quota".into())),
+            false,
+        ),
+        (
+            StreamTerminal::Failed(StreamError::Failed(Box::new(TypedSchemaValue::new(
+                SchemaGraph::anonymous(SchemaType::u64()),
+                SchemaValue::U64(917),
+            )))),
+            false,
+        ),
+    ] {
+        let identity = identity();
+        let oplog = Arc::new(TestOplog::default());
+        let live = producer(oplog.clone(), &identity, None).await;
+        let registration = root_registration(&identity);
+        let handle = live
+            .register(None, registration.clone())
+            .await
+            .unwrap()
+            .value;
+        live.write_items(
+            None,
+            handle.stream_id,
+            0,
+            StreamItemsPayload::PackedU8(vec![3, 19]),
+        )
+        .await
+        .unwrap();
+        live.end(
+            None,
+            handle.stream_id,
+            2,
+            StreamTerminalAuthor::Host,
+            terminal.clone(),
+        )
+        .await
+        .unwrap();
+        let recovered = producer(oplog.clone(), &identity, None).await;
+        let recovered_handle = recovered
+            .handle_for_coordinate(&registration.coordinate)
+            .await
+            .unwrap()
+            .unwrap();
+        let count = oplog.length().await;
+        for (store, handle) in [(live, handle), (recovered, recovered_handle)] {
+            let head = store.stream_head(&handle).await.unwrap();
+            assert!(head.closed);
+            assert_eq!(head.cancelled, cancelled, "{terminal:?}");
+            let read = store
+                .read_by_handle(StreamHandleReadRequest {
+                    handle,
+                    after: None,
+                    max_items: 1,
+                    max_bytes: 10,
+                    wait_millis: 0,
+                })
+                .await
+                .unwrap();
+            assert!(read.closed && read.next_offset < read.head_offset);
+            assert_eq!(read.cancelled, cancelled, "{terminal:?}");
+        }
+        assert_eq!(oplog.length().await, count);
+    }
 }
 
 #[test]
@@ -4442,8 +4630,14 @@ async fn blocked_terminal_publication_wakes_export_reader_after_durable_commit()
     let terminal = tokio::spawn({
         let live = live.clone();
         async move {
-            live.end(None, handle.stream_id, 1, StreamEndResult::Ok)
-                .await
+            live.end(
+                None,
+                handle.stream_id,
+                1,
+                StreamTerminalAuthor::Guest,
+                StreamTerminal::Finished,
+            )
+            .await
         }
     });
     tokio::time::timeout(std::time::Duration::from_secs(1), async {
@@ -4655,9 +4849,15 @@ async fn future_cursor_live_reads_wait_for_deadline_or_closure() {
     .await
     .unwrap();
     assert!(futures::poll!(waiting.as_mut()).is_pending());
-    live.end(None, handle.stream_id, 1, StreamEndResult::Ok)
-        .await
-        .unwrap();
+    live.end(
+        None,
+        handle.stream_id,
+        1,
+        StreamTerminalAuthor::Guest,
+        StreamTerminal::Finished,
+    )
+    .await
+    .unwrap();
     let closed = waiting.await.unwrap();
     assert!(closed.closed);
     assert!(closed.events.is_empty());
@@ -4706,7 +4906,7 @@ async fn normal_and_external_batches_publish_in_commit_order_after_caller_abort(
         &identity.invocation,
         handle.stream_id,
         Some(StreamItemsPayload::PackedU8(vec![31, 44])),
-        true,
+        Some((StreamTerminalAuthor::Protocol, StreamTerminal::Finished)),
         None,
     );
     let read = async {
@@ -4728,7 +4928,7 @@ async fn normal_and_external_batches_publish_in_commit_order_after_caller_abort(
             CommittedProducerStreamEventPayload::PackedU8(19),
             CommittedProducerStreamEventPayload::PackedU8(31),
             CommittedProducerStreamEventPayload::PackedU8(44),
-            CommittedProducerStreamEventPayload::End(StreamEndResult::Ok),
+            CommittedProducerStreamEventPayload::Terminal(StreamTerminal::Finished),
         ]
     );
     assert!(
@@ -4776,7 +4976,7 @@ async fn failed_commit_callbacks_fence_cached_reads_and_recover_committed_items(
         let live = DurableStreamStore::load_with_commit(
             oplog.clone(),
             identity.environment_id,
-            identity.agent_id.clone(),
+            identity.agent_id,
             identity.fingerprint,
             None,
             commit,
@@ -4925,7 +5125,7 @@ async fn handle_read_hydrates_cancellation_committed_before_request_abort() {
     let live = DurableStreamStore::load_with_commit(
         oplog,
         identity.environment_id,
-        identity.agent_id.clone(),
+        identity.agent_id,
         identity.fingerprint,
         None,
         commit,
@@ -4946,9 +5146,8 @@ async fn handle_read_hydrates_cancellation_committed_before_request_abort() {
             live.cancel_open(
                 None,
                 handle.stream_id,
-                StreamCancelRole::OutputConsumer,
-                StreamCancelReason::Cancelled,
-                None,
+                StreamTerminalAuthor::Host,
+                StreamTerminal::ConsumerCancelled { details: None },
             )
             .await
         }
@@ -5007,7 +5206,7 @@ async fn external_append_retry_after_commit_cancellation_is_duplicate() {
     let live = DurableStreamStore::load_with_commit(
         oplog,
         identity.environment_id,
-        identity.agent_id.clone(),
+        identity.agent_id,
         identity.fingerprint,
         None,
         commit,
@@ -5048,7 +5247,7 @@ async fn external_append_retry_after_commit_cancellation_is_duplicate() {
                 &session,
                 handle.stream_id,
                 Some(StreamItemsPayload::PackedU8(vec![7])),
-                false,
+                None,
                 Some(external),
             )
             .await
@@ -5065,7 +5264,7 @@ async fn external_append_retry_after_commit_cancellation_is_duplicate() {
             &identity.invocation,
             handle.stream_id,
             Some(StreamItemsPayload::PackedU8(vec![7])),
-            false,
+            None,
             Some(external),
         )
         .await
@@ -5109,7 +5308,7 @@ async fn external_append_survives_caller_abort_before_commit_receipt() {
     let live = DurableStreamStore::load_with_commit(
         oplog,
         identity.environment_id,
-        identity.agent_id.clone(),
+        identity.agent_id,
         identity.fingerprint,
         None,
         commit,
@@ -5148,7 +5347,7 @@ async fn external_append_survives_caller_abort_before_commit_receipt() {
                 &session,
                 handle.stream_id,
                 Some(StreamItemsPayload::PackedU8(vec![7])),
-                false,
+                None,
                 Some(external),
             )
             .await
@@ -5164,7 +5363,7 @@ async fn external_append_survives_caller_abort_before_commit_receipt() {
             &identity.invocation,
             handle.stream_id,
             Some(StreamItemsPayload::PackedU8(vec![7])),
-            false,
+            None,
             Some(external),
         )
         .await
@@ -5198,7 +5397,7 @@ async fn provisional_external_append_retains_entity_attribution() {
         &identity.invocation,
         handle.stream_id,
         Some(StreamItemsPayload::PackedU8(vec![7])),
-        true,
+        Some((StreamTerminalAuthor::Protocol, StreamTerminal::Finished)),
         Some(ExternalProducer {
             id: ExternalProducerId::Client("attributed-producer".into()),
             epoch: 1,
@@ -5263,7 +5462,7 @@ async fn attached_input_distinguishes_foreign_close_from_its_own_end_after_reloa
                 &identity.invocation,
                 handle.stream_id,
                 None,
-                true,
+                Some((StreamTerminalAuthor::Protocol, StreamTerminal::Finished)),
                 own_end.then_some(ExternalProducer {
                     id: ExternalProducerId::Attached,
                     epoch: 0,
@@ -5290,8 +5489,8 @@ async fn attached_input_distinguishes_foreign_close_from_its_own_end_after_reloa
             assert_eq!(
                 error,
                 if own_end {
-                    StreamStoreError::FencedByTerminal(CommittedProducerStreamEventPayload::End(
-                        StreamEndResult::Ok,
+                    StreamStoreError::FencedByTerminal(Box::new(
+                        recovered.terminal_event(&handle).await.unwrap().unwrap(),
                     ))
                 } else {
                     StreamStoreError::ClosedByOtherProducer
@@ -5379,7 +5578,7 @@ async fn attached_and_client_appends_interleave_and_reconstruct_multi_value_retr
             &identity.invocation,
             handle.stream_id,
             Some(StreamItemsPayload::Values(vec![vec![20], vec![30]])),
-            false,
+            None,
             Some(client.clone()),
         )
         .await
@@ -5407,7 +5606,7 @@ async fn attached_and_client_appends_interleave_and_reconstruct_multi_value_retr
                 &identity.invocation,
                 handle.stream_id,
                 Some(StreamItemsPayload::Values(vec![vec![20], vec![30]])),
-                false,
+                None,
                 Some(client),
             )
             .await
@@ -5457,7 +5656,7 @@ async fn attached_and_client_appends_interleave_and_reconstruct_multi_value_retr
             &identity.invocation,
             handle.stream_id,
             None,
-            true,
+            Some((StreamTerminalAuthor::Protocol, StreamTerminal::Finished)),
             Some(ExternalProducer {
                 id: ExternalProducerId::Attached,
                 epoch: 0,
@@ -5548,7 +5747,7 @@ async fn attached_packed_and_nested_inputs_keep_transport_sequences_during_http_
                 vec![30],
                 vec![31]
             ])),
-            false,
+            None,
             None,
         ),
     );
@@ -5593,7 +5792,7 @@ async fn attached_packed_and_nested_inputs_keep_transport_sequences_during_http_
         &identity.invocation,
         child.stream_id,
         None,
-        true,
+        Some((StreamTerminalAuthor::Protocol, StreamTerminal::Finished)),
         Some(ExternalProducer {
             id: ExternalProducerId::Attached,
             epoch: 0,
@@ -5635,7 +5834,7 @@ async fn attached_packed_and_nested_inputs_keep_transport_sequences_during_http_
                 &identity.invocation,
                 handle.stream_id,
                 None,
-                true,
+                Some((StreamTerminalAuthor::Protocol, StreamTerminal::Finished)),
                 Some(ExternalProducer {
                     id: ExternalProducerId::Attached,
                     epoch: 0,
@@ -5651,7 +5850,7 @@ async fn attached_packed_and_nested_inputs_keep_transport_sequences_during_http_
             &identity.invocation,
             handle.stream_id,
             None,
-            true,
+            Some((StreamTerminalAuthor::Protocol, StreamTerminal::Finished)),
             None,
         )
         .await
@@ -5710,7 +5909,7 @@ async fn external_append_producer_retries_epochs_close_and_recovery() {
             &identity.invocation,
             handle.stream_id,
             Some(StreamItemsPayload::PackedU8(vec![1, 2])),
-            false,
+            None,
             Some(p0.clone()),
         )
         .await
@@ -5724,7 +5923,7 @@ async fn external_append_producer_retries_epochs_close_and_recovery() {
             &identity.invocation,
             handle.stream_id,
             Some(StreamItemsPayload::PackedU8(vec![1, 2])),
-            false,
+            None,
             Some(p0.clone())
         ),
         live.append_external_input(
@@ -5732,7 +5931,7 @@ async fn external_append_producer_retries_epochs_close_and_recovery() {
             &identity.invocation,
             handle.stream_id,
             Some(StreamItemsPayload::PackedU8(vec![1, 2])),
-            false,
+            None,
             Some(p0)
         ),
     );
@@ -5748,7 +5947,7 @@ async fn external_append_producer_retries_epochs_close_and_recovery() {
             &identity.invocation,
             handle.stream_id,
             Some(StreamItemsPayload::PackedU8(vec![3])),
-            false,
+            None,
             Some(ExternalProducer {
                 id: ExternalProducerId::Client("p1".into()),
                 epoch: 1,
@@ -5764,7 +5963,7 @@ async fn external_append_producer_retries_epochs_close_and_recovery() {
             &identity.invocation,
             handle.stream_id,
             Some(StreamItemsPayload::PackedU8(vec![1, 2])),
-            false,
+            None,
             Some(ExternalProducer {
                 id: ExternalProducerId::Client("p1".into()),
                 epoch: 1,
@@ -5784,7 +5983,7 @@ async fn external_append_producer_retries_epochs_close_and_recovery() {
             &identity.invocation,
             handle.stream_id,
             Some(StreamItemsPayload::PackedU8(vec![3])),
-            false,
+            None,
             Some(ExternalProducer {
                 id: ExternalProducerId::Client("p1".into()),
                 epoch: 1,
@@ -5804,7 +6003,7 @@ async fn external_append_producer_retries_epochs_close_and_recovery() {
             &identity.invocation,
             handle.stream_id,
             Some(StreamItemsPayload::PackedU8(vec![3])),
-            false,
+            None,
             Some(ExternalProducer {
                 id: ExternalProducerId::Client("p1".into()),
                 epoch: 2,
@@ -5821,7 +6020,7 @@ async fn external_append_producer_retries_epochs_close_and_recovery() {
             &identity.invocation,
             handle.stream_id,
             Some(StreamItemsPayload::PackedU8(vec![4])),
-            false,
+            None,
             Some(ExternalProducer {
                 id: ExternalProducerId::Client("p1".into()),
                 epoch: 1,
@@ -5848,7 +6047,7 @@ async fn external_append_producer_retries_epochs_close_and_recovery() {
             &identity.invocation,
             handle.stream_id,
             Some(StreamItemsPayload::PackedU8(vec![4])),
-            true,
+            Some((StreamTerminalAuthor::Protocol, StreamTerminal::Finished)),
             Some(ExternalProducer {
                 id: ExternalProducerId::Client("p2".into()),
                 epoch: 0,
@@ -5867,7 +6066,7 @@ async fn external_append_producer_retries_epochs_close_and_recovery() {
             &identity.invocation,
             handle.stream_id,
             None,
-            true,
+            Some((StreamTerminalAuthor::Protocol, StreamTerminal::Finished)),
             None
         )
         .await
@@ -5886,7 +6085,7 @@ async fn external_append_producer_retries_epochs_close_and_recovery() {
                 &identity.invocation,
                 handle.stream_id,
                 Some(StreamItemsPayload::PackedU8(vec![9])),
-                false,
+                None,
                 None
             )
             .await
@@ -5926,7 +6125,7 @@ async fn close_from_a_different_producer_is_not_reported_as_duplicate() {
         &identity.invocation,
         handle.stream_id,
         Some(StreamItemsPayload::PackedU8(vec![1])),
-        false,
+        None,
         Some(producer_tuple("first", 0)),
     )
     .await
@@ -5937,7 +6136,7 @@ async fn close_from_a_different_producer_is_not_reported_as_duplicate() {
             &identity.invocation,
             handle.stream_id,
             None,
-            true,
+            Some((StreamTerminalAuthor::Protocol, StreamTerminal::Finished)),
             Some(producer_tuple("first", 1)),
         )
         .await
@@ -5956,7 +6155,7 @@ async fn close_from_a_different_producer_is_not_reported_as_duplicate() {
                     &identity.invocation,
                     handle.stream_id,
                     None,
-                    true,
+                    Some((StreamTerminalAuthor::Protocol, StreamTerminal::Finished)),
                     Some(producer_tuple("first", 1)),
                 )
                 .await
@@ -5981,7 +6180,7 @@ async fn close_from_a_different_producer_is_not_reported_as_duplicate() {
                         &identity.invocation,
                         handle.stream_id,
                         None,
-                        true,
+                        Some((StreamTerminalAuthor::Protocol, StreamTerminal::Finished)),
                         Some(request),
                     )
                     .await
@@ -5996,7 +6195,7 @@ async fn close_from_a_different_producer_is_not_reported_as_duplicate() {
                     &identity.invocation,
                     handle.stream_id,
                     Some(StreamItemsPayload::PackedU8(vec![1])),
-                    false,
+                    None,
                     Some(producer_tuple("first", 0)),
                 )
                 .await
@@ -6041,15 +6240,15 @@ async fn producer_frames_after_earlier_input_consumer_cancel_are_fenced() {
         .cancel_open(
             None,
             handle.stream_id,
-            StreamCancelRole::InputConsumer,
-            StreamCancelReason::GuestDrop,
-            None,
+            StreamTerminalAuthor::Host,
+            StreamTerminal::ConsumerCancelled { details: None },
         )
         .await
         .unwrap();
     let oplog_length = oplog.committed_length();
+    let selected = producer.terminal_event(&handle).await.unwrap().unwrap();
 
-    assert!(matches!(
+    assert_eq!(
         producer
             .write_items(
                 None,
@@ -6058,28 +6257,24 @@ async fn producer_frames_after_earlier_input_consumer_cancel_are_fenced() {
                 StreamItemsPayload::Values(vec![vec![2]]),
             )
             .await,
-        Err(StreamStoreError::FencedByTerminal(
-            CommittedProducerStreamEventPayload::Cancel {
-                role: StreamCancelRole::InputConsumer,
-                reason: StreamCancelReason::GuestDrop,
-                details: None,
-            }
-        ))
-    ));
+        Err(StreamStoreError::FencedByTerminal(Box::new(
+            selected.clone()
+        )))
+    );
     assert_eq!(oplog.committed_length(), oplog_length);
 
-    assert!(matches!(
+    assert_eq!(
         producer
-            .end(None, handle.stream_id, 64, StreamEndResult::Ok)
+            .end(
+                None,
+                handle.stream_id,
+                64,
+                StreamTerminalAuthor::Guest,
+                StreamTerminal::Finished
+            )
             .await,
-        Err(StreamStoreError::FencedByTerminal(
-            CommittedProducerStreamEventPayload::Cancel {
-                role: StreamCancelRole::InputConsumer,
-                reason: StreamCancelReason::GuestDrop,
-                details: None,
-            }
-        ))
-    ));
+        Err(StreamStoreError::FencedByTerminal(Box::new(selected)))
+    );
     assert_eq!(oplog.committed_length(), oplog_length);
 }
 
@@ -6107,7 +6302,7 @@ async fn prepared_input_registration_batch_recovers_without_duplicate_registrati
     let live_producer = DurableStreamStore::load_with_commit(
         oplog.clone(),
         identity.environment_id,
-        identity.agent_id.clone(),
+        identity.agent_id,
         identity.fingerprint,
         None,
         commit,
@@ -6140,8 +6335,11 @@ async fn prepared_input_registration_batch_recovers_without_duplicate_registrati
     });
     let pending = OplogEntry::pending_agent_invocation(
         None,
-        IdempotencyKey::new("durable-session".to_string()),
-        OplogPayload::Inline(Box::new(AgentInvocationPayload::SaveSnapshot)),
+        uuid::Uuid::from_u128(108).into(),
+        Box::new(InvocationRequestOperation::SaveSnapshot),
+        OplogPayload::Inline(Box::new(StoredAgentInvocationPayload::SaveSnapshot {
+            caller: golem_common::model::caller::Caller::anonymous(),
+        })),
         TraceId::generate(),
         Vec::new(),
         Vec::new(),
@@ -6160,8 +6358,9 @@ async fn prepared_input_registration_batch_recovers_without_duplicate_registrati
                     committed,
                     move |bindings| StreamSessionPreparedRecord {
                         format_version: DURABLE_STREAM_FORMAT_VERSION,
-                        public_session_id: session_key.idempotency_key.value.clone(),
-                        session_key: session_key.idempotency_key.clone(),
+                        public_session_id: session_key.idempotency_key.to_string(),
+                        route_scope: None,
+                        session_key: session_key.idempotency_key,
                         expiry_policy: StreamSessionExpiryPolicy::None,
                         expiry_deadline_millis: None,
                         attempt: StartAttemptDescriptor {
@@ -6252,9 +6451,9 @@ async fn prepared_foreign_inputs_recover_the_winning_invocation_and_topology() {
 
     let mut source_identity = identity();
     let identity = identity();
-    source_identity.agent_id.agent_id = "input-source".to_string();
+    source_identity.agent_id = crate::test_agent_id("input-source");
     source_identity.fingerprint = AgentFingerprint(Uuid::new_v4());
-    source_identity.invocation.callee = source_identity.agent_id.clone();
+    source_identity.invocation.callee = source_identity.agent_id;
     source_identity.invocation.callee_fingerprint = source_identity.fingerprint;
     let source = producer(Arc::new(TestOplog::default()), &source_identity, None).await;
     let handle = source
@@ -6281,7 +6480,7 @@ async fn prepared_foreign_inputs_recover_the_winning_invocation_and_topology() {
     let live = DurableStreamStore::load_with_commit(
         oplog.clone(),
         identity.environment_id,
-        identity.agent_id.clone(),
+        identity.agent_id,
         identity.fingerprint,
         None,
         commit,
@@ -6291,7 +6490,7 @@ async fn prepared_foreign_inputs_recover_the_winning_invocation_and_topology() {
     let streams = StreamSession::new(
         live.clone(),
         oplog.clone(),
-        StreamRegistrationInvocation::Local(identity.invocation.idempotency_key.clone()),
+        StreamRegistrationInvocation::Local(identity.invocation.idempotency_key),
         std::iter::empty(),
     );
     let attachment = streams.attachment_key(&handle, 1).unwrap();
@@ -6308,8 +6507,9 @@ async fn prepared_foreign_inputs_recover_the_winning_invocation_and_topology() {
     };
     let prepared = StreamSessionPreparedRecord {
         format_version: DURABLE_STREAM_FORMAT_VERSION,
-        public_session_id: identity.invocation.idempotency_key.value.clone(),
-        session_key: identity.invocation.idempotency_key.clone(),
+        public_session_id: identity.invocation.idempotency_key.to_string(),
+        route_scope: None,
+        session_key: identity.invocation.idempotency_key,
         expiry_policy: StreamSessionExpiryPolicy::None,
         expiry_deadline_millis: None,
         attempt: StartAttemptDescriptor {
@@ -6337,8 +6537,11 @@ async fn prepared_foreign_inputs_recover_the_winning_invocation_and_topology() {
     };
     let pending = OplogEntry::pending_agent_invocation(
         None,
-        identity.invocation.idempotency_key.clone(),
-        OplogPayload::Inline(Box::new(AgentInvocationPayload::SaveSnapshot)),
+        identity.invocation.idempotency_key,
+        Box::new(InvocationRequestOperation::SaveSnapshot),
+        OplogPayload::Inline(Box::new(StoredAgentInvocationPayload::SaveSnapshot {
+            caller: golem_common::model::caller::Caller::anonymous(),
+        })),
         TraceId::generate(),
         vec!["winner-trace".into()],
         Vec::new(),
@@ -6401,7 +6604,7 @@ async fn prepared_foreign_inputs_recover_the_winning_invocation_and_topology() {
     let recovered = StreamSession::new(
         restarted.clone(),
         oplog.clone(),
-        StreamRegistrationInvocation::Local(identity.invocation.idempotency_key.clone()),
+        StreamRegistrationInvocation::Local(identity.invocation.idempotency_key),
         std::iter::empty(),
     );
     recovered
@@ -6454,7 +6657,9 @@ async fn protocol_terminalization_closes_an_open_stream_once() {
         .end_open(
             None,
             handle.stream_id,
-            StreamEndResult::ErrorContext(b"invocation failed".to_vec()),
+            StreamTerminalAuthor::Host,
+            StreamTerminalOrigin::Control,
+            StreamTerminal::Failed(StreamError::Trapped("invocation failed".into())),
         )
         .await
         .unwrap();
@@ -6463,7 +6668,9 @@ async fn protocol_terminalization_closes_an_open_stream_once() {
         .end_open(
             None,
             handle.stream_id,
-            StreamEndResult::ErrorContext(b"ignored duplicate".to_vec()),
+            StreamTerminalAuthor::Host,
+            StreamTerminalOrigin::Control,
+            StreamTerminal::Failed(StreamError::Trapped("ignored duplicate".into())),
         )
         .await
         .unwrap();
@@ -6476,38 +6683,109 @@ async fn protocol_terminalization_closes_an_open_stream_once() {
     ));
     assert!(matches!(
         reader.next().await.unwrap().unwrap().payload,
-        CommittedProducerStreamEventPayload::End(StreamEndResult::ErrorContext(details))
-            if details == b"invocation failed"
+        CommittedProducerStreamEventPayload::Terminal(StreamTerminal::Failed(StreamError::Trapped(details)))
+            if details == "invocation failed"
     ));
     assert!(reader.next().await.unwrap().is_none());
 }
 
 #[test]
 async fn empty_invocation_result_replays_exactly_and_rejects_conflicts() {
+    use prost::Message;
     let identity = identity();
     let oplog = Arc::new(TestOplog::default());
     let producer = producer(oplog.clone(), &identity, None).await;
+    // A declared option<stream> result can return none without any stream registrations.
+    let value = golem_common::schema::streaming::encode_recursive_stream_value(
+        &golem_common::schema::SchemaValue::Option { inner: None },
+        |_, _| panic!("none contains no stream"),
+    )
+    .unwrap()
+    .encode_to_vec();
 
-    producer
-        .register_result_streams(None, identity.invocation.clone(), vec![1], Vec::new(), None)
+    assert!(matches!(producer.register_invocation_return(
+        None,
+        identity.invocation.clone(),
+        value.clone(),
+        Vec::new(),
+        Some(OplogIndex::INITIAL),
+        None,
+        ComponentRevision::INITIAL,
+    ).await, Err(StreamStoreError::CorruptHistory(details)) if details.contains("entity attribution")));
+    assert_eq!(oplog.committed_length(), 0);
+    let returned = producer
+        .register_invocation_return(
+            None,
+            identity.invocation.clone(),
+            value.clone(),
+            Vec::new(),
+            None,
+            None,
+            ComponentRevision::INITIAL,
+        )
         .await
         .unwrap();
     let committed = oplog.committed_length();
+    assert_eq!(committed, 1);
+    assert!(returned.returned_value.stream_bindings.is_empty());
+    assert!(matches!(
+        oplog.read(returned.oplog_index).await.unwrap(),
+        OplogEntry::AgentInvocationReturned { .. }
+    ));
 
     producer
-        .register_result_streams(None, identity.invocation.clone(), vec![1], Vec::new(), None)
+        .register_invocation_return(
+            None,
+            identity.invocation.clone(),
+            value.clone(),
+            Vec::new(),
+            None,
+            None,
+            ComponentRevision::INITIAL,
+        )
         .await
         .unwrap();
     assert_eq!(oplog.committed_length(), committed);
 
     assert_eq!(
         producer
-            .register_result_streams(None, identity.invocation.clone(), vec![2], Vec::new(), None)
+            .register_invocation_return(
+                None,
+                identity.invocation.clone(),
+                vec![2],
+                Vec::new(),
+                None,
+                None,
+                ComponentRevision::INITIAL
+            )
             .await
             .unwrap_err(),
         StreamStoreError::RegistrationDivergence
     );
     assert_eq!(oplog.committed_length(), committed);
+    for (method_name, revision) in [
+        (
+            Some("another-method".to_string()),
+            ComponentRevision::INITIAL,
+        ),
+        (None, ComponentRevision::INITIAL.next().unwrap()),
+    ] {
+        assert_eq!(
+            producer
+                .register_invocation_return(
+                    None,
+                    identity.invocation.clone(),
+                    value.clone(),
+                    Vec::new(),
+                    None,
+                    method_name,
+                    revision,
+                )
+                .await
+                .unwrap_err(),
+            StreamStoreError::RegistrationDivergence
+        );
+    }
 }
 
 #[test]
@@ -6546,29 +6824,26 @@ async fn result_plan_preserves_mixed_output_order_and_replays() {
         ]
     };
     let registered = producer
-        .register_result_streams(
+        .register_invocation_return(
             None,
             identity.invocation.clone(),
             vec![4, 5],
             outputs(),
             None,
+            None,
+            ComponentRevision::INITIAL,
         )
         .await
         .unwrap();
     let owned = registered.handles;
-    let record = registered.session_record;
+    let result_index = registered.oplog_index;
+    let record = registered.returned_value;
     assert_eq!(owned.len(), 1);
-    let StreamSessionRecord::InvocationResult(result) = &record else {
-        unreachable!();
-    };
-    assert_eq!(
-        result.session_key,
-        StreamRegistrationInvocation::Local(identity.invocation.idempotency_key.clone())
-    );
-    assert_eq!(result.result, vec![4, 5]);
+    let result = &record;
+    assert_eq!(result.value, vec![4, 5]);
     assert_eq!(
         producer
-            .materialize_bindings(&result.stream_mappings)
+            .materialize_bindings(&result.stream_bindings)
             .await
             .unwrap(),
         vec![
@@ -6586,7 +6861,7 @@ async fn result_plan_preserves_mixed_output_order_and_replays() {
     );
     assert_eq!(
         result
-            .stream_mappings
+            .stream_bindings
             .iter()
             .map(|mapping| mapping.transport_stream_id)
             .collect::<Vec<_>>(),
@@ -6594,12 +6869,14 @@ async fn result_plan_preserves_mixed_output_order_and_replays() {
     );
     let committed = oplog.committed_length();
     let replay = producer
-        .register_result_streams(
+        .register_invocation_return(
             None,
             identity.invocation.clone(),
             vec![4, 5],
             outputs(),
             None,
+            None,
+            ComponentRevision::INITIAL,
         )
         .await
         .unwrap();
@@ -6607,7 +6884,8 @@ async fn result_plan_preserves_mixed_output_order_and_replays() {
         replay,
         ResultStreamRegistration {
             handles: owned,
-            session_record: record,
+            returned_value: record,
+            oplog_index: result_index,
         }
     );
     assert_eq!(oplog.committed_length(), committed);
@@ -6656,12 +6934,14 @@ async fn reverted_result_replay_preserves_foreign_handles_without_live_authority
                 outputs
             };
             let original = live
-                .register_result_streams(
+                .register_invocation_return(
                     None,
                     identity.invocation.clone(),
                     vec![4, 5],
                     outputs(stale.clone(), None),
                     None,
+                    None,
+                    ComponentRevision::INITIAL,
                 )
                 .await
                 .unwrap();
@@ -6699,17 +6979,19 @@ async fn reverted_result_replay_preserves_foreign_handles_without_live_authority
             let tip = oplog.current_oplog_index().await;
             let commits = oplog.commit_count();
             let result = recovered
-                .register_result_streams(
+                .register_invocation_return(
                     None,
                     identity.invocation.clone(),
                     vec![4, 5],
                     outputs(stale.clone(), Some(7)),
                     None,
+                    None,
+                    ComponentRevision::INITIAL,
                 )
                 .await;
             if retained_stage == 2 {
                 let replay = result.unwrap();
-                assert_eq!(replay.session_record, original.session_record);
+                assert_eq!(replay.returned_value, original.returned_value);
                 assert_eq!(replay.handles.len(), usize::from(mixed));
                 for handle in replay.handles {
                     assert_eq!(handle.producer_generation, recovered.generation());
@@ -6717,12 +6999,14 @@ async fn reverted_result_replay_preserves_foreign_handles_without_live_authority
                 }
                 assert_eq!(
                     recovered
-                        .register_result_streams(
+                        .register_invocation_return(
                             None,
                             identity.invocation.clone(),
                             vec![4, 5],
                             outputs(stale.clone(), Some(0)),
                             None,
+                            None,
+                            ComponentRevision::INITIAL,
                         )
                         .await
                         .unwrap_err(),
@@ -6730,12 +7014,14 @@ async fn reverted_result_replay_preserves_foreign_handles_without_live_authority
                 );
                 assert_eq!(
                     recovered
-                        .register_result_streams(
+                        .register_invocation_return(
                             None,
                             identity.invocation.clone(),
                             vec![9, 5],
                             outputs(stale.clone(), None),
                             None,
+                            None,
+                            ComponentRevision::INITIAL,
                         )
                         .await
                         .unwrap_err(),
@@ -6748,12 +7034,14 @@ async fn reverted_result_replay_preserves_foreign_handles_without_live_authority
                     .unwrap();
                 assert_eq!(
                     recovered
-                        .register_result_streams(
+                        .register_invocation_return(
                             None,
                             identity.invocation.clone(),
                             vec![4, 5],
                             outputs(refreshed.clone(), None),
                             None,
+                            None,
+                            ComponentRevision::INITIAL,
                         )
                         .await
                         .unwrap_err(),
@@ -6763,12 +7051,14 @@ async fn reverted_result_replay_preserves_foreign_handles_without_live_authority
                 changed_mapping.last_mut().unwrap().transport_stream_id = 13;
                 assert_eq!(
                     recovered
-                        .register_result_streams(
+                        .register_invocation_return(
                             None,
                             identity.invocation.clone(),
                             vec![4, 5],
                             changed_mapping,
                             None,
+                            None,
+                            ComponentRevision::INITIAL,
                         )
                         .await
                         .unwrap_err(),
@@ -6783,12 +7073,14 @@ async fn reverted_result_replay_preserves_foreign_handles_without_live_authority
                     request.element_schema_fingerprint = SchemaFingerprintV1([99; 32]);
                     assert_eq!(
                         recovered
-                            .register_result_streams(
+                            .register_invocation_return(
                                 None,
                                 identity.invocation.clone(),
                                 vec![4, 5],
                                 changed_registration,
                                 None,
+                                None,
+                                ComponentRevision::INITIAL,
                             )
                             .await
                             .unwrap_err(),
@@ -6818,12 +7110,14 @@ async fn reverted_result_replay_preserves_foreign_handles_without_live_authority
             let commits = oplog.commit_count();
             assert_eq!(
                 recovered
-                    .register_result_streams(
+                    .register_invocation_return(
                         None,
                         identity.invocation.clone(),
                         vec![4, 5],
                         outputs(stale, Some(7)),
                         None,
+                        None,
+                        ComponentRevision::INITIAL,
                     )
                     .await
                     .unwrap_err(),
@@ -6853,7 +7147,13 @@ async fn result_registration_cancels_outputs_before_publishing_the_result() {
             .unwrap()
             .value;
         producer
-            .end(None, existing.stream_id, 0, StreamEndResult::Ok)
+            .end(
+                None,
+                existing.stream_id,
+                0,
+                StreamTerminalAuthor::Guest,
+                StreamTerminal::Finished,
+            )
             .await
             .unwrap();
         request.coordinate = StreamRegistrationCoordinate::Root {
@@ -6892,24 +7192,30 @@ async fn result_registration_cancels_outputs_before_publishing_the_result() {
             ]
         };
         let registered = producer
-            .register_result_streams(None, identity.invocation.clone(), vec![3], outputs(), None)
+            .register_invocation_return(
+                None,
+                identity.invocation.clone(),
+                vec![3],
+                outputs(),
+                None,
+                None,
+                ComponentRevision::INITIAL,
+            )
             .await
             .unwrap();
-        let StreamSessionRecord::InvocationResult(result) = &registered.session_record else {
-            unreachable!()
-        };
+        let result = &registered.returned_value;
         let result_index = oplog.current_oplog_index().await;
         let recovered = DurableStreamStore::load(
             oplog.clone(),
             identity.environment_id,
-            identity.agent_id.clone(),
+            identity.agent_id,
             identity.fingerprint,
             None,
         )
         .await
         .unwrap();
         let mappings = recovered
-            .materialize_bindings(&result.stream_mappings)
+            .materialize_bindings(&result.stream_bindings)
             .await
             .unwrap();
         for (position, mapping) in mappings.iter().enumerate() {
@@ -6920,25 +7226,25 @@ async fn result_registration_cancels_outputs_before_publishing_the_result() {
             assert_eq!(
                 event.payload,
                 if position == 0 {
-                    CommittedProducerStreamEventPayload::Cancel {
-                        role: StreamCancelRole::OutputConsumer,
-                        reason: StreamCancelReason::Cancelled,
-                        details: None,
-                    }
+                    CommittedProducerStreamEventPayload::Terminal(StreamTerminal::Failed(
+                        StreamError::Interrupted("output slot deleted".into()),
+                    ))
                 } else {
-                    CommittedProducerStreamEventPayload::End(StreamEndResult::Ok)
+                    CommittedProducerStreamEventPayload::Terminal(StreamTerminal::Finished)
                 }
             );
             assert!(reader.next().await.unwrap().is_none());
         }
         assert_eq!(
             recovered
-                .register_result_streams(
+                .register_invocation_return(
                     None,
                     identity.invocation.clone(),
                     vec![3],
                     outputs(),
-                    None
+                    None,
+                    None,
+                    ComponentRevision::INITIAL,
                 )
                 .await
                 .unwrap(),
@@ -6971,7 +7277,15 @@ async fn result_plan_rejects_duplicate_new_coordinates_before_committing() {
 
     assert_eq!(
         producer
-            .register_result_streams(None, identity.invocation.clone(), vec![1], outputs, None)
+            .register_invocation_return(
+                None,
+                identity.invocation.clone(),
+                vec![1],
+                outputs,
+                None,
+                None,
+                ComponentRevision::INITIAL
+            )
             .await,
         Err(StreamStoreError::RegistrationDivergence)
     );
@@ -7099,7 +7413,13 @@ async fn catch_up_joins_live_without_a_gap_or_duplicate() {
         .await
         .unwrap();
     producer
-        .end(None, registered.value.stream_id, 1, StreamEndResult::Ok)
+        .end(
+            None,
+            registered.value.stream_id,
+            1,
+            StreamTerminalAuthor::Guest,
+            StreamTerminal::Finished,
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -7108,7 +7428,7 @@ async fn catch_up_joins_live_without_a_gap_or_duplicate() {
     );
     assert!(matches!(
         reader.next().await.unwrap().unwrap().payload,
-        CommittedProducerStreamEventPayload::End(StreamEndResult::Ok)
+        CommittedProducerStreamEventPayload::Terminal(StreamTerminal::Finished)
     ));
     assert!(reader.next().await.unwrap().is_none());
 }
@@ -7150,14 +7470,20 @@ async fn replay_publication_is_deduplicated_at_the_live_reader() {
             .replayed
     );
     producer
-        .end(None, registered.value.stream_id, 1, StreamEndResult::Ok)
+        .end(
+            None,
+            registered.value.stream_id,
+            1,
+            StreamTerminalAuthor::Guest,
+            StreamTerminal::Finished,
+        )
         .await
         .unwrap();
     let terminal = reader.next().await.unwrap().unwrap();
     assert_eq!(terminal.producer_sequence, 1);
     assert!(matches!(
         terminal.payload,
-        CommittedProducerStreamEventPayload::End(StreamEndResult::Ok)
+        CommittedProducerStreamEventPayload::Terminal(StreamTerminal::Finished)
     ));
 }
 
@@ -7210,12 +7536,15 @@ async fn malformed_history_is_rejected_while_rebuilding_the_index() {
 #[test]
 async fn rejected_nested_item_batch_does_not_partially_mutate_the_stream_index() {
     let identity = identity();
-    let mut index = ProducerStreamIndex::default();
+    let mut index = ProducerStreamIndex::retained_by(
+        crate::durable_host::durable_stream::tests::identity().agent_id,
+        OplogRetention::FULL,
+    );
     let root_index = OplogIndex::INITIAL;
     let root = registered_stream(
         root_index,
         identity.environment_id,
-        identity.agent_id.clone(),
+        identity.agent_id,
         identity.fingerprint,
         root_registration(&identity),
     );
@@ -7235,7 +7564,7 @@ async fn rejected_nested_item_batch_does_not_partially_mutate_the_stream_index()
     let nested = registration_record(
         nested_index,
         identity.environment_id,
-        identity.agent_id.clone(),
+        identity.agent_id,
         identity.fingerprint,
         registration(
             &identity,
@@ -7254,8 +7583,7 @@ async fn rejected_nested_item_batch_does_not_partially_mutate_the_stream_index()
         &identity.agent_id,
         identity.fingerprint,
         nested_index,
-    )
-    .unwrap();
+    );
     let item_index = nested_index.next();
     let error = index
         .apply_item_batch(
@@ -7302,7 +7630,7 @@ async fn history_rebuild_rejects_duplicate_nested_stream_ownership() {
     let parent_stream_id = parent.value.stream_id;
     let parent_local_stream_id = LocalStreamId(oplog.current_oplog_index().await);
     let environment_id = identity.environment_id;
-    let agent_id = identity.agent_id.clone();
+    let agent_id = identity.agent_id;
     let producer_fingerprint = identity.fingerprint;
     let nested = registration(
         &identity,
@@ -7374,7 +7702,7 @@ async fn history_rebuild_rejects_nested_registration_without_enclosing_item() {
         .unwrap();
     let parent_local_stream_id = LocalStreamId(oplog.current_oplog_index().await);
     let environment_id = identity.environment_id;
-    let agent_id = identity.agent_id.clone();
+    let agent_id = identity.agent_id;
     let producer_fingerprint = identity.fingerprint;
     let nested = registration(
         &identity,
@@ -7458,10 +7786,11 @@ async fn encoded_size_rejection_has_no_durable_effect_and_sequence_can_retry() {
             None,
             stream_id,
             0,
-            StreamItemsPayload::Values(vec![vec![1]]),
+            StreamItemsPayload::PackedU8(vec![173; MAX_PACKED_U8_STREAM_ITEM_SIZE]),
         )
         .await
         .unwrap();
+    assert_eq!(written.value.len(), MAX_PACKED_U8_STREAM_ITEM_SIZE);
     assert_eq!(
         written.value[0].producer_oplog_index(),
         OplogIndex::from_u64(2)
@@ -7498,7 +7827,7 @@ async fn same_owner_forwarded_nested_stream_preserves_foreign_handle_and_retry_i
             StreamSessionRecord::Mapping(StreamSessionMappingUpdateRecord {
                 format_version: DURABLE_STREAM_FORMAT_VERSION,
                 session_key: StreamRegistrationInvocation::Local(
-                    identity.invocation.idempotency_key.clone(),
+                    identity.invocation.idempotency_key,
                 ),
                 mapping: StreamBindingRecord {
                     transport_stream_id: 17,
@@ -7586,7 +7915,7 @@ async fn rejects_out_of_range_join_capacity_before_registration() {
             DurableStreamStore::load(
                 oplog.clone(),
                 identity.environment_id,
-                identity.agent_id.clone(),
+                identity.agent_id,
                 identity.fingerprint,
                 Some(invalid_capacity),
             )
@@ -7607,7 +7936,7 @@ async fn stream_limit_is_scoped_to_one_session_not_the_producer_agent_lifetime()
 
     for session in 0..=MAX_DURABLE_STREAMS_PER_SESSION {
         let mut invocation = identity.invocation.clone();
-        invocation.idempotency_key = IdempotencyKey::new(format!("session-{session}"));
+        invocation.idempotency_key = uuid::Uuid::from_u128(1000 + session as u128).into();
         let request = ProducerRegistrationRequest {
             coordinate: StreamRegistrationCoordinate::Root {
                 invocation_id: invocation.clone(),
@@ -7638,10 +7967,7 @@ async fn foreign_mappings_are_deduplicated_and_count_toward_the_session_limit() 
                 format_version: DURABLE_STREAM_FORMAT_VERSION,
                 stream_id: StreamId(Uuid::from_u128(10_000 + position as u128)),
                 producer_environment_id: EnvironmentId(Uuid::from_u128(41)),
-                producer: AgentId {
-                    component_id: ComponentId(Uuid::from_u128(42)),
-                    agent_id: "foreign-producer".to_string(),
-                },
+                producer: AgentId::from_parts(7, 5),
                 expected_producer_fingerprint: AgentFingerprint(Uuid::from_u128(43)),
                 producer_generation: OplogIndex::NONE,
                 source_invocation: identity.invocation.clone(),
@@ -7654,13 +7980,14 @@ async fn foreign_mappings_are_deduplicated_and_count_toward_the_session_limit() 
     let record = |mapping| {
         StreamSessionRecord::Mapping(StreamSessionMappingUpdateRecord {
             format_version: DURABLE_STREAM_FORMAT_VERSION,
-            session_key: StreamRegistrationInvocation::Local(
-                identity.invocation.idempotency_key.clone(),
-            ),
+            session_key: StreamRegistrationInvocation::Local(identity.invocation.idempotency_key),
             mapping,
         })
     };
-    let mut index = ProducerStreamIndex::default();
+    let mut index = ProducerStreamIndex::retained_by(
+        crate::durable_host::durable_stream::tests::identity().agent_id,
+        OplogRetention::FULL,
+    );
     for position in 0..MAX_DURABLE_STREAMS_PER_SESSION {
         index
             .apply_session_references(
@@ -7710,8 +8037,8 @@ async fn forwarded_inline_input_defers_completion_until_terminal_after_recovery(
         let live = producer(oplog.clone(), &owner, None).await;
         let mut source = identity();
         if !local {
-            source.agent_id.agent_id = "remote-source".into();
-            source.invocation.callee = source.agent_id.clone();
+            source.agent_id = crate::test_agent_id("remote-source");
+            source.invocation.callee = source.agent_id;
         }
         let source_store = if local {
             live.clone()
@@ -7753,9 +8080,7 @@ async fn forwarded_inline_input_defers_completion_until_terminal_after_recovery(
             None,
             StreamSessionRecord::Mapping(StreamSessionMappingUpdateRecord {
                 format_version: DURABLE_STREAM_FORMAT_VERSION,
-                session_key: StreamRegistrationInvocation::Local(
-                    owner.invocation.idempotency_key.clone(),
-                ),
+                session_key: StreamRegistrationInvocation::Local(owner.invocation.idempotency_key),
                 mapping: StreamBindingRecord {
                     transport_stream_id: 8,
                     source: StreamRecordReference::Foreign(handle.clone()),
@@ -7776,7 +8101,13 @@ async fn forwarded_inline_input_defers_completion_until_terminal_after_recovery(
         );
         if local {
             recovered
-                .end(None, handle.stream_id, 0, StreamEndResult::Ok)
+                .end(
+                    None,
+                    handle.stream_id,
+                    0,
+                    StreamTerminalAuthor::Guest,
+                    StreamTerminal::Finished,
+                )
                 .await
                 .unwrap();
             assert!(
@@ -7801,9 +8132,7 @@ async fn session_control_batch_validates_before_appending_any_record() {
     let producer = producer(oplog.clone(), &identity, None).await;
     let cancel = StreamSessionRecord::CancelRequested(StreamSessionCancelRequestedRecord {
         format_version: DURABLE_STREAM_FORMAT_VERSION,
-        session_key: StreamRegistrationInvocation::Local(
-            identity.invocation.idempotency_key.clone(),
-        ),
+        session_key: StreamRegistrationInvocation::Local(identity.invocation.idempotency_key),
     });
     let tombstone = StreamSessionRecord::Tombstoned(StreamSlotTombstonedRecord {
         format_version: DURABLE_STREAM_FORMAT_VERSION,
@@ -7940,7 +8269,7 @@ async fn producer_answering_fenced_commits(
     DurableStreamStore::load_with_commit(
         oplog,
         identity.environment_id,
-        identity.agent_id.clone(),
+        identity.agent_id,
         identity.fingerprint,
         None,
         commit,
@@ -8112,17 +8441,14 @@ async fn recursive_value_limit_commits_only_one_protocol_resource_exhausted_term
     let mut reader = producer.catch_up(registered.value, None).await.unwrap();
     let terminal = reader.next().await.unwrap().unwrap();
     assert_eq!(terminal.producer_sequence, 0);
-    assert_eq!(
-        terminal.terminal_author,
-        Some(StreamTerminalAuthor::Protocol)
-    );
-    let CommittedProducerStreamEventPayload::End(StreamEndResult::ErrorContext(bytes)) =
-        terminal.payload
+    assert_eq!(terminal.terminal_author, Some(StreamTerminalAuthor::Host));
+    let CommittedProducerStreamEventPayload::Terminal(StreamTerminal::Failed(
+        StreamError::ResourceExhausted(details),
+    )) = terminal.payload
     else {
         panic!("expected resource exhaustion stream terminal")
     };
-    let error: AgentError = golem_common::serialization::deserialize(&bytes).unwrap();
-    assert_eq!(error.to_string(), "\"ResourceExhausted\"");
+    assert_eq!(details, "stream resource limit exceeded");
 
     assert!(matches!(
         producer
@@ -8264,7 +8590,7 @@ async fn restart_recovers_registration_committed_before_caller_observation() {
     let live = DurableStreamStore::load_with_commit(
         oplog.clone(),
         identity.environment_id,
-        identity.agent_id.clone(),
+        identity.agent_id,
         identity.fingerprint,
         None,
         commit,
@@ -8295,7 +8621,6 @@ async fn restart_recovers_registration_committed_before_caller_observation() {
             identity.fingerprint,
             OplogIndex::INITIAL,
         )
-        .unwrap()
     );
     assert_eq!(oplog.committed_length(), 1);
     assert!(restarted.register(None, request).await.unwrap().replayed);
@@ -8463,7 +8788,7 @@ async fn stream_terminals_wake_session_recovery_after_fold_but_items_do_not() {
         let live = DurableStreamStore::load_with_commit(
             oplog,
             identity.environment_id,
-            identity.agent_id.clone(),
+            identity.agent_id,
             identity.fingerprint,
             None,
             commit,
@@ -8497,14 +8822,19 @@ async fn stream_terminals_wake_session_recovery_after_fold_but_items_do_not() {
                     live.cancel_open(
                         None,
                         handle.stream_id,
-                        StreamCancelRole::InputConsumer,
-                        StreamCancelReason::GuestDrop,
-                        None,
+                        StreamTerminalAuthor::Host,
+                        StreamTerminal::ConsumerCancelled { details: None },
                     )
                     .await
                 } else {
-                    live.end_open(None, handle.stream_id, StreamEndResult::Ok)
-                        .await
+                    live.end_open(
+                        None,
+                        handle.stream_id,
+                        StreamTerminalAuthor::Host,
+                        StreamTerminalOrigin::Control,
+                        StreamTerminal::Finished,
+                    )
+                    .await
                 }
             }
         });
@@ -8554,7 +8884,7 @@ async fn durable_activity_waits_for_callback_tails_but_not_abandoned_fanout() {
         let live = DurableStreamStore::load_with_commit(
             oplog,
             identity.environment_id,
-            identity.agent_id.clone(),
+            identity.agent_id,
             identity.fingerprint,
             Some(1),
             commit,
@@ -8585,8 +8915,14 @@ async fn durable_activity_waits_for_callback_tails_but_not_abandoned_fanout() {
             let live = live.clone();
             async move {
                 if lifecycle {
-                    live.end_open(None, handle.stream_id, StreamEndResult::Ok)
-                        .await
+                    live.end_open(
+                        None,
+                        handle.stream_id,
+                        StreamTerminalAuthor::Host,
+                        StreamTerminalOrigin::Control,
+                        StreamTerminal::Finished,
+                    )
+                    .await
                 } else {
                     live.write_items(
                         None,
@@ -8628,7 +8964,7 @@ async fn durable_activity_waits_for_callback_tails_but_not_abandoned_fanout() {
         assert_eq!(
             second.payload.payload,
             if lifecycle {
-                CommittedProducerStreamEventPayload::End(StreamEndResult::Ok)
+                CommittedProducerStreamEventPayload::Terminal(StreamTerminal::Finished)
             } else {
                 CommittedProducerStreamEventPayload::Value(vec![7])
             }
@@ -8720,9 +9056,8 @@ async fn lifecycle_cancellations_outlive_callers_under_saturated_data_admission(
                 live.cancel_open(
                     None,
                     stream_id,
-                    StreamCancelRole::OutputConsumer,
-                    StreamCancelReason::Cancelled,
-                    None,
+                    StreamTerminalAuthor::Host,
+                    StreamTerminal::ConsumerCancelled { details: None },
                 )
                 .await
             }));
@@ -8765,11 +9100,9 @@ async fn lifecycle_cancellations_outlive_callers_under_saturated_data_admission(
             assert!(previous < terminal.offset);
             assert_eq!(
                 terminal.payload.payload,
-                CommittedProducerStreamEventPayload::Cancel {
-                    role: StreamCancelRole::OutputConsumer,
-                    reason: StreamCancelReason::Cancelled,
+                CommittedProducerStreamEventPayload::Terminal(StreamTerminal::ConsumerCancelled {
                     details: None,
-                }
+                })
             );
         }
         for write in writes {
@@ -8832,8 +9165,15 @@ async fn session_finish_reserves_repeated_terminal_errors_before_appending() {
             None,
             identity.invocation.clone(),
             None,
-            Err(error.clone()),
-            StreamCancelReason::InvocationFailed,
+            Err(
+                golem_common::model::durable_stream::SessionFailure::Protocol(
+                    String::from_utf8_lossy(&error).into_owned(),
+                ),
+            ),
+            StreamTerminalAuthor::Host,
+            StreamTerminal::Failed(StreamError::Trapped(
+                String::from_utf8_lossy(&error).into_owned(),
+            )),
         ));
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(50), &mut finishing)
@@ -8854,9 +9194,13 @@ async fn session_finish_reserves_repeated_terminal_errors_before_appending() {
             StreamSessionRecord::Finished(StreamSessionFinishedRecord {
                 format_version: DURABLE_STREAM_FORMAT_VERSION,
                 session_key: StreamRegistrationInvocation::Local(
-                    identity.invocation.idempotency_key.clone(),
+                    identity.invocation.idempotency_key,
                 ),
-                result: Err(error.clone()),
+                result: Err(
+                    golem_common::model::durable_stream::SessionFailure::Protocol(
+                        String::from_utf8_lossy(&error).into_owned()
+                    )
+                ),
             })
         );
         assert!(
@@ -8873,8 +9217,8 @@ async fn session_finish_reserves_repeated_terminal_errors_before_appending() {
                 let mut reader = current.catch_up(handle.clone(), None).await.unwrap();
                 assert_eq!(
                     reader.next().await.unwrap().unwrap().payload,
-                    CommittedProducerStreamEventPayload::End(StreamEndResult::ErrorContext(
-                        error.clone()
+                    CommittedProducerStreamEventPayload::Terminal(StreamTerminal::Failed(
+                        StreamError::Trapped(String::from_utf8_lossy(&error).into_owned())
                     ))
                 );
             }
@@ -8890,8 +9234,13 @@ async fn session_finish_reserves_repeated_terminal_errors_before_appending() {
                     None,
                     identity.invocation.clone(),
                     None,
-                    Err(vec![99; error_len]),
-                    StreamCancelReason::InvocationFailed,
+                    Err(
+                        golem_common::model::durable_stream::SessionFailure::Protocol(
+                            "c".repeat(error_len),
+                        ),
+                    ),
+                    StreamTerminalAuthor::Host,
+                    StreamTerminal::Failed(StreamError::Trapped("invocation failed".into())),
                 ),
             )
             .await
@@ -8940,8 +9289,9 @@ async fn session_finish_reserves_batch_memory_for_maximum_stream_count() {
         None,
         identity.invocation.clone(),
         None,
-        Err(vec![83; 128]),
-        StreamCancelReason::InvocationFailed,
+        Err(golem_common::model::durable_stream::SessionFailure::Protocol("S".repeat(128))),
+        StreamTerminalAuthor::Host,
+        StreamTerminal::Failed(StreamError::Trapped("invocation failed".into())),
     ));
     assert!(
         tokio::time::timeout(Duration::from_millis(50), &mut finishing)
@@ -9037,8 +9387,11 @@ async fn multistream_lifecycle_batches_release_admission_before_delivery() {
                         None,
                         session,
                         None,
-                        Err(vec![19, 31]),
-                        StreamCancelReason::InvocationFailed,
+                        Err(golem_common::model::durable_stream::SessionFailure::Invocation),
+                        StreamTerminalAuthor::Host,
+                        StreamTerminal::Failed(StreamError::Trapped(
+                            String::from_utf8_lossy(&[19, 31]).into_owned(),
+                        )),
                     )
                     .await
                 }
@@ -9079,17 +9432,16 @@ async fn multistream_lifecycle_batches_release_admission_before_delivery() {
             if deleting {
                 assert!(matches!(
                     terminal.payload.payload,
-                    CommittedProducerStreamEventPayload::Cancel {
-                        reason: StreamCancelReason::ProducerDeleting,
-                        ..
-                    }
+                    CommittedProducerStreamEventPayload::Terminal(StreamTerminal::Failed(
+                        StreamError::Interrupted(_)
+                    ))
                 ));
             } else {
                 assert_eq!(
                     terminal.payload.payload,
-                    CommittedProducerStreamEventPayload::End(StreamEndResult::ErrorContext(vec![
-                        19, 31
-                    ]))
+                    CommittedProducerStreamEventPayload::Terminal(StreamTerminal::Failed(
+                        StreamError::Trapped(String::from_utf8_lossy(&[19, 31]).into_owned())
+                    ))
                 );
             }
         }
@@ -9160,7 +9512,17 @@ async fn commit_completes_before_backpressured_item_and_terminal_fanout() {
     let blocked_terminal = tokio::spawn({
         let producer = live_producer.clone();
         let stream_id = registered.value.stream_id;
-        async move { producer.end(None, stream_id, 2, StreamEndResult::Ok).await }
+        async move {
+            producer
+                .end(
+                    None,
+                    stream_id,
+                    2,
+                    StreamTerminalAuthor::Guest,
+                    StreamTerminal::Finished,
+                )
+                .await
+        }
     });
     while oplog.committed_length() < 4 {
         tokio::task::yield_now().await;
@@ -9175,7 +9537,7 @@ async fn commit_completes_before_backpressured_item_and_terminal_fanout() {
     assert_eq!(catch_up.next().await.unwrap().unwrap().producer_sequence, 1);
     assert!(matches!(
         catch_up.next().await.unwrap().unwrap().payload,
-        CommittedProducerStreamEventPayload::End(StreamEndResult::Ok)
+        CommittedProducerStreamEventPayload::Terminal(StreamTerminal::Finished)
     ));
 }
 
@@ -9300,7 +9662,17 @@ async fn restart_recovers_an_item_and_terminal_after_commit_before_fanout() {
     let blocked_terminal = tokio::spawn({
         let producer = live_producer.clone();
         let stream_id = registered.value.stream_id;
-        async move { producer.end(None, stream_id, 2, StreamEndResult::Ok).await }
+        async move {
+            producer
+                .end(
+                    None,
+                    stream_id,
+                    2,
+                    StreamTerminalAuthor::Guest,
+                    StreamTerminal::Finished,
+                )
+                .await
+        }
     });
     while oplog.committed_length() < 4 {
         tokio::task::yield_now().await;
@@ -9317,7 +9689,7 @@ async fn restart_recovers_an_item_and_terminal_after_commit_before_fanout() {
     assert_eq!(catch_up.next().await.unwrap().unwrap().producer_sequence, 1);
     assert!(matches!(
         catch_up.next().await.unwrap().unwrap().payload,
-        CommittedProducerStreamEventPayload::End(StreamEndResult::Ok)
+        CommittedProducerStreamEventPayload::Terminal(StreamTerminal::Finished)
     ));
 }
 
@@ -9391,6 +9763,7 @@ async fn terminal_delivery_does_not_wait_for_live_reader_cleanup() {
                 offset: StreamOffset::new(OplogIndex::from_u64(1), 0),
                 packed_u8_batch_end: Some(StreamOffset::new(OplogIndex::from_u64(1), 0)),
                 terminal_author: None,
+                terminal_origin: None,
                 nested_handles: Vec::new(),
                 nested_references: Vec::new(),
                 payload: CommittedProducerStreamEventPayload::PackedU8(7),
@@ -9401,9 +9774,10 @@ async fn terminal_delivery_does_not_wait_for_live_reader_cleanup() {
                 offset: StreamOffset::new(OplogIndex::from_u64(2), 0),
                 packed_u8_batch_end: None,
                 terminal_author: None,
+                terminal_origin: Some(StreamTerminalOrigin::Source),
                 nested_handles: Vec::new(),
                 nested_references: Vec::new(),
-                payload: CommittedProducerStreamEventPayload::End(StreamEndResult::Ok),
+                payload: CommittedProducerStreamEventPayload::Terminal(StreamTerminal::Finished),
             },
         ]),
         join_high_water: None,
@@ -9432,7 +9806,7 @@ async fn terminal_delivery_does_not_wait_for_live_reader_cleanup() {
         .unwrap();
     assert!(matches!(
         terminal.payload,
-        CommittedProducerStreamEventPayload::End(StreamEndResult::Ok)
+        CommittedProducerStreamEventPayload::Terminal(StreamTerminal::Finished)
     ));
     release_tx.send(()).unwrap();
     lock_task.await.unwrap();
@@ -9475,7 +9849,13 @@ async fn completed_terminal_catch_up_reader_releases_live_reader_capacity() {
         .await
         .unwrap();
     producer
-        .end(None, registered.value.stream_id, 0, StreamEndResult::Ok)
+        .end(
+            None,
+            registered.value.stream_id,
+            0,
+            StreamTerminalAuthor::Guest,
+            StreamTerminal::Finished,
+        )
         .await
         .unwrap();
 
@@ -9485,7 +9865,7 @@ async fn completed_terminal_catch_up_reader_releases_live_reader_capacity() {
         .unwrap();
     assert!(matches!(
         completed.next().await.unwrap().unwrap().payload,
-        CommittedProducerStreamEventPayload::End(StreamEndResult::Ok)
+        CommittedProducerStreamEventPayload::Terminal(StreamTerminal::Finished)
     ));
     assert!(completed.next().await.unwrap().is_none());
 
@@ -9511,7 +9891,7 @@ async fn nested_registration_must_match_its_enclosing_stream_coordinate() {
         .unwrap();
 
     let mut other_session = identity.invocation.clone();
-    other_session.idempotency_key = IdempotencyKey::new("other-session".to_string());
+    other_session.idempotency_key = uuid::Uuid::from_u128(109).into();
     let other = producer
         .register(
             None,
@@ -9600,18 +9980,24 @@ async fn session_finish_serializes_with_nested_topology_and_fences_later_events(
                     None,
                     session_key,
                     None,
-                    Err(b"failed".to_vec()),
-                    golem_common::base_model::durable_stream::StreamCancelReason::InvocationFailed,
+                    Err(golem_common::model::durable_stream::SessionFailure::Invocation),
+                    StreamTerminalAuthor::Host,
+                    StreamTerminal::Failed(StreamError::Trapped("invocation failed".into())),
                 )
                 .await
         })
     };
     let write_result = writing.await.unwrap();
     finishing.await.unwrap().unwrap();
+    let selected = live_producer.terminal_event(&root).await.unwrap().unwrap();
     assert!(
-        write_result.is_ok() || matches!(&write_result, Err(StreamStoreError::SessionFinished(_)))
+        write_result.is_ok()
+            || write_result
+                == Err(StreamStoreError::FencedByTerminal(Box::new(
+                    selected.clone()
+                )))
     );
-    assert!(matches!(
+    assert_eq!(
         live_producer
             .write_items(
                 None,
@@ -9620,8 +10006,10 @@ async fn session_finish_serializes_with_nested_topology_and_fences_later_events(
                 StreamItemsPayload::Values(vec![vec![2]]),
             )
             .await,
-        Err(StreamStoreError::SessionFinished(_))
-    ));
+        Err(StreamStoreError::FencedByTerminal(Box::new(
+            selected.clone()
+        )))
+    );
 
     let entries = oplog.entries();
     let OplogEntry::StreamSession {
@@ -9635,7 +10023,7 @@ async fn session_finish_serializes_with_nested_topology_and_fences_later_events(
 
     drop(live_producer);
     let restarted = producer(oplog, &identity, None).await;
-    assert!(matches!(
+    assert_eq!(
         restarted
             .write_items(
                 None,
@@ -9644,8 +10032,8 @@ async fn session_finish_serializes_with_nested_topology_and_fences_later_events(
                 StreamItemsPayload::Values(vec![vec![2]]),
             )
             .await,
-        Err(StreamStoreError::SessionFinished(_))
-    ));
+        Err(StreamStoreError::FencedByTerminal(Box::new(selected)))
+    );
 }
 
 #[test]
@@ -9713,7 +10101,7 @@ async fn byte_output_drain_publishes_only_the_live_suffix() {
     assert_eq!(terminal.payload.producer_sequence, 4);
     assert_eq!(
         terminal.payload.payload,
-        CommittedProducerStreamEventPayload::End(StreamEndResult::Ok)
+        CommittedProducerStreamEventPayload::Terminal(StreamTerminal::Finished)
     );
     assert!(
         tokio::time::timeout(Duration::from_millis(20), subscription.recv())
@@ -9722,16 +10110,132 @@ async fn byte_output_drain_publishes_only_the_live_suffix() {
     );
 }
 
+/// A guest output item that its element schema forbids ends the output with a `Protocol`
+/// failure at the sequence of the item; the items before it stay committed.
+#[test]
+#[test_r::timeout("15s")]
+async fn an_output_item_outside_its_element_schema_ends_the_output() {
+    use crate::durable_host::durable_session::StreamSession;
+    use crate::durable_host::stream_transport::test_output_stream_pair;
+    use golem_common::schema::schema_type::{NumericBound, NumericRestrictions};
+    use golem_common::schema::{MetadataEnvelope, SchemaGraph, SchemaType, SchemaValue};
+
+    let at_least_10 = || {
+        Some(NumericRestrictions {
+            min: Some(NumericBound::Unsigned(10)),
+            max: None,
+            unit: None,
+        })
+    };
+    let bytes = SchemaType::U8 {
+        restrictions: at_least_10(),
+        metadata: MetadataEnvelope::default(),
+    };
+    let numbers = SchemaType::U32 {
+        restrictions: at_least_10(),
+        metadata: MetadataEnvelope::default(),
+    };
+    for (element_type, items, committed) in [
+        (
+            bytes,
+            vec![
+                SchemaValue::U8(11),
+                SchemaValue::U8(12),
+                SchemaValue::U8(5),
+                SchemaValue::U8(13),
+            ],
+            vec![
+                CommittedProducerStreamEventPayload::PackedU8(11),
+                CommittedProducerStreamEventPayload::PackedU8(12),
+            ],
+        ),
+        (
+            numbers,
+            vec![
+                SchemaValue::U32(11),
+                SchemaValue::U32(5),
+                SchemaValue::U32(13),
+            ],
+            vec![],
+        ),
+    ] {
+        let identity = identity();
+        let oplog = Arc::new(TestOplog::default());
+        let store = producer(oplog.clone(), &identity, None).await;
+        let handle = store
+            .register(None, root_registration(&identity))
+            .await
+            .unwrap()
+            .value;
+        let mut subscription = store
+            .stream_bus(handle.stream_id)
+            .await
+            .unwrap()
+            .subscribe()
+            .await
+            .unwrap();
+        let session = StreamSession::new(
+            store.clone(),
+            oplog.clone(),
+            StreamRegistrationInvocation::Local(identity.invocation.idempotency_key),
+            [],
+        );
+        let (publisher, endpoint) = test_output_stream_pair(8).unwrap();
+        let invalid_sequence = items.len() as u64 - 2;
+        let (_, drained) = tokio::join!(
+            async {
+                for item in items {
+                    let _ = publisher.publish_item(item).await;
+                }
+                let _ = publisher.publish_end().await;
+            },
+            session.drain_registered_output(
+                handle.clone(),
+                endpoint,
+                Arc::new(SchemaGraph::empty()),
+                element_type,
+            ),
+        );
+        drained.unwrap();
+        for (sequence, payload) in committed.into_iter().enumerate() {
+            let event = subscription.recv().await.unwrap();
+            assert_eq!(event.payload.producer_sequence, sequence as u64);
+            assert_eq!(event.payload.payload, payload);
+        }
+        let mut event = subscription.recv().await.unwrap();
+        while !matches!(
+            event.payload.payload,
+            CommittedProducerStreamEventPayload::Terminal(_)
+        ) {
+            assert!(event.payload.producer_sequence < invalid_sequence);
+            event = subscription.recv().await.unwrap();
+        }
+        assert_eq!(event.payload.producer_sequence, invalid_sequence);
+        assert_eq!(
+            event.payload.terminal_author,
+            Some(StreamTerminalAuthor::Protocol)
+        );
+        let CommittedProducerStreamEventPayload::Terminal(StreamTerminal::Failed(
+            StreamError::Interrupted(message),
+        )) = event.payload.payload
+        else {
+            panic!("unexpected terminal {:?}", event.payload.payload)
+        };
+        assert!(
+            message.starts_with(&format!("output item {invalid_sequence} "))
+                && message.contains("below minimum 10"),
+            "{message}"
+        );
+    }
+}
+
 #[test]
 fn a_session_error_renders_its_cause() {
     use super::SessionError;
     use crate::services::oplog::{OplogReadError, UnreadableOplog};
 
     let unreadable = UnreadableOplog {
-        agent_id: golem_common::model::AgentId {
-            component_id: golem_common::model::component::ComponentId::new(),
-            agent_id: "unreadable".to_string(),
-        },
+        agent_id: golem_common::model::AgentId::from_parts(7, 6),
         error: OplogReadError::Gap {
             start: OplogIndex::INITIAL,
             end: OplogIndex::from_u64(2),
@@ -9753,10 +10257,7 @@ fn an_unreadable_oplog_keeps_its_type_through_stream_and_session_errors() {
     use golem_service_base::error::worker_executor::WorkerExecutorError;
 
     let unreadable = UnreadableOplog {
-        agent_id: golem_common::model::AgentId {
-            component_id: golem_common::model::component::ComponentId::new(),
-            agent_id: "unreadable".to_string(),
-        },
+        agent_id: golem_common::model::AgentId::from_parts(7, 7),
         error: OplogReadError::Gap {
             start: OplogIndex::INITIAL,
             end: OplogIndex::from_u64(2),
@@ -9785,5 +10286,1068 @@ fn an_unreadable_oplog_keeps_its_type_through_stream_and_session_errors() {
             .downcast_ref::<WorkerExecutorError>()
             .cloned(),
         Some(expected)
+    );
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn competing_terminals_select_one_event_and_replay_after_restart() {
+    for author in [
+        StreamTerminalAuthor::Guest,
+        StreamTerminalAuthor::Host,
+        StreamTerminalAuthor::Protocol,
+    ] {
+        for failure in [
+            StreamTerminal::Failed(StreamError::Interrupted("source unavailable".into())),
+            StreamTerminal::ConsumerCancelled {
+                details: Some("reader dropped".into()),
+            },
+        ] {
+            let identity = identity();
+            let oplog = Arc::new(TestOplog::default());
+            let live = producer(oplog.clone(), &identity, None).await;
+            let handle = live
+                .register(None, root_registration(&identity))
+                .await
+                .unwrap()
+                .value;
+            let (finished, failed) = tokio::join!(
+                live.end(
+                    None,
+                    handle.stream_id,
+                    0,
+                    StreamTerminalAuthor::Guest,
+                    StreamTerminal::Finished
+                ),
+                live.cancel(handle.stream_id, 0, author, failure.clone()),
+            );
+            assert_ne!(finished.is_ok(), failed.is_ok());
+            let source_won = finished.is_ok();
+            let (selected_author, selected_terminal, loser) = if source_won {
+                (
+                    StreamTerminalAuthor::Guest,
+                    StreamTerminal::Finished,
+                    failed,
+                )
+            } else {
+                (author, failure, finished)
+            };
+            let selected = live.terminal_event(&handle).await.unwrap().unwrap();
+            assert_eq!(
+                loser,
+                Err(StreamStoreError::FencedByTerminal(Box::new(
+                    selected.clone()
+                )))
+            );
+            assert_eq!(oplog.committed_length(), 2);
+            drop(live);
+            let restarted = producer(oplog.clone(), &identity, None).await;
+            let replay = if source_won {
+                restarted
+                    .end(
+                        None,
+                        handle.stream_id,
+                        0,
+                        selected_author,
+                        selected_terminal.clone(),
+                    )
+                    .await
+            } else {
+                restarted
+                    .cancel(
+                        handle.stream_id,
+                        0,
+                        selected_author,
+                        selected_terminal.clone(),
+                    )
+                    .await
+            };
+            assert!(replay.unwrap().replayed);
+            assert_eq!(
+                restarted
+                    .end(
+                        None,
+                        handle.stream_id,
+                        1,
+                        selected_author,
+                        selected_terminal.clone()
+                    )
+                    .await,
+                Err(StreamStoreError::FencedByTerminal(Box::new(
+                    selected.clone()
+                )))
+            );
+            restarted
+                .end_open(
+                    None,
+                    handle.stream_id,
+                    StreamTerminalAuthor::Host,
+                    StreamTerminalOrigin::Control,
+                    StreamTerminal::Finished,
+                )
+                .await
+                .unwrap();
+            restarted
+                .cancel_open(
+                    None,
+                    handle.stream_id,
+                    StreamTerminalAuthor::Host,
+                    StreamTerminal::ConsumerCancelled { details: None },
+                )
+                .await
+                .unwrap();
+            let mut reader = restarted.catch_up(handle, None).await.unwrap();
+            let event = reader.next().await.unwrap().unwrap();
+            assert_eq!(event, selected);
+            assert_eq!(event.terminal_author, Some(selected_author));
+            assert_eq!(
+                event.terminal_origin,
+                Some(if source_won {
+                    StreamTerminalOrigin::Source
+                } else {
+                    StreamTerminalOrigin::Control
+                })
+            );
+            assert_eq!(
+                event.payload,
+                CommittedProducerStreamEventPayload::Terminal(selected_terminal)
+            );
+            assert!(reader.next().await.unwrap().is_none());
+            assert_eq!(oplog.committed_length(), 2);
+        }
+    }
+}
+
+#[test]
+async fn terminal_origin_distinguishes_retries_and_controls_source_cancellation() {
+    for origin in [StreamTerminalOrigin::Source, StreamTerminalOrigin::Control] {
+        for author in [
+            StreamTerminalAuthor::Guest,
+            StreamTerminalAuthor::Host,
+            StreamTerminalAuthor::Protocol,
+        ] {
+            for terminal in [
+                StreamTerminal::Failed(StreamError::Interrupted("source stopped".into())),
+                StreamTerminal::ConsumerCancelled { details: None },
+            ] {
+                let identity = identity();
+                let oplog = Arc::new(TestOplog::default());
+                let live = producer(oplog.clone(), &identity, None).await;
+                let handle = live
+                    .register(None, root_registration(&identity))
+                    .await
+                    .unwrap()
+                    .value;
+                assert!(live.terminal_event(&handle).await.unwrap().is_none());
+                if origin == StreamTerminalOrigin::Source {
+                    live.end(None, handle.stream_id, 0, author, terminal.clone())
+                        .await
+                        .unwrap();
+                } else {
+                    live.cancel(handle.stream_id, 0, author, terminal.clone())
+                        .await
+                        .unwrap();
+                }
+                drop(live);
+                let cold = producer(oplog.clone(), &identity, None).await;
+                let selected = cold.terminal_event(&handle).await.unwrap().unwrap();
+                assert_eq!(selected.terminal_origin, Some(origin));
+                assert_eq!(selected.terminal_author, Some(author));
+                let mut invalid = handle.clone();
+                invalid.expected_producer_fingerprint = AgentFingerprint(Uuid::new_v4());
+                assert_eq!(
+                    cold.terminal_event(&invalid).await,
+                    Err(StreamStoreError::InvalidHandle)
+                );
+                let cancellation = CancellationToken::new();
+                let registration =
+                    cold.register_source_cancellation(handle.stream_id, cancellation.clone());
+                let end = cold
+                    .end(None, handle.stream_id, 0, author, terminal.clone())
+                    .await;
+                let cancel = cold
+                    .cancel(handle.stream_id, 0, author, terminal.clone())
+                    .await;
+                if origin == StreamTerminalOrigin::Source {
+                    assert!(end.unwrap().replayed);
+                    assert_eq!(
+                        cancel,
+                        Err(StreamStoreError::FencedByTerminal(Box::new(
+                            selected.clone()
+                        )))
+                    );
+                } else {
+                    assert_eq!(
+                        end,
+                        Err(StreamStoreError::FencedByTerminal(Box::new(
+                            selected.clone()
+                        )))
+                    );
+                    assert!(cancel.unwrap().replayed);
+                }
+                assert_eq!(
+                    cancellation.is_cancelled(),
+                    origin == StreamTerminalOrigin::Control
+                );
+                cold.unregister_source_cancellation(handle.stream_id, registration);
+                let cancellation = CancellationToken::new();
+                let registration =
+                    cold.register_source_cancellation(handle.stream_id, cancellation.clone());
+                cold.cancel_open(None, handle.stream_id, author, terminal)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    cancellation.is_cancelled(),
+                    origin == StreamTerminalOrigin::Control
+                );
+                cold.unregister_source_cancellation(handle.stream_id, registration);
+                assert_eq!(cold.terminal_event(&handle).await.unwrap(), Some(selected));
+                assert_eq!(oplog.committed_length(), 2);
+            }
+        }
+    }
+}
+
+#[test]
+async fn session_finish_retains_exact_terminal_fences_and_item_retries() {
+    for origin in [StreamTerminalOrigin::Source, StreamTerminalOrigin::Control] {
+        for author in [
+            StreamTerminalAuthor::Guest,
+            StreamTerminalAuthor::Host,
+            StreamTerminalAuthor::Protocol,
+        ] {
+            let identity = identity();
+            let oplog = Arc::new(TestOplog::default());
+            let live = producer(oplog.clone(), &identity, None).await;
+            let handle = live
+                .register(None, root_registration(&identity))
+                .await
+                .unwrap()
+                .value;
+            let payload = StreamItemsPayload::Values(vec![vec![1]]);
+            let written = live
+                .write_items(None, handle.stream_id, 0, payload.clone())
+                .await
+                .unwrap();
+            let terminal = StreamTerminal::Failed(StreamError::Interrupted("winner".into()));
+            if origin == StreamTerminalOrigin::Source {
+                live.end(None, handle.stream_id, 1, author, terminal.clone())
+                    .await
+                    .unwrap();
+            } else {
+                live.cancel(handle.stream_id, 1, author, terminal.clone())
+                    .await
+                    .unwrap();
+            }
+            let selected = live.terminal_event(&handle).await.unwrap().unwrap();
+            assert_eq!(selected.terminal_author, Some(author));
+            assert_eq!(selected.terminal_origin, Some(origin));
+            assert_eq!(selected.producer_sequence, 1);
+            live.finish_session(
+                None,
+                identity.invocation.clone(),
+                None,
+                Err(golem_common::model::durable_stream::SessionFailure::Invocation),
+                StreamTerminalAuthor::Host,
+                StreamTerminal::Failed(StreamError::Trapped("invocation failed".into())),
+            )
+            .await
+            .unwrap();
+            let committed_length = oplog.committed_length();
+            drop(live);
+            let cold = producer(oplog.clone(), &identity, None).await;
+            assert_eq!(
+                cold.ensure_session_accepts_new_events(&identity.invocation)
+                    .await,
+                Err(StreamStoreError::SessionFinished(
+                    identity.invocation.clone()
+                ))
+            );
+            for sequence in [1, 2, 64] {
+                assert_eq!(
+                    cold.write_items(None, handle.stream_id, sequence, payload.clone())
+                        .await,
+                    Err(StreamStoreError::FencedByTerminal(Box::new(
+                        selected.clone()
+                    )))
+                );
+            }
+            let retried = cold
+                .write_items(None, handle.stream_id, 0, payload)
+                .await
+                .unwrap();
+            assert!(retried.replayed);
+            assert_eq!(retried.value, written.value);
+            let retried_terminal = if origin == StreamTerminalOrigin::Source {
+                cold.end(None, handle.stream_id, 1, author, terminal).await
+            } else {
+                cold.cancel(handle.stream_id, 1, author, terminal).await
+            }
+            .unwrap();
+            assert!(retried_terminal.replayed);
+            assert_eq!(retried_terminal.value, selected.offset);
+            assert_eq!(cold.terminal_event(&handle).await.unwrap(), Some(selected));
+            assert_eq!(oplog.committed_length(), committed_length);
+        }
+    }
+}
+
+#[test]
+async fn external_close_retry_does_not_match_a_control_finished_terminal() {
+    for origin in [StreamTerminalOrigin::Source, StreamTerminalOrigin::Control] {
+        let identity = identity();
+        let oplog = Arc::new(TestOplog::default());
+        let live = producer(oplog.clone(), &identity, None).await;
+        let handle = live
+            .register(
+                None,
+                registration(
+                    &identity,
+                    StreamRegistrationCoordinate::Root {
+                        invocation_id: identity.invocation.clone(),
+                        root_kind: StreamRootKind::MethodInput,
+                        recursive_value_path: Vec::new(),
+                    },
+                    StreamSourceKind::ExternalInlineInput,
+                ),
+            )
+            .await
+            .unwrap()
+            .value;
+        if origin == StreamTerminalOrigin::Source {
+            live.append_external_input(
+                None,
+                &identity.invocation,
+                handle.stream_id,
+                None,
+                Some((StreamTerminalAuthor::Protocol, StreamTerminal::Finished)),
+                None,
+            )
+            .await
+            .unwrap();
+        } else {
+            live.end_open(
+                None,
+                handle.stream_id,
+                StreamTerminalAuthor::Protocol,
+                origin,
+                StreamTerminal::Finished,
+            )
+            .await
+            .unwrap();
+        }
+        let cancellation = CancellationToken::new();
+        let registration =
+            live.register_source_cancellation(handle.stream_id, cancellation.clone());
+        let selected = live.terminal_event(&handle).await.unwrap().unwrap();
+        assert_eq!(selected.terminal_origin, Some(origin));
+        assert_eq!(
+            live.cancel(
+                handle.stream_id,
+                0,
+                StreamTerminalAuthor::Protocol,
+                StreamTerminal::Failed(StreamError::Cancelled)
+            )
+            .await,
+            Err(StreamStoreError::FencedByTerminal(Box::new(
+                selected.clone()
+            )))
+        );
+        assert_eq!(
+            cancellation.is_cancelled(),
+            origin == StreamTerminalOrigin::Control
+        );
+        live.unregister_source_cancellation(handle.stream_id, registration);
+        let retry = live
+            .append_external_input(
+                None,
+                &identity.invocation,
+                handle.stream_id,
+                None,
+                Some((StreamTerminalAuthor::Protocol, StreamTerminal::Finished)),
+                None,
+            )
+            .await
+            .unwrap();
+        if origin == StreamTerminalOrigin::Source {
+            assert!(matches!(retry, ExternalAppendOutcome::Duplicate { .. }));
+        } else {
+            assert_eq!(retry, ExternalAppendOutcome::Closed);
+        }
+        assert_eq!(
+            live.terminal_event(&handle).await.unwrap(),
+            Some(selected.clone())
+        );
+        let mut reader = live.catch_up(handle, None).await.unwrap();
+        assert_eq!(reader.next().await.unwrap(), Some(selected));
+        assert!(reader.next().await.unwrap().is_none());
+        assert_eq!(
+            oplog
+                .entries()
+                .iter()
+                .filter(|entry| matches!(entry, OplogEntry::StreamTerminal { .. }))
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
+async fn persisted_duplicate_terminal_is_rejected_during_rebuild() {
+    let identity = identity();
+    let oplog = Arc::new(TestOplog::default());
+    let live = producer(oplog.clone(), &identity, None).await;
+    let handle = live
+        .register(None, root_registration(&identity))
+        .await
+        .unwrap()
+        .value;
+    let local_id = live
+        .index
+        .lock()
+        .await
+        .local_stream_id(handle.stream_id)
+        .unwrap();
+    live.end(
+        None,
+        handle.stream_id,
+        0,
+        StreamTerminalAuthor::Guest,
+        StreamTerminal::Finished,
+    )
+    .await
+    .unwrap();
+    oplog
+        .add_durable_stream_batch(Box::new(move |index| {
+            vec![DurableStreamOplogRecord::Terminal(
+                None,
+                golem_common::model::durable_stream::StreamTerminalRecord {
+                    format_version: DURABLE_STREAM_FORMAT_VERSION,
+                    stream_id: local_id,
+                    sequence: 0,
+                    offset: StreamOffset::new(index, 0),
+                    authored_by: StreamTerminalAuthor::Guest,
+                    origin: StreamTerminalOrigin::Source,
+                    terminal: StreamTerminal::Finished,
+                },
+            )]
+        }))
+        .await
+        .unwrap();
+    oplog.commit(CommitLevel::Always).await.unwrap();
+    assert!(
+        matches!(DurableStreamStore::load(oplog, identity.environment_id, identity.agent_id, identity.fingerprint, None).await, Err(StreamStoreError::AlreadyTerminal(id)) if id == handle.stream_id)
+    );
+}
+
+#[test]
+async fn cancellation_operations_reject_finished_without_appending() {
+    let identity = identity();
+    let oplog = Arc::new(TestOplog::default());
+    let live = producer(oplog.clone(), &identity, None).await;
+    let handle = live
+        .register(None, root_registration(&identity))
+        .await
+        .unwrap()
+        .value;
+    assert!(matches!(
+        live.cancel(
+            handle.stream_id,
+            0,
+            StreamTerminalAuthor::Host,
+            StreamTerminal::Finished
+        )
+        .await,
+        Err(StreamStoreError::EventConflict)
+    ));
+    assert!(matches!(
+        live.cancel_open(
+            None,
+            handle.stream_id,
+            StreamTerminalAuthor::Host,
+            StreamTerminal::Finished
+        )
+        .await,
+        Err(StreamStoreError::EventConflict)
+    ));
+    assert!(matches!(
+        live.commit_cancel_open(
+            None,
+            handle.stream_id,
+            StreamTerminalAuthor::Host,
+            StreamTerminal::Finished
+        )
+        .await,
+        Err(StreamStoreError::EventConflict)
+    ));
+    assert_eq!(oplog.committed_length(), 1);
+}
+
+#[test]
+async fn successful_session_finishes_agent_writers_but_abandons_tool_writers() {
+    for role in [
+        SessionStreamRole::Output,
+        SessionStreamRole::ToolStdout,
+        SessionStreamRole::ToolStderr,
+    ] {
+        let identity = identity();
+        let oplog = Arc::new(TestOplog::default());
+        let live = producer(oplog.clone(), &identity, None).await;
+        let mut request = root_registration(&identity);
+        request.session_mapping = Some(StreamSessionMapping {
+            session_key: identity.invocation.clone(),
+            attachment_id: AttachmentId::primary(
+                identity.environment_id,
+                &identity.agent_id,
+                &identity.invocation.idempotency_key,
+            )
+            .unwrap(),
+            role,
+        });
+        let handle = live.register(None, request).await.unwrap().value;
+        live.finish_session(
+            None,
+            identity.invocation.clone(),
+            None,
+            Ok(()),
+            StreamTerminalAuthor::Host,
+            StreamTerminal::Failed(StreamError::Interrupted("session finished".into())),
+        )
+        .await
+        .unwrap();
+        drop(live);
+        let restarted = producer(oplog, &identity, None).await;
+        let mut reader = restarted.catch_up(handle, None).await.unwrap();
+        let event = reader.next().await.unwrap().unwrap();
+        assert_eq!(event.terminal_author, Some(StreamTerminalAuthor::Host));
+        assert_eq!(event.terminal_origin, Some(StreamTerminalOrigin::Control));
+        assert_eq!(
+            event.payload,
+            CommittedProducerStreamEventPayload::Terminal(if role == SessionStreamRole::Output {
+                StreamTerminal::Finished
+            } else {
+                StreamTerminal::Failed(StreamError::Abandoned)
+            })
+        );
+        assert!(reader.next().await.unwrap().is_none());
+    }
+}
+
+/// The session `RemoteResult` of a non-method target whose payload does not decode is corrupt
+/// history of the producer at that entry. The error names the producer, the entry and the
+/// version byte, and does not show the stored bytes.
+#[test]
+async fn an_undecodable_session_result_payload_names_the_producer_and_its_entry() {
+    use crate::services::oplog::OplogReadError;
+    use golem_common::model::Timestamp;
+
+    let identity = identity();
+    let oplog = Arc::new(TestOplog::default());
+    let store = DurableStreamStore::load(
+        oplog.clone(),
+        identity.environment_id,
+        identity.agent_id,
+        identity.fingerprint,
+        None,
+    )
+    .await
+    .unwrap();
+    let index = oplog
+        .add(OplogEntry::StreamSession {
+            timestamp: Timestamp::now_utc(),
+            entity_parent_start_index: None,
+            summary: None,
+            record: OplogPayload::SerializedInline {
+                bytes: vec![255, 0xA5, 0x5A],
+                cached: None,
+            },
+        })
+        .await
+        .unwrap();
+
+    let error = store
+        .read_invocation_result_value(index, identity.invocation.idempotency_key)
+        .await
+        .expect_err("an undecodable session result must fail the read");
+
+    let StreamStoreError::Unreadable(unreadable) = &error else {
+        panic!("expected an unreadable oplog, got {error:?}");
+    };
+    assert_eq!(unreadable.agent_id, identity.agent_id);
+    assert!(
+        matches!(unreadable.error, OplogReadError::Corruption { .. }),
+        "a payload that does not decode is permanent: {unreadable:?}"
+    );
+    let text = unreadable.to_string();
+    assert!(text.contains(&format!("at oplog index {index}:")), "{text}");
+    assert!(text.contains("invocation result"), "{text}");
+    assert!(
+        text.contains("unknown serialization version: 255"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("165, 90") && !text.contains("a55a"),
+        "the stored bytes stay out of the error: {text}"
+    );
+}
+
+/// The stream readers of a store go by the retained start of its oplog: the load of the stream
+/// index and the refresh of the session control metadata read no entry below the start. With the
+/// full oplog, the same readers read from index 1.
+#[test]
+async fn the_stream_index_and_the_control_refresh_read_from_the_retained_start() {
+    use crate::durable_host::durable_stream::session_state::SessionControlMetadata;
+    use crate::services::oplog::retention::test_oplog::{at, dated_entry, idx, retained_handle};
+    use futures::{StreamExt, TryStreamExt};
+
+    let identity = identity();
+    let physical = Arc::new(TestOplog::default());
+    futures::stream::iter(1..=6)
+        .then(|index| physical.add(dated_entry(index)))
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let handle = registered_stream(
+        OplogIndex::from_u64(5),
+        identity.environment_id,
+        identity.agent_id,
+        identity.fingerprint,
+        root_registration(&identity),
+    )
+    .handle;
+    let session_key = attachment_key(&identity, handle.stream_id).session_key;
+    let read_starts = |retention| {
+        let physical = physical.clone();
+        let identity = &identity;
+        let session_key = &session_key;
+        async move {
+            physical.take_read_ranges();
+            let oplog = retained_handle(physical.clone(), identity.agent_id, retention);
+            let store = DurableStreamStore::load(
+                oplog,
+                identity.environment_id,
+                identity.agent_id,
+                identity.fingerprint,
+                None,
+            )
+            .await
+            .unwrap();
+            let loaded = physical.take_read_ranges();
+            store
+                .refresh_control_metadata(session_key, &mut SessionControlMetadata::default())
+                .await
+                .unwrap();
+            let refreshed = physical.take_read_ranges();
+            (
+                loaded.into_iter().map(|(start, _)| start).min(),
+                refreshed.into_iter().map(|(start, _)| start).min(),
+            )
+        }
+    };
+
+    assert_eq!(read_starts(at(4)).await, (Some(idx(4)), Some(idx(4))));
+    assert_eq!(read_starts(at(1)).await, (Some(idx(1)), Some(idx(1))));
+}
+
+/// A stream registered after the retained start reads its items by handle through the retained
+/// oplog. Each item keeps the offset that its write gave, which holds the original oplog index.
+#[test]
+async fn items_read_after_the_retained_start_keep_their_original_offsets() {
+    use crate::services::oplog::retention::test_oplog::{at, dated_entry, retained_handle};
+    use futures::{StreamExt, TryStreamExt};
+    use golem_common::model::durable_stream::StreamHandleReadRequest;
+
+    let identity = identity();
+    let physical = Arc::new(TestOplog::default());
+    futures::stream::iter(1..=3)
+        .then(|index| physical.add(dated_entry(index)))
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let live = producer(physical.clone(), &identity, None).await;
+    let handle = live
+        .register(None, root_registration(&identity))
+        .await
+        .unwrap()
+        .value;
+    let written = live
+        .write_items(
+            None,
+            handle.stream_id,
+            0,
+            StreamItemsPayload::PackedU8(vec![3, 9, 17]),
+        )
+        .await
+        .unwrap()
+        .value;
+    assert!(
+        written
+            .iter()
+            .all(|offset| offset.producer_oplog_index() > OplogIndex::from_u64(4)),
+        "{written:?}"
+    );
+    drop(live);
+
+    let oplog = retained_handle(physical, identity.agent_id, at(4));
+    let retained = DurableStreamStore::load(
+        oplog,
+        identity.environment_id,
+        identity.agent_id,
+        identity.fingerprint,
+        None,
+    )
+    .await
+    .unwrap();
+    let read = retained
+        .read_by_handle(StreamHandleReadRequest {
+            handle,
+            after: None,
+            max_items: 10,
+            max_bytes: 100,
+            wait_millis: 0,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        read.events
+            .iter()
+            .map(|event| event.offset)
+            .collect::<Vec<_>>(),
+        written
+    );
+}
+
+/// The control metadata starts at the retained start, so an attach of a reader that a record
+/// below the start introduced fails with the expired error that names the start. With the
+/// introducing record at the start, the same attach commits, and a repeat finds the commit.
+#[test]
+async fn an_attach_of_a_reader_introduced_below_the_retained_start_is_expired() {
+    use crate::services::oplog::UnreadableOplog;
+    use crate::services::oplog::retention::test_oplog::{
+        at, dated_entry, expired, retained_handle,
+    };
+    use futures::{StreamExt, TryStreamExt};
+
+    let source_identity = identity();
+    let source = producer(Arc::new(TestOplog::default()), &source_identity, None).await;
+    let handle = source
+        .register(None, root_registration(&source_identity))
+        .await
+        .unwrap()
+        .value;
+    let offsets = source
+        .write_items(
+            None,
+            handle.stream_id,
+            0,
+            StreamItemsPayload::PackedU8(vec![7]),
+        )
+        .await
+        .unwrap()
+        .value;
+    let key = attachment_key(&source_identity, handle.stream_id);
+    let consumer_identity = TestIdentity {
+        environment_id: key.consumer_environment_id,
+        agent_id: key.consumer,
+        fingerprint: key.expected_consumer_fingerprint,
+        invocation: key.consumer_invocation.clone(),
+    };
+    let physical = Arc::new(TestOplog::default());
+    futures::stream::iter(1..=2)
+        .then(|index| physical.add(dated_entry(index)))
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let consumer = producer(physical.clone(), &consumer_identity, None).await;
+    consumer
+        .append_session_record(
+            None,
+            StreamSessionRecord::Mapping(StreamSessionMappingUpdateRecord {
+                format_version: DURABLE_STREAM_FORMAT_VERSION,
+                session_key: StreamRegistrationInvocation::Local(key.session_key.idempotency_key),
+                mapping: StreamBindingRecord {
+                    transport_stream_id: 0,
+                    source: StreamRecordReference::Foreign(handle),
+                    role: SessionStreamRole::Input,
+                },
+            }),
+        )
+        .await
+        .unwrap();
+    let reader_id = LocalStreamReaderId {
+        introducing_oplog_index: consumer.oplog.current_oplog_index().await,
+        binding_slot: 0,
+    };
+    assert_eq!(reader_id.introducing_oplog_index, OplogIndex::from_u64(3));
+    physical.add(dated_entry(4)).await.unwrap();
+    let offset = offsets[0];
+    let attach = |retention| {
+        let physical = physical.clone();
+        let consumer_identity = &consumer_identity;
+        let key = key.clone();
+        async move {
+            let oplog = retained_handle(physical, consumer_identity.agent_id, retention);
+            DurableStreamStore::load(
+                oplog,
+                consumer_identity.environment_id,
+                consumer_identity.agent_id,
+                consumer_identity.fingerprint,
+                None,
+            )
+            .await
+            .unwrap()
+            .commit_source_unavailable_overlay(None, key, reader_id, offset, 0)
+            .await
+        }
+    };
+
+    assert_eq!(
+        attach(at(4)).await,
+        Err(StreamStoreError::Unreadable(UnreadableOplog::new(
+            &consumer_identity.agent_id,
+            expired(4),
+        )))
+    );
+    assert_eq!(attach(at(3)).await, Ok(false), "the attach commits");
+    assert_eq!(attach(at(3)).await, Ok(true), "the repeat finds the commit");
+}
+
+/// The store of `identity` over `physical`, with the start of the oplog at `retention`.
+async fn store_at(
+    physical: Arc<TestOplog>,
+    identity: &TestIdentity,
+    retention: crate::services::oplog::retention::OplogRetention,
+) -> Result<Arc<DurableStreamStore>, StreamStoreError> {
+    let oplog = crate::services::oplog::retention::test_oplog::retained_handle(
+        physical,
+        identity.agent_id,
+        retention,
+    );
+    DurableStreamStore::load(
+        oplog,
+        identity.environment_id,
+        identity.agent_id,
+        identity.fingerprint,
+        None,
+    )
+    .await
+}
+
+/// An oplog of jumps from index 1 to `last`, with a stream registered after them.
+async fn stream_registered_after(
+    last: u64,
+    identity: &TestIdentity,
+) -> (
+    Arc<TestOplog>,
+    Arc<DurableStreamStore>,
+    golem_common::base_model::durable_stream::DurableStreamHandle,
+) {
+    use crate::services::oplog::retention::test_oplog::dated_entry;
+    use futures::{StreamExt, TryStreamExt};
+
+    let physical = Arc::new(TestOplog::default());
+    futures::stream::iter(1..=last)
+        .then(|index| physical.add(dated_entry(index)))
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let live = producer(physical.clone(), identity, None).await;
+    let handle = live
+        .register(None, root_registration(identity))
+        .await
+        .unwrap()
+        .value;
+    assert_eq!(
+        physical.current_oplog_index().await,
+        OplogIndex::from_u64(last + 1),
+        "the registration is the entry after the jumps"
+    );
+    (physical, live, handle)
+}
+
+/// The index of a store folds the oplog from the retained start. A record at or after the start
+/// that references a registration below it gives the expired error with the start, not corrupt
+/// history. With the registration at the start, the same oplog loads.
+#[test]
+async fn a_record_that_references_a_registration_below_the_retained_start_is_expired() {
+    use crate::services::oplog::UnreadableOplog;
+    use crate::services::oplog::retention::test_oplog::{at, expired};
+
+    let identity = identity();
+    let (physical, live, handle) = stream_registered_after(3, &identity).await;
+    live.write_items(
+        None,
+        handle.stream_id,
+        0,
+        StreamItemsPayload::PackedU8(vec![1]),
+    )
+    .await
+    .unwrap();
+    drop(live);
+
+    assert_eq!(
+        store_at(physical.clone(), &identity, at(5)).await.err(),
+        Some(StreamStoreError::Unreadable(UnreadableOplog::new(
+            &identity.agent_id,
+            expired(5)
+        )))
+    );
+    assert!(store_at(physical, &identity, at(4)).await.is_ok());
+}
+
+/// The index of a local stream id that the fold did not see: below the retained start it is
+/// expired with the start; at or after the start, or in an index with no retention, it is corrupt
+/// history.
+#[test]
+fn an_unknown_local_stream_is_expired_only_below_the_retained_start() {
+    use crate::services::oplog::UnreadableOplog;
+    use crate::services::oplog::retention::test_oplog::{at, expired, idx};
+
+    let identity = identity();
+    let index = ProducerStreamIndex::retained_by(identity.agent_id, at(4));
+    assert_eq!(
+        index.runtime_stream_id(LocalStreamId(idx(3))),
+        Err(StreamStoreError::Unreadable(UnreadableOplog::new(
+            &identity.agent_id,
+            expired(4)
+        )))
+    );
+    assert!(matches!(
+        index.runtime_stream_id(LocalStreamId(idx(4))),
+        Err(StreamStoreError::CorruptHistory(_))
+    ));
+    assert!(matches!(
+        ProducerStreamIndex::retained_by(
+            crate::durable_host::durable_stream::tests::identity().agent_id,
+            OplogRetention::FULL,
+        )
+        .runtime_stream_id(LocalStreamId(idx(3))),
+        Err(StreamStoreError::CorruptHistory(_))
+    ));
+}
+
+/// A handle of a stream that the store does not know needs the oplog below the retained start
+/// to check it, so it is expired with the start. With the registration at the start, the handle
+/// is valid, and with the full oplog an unknown handle is not valid.
+#[test]
+async fn a_handle_of_a_stream_registered_below_the_retained_start_is_expired() {
+    use crate::services::oplog::UnreadableOplog;
+    use crate::services::oplog::retention::test_oplog::{at, dated_entry, expired};
+
+    let identity = identity();
+    let (physical, live, handle) = stream_registered_after(3, &identity).await;
+    drop(live);
+    physical.add(dated_entry(5)).await.unwrap();
+
+    let retained = store_at(physical.clone(), &identity, at(5)).await.unwrap();
+    assert_eq!(
+        retained.validate_handle(&handle).await,
+        Err(StreamStoreError::Unreadable(UnreadableOplog::new(
+            &identity.agent_id,
+            expired(5)
+        )))
+    );
+    let at_the_start = store_at(physical.clone(), &identity, at(4)).await.unwrap();
+    assert_eq!(at_the_start.validate_handle(&handle).await, Ok(()));
+    let mut unknown = handle.clone();
+    unknown.stream_id = StreamId(uuid::Uuid::from_u128(7));
+    let full = store_at(
+        physical,
+        &identity,
+        crate::services::oplog::retention::OplogRetention::FULL,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        full.validate_handle(&unknown).await,
+        Err(StreamStoreError::InvalidHandle)
+    );
+}
+
+/// A cursor after an item below the retained start is expired with the start, not an unavailable
+/// cursor. A cursor at an item after the start is valid.
+#[test]
+async fn a_cursor_below_the_retained_start_is_expired() {
+    use crate::services::oplog::UnreadableOplog;
+    use crate::services::oplog::retention::test_oplog::{at, expired, idx};
+
+    let identity = identity();
+    let (physical, live, handle) = stream_registered_after(3, &identity).await;
+    let written = live
+        .write_items(
+            None,
+            handle.stream_id,
+            0,
+            StreamItemsPayload::PackedU8(vec![1, 2]),
+        )
+        .await
+        .unwrap()
+        .value;
+    drop(live);
+
+    let retained = store_at(physical, &identity, at(4)).await.unwrap();
+    assert_eq!(
+        retained
+            .validate_cursor(handle.stream_id, Some(StreamOffset::new(idx(3), 0)))
+            .await,
+        Err(StreamStoreError::Unreadable(UnreadableOplog::new(
+            &identity.agent_id,
+            expired(4)
+        )))
+    );
+    assert_eq!(
+        retained
+            .validate_cursor(handle.stream_id, Some(written[0]))
+            .await,
+        Ok(())
+    );
+}
+
+/// The refresh of the consumer journals walks the oplog after the indexed coverage from the
+/// retained start, not from index 1.
+#[test]
+async fn the_consumer_journal_refresh_reads_from_the_retained_start() {
+    use crate::services::oplog::retention::test_oplog::{at, dated_entry, idx};
+    use futures::{StreamExt, TryStreamExt};
+
+    let identity = identity();
+    let physical = Arc::new(TestOplog::default());
+    futures::stream::iter(1..=4)
+        .then(|index| physical.add(dated_entry(index)))
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let store = store_at(physical.clone(), &identity, at(3)).await.unwrap();
+    physical.take_read_ranges();
+    let record = consumer_item_record(
+        StreamRegistrationInvocation::Local(identity.invocation.idempotency_key),
+        LocalStreamReaderId {
+            introducing_oplog_index: idx(3),
+            binding_slot: 0,
+        },
+        StreamOffset::new(idx(90), 0),
+        0,
+        vec![1],
+        false,
+    );
+    assert_eq!(
+        store
+            .refresh_consumer_journals(
+                &mut ProducerStreamIndex::retained_by(
+                    crate::durable_host::durable_stream::tests::identity().agent_id,
+                    OplogRetention::FULL,
+                ),
+                &[record]
+            )
+            .await,
+        Ok(())
+    );
+    assert_eq!(
+        physical
+            .take_read_ranges()
+            .into_iter()
+            .map(|(start, _)| start)
+            .min(),
+        Some(idx(3))
     );
 }

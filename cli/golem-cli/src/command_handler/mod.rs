@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use self::invocation::InvocationCommandHandler;
 use self::resource_definition::ResourceDefinitionCommandHandler;
 use self::retry_policy::RetryPolicyCommandHandler;
 use self::secret::SecretCommandHandler;
@@ -21,6 +22,7 @@ pub(crate) use self::ssh::{
 };
 use self::tool::ToolCommandHandler;
 use crate::command::agent_type::AgentTypeSubcommand;
+use crate::command::mcp::McpSubcommand;
 #[cfg(feature = "server-commands")]
 use crate::command::server::ServerSubcommand;
 use crate::command::tool::ToolSubcommand;
@@ -32,7 +34,7 @@ use crate::command_handler::account::limits::AccountLimitsCommandHandler;
 use crate::command_handler::account::permission_share::AccountPermissionShareCommandHandler;
 use crate::command_handler::account::usage::AccountUsageCommandHandler;
 use crate::command_handler::agent::AgentCommandHandler;
-pub(crate) use crate::command_handler::agent::stream::{AgentStreamConsumer, AgentStreamItem};
+pub(crate) use crate::command_handler::agent::{AgentStreamConsumer, AgentStreamItem};
 use crate::command_handler::api::ApiCommandHandler;
 use crate::command_handler::api::deployment::ApiDeploymentCommandHandler;
 use crate::command_handler::api::domain::ApiDomainCommandHandler;
@@ -43,7 +45,7 @@ use crate::command_handler::bridge::BridgeCommandHandler;
 use crate::command_handler::card::CardCommandHandler;
 use crate::command_handler::component::ComponentCommandHandler;
 use crate::command_handler::environment::EnvironmentCommandHandler;
-use crate::command_handler::interactive::InteractiveHandler;
+use crate::command_handler::interactive::{InteractiveHandler, refuse_prompts};
 use crate::command_handler::log::LogHandler;
 use crate::command_handler::log::render_structured_document;
 use crate::command_handler::partial_match::ErrorHandler;
@@ -64,7 +66,6 @@ use crate::{command_name, init_tracing};
 use anyhow::anyhow;
 use clap::CommandFactory;
 use clap_complete::Shell;
-#[cfg(feature = "server-commands")]
 use clap_verbosity_flag::Verbosity;
 use colored::control::SHOULD_COLORIZE;
 use std::marker::PhantomData;
@@ -84,7 +85,9 @@ mod card;
 mod component;
 mod environment;
 pub(crate) mod interactive;
-mod log;
+mod invocation;
+pub(crate) mod log;
+mod mcp;
 mod partial_match;
 mod plugin;
 mod profile;
@@ -106,6 +109,7 @@ pub trait CommandHandlerHooks: Sync + Send {
         &self,
         ctx: Arc<Context>,
         subcommand: ServerSubcommand,
+        verbosity: Verbosity,
     ) -> impl std::future::Future<Output = anyhow::Result<()>>;
 
     // Used for auto starting the default server
@@ -160,8 +164,20 @@ impl<Hooks: CommandHandlerHooks + 'static> CommandHandler<Hooks> {
         command_parse_result: GolemCliCommandParseResult,
         hooks: Arc<Hooks>,
     ) -> ExitCode {
+        Self::handle_with_tracing(command_parse_result, hooks, init_tracing).await
+    }
+
+    async fn handle_with_tracing(
+        command_parse_result: GolemCliCommandParseResult,
+        hooks: Arc<Hooks>,
+        initialize: impl FnOnce(Verbosity, bool),
+    ) -> ExitCode {
+        #[cfg(feature = "server-commands")]
+        let server_run = requires_executor_runtime(&command_parse_result);
+        #[cfg(not(feature = "server-commands"))]
+        let server_run = false;
         let result = match command_parse_result {
-            GolemCliCommandParseResult::FullMatch(command) => {
+            GolemCliCommandParseResult::FullMatch(mut command) => {
                 // A server must outlive the reader of its console. Any other command ends once
                 // nobody reads its output. The rule is set before anything can write a
                 // diagnostic.
@@ -169,7 +185,14 @@ impl<Hooks: CommandHandlerHooks + 'static> CommandHandler<Hooks> {
                 let is_server = matches!(command.subcommand, GolemCliSubcommand::Server { .. });
                 #[cfg(not(feature = "server-commands"))]
                 let is_server = false;
-                if is_server {
+                // The MCP server's stdout carries JSON-RPC, so its own messages go to stderr,
+                // as they do for JSON output, and nothing may wait for an answer at a terminal.
+                let is_mcp_server = matches!(command.subcommand, GolemCliSubcommand::Mcp { .. });
+                if is_mcp_server {
+                    command.global_flags.format = Some(Format::Json);
+                    refuse_prompts();
+                }
+                if is_server || is_mcp_server {
                     OutputLifecycle::keep_running();
                 }
 
@@ -194,9 +217,11 @@ impl<Hooks: CommandHandlerHooks + 'static> CommandHandler<Hooks> {
                 #[cfg(not(feature = "server-commands"))]
                 let pretty_mode = false;
 
-                init_tracing(verbosity, pretty_mode);
+                if !server_run {
+                    initialize(verbosity, pretty_mode);
+                }
 
-                if !is_server {
+                if !is_server && !is_mcp_server {
                     OutputLifecycle::watch_stdout();
                 }
 
@@ -237,7 +262,7 @@ impl<Hooks: CommandHandlerHooks + 'static> CommandHandler<Hooks> {
                 fallback_command,
                 partial_match,
             } => {
-                init_tracing(fallback_command.global_flags.verbosity(), false);
+                initialize(fallback_command.global_flags.verbosity(), false);
 
                 debug!(partial_match = ?partial_match, "Partial match");
                 debug_log_parse_error(&error);
@@ -266,7 +291,7 @@ impl<Hooks: CommandHandlerHooks + 'static> CommandHandler<Hooks> {
                 error,
                 fallback_command,
             } => {
-                init_tracing(fallback_command.global_flags.verbosity(), false);
+                initialize(fallback_command.global_flags.verbosity(), false);
                 debug_log_parse_error(&error);
                 OutputLifecycle::handle_print(error.print());
 
@@ -315,6 +340,26 @@ impl<Hooks: CommandHandlerHooks + 'static> CommandHandler<Hooks> {
                         .app_handler()
                         .cmd_build(component_name, build_args)
                         .await
+                }
+                GolemCliSubcommand::Install {
+                    source,
+                    trust_store,
+                } => {
+                    crate::package::install(&ctx.global_flags, &source, trust_store.as_deref())
+                        .await
+                }
+                GolemCliSubcommand::Package {
+                    subcommand: crate::command::PackageSubcommand::Pack { output },
+                } => {
+                    let ctx = ctx.get_or_init().await?;
+                    let (report, bytes) = ctx.component_handler().pack_application().await?;
+                    crate::package::write_package(&output, &bytes)?;
+                    ctx.log_handler().log_output(report)
+                }
+                GolemCliSubcommand::Publish { dry_run: _ } => {
+                    let ctx = ctx.get_or_init().await?;
+                    let (report, _) = ctx.component_handler().pack_application().await?;
+                    ctx.log_handler().log_output(report)
                 }
                 GolemCliSubcommand::GenerateBridge {
                     language,
@@ -514,8 +559,11 @@ impl<Hooks: CommandHandlerHooks + 'static> CommandHandler<Hooks> {
                 }
                 #[cfg(feature = "server-commands")]
                 GolemCliSubcommand::Server { subcommand } => {
+                    let verbosity = ctx.global_flags.verbosity();
                     let (context, hooks) = ctx.get_or_init_with_hooks().await?;
-                    hooks.handler_server_commands(context, subcommand).await
+                    hooks
+                        .handler_server_commands(context, subcommand, verbosity)
+                        .await
                 }
                 GolemCliSubcommand::Account { subcommand } => {
                     ctx.get_or_init()
@@ -545,6 +593,13 @@ impl<Hooks: CommandHandlerHooks + 'static> CommandHandler<Hooks> {
                         .handle_command(subcommand)
                         .await
                 }
+                GolemCliSubcommand::Invocation { subcommand } => {
+                    ctx.get_or_init()
+                        .await?
+                        .invocation_handler()
+                        .handle_command(subcommand)
+                        .await
+                }
                 GolemCliSubcommand::RetryPolicy { subcommand } => {
                     ctx.get_or_init()
                         .await?
@@ -559,6 +614,9 @@ impl<Hooks: CommandHandlerHooks + 'static> CommandHandler<Hooks> {
                         .handle_command(subcommand)
                         .await
                 }
+                GolemCliSubcommand::Mcp { subcommand } => match subcommand {
+                    McpSubcommand::Serve => Self::cmd_mcp_serve(ctx).await,
+                },
                 GolemCliSubcommand::OutputSchema { types, output_type } => Self::cmd_output_schema(
                     ctx.global_flags.format.unwrap_or_default(),
                     types,
@@ -567,6 +625,10 @@ impl<Hooks: CommandHandlerHooks + 'static> CommandHandler<Hooks> {
                 GolemCliSubcommand::Completion { shell } => Self::cmd_completion(shell),
             }
         })
+    }
+
+    async fn cmd_mcp_serve(ctx: &mut LazyContext<Hooks>) -> anyhow::Result<()> {
+        mcp::serve(ctx).await
     }
 
     fn cmd_output_schema(
@@ -648,6 +710,18 @@ impl<Hooks: CommandHandlerHooks + 'static> LazyContext<Hooks> {
         }
     }
 
+    fn with_context(
+        global_flags: GolemCliGlobalFlags,
+        hooks: Arc<Hooks>,
+        ctx: Arc<Context>,
+    ) -> Self {
+        Self {
+            global_flags,
+            hooks,
+            ctx: Some(ctx),
+        }
+    }
+
     // Context-free commands such as `output-schema` and `completion` must not
     // call this; all contextual command arms initialize through this method.
     async fn get_or_init(&mut self) -> anyhow::Result<Arc<Context>> {
@@ -685,6 +759,7 @@ pub trait Handlers {
     fn account_usage_handler(&self) -> AccountUsageCommandHandler;
     fn secret_handler(&self) -> SecretCommandHandler;
     fn retry_policy_handler(&self) -> RetryPolicyCommandHandler;
+    fn invocation_handler(&self) -> InvocationCommandHandler;
     fn resource_definition_handler(&self) -> ResourceDefinitionCommandHandler;
     fn api_domain_handler(&self) -> ApiDomainCommandHandler;
     fn api_deployment_handler(&self) -> ApiDeploymentCommandHandler;
@@ -731,6 +806,10 @@ impl Handlers for Arc<Context> {
 
     fn retry_policy_handler(&self) -> RetryPolicyCommandHandler {
         RetryPolicyCommandHandler::new(self.clone())
+    }
+
+    fn invocation_handler(&self) -> InvocationCommandHandler {
+        InvocationCommandHandler::new(self.clone())
     }
 
     fn resource_definition_handler(&self) -> ResourceDefinitionCommandHandler {
@@ -833,39 +912,7 @@ fn debug_log_parse_error(error: &clap::Error) {
 }
 
 #[cfg(all(test, feature = "server-commands"))]
-mod tests {
-    use super::requires_executor_runtime;
-    use crate::command::GolemCliCommand;
-    use test_r::test;
-
-    fn requires_executor_runtime_for(args: &[&str]) -> bool {
-        let result = GolemCliCommand::try_parse_from_lenient(args, true);
-        requires_executor_runtime(&result)
-    }
-
-    #[test]
-    fn server_runtime_is_selected_only_for_parsed_server_run() {
-        assert!(requires_executor_runtime_for(&["golem", "server", "run"]));
-        assert!(requires_executor_runtime_for(&[
-            "golem",
-            "--verbose",
-            "server",
-            "run"
-        ]));
-
-        assert!(!requires_executor_runtime_for(&[
-            "golem", "server", "clean"
-        ]));
-        assert!(!requires_executor_runtime_for(&[
-            "golem", "server", "run", "--help"
-        ]));
-        assert!(!requires_executor_runtime_for(&[
-            "golem", "server", "invalid"
-        ]));
-        assert!(!requires_executor_runtime_for(&["golem", "templates"]));
-        assert!(!requires_executor_runtime_for(&["golem"]));
-    }
-}
+mod tests;
 
 #[cfg(test)]
 mod raw_tool_output_tests {

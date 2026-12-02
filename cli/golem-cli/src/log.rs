@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock, RwLock};
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
 use terminal_size::terminal_size;
 use textwrap::WordSplitter;
@@ -59,7 +60,7 @@ pub fn terminal_width() -> u16 {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Output {
+pub enum Output {
     Stdout,
     Stderr,
     None,
@@ -273,25 +274,6 @@ impl Default for LogCapture {
     }
 }
 
-/// Controls messages held by the active command until they are needed or can be discarded.
-pub(crate) struct DeferredLog;
-
-impl DeferredLog {
-    pub(crate) fn release() {
-        let context = active_log_context();
-        if context.output() == Output::BufferedUntilErr {
-            context.set_output(Output::Stderr);
-        }
-    }
-
-    pub(crate) fn discard() {
-        let context = active_log_context();
-        if context.output() == Output::BufferedUntilErr {
-            context.take_buffered_lines();
-        }
-    }
-}
-
 fn active_log_context() -> LogContext {
     CURRENT_LOG_CONTEXT
         .try_with(Clone::clone)
@@ -408,13 +390,13 @@ impl Drop for LogIndent {
     }
 }
 
-pub(crate) struct LogOutput {
+pub struct LogOutput {
     context: LogContext,
     prev_output: Output,
 }
 
 impl LogOutput {
-    pub(crate) fn new(output: Output) -> Self {
+    pub fn new(output: Output) -> Self {
         let context = active_log_context();
         let prev_output = context.output();
         context.set_output(output);
@@ -689,18 +671,14 @@ fn release_ends_process(remaining_holds: usize, reader_gone_recorded: bool) -> b
     remaining_holds == 0 && reader_gone_recorded
 }
 
-/// Switches the raw mode of the terminal off, if this process switched it on. A prompt switches
-/// it on and cannot switch it off when the process ends at once. A terminal mode that another
-/// program set, such as a pager that reads the output, stays as it is.
-#[cfg(unix)]
-fn leave_raw_mode() {
-    if crossterm::terminal::is_raw_mode_enabled().unwrap_or(false) {
-        let _ = crossterm::terminal::disable_raw_mode();
-    }
+#[cfg(not(unix))]
+mod platform {
+    pub(super) fn leave_raw_mode() {}
+    pub fn watch_for_closed_stdout() {}
 }
 
-#[cfg(not(unix))]
-fn leave_raw_mode() {}
+use platform::leave_raw_mode;
+pub use platform::*;
 
 /// What happened to bytes written to a standard stream.
 #[derive(Debug, PartialEq, Eq)]
@@ -723,45 +701,52 @@ fn write_and_flush(out: &mut impl Write, bytes: &[u8]) -> std::io::Result<Writte
     outcome_of(out.write_all(bytes).and_then(|()| out.flush()))
 }
 
-/// Finds out without a write whether the reader of stdout has gone. Only a pipe or a socket
-/// whose peer has closed reports an error or a hang-up here; a terminal, a file, a pipe with a
-/// live reader and a socket whose peer only stopped writing do not.
 #[cfg(unix)]
-pub fn stdout_reader_gone() -> bool {
-    peer_gone(rustix::stdio::stdout())
-}
+mod platform {
+    use super::end_for_closed_output;
 
-#[cfg(unix)]
-fn peer_gone(fd: std::os::fd::BorrowedFd<'_>) -> bool {
-    use rustix::event::{PollFd, PollFlags, poll};
-
-    let mut fds = [PollFd::from_borrowed_fd(fd, PollFlags::OUT)];
-    matches!(poll(&mut fds, Some(&rustix::time::Timespec::default())), Ok(ready) if ready > 0)
-        && fds[0].revents().intersects(PollFlags::ERR | PollFlags::HUP)
-}
-
-/// How often the watch for a closed stdout asks the operating system.
-#[cfg(unix)]
-const STDOUT_WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
-
-/// Ends the process when the reader of stdout has gone, also while the command writes nothing.
-/// Where the operating system cannot be asked, the process ends at its next write.
-#[cfg(unix)]
-pub fn watch_for_closed_stdout() {
-    tokio::spawn(async {
-        let mut interval = tokio::time::interval(STDOUT_WATCH_INTERVAL);
-        loop {
-            interval.tick().await;
-            if stdout_reader_gone() {
-                end_for_closed_output();
-                return;
-            }
+    /// Switches the raw mode of the terminal off, if this process switched it on. A prompt switches
+    /// it on and cannot switch it off when the process ends at once. A terminal mode that another
+    /// program set, such as a pager that reads the output, stays as it is.
+    pub(super) fn leave_raw_mode() {
+        if crossterm::terminal::is_raw_mode_enabled().unwrap_or(false) {
+            let _ = crossterm::terminal::disable_raw_mode();
         }
-    });
-}
+    }
 
-#[cfg(not(unix))]
-pub fn watch_for_closed_stdout() {}
+    /// Finds out without a write whether the reader of stdout has gone. Only a pipe or a socket
+    /// whose peer has closed reports an error or a hang-up here; a terminal, a file, a pipe with a
+    /// live reader and a socket whose peer only stopped writing do not.
+    pub fn stdout_reader_gone() -> bool {
+        peer_gone(rustix::stdio::stdout())
+    }
+
+    pub(super) fn peer_gone(fd: std::os::fd::BorrowedFd<'_>) -> bool {
+        use rustix::event::{PollFd, PollFlags, poll};
+
+        let mut fds = [PollFd::from_borrowed_fd(fd, PollFlags::OUT)];
+        matches!(poll(&mut fds, Some(&rustix::time::Timespec::default())), Ok(ready) if ready > 0)
+            && fds[0].revents().intersects(PollFlags::ERR | PollFlags::HUP)
+    }
+
+    /// How often the watch for a closed stdout asks the operating system.
+    const STDOUT_WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+    /// Ends the process when the reader of stdout has gone, also while the command writes nothing.
+    /// Where the operating system cannot be asked, the process ends at its next write.
+    pub fn watch_for_closed_stdout() {
+        tokio::spawn(async {
+            let mut interval = tokio::time::interval(STDOUT_WATCH_INTERVAL);
+            loop {
+                interval.tick().await;
+                if stdout_reader_gone() {
+                    end_for_closed_output();
+                    return;
+                }
+            }
+        });
+    }
+}
 
 fn line_bytes(line: impl Display) -> Vec<u8> {
     format!("{line}\n").into_bytes()
@@ -782,7 +767,135 @@ impl StandardStream {
     }
 }
 
+/// The most stdout that an [`OutputCapture`] keeps for one call.
+pub const OUTPUT_CAPTURE_LIMIT: usize = 4 * 1024 * 1024;
+
+#[derive(Default)]
+struct CapturedOutput {
+    /// The number of the call that the capture keeps output for.
+    call: u64,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    /// The call printed more than [`OUTPUT_CAPTURE_LIMIT`] to stdout.
+    overflowed: bool,
+    /// Cancelled when the call overflows.
+    on_overflow: CancellationToken,
+}
+
+impl CapturedOutput {
+    fn keep(&mut self, stream: StandardStream, bytes: &[u8]) {
+        let kept = match stream {
+            StandardStream::Stdout => &mut self.stdout,
+            StandardStream::Stderr => &mut self.stderr,
+        };
+        if kept.len() + bytes.len() <= OUTPUT_CAPTURE_LIMIT {
+            kept.extend_from_slice(bytes);
+        } else if matches!(stream, StandardStream::Stdout) && !self.overflowed {
+            self.overflowed = true;
+            self.on_overflow.cancel();
+        }
+    }
+}
+
+static OUTPUT_CAPTURE: std::sync::Mutex<Option<CapturedOutput>> = std::sync::Mutex::new(None);
+
+/// While it lives, what this module would write to stdout is kept instead, and what it writes to
+/// stderr is written and also kept. `golem mcp serve` holds one, because its stdout carries
+/// JSON-RPC: a command that it runs prints its JSON output into the capture, and the messages that
+/// the command logged are kept for the tool call's error.
+pub struct OutputCapture(());
+
+impl OutputCapture {
+    pub fn new() -> Self {
+        *OUTPUT_CAPTURE.lock().unwrap() = Some(CapturedOutput::default());
+        Self(())
+    }
+
+    /// The stdout and stderr bytes kept since the capture started or since the last call.
+    /// The call stays the same: a writer of this call still writes into the capture.
+    pub fn take(&self) -> (Vec<u8>, Vec<u8>) {
+        let mut capture = OUTPUT_CAPTURE.lock().unwrap();
+        let captured = capture.as_mut().expect("output capture is active");
+        (
+            std::mem::take(&mut captured.stdout),
+            std::mem::take(&mut captured.stderr),
+        )
+    }
+
+    /// Starts to keep the output of a new call: drops what is kept, and drops what a writer of an
+    /// earlier call writes from now on. When the call prints more than [`OUTPUT_CAPTURE_LIMIT`]
+    /// to stdout, the capture keeps no more of it and cancels `on_overflow`.
+    pub fn start_call(&self, on_overflow: CancellationToken) {
+        let mut capture = OUTPUT_CAPTURE.lock().unwrap();
+        let captured = capture.as_mut().expect("output capture is active");
+        *captured = CapturedOutput {
+            call: captured.call + 1,
+            on_overflow,
+            ..CapturedOutput::default()
+        };
+    }
+
+    /// Whether the current call printed more than [`OUTPUT_CAPTURE_LIMIT`] to stdout.
+    pub fn overflowed(&self) -> bool {
+        OUTPUT_CAPTURE
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|captured| captured.overflowed)
+    }
+}
+
+/// The call that the active [`OutputCapture`] keeps output for, for a writer that can outlive
+/// the command that started it.
+#[derive(Clone, Copy)]
+pub(crate) struct StdoutCaptureTicket(Option<u64>);
+
+pub(crate) fn stdout_capture_ticket() -> StdoutCaptureTicket {
+    StdoutCaptureTicket(OUTPUT_CAPTURE.lock().unwrap().as_ref().map(|c| c.call))
+}
+
+impl Default for OutputCapture {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for OutputCapture {
+    fn drop(&mut self) {
+        *OUTPUT_CAPTURE.lock().unwrap() = None;
+    }
+}
+
+/// Keeps bytes for stdout in the active [`OutputCapture`], for a writer that does not go through
+/// this module and that took `ticket` when it started. Returns `true` when they must not be
+/// written: they are kept, or they are dropped because the ticket's call has ended.
+pub(crate) fn capture_stdout(ticket: StdoutCaptureTicket, bytes: &[u8]) -> bool {
+    let Some(call) = ticket.0 else {
+        return capture(StandardStream::Stdout, bytes);
+    };
+    if let Some(captured) = OUTPUT_CAPTURE.lock().unwrap().as_mut()
+        && captured.call == call
+    {
+        captured.keep(StandardStream::Stdout, bytes);
+    }
+    true
+}
+
+/// Keeps the bytes in the active [`OutputCapture`]. Returns `true` when they must not be written.
+fn capture(stream: StandardStream, bytes: &[u8]) -> bool {
+    match OUTPUT_CAPTURE.lock().unwrap().as_mut() {
+        Some(captured) => {
+            captured.keep(stream, bytes);
+            matches!(stream, StandardStream::Stdout)
+        }
+        None => false,
+    }
+}
+
 fn try_write_to(stream: StandardStream, bytes: &[u8]) -> std::io::Result<()> {
+    if capture(stream, bytes) {
+        return Ok(());
+    }
     let written = match stream {
         StandardStream::Stdout => write_and_flush(&mut std::io::stdout().lock(), bytes),
         StandardStream::Stderr => write_and_flush(&mut std::io::stderr().lock(), bytes),
@@ -850,9 +963,27 @@ pub fn tracing_writer() -> TracingWriter {
     }
 }
 
-pub(crate) fn set_log_output(output: Output) {
+pub fn set_log_output(output: Output) {
     debug!(output=?output, "set log output");
     active_log_context().set_output(output);
+}
+
+/// Shows the messages held back by [`Output::BufferedUntilErr`] now, and stops holding later
+/// ones. For when the user has to see and act on a message, such as a link to log in with.
+pub fn release_held_log() {
+    let context = active_log_context();
+    if context.output() == Output::BufferedUntilErr {
+        context.set_output(Output::Stderr);
+    }
+}
+
+/// Drops the messages held back by [`Output::BufferedUntilErr`], for a command that ended
+/// without an error of the CLI's own.
+pub fn discard_held_log() {
+    let context = active_log_context();
+    if context.output() == Output::BufferedUntilErr {
+        context.take_buffered_lines();
+    }
 }
 
 /// Renders an error for structured (JSON / YAML / TOON) output: the full context chain, with
@@ -1083,11 +1214,12 @@ impl LogColorize for Utf8PathBuf {
 #[cfg(test)]
 mod tests {
     use super::{
-        LogContext, LogIndent, LogOutput, Output, active_log_context, current_indent_width,
-        error_message_for_output, log_action, log_preformatted, log_table, logln,
-        message_for_output,
+        LogContext, LogIndent, LogOutput, Output, Written, active_log_context,
+        current_indent_width, error_message_for_output, log_action, log_preformatted, log_table,
+        logln, message_for_output, outcome_of, release_ends_process,
     };
     use anyhow::anyhow;
+    use std::io::{Error, ErrorKind};
     use std::sync::{LazyLock, Mutex};
     use test_r::test;
 
@@ -1295,6 +1427,68 @@ mod tests {
             assert_eq!(lines.len(), 1);
             assert!(lines[0].ends_with("still logged"));
         });
+    }
+
+    #[test]
+    fn the_release_of_a_hold_keeps_the_process_while_another_hold_exists() {
+        assert!(!release_ends_process(1, true));
+    }
+
+    #[test]
+    fn the_release_of_a_hold_keeps_the_process_while_the_reader_is_there() {
+        assert!(!release_ends_process(0, false));
+    }
+
+    #[test]
+    fn the_result_of_a_library_print_tells_a_gone_reader_from_another_error() {
+        assert_eq!(outcome_of(Ok(())).unwrap(), Written::Done);
+        assert_eq!(
+            outcome_of(Err(Error::from(ErrorKind::BrokenPipe))).unwrap(),
+            Written::ReaderGone
+        );
+        assert_eq!(
+            outcome_of(Err(Error::from(ErrorKind::PermissionDenied)))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::PermissionDenied
+        );
+    }
+
+    #[cfg(unix)]
+    mod unix {
+        use crate::log::platform as probe;
+        use test_r::test;
+
+        #[test]
+        fn a_pipe_whose_reader_has_gone_is_detected_without_a_write() {
+            use std::os::fd::AsFd;
+
+            let (reader, writer) = std::io::pipe().unwrap();
+            assert!(!probe::peer_gone(writer.as_fd()));
+            drop(reader);
+            assert!(probe::peer_gone(writer.as_fd()));
+        }
+
+        #[test]
+        fn a_file_and_a_live_socket_are_not_detected_as_gone() {
+            use std::os::fd::AsFd;
+
+            let file = tempfile::tempfile().unwrap();
+            assert!(!probe::peer_gone(file.as_fd()));
+
+            let (live, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+            assert!(!probe::peer_gone(live.as_fd()));
+        }
+
+        #[test]
+        fn a_socket_whose_peer_stopped_writing_but_still_reads_is_not_detected_as_gone() {
+            use std::net::Shutdown;
+            use std::os::fd::AsFd;
+
+            let (ours, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+            peer.shutdown(Shutdown::Write).unwrap();
+            assert!(!probe::peer_gone(ours.as_fd()));
+        }
     }
 
     #[test]

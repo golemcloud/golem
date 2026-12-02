@@ -13,6 +13,8 @@
 // limitations under the License.
 
 use super::{JoinedChildren, TaskScope, WorkerTasks};
+use futures::FutureExt;
+use golem_common::model::InterruptKind;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use std::future::{Future, poll_fn};
 use std::sync::{Arc, Mutex, Weak};
@@ -70,6 +72,16 @@ impl NativeReconstructionTasks {
 
     pub(crate) fn monitor(&self) -> NativeReconstructionMonitor {
         NativeReconstructionMonitor(Arc::downgrade(&self.shared))
+    }
+
+    /// Whether no task of the set is left to join.
+    pub fn is_idle(&self) -> bool {
+        self.shared
+            .lock()
+            .unwrap()
+            .children
+            .as_ref()
+            .is_none_or(|children| children.is_empty())
     }
 
     /// Shut down admission after a body failure without replacing its original error.
@@ -178,6 +190,23 @@ impl NativeReconstructionSpawner {
 }
 
 impl NativeReconstructionMonitor {
+    /// Interrupt the observer, not its owned children. A completed native failure takes
+    /// precedence over cancellation; the caller retains responsibility for runtime teardown.
+    pub(crate) async fn drain_interruptibly(
+        &self,
+        interrupt: impl Future<Output = InterruptKind>,
+    ) -> Result<(), WorkerExecutorError> {
+        let result = tokio::select! {
+            biased;
+            result = self.drain() => result,
+            kind = interrupt => Err(WorkerExecutorError::Interrupted { kind }),
+        };
+        match self.wait_for_failure().now_or_never() {
+            Some(error) => Err(error),
+            None => result,
+        }
+    }
+
     /// Join the currently registered work without closing admission for the next invocation.
     /// The context owner still revokes this weak handle and aborts children on destruction.
     pub(crate) async fn drain(&self) -> Result<(), WorkerExecutorError> {

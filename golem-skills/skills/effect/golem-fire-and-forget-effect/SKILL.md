@@ -14,7 +14,7 @@ has a `.trigger(input)` form for this purpose.
 Obtain the typed remote handle and yield the trigger Effect:
 
 ```typescript
-const counter = yield* Counter.client.get({ name: "my-counter" });
+const counter = yield* Counter.client.upsert({ name: "my-counter" });
 
 // A method declared with input: {} still requires an empty named-input record.
 yield* counter.increment.trigger({});
@@ -23,28 +23,55 @@ yield* counter.increment.trigger({});
 Pass the same named-input record used by an awaited call when the method has parameters:
 
 ```typescript
-const processor = yield* DataProcessor.client.get({ name: "pipeline-1" });
+const processor = yield* DataProcessor.client.upsert({ name: "pipeline-1" });
 yield* processor.processBatch.trigger({ batch: batchData });
 ```
 
-Both `client.get(...)` and `.trigger(...)` return lazy `Effect` values. Inside `Effect.gen`, use
+Both `client.upsert(...)` and `.trigger(...)` return lazy `Effect` values. Inside `Effect.gen`, use
 `yield*` as shown. Calling `processor.processBatch.trigger(...)` and discarding the returned Effect
 does not execute the RPC. Do not add an extra `.await()`, use Promise-based Golem SDK examples, or
 invent a separate client helper.
 
 ## Semantics
 
-For a durable target, `remote.method.trigger(input)` returns `Effect.Effect<void, RemoteCallError>`:
+`remote.method.trigger(input)` returns
+`Effect.Effect<InvocationId.Invocation<A, E>, RemoteCallError, Scope.Scope>`, for durable and
+ephemeral targets alike, where `A` is the method's success type and `E` its declared error:
 
-- success means the Golem host accepted the invocation;
+- success means the target durably accepted the invocation;
 - it does not wait for the remote method to finish or return its success value;
-- the remote method's declared domain error is not returned to the triggering caller;
 - request encoding or submission can still fail with `RemoteCallError`;
-- after acceptance, there is no caller-side cancellation handle.
+- the current scope owns the returned handle; closing the scope only detaches, and the invocation
+  keeps running;
+- the handle never sends a scope card.
 
-Ephemeral targets return invocation metadata from `trigger`, rather than `void`. Stream-bearing
-methods (streams in either inputs or outputs) are awaited-only: trigger and schedule reject them.
-Use the normal awaited call to consume or supply streams.
+Stream-bearing methods (streams in either inputs or outputs) are awaited-only: trigger and
+schedule reject them. Use the normal awaited call to consume or supply streams.
+
+The handle observes or withdraws the invocation while its scope is open:
+
+```typescript
+import { InvocationId } from "@golemcloud/effect-golem";
+
+const counter = yield* Counter.client.upsert({ name: "my-counter" });
+const invocation = yield* counter.increment.trigger({});
+const text = InvocationId.format(invocation.id); // `<agent-id>.<uuid>`; keep it in state
+
+const status = yield* invocation.status; // "pending", "running", "completed", ...
+const count = yield* invocation.awaitResult; // fails with the method's declared error too
+
+// In a later invocation of this agent, rebuild the handle from the ID (no remote call):
+const id = yield* InvocationId.parse(text);
+const again = yield* InvocationId.get(id, Counter.methods.increment);
+```
+
+- `awaitResult` waits without starting or resubmitting the invocation. It fails with
+  `RpcCancelled` when the invocation was cancelled; interrupting it only stops waiting.
+- `cancel` succeeds with `true` when it withdrew an invocation that had not started, `false` when
+  it already finished or was already cancelled, and fails with `RpcCannotCancelRunning` while it
+  runs.
+- The ID only locates the invocation. Only the agent that triggered it, or a caller with
+  management permission, can read its status, await it or cancel it.
 
 Handle the client and submission errors when the calling method exposes a matching typed error. If
 an unexpected infrastructure failure should fail a caller method whose contract has no error
@@ -55,14 +82,14 @@ retry policy for retryable failures, or use explicit guest recovery for applicat
 ```typescript
 runTest: () =>
   Effect.gen(function* () {
-    const callback = yield* Callback.client.get({ name });
+    const callback = yield* Callback.client.upsert({ name });
     yield* callback.run.trigger({});
     return yield* incrementLocalState;
   }).pipe(Effect.scoped, Effect.orDie),
 ```
 
 Do not use `Effect.fork` as a substitute for `.trigger()`: an awaited remote invocation forked into
-a fiber has different cancellation and completion semantics. Use the SDK's trigger form when the
+a fiber is withdrawn or detached when the fiber is interrupted, and it holds the call open. Use the SDK's trigger form when the
 result is intentionally not needed.
 
 ## Break an Awaited RPC Cycle
@@ -72,11 +99,11 @@ both can wait forever. Trigger the callback so B does not wait for A to become a
 
 ```typescript
 // Agent A may await work performed by B.
-const worker = yield* AgentB.client.get({ name: "b1" });
+const worker = yield* AgentB.client.upsert({ name: "b1" });
 const result = yield* worker.doWork({ data });
 
 // While handling that work, B submits the callback but does not await its result.
-const caller = yield* AgentA.client.get({ name: "a1" });
+const caller = yield* AgentA.client.upsert({ name: "a1" });
 yield* caller.onWorkDone.trigger({ result });
 ```
 
@@ -90,12 +117,13 @@ per target without awaiting remote completion:
 
 ```typescript
 for (const region of ["us-east", "us-west", "eu-central"]) {
-  const processor = yield* RegionProcessor.client.get({ region });
+  const processor = yield* RegionProcessor.client.upsert({ region });
   yield* processor.runReport.trigger({ reportId });
 }
 ```
 
-Each `yield*` waits only for that submission to be accepted. The target agents execute the reports
+Each `yield*` waits only for that submission to be accepted. Run the loop inside `Effect.scoped`
+(or a scoped handler) because each `trigger` allocates a handle in the current scope. The target agents execute the reports
 asynchronously.
 
 ## Agent Definitions and Imports
@@ -109,10 +137,10 @@ keep the spec and implementation separate:
 - the hosting component's `src/main.ts` imports `Counter.impl.js` for registration;
 - RPC callers import only `Counter.js`, avoiding implementation side effects.
 
-Use emitted `.js` suffixes for local imports in generated Effect projects. To bind an encoded
-identity, use `AgentIdentity.parse` followed by `identity.client(Target)` or
-`Client.bind(identity, Target)`. Binding validates a full definition's type name and constructor
-schema and rejects existing-identity binding for ephemeral definitions. Handle binding errors too.
+Use emitted `.js` suffixes for local imports in generated Effect projects. To bind an agent ID in
+text form, use `AgentId.parse` followed by `Client.bind(id, Target)` or `Target.client.getById(id)`.
+Binding rejects an ID of another agent type and binding an ID to an ephemeral definition. Handle
+parse and binding errors too.
 For a separately deployed component, declare `dependencies.agents` in `golem.yaml`, run
 `golem build`, and import its generated Effect guest client; see
 [`golem-call-another-agent-effect`](../golem-call-another-agent-effect/SKILL.md).

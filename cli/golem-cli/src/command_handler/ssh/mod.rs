@@ -38,33 +38,34 @@ use self::completion::{Completions, Fetch};
 pub(crate) use self::contract::NOT_RUN_EXIT;
 use self::contract::{
     BashResult, CallFailure, CancelOutcome, Gathered, INTERRUPTED_EXIT, InputMode, LocalCommand,
-    Outcome, PromptPart, RUN, banner, check_run_contract, classify_cancel, classify_invoke_error,
-    classify_live_error, decode_live_result, decode_result, decorated, dimmed, ended, exit_code,
-    failed_agent_notice, global_args, help_text, input_mode, interrupted_message, local_command,
-    lookup_command, prompt, run_argv, run_can_be_stopped, runs_nothing, strip_cursor_reports,
+    Outcome, PromptPart, banner, check_run_contract, classify_cancel, classify_live_error,
+    decode_live_result, decode_result, decorated, dimmed, ended, exit_code, failed_agent_notice,
+    global_args, help_text, input_mode, interrupted_message, local_command, lookup_command, prompt,
+    run_argv, run_can_be_stopped, runs_nothing, sandboxed_agent_notice, strip_cursor_reports,
     time_limit, tools_listing,
 };
 use self::editor::{PLAIN_CONTINUATION, SshPrompt};
 pub(crate) use self::highlight::Paint as SshPaint;
 use self::history::{SessionHistory, history_file};
+use self::live::CallKey;
 use self::look::{Loader, Palette, Readiness, shown, shown_message};
 use self::progress::Ticker;
 use crate::agent_help_hints::is_agent_help_enabled;
 use crate::command_handler::Handlers;
+use crate::command_handler::interactive::stdin_is_terminal;
 use crate::command_handler::tool::ToolOwner;
 use crate::context::Context;
 use crate::error::service::{MapServiceError, ServiceError, ServiceErrorKind};
 use crate::error::{ContextInitHintError, HintError, NonSuccessfulExit, PipedExitCode};
 use crate::log::{
-    DeferredLog, LogOutput, Output, end_for_closed_output, is_closed_pipe, log_anyhow_error,
+    LogOutput, Output, discard_held_log, end_for_closed_output, is_closed_pipe, log_anyhow_error,
     log_error, log_preformatted, log_warn, logln, set_log_output,
 };
 use crate::model::agent::RawAgentId;
 use anyhow::anyhow;
-use golem_client::api::WorkerClient;
-use golem_client::model::NativeToolInvocationMode;
+use golem_client::api::{InvocationClient, WorkerClient};
 use golem_common::base_model::tool::ToolName;
-use golem_common::model::{AgentStatus, IdempotencyKey};
+use golem_common::model::AgentStatus;
 use golem_common::schema::ExternalTypedSchemaValue;
 use golem_common::schema::tool::Tool;
 use golem_schema::tool::argv::{self, ParsedToolArguments};
@@ -198,13 +199,13 @@ pub(crate) enum EmbeddedSshResult {
     },
     Failed {
         message: String,
-        idempotency_key: String,
+        invocation_id: Option<golem_common::model::InvocationId>,
         elapsed: Duration,
         fatal: bool,
     },
     Interrupted {
         message: String,
-        idempotency_key: String,
+        invocation_id: Option<golem_common::model::InvocationId>,
         elapsed: Duration,
         command_running: bool,
     },
@@ -262,9 +263,6 @@ const HELPER_TIME_LIMIT: u32 = 5;
 /// How long `tools` waits for the list before it says there was no answer.
 const TOOLS_WAIT: Duration = Duration::from_secs(15);
 
-/// How often a waiting prompt checks that its terminal is still there.
-const TERMINAL_CHECK: Duration = Duration::from_millis(500);
-
 /// Runs the editor's helper scripts on the agent. The editor calls it from its blocking
 /// thread, never from an async task.
 struct AgentFetcher {
@@ -292,16 +290,17 @@ impl Fetch for AgentFetcher {
             return None;
         };
         let input = ExternalTypedSchemaValue::try_from(*input).ok()?;
-        let key = IdempotencyKey::fresh();
-        let tool_handler = self.ctx.tool_handler();
-        let call = tool_handler.invoke_tool_scalar(
+        let key = CallKey::fresh();
+        let call = live::run_live(
+            &self.ctx,
             &self.owner,
             &self.tool,
             command_path,
-            Some(input),
+            input,
             &key,
-            NativeToolInvocationMode::Await,
-            None,
+            false,
+            std::future::pending(),
+            std::future::pending(),
         );
         let give_up = async {
             debug!("a helper script got no answer in time");
@@ -318,7 +317,7 @@ impl Fetch for AgentFetcher {
             .block_on(within(HELPER_WAIT, call, give_up))?
             .inspect_err(|error| debug!(error = %error, "a helper script failed"))
             .ok()?;
-        let result = decode_result(response.result).ok()?;
+        let result = decode_live_result(response).ok()?;
         (result.exit_code == 0).then_some(result.stdout)
     }
 }
@@ -339,24 +338,26 @@ async fn within<T>(
     }
 }
 
-/// Asks Golem to cancel the call under `key`. True when the call was still queued and is now
-/// cancelled; Golem does not stop a call that has started.
-async fn cancel_call(
-    ctx: &Arc<Context>,
-    owner: &ToolOwner,
-    key: &IdempotencyKey,
-) -> anyhow::Result<bool> {
+/// Asks Golem to cancel the call under its accepted key. True when the call was still queued and
+/// is now cancelled; Golem does not stop a call that has started.
+async fn cancel_call(ctx: &Arc<Context>, owner: &ToolOwner, key: &CallKey) -> anyhow::Result<bool> {
     let agent = owner
         .agent_id
         .as_ref()
         .ok_or_else(|| anyhow!("the session has no agent"))?;
+    let accepted = key
+        .accepted()
+        .ok_or_else(|| anyhow!("the server had not accepted the command"))?;
     Ok(ctx
         .golem_clients()
         .await?
-        .worker
-        .cancel_invocation(&agent.component_id.0, &agent.agent_id, &key.value)
+        .invocation
+        .cancel_invocation(
+            &owner.environment.environment_id.0,
+            &format!("{agent}.{accepted}"),
+        )
         .await
-        .map(|result| result.canceled)
+        .map(|invocation| invocation.state == golem_client::model::InvocationState::Cancelled)
         .map_service_error()?)
 }
 
@@ -428,7 +429,7 @@ impl SshCommandHandler {
         script: String,
         cancel: oneshot::Receiver<()>,
     ) -> EmbeddedSshResult {
-        let key = IdempotencyKey::fresh();
+        let key = CallKey::fresh();
         let started = Instant::now();
         let (mut submission, fingerprint) = tokio::select! {
             submission = self.submit_call(
@@ -480,7 +481,7 @@ impl SshCommandHandler {
                 }
                 EmbeddedSshResult::Failed {
                     message,
-                    idempotency_key: key.value,
+                    invocation_id: key.accepted(),
                     elapsed,
                     fatal,
                 }
@@ -492,7 +493,7 @@ impl SshCommandHandler {
                 }
                 EmbeddedSshResult::Interrupted {
                     message: interrupted_message(&outcome, &session.agent, session.timeout),
-                    idempotency_key: key.value,
+                    invocation_id: key.accepted(),
                     elapsed,
                     command_running,
                 }
@@ -510,7 +511,7 @@ impl SshCommandHandler {
     ) -> anyhow::Result<()> {
         // Only the script's output may reach stdout. Without a terminal to talk to (with `-c` or
         // piped input), the CLI's own messages are held back until something fails.
-        let _log_output = LogOutput::new(if command.is_some() || !std::io::stdin().is_terminal() {
+        let _log_output = LogOutput::new(if command.is_some() || !stdin_is_terminal() {
             Output::BufferedUntilErr
         } else {
             Output::Stderr
@@ -526,13 +527,19 @@ impl SshCommandHandler {
             Ok(session) => session,
             Err(error) => return Err(self.connect_failure(error)),
         };
+        // A sandbox runs no commands, so the session ends before anything is submitted.
+        if self.agent_state(&session).await.0 == Readiness::Sandboxed {
+            set_log_output(Output::Stderr);
+            log_error(sandboxed_agent_notice(&session.agent));
+            return Err(anyhow!(PipedExitCode(NOT_RUN_EXIT)));
+        }
 
         let status = match command {
             Some(script) => self.run_once(&session, &script).await,
             None => self.run_interactive(&mut session, self.terminal()).await,
         };
         // What the CLI held back is shown only for a failure of its own, which has shown it.
-        DeferredLog::discard();
+        discard_held_log();
         match status {
             0 => Ok(()),
             status => Err(anyhow!(PipedExitCode(status))),
@@ -580,11 +587,7 @@ impl SshCommandHandler {
     fn terminal(&self) -> Terminal {
         // An AI coding agent, as the CLI's help recognises one, gets a plain session.
         let agent = is_agent_help_enabled();
-        let mode = input_mode(
-            std::io::stdin().is_terminal(),
-            std::io::stdout().is_terminal(),
-            agent,
-        );
+        let mode = input_mode(stdin_is_terminal(), std::io::stdout().is_terminal(), agent);
         let colorize = decorated(mode, self.ctx.should_colorize(), agent);
         let palette = Palette::detect(|name| std::env::var(name).ok());
         let styled = (colorize && std::io::stderr().is_terminal()).then_some(palette);
@@ -623,8 +626,7 @@ impl SshCommandHandler {
             self.ctx.worker_service_url().as_str(),
             &session.owner.application_name.to_string(),
             &session.owner.environment_name.to_string(),
-            &agent.component_id.0.to_string(),
-            &agent.agent_id,
+            &agent.to_string(),
         );
         SessionHistory::open(&path).unwrap_or_else(|error| {
             log_warn(format!(
@@ -638,7 +640,7 @@ impl SshCommandHandler {
 
     /// `-c`: one submission. On success the process output is exactly the script's.
     async fn run_once(&self, session: &SshSession, script: &str) -> u8 {
-        let key = IdempotencyKey::fresh();
+        let key = CallKey::fresh();
         // One command: no earlier agent is there to compare its agent with.
         let fingerprint = LiveFingerprint::Known(None);
         match self
@@ -713,8 +715,16 @@ impl SshCommandHandler {
                 );
                 Input::Editor(Some(Box::new(editor)))
             }
-            InputMode::PromptedLines => Input::lines(true),
-            InputMode::Lines => Input::lines(false),
+            InputMode::PromptedLines | InputMode::Lines => {
+                match Input::lines(mode == InputMode::PromptedLines) {
+                    Ok(input) => input,
+                    Err(error) => {
+                        set_log_output(Output::Stderr);
+                        log_error(format!("the commands could not be read: {error:#}"));
+                        return exit_code(Outcome::NotRun);
+                    }
+                }
+            }
         };
         let mut history_failed = false;
         // The indicator belongs to the editor. It is drawn as wide as the window is at the time.
@@ -831,7 +841,7 @@ impl SshCommandHandler {
                 _ => {}
             }
 
-            let key = IdempotencyKey::fresh();
+            let key = CallKey::fresh();
             let ticker = show_progress.then(|| {
                 Ticker::start(
                     colorize.then_some((palette, loader)),
@@ -953,7 +963,7 @@ impl SshCommandHandler {
             let clients = self.ctx.golem_clients().await.ok()?;
             clients
                 .worker
-                .get_worker_metadata(&agent.component_id.0, &agent.agent_id)
+                .get_worker_metadata(&session.owner.environment.environment_id.0, &agent.0, None)
                 .await
                 .ok()
         };
@@ -975,7 +985,7 @@ impl SshCommandHandler {
         &self,
         session: &SshSession,
         script: &str,
-        key: &IdempotencyKey,
+        key: &CallKey,
         fingerprint: LiveFingerprint,
         ticker: Option<&Ticker>,
     ) -> (Submission, Option<Uuid>) {
@@ -993,7 +1003,7 @@ impl SshCommandHandler {
         &self,
         session: &SshSession,
         script: &str,
-        key: &IdempotencyKey,
+        key: &CallKey,
         fingerprint: LiveFingerprint,
         ticker: Option<&Ticker>,
     ) -> (Submission, Option<Uuid>) {
@@ -1015,41 +1025,72 @@ impl SshCommandHandler {
             }
             Err(error) => return unbuilt(error),
         };
+        let fingerprint = async {
+            match fingerprint {
+                LiveFingerprint::Known(fingerprint) => fingerprint,
+                LiveFingerprint::Unread => self.agent_state(session).await.2,
+            }
+        };
+        // Read next to the call, so the command starts at once. The result waits for this
+        // read, which gives up after `STATUS_WAIT`.
         if session.stoppable {
-            let fingerprint = async {
-                match fingerprint {
-                    LiveFingerprint::Known(fingerprint) => fingerprint,
-                    LiveFingerprint::Unread => self.agent_state(session).await.2,
-                }
-            };
-            // Read next to the call, so the command starts at once. The result waits for this
-            // read, which gives up after `STATUS_WAIT`.
-            return tokio::join!(
+            tokio::join!(
                 self.submit_live(session, command_path, input, key, ticker),
                 fingerprint
-            );
-        }
-        let tool_handler = self.ctx.tool_handler();
-        let response = tool_handler
-            .invoke_tool_scalar(
-                &session.owner,
-                &session.tool,
-                command_path,
-                Some(input),
-                key,
-                NativeToolInvocationMode::Await,
-                None,
             )
-            .await;
-        match response {
-            Ok(response) => {
-                let submission = match decode_result(response.result) {
-                    Ok(result) => Submission::Completed(result),
-                    Err(failure) => Submission::Failed(failure),
-                };
-                (submission, response.agent_fingerprint)
+        } else {
+            tokio::join!(
+                self.submit_unstoppable(session, command_path, input, key),
+                fingerprint
+            )
+        }
+    }
+
+    /// Runs the call through the live session without stdin, for a tool that cannot stop a
+    /// command. Ctrl+C stops waiting and cancels the call if it is still queued; the cancel
+    /// needs the accepted key, so it waits for the acceptance first.
+    async fn submit_unstoppable(
+        &self,
+        session: &SshSession,
+        command_path: Vec<String>,
+        input: ExternalTypedSchemaValue,
+        key: &CallKey,
+    ) -> Submission {
+        let (give_up_tx, give_up_rx) = tokio::sync::oneshot::channel::<()>();
+        let call = live::run_live(
+            &self.ctx,
+            &session.owner,
+            &session.tool,
+            command_path,
+            input,
+            key,
+            false,
+            std::future::pending(),
+            async {
+                let _ = give_up_rx.await;
+            },
+        );
+        tokio::pin!(call);
+        let answer = tokio::select! {
+            answer = &mut call => Some(answer),
+            _ = tokio::signal::ctrl_c() => None,
+        };
+        let answer = match answer {
+            Some(answer) => answer,
+            None => {
+                tokio::select! {
+                    answer = &mut call => answer,
+                    _ = tokio::time::timeout(CANCEL_WAIT, key.wait_accepted()) => {
+                        let _ = give_up_tx.send(());
+                        let _ = call.await;
+                        return Submission::Interrupted(self.cancel(session, key).await);
+                    }
+                }
             }
-            Err(error) => (Submission::Failed(invoke_failure(error)), None),
+        };
+        match answer {
+            Ok(result) => live_submission(decode_live_result(result), false),
+            Err(error) => Submission::Failed(classify_live_error(error)),
         }
     }
 
@@ -1061,7 +1102,7 @@ impl SshCommandHandler {
         session: &SshSession,
         command_path: Vec<String>,
         input: ExternalTypedSchemaValue,
-        key: &IdempotencyKey,
+        key: &CallKey,
         ticker: Option<&Ticker>,
     ) -> Submission {
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
@@ -1073,6 +1114,7 @@ impl SshCommandHandler {
             command_path,
             input,
             key,
+            true,
             async {
                 let _ = stop_rx.await;
             },
@@ -1094,9 +1136,12 @@ impl SshCommandHandler {
                     ticker.command_stopping();
                 }
                 // The stop reaches only a call that has started. A call that still waits in the
-                // agent's queue is cancelled under its key instead; that request does nothing to
-                // a call that has started.
-                let queued = self.cancel(session, key);
+                // agent's queue is cancelled under its accepted key instead; that request does
+                // nothing to a call that has started.
+                let queued = async {
+                    key.wait_accepted().await;
+                    self.cancel(session, key).await
+                };
                 tokio::pin!(queued);
                 let mut answered = false;
                 let limit = tokio::time::sleep(CANCEL_WAIT);
@@ -1140,25 +1185,21 @@ impl SshCommandHandler {
         }
     }
 
-    /// The result of a call that has finished, looked up under its key. `None` when it cannot
-    /// be had in time, which leaves the lookup command to the user.
-    async fn finished_result(
-        &self,
-        session: &SshSession,
-        key: &IdempotencyKey,
-    ) -> Option<BashResult> {
-        let tool_handler = self.ctx.tool_handler();
-        let lookup = tool_handler.invoke_tool_scalar(
-            &session.owner,
-            &session.tool,
-            vec![RUN.to_string()],
-            None,
-            key,
-            NativeToolInvocationMode::Lookup,
-            None,
-        );
+    /// The result of a call that has finished, looked up under its accepted key. `None` when it
+    /// cannot be had in time, which leaves the lookup command to the user.
+    async fn finished_result(&self, session: &SshSession, key: &CallKey) -> Option<BashResult> {
+        let accepted = key.accepted()?;
+        let clients = self.ctx.golem_clients().await.ok()?;
+        let id = golem_common::model::OwnedInvocationId::new(session.owner.agent_id?, accepted)
+            .to_string();
+        let lookup = clients
+            .invocation
+            .get_invocation(&session.owner.environment.environment_id.0, &id);
         let response = tokio::time::timeout(CANCEL_WAIT, lookup).await.ok()?.ok()?;
-        decode_result(response.result).ok()
+        let Some(golem_client::model::InvocationOutcome::Tool(result)) = response.result else {
+            return None;
+        };
+        decode_result(Some(result.result)).ok()
     }
 
     /// Says so when another agent answers than the one the session started on: it was deleted
@@ -1181,27 +1222,33 @@ impl SshCommandHandler {
         session.fingerprint = Some(fingerprint);
     }
 
-    /// After an outcome nobody saw: when the agent has failed, that is why and there is nothing
-    /// to look up; otherwise how to look the result up later.
-    async fn report_unknown(&self, session: &SshSession, key: &IdempotencyKey) {
-        if self.agent_state(session).await.0 == Readiness::Failed {
-            log_error(failed_agent_notice(&session.agent));
-        } else {
-            self.report_lookup(session, key);
+    /// After an outcome nobody saw: when the agent has failed or is a sandbox, that is why and
+    /// there is nothing to look up; otherwise how to look the result up later.
+    async fn report_unknown(&self, session: &SshSession, key: &CallKey) {
+        match self.agent_state(session).await.0 {
+            Readiness::Failed => log_error(failed_agent_notice(&session.agent)),
+            Readiness::Sandboxed => log_error(sandboxed_agent_notice(&session.agent)),
+            _ => self.report_lookup(session, key),
         }
     }
 
     /// Asks Golem to cancel the call Ctrl+C stopped waiting for, and reads the answer.
-    async fn cancel(&self, session: &SshSession, key: &IdempotencyKey) -> CancelOutcome {
+    async fn cancel(&self, session: &SshSession, key: &CallKey) -> CancelOutcome {
         let request = cancel_call(&self.ctx, &session.owner, key);
         classify_cancel(match tokio::time::timeout(CANCEL_WAIT, request).await {
             Ok(Ok(cancelled)) => Ok(cancelled),
-            Ok(Err(error)) => Err(match error_response(&error) {
-                Some((_, _, messages)) if !messages.is_empty() => messages.join("; "),
-                Some((_, rendered, _)) => rendered,
-                None => format!("{error:#}"),
-            }),
-            Err(_) => Err("no answer to the cancel request".to_string()),
+            Ok(Err(error)) => Err((
+                error
+                    .downcast_ref::<ServiceError>()
+                    .and_then(|error| error.error_code())
+                    .map(str::to_string),
+                match error_response(&error) {
+                    Some((_, _, messages)) if !messages.is_empty() => messages.join("; "),
+                    Some((_, rendered, _)) => rendered,
+                    None => format!("{error:#}"),
+                },
+            )),
+            Err(_) => Err((None, "no answer to the cancel request".to_string())),
         })
     }
 
@@ -1221,7 +1268,7 @@ impl SshCommandHandler {
         logln(format!("Continuing from {place}; the command was not run."));
     }
 
-    fn report_failure(&self, session: &SshSession, failure: &CallFailure, key: &IdempotencyKey) {
+    fn report_failure(&self, session: &SshSession, failure: &CallFailure, key: &CallKey) {
         set_log_output(Output::Stderr);
         // These messages are the tool's and the server's words: the session writes them, so
         // nothing in them may act on the terminal.
@@ -1252,11 +1299,15 @@ impl SshCommandHandler {
                     "unexpected result from `{tool}`: {}",
                     shown_message(message)
                 ));
-                logln(format!(
-                    "The directory the command ended in is unknown, so the session ends. \
-                     Idempotency key: {}",
-                    key.value
-                ));
+                logln(match key.accepted() {
+                    Some(accepted) => format!(
+                        "The directory the command ended in is unknown, so the session ends. \
+                         Invocation key: {}",
+                        accepted
+                    ),
+                    None => "The directory the command ended in is unknown, so the session ends."
+                        .to_string(),
+                });
             }
         }
     }
@@ -1264,7 +1315,7 @@ impl SshCommandHandler {
     fn report_interrupted(
         &self,
         session: &SshSession,
-        key: &IdempotencyKey,
+        key: &CallKey,
         outcome: &CancelOutcome,
         styled: Option<Palette>,
     ) {
@@ -1298,16 +1349,25 @@ impl SshCommandHandler {
 
     /// Tells the user how to fetch the result of a command whose outcome this session did not
     /// see, without running it again.
-    fn report_lookup(&self, session: &SshSession, key: &IdempotencyKey) {
+    fn report_lookup(&self, session: &SshSession, key: &CallKey) {
+        let Some(accepted) = key.accepted() else {
+            logln(
+                "The server did not say that it accepted the command, so its result cannot be \
+                 looked up.",
+            );
+            return;
+        };
+        let Some(agent_id) = session.owner.agent_id else {
+            return;
+        };
         logln(format!(
             "To see its result later, run this from the same directory, with any other global \
              options this session used:\n  {}",
             lookup_command(
                 &crate::command_name(),
                 &self.global_args(),
-                &session.agent,
-                &key.value,
-                &session.tool,
+                &agent_id.to_string(),
+                &accepted.to_string(),
             )
         ));
     }
@@ -1421,13 +1481,6 @@ fn live_submission(decoded: Result<BashResult, CallFailure>, stopped: bool) -> S
     }
 }
 
-fn invoke_failure(error: anyhow::Error) -> CallFailure {
-    match error_response(&error) {
-        Some((status, rendered, _)) => classify_invoke_error(Some(status), rendered),
-        None => classify_invoke_error(None, format!("{error:#}")),
-    }
-}
-
 fn embedded_failure_message(tool: &str, failure: &CallFailure) -> String {
     match failure {
         CallFailure::Named { name, detail } => {
@@ -1493,42 +1546,54 @@ fn output_lost(status: u8, error: &std::io::Error) -> u8 {
 /// Throws away what was typed and not yet read. A session that ends by itself would otherwise
 /// leave it to the shell it returns to, which would run it there.
 #[cfg(unix)]
-fn discard_typed_ahead() {
-    let _ = rustix::termios::tcflush(std::io::stdin(), rustix::termios::QueueSelector::IFlush);
-}
+mod terminal {
+    use std::time::Duration;
 
-#[cfg(not(unix))]
-fn discard_typed_ahead() {}
+    /// How often a waiting prompt checks that its terminal is still there.
+    const TERMINAL_CHECK: Duration = Duration::from_millis(500);
 
-/// Completes once the terminal on stdin has gone. The line editor does not notice that by
-/// itself and would read end-of-input in a loop.
-#[cfg(unix)]
-async fn terminal_gone() {
-    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    pub(super) fn discard_typed_ahead() {
+        if let Ok(stdin) = crate::command_handler::interactive::stdin("typed-ahead input") {
+            let _ = rustix::termios::tcflush(stdin, rustix::termios::QueueSelector::IFlush);
+        }
+    }
 
-    loop {
-        tokio::time::sleep(TERMINAL_CHECK).await;
-        let stdin = std::io::stdin();
-        // Asking for input as well: some systems report a hang-up only with a request.
-        let mut waiting = [PollFd::new(&stdin, PollFlags::IN)];
-        let at_once = Timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        if poll(&mut waiting, Some(&at_once)).is_ok()
-            && waiting[0]
-                .revents()
-                .intersects(PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL)
-        {
-            return;
+    /// Completes once the terminal on stdin has gone. The line editor does not notice that by
+    /// itself and would read end-of-input in a loop.
+    pub(super) async fn terminal_gone() {
+        use rustix::event::{PollFd, PollFlags, Timespec, poll};
+
+        loop {
+            tokio::time::sleep(TERMINAL_CHECK).await;
+            let Ok(stdin) = crate::command_handler::interactive::stdin("the terminal") else {
+                return;
+            };
+            // Asking for input as well: some systems report a hang-up only with a request.
+            let mut waiting = [PollFd::new(&stdin, PollFlags::IN)];
+            let at_once = Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            if poll(&mut waiting, Some(&at_once)).is_ok()
+                && waiting[0]
+                    .revents()
+                    .intersects(PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL)
+            {
+                return;
+            }
         }
     }
 }
 
 #[cfg(not(unix))]
-async fn terminal_gone() {
-    std::future::pending().await
+mod terminal {
+    pub(super) fn discard_typed_ahead() {}
+    pub(super) async fn terminal_gone() {
+        std::future::pending().await
+    }
 }
+
+use terminal::{discard_typed_ahead, terminal_gone};
 
 /// Moves to a new line when the output did not end with one, so the prompt starts on its own
 /// line; a dim `⏎` marks where the newline was added.
@@ -1573,6 +1638,7 @@ fn readiness(status: &AgentStatus) -> Readiness {
         | AgentStatus::Interrupted
         | AgentStatus::Retrying => Readiness::Busy,
         AgentStatus::Failed | AgentStatus::Exited => Readiness::Failed,
+        AgentStatus::Sandboxed => Readiness::Sandboxed,
     }
 }
 
@@ -1610,13 +1676,16 @@ enum ReadLine {
 }
 
 impl Input {
-    fn lines(prompt: bool) -> Self {
-        Input::Lines {
-            lines: BufReader::new(tokio::io::stdin()).lines(),
+    fn lines(prompt: bool) -> anyhow::Result<Self> {
+        Ok(Input::Lines {
+            lines: BufReader::new(crate::command_handler::interactive::async_stdin(
+                "the commands",
+            )?)
+            .lines(),
             prompt,
             gathered: Gathered::default(),
             read: 0,
-        }
+        })
     }
 
     fn is_editor(&self) -> bool {
@@ -1663,7 +1732,7 @@ impl Input {
                 // Keep the session, with plain line input from here on.
                 Err(error) => {
                     debug!(error = %error, "line editor failed; reading plain lines");
-                    *self = Input::lines(true);
+                    *self = Input::lines(true)?;
                 }
             }
         }
@@ -1765,6 +1834,7 @@ mod tests {
             (AgentStatus::Retrying, Readiness::Busy),
             (AgentStatus::Failed, Readiness::Failed),
             (AgentStatus::Exited, Readiness::Failed),
+            (AgentStatus::Sandboxed, Readiness::Sandboxed),
         ] {
             assert_eq!(readiness(&status), expected, "{status:?}");
         }

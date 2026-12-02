@@ -4,14 +4,22 @@
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at http://license.golem.cloud/LICENSE
 
+use super::{assert_invocation_receipt, assert_no_invocation_receipt};
 use crate::custom_api::http_test_context::{HttpTestContext, make_test_context};
 use base64::Engine;
+use golem_common::agent_key;
 use golem_common::base_model::agent::AgentTypeName;
-use golem_common::base_model::component::ComponentId;
 use golem_common::base_model::http_api_deployment::HttpApiDeploymentAgentOptions;
-use golem_common::model::{AgentId, OplogIndex};
+use golem_common::model::agent::OwnedAgentId;
+use golem_common::model::durable_stream::StreamTerminalRecord;
+use golem_common::model::oplog::{
+    PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
+};
+use golem_common::model::{AgentId, OplogIndex, PromiseId};
+use golem_common::schema::FromSchema;
 use golem_test_framework::config::EnvBasedTestDependencies;
 use golem_test_framework::dsl::TestDsl;
+use integration_tests::agents::derive_keyed_agent_id;
 use pretty_assertions::assert_eq;
 use reqwest::header::{ALLOW, CACHE_CONTROL, CONTENT_TYPE, ETAG, IF_NONE_MATCH};
 use reqwest::{Method, StatusCode};
@@ -77,10 +85,12 @@ async fn test_context_sqlite(
 
 define_matrix_dimension!(db: HttpTestContext -> "postgres", "sqlite");
 
-fn stream_path(method: &str, session: &str, slot: &str, delay_ms: u64) -> String {
-    format!(
-        "/durable-stream-agents/ds3-{session}/{method}/invocations/{session}/streams/{slot}?delay_ms={delay_ms}"
-    )
+fn stream_path(method: &str, session: &str, slot: &str) -> String {
+    format!("/durable-stream-agents/ds3-{session}/{method}/invocations/{session}/streams/{slot}")
+}
+
+fn delayed_stream_path(method: &str, session: &str, slot: &str, delay_ms: u64) -> String {
+    format!("{}?delay_ms={delay_ms}", stream_path(method, session, slot))
 }
 
 fn native_string(value: impl Into<String>) -> Value {
@@ -116,6 +126,22 @@ fn header(response: &reqwest::Response, name: &str) -> String {
 
 async fn create(agent: &HttpTestContext, path: &str) -> anyhow::Result<reqwest::Response> {
     Ok(agent.client.put(agent.base_url.join(path)?).send().await?)
+}
+
+fn stream_terminals(
+    history: Vec<PublicOplogEntryWithIndex>,
+) -> anyhow::Result<Vec<(OplogIndex, StreamTerminalRecord)>> {
+    history
+        .into_iter()
+        .filter_map(|entry| match entry.entry {
+            PublicOplogEntry::StreamTerminal(params) => Some(
+                StreamTerminalRecord::from_value(params.record.value())
+                    .map(|record| (entry.oplog_index, record))
+                    .map_err(anyhow::Error::msg),
+            ),
+            _ => None,
+        })
+        .collect()
 }
 
 async fn wait_for_closed(agent: &HttpTestContext, path: &str) -> anyhow::Result<()> {
@@ -255,16 +281,20 @@ async fn string_stream_rejects_text_content_type_at_deployment(
 #[test]
 #[tag(gol_102)]
 #[timeout("180s")]
-async fn customized_json_routes_apply_aliases_policy_and_route_local_load_limits(
+async fn customized_json_routes_apply_aliases_and_route_local_load_limits(
     #[dimension(db)] agent: &HttpTestContext,
 ) -> anyhow::Result<()> {
     let session = Uuid::new_v4().to_string();
     let base = format!("/durable-stream-agents/ds3-{session}/custom-echo/invocations/{session}");
     let input = format!("{base}/streams/messages");
     let output = format!("{base}/streams/responses");
-    let secondary_base =
-        format!("/durable-stream-agents/ds3-{session}/custom-echo-secondary/invocations/{session}");
+    // An agent runs one invocation at a time, and the primary session's open input keeps its
+    // invocation running, so the secondary session uses an agent of its own to become ready.
+    let secondary_base = format!(
+        "/durable-stream-agents/ds3-{session}-secondary/custom-echo-secondary/invocations/{session}"
+    );
     let secondary_input = format!("{secondary_base}/streams/secondary-messages");
+    let secondary_output = format!("{secondary_base}/streams/secondary-responses");
 
     assert_eq!(create(agent, &input).await?.status(), StatusCode::CREATED);
     assert_eq!(
@@ -290,7 +320,7 @@ async fn customized_json_routes_apply_aliases_policy_and_route_local_load_limits
                 .await?
                 .status(),
             StatusCode::NO_CONTENT,
-            "a second route to the same canonical stream has its own append budget"
+            "a separate route family has its own session and append budget"
         );
     }
     assert_eq!(
@@ -363,106 +393,31 @@ async fn customized_json_routes_apply_aliases_policy_and_route_local_load_limits
             }
         ])
     );
-    let denied_stream_delete = agent
-        .client
-        .delete(agent.base_url.join(&input)?)
-        .send()
-        .await?;
-    assert_eq!(
-        denied_stream_delete.status(),
-        StatusCode::METHOD_NOT_ALLOWED
-    );
-    assert_eq!(
-        header(&denied_stream_delete, ALLOW.as_str()),
-        "PUT, HEAD, GET, POST"
-    );
-    assert_eq!(
-        agent
-            .client
-            .head(agent.base_url.join(&input)?)
-            .send()
-            .await?
-            .status(),
-        StatusCode::OK,
-        "denied stream deletion must not tombstone the stream"
-    );
-    let denied_invocation_delete = agent
-        .client
-        .delete(agent.base_url.join(&base)?)
-        .send()
-        .await?;
-    assert_eq!(
-        denied_invocation_delete.status(),
-        StatusCode::METHOD_NOT_ALLOWED
-    );
-    assert_eq!(
-        header(&denied_invocation_delete, ALLOW.as_str()),
-        "PUT, HEAD, GET"
-    );
-    assert_eq!(
-        agent
-            .client
-            .get(agent.base_url.join(&base)?)
-            .send()
-            .await?
-            .status(),
-        StatusCode::OK,
-        "denied invocation deletion must not cancel the session"
-    );
-    let after_delete_manifest = agent
-        .client
-        .get(agent.base_url.join(&base)?)
-        .send()
-        .await?
-        .json::<Value>()
-        .await?;
-    assert!(
-        after_delete_manifest["streams"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|stream| stream["closed"] == false && stream["cancelled"] == false)
-    );
-
     tokio::time::sleep(Duration::from_secs(1)).await;
-    assert_eq!(
-        append_json(
-            agent,
-            &input,
-            serde_json::json!("after-denied-delete"),
-            false,
-        )
-        .await?
-        .status(),
-        StatusCode::NO_CONTENT
-    );
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    assert_eq!(
-        agent
-            .client
-            .post(agent.base_url.join(&input)?)
-            .header("stream-closed", "true")
-            .send()
-            .await?
-            .status(),
-        StatusCode::NO_CONTENT
-    );
-    wait_for_closed(agent, &output).await?;
-    assert_eq!(
-        agent
-            .client
-            .get(agent.base_url.join(&output)?)
-            .send()
-            .await?
-            .json::<Value>()
-            .await?,
-        serde_json::json!([
-            "héllo 🌍",
-            "secondary-1",
-            "secondary-2",
-            "after-denied-delete"
-        ])
-    );
+    for path in [&input, &secondary_input] {
+        assert_eq!(
+            agent
+                .client
+                .post(agent.base_url.join(path)?)
+                .header("stream-closed", "true")
+                .send()
+                .await?
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+    }
+    for (path, expected) in [
+        (&output, serde_json::json!(["héllo 🌍"])),
+        (
+            &secondary_output,
+            serde_json::json!(["secondary-1", "secondary-2"]),
+        ),
+    ] {
+        wait_for_closed(agent, path).await?;
+        let response = agent.client.get(agent.base_url.join(path)?).send().await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.json::<Value>().await?, expected);
+    }
 
     let openapi = agent
         .client
@@ -479,7 +434,7 @@ async fn customized_json_routes_apply_aliases_policy_and_route_local_load_limits
     let input_path =
         &paths["/durable-stream-agents/{id}/custom-echo/invocations/{session}/streams/messages"];
     assert!(input_path["post"].is_object());
-    assert!(input_path["delete"].is_null());
+    assert!(input_path["delete"].is_object());
     assert!(input_path["get"]["responses"]["429"].is_object());
     assert!(input_path["get"]["responses"]["503"].is_object());
     assert_eq!(
@@ -495,7 +450,8 @@ async fn customized_json_routes_apply_aliases_policy_and_route_local_load_limits
         "application/json"
     );
     assert!(
-        paths["/durable-stream-agents/{id}/custom-echo/invocations/{session}"]["delete"].is_null()
+        paths["/durable-stream-agents/{id}/custom-echo/invocations/{session}"]["delete"]
+            .is_object()
     );
     Ok(())
 }
@@ -612,122 +568,16 @@ async fn customized_byte_routes_preserve_mime_sse_and_byte_exact_forks(
         assert_eq!(item["x-golem-stream-slot"]["name"], name);
         assert_eq!(item["x-golem-stream-slot"]["content-type"], MIME);
         assert_eq!(item["x-golem-stream-slot"]["representation"], "bytes");
-        assert!(item["delete"].is_null());
+        assert!(item["delete"].is_object());
         assert_eq!(
             item["get"]["responses"]["200"]["content"][MIME]["schema"]["format"],
             "binary"
         );
     }
     assert!(
-        paths["/durable-stream-agents/{id}/custom-bytes/invocations/{session}"]["delete"].is_null()
+        paths["/durable-stream-agents/{id}/custom-bytes/invocations/{session}"]["delete"]
+            .is_object()
     );
-    Ok(())
-}
-
-#[test]
-#[tag(gol_102)]
-#[timeout("120s")]
-async fn disabled_external_writes_allow_only_empty_open_forks(
-    #[dimension(db)] agent: &HttpTestContext,
-) -> anyhow::Result<()> {
-    let session = Uuid::new_v4().to_string();
-    let route = format!("/durable-stream-agents/ds3-{session}/locked-echo");
-    let base = format!("{route}/invocations/{session}");
-    let input = format!("{base}/streams/locked-messages");
-    assert_eq!(create(agent, &input).await?.status(), StatusCode::CREATED);
-    let before = agent
-        .client
-        .head(agent.base_url.join(&input)?)
-        .send()
-        .await?;
-    let before_offset = header(&before, "stream-next-offset");
-    let denied = append_json(agent, &input, serde_json::json!("forbidden"), false).await?;
-    assert_eq!(denied.status(), StatusCode::METHOD_NOT_ALLOWED);
-    assert_eq!(header(&denied, ALLOW.as_str()), "PUT, HEAD, GET, DELETE");
-    let after = agent
-        .client
-        .head(agent.base_url.join(&input)?)
-        .send()
-        .await?;
-    assert_eq!(header(&after, "stream-next-offset"), before_offset);
-
-    let fork_path =
-        |name: &str| format!("{route}/forks/{name}/invocations/{session}/streams/locked-messages");
-    let empty = fork_path("empty");
-    assert_eq!(
-        agent
-            .client
-            .put(agent.base_url.join(&empty)?)
-            .header("stream-forked-from", &input)
-            .send()
-            .await?
-            .status(),
-        StatusCode::CREATED
-    );
-    let empty_head = agent
-        .client
-        .head(agent.base_url.join(&empty)?)
-        .send()
-        .await?;
-    assert_eq!(empty_head.status(), StatusCode::OK);
-    assert!(!empty_head.headers().contains_key("stream-closed"));
-    assert_eq!(
-        agent
-            .client
-            .get(agent.base_url.join(&empty)?)
-            .send()
-            .await?
-            .json::<Value>()
-            .await?,
-        serde_json::json!([])
-    );
-    let with_content = fork_path("with-content");
-    assert_eq!(
-        agent
-            .client
-            .put(agent.base_url.join(&with_content)?)
-            .header("stream-forked-from", &input)
-            .header(CONTENT_TYPE, "application/json")
-            .json(&serde_json::json!("forbidden"))
-            .send()
-            .await?
-            .status(),
-        StatusCode::FORBIDDEN
-    );
-    let closed = fork_path("closed");
-    assert_eq!(
-        agent
-            .client
-            .put(agent.base_url.join(&closed)?)
-            .header("stream-forked-from", &input)
-            .header("stream-closed", "true")
-            .send()
-            .await?
-            .status(),
-        StatusCode::FORBIDDEN
-    );
-    for rejected in [with_content, closed] {
-        assert_eq!(
-            agent
-                .client
-                .head(agent.base_url.join(&rejected)?)
-                .send()
-                .await?
-                .status(),
-            StatusCode::NOT_FOUND,
-            "a rejected fork must not create state"
-        );
-    }
-    let openapi = agent
-        .client
-        .get(agent.base_url.join("/openapi.json")?)
-        .send()
-        .await?
-        .json::<Value>()
-        .await?;
-    let locked_input = &openapi["paths"]["/durable-stream-agents/{id}/locked-echo/invocations/{session}/streams/locked-messages"];
-    assert!(locked_input["get"].is_object());
-    assert!(locked_input["post"].is_null());
     Ok(())
 }
 
@@ -1213,10 +1063,12 @@ async fn post_input_accepts_json_batches_and_is_idempotently_closed(
 
     let batch = append_json(agent, &input, serde_json::json!(["a", "b"]), false).await?;
     assert_eq!(batch.status(), StatusCode::NO_CONTENT);
+    assert_invocation_receipt(agent, &batch).await?;
     assert!(!batch.headers().contains_key("stream-closed"));
     let first_offset = header(&batch, "stream-next-offset");
     let single = append_json(agent, &input, serde_json::json!("c"), false).await?;
     assert_eq!(single.status(), StatusCode::NO_CONTENT);
+    assert_no_invocation_receipt(&single);
     assert!(header(&single, "stream-next-offset") > first_offset);
 
     for value in ["true", "TRUE"] {
@@ -1529,8 +1381,15 @@ async fn post_input_enforces_external_producer_sequence_and_epoch(
         StatusCode::BAD_REQUEST
     );
 
+    let initial_gap = post("7", "1", "gap").send().await?;
+    assert_eq!(initial_gap.status(), StatusCode::CONFLICT);
+    assert_eq!(header(&initial_gap, "producer-expected-seq"), "0");
+    assert_eq!(header(&initial_gap, "producer-received-seq"), "1");
+    assert_invocation_receipt(agent, &initial_gap).await?;
+
     let first = post("7", "0", "zero").send().await?;
     assert_eq!(first.status(), StatusCode::OK);
+    assert_no_invocation_receipt(&first);
     let first_offset = header(&first, "stream-next-offset");
     let second = post("7", "1", "one").send().await?;
     assert_eq!(second.status(), StatusCode::OK);
@@ -1593,21 +1452,27 @@ async fn post_input_offsets_and_retry_survive_reconstruction(
 ) -> anyhow::Result<()> {
     let session = Uuid::new_v4().to_string();
     let id = format!("ds3-{session}");
-    let component_id = agent
+    let agent_id = agent
         .client
         .put(
             agent
                 .base_url
-                .join(&format!("/durable-stream-agents/{id}/component-id"))?,
+                .join(&format!("/durable-stream-agents/{id}/agent-id"))?,
         )
         .send()
         .await?
         .json::<String>()
         .await?;
-    let worker = AgentId {
-        component_id: ComponentId(Uuid::parse_str(&component_id)?),
-        agent_id: format!("DurableStreamAgent(\"{id}\")"),
-    };
+    let worker = OwnedAgentId::new(agent.env_id, &AgentId(Uuid::parse_str(&agent_id)?));
+    assert_eq!(
+        worker,
+        derive_keyed_agent_id(
+            &agent.user,
+            &agent.component_id,
+            &agent_key!("DurableStreamAgent", id.clone()),
+        )
+        .await?
+    );
     let input = echo_stream_path(&session, "input");
     let output = echo_stream_path(&session, "output");
     let mut offsets = Vec::new();
@@ -1677,7 +1542,7 @@ async fn lifecycle_json_binary_head_and_methods(
     #[dimension(db)] agent: &HttpTestContext,
 ) -> anyhow::Result<()> {
     let session = Uuid::new_v4().to_string();
-    let json = stream_path("json/3", &session, "$result", 0);
+    let json = delayed_stream_path("json/3", &session, "$result", 0);
 
     let absent = agent
         .client
@@ -1693,6 +1558,7 @@ async fn lifecycle_json_binary_head_and_methods(
         .send()
         .await?;
     assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    assert_no_invocation_receipt(&rejected);
     let mismatch = agent
         .client
         .put(agent.base_url.join(&json)?)
@@ -1712,10 +1578,17 @@ async fn lifecycle_json_binary_head_and_methods(
 
     let first = create(agent, &json).await?;
     assert_eq!(first.status(), StatusCode::CREATED);
+    let receipt = assert_invocation_receipt(agent, &first).await?;
     assert_eq!(header(&first, CONTENT_TYPE.as_str()), "application/json");
     assert!(first.headers().contains_key("stream-next-offset"));
-    let repeated = create(agent, &json).await?;
+    let repeated = agent
+        .client
+        .put(agent.base_url.join(&json)?)
+        .header("Idempotency-Key", "unrelated-external-key")
+        .send()
+        .await?;
     assert_eq!(repeated.status(), StatusCode::OK);
+    assert_eq!(assert_invocation_receipt(agent, &repeated).await?, receipt);
     assert_eq!(
         agent
             .client
@@ -1735,6 +1608,7 @@ async fn lifecycle_json_binary_head_and_methods(
     assert_eq!(head.status(), StatusCode::OK);
     assert_eq!(header(&head, CONTENT_TYPE.as_str()), "application/json");
     assert_eq!(header(&head, CACHE_CONTROL.as_str()), "no-store");
+    assert_no_invocation_receipt(&head);
     assert!(head.bytes().await?.is_empty());
 
     wait_for_closed(agent, &json).await?;
@@ -1806,7 +1680,7 @@ async fn lifecycle_json_binary_head_and_methods(
     }
 
     let bytes_session = Uuid::new_v4().to_string();
-    let bytes_path = stream_path("bytes/260", &bytes_session, "$result", 0);
+    let bytes_path = delayed_stream_path("bytes/260", &bytes_session, "$result", 0);
     assert_eq!(
         create(agent, &bytes_path).await?.status(),
         StatusCode::CREATED
@@ -1852,13 +1726,13 @@ async fn lifecycle_json_binary_head_and_methods(
     assert_eq!(bytes, (0..260).map(|i| (i % 251) as u8).collect::<Vec<_>>());
 
     let echo_session = Uuid::new_v4().to_string();
-    let echo_input = stream_path("echo", &echo_session, "input", 0);
+    let echo_input = stream_path("echo", &echo_session, "input");
     assert_eq!(
         create(agent, &echo_input).await?.status(),
         StatusCode::CREATED
     );
     for slot in ["input", "output"] {
-        let path = stream_path("echo", &echo_session, slot, 0);
+        let path = stream_path("echo", &echo_session, slot);
         let response = agent
             .client
             .head(agent.base_url.join(&path)?)
@@ -1878,6 +1752,7 @@ async fn generated_session_location_and_manifest(
     let base = format!("/durable-stream-agents/generated-{}/json/2", Uuid::new_v4());
     let created = create(agent, &format!("{base}?delay_ms=0")).await?;
     assert_eq!(created.status(), StatusCode::CREATED);
+    let receipt = assert_invocation_receipt(agent, &created).await?;
     let location = header(&created, "location");
     let session = location
         .strip_prefix(&format!("{base}/invocations/"))
@@ -1894,6 +1769,7 @@ async fn generated_session_location_and_manifest(
         .await?;
     assert_eq!(metadata.status(), StatusCode::OK);
     assert_eq!(header(&metadata, "cache-control"), "no-store");
+    assert_no_invocation_receipt(&metadata);
     let metadata = metadata.json::<Value>().await?;
     assert_eq!(metadata["session"], session);
     assert_eq!(metadata["closed"], true);
@@ -1913,18 +1789,17 @@ async fn generated_session_location_and_manifest(
     assert_eq!(header(&head, "content-type"), "application/json");
     assert_eq!(header(&head, "stream-closed"), "true");
     assert!(head.bytes().await?.is_empty());
-    assert_eq!(
-        create(agent, &format!("{location}?delay_ms=0"))
-            .await?
-            .status(),
-        StatusCode::OK
-    );
-    assert_eq!(
-        create(agent, &format!("{location}?delay_ms=1"))
-            .await?
-            .status(),
-        StatusCode::CONFLICT
-    );
+    let replay = agent
+        .client
+        .put(agent.base_url.join(&format!("{location}?delay_ms=0"))?)
+        .header("Idempotency-Key", "different-from-session-identity")
+        .send()
+        .await?;
+    assert_eq!(replay.status(), StatusCode::OK);
+    assert_eq!(assert_invocation_receipt(agent, &replay).await?, receipt);
+    let conflict = create(agent, &format!("{location}?delay_ms=1")).await?;
+    assert_eq!(conflict.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_no_invocation_receipt(&conflict);
     let data = agent
         .client
         .get(agent.base_url.join(&stream)?)
@@ -1944,7 +1819,7 @@ async fn expiry_headers_are_validated_and_reported(
     #[dimension(db)] agent: &HttpTestContext,
 ) -> anyhow::Result<()> {
     let zero_session = Uuid::new_v4().to_string();
-    let zero_path = stream_path("echo", &zero_session, "input", 0);
+    let zero_path = stream_path("echo", &zero_session, "input");
     let zero = agent
         .client
         .put(agent.base_url.join(&zero_path)?)
@@ -1962,7 +1837,7 @@ async fn expiry_headers_are_validated_and_reported(
     assert_eq!(header(&expired, CACHE_CONTROL.as_str()), "no-store");
 
     let session = Uuid::new_v4().to_string();
-    let path = stream_path("echo", &session, "input", 0);
+    let path = stream_path("echo", &session, "input");
     let created = agent
         .client
         .put(agent.base_url.join(&path)?)
@@ -2002,7 +1877,7 @@ async fn expiry_headers_are_validated_and_reported(
     );
 
     for invalid in ["01", "-1", "+1", "1 0"] {
-        let path = stream_path("echo", &Uuid::new_v4().to_string(), "input", 0);
+        let path = stream_path("echo", &Uuid::new_v4().to_string(), "input");
         assert_eq!(
             agent
                 .client
@@ -2015,7 +1890,7 @@ async fn expiry_headers_are_validated_and_reported(
             "{invalid:?}"
         );
     }
-    let path = stream_path("echo", &Uuid::new_v4().to_string(), "input", 0);
+    let path = stream_path("echo", &Uuid::new_v4().to_string(), "input");
     assert_eq!(
         agent
             .client
@@ -2028,7 +1903,7 @@ async fn expiry_headers_are_validated_and_reported(
         StatusCode::BAD_REQUEST
     );
     let absolute = "2099-01-01T00:00:00Z";
-    let path = stream_path("echo", &Uuid::new_v4().to_string(), "input", 0);
+    let path = stream_path("echo", &Uuid::new_v4().to_string(), "input");
     let created = agent
         .client
         .put(agent.base_url.join(&path)?)
@@ -2037,7 +1912,7 @@ async fn expiry_headers_are_validated_and_reported(
         .await?;
     assert_eq!(created.status(), StatusCode::CREATED);
     assert_eq!(header(&created, "stream-expires-at"), absolute);
-    let path = stream_path("echo", &Uuid::new_v4().to_string(), "input", 0);
+    let path = stream_path("echo", &Uuid::new_v4().to_string(), "input");
     assert_eq!(
         agent
             .client
@@ -2093,7 +1968,7 @@ async fn phantom_and_ephemeral_sessions_have_stable_distinct_identities(
             format!("/{mode}-stream-agents/identity/second/invocations/{session}/streams/$result");
         assert_eq!(
             create(agent, &mismatch).await?.status(),
-            StatusCode::CONFLICT
+            StatusCode::UNPROCESSABLE_ENTITY
         );
         let data = agent.client.get(agent.base_url.join(&path)?).send().await?;
         assert_eq!(data.status(), StatusCode::OK);
@@ -2141,6 +2016,11 @@ async fn session_put_binds_body_query_header_and_path(
     for request in [
         agent
             .client
+            .put(agent.base_url.join(&format!("{base}?count=3&v=3"))?)
+            .header("x-label", "header-value")
+            .json(&serde_json::json!({"message": "body-value"})),
+        agent
+            .client
             .put(session_url.clone())
             .json(&serde_json::json!({"message": "body-value"})),
         agent
@@ -2166,6 +2046,7 @@ async fn session_put_binds_body_query_header_and_path(
         );
     }
 
+    let mut receipt = None;
     for expected in [StatusCode::CREATED, StatusCode::OK] {
         let response = agent
             .client
@@ -2175,6 +2056,11 @@ async fn session_put_binds_body_query_header_and_path(
             .send()
             .await?;
         assert_eq!(response.status(), expected);
+        let current = assert_invocation_receipt(agent, &response).await?;
+        if let Some(previous) = &receipt {
+            assert_eq!(&current, previous);
+        }
+        receipt = Some(current);
     }
     for (label, message) in [
         ("different-header", "body-value"),
@@ -2187,10 +2073,44 @@ async fn session_put_binds_body_query_header_and_path(
             .json(&serde_json::json!({"message": message}))
             .send()
             .await?;
-        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_no_invocation_receipt(&response);
     }
 
-    assert_eq!(create(agent, &stream).await?.status(), StatusCode::OK);
+    for (method, path) in [
+        (reqwest::Method::PUT, format!("{base}?count=3&v=3")),
+        (reqwest::Method::HEAD, format!("{base}?v=3")),
+        (reqwest::Method::DELETE, format!("{base}?v=3")),
+        (
+            reqwest::Method::GET,
+            format!("{base}/streams/$result?offset=now&v=3"),
+        ),
+        (
+            reqwest::Method::DELETE,
+            format!("{base}/streams/$result?v=3"),
+        ),
+    ] {
+        let response = agent
+            .client
+            .request(method, agent.base_url.join(&path)?)
+            .header("x-label", "header-value")
+            .json(&serde_json::json!({"message": "body-value"}))
+            .send()
+            .await?;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+    }
+
+    let existing_slot = agent
+        .client
+        .put(agent.base_url.join(&stream)?)
+        .header("Idempotency-Key", "unrelated-slot-key")
+        .send()
+        .await?;
+    assert_eq!(existing_slot.status(), StatusCode::OK);
+    assert_eq!(
+        Some(assert_invocation_receipt(agent, &existing_slot).await?),
+        receipt
+    );
     wait_for_closed(agent, &stream).await?;
     let response = agent
         .client
@@ -2206,6 +2126,20 @@ async fn session_put_binds_body_query_header_and_path(
             "route-value|header-value|2|body-value"
         ])
     );
+    let read_without_arguments = agent
+        .client
+        .get(
+            agent
+                .base_url
+                .join(&format!("{base}/streams/$result?offset=now"))?,
+        )
+        .send()
+        .await?;
+    assert_eq!(read_without_arguments.status(), StatusCode::OK);
+    assert_eq!(
+        read_without_arguments.json::<Value>().await?,
+        serde_json::json!([])
+    );
     Ok(())
 }
 
@@ -2215,21 +2149,35 @@ async fn session_conflicts_unknown_slots_and_offsets(
     #[dimension(db)] agent: &HttpTestContext,
 ) -> anyhow::Result<()> {
     let session = Uuid::new_v4().to_string();
-    let path = stream_path("isolated-a/2", &session, "$result", 0);
+    let path = stream_path("isolated-a/2", &session, "$result");
     assert_eq!(create(agent, &path).await?.status(), StatusCode::CREATED);
 
-    let changed_args = stream_path("isolated-a/3", &session, "$result", 0);
+    let changed_args = stream_path("isolated-a/3", &session, "$result");
     assert_eq!(
         create(agent, &changed_args).await?.status(),
-        StatusCode::CONFLICT
+        StatusCode::UNPROCESSABLE_ENTITY
     );
-    let other_method = stream_path("isolated-b/2", &session, "$result", 0);
+    let other_method = stream_path("isolated-b/2", &session, "$result");
     assert_eq!(
         create(agent, &other_method).await?.status(),
-        StatusCode::CONFLICT
+        StatusCode::CREATED
     );
+    for (stream, expected) in [
+        (&path, serde_json::json!(["a-0", "a-1"])),
+        (&other_method, serde_json::json!(["b-0", "b-1"])),
+    ] {
+        wait_for_closed(agent, stream).await?;
+        assert_eq!(create(agent, stream).await?.status(), StatusCode::OK);
+        let response = agent
+            .client
+            .get(agent.base_url.join(stream)?)
+            .send()
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.json::<Value>().await?, expected);
+    }
 
-    let unknown = stream_path("isolated-a/2", &session, "missing", 0);
+    let unknown = stream_path("isolated-a/2", &session, "missing");
     assert_eq!(
         agent
             .client
@@ -2239,7 +2187,7 @@ async fn session_conflicts_unknown_slots_and_offsets(
             .status(),
         StatusCode::NOT_FOUND
     );
-    let fresh_unknown = stream_path("isolated-a/2", &Uuid::new_v4().to_string(), "missing", 0);
+    let fresh_unknown = stream_path("isolated-a/2", &Uuid::new_v4().to_string(), "missing");
     assert_eq!(
         agent
             .client
@@ -2250,7 +2198,7 @@ async fn session_conflicts_unknown_slots_and_offsets(
         StatusCode::NOT_FOUND
     );
 
-    let malformed = format!("{path}&offset=not-an-offset");
+    let malformed = format!("{path}?offset=not-an-offset");
     assert_eq!(
         agent
             .client
@@ -2260,12 +2208,12 @@ async fn session_conflicts_unknown_slots_and_offsets(
             .status(),
         StatusCode::BAD_REQUEST
     );
-    let now = format!("{path}&offset=now");
+    let now = format!("{path}?offset=now");
     let now_response = agent.client.get(agent.base_url.join(&now)?).send().await?;
     assert_eq!(now_response.status(), StatusCode::OK);
     assert_eq!(now_response.json::<Value>().await?, serde_json::json!([]));
 
-    let beyond = format!("{path}&offset=0100000000000000ffffffffffffffff0000000000000000");
+    let beyond = format!("{path}?offset=0100000000000000ffffffffffffffff0000000000000000");
     let beyond = agent
         .client
         .get(agent.base_url.join(&beyond)?)
@@ -2278,51 +2226,54 @@ async fn session_conflicts_unknown_slots_and_offsets(
 
 #[test]
 #[timeout("120s")]
-async fn websocket_input_is_readable_through_http(
+async fn websocket_and_http_sessions_have_isolated_identities(
     #[dimension(db)] agent: &HttpTestContext,
 ) -> anyhow::Result<()> {
     use crate::api::streaming_rpc::{
-        connect_public_invocation_socket, receive_public_response, send_public_request,
+        connect_public_invocation_socket, receive_public_response, receive_public_stream_readiness,
+        send_public_request,
     };
     use golem_common::model::invocation_session_public::{
         DecimalU64, INVOCATION_SESSION_VERSION, InvocationSelector, PublicClientMessage,
-        PublicInvocationOutcome, PublicServerMessage,
+        PublicInvocationOutcome, PublicServerMessage, PublicStreamDirection, PublicStreamOutcome,
     };
 
     let session = Uuid::new_v4().to_string();
     let input_reference = Uuid::new_v4();
     let mut socket =
-        connect_public_invocation_socket(&agent.user.deps, Some(&agent.user.token)).await?;
+        connect_public_invocation_socket(&agent.user.deps, agent.env_id, Some(&agent.user.token))
+            .await?;
     send_public_request(
         &mut socket,
         &PublicClientMessage::InvocationStart {
             attempt_id: Uuid::new_v4(),
             config: Vec::new(),
             idempotency_key: session.clone(),
-            method_parameters: native_input_stream(input_reference),
+            method_parameters: native_input_stream(input_reference).try_into()?,
             selector: Box::new(InvocationSelector {
                 agent_type: "DurableStreamAgent".into(),
                 application: agent.application_name.clone(),
-                constructor_parameters: native_constructor_id(format!("ds3-{session}")),
+                target: golem_common::model::invocation_session_public::PublicAgentTarget::Key {
+                    constructor_parameters: native_constructor_id(format!("ds3-{session}")),
+                },
                 environment: agent.environment_name.clone(),
                 method: "echo".into(),
-                phantom_id: None,
             }),
             version: INVOCATION_SESSION_VERSION,
         },
     )
     .await?;
-    let accepted = receive_public_response(&mut socket).await?;
-    let input_channel = match accepted {
-        PublicServerMessage::InvocationAccepted { mappings, .. } => {
-            mappings
-                .iter()
-                .find(|mapping| mapping.provisional_ref == Some(input_reference))
-                .ok_or_else(|| anyhow::anyhow!("missing input mapping"))?
-                .channel
-        }
+    let accepted = receive_public_stream_readiness(&mut socket).await?;
+    let mappings = match accepted {
+        PublicServerMessage::InvocationAccepted { mappings, .. }
+        | PublicServerMessage::InvocationReady { mappings, .. } => mappings,
         other => anyhow::bail!("invocation was not accepted: {other:?}"),
     };
+    let input_channel = mappings
+        .iter()
+        .find(|mapping| mapping.provisional_ref == Some(input_reference))
+        .ok_or_else(|| anyhow::anyhow!("missing input mapping"))?
+        .channel;
     send_public_request(
         &mut socket,
         &PublicClientMessage::InputStreamItem {
@@ -2343,61 +2294,61 @@ async fn websocket_input_is_readable_through_http(
         }
     }
     let input_path = echo_stream_path(&session, "input");
-    assert_eq!(
-        append_json(agent, &input_path, serde_json::json!("post-middle"), false)
-            .await?
-            .status(),
-        StatusCode::NO_CONTENT
-    );
-    loop {
-        if let PublicServerMessage::OutputStreamItem { value, .. } =
-            receive_public_response(&mut socket).await?
-        {
-            output.push(value);
-            break;
-        }
+    for method in [Method::GET, Method::HEAD, Method::DELETE] {
+        let response = agent
+            .client
+            .request(method, agent.base_url.join(&input_path)?)
+            .send()
+            .await?;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
-    send_public_request(
-        &mut socket,
-        &PublicClientMessage::InputStreamItem {
-            channel: input_channel,
-            sequence: DecimalU64(1),
-            value: native_string("ws-last"),
-            version: INVOCATION_SESSION_VERSION,
-        },
-    )
-    .await?;
-    send_public_request(
-        &mut socket,
-        &PublicClientMessage::InputStreamEnd {
-            channel: input_channel,
-            sequence: DecimalU64(2),
-            version: INVOCATION_SESSION_VERSION,
-        },
-    )
-    .await?;
-    loop {
-        match receive_public_response(&mut socket).await? {
-            PublicServerMessage::OutputStreamItem { value, .. } => output.push(value),
-            PublicServerMessage::InvocationFinished { outcome, .. } => {
-                assert!(matches!(outcome, PublicInvocationOutcome::Success));
-                break;
+    // The HTTP session is a second invocation of the same agent, so it stays queued while the
+    // websocket invocation runs, and its append is acknowledged only after it becomes ready.
+    let http_append = append_json(agent, &input_path, serde_json::json!("http-only"), true);
+    let websocket = async {
+        send_public_request(
+            &mut socket,
+            &PublicClientMessage::InputStreamItem {
+                channel: input_channel,
+                sequence: DecimalU64(1),
+                value: native_string("ws-last"),
+                version: INVOCATION_SESSION_VERSION,
+            },
+        )
+        .await?;
+        send_public_request(
+            &mut socket,
+            &PublicClientMessage::StreamEnd {
+                channel: input_channel,
+                direction: PublicStreamDirection::Input,
+                outcome: PublicStreamOutcome::Finished,
+                sequence: DecimalU64(2),
+                version: INVOCATION_SESSION_VERSION,
+            },
+        )
+        .await?;
+        loop {
+            match receive_public_response(&mut socket).await? {
+                PublicServerMessage::OutputStreamItem { value, .. } => output.push(value),
+                PublicServerMessage::InvocationFinished { outcome, .. } => {
+                    assert!(matches!(outcome, PublicInvocationOutcome::Success));
+                    break;
+                }
+                PublicServerMessage::InvocationRejected { code, message, .. } => {
+                    anyhow::bail!("invocation rejected ({code:?}): {message}");
+                }
+                _ => {}
             }
-            PublicServerMessage::InvocationRejected { code, message, .. } => {
-                anyhow::bail!("invocation rejected ({code:?}): {message}");
-            }
-            _ => {}
         }
-    }
-    let public_values = serde_json::json!([
-        native_string("ws-first"),
-        native_string("post-middle"),
-        native_string("ws-last")
-    ]);
+        anyhow::Ok(())
+    };
+    let (http_append, ()) = tokio::try_join!(http_append, websocket)?;
+    assert_eq!(http_append.status(), StatusCode::NO_CONTENT);
+    let public_values = serde_json::json!([native_string("ws-first"), native_string("ws-last")]);
     assert_eq!(serde_json::json!(output), public_values);
-    let values = serde_json::json!(["ws-first", "post-middle", "ws-last"]);
+    let values = serde_json::json!(["http-only"]);
     for slot in ["input", "output"] {
-        let path = stream_path("echo", &session, slot, 0);
+        let path = stream_path("echo", &session, slot);
         wait_for_closed(agent, &path).await?;
         let head = agent
             .client
@@ -2419,9 +2370,13 @@ async fn websocket_input_is_readable_through_http(
 async fn session_delete_is_cooperative_and_survives_reconstruction(
     #[dimension(db)] agent: &HttpTestContext,
 ) -> anyhow::Result<()> {
+    use golem_common::model::durable_stream::{
+        StreamError, StreamTerminal, StreamTerminalAuthor, StreamTerminalOrigin,
+    };
+
     let session = Uuid::new_v4().to_string();
     let id = format!("ds3-{session}");
-    let path = stream_path("cancellation-output/5", &session, "$result", 5000);
+    let path = delayed_stream_path("cancellation-output/5", &session, "$result", 5000);
     let session_path = format!(
         "/durable-stream-agents/{id}/cancellation-output/5/invocations/{session}?delay_ms=5000"
     );
@@ -2450,7 +2405,7 @@ async fn session_delete_is_cooperative_and_survives_reconstruction(
             StatusCode::NO_CONTENT
         );
     }
-    wait_for_observations(agent, &id, &[0, 0, 2, 1, 1, 0, 0]).await?;
+    wait_for_observations(agent, &id, &[0, 0, 1, 1, 1, 0, 0]).await?;
     let history = agent.client.get(agent.base_url.join(&path)?).send().await?;
     assert_eq!(history.status(), StatusCode::OK);
     assert_eq!(header(&history, "stream-closed"), "true");
@@ -2471,28 +2426,40 @@ async fn session_delete_is_cooperative_and_survives_reconstruction(
         .await?;
     assert_eq!(marked.status(), StatusCode::OK);
     assert_eq!(marked.json::<Value>().await?, serde_json::json!("37"));
-    assert_eq!(observations(agent, &id).await?, vec![0, 0, 2, 1, 1, 37, 0]);
+    assert_eq!(observations(agent, &id).await?, vec![0, 0, 1, 1, 1, 37, 0]);
 
-    let component_id = agent
+    let agent_id = agent
         .client
         .put(
             agent
                 .base_url
-                .join(&format!("/durable-stream-agents/{id}/component-id"))?,
+                .join(&format!("/durable-stream-agents/{id}/agent-id"))?,
         )
         .send()
         .await?
         .json::<String>()
         .await?;
-    let worker = AgentId {
-        component_id: ComponentId(Uuid::parse_str(&component_id)?),
-        agent_id: format!("DurableStreamAgent(\"{id}\")"),
-    };
-    let before = agent.user.get_oplog(&worker, OplogIndex::INITIAL).await?;
-    assert!(!before.is_empty());
+    let worker = OwnedAgentId::new(agent.env_id, &AgentId(Uuid::parse_str(&agent_id)?));
+    assert_eq!(
+        worker,
+        derive_keyed_agent_id(
+            &agent.user,
+            &agent.component_id,
+            &agent_key!("DurableStreamAgent", id.clone()),
+        )
+        .await?
+    );
+    let before = stream_terminals(agent.user.get_oplog(&worker, OplogIndex::INITIAL).await?)?;
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].1.authored_by, StreamTerminalAuthor::Host);
+    assert_eq!(before[0].1.origin, StreamTerminalOrigin::Control);
+    assert_eq!(
+        before[0].1.terminal,
+        StreamTerminal::Failed(StreamError::Interrupted("session deleted".into()))
+    );
     agent.user.simulated_crash(&worker).await?;
     agent.user.resume(&worker, false).await?;
-    assert_eq!(observations(agent, &id).await?, vec![0, 0, 2, 1, 1, 37, 0]);
+    assert_eq!(observations(agent, &id).await?, vec![0, 0, 1, 1, 1, 37, 0]);
     let history = agent.client.get(agent.base_url.join(&path)?).send().await?;
     assert_eq!(history.status(), StatusCode::OK);
     assert_eq!(header(&history, "stream-cancelled"), "true");
@@ -2500,13 +2467,10 @@ async fn session_delete_is_cooperative_and_survives_reconstruction(
         history.json::<Value>().await?,
         serde_json::json!(["cancel-0"])
     );
-    assert!(
-        agent
-            .user
-            .get_oplog(&worker, OplogIndex::INITIAL)
-            .await?
-            .len()
-            >= before.len()
+    assert_eq!(
+        stream_terminals(agent.user.get_oplog(&worker, OplogIndex::INITIAL).await?)?,
+        before,
+        "administrative deletion must preserve Interrupted, not invent invocation cancellation"
     );
     Ok(())
 }
@@ -2516,67 +2480,34 @@ async fn session_delete_is_cooperative_and_survives_reconstruction(
 async fn input_slot_delete_is_guest_observable_and_tombstoned(
     #[dimension(db)] agent: &HttpTestContext,
 ) -> anyhow::Result<()> {
-    use crate::api::streaming_rpc::{
-        connect_public_invocation_socket, receive_public_response, send_public_request,
-    };
-    use golem_common::model::invocation_session_public::{
-        DecimalU64, INVOCATION_SESSION_VERSION, InvocationSelector, PublicClientMessage,
-        PublicServerMessage,
-    };
-
     let session = Uuid::new_v4().to_string();
     let id = format!("ds3-{session}");
-    let input_reference = Uuid::new_v4();
-    let mut socket =
-        connect_public_invocation_socket(&agent.user.deps, Some(&agent.user.token)).await?;
-    send_public_request(
-        &mut socket,
-        &PublicClientMessage::InvocationStart {
-            attempt_id: Uuid::new_v4(),
-            config: Vec::new(),
-            idempotency_key: session.clone(),
-            method_parameters: native_input_stream(input_reference),
-            selector: Box::new(InvocationSelector {
-                agent_type: "DurableStreamAgent".into(),
-                application: agent.application_name.clone(),
-                constructor_parameters: native_constructor_id(id.clone()),
-                environment: agent.environment_name.clone(),
-                method: "echo".into(),
-                phantom_id: None,
-            }),
-            version: INVOCATION_SESSION_VERSION,
-        },
-    )
-    .await?;
-    let input_channel = match receive_public_response(&mut socket).await? {
-        PublicServerMessage::InvocationAccepted { mappings, .. } => {
-            mappings
-                .into_iter()
-                .find(|mapping| mapping.provisional_ref == Some(input_reference))
-                .ok_or_else(|| anyhow::anyhow!("missing input mapping"))?
-                .channel
+    let input = stream_path("echo", &session, "input");
+    let output = stream_path("echo", &session, "output");
+    assert_eq!(create(agent, &input).await?.status(), StatusCode::CREATED);
+    assert_eq!(
+        append_json(agent, &input, serde_json::json!("kept"), false)
+            .await?
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let response = agent
+                .client
+                .get(agent.base_url.join(&output)?)
+                .send()
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let values = response.json::<Value>().await?;
+            if values != serde_json::json!([]) {
+                assert_eq!(values, serde_json::json!(["kept"]));
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        other => anyhow::bail!("invocation was not accepted: {other:?}"),
-    };
-    send_public_request(
-        &mut socket,
-        &PublicClientMessage::InputStreamItem {
-            channel: input_channel,
-            sequence: DecimalU64(0),
-            value: native_string("kept"),
-            version: INVOCATION_SESSION_VERSION,
-        },
-    )
-    .await?;
-    loop {
-        if matches!(
-            receive_public_response(&mut socket).await?,
-            PublicServerMessage::OutputStreamItem { .. }
-        ) {
-            break;
-        }
-    }
-    let input = stream_path("echo", &session, "input", 0);
+    })
+    .await??;
     assert_eq!(
         agent
             .client
@@ -2608,7 +2539,40 @@ async fn input_slot_delete_is_guest_observable_and_tombstoned(
             expected
         );
     }
-    wait_for_observations(agent, &id, &[1, 1, 1, 0, 1, 0, 0]).await?;
+    use golem_common::model::durable_stream::{StreamError, StreamSessionRecord, StreamTerminal};
+
+    let worker = derive_keyed_agent_id(
+        &agent.user,
+        &agent.component_id,
+        &agent_key!("DurableStreamAgent", id.clone()),
+    )
+    .await?;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let history = agent.user.get_oplog(&worker, OplogIndex::INITIAL).await?;
+            let mut observed = Vec::new();
+            for entry in history {
+                if let PublicOplogEntry::StreamSession(params) = entry.entry {
+                    let record = StreamSessionRecord::from_value(params.record.value())
+                        .map_err(anyhow::Error::msg)?;
+                    if let StreamSessionRecord::ConsumerTerminal(record) = record {
+                        observed.push(record.terminal);
+                    }
+                }
+            }
+            if !observed.is_empty() {
+                assert_eq!(
+                    observed,
+                    vec![StreamTerminal::Failed(StreamError::Interrupted(
+                        "stream slot deleted".to_string(),
+                    ))]
+                );
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await??;
     Ok(())
 }
 
@@ -2619,7 +2583,7 @@ async fn output_slot_delete_is_guest_observable_and_tombstoned(
 ) -> anyhow::Result<()> {
     let session = Uuid::new_v4().to_string();
     let id = format!("ds3-{session}");
-    let output = stream_path("cancellation-output/5", &session, "$result", 5000);
+    let output = delayed_stream_path("cancellation-output/5", &session, "$result", 5000);
     assert_eq!(create(agent, &output).await?.status(), StatusCode::CREATED);
     let first = loop {
         let response = agent
@@ -2667,23 +2631,29 @@ async fn output_slot_delete_is_guest_observable_and_tombstoned(
             expected
         );
     }
-    wait_for_observations(agent, &id, &[0, 0, 2, 1, 1, 0, 0]).await?;
+    wait_for_observations(agent, &id, &[0, 0, 1, 1, 1, 0, 0]).await?;
 
-    let component_id = agent
+    let agent_id = agent
         .client
         .put(
             agent
                 .base_url
-                .join(&format!("/durable-stream-agents/{id}/component-id"))?,
+                .join(&format!("/durable-stream-agents/{id}/agent-id"))?,
         )
         .send()
         .await?
         .json::<String>()
         .await?;
-    let worker = AgentId {
-        component_id: ComponentId(Uuid::parse_str(&component_id)?),
-        agent_id: format!("DurableStreamAgent(\"{id}\")"),
-    };
+    let worker = OwnedAgentId::new(agent.env_id, &AgentId(Uuid::parse_str(&agent_id)?));
+    assert_eq!(
+        worker,
+        derive_keyed_agent_id(
+            &agent.user,
+            &agent.component_id,
+            &agent_key!("DurableStreamAgent", id.clone()),
+        )
+        .await?
+    );
     agent.user.simulated_crash(&worker).await?;
     agent.user.resume(&worker, false).await?;
     for method in [Method::GET, Method::HEAD, Method::POST, Method::DELETE] {
@@ -2697,7 +2667,7 @@ async fn output_slot_delete_is_guest_observable_and_tombstoned(
             StatusCode::GONE
         );
     }
-    assert_eq!(observations(agent, &id).await?, vec![0, 0, 2, 1, 1, 0, 0]);
+    assert_eq!(observations(agent, &id).await?, vec![0, 0, 1, 1, 1, 0, 0]);
     Ok(())
 }
 
@@ -2710,11 +2680,11 @@ async fn live_reader_limit_and_disconnect_release(
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let session = Uuid::new_v4().to_string();
-    let path = stream_path("echo", &session, "input", 0);
+    let path = stream_path("echo", &session, "input");
     assert_eq!(create(agent, &path).await?.status(), StatusCode::CREATED);
     let url = agent
         .base_url
-        .join(&format!("{path}&offset=now&live=sse"))?;
+        .join(&format!("{path}?offset=now&live=sse"))?;
     let mut readers = Vec::new();
     for _ in 0..15 {
         let mut response = agent.client.get(url.clone()).send().await?;
@@ -2769,7 +2739,7 @@ async fn catch_up_burst_is_rate_limited_and_recovers(
     #[dimension(db)] agent: &HttpTestContext,
 ) -> anyhow::Result<()> {
     let session = Uuid::new_v4().to_string();
-    let path = stream_path("json/1", &session, "$result", 0);
+    let path = delayed_stream_path("json/1", &session, "$result", 0);
     assert_eq!(create(agent, &path).await?.status(), StatusCode::CREATED);
     wait_for_closed(agent, &path).await?;
     let url = agent.base_url.join(&path)?;
@@ -2808,7 +2778,7 @@ async fn long_poll_wakes_and_times_out(
     #[dimension(db)] agent: &HttpTestContext,
 ) -> anyhow::Result<()> {
     let session = Uuid::new_v4().to_string();
-    let path = stream_path("json/2", &session, "$result", 300);
+    let path = delayed_stream_path("json/2", &session, "$result", 300);
     assert_eq!(create(agent, &path).await?.status(), StatusCode::CREATED);
 
     let started = Instant::now();
@@ -2826,7 +2796,7 @@ async fn long_poll_wakes_and_times_out(
     assert!(!wake.json::<Value>().await?.as_array().unwrap().is_empty());
 
     let timeout_session = Uuid::new_v4().to_string();
-    let timeout_path = stream_path("echo", &timeout_session, "input", 0);
+    let timeout_path = stream_path("echo", &timeout_session, "input");
     assert_eq!(
         create(agent, &timeout_path).await?.status(),
         StatusCode::CREATED
@@ -2843,7 +2813,7 @@ async fn long_poll_wakes_and_times_out(
         .get(
             agent
                 .base_url
-                .join(&format!("{timeout_path}&offset={offset}&live=long-poll"))?,
+                .join(&format!("{timeout_path}?offset={offset}&live=long-poll"))?,
         )
         .send()
         .await?;
@@ -2861,7 +2831,7 @@ async fn output_stream_survives_guest_sleep_suspension(
     #[dimension(db)] agent: &HttpTestContext,
 ) -> anyhow::Result<()> {
     let session = Uuid::new_v4().to_string();
-    let path = stream_path("json/1", &session, "$result", 15000);
+    let path = delayed_stream_path("json/1", &session, "$result", 15000);
     assert_eq!(create(agent, &path).await?.status(), StatusCode::CREATED);
     wait_for_closed(agent, &path).await?;
     let result = agent.client.get(agent.base_url.join(&path)?).send().await?;
@@ -2877,13 +2847,112 @@ async fn output_stream_survives_guest_sleep_suspension(
 
 #[test]
 #[timeout("180s")]
+async fn trapped_output_closes_without_the_cancelled_header(
+    #[dimension(db)] agent: &HttpTestContext,
+) -> anyhow::Result<()> {
+    use golem_common::model::durable_stream::{
+        LocalStreamId, SessionStreamRole, StreamError, StreamRegisteredRecord, StreamTerminal,
+        StreamTerminalAuthor, StreamTerminalOrigin,
+    };
+
+    let session = Uuid::new_v4().to_string();
+    let path = stream_path("trapped-output", &session, "$result");
+    assert_eq!(create(agent, &path).await?.status(), StatusCode::CREATED);
+    let prefix = agent
+        .client
+        .get(agent.base_url.join(&format!("{path}?live=long-poll"))?)
+        .send()
+        .await?;
+    assert_eq!(prefix.status(), StatusCode::OK);
+    assert_eq!(
+        prefix.json::<Value>().await?,
+        serde_json::json!(["before-trap"])
+    );
+    let input = stream_path("trapped-output", &session, "input");
+    assert_eq!(
+        append_json(agent, &input, serde_json::json!("trap"), true)
+            .await?
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    wait_for_closed(agent, &path).await?;
+    let worker = derive_keyed_agent_id(
+        &agent.user,
+        &agent.component_id,
+        &agent_key!("DurableStreamAgent", format!("ds3-{session}")),
+    )
+    .await?;
+    let history = agent.user.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    let output = history
+        .iter()
+        .find_map(|entry| match &entry.entry {
+            PublicOplogEntry::StreamRegistered(params) => {
+                let record = StreamRegisteredRecord::from_value(params.record.value()).unwrap();
+                (record.session_role == Some(SessionStreamRole::Output))
+                    .then_some(LocalStreamId(entry.oplog_index))
+            }
+            _ => None,
+        })
+        .expect("registered output");
+    let before = stream_terminals(history)?;
+    let selected = before
+        .iter()
+        .filter(|(_, terminal)| terminal.stream_id == output)
+        .collect::<Vec<_>>();
+    assert_eq!(selected.len(), 1);
+    assert_eq!(selected[0].1.authored_by, StreamTerminalAuthor::Host);
+    assert_eq!(selected[0].1.origin, StreamTerminalOrigin::Control);
+    assert!(
+        matches!(
+            &selected[0].1.terminal,
+            StreamTerminal::Failed(StreamError::Trapped(message))
+                if message.contains("::trapped_output")
+                    && message.contains("wasm `unreachable` instruction executed")
+        ),
+        "the selected output terminal: {:?}",
+        selected[0].1
+    );
+
+    for recovered in [false, true] {
+        if recovered {
+            agent.user.simulated_crash(&worker).await?;
+        }
+        for method in [Method::GET, Method::HEAD] {
+            let response = agent
+                .client
+                .request(method.clone(), agent.base_url.join(&path)?)
+                .send()
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(header(&response, "stream-closed"), "true");
+            assert!(
+                !response.headers().contains_key("stream-cancelled"),
+                "a producer trap is not consumer cancellation (recovered={recovered})"
+            );
+            if method == Method::GET {
+                assert_eq!(
+                    response.json::<Value>().await?,
+                    serde_json::json!(["before-trap"])
+                );
+            }
+        }
+    }
+    assert_eq!(
+        stream_terminals(agent.user.get_oplog(&worker, OplogIndex::INITIAL).await?)?,
+        before,
+        "reading the failed output after crash must not replace or repeat its terminal"
+    );
+    Ok(())
+}
+
+#[test]
+#[timeout("180s")]
 async fn cancellation_closes_pending_output_without_waiting_for_guest(
     #[dimension(db)] agent: &HttpTestContext,
 ) -> anyhow::Result<()> {
     let session = Uuid::new_v4().to_string();
-    let path = stream_path("delayed-output/10000", &session, "$result", 0);
     let session_path =
-        format!("/durable-stream-agents/ds3-{session}/delayed-output/10000/invocations/{session}");
+        format!("/durable-stream-agents/ds3-{session}/gated-output/invocations/{session}");
     assert_eq!(
         agent
             .client
@@ -2893,12 +2962,13 @@ async fn cancellation_closes_pending_output_without_waiting_for_guest(
             .status(),
         StatusCode::NOT_FOUND
     );
-    assert_eq!(create(agent, &path).await?.status(), StatusCode::CREATED);
+    let gated = start_gated_output(agent, &session).await?;
     let head = agent
         .client
-        .head(agent.base_url.join(&path)?)
+        .head(agent.base_url.join(&gated.path)?)
         .send()
         .await?;
+    assert_eq!(head.status(), StatusCode::OK);
     assert!(!head.headers().contains_key("stream-closed"));
     let wrong_method = format!("/durable-stream-agents/ds3-{session}/json/1/invocations/{session}");
     assert_eq!(
@@ -2919,22 +2989,160 @@ async fn cancellation_closes_pending_output_without_waiting_for_guest(
             .status(),
         StatusCode::NO_CONTENT
     );
+    assert_cancelled_output(agent, &gated.path).await?;
+
+    agent
+        .user
+        .complete_promise(&agent.env_id, &gated.release, Vec::new())
+        .await?;
+    // This method runs after the gated invocation settles. Its marker proves the guest
+    // returned its late output, rather than cancellation withdrawing an unstarted call.
+    assert_eq!(
+        observations(agent, &format!("ds3-{session}")).await?,
+        vec![0, 0, 0, 0, 0, 1, 0]
+    );
+    assert_cancelled_output(agent, &gated.path).await?;
+    agent.user.simulated_crash(&gated.worker).await?;
+    assert_cancelled_output(agent, &gated.path).await?;
+    Ok(())
+}
+
+#[test]
+#[timeout("180s")]
+async fn cancellation_closes_queued_output_without_starting_the_guest(
+    #[dimension(db)] agent: &HttpTestContext,
+) -> anyhow::Result<()> {
+    let session = Uuid::new_v4().to_string();
+    let gated = start_gated_output(agent, &session).await?;
+    let queued_session = Uuid::new_v4().to_string();
+    let session_path =
+        format!("/durable-stream-agents/ds3-{session}/json/1/invocations/{queued_session}");
+    let path = format!("{session_path}/streams/$result?delay_ms=0");
+    let created = create(agent, &path).await?;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let queued = assert_invocation_receipt(agent, &created).await?;
+    assert_eq!(
+        agent
+            .client
+            .delete(agent.base_url.join(&session_path)?)
+            .send()
+            .await?
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_cancelled_output(agent, &path).await?;
+
+    // The earlier invocation is still gated during reconstruction. The cancelled call
+    // must remain readable without either preparation or guest execution.
+    agent.user.simulated_crash(&gated.worker).await?;
+    assert_cancelled_output(agent, &path).await?;
+    agent
+        .user
+        .complete_promise(&agent.env_id, &gated.release, Vec::new())
+        .await?;
+    assert_eq!(
+        observations(agent, &format!("ds3-{session}")).await?,
+        vec![0, 0, 0, 0, 0, 1, 0]
+    );
+    let history = agent
+        .user
+        .get_oplog(&gated.worker, OplogIndex::INITIAL)
+        .await?;
+    assert!(
+        !history.iter().any(|entry| matches!(
+            &entry.entry,
+            PublicOplogEntry::AgentInvocationStarted(start)
+                if matches!(&start.invocation,
+                    PublicAgentInvocation::AgentMethodInvocation(method)
+                        if method.invocation_id == queued.id())
+        )),
+        "the cancelled queued invocation must never start"
+    );
+    assert_cancelled_output(agent, &path).await?;
+    Ok(())
+}
+
+struct GatedOutput {
+    worker: OwnedAgentId,
+    release: PromiseId,
+    path: String,
+}
+
+async fn start_gated_output(agent: &HttpTestContext, session: &str) -> anyhow::Result<GatedOutput> {
+    let id = format!("ds3-{session}");
+    let gate = agent
+        .client
+        .put(
+            agent
+                .base_url
+                .join(&format!("/durable-stream-agents/{id}/create-output-gate"))?,
+        )
+        .send()
+        .await?;
+    assert_eq!(gate.status(), StatusCode::OK);
+    let promise_index = gate.json::<String>().await?.parse::<u64>()?;
+    let worker = derive_keyed_agent_id(
+        &agent.user,
+        &agent.component_id,
+        &agent_key!("DurableStreamAgent", id),
+    )
+    .await?;
+    let release = agent
+        .user
+        .promise_id(&worker, OplogIndex::from_u64(promise_index))
+        .await?;
+    let path = stream_path("gated-output", session, "$result");
+    assert_eq!(create(agent, &path).await?.status(), StatusCode::CREATED);
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let history = agent.user.get_oplog(&worker, OplogIndex::INITIAL).await?;
+            if history.iter().any(|entry| {
+                matches!(
+                    &entry.entry,
+                    PublicOplogEntry::AgentInvocationStarted(start)
+                        if matches!(&start.invocation,
+                            PublicAgentInvocation::AgentMethodInvocation(method)
+                                if method.method_name == "gated_output")
+                )
+            }) {
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await??;
+    Ok(GatedOutput {
+        worker,
+        release,
+        path,
+    })
+}
+
+async fn assert_cancelled_output(agent: &HttpTestContext, path: &str) -> anyhow::Result<()> {
+    let mut long_poll = agent.base_url.join(path)?;
+    long_poll.query_pairs_mut().append_pair("live", "long-poll");
     let result = agent
         .client
-        .get(agent.base_url.join(&format!("{path}&live=long-poll"))?)
+        .get(long_poll)
         .timeout(Duration::from_secs(3))
         .send()
         .await?;
     assert_eq!(result.status(), StatusCode::NO_CONTENT);
     assert_eq!(header(&result, "stream-closed"), "true");
     assert_eq!(header(&result, "stream-cancelled"), "true");
-    // The method later produces its output; that must not reopen the cancelled slot.
-    tokio::time::sleep(Duration::from_secs(12)).await;
-    let result = agent.client.get(agent.base_url.join(&path)?).send().await?;
-    assert_eq!(result.status(), StatusCode::OK);
-    assert_eq!(header(&result, "stream-closed"), "true");
-    assert_eq!(header(&result, "stream-cancelled"), "true");
-    assert_eq!(result.json::<Value>().await?, serde_json::json!([]));
+    for method in [Method::HEAD, Method::GET] {
+        let result = agent
+            .client
+            .request(method.clone(), agent.base_url.join(path)?)
+            .send()
+            .await?;
+        assert_eq!(result.status(), StatusCode::OK);
+        assert_eq!(header(&result, "stream-closed"), "true");
+        assert_eq!(header(&result, "stream-cancelled"), "true");
+        if method == Method::GET {
+            assert_eq!(result.json::<Value>().await?, serde_json::json!([]));
+        }
+    }
     Ok(())
 }
 
@@ -2944,7 +3152,7 @@ async fn pending_output_and_data_share_long_poll_wait_budget(
     #[dimension(db)] agent: &HttpTestContext,
 ) -> anyhow::Result<()> {
     let session = Uuid::new_v4().to_string();
-    let path = stream_path("delayed-output/10000", &session, "$result", 60000);
+    let path = delayed_stream_path("delayed-output/10000", &session, "$result", 60000);
     assert_eq!(create(agent, &path).await?.status(), StatusCode::CREATED);
     let started = Instant::now();
     let result = agent
@@ -2970,7 +3178,7 @@ async fn sse_reconnect_etag_and_binary_encoding(
     #[dimension(db)] agent: &HttpTestContext,
 ) -> anyhow::Result<()> {
     let session = Uuid::new_v4().to_string();
-    let path = stream_path("json/1000", &session, "$result", 1);
+    let path = delayed_stream_path("json/1000", &session, "$result", 1);
     assert_eq!(create(agent, &path).await?.status(), StatusCode::CREATED);
     let mut first = agent
         .client
@@ -3062,7 +3270,7 @@ async fn sse_reconnect_etag_and_binary_encoding(
     assert!(conditional.bytes().await?.is_empty());
 
     let binary_session = Uuid::new_v4().to_string();
-    let binary = stream_path("bytes/8", &binary_session, "$result", 0);
+    let binary = delayed_stream_path("bytes/8", &binary_session, "$result", 0);
     assert_eq!(create(agent, &binary).await?.status(), StatusCode::CREATED);
     let response = agent
         .client

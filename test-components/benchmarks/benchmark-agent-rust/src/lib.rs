@@ -106,22 +106,72 @@ impl RustRpcBenchmarkAgent for RustRpcBenchmarkAgentImpl {
     }
 
     async fn echo(&mut self, message: String) -> String {
-        let mut client = RustBenchmarkAgentClient::get(self.name.clone());
+        let mut client = RustBenchmarkAgentClient::upsert(self.name.clone());
         client.echo(message).await
     }
 
     async fn large_input(&mut self, input: Vec<u8>) -> u32 {
-        let mut client = RustBenchmarkAgentClient::get(self.name.clone());
+        let mut client = RustBenchmarkAgentClient::upsert(self.name.clone());
         client.large_input(input).await
     }
 
     async fn cpu_intensive(&mut self, length: f64) -> u32 {
-        let mut client = RustBenchmarkAgentClient::get(self.name.clone());
+        let mut client = RustBenchmarkAgentClient::upsert(self.name.clone());
         client.cpu_intensive(length).await
     }
 
     async fn oplog_heavy(&mut self, length: u32, commit: bool) -> u32 {
-        let mut client = RustBenchmarkAgentClient::get(self.name.clone());
+        let mut client = RustBenchmarkAgentClient::upsert(self.name.clone());
         client.oplog_heavy(length, commit).await
     }
+}
+
+/// A serial agent whose `wait` waits on a timer without blocking the instance.
+#[agent_definition]
+trait RustSerialWaitAgent {
+    fn new(name: String) -> Self;
+    async fn wait(&mut self, millis: u64) -> bool;
+}
+
+struct RustSerialWaitAgentImpl {
+    _name: String,
+}
+
+#[agent_implementation]
+impl RustSerialWaitAgent for RustSerialWaitAgentImpl {
+    fn new(name: String) -> Self {
+        Self { _name: name }
+    }
+
+    async fn wait(&mut self, millis: u64) -> bool {
+        wait_millis(millis).await;
+        true
+    }
+}
+
+/// The same `wait` on an agent that is not serial, so calls that wait overlap.
+#[agent_definition(serial = false)]
+trait RustOverlapWaitAgent {
+    fn new(name: String) -> Self;
+    async fn wait(&self, millis: u64) -> bool;
+}
+
+struct RustOverlapWaitAgentImpl {
+    _name: String,
+}
+
+#[agent_implementation]
+impl RustOverlapWaitAgent for RustOverlapWaitAgentImpl {
+    fn new(name: String) -> Self {
+        Self { _name: name }
+    }
+
+    async fn wait(&self, millis: u64) -> bool {
+        wait_millis(millis).await;
+        true
+    }
+}
+
+async fn wait_millis(millis: u64) {
+    golem_rust::wasip3::clocks::monotonic_clock::wait_for(millis.saturating_mul(1_000_000)).await;
 }

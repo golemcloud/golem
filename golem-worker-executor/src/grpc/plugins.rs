@@ -14,9 +14,9 @@
 
 use super::{
     AccountId, ActivatePluginRequest, AgentInvocation, AgentMetadataDto, AgentMetadataForGuests,
-    AuthCtx, DeactivatePluginRequest, HasAll, IdempotencyKey, OplogIndex, PluginPriority,
+    AuthCtx, DeactivatePluginRequest, HasAll, OplogIndex, PluginPriority,
     ProcessOplogEntriesRequest, TypedAgentConfigEntry, UsesAllDeps, Worker, WorkerCtx,
-    WorkerExecutorError, WorkerExecutorImpl, extract_owned_agent_id, extract_principal,
+    WorkerExecutorError, WorkerExecutorImpl, extract_caller, extract_owned_agent_id,
 };
 
 impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 'static>
@@ -32,11 +32,19 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         self.ensure_worker_belongs_to_this_executor(&owned_agent_id)?;
         Self::validate_auth_ctx(&request.auth_ctx)?;
 
-        let principal = extract_principal(&request.principal);
+        extract_caller(&request.caller)?;
 
         let plugin_priority: PluginPriority = PluginPriority(request.plugin_priority);
 
-        Worker::<Ctx>::activate_plugin(self, &owned_agent_id, plugin_priority, principal).await
+        Worker::<Ctx>::activate_plugin(
+            self,
+            &owned_agent_id,
+            plugin_priority,
+            request
+                .expected_fingerprint
+                .map(|fingerprint| golem_common::model::AgentFingerprint(fingerprint.into())),
+        )
+        .await
     }
 
     pub(super) async fn deactivate_plugin_internal(
@@ -48,11 +56,19 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         self.ensure_worker_belongs_to_this_executor(&owned_agent_id)?;
         Self::validate_auth_ctx(&request.auth_ctx)?;
 
-        let principal = extract_principal(&request.principal);
+        extract_caller(&request.caller)?;
 
         let plugin_priority = PluginPriority(request.plugin_priority);
 
-        Worker::<Ctx>::deactivate_plugin(self, &owned_agent_id, plugin_priority, principal).await
+        Worker::<Ctx>::deactivate_plugin(
+            self,
+            &owned_agent_id,
+            plugin_priority,
+            request
+                .expected_fingerprint
+                .map(|fingerprint| golem_common::model::AgentFingerprint(fingerprint.into())),
+        )
+        .await
     }
 
     pub(super) async fn process_oplog_entries_internal(
@@ -75,12 +91,20 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             .authorize_system_only("process oplog entries")
             .map_err(|error| WorkerExecutorError::invalid_request(error.to_string()))?;
 
+        let component_id: golem_common::model::component::ComponentId = request
+            .component_id
+            .ok_or(WorkerExecutorError::invalid_request(
+                "component_id not found",
+            ))?
+            .try_into()
+            .map_err(WorkerExecutorError::invalid_request)?;
+
         let component_revision: golem_common::model::component::ComponentRevision =
             request.component_revision.try_into().map_err(|e| {
                 WorkerExecutorError::invalid_request(format!("invalid component_revision: {e}"))
             })?;
 
-        let idempotency_key: IdempotencyKey = request
+        let idempotency_key: golem_common::model::InvocationId = request
             .idempotency_key
             .ok_or(WorkerExecutorError::invalid_request(
                 "idempotency_key not found",
@@ -95,7 +119,8 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                 WorkerExecutorError::invalid_request(format!("invalid account_id: {e}"))
             })?;
 
-        let config: Vec<(String, String)> = request.config.into_iter().collect();
+        let mut config: Vec<(String, String)> = request.config.into_iter().collect();
+        config.sort();
 
         let metadata_dto: AgentMetadataDto = request
             .metadata
@@ -105,10 +130,14 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                 WorkerExecutorError::invalid_request(format!("invalid metadata: {e}"))
             })?;
 
+        let mut env: Vec<_> = metadata_dto.env.into_iter().collect();
+        env.sort();
         let metadata = AgentMetadataForGuests {
             agent_id: metadata_dto.agent_id,
+            agent_type_name: metadata_dto.agent_type_name,
+            fingerprint: metadata_dto.fingerprint,
             args: vec![],
-            env: metadata_dto.env.into_iter().collect(),
+            env,
             config: TypedAgentConfigEntry::to_flat_map(&metadata_dto.config),
             status: metadata_dto.status,
             component_revision: metadata_dto.component_revision,
@@ -124,10 +153,12 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             .map_err(WorkerExecutorError::invalid_request)?;
 
         let first_entry_index = OplogIndex::from_u64(request.first_entry_index);
+        let caller = extract_caller(&request.caller)?;
 
         Worker::enqueue_oplog_processor(
             self,
             &owned_agent_id,
+            component_id,
             component_revision,
             AgentInvocation::ProcessOplogEntries {
                 idempotency_key,
@@ -136,6 +167,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                 metadata,
                 first_entry_index,
                 entries,
+                caller,
             },
         )
         .await

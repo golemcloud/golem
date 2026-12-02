@@ -129,7 +129,7 @@ save_snapshot(Self) -> Bytes
 Agent::load_snapshot(Bytes, SnapshotRestoreContext) -> Result[Agent, String]
 ```
 
-The restoration factory does not receive `self` and does not call `Agent::new`. Its context provides identity fields, the full agent ID, restored principal, and phantom ID. Fresh agent configuration remains available through the SDK's config API.
+The restoration factory does not receive `self` and does not call `Agent::new`. Its `SnapshotRestoreContext` provides the identity fields (the constructor parameters, read with `context.identity(index)`), the agent ID and the agent type. A snapshot holds no caller: to remember the agent's creator, keep `ctx.caller().original.principal_ref()` (a `PrincipalRef`) in the state. Fresh agent configuration remains available through the SDK's config API.
 
 ## Restoration Is Read-Only
 
@@ -147,7 +147,7 @@ A snapshot holds only the agent's in-memory state: the JSON of the agent, or the
 - Do not write files in `save_snapshot` or `load_snapshot`, and do not copy file contents into the snapshot to keep them. Golem does not run `save_snapshot` again in a replay, and `load_snapshot` runs in read-only mode.
 - On an executor without filesystem snapshots, Golem takes a snapshot only while the agent's files are its initial files. After the agent changes its files, Golem takes no automatic snapshot: a start uses an older restore point or replays the full oplog, which writes the files again without data loss. A snapshot-based manual update fails with `UPDATE_NEEDS_FILESYSTEM_SNAPSHOTS`.
 
-Filesystem snapshots are off by default on standalone executors and on local servers, except `golem server run` on macOS. See [Agent files and snapshots](https://learn.golem.cloud/next/develop/snapshotting#agent-files-and-snapshots).
+The native macOS local server enables filesystem snapshots by default. Standalone executors and other local-server platforms disable them by default. Set `filesystem_snapshots.enabled = true` to enable them there. See [Agent files and snapshots](https://learn.golem.cloud/next/develop/snapshotting#agent-files-and-snapshots).
 
 ## How the SDK Wires Snapshots
 

@@ -17,16 +17,18 @@ mod invocation_session;
 pub(crate) mod stream_slots;
 
 pub(crate) use invocation::{CanStartWorker, from_proto_invocation_context};
-pub(crate) use invocation_session::{build_durable_streaming_request, decode_invocation_input};
+pub(crate) use invocation_session::{
+    TransportStreamId, build_durable_streaming_request, capture_method_input,
+    capture_session_acceptance, resumed_input_schema, stream_element_schema,
+};
 
-use crate::durable_host::agent_monomorphization_context;
 use crate::model::event::InternalWorkerEvent;
 use crate::model::public_oplog::{
-    PublicOplogPageLimits, find_component_revision_at, get_public_oplog_entry,
-    get_public_oplog_page, search_public_oplog_page,
+    PublicOplogPageLimits, check_oplog_cursor_query, get_public_oplog_entry, get_public_oplog_page,
+    get_public_oplog_range_page, oplog_page_cursor, oplog_page_start, oplog_range_allowance,
+    search_public_oplog_page,
 };
 use crate::model::{LastError, LookupResult};
-use crate::services::events::Event;
 use crate::services::rpc::DurableStreamRemoteError;
 use crate::services::shard_manager::{RecoveryOutcome, ShardAssignmentChangedHook};
 use crate::services::worker_activator::{
@@ -34,10 +36,11 @@ use crate::services::worker_activator::{
 };
 use crate::services::worker_event::WorkerEventReceiver;
 use crate::services::{
-    All, HasActiveAgents, HasAll, HasComponentService, HasConfig, HasEvents, HasOplog,
+    All, HasActiveAgents, HasAgentTypesService, HasAll, HasComponentService, HasConfig, HasOplog,
     HasOplogService, HasPromiseService, HasRunningWorkerEnumerationService, HasShardManagerService,
     HasShardService, HasWorkerEnumerationService, HasWorkerService, UsesAllDeps,
 };
+use crate::worker::target::ResolvedTarget;
 use crate::worker::{
     ExportStreamControlResult as DomainExportResult, RetirementReason, Worker, WorkerUpdateMode,
     retired_by_assignment,
@@ -79,42 +82,35 @@ use golem_common::metrics::api::{
 };
 use golem_common::model::account::AccountId;
 use golem_common::model::agent::{
-    AgentConfigEntryDto, AgentMetadataDto, AgentTarget, ResolvedRevert, TypedAgentConfigEntry,
+    AgentConfigEntryDto, AgentMetadataDto, ResolvedRevert, TypedAgentConfigEntry,
 };
-use golem_common::model::agent::{
-    AgentMode, InvocationFreshnessDisposition, ParsedAgentId, Principal,
-};
-use golem_common::model::card::{CardId, StoredCard, card_matches_agent_recipient};
-use golem_common::model::component::{CanonicalFilePath, ComponentId, PluginPriority};
+use golem_common::model::agent::{AgentMode, InvocationFreshnessDisposition, ParsedAgentKey};
+use golem_common::model::caller::Caller;
+use golem_common::model::card::{CardId, StoredCard};
+use golem_common::model::component::{CanonicalFilePath, PluginPriority};
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::filesystem::{FileByteSelection, FileReadError, validate_file_read_path};
-use golem_common::model::invocation_context::InvocationContextStack;
 use golem_common::model::oplog::types::AgentMetadataForGuests;
 use golem_common::model::oplog::{OplogErrorKind, OplogIndex};
-use golem_common::model::protobuf::shard_epochs_from_proto;
-use golem_common::model::protobuf::to_protobuf_resource_description;
+use golem_common::model::protobuf::{shard_epochs_from_proto, to_protobuf_resource_description};
 use golem_common::model::{
     AgentEvent, AgentFilter, AgentFingerprint, AgentId, AgentInvocation, AgentMetadata,
-    AgentStatus, AgentStatusRecord, IdempotencyKey, OwnedAgentId, ScanCursor, ShardDeliveryOutcome,
-    ShardEpoch, ShardId, ShardLeaseRevision, Timestamp,
+    AgentStatus, AgentStatusRecord, OwnedAgentId, ScanCursor, ShardDeliveryOutcome, ShardEpoch,
+    ShardId, ShardLeaseRevision, Timestamp,
 };
 use golem_common::{model as common_model, recorded_grpc_api_request};
 use golem_service_base::clients::shard_manager::ExecutorEndpoint;
 use golem_service_base::error::worker_executor::*;
-use golem_service_base::grpc::{
-    proto_agent_id_string, proto_idempotency_key_string, proto_promise_id_string,
-};
+use golem_service_base::grpc::{proto_agent_id_string, proto_promise_id_string};
 use golem_service_base::model::FileReadResponse;
 use golem_service_base::model::GetFileSystemNodeResult;
 use golem_service_base::model::auth::AuthCtx;
-use prost::Message;
 use std::cmp::min;
 use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 use tonic::{Request, Response, Status};
@@ -206,6 +202,12 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             .register(endpoint, pod_name)
             .await?;
 
+        if worker_executor.config().golem_issuer.get().is_none() {
+            return Err(Error::msg(
+                "The executor requires an issuer from registration or its embedder before starting agents",
+            ));
+        }
+
         info!(assignment = %shard_assignment, "Received initial shard assignment");
 
         match shard_assignment.revision {
@@ -214,6 +216,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                 &shard_assignment.shard_epochs,
                 shard_assignment.expires_at,
                 revision,
+                shard_assignment.executor_count,
             ),
             // The single-shard executor: no shard manager delivered this assignment, so there is
             // nothing to order it against.
@@ -243,43 +246,33 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
     /// The single ownership check behind every inbound `WorkerExecutor` RPC
     /// that names an agent. Every one of those is an ADMISSION decision — there
     /// is no remote fallback, rejecting is the only outcome — so this is where
-    /// the self-fence goes.
+    /// the self-fence goes. After a registration returned another issuer, it refuses as
+    /// `ShardingNotReady`, like a lapsed lease, so the caller retries on another executor.
     fn ensure_worker_belongs_to_this_executor(
         &self,
         agent_id: impl AsRef<AgentId>,
     ) -> Result<(), WorkerExecutorError> {
+        self.shard_manager_service()
+            .check_registration()
+            .map_err(|_| WorkerExecutorError::ShardingNotReady)?;
         self.shard_service().check_admission(agent_id.as_ref())
     }
 
-    async fn canonicalize_agent_target(
+    /// Resolves the target of a request to the agent it reaches and the owner it may create.
+    /// See [`crate::worker::target::resolve_target`].
+    async fn resolve_request_target<Req: invocation::CanStartWorker>(
         &self,
-        environment_id: EnvironmentId,
-        target: &AgentTarget,
-    ) -> Result<OwnedAgentId, WorkerExecutorError> {
-        match target {
-            AgentTarget::Current(agent_id) => {
-                self.canonicalize_owned_agent_id(&OwnedAgentId::new(environment_id, agent_id))
-                    .await
-            }
-        }
-    }
-
-    /// Rewrites the `OwnedAgentId` so that `environment_id` comes from the
-    /// target component's metadata rather than from the caller-supplied
-    /// request data. This ensures that shard routing, auth checks, and all
-    /// downstream code use the component-authoritative environment.
-    async fn canonicalize_owned_agent_id(
-        &self,
-        owned_agent_id: &OwnedAgentId,
-    ) -> Result<OwnedAgentId, WorkerExecutorError> {
-        let component = self
-            .component_service()
-            .get_metadata(owned_agent_id.component_id(), None)
-            .await?;
-        Ok(OwnedAgentId::new(
-            component.environment_id,
-            &owned_agent_id.agent_id,
-        ))
+        request: &Req,
+    ) -> Result<ResolvedTarget, WorkerExecutorError> {
+        crate::worker::target::resolve_target(
+            self.component_service().as_ref(),
+            self.agent_types().as_ref(),
+            request.environment_id()?,
+            request.agent_target()?,
+            request.constructor()?,
+            request.component_id()?,
+        )
+        .await
     }
 
     /// Validate that the request carries a well-formed `auth_ctx` field.
@@ -314,16 +307,17 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
 
 pub use events::WorkerEventStream;
 
-fn extract_principal(
-    proto_principal: &Option<golem_api_grpc::proto::golem::component::Principal>,
-) -> Principal {
-    proto_principal
+/// Decodes the caller of a request. A request without a caller, or with one that does not
+/// decode, is refused.
+pub(crate) fn extract_caller(
+    proto_caller: &Option<golem_api_grpc::proto::golem::component::Caller>,
+) -> Result<Caller, WorkerExecutorError> {
+    let proto_caller = proto_caller
         .as_ref()
-        .and_then(|p| {
-            let result: Result<Principal, String> = p.clone().try_into();
-            result.ok()
-        })
-        .unwrap_or_else(Principal::anonymous)
+        .ok_or_else(|| WorkerExecutorError::invalid_request("caller is missing"))?;
+    Caller::try_from(proto_caller.clone()).map_err(|error| {
+        WorkerExecutorError::invalid_request(format!("caller does not decode: {error}"))
+    })
 }
 
 fn extract_owned_agent_id<T>(
@@ -335,10 +329,7 @@ fn extract_owned_agent_id<T>(
         .as_ref()
         .ok_or(WorkerExecutorError::invalid_request("agent_id not found"))?;
 
-    AgentId::validate_length(&agent_id.name).map_err(WorkerExecutorError::invalid_request)?;
-
-    let agent_id = agent_id
-        .clone()
+    let agent_id = (*agent_id)
         .try_into()
         .map_err(WorkerExecutorError::invalid_request)?;
 
@@ -361,6 +352,7 @@ mod cards;
 mod durable_stream;
 mod events;
 mod filesystem;
+mod invocations;
 mod metadata;
 mod oplog;
 mod plugins;

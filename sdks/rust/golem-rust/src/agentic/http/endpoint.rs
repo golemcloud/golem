@@ -15,9 +15,9 @@
 use crate::agentic::http::path::parse_path;
 use crate::agentic::http::query::parse_query;
 use crate::golem_agentic::golem::agent::common::{
-    AuthDetails, CorsOptions, DurableStreamRouteOptions, HeaderVariable, HttpEndpointDetails,
-    HttpMethod,
+    AuthDetails, CorsOptions, HttpEndpointDetails, HttpMethod,
 };
+use golem_schema::http::wit::wire::{self as http, DurableStreamRouteOptions, HeaderVariable};
 
 pub fn get_http_endpoint_details(
     method: &str,
@@ -38,15 +38,15 @@ pub fn get_http_endpoint_details(
 
     let http_method = match method {
         "any" => HttpMethod::Any,
-        "get" => HttpMethod::Get,
-        "post" => HttpMethod::Post,
-        "put" => HttpMethod::Put,
-        "delete" => HttpMethod::Delete,
-        "patch" => HttpMethod::Patch,
-        "head" => HttpMethod::Head,
-        "options" => HttpMethod::Options,
-        "connect" => HttpMethod::Connect,
-        "trace" => HttpMethod::Trace,
+        "get" => HttpMethod::Method(http::HttpMethod::Get),
+        "post" => HttpMethod::Method(http::HttpMethod::Post),
+        "put" => HttpMethod::Method(http::HttpMethod::Put),
+        "delete" => HttpMethod::Method(http::HttpMethod::Delete),
+        "patch" => HttpMethod::Method(http::HttpMethod::Patch),
+        "head" => HttpMethod::Method(http::HttpMethod::Head),
+        "options" => HttpMethod::Method(http::HttpMethod::Options),
+        "connect" => HttpMethod::Method(http::HttpMethod::Connect),
+        "trace" => HttpMethod::Method(http::HttpMethod::Trace),
         other => return Err(format!("Unsupported HTTP method: {}", other)),
     };
 
@@ -67,6 +67,7 @@ pub fn get_http_endpoint_details(
         cors_options: CorsOptions {
             allowed_patterns: cors_options,
         },
+        mode: None,
         durable_streams,
     })
 }
@@ -75,6 +76,49 @@ pub fn get_http_endpoint_details(
 struct PathAndQuery {
     path: String,
     query: Option<String>,
+}
+
+/// Parses a tool mount or prefix with the shared path grammar.
+pub fn parse_tool_http_path(path: &str) -> Result<Vec<golem_schema::http::PathSegment>, String> {
+    if path.contains('?') {
+        return Err("Tool mounts and prefixes cannot contain query parameters".to_string());
+    }
+    tool_path(parse_path(path)?)
+}
+
+fn tool_path(
+    path: Vec<crate::golem_agentic::golem::agent::common::PathSegment>,
+) -> Result<Vec<golem_schema::http::PathSegment>, String> {
+    path.into_iter()
+        .map(|segment| match segment {
+            crate::golem_agentic::golem::agent::common::PathSegment::Segment(segment) => {
+                Ok(segment.into())
+            }
+            _ => Err("Tool HTTP paths cannot use agent system variables".to_string()),
+        })
+        .collect()
+}
+
+/// Compiles a typed tool endpoint without choosing its default route mode.
+pub fn get_tool_http_endpoint(
+    method: &str,
+    path: &str,
+    headers: Vec<(String, String)>,
+) -> Result<golem_schema::schema::tool::ToolHttpEndpoint, String> {
+    let endpoint = get_http_endpoint_details(method, path, None, vec![], headers, None)?;
+    let HttpMethod::Method(method) = endpoint.http_method else {
+        return Err("Tools require a concrete HTTP method".to_string());
+    };
+    Ok(golem_schema::schema::tool::ToolHttpEndpoint {
+        route_id: None,
+        http_method: method.into(),
+        path_suffix: tool_path(endpoint.path_suffix)?,
+        query_vars: endpoint.query_vars.into_iter().map(Into::into).collect(),
+        header_vars: endpoint.header_vars.into_iter().map(Into::into).collect(),
+        response_headers: vec![],
+        mode: None,
+        durable_streams: None,
+    })
 }
 
 fn split_path_and_query(path_with_query: &str) -> PathAndQuery {

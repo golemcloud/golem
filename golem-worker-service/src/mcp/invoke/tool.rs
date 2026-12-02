@@ -17,22 +17,25 @@ use crate::mcp::invoke::agent_method_input::get_agent_method_input;
 use crate::mcp::invoke::build_constructor_parameters;
 use crate::mcp::invoke::constructor_param_extraction::extract_constructor_input_values;
 use crate::mcp::schema::field_name_mapping;
-use crate::service::worker::WorkerService;
+use crate::service::worker::{AgentBinding, WorkerService};
 use base64::Engine;
-use golem_common::base_model::AgentId;
-use golem_common::base_model::agent::Principal;
 use golem_common::model::IdempotencyKey;
-use golem_common::model::agent::{AgentTarget, ParsedAgentId};
+use golem_common::model::agent::ParsedAgentKey;
+use golem_common::model::caller::Caller;
 use golem_common::schema::FALLBACK_OUTPUT_FIELD_NAME;
 use golem_common::schema::agent::OutputSchema;
 use golem_common::schema::graph::SchemaGraph;
-use golem_common::schema::multimodal::multimodal_variant_cases;
+use golem_common::schema::multimodal::{
+    BinaryPartContent, StandardPart, is_standard_multimodal_schema_type, multimodal_variant_cases,
+    standard_multimodal_from_value,
+};
 use golem_common::schema::schema_type::SchemaType;
 use golem_common::schema::schema_value::{
     BinaryValuePayload, SchemaValue, TextValuePayload, VariantValuePayload,
 };
 use golem_common::schema::unstructured::{UnstructuredOutput, decode_unstructured_output};
 use golem_schema::schema::render::json_value::to_json_value_redacted;
+use golem_service_base::model::auth::surface::Surface;
 use rmcp::ErrorData;
 use rmcp::model::{
     CallToolResult, ContentBlock, EmbeddedResource, JsonObject, Resource, ResourceContents,
@@ -74,13 +77,11 @@ pub async fn invoke_tool(
         constructor_values,
     );
 
-    let parsed_agent_id =
-        ParsedAgentId::try_new(mcp_tool.agent_type_name.clone(), parameters, None).map_err(
-            |e| {
-                tracing::error!("Failed to parse agent id: {}", e);
-                ErrorData::invalid_params(format!("Failed to parse agent id: {}", e), None)
-            },
-        )?;
+    let constructor = ParsedAgentKey::try_new(mcp_tool.agent_type_name.clone(), parameters)
+        .map_err(|e| {
+            tracing::error!("Failed to parse agent id: {}", e);
+            ErrorData::invalid_params(format!("Failed to parse agent id: {}", e), None)
+        })?;
 
     let method_parameters = get_agent_method_input(
         &method_args,
@@ -97,38 +98,61 @@ pub async fn invoke_tool(
             ErrorData::internal_error(format!("Failed to encode method parameters: {error}"), None)
         })?;
 
-    let principal = Principal::anonymous();
-    let proto_principal: golem_api_grpc::proto::golem::component::Principal = principal.into();
-
-    let agent_id = AgentId {
-        component_id: mcp_tool.component_id,
-        agent_id: parsed_agent_id.to_string(),
-    };
+    let caller = Caller::anonymous();
+    let proto_caller: golem_api_grpc::proto::golem::component::Caller = caller.into();
 
     let auth_ctx = golem_service_base::model::auth::AuthCtx::System;
+    let request_key =
+        golem_common::model::InvocationRequestKey::external(None, idempotency_key.as_ref());
 
-    let agent_output = worker_service
-        .invoke_agent(
-            &AgentTarget::Current(agent_id.clone()),
-            Some(mcp_tool.method.name.clone()),
-            Some(proto_method_parameters),
-            golem_api_grpc::proto::golem::worker::AgentInvocationMode::Await as i32,
-            None,
-            idempotency_key,
-            None,
-            false,
-            golem_common::model::agent::InvocationFreshnessDisposition::MayExist,
-            Vec::new(),
-            auth_ctx,
-            proto_principal,
-            None,
-            None,
-        )
-        .await
-        .map_err(|e| {
-            tracing::error!("Failed to invoke worker: {:?}", e);
-            ErrorData::internal_error(format!("Failed to invoke worker: {:?}", e), None)
-        })?;
+    let agent_output = async {
+        let (target, component, freshness_disposition) = worker_service
+            .bound_invocation_target(
+                mcp_tool.component_id,
+                &mcp_tool.agent_type_name,
+                Some(&constructor),
+                AgentBinding::Constructor,
+                &request_key,
+                &mcp_tool.method.name,
+                &auth_ctx,
+                Surface::Mcp,
+            )
+            .await?;
+        worker_service
+            .dispatch_agent_invocation(
+                &component,
+                &target,
+                Some(mcp_tool.method.name.clone()),
+                Some(golem_common::model::agent::AgentMethodInput::Native(
+                    golem_common::model::agent::NativeMethodInput::capture(
+                        proto_method_parameters,
+                        Vec::new(),
+                    )
+                    .map_err(crate::service::worker::WorkerServiceError::TypeChecker)?
+                    .0,
+                )),
+                golem_api_grpc::proto::golem::worker::AgentInvocationMode::Await as i32,
+                None,
+                request_key,
+                None,
+                None,
+                freshness_disposition,
+                Vec::new(),
+                component.environment_id,
+                component.account_id,
+                auth_ctx,
+                proto_caller,
+                None,
+                None,
+                false,
+            )
+            .await
+    }
+    .await
+    .map_err(|e| {
+        tracing::error!("Failed to invoke worker: {:?}", e);
+        ErrorData::internal_error(format!("Failed to invoke worker: {:?}", e), None)
+    })?;
 
     let agent_result = match agent_output.result {
         golem_common::model::AgentInvocationResult::AgentMethod { output } => Some(output),
@@ -164,6 +188,16 @@ pub fn map_agent_response_to_tool_result(
         // Unit output carries no value.
         return Ok(CallToolResult::success(vec![]));
     };
+
+    if is_standard_multimodal_schema_type(graph, ty).map_err(internal_error)? {
+        let parts = standard_multimodal_from_value(&agent_response).map_err(internal_error)?;
+        return Ok(CallToolResult::success(
+            parts
+                .into_iter()
+                .map(standard_part_to_tool_content)
+                .collect(),
+        ));
+    }
 
     // Multimodal output: `list<variant<… Role::Multimodal>>`.
     if let Some(cases) = multimodal_variant_cases(graph, ty).map_err(internal_error)? {
@@ -306,45 +340,85 @@ fn value_to_tool_content(value: &SchemaValue) -> Option<ToolResult> {
         SchemaValue::Text(TextValuePayload { text, .. }) => {
             Some(ToolResult::Content(ContentBlock::text(text.clone())))
         }
-        SchemaValue::Binary(BinaryValuePayload { bytes, mime_type }) => Some(
+        SchemaValue::Binary(BinaryValuePayload { bytes, mime_type }) => Some(ToolResult::Content(
             binary_to_tool_content(bytes, mime_type.as_deref().unwrap_or("")),
-        ),
+        )),
         _ => None,
     }
 }
 
-fn binary_to_tool_content(data: &[u8], mime_type: &str) -> ToolResult {
+/// Render a standard part into an MCP content block: text as text, inline
+/// image and audio bytes as image and audio content, other inline bytes as a
+/// blob, a URL as a resource link, and data as its JSON text.
+fn standard_part_to_tool_content(part: StandardPart) -> ContentBlock {
+    match part {
+        StandardPart::Text { text, .. } => ContentBlock::text(text),
+        StandardPart::Binary {
+            content: BinaryPartContent::Inline(bytes),
+            annotations,
+        } => {
+            let blob = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            match annotations.media_type {
+                Some(media_type) if media_type.starts_with("image/") => {
+                    ContentBlock::image(blob, media_type)
+                }
+                Some(media_type) if media_type.starts_with("audio/") => {
+                    ContentBlock::audio(blob, media_type)
+                }
+                media_type => ContentBlock::Resource(EmbeddedResource::new(
+                    ResourceContents::BlobResourceContents {
+                        uri: "data:".to_string(),
+                        mime_type: media_type,
+                        blob,
+                        meta: None,
+                    },
+                )),
+            }
+        }
+        StandardPart::Binary {
+            content: BinaryPartContent::Url(url),
+            annotations,
+        } => {
+            let mut resource = Resource::new(url.clone(), annotations.filename.unwrap_or(url));
+            resource.mime_type = annotations.media_type;
+            ContentBlock::resource_link(resource)
+        }
+        StandardPart::Data { data, .. } => ContentBlock::text(data),
+    }
+}
+
+fn binary_to_tool_content(data: &[u8], mime_type: &str) -> ContentBlock {
     match mime_type {
         "image/png" | "image/jpeg" | "image/gif" | "image/webp" => {
             let b64 = base64::engine::general_purpose::STANDARD.encode(data);
-            ToolResult::Content(ContentBlock::image(b64, mime_type.to_string()))
+            ContentBlock::image(b64, mime_type.to_string())
         }
 
         "audio/mpeg" | "audio/wav" | "audio/ogg" => {
             let b64 = base64::engine::general_purpose::STANDARD.encode(data);
-            ToolResult::Content(ContentBlock::audio(b64, mime_type.to_string()))
+            ContentBlock::audio(b64, mime_type.to_string())
         }
 
         "text/plain" | "text/csv" | "application/pdf" => {
             let data_str = String::from_utf8_lossy(data).to_string();
-            ToolResult::Content(ContentBlock::Resource(EmbeddedResource::new(
+            ContentBlock::Resource(EmbeddedResource::new(
                 ResourceContents::TextResourceContents {
                     uri: "data:".to_string(),
                     mime_type: Some(mime_type.to_string()),
                     text: data_str,
                     meta: None,
                 },
-            )))
+            ))
         }
 
-        _ => ToolResult::Content(ContentBlock::Resource(EmbeddedResource::new(
+        _ => ContentBlock::Resource(EmbeddedResource::new(
             ResourceContents::BlobResourceContents {
                 uri: "data:".to_string(),
                 mime_type: Some(mime_type.to_string()),
                 blob: base64::engine::general_purpose::STANDARD.encode(data),
                 meta: None,
             },
-        ))),
+        )),
     }
 }
 
@@ -352,7 +426,7 @@ fn binary_to_tool_content(data: &[u8], mime_type: &str) -> ToolResult {
 mod tests {
     use super::*;
     use crate::mcp::agent_mcp_tool::AgentMcpTool;
-    use crate::mcp::invoke::test_support::{InvocationHarness, phantom_id};
+    use crate::mcp::invoke::test_support::InvocationHarness;
     use golem_common::base_model::agent::{AgentMode, AgentTypeName};
     use golem_common::model::AgentInvocationOutput;
     use golem_common::schema::agent::{
@@ -672,7 +746,79 @@ mod tests {
     }
 
     #[test]
-    async fn invoke_tool_auto_generates_phantom_for_ephemeral_agents() {
+    fn standard_multimodal_response_maps_each_part_kind_to_content() {
+        use golem_common::schema::multimodal::{
+            PartAnnotations, standard_multimodal_schema_type, standard_multimodal_value,
+        };
+        let media = |media_type: &str| PartAnnotations {
+            media_type: Some(media_type.to_string()),
+            ..Default::default()
+        };
+        let output = OutputSchema::Single(Box::new(standard_multimodal_schema_type()));
+        let response = standard_multimodal_value(&[
+            StandardPart::Text {
+                text: "a photo".to_string(),
+                annotations: Default::default(),
+            },
+            StandardPart::Binary {
+                content: BinaryPartContent::Inline(vec![1, 2, 3]),
+                annotations: media("image/png"),
+            },
+            StandardPart::Binary {
+                content: BinaryPartContent::Inline(vec![4, 5]),
+                annotations: Default::default(),
+            },
+            StandardPart::Binary {
+                content: BinaryPartContent::Inline(vec![0x25, 0xff]),
+                annotations: media("application/pdf"),
+            },
+            StandardPart::Binary {
+                content: BinaryPartContent::Url("https://example.com/r.pdf".to_string()),
+                annotations: PartAnnotations {
+                    media_type: Some("application/pdf".to_string()),
+                    filename: Some("r.pdf".to_string()),
+                    metadata: None,
+                },
+            },
+            StandardPart::Data {
+                data: r#"{"a":1}"#.to_string(),
+                annotations: media("application/json"),
+            },
+        ]);
+        let result = map_agent_response_to_tool_result(&graph(), &output, response).unwrap();
+
+        let mut link = Resource::new("https://example.com/r.pdf", "r.pdf");
+        link.mime_type = Some("application/pdf".to_string());
+        assert_eq!(
+            result.content,
+            vec![
+                ContentBlock::text("a photo"),
+                ContentBlock::image("AQID", "image/png".to_string()),
+                ContentBlock::Resource(EmbeddedResource::new(
+                    ResourceContents::BlobResourceContents {
+                        uri: "data:".to_string(),
+                        mime_type: None,
+                        blob: "BAU=".to_string(),
+                        meta: None,
+                    }
+                )),
+                ContentBlock::Resource(EmbeddedResource::new(
+                    ResourceContents::BlobResourceContents {
+                        uri: "data:".to_string(),
+                        mime_type: Some("application/pdf".to_string()),
+                        blob: "Jf8=".to_string(),
+                        meta: None,
+                    }
+                )),
+                ContentBlock::resource_link(link),
+                ContentBlock::text(r#"{"a":1}"#),
+            ]
+        );
+        assert_eq!(result.structured_content, None);
+    }
+
+    #[test]
+    async fn invoke_tool_runs_each_ephemeral_invocation_on_an_instance_of_its_own() {
         let constructor = AgentConstructorSchema {
             name: None,
             description: String::new(),
@@ -698,6 +844,7 @@ mod tests {
                 idempotency_key: None,
                 oplog_index: None,
                 agent_fingerprint: None,
+                background_failure: None,
             },
             AgentMode::Ephemeral,
             constructor.clone(),
@@ -716,12 +863,37 @@ mod tests {
             agent_mode: AgentMode::Ephemeral,
         };
 
-        let result = invoke_tool(JsonObject::default(), &tool, &harness.worker_service, None).await;
+        for _ in 0..2 {
+            invoke_tool(JsonObject::default(), &tool, &harness.worker_service, None)
+                .await
+                .unwrap();
+        }
 
-        assert!(result.is_ok());
-        let agent_id = harness.recorded_agent_id();
-        assert_eq!(agent_id.component_id, harness.component_id);
-        assert!(phantom_id(&agent_id).is_some());
+        let targets = harness.targets.lock().unwrap().clone();
+        let contexts = harness.contexts.lock().unwrap();
+        assert_eq!(targets.len(), 2);
+        assert_ne!(targets[0].agent_id, targets[1].agent_id);
+        for (target, context) in targets.iter().zip(contexts.iter()) {
+            assert_eq!(
+                target.agent_id,
+                golem_common::model::AgentId::ephemeral_invocation(
+                    harness.environment_id,
+                    harness.type_id,
+                    &context.idempotency_key,
+                )
+            );
+            assert!(target.creates());
+            assert_eq!(
+                context.freshness,
+                golem_common::model::agent::InvocationFreshnessDisposition::KnownFresh
+            );
+        }
+        let (constructor, keyed) = harness.recorded_constructor();
+        assert!(!keyed, "an ephemeral instance has no key");
+        assert_eq!(
+            constructor.agent_type(),
+            &AgentTypeName("mcp-agent".to_string())
+        );
     }
 
     #[test]
@@ -764,6 +936,7 @@ mod tests {
                 idempotency_key: None,
                 oplog_index: None,
                 agent_fingerprint: None,
+                background_failure: None,
             },
             constructor.clone(),
             vec![method.clone()],
@@ -798,13 +971,19 @@ mod tests {
             }
         );
 
-        // The constructor received the string value: it is encoded into the
-        // generated agent id.
-        let agent_id = harness.recorded_agent_id();
-        assert!(
-            agent_id.agent_id.contains("abc"),
-            "constructor value missing from agent id: {}",
-            agent_id.agent_id
+        // The constructor received the string value, and the durable agent is the keyed agent
+        // of that constructor.
+        let (key, keyed) = harness.recorded_constructor();
+        assert!(keyed);
+        assert_eq!(
+            key.parameters().value(),
+            &SchemaValue::Record {
+                fields: vec![SchemaValue::String("abc".to_string())]
+            }
+        );
+        assert_eq!(
+            harness.recorded_agent_id(),
+            golem_common::model::AgentId::keyed(harness.environment_id, harness.type_id, &key)
         );
     }
 
@@ -841,11 +1020,27 @@ mod tests {
         .unwrap();
         {
             let recorded = &durable.contexts.lock().unwrap()[0];
-            assert_eq!(recorded.idempotency_key, key);
+            assert!(matches!(
+                recorded.request_key,
+                golem_common::model::InvocationRequestKey::Unkeyed(_)
+            ));
+            assert_ne!(recorded.idempotency_key, key);
             assert_eq!(
                 recorded.freshness,
                 golem_common::model::agent::InvocationFreshnessDisposition::MayExist
             );
+        }
+        invoke_tool(
+            JsonObject::default(),
+            &tool,
+            &durable.worker_service,
+            Some(key.clone()),
+        )
+        .await
+        .unwrap();
+        {
+            let contexts = durable.contexts.lock().unwrap();
+            assert_ne!(contexts[0].request_key, contexts[1].request_key);
         }
 
         let (ephemeral, tool) = run_harness(AgentMode::Ephemeral);
@@ -858,12 +1053,17 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(
-            phantom_id(&ephemeral.recorded_agent_id()),
-            Some(golem_common::model::agent::ephemeral_invocation_phantom_id(
-                &key
-            )),
-            "the ephemeral agent is the one the key derives"
+            ephemeral.recorded_agent_id(),
+            golem_common::model::AgentId::ephemeral_invocation(
+                ephemeral.environment_id,
+                ephemeral.type_id,
+                &ephemeral.contexts.lock().unwrap()[0].idempotency_key
+            ),
+            "the ephemeral owner uses the prepared unkeyed seed"
         );
-        assert_eq!(ephemeral.contexts.lock().unwrap()[0].idempotency_key, key);
+        assert!(matches!(
+            ephemeral.contexts.lock().unwrap()[0].request_key,
+            golem_common::model::InvocationRequestKey::Unkeyed(_)
+        ));
     }
 }

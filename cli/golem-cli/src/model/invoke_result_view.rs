@@ -17,8 +17,7 @@ use crate::log::{log_error, logln};
 use crate::model::cli_output::StructuredOutput;
 use crate::model::text_format::{TextOutput, format_message_highlight, format_warn};
 use anyhow::anyhow;
-use golem_client::model::AgentInvocationResult;
-use golem_common::model::IdempotencyKey;
+use golem_common::model::InvocationId;
 use golem_common::schema::TypedSchemaValue;
 use golem_common::schema::agent::{AgentTypeSchema, OutputSchema};
 use indoc::indoc;
@@ -34,6 +33,10 @@ pub struct InvokeResultView {
     pub result: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub result_format: Option<String>,
+    /// The failure of the agent during the background work of the invocation, after it recorded
+    /// the result.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub background_failure: Option<String>,
     #[serde(skip)]
     pub is_void_result: bool,
 }
@@ -53,6 +56,12 @@ impl TextOutput for InvokeResultView {
                 )),
                 None => logln(format!("Invocation {result_label}:")),
             }
+        }
+
+        if let Some(failure) = &self.background_failure {
+            logln(format_warn(&format!(
+                "The agent failed during the background work of this invocation, after it recorded its result: {failure}"
+            )));
         }
 
         if self.is_void_result {
@@ -83,8 +92,8 @@ impl TextOutput for InvokeResultView {
 
 impl InvokeResultView {
     pub fn new_agent_invoke(
-        idempotency_key: IdempotencyKey,
-        result: AgentInvocationResult,
+        idempotency_key: InvocationId,
+        result: Option<TypedSchemaValue>,
         agent_type: &AgentTypeSchema,
         method_name: &str,
     ) -> Self {
@@ -118,26 +127,36 @@ impl InvokeResultView {
         };
 
         Self {
-            idempotency_key: idempotency_key.value,
+            idempotency_key: idempotency_key.to_string(),
             result_json,
             result: rendered_result,
             result_format,
+            background_failure: None,
             is_void_result,
         }
     }
 
-    pub fn new_trigger(idempotency_key: IdempotencyKey) -> Self {
+    /// The view with the background failure that the result lookup reported.
+    pub fn with_background_failure(self, background_failure: Option<String>) -> Self {
         Self {
-            idempotency_key: idempotency_key.value,
+            background_failure,
+            ..self
+        }
+    }
+
+    pub fn new_trigger(idempotency_key: InvocationId) -> Self {
+        Self {
+            idempotency_key: idempotency_key.to_string(),
             result_json: None,
             result: None,
             result_format: None,
+            background_failure: None,
             is_void_result: false,
         }
     }
 
     fn try_get_agent_results(
-        result: &AgentInvocationResult,
+        result: &Option<TypedSchemaValue>,
         agent_type: &AgentTypeSchema,
         method_name: &str,
     ) -> anyhow::Result<(bool, Option<TypedSchemaValue>)> {
@@ -151,10 +170,6 @@ impl InvokeResultView {
             return Ok((true, None));
         }
 
-        let Some(ref typed) = result.result else {
-            return Ok((false, None));
-        };
-
-        Ok((false, Some(typed.as_inner().clone())))
+        Ok((false, result.clone()))
     }
 }

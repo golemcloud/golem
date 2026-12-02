@@ -24,14 +24,14 @@ use crate::ingress::TrustedIngress;
 use golem_common::SafeDisplay;
 use golem_common::cache::SimpleCache;
 use golem_common::cache::{BackgroundEvictionMode, Cache, FullCacheEvictionMode};
-use golem_common::model::agent::http_files::HttpRequestTarget;
 use golem_common::model::domain_registration::Domain;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::security_scheme::{SecuritySchemeId, SecuritySchemeLogin};
+use golem_schema::http::HttpRequestTarget;
 use golem_service_base::custom_api::router::Router;
 use golem_service_base::custom_api::{
-    CompiledRoutes, CorsOptions, OriginPattern, PathSegment, RouteMatch, RouteSecurity,
-    SecuritySchemeDetails, pkce_authorization_path, pkce_token_path,
+    CompiledRoutes, CorsOptions, MountFileSource, OriginPattern, PathSegment, RouteMatch,
+    RouteSecurity, SecuritySchemeDetails, pkce_authorization_path, pkce_token_path,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -418,8 +418,8 @@ impl RouteResolver {
                 // TODO: Have some helper for synthethic vs user defined routes
                 route_id: -1,
                 route_match: RouteMatch::Method {
-                    method: golem_common::model::agent::HttpMethod::Get(
-                        golem_common::model::Empty {},
+                    method: golem_common::model::agent::HttpMethod::Method(
+                        golem_schema::http::HttpMethod::Get(Default::default()),
                     ),
                     trailing_slash: target.trailing_slash(),
                 },
@@ -443,14 +443,18 @@ impl RouteResolver {
             };
             for (method, path, behavior) in [
                 (
-                    golem_common::model::agent::HttpMethod::Get(golem_common::model::Empty {}),
+                    golem_common::model::agent::HttpMethod::Method(
+                        golem_schema::http::HttpMethod::Get(Default::default()),
+                    ),
                     pkce_authorization_path(&scheme.id),
                     RichRouteBehaviour::OidcPkceAuthorize(OidcPkceBehaviour {
                         security_scheme: scheme.clone(),
                     }),
                 ),
                 (
-                    golem_common::model::agent::HttpMethod::Post(golem_common::model::Empty {}),
+                    golem_common::model::agent::HttpMethod::Method(
+                        golem_schema::http::HttpMethod::Post(Default::default()),
+                    ),
                     pkce_token_path(&scheme.id),
                     RichRouteBehaviour::OidcPkceToken(OidcPkceBehaviour {
                         security_scheme: scheme.clone(),
@@ -546,10 +550,12 @@ fn validate_reserved_bindings(
     }
 
     for route in typed {
-        if matches!(route.behavior, RichRouteBehaviour::CallAgent(_))
-            && reserved
-                .iter()
-                .any(|reserved| bindings_overlap(reserved, route, false))
+        if matches!(
+            route.behavior,
+            RichRouteBehaviour::CallAgent(_) | RichRouteBehaviour::CreateAgent(_)
+        ) && reserved
+            .iter()
+            .any(|reserved| bindings_overlap(reserved, route, false))
         {
             return Err(());
         }
@@ -635,7 +641,7 @@ impl DomainHttpApi {
             .or_else(|| self.typed[index].route(method, path))
             .or_else(|| {
                 self.mounts.iter().find_map(|mount| {
-                    if matches!(mount.behavior, RichRouteBehaviour::AgentFilesystem(_))
+                    if matches!(&mount.behavior, RichRouteBehaviour::Mount(mount) if matches!(mount.files, MountFileSource::Live { .. }))
                         && method != http::Method::GET
                         && method != http::Method::HEAD
                     {
@@ -661,11 +667,11 @@ impl DomainHttpApi {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use golem_common::model::Empty;
     use golem_common::model::account::{AccountEmail, AccountId};
     use golem_common::model::agent::HttpMethod;
     use golem_common::model::component::ComponentId;
     use golem_common::model::deployment::DeploymentRevision;
+    use golem_schema::Empty;
     use golem_service_base::custom_api::{
         CompiledRoute, RequestBodySchema, RouteBehaviour, WebhookCallbackBehaviour,
     };
@@ -681,8 +687,8 @@ pub(super) mod tests {
         use golem_common::model::component::ComponentRevision;
         use golem_common::schema::{InputSchema, OutputSchema, SchemaGraph, SchemaType};
         use golem_service_base::custom_api::{
-            AgentFilesystemBehaviour, CallAgentBehaviour, CompiledInputSchema,
-            CompiledOutputSchema, HttpRouterBehaviour, OpenApiSpecBehaviour, OpenApiSpecFormat,
+            CallAgentBehaviour, CompiledInputSchema, CompiledOutputSchema, MountAgent,
+            MountBehaviour, OpenApiSpecBehaviour, OpenApiSpecFormat,
         };
         let input = || CompiledInputSchema {
             graph: SchemaGraph::anonymous(SchemaType::record(vec![])),
@@ -692,24 +698,55 @@ pub(super) mod tests {
         let component_revision = ComponentRevision::INITIAL;
         let agent_type = AgentTypeName(format!("agent{id}"));
         let behavior = match kind {
-            "router" => RouteBehaviour::HttpRouter(HttpRouterBehaviour {
-                component_id,
-                component_revision,
-                agent_type,
-                constructor_input: input(),
+            "create-path" | "create-query" => {
+                use golem_service_base::custom_api::{AgentSelection, CreateAgentBehaviour};
+                let mut location = vec![PathSegment::Literal {
+                    value: "agents".into(),
+                }];
+                let agent_selection = if kind == "create-path" {
+                    location.push(PathSegment::Variable {
+                        display_name: "instance".into(),
+                    });
+                    AgentSelection::Path { index: 0.into() }
+                } else {
+                    AgentSelection::Query {
+                        name: "instance".into(),
+                    }
+                };
+                RouteBehaviour::CreateAgent(CreateAgentBehaviour {
+                    agent: MountAgent {
+                        component_id,
+                        component_revision,
+                        agent_type,
+                        constructor_input: input(),
+                        constructor_parameters: vec![],
+                        agent_selection,
+                    },
+                    location,
+                })
+            }
+            "router" | "filesystem" => RouteBehaviour::Mount(MountBehaviour {
                 handler: None,
-                openapi_provider_method: None,
-                static_bindings: vec![],
-                file_index: vec![],
-                file_response_headers: vec![],
-            }),
-            "filesystem" => RouteBehaviour::AgentFilesystem(AgentFilesystemBehaviour {
-                component_id,
-                component_revision,
-                agent_type,
-                constructor_input: input(),
-                constructor_parameters: vec![],
-                filesystem_bindings: vec![],
+                openapi_provider: None,
+                files: {
+                    let agent = MountAgent {
+                        component_id,
+                        component_revision,
+                        agent_type,
+                        constructor_input: input(),
+                        constructor_parameters: vec![],
+                        agent_selection: golem_service_base::custom_api::AgentSelection::Key,
+                    };
+                    if kind == "router" {
+                        MountFileSource::Router {
+                            agent,
+                            file_index: vec![],
+                        }
+                    } else {
+                        MountFileSource::Live { agent }
+                    }
+                },
+                file_bindings: vec![],
                 file_response_headers: vec![],
             }),
             "reserved" => RouteBehaviour::OpenApiSpec(OpenApiSpecBehaviour {
@@ -717,7 +754,7 @@ pub(super) mod tests {
                 scheme: Default::default(),
             }),
             _ => RouteBehaviour::CallAgent(CallAgentBehaviour {
-                route_mode: golem_service_base::custom_api::AgentRouteMode::Rest,
+                route_mode: golem_service_base::custom_api::AgentRouteMode::Plain,
                 base_path_variables: 0,
                 durable_streams: None,
                 component_id,
@@ -726,9 +763,7 @@ pub(super) mod tests {
                 agent_mode: AgentMode::Durable,
                 constructor_input: input(),
                 constructor_parameters: vec![],
-                phantom_selection: golem_service_base::custom_api::PhantomSelection::Policy {
-                    phantom: false,
-                },
+                agent_selection: golem_service_base::custom_api::AgentSelection::Key,
                 method_name: "run".into(),
                 method_input: input(),
                 body: RequestBodySchema::Unused,
@@ -757,9 +792,15 @@ pub(super) mod tests {
             route_id: id,
             route_match: method
                 .map(|method| RouteMatch::Method {
-                    method: HttpMethod::Custom(golem_common::model::agent::CustomHttpMethod {
-                        value: method.into(),
-                    }),
+                    method: if method == "POST" {
+                        HttpMethod::Method(golem_schema::http::HttpMethod::Post(Default::default()))
+                    } else {
+                        HttpMethod::Method(golem_schema::http::HttpMethod::Custom(
+                            golem_schema::http::CustomHttpMethod {
+                                value: method.into(),
+                            },
+                        ))
+                    },
                     trailing_slash: path.len() > 1 && path.ends_with('/'),
                 })
                 .unwrap_or(RouteMatch::MountPrefix),
@@ -791,6 +832,105 @@ pub(super) mod tests {
             cors: CorsOptions {
                 allowed_patterns: vec![],
             },
+        }
+    }
+
+    #[test]
+    async fn create_routes_are_exact_typed_routes_and_conflict_with_reserved_bindings() {
+        for kind in ["create-path", "create-query"] {
+            let resolver = test_resolver(vec![
+                test_route(1, "/agents/create", Some("POST"), kind),
+                test_route(2, "/agents", None, "router"),
+            ]);
+            for (method, path, expected) in [
+                ("POST", "/agents/create", 1),
+                ("GET", "/agents/create", 2),
+                ("POST", "/agents/create/child", 2),
+                ("POST", "/agents/create/", 2),
+            ] {
+                let request = poem::Request::builder()
+                    .method(method.parse().unwrap())
+                    .uri(path.parse().unwrap())
+                    .header("host", "example.com")
+                    .finish();
+                let selected = resolver.resolve_matching_route(&request).await.unwrap();
+                assert_eq!(selected.route.route_id, expected, "{kind}: {method} {path}");
+                assert!(selected.captured_path_parameters.is_empty());
+            }
+            let resolver = test_resolver(vec![
+                test_route(1, "/agents/create", Some("POST"), kind),
+                test_route(2, "/agents/create", Some("POST"), "reserved"),
+            ]);
+            assert!(
+                resolver
+                    .get_or_build_domain_api(&Domain("example.com".into()))
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    async fn malformed_create_snapshots_are_rejected_before_admission() {
+        use golem_service_base::custom_api::AgentSelection;
+        for case in [
+            "get",
+            "prefix",
+            "capture",
+            "catch-all",
+            "key",
+            "fresh",
+            "index",
+            "empty-query",
+            "location-catch-all",
+            "extra-location-capture",
+        ] {
+            let kind = if case == "empty-query" {
+                "create-query"
+            } else {
+                "create-path"
+            };
+            let mut route = test_route(1, "/agents/create", Some("POST"), kind);
+            let RouteBehaviour::CreateAgent(create) = &mut route.behavior else {
+                unreachable!()
+            };
+            match case {
+                "get" => {
+                    route.route_match =
+                        HttpMethod::Method(golem_schema::http::HttpMethod::Get(Default::default()))
+                            .into()
+                }
+                "prefix" => route.route_match = RouteMatch::MountPrefix,
+                "capture" => route.path.push(PathSegment::Variable {
+                    display_name: "id".into(),
+                }),
+                "catch-all" => route.path.push(PathSegment::CatchAll {
+                    display_name: "all".into(),
+                }),
+                "key" => create.agent.agent_selection = AgentSelection::Key,
+                "fresh" => create.agent.agent_selection = AgentSelection::Fresh,
+                "index" => create.agent.agent_selection = AgentSelection::Path { index: 1.into() },
+                "empty-query" => {
+                    create.agent.agent_selection = AgentSelection::Query { name: "".into() }
+                }
+                "location-catch-all" => {
+                    create.location[1] = PathSegment::CatchAll {
+                        display_name: "all".into(),
+                    }
+                }
+                "extra-location-capture" => create.location.push(PathSegment::Variable {
+                    display_name: "extra".into(),
+                }),
+                _ => unreachable!(),
+            }
+            let resolver = test_resolver(vec![route]);
+            assert!(
+                resolver
+                    .get_or_build_domain_api(&Domain("example.com".into()))
+                    .await
+                    .is_err(),
+                "{case}"
+            );
         }
     }
 
@@ -871,14 +1011,12 @@ pub(super) mod tests {
         assert_ne!(baseline, key(changed_deployment, "example.com").await);
 
         let mut changed_provider = routes();
-        let RouteBehaviour::HttpRouter(provider) = &mut changed_provider.routes[1].behavior else {
+        let RouteBehaviour::Mount(provider) = &mut changed_provider.routes[1].behavior else {
             unreachable!()
         };
-        provider
-            .openapi_provider_method
-            .as_mut()
-            .unwrap()
-            .method_name = "describe-v2".into();
+        let golem_service_base::custom_api::MountTarget::AgentMethod(target) =
+            provider.openapi_provider.as_mut().unwrap();
+        target.method.method_name = "describe-v2".into();
         assert_ne!(baseline, key(changed_provider, "example.com").await);
 
         let mut changed_call = routes();
@@ -1539,6 +1677,7 @@ pub(super) mod tests {
     struct ChangingSecurityLookup(std::sync::atomic::AtomicBool);
 
     #[async_trait::async_trait]
+    #[golem_async_trait::region_simple]
     impl HttpApiDefinitionsLookup for ChangingSecurityLookup {
         async fn get(&self, domain: &Domain) -> Result<CompiledRoutes, ApiDefinitionLookupError> {
             let mut routes = LiteralLookup(vec!["protected".into()]).get(domain).await?;
@@ -1618,7 +1757,10 @@ pub(super) mod tests {
                 security_schemes: HashMap::new(),
                 routes: vec![CompiledRoute {
                     route_id: 7,
-                    route_match: HttpMethod::Get(Empty {}).into(),
+                    route_match: HttpMethod::Method(golem_schema::http::HttpMethod::Get(
+                        Default::default(),
+                    ))
+                    .into(),
                     path: self
                         .0
                         .iter()

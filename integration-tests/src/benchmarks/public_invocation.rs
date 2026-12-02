@@ -18,14 +18,15 @@ use golem_client::invocation_session::{
     InvocationSession, InvocationSessionRequestProvider, InvocationSessionStateSnapshot,
     ServerFrame, SessionTransportError, encode_generated_streamless_value,
 };
-use golem_common::model::IdempotencyKey;
-use golem_common::model::agent::ParsedAgentId;
+use golem_common::model::agent::ParsedAgentKey;
 use golem_common::model::auth::TokenSecret;
+use golem_common::model::environment::EnvironmentId;
 use golem_common::model::invocation_session_public::{
     INVOCATION_SESSION_VERSION, InvocationSelector, PublicClientMessage, PublicInvocationOutcome,
-    PublicInvocationResult, PublicOutputStreamOutcome, PublicResumeOperation, PublicServerMessage,
-    PublicStreamDirection, PublicStreamMapping,
+    PublicInvocationResult, PublicResumeOperation, PublicServerMessage, PublicStreamDirection,
+    PublicStreamMapping, PublicStreamOutcome,
 };
+use golem_common::model::{IdempotencyKey, InvocationId};
 use golem_common::schema::SchemaValue;
 use golem_test_framework::config::{BenchmarkTestDependencies, TestDependencies};
 use std::collections::BTreeMap;
@@ -54,7 +55,7 @@ pub fn public_u32(value: u32) -> serde_json::Value {
 #[derive(Clone, Debug, Default)]
 pub struct OutputObservation {
     pub items: Vec<(u64, serde_json::Value)>,
-    pub terminal: Option<(u64, PublicOutputStreamOutcome)>,
+    pub terminal: Option<(u64, PublicStreamOutcome)>,
 }
 
 #[derive(Clone, Debug)]
@@ -69,7 +70,7 @@ pub struct SessionEvents {
 
 #[derive(Clone, Debug, Default)]
 pub struct SessionCheckpoint {
-    pub idempotency_key: Option<IdempotencyKey>,
+    pub idempotency_key: Option<InvocationId>,
     pub result: Option<PublicInvocationResult>,
     pub outputs: BTreeMap<StreamId, OutputObservation>,
     pub attempts: Vec<SessionEvents>,
@@ -86,7 +87,7 @@ impl SessionCheckpoint {
         ensure!(
             self.outputs
                 .values()
-                .all(|output| matches!(output.terminal, Some((_, PublicOutputStreamOutcome::Ok)))),
+                .all(|output| matches!(output.terminal, Some((_, PublicStreamOutcome::Finished)))),
             "an output stream did not end successfully"
         );
         ensure!(
@@ -130,7 +131,7 @@ impl SessionCheckpoint {
             } => {
                 self.channels.clear();
                 self.install_mappings(mappings)?;
-                let key = IdempotencyKey::new(idempotency_key.clone());
+                let key = *idempotency_key;
                 if let Some(previous) = &self.idempotency_key {
                     ensure!(previous == &key, "reattachment changed invocation identity");
                 }
@@ -139,6 +140,9 @@ impl SessionCheckpoint {
                     .last_mut()
                     .context("missing request timing")?
                     .accepted = Some(now);
+            }
+            PublicServerMessage::InvocationReady { mappings, .. } => {
+                self.install_mappings(mappings)?;
             }
             PublicServerMessage::InvocationResult {
                 mappings, result, ..
@@ -179,12 +183,17 @@ impl SessionCheckpoint {
                 attempt.first_item.get_or_insert(now);
                 attempt.first_items.entry(stream).or_insert(now);
             }
-            PublicServerMessage::OutputStreamEnd {
+            PublicServerMessage::StreamEnd {
                 channel,
+                direction,
                 sequence,
                 outcome,
                 ..
             } => {
+                ensure!(
+                    *direction == PublicStreamDirection::Output,
+                    "unexpected input terminal"
+                );
                 let stream = self
                     .channels
                     .get(channel)
@@ -212,8 +221,7 @@ impl SessionCheckpoint {
             PublicServerMessage::AttachmentRevoked { reason, .. } => {
                 anyhow::bail!("attachment revoked: {reason:?}")
             }
-            PublicServerMessage::InputStreamAck { .. }
-            | PublicServerMessage::StreamCancel { .. } => {
+            PublicServerMessage::InputStreamAck { .. } => {
                 anyhow::bail!("unexpected input or cancellation response")
             }
         }
@@ -253,21 +261,24 @@ impl InvocationSessionRequestProvider for RequestProvider {
 pub struct DetachedSession {
     pub checkpoint: SessionCheckpoint,
     state: InvocationSessionStateSnapshot,
+    environment_id: EnvironmentId,
 }
 
 pub struct PublicInvocationSession {
     inner: InvocationSession,
     checkpoint: SessionCheckpoint,
     deadline: tokio::time::Instant,
+    environment_id: EnvironmentId,
 }
 
 impl PublicInvocationSession {
     pub async fn start(
         deps: &BenchmarkTestDependencies,
         token: &TokenSecret,
+        environment_id: EnvironmentId,
         application: &str,
         environment: &str,
-        agent: &ParsedAgentId,
+        agent: &ParsedAgentKey,
         method: &str,
         method_parameters: serde_json::Value,
         timeout: Duration,
@@ -287,30 +298,30 @@ impl PublicInvocationSession {
             attempt_id: uuid::Uuid::new_v4(),
             config: Vec::new(),
             idempotency_key: key.value.clone(),
-            method_parameters,
+            method_parameters: method_parameters.try_into()?,
             selector: Box::new(InvocationSelector {
                 agent_type: agent.agent_type.to_string(),
                 application: application.to_string(),
-                constructor_parameters,
+                target: golem_common::model::invocation_session_public::PublicAgentTarget::Key {
+                    constructor_parameters,
+                },
                 environment: environment.to_string(),
                 method: method.to_string(),
-                phantom_id: agent.phantom_id,
             }),
             version: INVOCATION_SESSION_VERSION,
         };
         Self::open(
             deps,
             token,
+            environment_id,
             InvocationSessionStateSnapshot {
                 delivered_output_cursors: BTreeMap::new(),
                 stable_stream_bindings: BTreeMap::new(),
                 pending_operation: Some(start),
                 session_token: None,
+                accepted_invocation: None,
             },
-            SessionCheckpoint {
-                idempotency_key: Some(key),
-                ..Default::default()
-            },
+            SessionCheckpoint::default(),
             timeout,
         )
         .await
@@ -334,12 +345,21 @@ impl PublicInvocationSession {
                 .context("session token is absent")?,
             version: INVOCATION_SESSION_VERSION,
         });
-        Self::open(deps, token, state, detached.checkpoint.clone(), timeout).await
+        Self::open(
+            deps,
+            token,
+            detached.environment_id,
+            state,
+            detached.checkpoint.clone(),
+            timeout,
+        )
+        .await
     }
 
     async fn open(
         deps: &BenchmarkTestDependencies,
         token: &TokenSecret,
+        environment_id: EnvironmentId,
         state: InvocationSessionStateSnapshot,
         mut checkpoint: SessionCheckpoint,
         timeout: Duration,
@@ -355,7 +375,7 @@ impl PublicInvocationSession {
         let worker_service = deps.worker_service();
         let provider = Arc::new(RequestProvider {
             url: format!(
-                "ws://{}:{}/v1/agents/invoke-agent-session",
+                "ws://{}:{}/v1/runtime/envs/{environment_id}/invoke-agent-session",
                 worker_service.http_host(),
                 worker_service.http_port()
             ),
@@ -379,6 +399,7 @@ impl PublicInvocationSession {
             inner,
             checkpoint,
             deadline,
+            environment_id,
         };
         while !session.inner.is_accepted() {
             session.receive().await?;
@@ -407,6 +428,7 @@ impl PublicInvocationSession {
         Ok(DetachedSession {
             checkpoint: self.checkpoint,
             state,
+            environment_id: self.environment_id,
         })
     }
 
@@ -434,6 +456,7 @@ impl PublicInvocationSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use golem_common::model::{AgentId, OwnedInvocationId};
 
     #[test_r::test]
     fn public_record_preserves_native_positional_value_encoding() {
@@ -463,9 +486,13 @@ mod tests {
     }
 
     fn accepted(channel: u32, stream_token: &str) -> PublicServerMessage {
+        let agent_id = AgentId::from_parts(7, 4);
+        let idempotency_key = InvocationId(uuid::Uuid::from_u128(1));
         PublicServerMessage::InvocationAccepted {
             attempt_id: uuid::Uuid::new_v4(),
-            idempotency_key: "invocation".to_string(),
+            agent_id,
+            invocation_id: OwnedInvocationId::new(agent_id, idempotency_key),
+            idempotency_key,
             mappings: vec![mapping(channel, stream_token)],
             session_token: "session".to_string(),
             version: INVOCATION_SESSION_VERSION,
@@ -484,7 +511,7 @@ mod tests {
             completed: None,
         };
         let mut checkpoint = SessionCheckpoint {
-            idempotency_key: Some(IdempotencyKey::new("invocation".to_string())),
+            idempotency_key: Some(InvocationId(uuid::Uuid::from_u128(1))),
             attempts: vec![event()],
             ..Default::default()
         };

@@ -87,6 +87,7 @@ export type SchemaTypeBody =
   | { tag: 'char' }
   | { tag: 'string' }
   | { tag: 'uuid' }
+  | { tag: 'json' }
   // Structural composites
   | { tag: 'record'; fields: NamedFieldType[] }
   | { tag: 'variant'; cases: VariantCaseType[] }
@@ -165,6 +166,49 @@ export function schemaShapesMatch(left: SchemaGraph, right: SchemaGraph): boolea
 /** Compare exact value semantics across graphs while ignoring refs, definition IDs, and metadata. */
 export function schemaGraphsEquivalent(left: SchemaGraph, right: SchemaGraph): boolean {
   return equivalentSchemaTypes(left, left.root, right, right.root, new Map());
+}
+
+/** Whether `root`, or any type it reaches in `graph`, is a stream. */
+export function schemaContainsStream(graph: SchemaGraph, root: SchemaType = graph.root): boolean {
+  const seen = new Set<SchemaType>();
+  const visit = (type: SchemaType): boolean => {
+    if (seen.has(type)) return false;
+    seen.add(type);
+    const body = type.body;
+    switch (body.tag) {
+      case 'stream':
+        return true;
+      case 'ref': {
+        const definition = graph.defs.get(body.id);
+        return definition !== undefined && visit(definition.body);
+      }
+      case 'record':
+        return body.fields.some((field) => visit(field.body));
+      case 'variant':
+        return body.cases.some((entry) => entry.payload !== undefined && visit(entry.payload));
+      case 'tuple':
+        return body.elements.some(visit);
+      case 'list':
+      case 'fixed-list':
+      case 'option':
+        return visit(body.element);
+      case 'map':
+        return visit(body.key) || visit(body.value);
+      case 'result':
+        return (
+          (body.ok !== undefined && visit(body.ok)) || (body.err !== undefined && visit(body.err))
+        );
+      case 'union':
+        return body.branches.some((branch) => visit(branch.body));
+      case 'secret':
+        return visit(body.inner);
+      case 'future':
+        return body.element !== undefined && visit(body.element);
+      default:
+        return false;
+    }
+  };
+  return visit(root);
 }
 
 function equivalentSchemaTypes(
@@ -548,6 +592,7 @@ export type SchemaValue =
   | { tag: 'char'; value: string }
   | { tag: 'string'; value: string }
   | { tag: 'uuid'; value: Uuid }
+  | { tag: 'json'; value: string }
   // Structural composites
   | { tag: 'record'; fields: SchemaValue[] }
   | { tag: 'variant'; caseIndex: number; payload?: SchemaValue }
@@ -633,6 +678,7 @@ export const t = {
   char: (): SchemaType => schemaType({ tag: 'char' }),
   string: (): SchemaType => schemaType({ tag: 'string' }),
   uuid: (): SchemaType => schemaType({ tag: 'uuid' }),
+  json: (): SchemaType => schemaType({ tag: 'json' }),
   record: (fields: NamedFieldType[]): SchemaType => schemaType({ tag: 'record', fields }),
   variant: (cases: VariantCaseType[]): SchemaType => schemaType({ tag: 'variant', cases }),
   enum: (cases: string[]): SchemaType => schemaType({ tag: 'enum', cases }),
@@ -690,6 +736,7 @@ export const v = {
   char: (value: string): SchemaValue => ({ tag: 'char', value }),
   string: (value: string): SchemaValue => ({ tag: 'string', value }),
   uuid: (value: Uuid): SchemaValue => ({ tag: 'uuid', value }),
+  json: (value: string): SchemaValue => ({ tag: 'json', value }),
   record: (fields: SchemaValue[]): SchemaValue => ({ tag: 'record', fields }),
   variant: (caseIndex: number, payload?: SchemaValue): SchemaValue => ({
     tag: 'variant',

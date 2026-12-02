@@ -22,7 +22,7 @@ use std::collections::BTreeMap;
 use crate::durable_host::durability::find_durable_call_trap_context;
 use golem_common::model::oplog::host_functions;
 use golem_common::model::oplog::{
-    HostRequestNoInput, HostResponseMonotonicClockTimestamp, LogLevel,
+    HostRequestNoInput, HostResponseMonotonicClockTimestamp, LogLevel, ReplayDivergence, ReplayStep,
 };
 use golem_common::model::{NamedRetryPolicy, Predicate, RetryPolicy, RetryPolicyState};
 use std::time::Duration;
@@ -38,6 +38,7 @@ fn durable_execution_state() -> DurableExecutionState {
         is_live: true,
         snapshotting_mode: false,
         max_in_function_retry_delay: Duration::from_secs(20),
+        durable_wait: false,
     }
 }
 
@@ -209,6 +210,7 @@ async fn cleanup_after_terminal_keeps_live_permit_until_event_is_consumed() {
             DroppedCall {
                 start_idx: idx(5),
                 entity_admission: false,
+                close_start_span: false,
                 function_type: DurableFunctionType::ReadRemote,
                 request_upload: PendingUpload::already_durable(),
                 span_finished: None,
@@ -317,10 +319,7 @@ async fn marker_record_over(oplog: Arc<InMemoryOplog>) -> CompletionMarkerRecord
     let replay_state = ReplayState::new_for_owner(
         golem_common::model::OwnedAgentId {
             environment_id: golem_common::model::environment::EnvironmentId::new(),
-            agent_id: golem_common::model::AgentId {
-                component_id: golem_common::model::component::ComponentId::new(),
-                agent_id: "completion-delivery-test".to_string(),
-            },
+            agent_id: golem_common::model::AgentId::from_parts(7, 1),
         },
         seed_oplog_dyn.clone(),
         golem_common::model::regions::DeletedRegions::default(),
@@ -328,6 +327,7 @@ async fn marker_record_over(oplog: Arc<InMemoryOplog>) -> CompletionMarkerRecord
         crate::durable_host::tool::operation::OwnerToolOperations::new(),
         seed_oplog_dyn.current_oplog_index().await,
         None,
+        crate::durable_host::replay_state::ReplayOverlap::SERIAL,
     )
     .await
     .expect("failed to build replay state");
@@ -354,6 +354,27 @@ async fn completion_delivery_suppress_records_no_marker() {
         oplog.entries.lock().await.is_empty(),
         "no marker may be recorded"
     );
+}
+
+#[test]
+#[test_r::timeout("10s")]
+async fn completion_delivery_continuation_error_records_no_discard() {
+    let oplog = Arc::new(InMemoryOplog::new());
+    let counter = Arc::new(AtomicUsize::new(0));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let delivery = live_delivery_token(oplog.clone(), counter.clone(), tx).await;
+    let result = delivery
+        .continue_with(async {
+            Err::<(), _>("injected post-acquire failure")?;
+            Ok::<_, &str>(())
+        })
+        .await;
+    assert!(matches!(result, Err("injected post-acquire failure")));
+    if let Ok(DropEvent::AwaitCompletionMarker { receipt, .. }) = rx.try_recv() {
+        await_marker_receipt(&mut receipt.unwrap()).await.unwrap();
+    }
+    assert!(oplog.entries.lock().await.is_empty());
+    assert_eq!(counter.load(Ordering::Acquire), 0);
 }
 
 #[test]
@@ -393,6 +414,11 @@ async fn completion_delivery_delivered_records_marker_via_drain() {
     let counter = Arc::new(AtomicUsize::new(0));
     let (tx, mut rx) = mpsc::unbounded_channel();
     let token = live_delivery_token(oplog.clone(), counter.clone(), tx).await;
+    let (value, token) = token
+        .continue_with(async { Ok::<_, ()>(17) })
+        .await
+        .unwrap();
+    assert_eq!(value, 17);
     token.delivered();
     assert_eq!(counter.load(Ordering::Acquire), 1);
     match rx.try_recv() {
@@ -425,12 +451,9 @@ async fn completion_delivery_delivered_records_marker_via_drain() {
 /// agent resident on it - over one agent that another executor now owns.
 #[test]
 async fn a_fenced_completion_marker_is_reported_rather_than_panicked() {
-    let agent_id = golem_common::model::AgentId {
-        component_id: golem_common::model::component::ComponentId::new(),
-        agent_id: "fenced-completion-marker-test".to_string(),
-    };
+    let agent_id = golem_common::model::AgentId::from_parts(7, 2);
     let oplog = Arc::new(InMemoryOplog::fenced(crate::services::oplog::OplogFence {
-        agent_id: agent_id.clone(),
+        agent_id,
         expected_epoch: golem_common::model::ShardEpoch(3),
         actual_epoch: Some(golem_common::model::ShardEpoch(4)),
     }));
@@ -453,6 +476,7 @@ async fn a_fenced_completion_marker_is_reported_rather_than_panicked() {
         crate::durable_host::tool::operation::OwnerToolOperations::new(),
         seed_oplog_dyn.current_oplog_index().await,
         None,
+        crate::durable_host::replay_state::ReplayOverlap::SERIAL,
     )
     .await
     .expect("failed to build replay state");
@@ -488,10 +512,7 @@ async fn completion_delivery_markers_preserve_handoff_order() {
     let replay_state = ReplayState::new_for_owner(
         golem_common::model::OwnedAgentId {
             environment_id: golem_common::model::environment::EnvironmentId::new(),
-            agent_id: golem_common::model::AgentId {
-                component_id: golem_common::model::component::ComponentId::new(),
-                agent_id: "completion-marker-order-test".to_string(),
-            },
+            agent_id: golem_common::model::AgentId::from_parts(7, 3),
         },
         seed_oplog_dyn.clone(),
         golem_common::model::regions::DeletedRegions::default(),
@@ -499,6 +520,7 @@ async fn completion_delivery_markers_preserve_handoff_order() {
         crate::durable_host::tool::operation::OwnerToolOperations::new(),
         seed_oplog_dyn.current_oplog_index().await,
         None,
+        crate::durable_host::replay_state::ReplayOverlap::SERIAL,
     )
     .await
     .expect("failed to build replay state");
@@ -543,7 +565,9 @@ async fn completion_delivery_armed_drop_records_marker_via_drain() {
     {
         let token = live_delivery_token(oplog.clone(), counter.clone(), tx).await;
         assert_eq!(counter.load(Ordering::Acquire), 1);
-        drop(token);
+        let mut setup = Box::pin(token.continue_with(std::future::pending::<Result<(), ()>>()));
+        assert!(futures::poll!(&mut setup).is_pending());
+        drop(setup);
     }
     assert_eq!(
         counter.load(Ordering::Acquire),
@@ -742,6 +766,7 @@ async fn terminal_guard_torn_during_teardown_keeps_cleanup_but_no_marker() {
             DroppedCall {
                 start_idx: idx(1),
                 entity_admission: false,
+                close_start_span: false,
                 function_type: DurableFunctionType::ReadLocal,
                 request_upload: PendingUpload::already_durable(),
                 span_finished: None,
@@ -783,6 +808,161 @@ async fn terminal_guard_torn_during_teardown_keeps_cleanup_but_no_marker() {
         oplog.entries.lock().await.is_empty(),
         "a teardown tear must not append a CompletionDiscarded marker"
     );
+}
+
+#[test]
+async fn the_delivered_hook_runs_only_when_the_guest_receives_the_terminal() {
+    // A host call has returned its result and armed the observer. The guest then either
+    // receives the terminal or cancels it unread (`subtask.cancel` on a returned terminal).
+    // A live delivery records its marker now, so the hook sees it as recorded.
+    for (consumption, expected_hook, expected_marker) in [
+        (
+            TerminalConsumption::Delivered,
+            Some(Delivery { recorded: true }),
+            "delivered",
+        ),
+        (TerminalConsumption::NotDelivered, None, "discarded"),
+    ] {
+        let oplog = Arc::new(InMemoryOplog::new());
+        let counter = Arc::new(AtomicUsize::new(0));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let token = live_delivery_token(oplog.clone(), counter.clone(), tx).await;
+        let ran = Arc::new(std::sync::Mutex::new(None::<Delivery>));
+        let hook_ran = ran.clone();
+        let guard = AccessorDeliveryGuard {
+            delivery: Some(token),
+            on_delivered: Some(Box::new(move |delivery| {
+                *hook_ran.lock().unwrap() = Some(delivery)
+            })),
+        };
+        guard.consume(consumption);
+        assert_eq!(*ran.lock().unwrap(), expected_hook, "{expected_marker}");
+        if let Ok(DropEvent::AwaitCompletionMarker {
+            receipt: Some(mut receipt),
+            ..
+        }) = rx.try_recv()
+        {
+            await_marker_receipt(&mut receipt)
+                .await
+                .expect("marker append must succeed");
+        }
+        let entries = oplog.entries.lock().await;
+        let marker = match entries.as_slice() {
+            [OplogEntry::CompletionDelivered { .. }] => "delivered",
+            [OplogEntry::CompletionDiscarded { .. }] => "discarded",
+            other => panic!("expected one completion marker, got {other:?}"),
+        };
+        assert_eq!(marker, expected_marker);
+    }
+}
+
+#[test]
+async fn the_delivered_hook_runs_at_the_recorded_marker_on_replay() {
+    // Replay reaches the recorded `CompletionDelivered` marker and arms the token. The hook runs
+    // only when the replayed guest receives the terminal again, and sees the delivery as
+    // replayed rather than recorded.
+    for (consumption, expected_hook) in [
+        (
+            TerminalConsumption::Delivered,
+            Some(Delivery { recorded: false }),
+        ),
+        (TerminalConsumption::NotDelivered, None),
+    ] {
+        let (_oplog, replay_state, mut token) = tail_gated_token_over_crash_tail(
+            vec![OplogEntry::CompletionDelivered {
+                timestamp: Timestamp::now_utc(),
+                start_index: idx(2),
+            }],
+            None,
+        )
+        .await;
+        token.state = CompletionDeliveryState::ReplayDelivered(ReplayDelivery::AtMarker {
+            replay_state: replay_state.clone(),
+            start_index: idx(2),
+            marker_index: idx(4),
+            runtime: None,
+        });
+        token.prepare_delivery(None).await.unwrap();
+        assert!(matches!(
+            token.state,
+            CompletionDeliveryState::ReplayDelivered(ReplayDelivery::Armed(_))
+        ));
+        let ran = Arc::new(std::sync::Mutex::new(None::<Delivery>));
+        let hook_ran = ran.clone();
+        AccessorDeliveryGuard {
+            delivery: Some(token),
+            on_delivered: Some(Box::new(move |delivery| {
+                *hook_ran.lock().unwrap() = Some(delivery)
+            })),
+        }
+        .consume(consumption);
+        assert_eq!(*ran.lock().unwrap(), expected_hook, "{consumption:?}");
+        assert_eq!(replay_state.last_replayed_index(), idx(4));
+    }
+}
+
+#[test]
+#[test_r::timeout("10s")]
+async fn the_delivered_hook_runs_without_an_observer_only_for_a_settled_delivery() {
+    let mut config = wasmtime::Config::new();
+    config.concurrency_support(true);
+    let engine = wasmtime::Engine::new(&config).unwrap();
+    let mut store = wasmtime::Store::new(&engine, None::<u32>);
+    let (_tail_oplog, _replay_state, at_tail) =
+        tail_gated_token_over_crash_tail(vec![], None).await;
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let live = live_delivery_token(
+        Arc::new(InMemoryOplog::new()),
+        Arc::new(AtomicUsize::new(0)),
+        tx,
+    )
+    .await;
+
+    store
+        .run_concurrent(async |accessor| -> wasmtime::Result<()> {
+            // No guest-visible subtask exists here, so no observer can watch these tokens.
+            for (name, token, expected_hook) in [
+                // An unpersisted live call settles as delivered, and recorded, at the host
+                // return.
+                (
+                    "unarmed",
+                    CompletionDelivery::unarmed(),
+                    Some(Delivery { recorded: true }),
+                ),
+                // A replayed markerless End has no guest that could receive it.
+                ("at replay tail", at_tail, None),
+                // A persisted live call whose observer cannot register reaches no guest.
+                ("live armed", live, None),
+            ] {
+                let ran = Arc::new(std::sync::Mutex::new(None::<Delivery>));
+                let hook_ran = ran.clone();
+                token
+                    .deliver_at_accessor_terminal_with_delivered(
+                        accessor,
+                        Box::new(move |delivery| *hook_ran.lock().unwrap() = Some(delivery)),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(*ran.lock().unwrap(), expected_hook, "{name}");
+            }
+
+            // A replayed discarded completion parks and never runs the hook.
+            let ran = Arc::new(std::sync::Mutex::new(None::<Delivery>));
+            let hook_ran = ran.clone();
+            let mut delivery = Box::pin(
+                CompletionDelivery::replay_discarded().deliver_at_accessor_terminal_with_delivered(
+                    accessor,
+                    Box::new(move |delivery| *hook_ran.lock().unwrap() = Some(delivery)),
+                ),
+            );
+            assert!(futures::poll!(&mut delivery).is_pending());
+            drop(delivery);
+            assert_eq!(*ran.lock().unwrap(), None);
+            Ok(())
+        })
+        .await
+        .unwrap()
+        .unwrap();
 }
 
 #[test]
@@ -945,10 +1125,7 @@ async fn tail_gated_token_over_crash_tail(
     let replay_state = ReplayState::new_for_owner(
         golem_common::model::OwnedAgentId {
             environment_id: golem_common::model::environment::EnvironmentId::new(),
-            agent_id: golem_common::model::AgentId {
-                component_id: golem_common::model::component::ComponentId::new(),
-                agent_id: "tail-gated-token-test".to_string(),
-            },
+            agent_id: golem_common::model::AgentId::from_parts(7, 4),
         },
         oplog_dyn.clone(),
         golem_common::model::regions::DeletedRegions::default(),
@@ -956,6 +1133,7 @@ async fn tail_gated_token_over_crash_tail(
         crate::durable_host::tool::operation::OwnerToolOperations::new(),
         oplog_dyn.current_oplog_index().await,
         None,
+        crate::durable_host::replay_state::ReplayOverlap::SERIAL,
     )
     .await
     .expect("failed to build replay state");
@@ -1007,7 +1185,7 @@ async fn tail_gated_token_converts_to_live_and_delivered_records_marker() {
         token.is_live_armed(),
         "the tail-gated token must convert to live-armed after the tail exhausts"
     );
-    assert!(replay_state.is_live());
+    assert!(replay_state.at_replay_tail());
 
     token.delivered();
     // With no cleanup sink the marker append is only settlement-tracked via the drain queue;
@@ -1087,6 +1265,7 @@ async fn marker_gated_preparation_keeps_tail_activity_until_delivery() {
                 timestamp: Timestamp::now_utc(),
                 entity_parent_start_index: None,
                 name: "test-policy".to_string(),
+                invocation_id: None,
             },
             OplogEntry::CompletionDelivered {
                 timestamp: Timestamp::now_utc(),
@@ -1096,6 +1275,7 @@ async fn marker_gated_preparation_keeps_tail_activity_until_delivery() {
                 timestamp: Timestamp::now_utc(),
                 entity_parent_start_index: None,
                 name: "test-policy".to_string(),
+                invocation_id: None,
             },
         ],
         None,
@@ -1191,6 +1371,7 @@ impl InMemoryOplog {
 }
 
 #[async_trait]
+#[golem_async_trait::region_simple]
 impl Oplog for InMemoryOplog {
     async fn add(
         &self,
@@ -1569,6 +1750,7 @@ async fn access_terminal_end_is_appended_before_cleanup_and_permit_release() {
         DroppedCall {
             start_idx,
             entity_admission: false,
+            close_start_span: false,
             function_type: DurableFunctionType::ReadRemote,
             request_upload: PendingUpload::already_durable(),
             span_finished: None,
@@ -1588,10 +1770,7 @@ async fn access_terminal_end_is_appended_before_cleanup_and_permit_release() {
     let persist_replay_state = ReplayState::new_for_owner(
         golem_common::model::OwnedAgentId {
             environment_id: golem_common::model::environment::EnvironmentId::new(),
-            agent_id: golem_common::model::AgentId {
-                component_id: golem_common::model::component::ComponentId::new(),
-                agent_id: "concurrent-test".to_string(),
-            },
+            agent_id: golem_common::model::AgentId::from_parts(7, 5),
         },
         persist_oplog.clone(),
         golem_common::model::regions::DeletedRegions::default(),
@@ -1599,6 +1778,7 @@ async fn access_terminal_end_is_appended_before_cleanup_and_permit_release() {
         crate::durable_host::tool::operation::OwnerToolOperations::new(),
         persist_oplog.current_oplog_index().await,
         None,
+        crate::durable_host::replay_state::ReplayOverlap::SERIAL,
     )
     .await
     .expect("failed to build replay state");
@@ -1920,6 +2100,7 @@ impl RetryHostProbe {
 }
 
 #[async_trait]
+#[golem_async_trait::region_simple]
 impl InFunctionRetryHost for RetryHostProbe {
     fn current_retry_point(&self) -> OplogIndex {
         self.current_retry_point
@@ -1959,6 +2140,7 @@ impl InFunctionRetryHost for RetryHostProbe {
         &mut self,
         retry_from: OplogIndex,
         _retry_policy_state: Option<golem_common::model::RetryPolicyState>,
+        _retry_at: golem_common::model::Timestamp,
     ) -> Result<(), crate::services::oplog::OplogError> {
         self.appended_retry_from.push(retry_from);
         Ok(())
@@ -1975,6 +2157,7 @@ fn scoped_retry_host_uses_call_retry_point_not_inner_current() {
         entity_parent_start_index: None,
         invocation_id: None,
         logical_key_position: None,
+        agent_invocation: None,
     };
 
     let retry_host = ScopedRetryHost::new(&mut inner, &scope);
@@ -1992,6 +2175,7 @@ async fn scoped_retry_host_trap_retry_uses_call_retry_point() {
         entity_parent_start_index: None,
         invocation_id: None,
         logical_key_position: None,
+        agent_invocation: None,
     };
     let mut retry_host = ScopedRetryHost::new(&mut inner, &scope);
 
@@ -2018,6 +2202,7 @@ async fn seam2_overlapping_semantic_traps_carry_independent_retry_points() {
         entity_parent_start_index: None,
         invocation_id: None,
         logical_key_position: None,
+        agent_invocation: None,
     };
     let scope_b = CallExecutionScope {
         retry_from: idx(77),
@@ -2026,6 +2211,7 @@ async fn seam2_overlapping_semantic_traps_carry_independent_retry_points() {
         entity_parent_start_index: None,
         invocation_id: None,
         logical_key_position: None,
+        agent_invocation: None,
     };
 
     let error_a = {
@@ -2082,6 +2268,7 @@ fn seam2_terminal_failure_carries_call_owned_trap_context() {
         entity_parent_start_index: None,
         invocation_id: None,
         logical_key_position: None,
+        agent_invocation: None,
     };
     let mut handle = synthetic_finished_handle_with_scope::<Cancellable>(scope);
     let terminal_error: anyhow::Error = TerminalCallError::new(
@@ -2133,6 +2320,7 @@ fn seam2_overlapping_terminal_failures_carry_independent_trap_contexts() {
         entity_parent_start_index: None,
         invocation_id: None,
         logical_key_position: None,
+        agent_invocation: None,
     };
     let scope_b = CallExecutionScope {
         retry_from: idx(77),
@@ -2141,6 +2329,7 @@ fn seam2_overlapping_terminal_failures_carry_independent_trap_contexts() {
         entity_parent_start_index: None,
         invocation_id: None,
         logical_key_position: None,
+        agent_invocation: None,
     };
     let handle_a = synthetic_finished_handle_with_scope::<Cancellable>(scope_a);
     let handle_b = synthetic_finished_handle_with_scope::<Cancellable>(scope_b);
@@ -2175,6 +2364,7 @@ fn seam2_dropped_call_drain_failure_uses_dropped_call_trap_context() {
     let dropped_a = DroppedCall {
         start_idx: idx(5),
         entity_admission: false,
+        close_start_span: false,
         function_type: DurableFunctionType::ReadRemote,
         request_upload: PendingUpload::already_durable(),
         span_finished: None,
@@ -2185,6 +2375,7 @@ fn seam2_dropped_call_drain_failure_uses_dropped_call_trap_context() {
     let dropped_b = DroppedCall {
         start_idx: idx(8),
         entity_admission: false,
+        close_start_span: false,
         function_type: DurableFunctionType::ReadRemote,
         request_upload: PendingUpload::already_durable(),
         span_finished: None,
@@ -2221,6 +2412,7 @@ fn begun_execution_scope_uses_parent_scope_as_retry_from() {
         invocation_id: None,
         entity_parent_start_index: None,
         logical_key_position: None,
+        agent_invocation: None,
     };
 
     let scope = begun.finish(idx(11));
@@ -2237,6 +2429,7 @@ fn begun_execution_scope_uses_call_start_as_retry_from_when_unscoped() {
         invocation_id: None,
         entity_parent_start_index: None,
         logical_key_position: None,
+        agent_invocation: None,
     };
 
     let scope = begun.finish(idx(12));
@@ -2253,6 +2446,7 @@ fn begun_observational_scope_uses_custom_owner_as_retry_from() {
         invocation_id: None,
         entity_parent_start_index: None,
         logical_key_position: None,
+        agent_invocation: None,
     };
 
     let scope = begun.finish(idx(11));
@@ -2272,6 +2466,7 @@ fn call_execution_scope_owns_call_retry_point() {
         entity_parent_start_index: None,
         invocation_id: None,
         logical_key_position: None,
+        agent_invocation: None,
     };
 
     assert_eq!(scope.retry_from, idx(42));
@@ -2290,6 +2485,7 @@ fn can_reexecute_matches_internal_retry_eligibility() {
                 is_live: true,
                 snapshotting_mode: false,
                 max_in_function_retry_delay: Duration::ZERO,
+                durable_wait: false,
             },
             "test:fn",
         )
@@ -2428,9 +2624,15 @@ fn undelivered_cancellation_direct_divergence_error() {
         cancelled_idx: idx(5),
     };
     match terminal.direct_divergence_error() {
-        WorkerExecutorError::UnexpectedOplogEntry { expected, got } => {
-            assert_eq!(expected, "End or Cancelled { partial: Some(..) }");
-            assert!(got.contains("Cancelled without partial at 5"), "{got}");
+        WorkerExecutorError::UnexpectedOplogEntry { divergence } => {
+            assert_eq!(
+                *divergence,
+                ReplayDivergence::described(
+                    idx(5),
+                    "End or Cancelled { partial: Some(..) }",
+                    "Cancelled without partial at 5",
+                )
+            );
         }
         other => panic!("expected UnexpectedOplogEntry, got {other:?}"),
     }
@@ -2670,11 +2872,19 @@ fn undelivered_discarded_completion_direct_divergence_error() {
         response: None,
     };
     match terminal.direct_divergence_error() {
-        WorkerExecutorError::UnexpectedOplogEntry { expected, got } => {
-            assert_eq!(expected, "End delivered to the guest");
+        WorkerExecutorError::UnexpectedOplogEntry { divergence } => {
+            assert_eq!(divergence.oplog_index, idx(8));
+            assert_eq!(
+                divergence.expected,
+                ReplayStep::described("End delivered to the guest")
+            );
             assert!(
-                got.contains("End at 7 marked CompletionDiscarded at 8"),
-                "{got}"
+                divergence
+                    .actual
+                    .to_string()
+                    .contains("End at 7 marked CompletionDiscarded at 8"),
+                "{}",
+                divergence.actual
             );
         }
         other => panic!("expected UnexpectedOplogEntry, got {other:?}"),

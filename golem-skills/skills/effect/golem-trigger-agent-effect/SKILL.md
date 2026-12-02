@@ -55,7 +55,7 @@ Trigger that starter agent as `CounterAgent("c1")`:
 golem agent invoke --trigger 'CounterAgent("c1")' increment
 ```
 
-Pass one native TypeScript literal per user-supplied `input` field in declaration order. Skip host-injected `Principal` fields; do not supply a principal value or placeholder. Do not wrap them in the named input
+Pass one native TypeScript literal per user-supplied `input` field in declaration order. Do not wrap them in the named input
 objects used by the Effect SDK client. For example, a method declared with
 `input: { amount: Schema.Number }` receives `5` from the CLI, not `{ amount: 5 }`. If a declared
 parameter is itself a record, pass that record value as one shell argument.
@@ -110,8 +110,8 @@ can automatically build and deploy it before submitting the invocation.
 
 ## Effect CLI Value Syntax
 
-Effect components report TypeScript as their source language, so agent IDs and method arguments
-use **TypeScript syntax** even though contracts are declared with Effect Schema:
+Effect components report TypeScript as their source language, so constructor values in agent keys and method
+arguments use **TypeScript syntax** even though contracts are declared with Effect Schema:
 
 - Field names use `camelCase`.
 - Options use the raw value or `undefined`.

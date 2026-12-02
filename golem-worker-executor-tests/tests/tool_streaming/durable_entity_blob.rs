@@ -26,7 +26,7 @@ use golem_common::model::oplog::{
     PublicSpanAttributes, PublicSpanData, PublicSpanKind, PublicSpanStarted, SpanAttributes,
     SpanData, SpanKind, SpanStarted, StringAttributeValue,
 };
-use golem_common::model::{AgentFingerprint, AgentId, AgentInvocationPayload};
+use golem_common::model::{AgentFingerprint, AgentId, AgentInvocationPayload, InvocationId};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::storage::blob::{BlobStorage, BlobStorageNamespace};
 use golem_worker_executor::services::HasOplog;
@@ -36,6 +36,7 @@ use golem_worker_executor::services::blob_store::{
 use golem_worker_executor::services::oplog::{Oplog, OplogOps};
 use golem_worker_executor::services::resource_limits::{AtomicResourceEntry, ResourceLimits};
 use golem_worker_executor::worker::EvictionClass;
+use golem_worker_executor_test_utils::callers;
 use golem_worker_executor_test_utils::start_with_resource_limits_and_overrides;
 use std::path::Path;
 use test_r::test;
@@ -96,9 +97,9 @@ async fn invoke_blob_tool(
     executor: &TestWorkerExecutor,
     owner: &OwnedAgentId,
     fingerprint: AgentFingerprint,
-    key: &IdempotencyKey,
+    key: &InvocationId,
     input: &TypedSchemaValue,
-    principal: Principal,
+    caller: golem_common::model::caller::Caller,
 ) -> Result<AgentInvocationResult, WorkerExecutorError> {
     let active = executor
         .production_active_agent(owner)
@@ -108,12 +109,12 @@ async fn invoke_blob_tool(
         .primary()
         .invoke_external_tool(
             fingerprint,
-            key.clone(),
+            *key,
             ToolName::try_from("clock-race").unwrap(),
             vec!["write-blob".into()],
             input.clone(),
             InvocationContextStack::fresh(),
-            principal,
+            caller,
             None,
         )
         .await
@@ -237,27 +238,24 @@ async fn write_and_reconstruct(
             metadata.tools,
         )),
     );
-    let name = agent_id!("NapFetchOwner", format!("entity-blob-{fence}"));
+    let name = agent_key!("NapFetchOwner", format!("entity-blob-{fence}"));
     let id = executor.start_agent(&component.id, name.clone()).await?;
     let fingerprint = executor.get_worker_metadata(&id).await?.fingerprint;
-    let owner = OwnedAgentId::new(environment_id, &id);
+    let owner = OwnedAgentId::new(environment_id, &id.agent_id);
     let active = executor
         .production_active_agent(&owner)
         .await
         .context("existing durable owner")?;
     let worker = active.primary();
-    let key = IdempotencyKey::fresh();
-    let principal = Principal::GolemUser(GolemUserPrincipal {
-        account_id: context.account_id,
-    });
+    let key = InvocationId(uuid::Uuid::new_v4());
+    let caller = callers::account(context.account_id);
     storage.armed.store(true, Ordering::SeqCst);
     let mut invocation = Some(tokio_util::task::AbortOnDropHandle::new(tokio::spawn({
         let executor = executor.clone();
         let owner = owner.clone();
-        let key = key.clone();
         let input = input.clone();
-        let principal = principal.clone();
-        async move { invoke_blob_tool(&executor, &owner, fingerprint, &key, &input, principal).await }
+        let caller = caller.clone();
+        async move { invoke_blob_tool(&executor, &owner, fingerprint, &key, &input, caller).await }
     })));
     storage.pending.notified().await;
     ensure!(!invocation.as_ref().unwrap().is_finished());
@@ -267,8 +265,8 @@ async fn write_and_reconstruct(
     ensure!(storage.dropped.load(Ordering::SeqCst) == 0);
     ensure!(!limits.try_record_blob_storage_delta(3));
     ensure!(service.mutation_failure(environment_id).is_none());
-    executor.commit_oplog(&id).await?;
-    let before = capture_snapshot(&executor, &id, worker.oplog()).await?;
+    executor.commit_oplog(&id.agent_id).await?;
+    let before = capture_snapshot(&executor, &id.agent_id, worker.oplog()).await?;
     let window = read_window(&before.public, &key, &input, 0)?;
     assert_terminals(&before.public, window, false)?;
     let slot = active
@@ -313,7 +311,7 @@ async fn write_and_reconstruct(
             futures::poll!(&mut competing).is_pending(),
             "caller loss released the environment mutex"
         );
-        let stopped = capture_snapshot(&executor, &id, worker.oplog()).await?;
+        let stopped = capture_snapshot(&executor, &id.agent_id, worker.oplog()).await?;
         assert_prefix(&before, &stopped)?;
         ensure!(read_window(&stopped.public, &key, &input, 0)? == window);
         assert_terminals(&stopped.public, window, false)?;
@@ -335,21 +333,13 @@ async fn write_and_reconstruct(
     assert_bytes(&storage, environment_id, b"1357").await?;
     assert_exact_stock_eight(&service, limits.clone(), environment_id).await?;
     if let Some(stopped) = stopped {
-        let settled = capture_snapshot(&executor, &id, worker.oplog()).await?;
+        let settled = capture_snapshot(&executor, &id.agent_id, worker.oplog()).await?;
         assert_snapshots_equal(&stopped, &settled)
             .context("service settlement wrote or changed an owner-oplog record")?;
         assert_terminals(&settled.public, window, false)?;
         executor.resume(&id, false).await?;
         assert_output(
-            invoke_blob_tool(
-                &executor,
-                &owner,
-                fingerprint,
-                &key,
-                &input,
-                principal.clone(),
-            )
-            .await?,
+            invoke_blob_tool(&executor, &owner, fingerprint, &key, &input, caller.clone()).await?,
         )?;
     } else {
         assert_output(invocation.take().unwrap().await??)?;
@@ -359,7 +349,8 @@ async fn write_and_reconstruct(
         .production_active_agent(&owner)
         .await
         .context("completed durable owner")?;
-    let completed = capture_snapshot(&executor, &id, completed_owner.primary().oplog()).await?;
+    let completed =
+        capture_snapshot(&executor, &id.agent_id, completed_owner.primary().oplog()).await?;
     assert_prefix(&before, &completed)?;
     ensure!(read_window(&completed.public, &key, &input, 1)? == window);
     assert_terminals(&completed.public, window, true)?;
@@ -376,9 +367,7 @@ async fn write_and_reconstruct(
     ensure!(storage.entered.load(Ordering::SeqCst) == expected_puts);
     ensure!(storage.effects.load(Ordering::SeqCst) == expected_puts);
     assert_bytes(&storage, environment_id, b"1357").await?;
-    assert_output(
-        invoke_blob_tool(&executor, &owner, fingerprint, &key, &input, principal).await?,
-    )?;
+    assert_output(invoke_blob_tool(&executor, &owner, fingerprint, &key, &input, caller).await?)?;
     ensure!(storage.effects.load(Ordering::SeqCst) == expected_puts);
 
     executor.shutdown_and_wait_for_invocation_loops().await?;
@@ -396,8 +385,12 @@ async fn write_and_reconstruct(
         .production_active_agent(&owner)
         .await
         .context("reconstructed durable owner")?;
-    let reconstructed =
-        capture_snapshot(&executor, &id, reconstructed_owner.primary().oplog()).await?;
+    let reconstructed = capture_snapshot(
+        &executor,
+        &id.agent_id,
+        reconstructed_owner.primary().oplog(),
+    )
+    .await?;
     assert_prefix(&completed, &reconstructed)?;
     ensure!(read_window(&reconstructed.public, &key, &input, 1)? == window);
     assert_terminals(&reconstructed.public, window, true)?;
@@ -515,13 +508,13 @@ struct Window {
 
 fn read_window(
     entries: &[PublicOplogEntryWithIndex],
-    key: &IdempotencyKey,
+    key: &InvocationId,
     input: &TypedSchemaValue,
     finished: usize,
 ) -> anyhow::Result<Window> {
     let matches = |invocation: &PublicAgentInvocation| {
         matches!(invocation,
-        PublicAgentInvocation::ExternalTool(call) if &call.idempotency_key == key
+        PublicAgentInvocation::ExternalTool(call) if &call.invocation_id == key
             && call.tool_name == "clock-race" && call.command_path == ["write-blob"] && &call.input == input)
     };
     let mut accepted = 0;
@@ -674,30 +667,42 @@ async fn capture_snapshot(
     id: &AgentId,
     oplog: Arc<dyn Oplog>,
 ) -> anyhow::Result<OplogSnapshot> {
-    let public = executor.get_oplog(id, OplogIndex::INITIAL).await?;
+    let public = executor
+        .get_oplog(
+            &OwnedAgentId::new(executor.context.default_environment_id, id),
+            OplogIndex::INITIAL,
+        )
+        .await?;
     // This reads the stored service, not the live actor's buffered objects. Keep the full
     // raw snapshot even if an append advanced its tip after the public query.
     let raw = executor.stored_oplog(id).await;
     let mut payloads = Vec::new();
     for (offset, entry) in raw.iter().enumerate() {
         let payload = match entry {
-            OplogEntry::AgentInvocationStarted { payload, .. }
-            | OplogEntry::PendingAgentInvocation { payload, .. } => {
-                Some(RecordedPayload::Invocation(Box::new(
-                    oplog
-                        .download_payload(payload.clone())
-                        .await
-                        .map_err(anyhow::Error::msg)?,
-                )))
+            OplogEntry::AgentInvocationStarted {
+                operation, payload, ..
             }
-            OplogEntry::AgentInvocationFinished { result, .. } => {
-                Some(RecordedPayload::Result(Box::new(
-                    oplog
-                        .download_payload(result.clone())
-                        .await
-                        .map_err(anyhow::Error::msg)?,
-                )))
-            }
+            | OplogEntry::PendingAgentInvocation {
+                operation, payload, ..
+            } => Some(RecordedPayload::Invocation(Box::new(
+                oplog
+                    .download_request(operation.as_ref().clone(), payload.clone())
+                    .await
+                    .map_err(anyhow::Error::msg)?,
+            ))),
+            OplogEntry::AgentInvocationFinished {
+                invocation_id,
+                result,
+                ..
+            } => Some(RecordedPayload::Result(Box::new(
+                golem_worker_executor::services::oplog::resolve_finished_result(
+                    &oplog,
+                    OplogIndex::from_u64(offset as u64 + 1),
+                    *invocation_id,
+                    result.clone(),
+                )
+                .await?,
+            ))),
             OplogEntry::Start {
                 request: Some(request),
                 ..
@@ -772,8 +777,11 @@ fn assert_prefix(prefix: &OplogSnapshot, entries: &OplogSnapshot) -> anyhow::Res
             "public attribution changed at {}",
             expected.oplog_index
         );
-        assert_public_facts_equal(&expected.entry, &actual.entry)
-            .with_context(|| format!("public facts changed at {}", expected.oplog_index))?;
+        ensure!(
+            expected.entry == actual.entry,
+            "public entry changed at {}",
+            expected.oplog_index
+        );
     }
     Ok(())
 }
@@ -802,81 +810,14 @@ fn recorded_attributes(attributes: &AttributeMap) -> Vec<PublicAttribute> {
         .collect()
 }
 
-fn assert_attributes(
-    recorded: &[PublicAttribute],
-    public: &[PublicAttribute],
-) -> anyhow::Result<()> {
-    ensure!(
-        recorded.len() == public.len(),
-        "attribute cardinality changed"
-    );
-    let mut recorded_keys = BTreeSet::new();
-    for attribute in recorded {
-        ensure!(
-            recorded_keys.insert(&attribute.key),
-            "duplicate recorded attribute key"
-        );
-    }
-    let mut public_keys = BTreeSet::new();
-    for attribute in public {
-        ensure!(
-            public_keys.insert(&attribute.key),
-            "duplicate public attribute key"
-        );
-        let expected = recorded
-            .iter()
-            .find(|expected| expected.key == attribute.key)
-            .context("unrecorded public attribute key")?;
-        ensure!(
-            expected.value == attribute.value,
-            "typed attribute value changed for {}",
-            attribute.key
-        );
-    }
-    Ok(())
-}
-
 fn assert_context_projection(
     recorded: &[SpanData],
     public: &[Vec<PublicSpanData>],
 ) -> anyhow::Result<()> {
-    // Use the actual producer for the stored span stack and linked-context layout. Only
-    // its map-backed attribute lists have unordered semantics; stack/node order does not.
-    let expected = encode_span_data(recorded);
     ensure!(
-        expected.len() == public.len(),
-        "span context stack count changed"
+        encode_span_data(recorded) == public,
+        "invocation context changed"
     );
-    for (expected, actual) in expected.iter().zip(public) {
-        ensure!(
-            expected.len() == actual.len(),
-            "span context node count changed"
-        );
-        for (expected, actual) in expected.iter().zip(actual) {
-            match (expected, actual) {
-                (PublicSpanData::LocalSpan(expected), PublicSpanData::LocalSpan(actual)) => {
-                    ensure!(
-                        (
-                            &expected.span_id,
-                            expected.start,
-                            &expected.parent_id,
-                            expected.linked_context,
-                            expected.inherited,
-                        ) == (
-                            &actual.span_id,
-                            actual.start,
-                            &actual.parent_id,
-                            actual.linked_context,
-                            actual.inherited,
-                        ),
-                        "recorded span facts changed"
-                    );
-                    assert_attributes(&expected.attributes, &actual.attributes)?;
-                }
-                _ => ensure!(expected == actual, "recorded external span changed"),
-            }
-        }
-    }
     Ok(())
 }
 
@@ -924,10 +865,11 @@ fn assert_span_projection(
             ) == (&actual.trace_id, &actual.span_id, &actual.trace_states)
         );
     }
-    assert_attributes(
-        &recorded_attributes(&recorded.attributes),
-        &public.attributes,
-    )
+    ensure!(
+        recorded_attributes(&recorded.attributes) == public.attributes,
+        "span opening attributes changed"
+    );
+    Ok(())
 }
 
 fn validate_public_projection(snapshot: &OplogSnapshot) -> anyhow::Result<()> {
@@ -956,10 +898,10 @@ fn validate_public_projection(snapshot: &OplogSnapshot) -> anyhow::Result<()> {
             ) => match (span_attributes, &call.span_attributes) {
                 (Some(recorded), Some(public)) => {
                     ensure!(recorded.span_id == public.span_id);
-                    assert_attributes(
-                        &recorded_attributes(&recorded.attributes),
-                        &public.attributes,
-                    )?;
+                    ensure!(
+                        recorded_attributes(&recorded.attributes) == public.attributes,
+                        "span attribute update changed"
+                    );
                 }
                 (None, None) => {}
                 _ => anyhow::bail!("span attribute update presence changed"),
@@ -1001,141 +943,6 @@ fn validate_public_projection(snapshot: &OplogSnapshot) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn assert_invocation_facts_equal(
-    expected: &PublicAgentInvocation,
-    actual: &PublicAgentInvocation,
-) -> anyhow::Result<()> {
-    // Contexts are fully checked against the recorded span producer for each snapshot.
-    match (expected, actual) {
-        (
-            PublicAgentInvocation::AgentInitialization(expected),
-            PublicAgentInvocation::AgentInitialization(actual),
-        ) => {
-            ensure!(
-                (
-                    &expected.idempotency_key,
-                    &expected.constructor_parameters,
-                    &expected.trace_id,
-                    &expected.trace_states,
-                ) == (
-                    &actual.idempotency_key,
-                    &actual.constructor_parameters,
-                    &actual.trace_id,
-                    &actual.trace_states,
-                )
-            );
-        }
-        (
-            PublicAgentInvocation::AgentMethodInvocation(expected),
-            PublicAgentInvocation::AgentMethodInvocation(actual),
-        ) => {
-            ensure!(
-                (
-                    &expected.idempotency_key,
-                    &expected.method_name,
-                    &expected.function_input,
-                    &expected.trace_id,
-                    &expected.trace_states,
-                ) == (
-                    &actual.idempotency_key,
-                    &actual.method_name,
-                    &actual.function_input,
-                    &actual.trace_id,
-                    &actual.trace_states,
-                )
-            );
-        }
-        (
-            PublicAgentInvocation::ExternalTool(expected),
-            PublicAgentInvocation::ExternalTool(actual),
-        ) => {
-            ensure!(
-                (
-                    &expected.idempotency_key,
-                    &expected.tool_name,
-                    &expected.command_path,
-                    &expected.input,
-                    &expected.trace_id,
-                    &expected.trace_states,
-                ) == (
-                    &actual.idempotency_key,
-                    &actual.tool_name,
-                    &actual.command_path,
-                    &actual.input,
-                    &actual.trace_id,
-                    &actual.trace_states,
-                )
-            );
-        }
-        _ => ensure!(expected == actual),
-    }
-    Ok(())
-}
-
-fn assert_public_facts_equal(
-    expected: &PublicOplogEntry,
-    actual: &PublicOplogEntry,
-) -> anyhow::Result<()> {
-    match (expected, actual) {
-        (PublicOplogEntry::Start(expected), PublicOplogEntry::Start(actual)) => {
-            ensure!(
-                (
-                    expected.timestamp,
-                    expected.parent_start_index,
-                    &expected.function_name,
-                    &expected.invocation_id,
-                    expected.observational_owner,
-                    &expected.request,
-                    &expected.durable_function_type,
-                ) == (
-                    actual.timestamp,
-                    actual.parent_start_index,
-                    &actual.function_name,
-                    &actual.invocation_id,
-                    actual.observational_owner,
-                    &actual.request,
-                    &actual.durable_function_type,
-                )
-            );
-        }
-        (PublicOplogEntry::End(expected), PublicOplogEntry::End(actual)) => {
-            ensure!(
-                (
-                    expected.timestamp,
-                    expected.start_index,
-                    &expected.response,
-                    expected.forced_commit,
-                    &expected.span_finished,
-                ) == (
-                    actual.timestamp,
-                    actual.start_index,
-                    &actual.response,
-                    actual.forced_commit,
-                    &actual.span_finished,
-                )
-            );
-        }
-        (
-            PublicOplogEntry::AgentInvocationStarted(expected),
-            PublicOplogEntry::AgentInvocationStarted(actual),
-        ) => {
-            ensure!(
-                expected.timestamp == actual.timestamp && expected.wallet_pin == actual.wallet_pin
-            );
-            assert_invocation_facts_equal(&expected.invocation, &actual.invocation)?;
-        }
-        (
-            PublicOplogEntry::PendingAgentInvocation(expected),
-            PublicOplogEntry::PendingAgentInvocation(actual),
-        ) => {
-            ensure!(expected.timestamp == actual.timestamp);
-            assert_invocation_facts_equal(&expected.invocation, &actual.invocation)?;
-        }
-        _ => ensure!(expected == actual),
-    }
-    Ok(())
-}
-
 // These records exercise the comparison oracle only. They are never submitted as
 // an entity admission or replay history to an executor.
 fn oracle_fixture() -> OplogSnapshot {
@@ -1145,13 +952,13 @@ fn oracle_fixture() -> OplogSnapshot {
         AgentInvocationStartedParams, CompletionDeliveredParams, EndParams, StartParams,
     };
     use golem_common::model::oplog::{AgentInitializationParameters, DurableFunctionType};
-    use std::collections::HashMap;
+    use std::collections::BTreeMap;
 
     let timestamp = Timestamp::from(1234_u64);
     let span_id = SpanId::from_string("1").unwrap();
     let parent_id = SpanId::from_string("2").unwrap();
     let trace_id = TraceId::from_string("11111111111111111111111111111111").unwrap();
-    let attributes = HashMap::from([
+    let attributes = BTreeMap::from([
         ("agent_id".into(), AttributeValue::String("owner".into())),
         (
             "agent_parameters".into(),
@@ -1159,7 +966,7 @@ fn oracle_fixture() -> OplogSnapshot {
         ),
         (
             "idempotency_key".into(),
-            AttributeValue::String("oracle-key".into()),
+            AttributeValue::String("00000000-0000-0000-0000-000000000001".into()),
         ),
         (
             "function_name".into(),
@@ -1189,11 +996,9 @@ fn oracle_fixture() -> OplogSnapshot {
     let input = data_value!("first", "second");
     let payload = AgentInvocationPayload::AgentInitialization {
         input: input.value().clone(),
-        principal: Principal::anonymous(),
+        caller: callers::anonymous(),
     };
-    let key = IdempotencyKey {
-        value: "oracle-key".into(),
-    };
+    let key = InvocationId(uuid::Uuid::from_u128(1));
     let token = WalletVersionToken {
         wallet_id_hash: [3; 32],
         generation: 4,
@@ -1210,7 +1015,7 @@ fn oracle_fixture() -> OplogSnapshot {
     };
     let update = SpanAttributes {
         span_id: SpanId::from_string("3").unwrap(),
-        attributes: AttributeMap(HashMap::from([
+        attributes: AttributeMap(BTreeMap::from([
             ("bytes".into(), AttributeValue::String("4".into())),
             ("result".into(), AttributeValue::String("known".into())),
         ])),
@@ -1218,8 +1023,9 @@ fn oracle_fixture() -> OplogSnapshot {
     let raw = vec![
         OplogEntry::AgentInvocationStarted {
             timestamp,
-            idempotency_key: key.clone(),
-            payload: OplogPayload::Inline(Box::new(payload.clone())),
+            invocation_id: key,
+            operation: Box::new(payload.request_operation()),
+            payload: OplogPayload::Inline(Box::new(payload.clone().into_stored().1)),
             trace_id: trace_id.clone(),
             trace_states: Vec::new(),
             invocation_context: context.clone(),
@@ -1257,11 +1063,15 @@ fn oracle_fixture() -> OplogSnapshot {
         PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
             timestamp,
             invocation: PublicAgentInvocation::AgentInitialization(AgentInitializationParameters {
-                idempotency_key: key,
+                invocation_id: key,
                 constructor_parameters: input,
                 trace_id,
                 trace_states: Vec::new(),
                 invocation_context: encode_span_data(&context),
+                caller: golem_common::model::caller::PublicCaller::new(
+                    &callers::anonymous(),
+                    golem_common::model::caller::ClaimVisibility::Hidden,
+                ),
             }),
             wallet_pin: PublicInvocationWalletPin {
                 wallet_token: token,
@@ -1349,22 +1159,23 @@ macro_rules! oracle_negative_case {
     };
 }
 
-#[test]
-fn oracle_accepts_only_span_map_iteration_changes() {
-    let expected = oracle_fixture();
-    assert_prefix(&expected, &expected).unwrap();
-    let mut actual = expected.clone();
-    oracle_public_attributes(&mut actual).rotate_left(1);
-    let PublicOplogEntry::Start(call) = &mut actual.public[1].entry else {
+oracle_negative_case!(oracle_rejects_reordered_invocation_attributes, |snapshot| {
+    oracle_public_attributes(snapshot).rotate_left(1);
+});
+
+oracle_negative_case!(oracle_rejects_reordered_opening_attributes, |snapshot| {
+    let PublicOplogEntry::Start(call) = &mut snapshot.public[1].entry else {
         unreachable!()
     };
     call.span_started.as_mut().unwrap().attributes.reverse();
-    let PublicOplogEntry::End(call) = &mut actual.public[2].entry else {
+});
+
+oracle_negative_case!(oracle_rejects_reordered_update_attributes, |snapshot| {
+    let PublicOplogEntry::End(call) = &mut snapshot.public[2].entry else {
         unreachable!()
     };
     call.span_attributes.as_mut().unwrap().attributes.reverse();
-    assert_snapshots_equal(&expected, &actual).unwrap();
-}
+});
 
 oracle_negative_case!(oracle_rejects_recorded_attribute_value_change, |snapshot| {
     let OplogEntry::AgentInvocationStarted {

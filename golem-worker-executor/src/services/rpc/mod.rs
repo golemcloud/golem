@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use super::agent_webhooks::AgentWebhooksService;
-use super::direct_invocation_auth::DirectInvocationAuthService;
+use super::direct_invocation_auth::{DirectInvocationAuthService, EnvironmentOwnerAccountId};
 use super::environment_state::EnvironmentStateService;
 use super::external_durable_stream::ExternalDurableStreamService;
 use super::file_loader::FileLoader;
@@ -23,7 +23,6 @@ use super::{
 };
 use crate::durable_host::durable_session::durable_stream_mapping_to_proto;
 use crate::durable_host::websocket::WebSocketConnectionPool;
-use crate::grpc::{build_durable_streaming_request, decode_invocation_input};
 use crate::services::agent_filesystem_snapshots::AgentFilesystemSnapshots;
 use crate::services::events::Events;
 use crate::services::oplog::plugin::OplogProcessorPlugin;
@@ -42,8 +41,9 @@ use crate::services::{
     key_value, oplog, promise, rdbms, scheduler, shard_manager, worker, worker_activator,
     worker_enumeration, worker_fork,
 };
-use crate::worker::Worker;
 use crate::worker::invocation::validate_agent_method_invocation;
+use crate::worker::target::ResolvedTarget;
+use crate::worker::{CreateIntent, Worker};
 use crate::workerctx::WorkerCtx;
 use async_trait::async_trait;
 use futures::StreamExt;
@@ -54,28 +54,30 @@ use golem_api_grpc::proto::golem::worker::{
     ResumeAttach, ResumeOperation, StreamInvocationIdentity, invocation_request,
     invocation_response, invocation_session_completion, invocation_session_result,
 };
+use golem_api_grpc::proto::golem::workerexecutor::v1::{
+    InvocationHandleOperation, InvocationHandleSuccess,
+};
 use golem_common::base_model::durable_stream::{
     DurableStreamReadRequest, StreamAttachmentControlRequest,
 };
 use golem_common::model::account::AccountId;
 use golem_common::model::agent::AgentConfigEntryDto;
 use golem_common::model::agent::{
-    AgentError as ModelAgentError, AgentInvocationMode, AgentPrincipal, AgentTarget,
-    InvocationFreshnessDisposition, ParsedAgentId, Principal,
+    AgentError as ModelAgentError, AgentInvocationMode, InvocationFreshnessDisposition,
 };
+use golem_common::model::caller::{Caller, Principal};
 use golem_common::model::card::{AgentMethodName, AgentResourcePattern, AgentVerb, ScopeCard};
 use golem_common::model::component::ComponentRevision;
-use golem_common::model::environment::EnvironmentId;
 use golem_common::model::invocation_context::InvocationContextStack;
 use golem_common::model::oplog::types::SerializableRpcError;
 use golem_common::model::{
-    AgentFingerprint, AgentId, AgentInvocation, AgentInvocationResult, IdempotencyKey, OwnedAgentId,
+    AgentFingerprint, AgentId, AgentInvocation, AgentInvocationResult, IdempotencyKey,
+    InvocationRequestKey, OwnedAgentId,
 };
 use golem_common::schema::SchemaValue;
 use golem_schema::proto::golem::schema::SchemaValue as ProtoSchemaValue;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::auth::AuthCtx;
-use prost::Message;
 use std::collections::HashMap;
 use std::fmt::{Display, Formatter};
 use std::future::Future;
@@ -110,59 +112,111 @@ where
     }
 }
 
+/// The environment an invocation handle resolves its invocation in: the calling agent's or tool's.
+pub fn invocation_handle_environment(
+    caller: &Principal,
+) -> Result<golem_common::model::environment::EnvironmentId, WorkerExecutorError> {
+    match caller {
+        Principal::Agent(agent) => Ok(agent.environment_id),
+        Principal::Tool(tool) => Ok(tool.environment_id),
+        _ => Err(WorkerExecutorError::invalid_request(
+            "invocation handles require a calling agent or tool",
+        )),
+    }
+}
+
+/// The agent that owns the invocation a handle addresses. Handles address agent method
+/// invocations only, so a tool-owned ID is refused before any authority or storage read.
+fn invocation_handle_owner(
+    invocation_id: &golem_common::model::OwnedInvocationId,
+) -> Result<&AgentId, WorkerExecutorError> {
+    invocation_id.agent_id().ok_or_else(|| {
+        WorkerExecutorError::invalid_request(
+            "invocation handles address agent invocations, not tool-owned invocations",
+        )
+    })
+}
+
 #[async_trait]
 pub trait Rpc: Send + Sync {
-    /// Routes cancellation to the target executor, which validates the incarnation-bound receipt
-    /// and scheduling owner and commits pending removal before returning true. Removing only the
-    /// scheduler wake does not withdraw work already accepted in the target oplog.
-    async fn cancel_scheduled_invocation(
+    /// Observes or cancels an existing accepted invocation in the environment of the caller's
+    /// immediate principal. The target answers only its recorded starter, or a caller with the
+    /// applicable management permission; any other caller is denied before anything about the
+    /// owner or invocation is answered. Never creates, starts or resumes the owner and never
+    /// admits work.
+    async fn invocation_handle(
         &self,
-        target: &OwnedAgentId,
-        key: IdempotencyKey,
-        receipt: golem_common::model::ScheduleId,
-        owner: &AgentId,
+        invocation_id: &golem_common::model::OwnedInvocationId,
+        caller: &Caller,
+        operation: InvocationHandleOperation,
         auth: &AuthCtx,
-    ) -> Result<bool, RpcError>;
+    ) -> Result<InvocationHandleSuccess, WorkerExecutorError>;
 
     /// Routes acceptance to the target executor, which commits the invocation and deadline in
     /// the expected incarnation's oplog without running guest code, then registers its wake.
-    /// The scheduler stores only the wake, not a second invocation payload.
+    /// The scheduler stores only the wake, not a second invocation payload. `self_agent_id` is
+    /// the scheduling agent, the parent of the call, also when one of its tools scheduled it.
     async fn schedule_invocation(
         &self,
         owned_agent_id: &OwnedAgentId,
         expected_fingerprint: AgentFingerprint,
+        request_key: InvocationRequestKey,
         invocation: AgentInvocation,
-        scheduled_at: chrono::DateTime<chrono::Utc>,
+        scheduled_at: jiff::Timestamp,
+        self_agent_id: &AgentId,
         auth_ctx: &AuthCtx,
-    ) -> Result<golem_common::model::ScheduleId, RpcError>;
+    ) -> Result<(), RpcError>;
 
-    async fn create_demand(
+    /// Explicit creation observes the constructor outcome; preparation never starts execution.
+    /// An `exclusive` creation fails when the agent already exists, unless it is a retry of
+    /// the creation under the same `idempotency_key`; otherwise it joins the existing agent.
+    async fn create_and_initialize(
         &self,
-        target: AgentTarget,
-        environment_id: EnvironmentId,
-        method_name: &str,
+        target: ResolvedTarget,
+        exclusive: bool,
         self_created_by: AccountId,
         self_agent_id: &AgentId,
         self_env: &[(String, String)],
         self_stack: InvocationContextStack,
+        caller: &Caller,
+        config: Vec<AgentConfigEntryDto>,
+        auth_ctx: &AuthCtx,
+        idempotency_key: IdempotencyKey,
+    ) -> Result<Box<dyn RpcDemand>, WorkerExecutorError>;
+
+    async fn create_demand(
+        &self,
+        target: ResolvedTarget,
+        method_name: &str,
+        invocation: Option<golem_api_grpc::proto::golem::worker::InvocationStart>,
+        self_created_by: AccountId,
+        self_agent_id: &AgentId,
+        self_env: &[(String, String)],
+        self_stack: InvocationContextStack,
+        caller: &Caller,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         idempotency_key: Option<IdempotencyKey>,
         freshness_disposition: InvocationFreshnessDisposition,
     ) -> Result<Box<dyn RpcDemand>, RpcError>;
 
+    /// `expected_callee_fingerprint` pins the call to one incarnation of the target: when that
+    /// incarnation no longer exists, the call fails with [`RpcError::NotFound`] and the method
+    /// never runs on another incarnation. Durable targets always pass the fingerprint of their
+    /// activation; ephemeral targets pass none.
     async fn invoke_and_await(
         &self,
-        target: AgentTarget,
-        environment_id: EnvironmentId,
+        target: ResolvedTarget,
         idempotency_key: Option<IdempotencyKey>,
         freshness_disposition: InvocationFreshnessDisposition,
+        expected_callee_fingerprint: Option<AgentFingerprint>,
         method_name: String,
         method_parameters: SchemaValue,
         self_created_by: AccountId,
         self_agent_id: &AgentId,
         self_env: &[(String, String)],
         self_stack: InvocationContextStack,
+        caller: &Caller,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
         scope_card: Option<ScopeCard>,
@@ -170,8 +224,7 @@ pub trait Rpc: Send + Sync {
 
     async fn invoke_and_await_streaming(
         &self,
-        _target: AgentTarget,
-        _environment_id: EnvironmentId,
+        _target: ResolvedTarget,
         _idempotency_key: IdempotencyKey,
         _method_name: String,
         _method_parameters: ProtoSchemaValue,
@@ -184,6 +237,7 @@ pub trait Rpc: Send + Sync {
         _self_agent_id: &AgentId,
         _self_env: &[(String, String)],
         _self_stack: InvocationContextStack,
+        _caller: &Caller,
         _config: Vec<AgentConfigEntryDto>,
         _auth_ctx: &AuthCtx,
         _scope_card: Option<ScopeCard>,
@@ -219,18 +273,23 @@ pub trait Rpc: Send + Sync {
         .into())
     }
 
+    /// Admits the invocation with its own durable record on the target, skipping a read-only
+    /// cache hit, and returns once the target accepted it. An invocation with the same key that
+    /// already ended, also with an error, counts as accepted.
+    /// `expected_callee_fingerprint` has the same meaning as for [`Rpc::invoke_and_await`].
     async fn invoke(
         &self,
-        target: AgentTarget,
-        environment_id: EnvironmentId,
+        target: ResolvedTarget,
         idempotency_key: Option<IdempotencyKey>,
         freshness_disposition: InvocationFreshnessDisposition,
+        expected_callee_fingerprint: Option<AgentFingerprint>,
         method_name: String,
         method_parameters: SchemaValue,
         self_created_by: AccountId,
         self_agent_id: &AgentId,
         self_env: &[(String, String)],
         self_stack: InvocationContextStack,
+        caller: &Caller,
         config: Vec<AgentConfigEntryDto>,
         auth_ctx: &AuthCtx,
     ) -> Result<(), RpcError>;
@@ -286,15 +345,27 @@ impl<E> DurableStreamRemoteError<E> {
         }
     }
 
+    /// The error of a producer request that failed with `error`. An expired read reaches the
+    /// caller as `OplogFailed` with the retained start. Apart from an unavailable store, `map`
+    /// gives the other errors from their text.
     pub(crate) fn from_producer(
         error: crate::durable_host::durable_stream::StreamStoreError,
         map: impl FnOnce(String) -> E,
-    ) -> Self {
+    ) -> Self
+    where
+        E: From<WorkerExecutorError>,
+    {
         match error {
             // A fenced store is as unavailable here as one awaiting recovery: the stream lives on
             // with the shard's new owner.
             crate::durable_host::durable_stream::StreamStoreError::RecoveryRequired
             | crate::durable_host::durable_stream::StreamStoreError::Fenced(_) => Self::Unavailable,
+            crate::durable_host::durable_stream::StreamStoreError::Unreadable(
+                oplog::UnreadableOplog {
+                    agent_id,
+                    error: oplog::OplogReadError::Expired { retained_start },
+                },
+            ) => Self::Other(WorkerExecutorError::oplog_expired(agent_id, retained_start).into()),
             error => Self::Other(map(error.to_string())),
         }
     }
@@ -302,11 +373,34 @@ impl<E> DurableStreamRemoteError<E> {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum RpcError {
-    ProtocolError { details: String },
-    Denied { details: String },
-    NotFound { details: String },
-    RemoteInternalError { details: String },
-    RemoteAgentError { error: Box<ModelAgentError> },
+    ProtocolError {
+        details: String,
+    },
+    Denied {
+        details: String,
+    },
+    NotFound {
+        details: String,
+    },
+    RemoteInternalError {
+        details: String,
+    },
+    RemoteAgentError {
+        error: Box<ModelAgentError>,
+    },
+    /// A keyed create found an agent that already has the key, or the agent at the ID that a
+    /// key derives has another key.
+    Conflict {
+        details: String,
+    },
+    /// The awaited invocation was cancelled before it started.
+    Cancelled {
+        details: String,
+    },
+    /// A cancellation found the invocation already running.
+    CannotCancelRunning {
+        details: String,
+    },
 }
 
 impl From<SerializableRpcError> for RpcError {
@@ -319,6 +413,11 @@ impl From<SerializableRpcError> for RpcError {
                 Self::RemoteInternalError { details }
             }
             SerializableRpcError::RemoteAgentError { error } => Self::RemoteAgentError { error },
+            SerializableRpcError::Conflict { details } => Self::Conflict { details },
+            SerializableRpcError::Cancelled { details } => Self::Cancelled { details },
+            SerializableRpcError::CannotCancelRunning { details } => {
+                Self::CannotCancelRunning { details }
+            }
         }
     }
 }
@@ -335,6 +434,11 @@ impl From<RpcError> for SerializableRpcError {
             RpcError::RemoteAgentError { error } => {
                 SerializableRpcError::RemoteAgentError { error }
             }
+            RpcError::Conflict { details } => SerializableRpcError::Conflict { details },
+            RpcError::Cancelled { details } => SerializableRpcError::Cancelled { details },
+            RpcError::CannotCancelRunning { details } => {
+                SerializableRpcError::CannotCancelRunning { details }
+            }
         }
     }
 }
@@ -349,6 +453,11 @@ impl Display for RpcError {
                 write!(f, "Remote internal error: {details}")
             }
             RpcError::RemoteAgentError { error } => write!(f, "Remote agent error: {error}"),
+            RpcError::Conflict { details } => write!(f, "Conflict: {details}"),
+            RpcError::Cancelled { details } => write!(f, "Cancelled: {details}"),
+            RpcError::CannotCancelRunning { details } => {
+                write!(f, "Cannot cancel a running invocation: {details}")
+            }
         }
     }
 }
@@ -374,8 +483,14 @@ impl From<tonic::Status> for RpcError {
 impl From<WorkerExecutorError> for RpcError {
     fn from(value: WorkerExecutorError) -> Self {
         match value {
-            WorkerExecutorError::AgentAlreadyExists { agent_id } => RpcError::Denied {
-                details: format!("Worker {agent_id} already exists"),
+            WorkerExecutorError::AgentAlreadyExists { agent_id } => RpcError::Conflict {
+                details: format!("Agent {agent_id} already exists"),
+            },
+            error @ WorkerExecutorError::AgentKeyCollision { .. } => RpcError::Conflict {
+                details: error.to_string(),
+            },
+            error @ WorkerExecutorError::CreateIdempotencyKeyConflict { .. } => RpcError::Denied {
+                details: error.to_string(),
             },
             WorkerExecutorError::AgentNotFound { agent_id } => RpcError::NotFound {
                 details: format!("Worker {agent_id} not found"),
@@ -387,6 +502,15 @@ impl From<WorkerExecutorError> for RpcError {
                 details: "Invalid account".to_string(),
             },
             WorkerExecutorError::PermissionDenied { details } => RpcError::Denied { details },
+            // Permanent: every retry under the same key is cancelled again.
+            error @ WorkerExecutorError::InvocationCancelled => RpcError::Cancelled {
+                details: error.to_string(),
+            },
+            error @ WorkerExecutorError::CannotCancelRunningInvocation => {
+                RpcError::CannotCancelRunning {
+                    details: error.to_string(),
+                }
+            }
             WorkerExecutorError::InvalidRequest { details } => RpcError::RemoteAgentError {
                 error: Box::new(ModelAgentError::InvalidInput(details)),
             },
@@ -406,7 +530,7 @@ impl From<WorkerProxyError> for RpcError {
             WorkerProxyError::Unauthorized(error) => RpcError::Denied { details: error },
             WorkerProxyError::LimitExceeded(error) => RpcError::Denied { details: error },
             WorkerProxyError::NotFound(error) => RpcError::NotFound { details: error },
-            WorkerProxyError::AlreadyExists(error) => RpcError::Denied { details: error },
+            WorkerProxyError::AlreadyExists(error) => RpcError::Conflict { details: error },
             WorkerProxyError::InternalError(error) => error.into(),
         }
     }
@@ -420,6 +544,9 @@ impl From<crate::preview2::golem::agent::host::RpcError> for RpcError {
             WitRpcError::Denied(details) => Self::Denied { details },
             WitRpcError::NotFound(details) => Self::NotFound { details },
             WitRpcError::RemoteInternalError(details) => Self::RemoteInternalError { details },
+            WitRpcError::Conflict(details) => Self::Conflict { details },
+            WitRpcError::Cancelled(details) => Self::Cancelled { details },
+            WitRpcError::CannotCancelRunning(details) => Self::CannotCancelRunning { details },
             WitRpcError::RemoteAgentError(err) => {
                 match golem_common::schema::agent::wit::decode_agent_error(err) {
                     Ok(error) => Self::RemoteAgentError {
@@ -441,6 +568,9 @@ impl From<RpcError> for crate::preview2::golem::agent::host::RpcError {
             RpcError::Denied { details } => Self::Denied(details),
             RpcError::NotFound { details } => Self::NotFound(details),
             RpcError::RemoteInternalError { details } => Self::RemoteInternalError(details),
+            RpcError::Conflict { details } => Self::Conflict(details),
+            RpcError::Cancelled { details } => Self::Cancelled(details),
+            RpcError::CannotCancelRunning { details } => Self::CannotCancelRunning(details),
             RpcError::RemoteAgentError { error } => {
                 match golem_common::schema::agent::wit::encode_agent_error(&error) {
                     Ok(error) => Self::RemoteAgentError(error),
@@ -531,12 +661,6 @@ fn rpc_error_from_failure(failure: InvocationFailure) -> RpcError {
     }
 }
 
-fn caller_agent_principal(self_agent_id: &AgentId) -> Principal {
-    Principal::Agent(AgentPrincipal {
-        agent_id: self_agent_id.clone(),
-    })
-}
-
 pub struct DirectWorkerInvocationRpc<Ctx: WorkerCtx> {
     remote_rpc: Arc<RemoteInvocationRpc>,
     direct_invocation_auth: Arc<dyn DirectInvocationAuthService>,
@@ -580,8 +704,10 @@ pub struct DirectWorkerInvocationRpc<Ctx: WorkerCtx> {
     leak_sentinel: Arc<()>,
 }
 
+pub mod denials;
 mod dependencies;
 mod direct;
+mod invocation_handle;
 mod remote;
 
 #[cfg(test)]

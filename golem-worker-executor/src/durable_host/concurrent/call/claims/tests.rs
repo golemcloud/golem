@@ -38,6 +38,7 @@ fn entity_lineage_does_not_authorize_explicit_protocol_children() {
             observational_owner: None,
             invocation_id: None,
             logical_key_position: None,
+            agent_invocation: None,
         },
         declared: false,
     });
@@ -86,6 +87,7 @@ fn replaying_call(
             entity_parent_start_index: None,
             invocation_id: None,
             logical_key_position: None,
+            agent_invocation: None,
         },
         retry: InFunctionRetryController::new(
             DurableFunctionType::ReadLocal,
@@ -93,6 +95,7 @@ fn replaying_call(
                 is_live: false,
                 snapshotting_mode: false,
                 max_in_function_retry_delay: std::time::Duration::ZERO,
+                durable_wait: false,
             },
             "test:monotonic_clock::now",
         )
@@ -207,10 +210,7 @@ async fn failed_parent_replay_resolution_does_not_warn_on_drop() {
     let replay_state = ReplayState::new_for_owner(
         golem_common::model::OwnedAgentId {
             environment_id: golem_common::model::environment::EnvironmentId::new(),
-            agent_id: golem_common::model::AgentId {
-                component_id: golem_common::model::component::ComponentId::new(),
-                agent_id: "parent-replay-failure-test".to_string(),
-            },
+            agent_id: golem_common::model::AgentId::from_parts(7, 1),
         },
         oplog.clone(),
         golem_common::model::regions::DeletedRegions::default(),
@@ -218,6 +218,7 @@ async fn failed_parent_replay_resolution_does_not_warn_on_drop() {
         crate::durable_host::tool::operation::OwnerToolOperations::new(),
         oplog.current_oplog_index().await,
         None,
+        crate::durable_host::replay_state::ReplayOverlap::SERIAL,
     )
     .await
     .unwrap();

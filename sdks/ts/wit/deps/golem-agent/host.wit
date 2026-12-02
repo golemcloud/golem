@@ -1,7 +1,7 @@
 package golem:agent@2.0.0;
 
 interface host {
-    use golem:core/types@2.0.0.{uuid, promise-id, schema-graph, schema-value-tree, typed-schema-value, permission-card};
+    use golem:core/types@2.0.0.{agent-id, promise-id, schema-graph, schema-value-tree, permission-card, invocation-id};
     use wasi:clocks/system-clock@0.3.0.{instant as datetime};
     use common.{agent-error, agent-type, registered-agent-type, typed-agent-config-value};
 
@@ -11,22 +11,9 @@ interface host {
     /// Get a specific registered agent type by name
     get-agent-type: func(agent-type-name: string) -> option<registered-agent-type>;
 
-    /// Gets the registered agent type used by an existing agent, identified by its agent ID.
-    get-agent-type-by-agent-id: func(agent-id: string) -> option<registered-agent-type>;
-
-    /// Constructs a string agent-id from the agent type and its constructor parameters
-    /// and an optional phantom ID.
-    ///
-    /// `input` is a value tree whose root encodes the constructor's parameter list.
-    make-agent-id: func(agent-type-name: string, input: schema-value-tree, phantom-id: option<uuid>) -> result<string, agent-error>;
-
-    /// Parses an agent-id (created by `make-agent-id`) into an agent type name and its constructor parameters
-    /// and an optional phantom ID.
-    ///
-    /// The constructor parameters are returned as a self-contained typed value
-    /// (graph + value tree) so the receiver can interpret them without an
-    /// external schema registry.
-    parse-agent-id: func(agent-id: string) -> result<tuple<string, typed-schema-value, option<uuid>>, agent-error>;
+    /// Gets the deployed agent type that the type tag of an agent ID names. Returns `none`
+    /// when no deployed agent type has that tag.
+    get-agent-type-by-agent-id: func(agent-id: agent-id) -> option<registered-agent-type>;
 
     /// Creates a webhook that can be used to integrate with webhook driven apis.
     /// When the created url is called with a post request, the provided promise-id is completed with the body of the post request.
@@ -53,14 +40,44 @@ interface host {
       /// Internal error on the remote side
       remote-internal-error(string),
       /// The remote endpoint returned an agent-domain error
-      remote-agent-error(agent-error)
+      remote-agent-error(agent-error),
+      /// A keyed create found an agent that already has the key, or the agent at the ID
+      /// that a key derives has another key
+      conflict(string),
+      /// The awaited invocation was cancelled before it started
+      cancelled(string),
+      /// A cancellation found the invocation already running
+      cannot-cancel-running(string)
+    }
+
+    /// Gets the ID of the keyed agent of the given type and constructor parameters, or
+    /// `none` when no such agent exists. Never creates the agent.
+    ///
+    /// `input` is a value tree whose root encodes the constructor's parameter list.
+    lookup-agent-id: func(agent-type-name: string, input: schema-value-tree) -> result<option<agent-id>, rpc-error>;
+
+    /// Options of `wasm-rpc.create`
+    record create-options {
+      /// Creates the keyed agent of the constructor parameters, and fails with `conflict`
+      /// when it already exists. Otherwise the new agent has no key and a new ID.
+      keyed: bool,
+      /// Overrides of the agent type's local configuration values
+      agent-config: list<typed-agent-config-value>,
+      /// Environment variables added to the ones the manifest defines
+      env: list<tuple<string, string>>,
+    }
+
+    /// An agent created by `wasm-rpc.create`
+    record created {
+      client: wasm-rpc,
+      agent-id: agent-id,
     }
 
     /// Final identity allocated for one remote invocation. For an ephemeral
-    /// target, `agent-id` contains the generated one-shot phantom ID.
+    /// target, `agent-id` is the ID of the one-shot instance that ran it.
     record invocation-metadata {
-      agent-id: string,
-      idempotency-key: string,
+      agent-id: agent-id,
+      invocation-id: invocation-id,
     }
 
     /// Result of an awaited invocation together with its final identity.
@@ -69,81 +86,119 @@ interface host {
       %result: option<schema-value-tree>,
     }
 
-    /// Asynchronous invocation handle together with its final identity.
-    record async-invocation-with-metadata {
-      metadata: invocation-metadata,
-      %future: future-invoke-result,
-    }
-
-    /// Receipt returned when an invocation has been scheduled.
-    record scheduled-invocation-receipt {
-      metadata: invocation-metadata,
-    }
-
-    /// Receipt for a scheduled invocation that can still be cancelled.
-    record cancelable-scheduled-invocation-receipt {
-      metadata: invocation-metadata,
-      cancellation-token: cancellation-token,
+    /// The lifecycle state of an accepted invocation
+    enum invocation-status {
+      /// Accepted and waiting for its turn
+      pending,
+      /// Accepted and waiting for its scheduled time
+      scheduled,
+      /// Started and executing
+      running,
+      /// Started and waiting, for example for a promise or a timer
+      waiting,
+      /// Started and waiting to retry after a failure
+      retrying,
+      /// Started, and its agent was interrupted by an operator
+      interrupted,
+      /// Finished with a result
+      completed,
+      /// Finished with a failure
+      failed,
+      /// Withdrawn before it started
+      cancelled,
+      /// Recorded its result, then its agent failed during the invocation's background work
+      background-failed,
     }
 
     /// An RPC client for invoking remote agents
     resource wasm-rpc {
-      /// Creates an RPC client connecting to the given target agent.
+      /// Creates an RPC client connecting to the keyed agent of the given type and
+      /// constructor parameters.
+      ///
+      /// For durable targets, creates the target if missing and returns after successful
+      /// initialization. An initialized target is reused without rerunning its constructor.
+      /// Use `bind-self` to schedule on self from inside an unfinished constructor.
+      /// For ephemeral targets, each invocation runs on a new one-shot instance.
       ///
       /// `constructor` is a value tree whose root encodes the target agent
-      /// constructor's parameter list. This fail-fast form traps if the client
-      /// cannot be created and is intended for statically generated clients.
-      constructor(agent-type-name: string, %constructor: schema-value-tree, phantom-id: option<uuid>, agent-config: list<typed-agent-config-value>);
+      /// constructor's parameter list.
+      upsert: static func(agent-type-name: string, %constructor: schema-value-tree) -> result<wasm-rpc, rpc-error>;
 
-      /// Creates an RPC client connecting to the given target agent.
+      /// Creates an RPC client connecting to the existing agent with the given ID. Never
+      /// creates the agent. Fails with `not-found` when no agent of the given type has the ID.
+      get-by-id: static func(agent-type-name: string, agent-id: agent-id) -> result<wasm-rpc, rpc-error>;
+
+      /// Creates a durable agent of the given type, and returns after its successful
+      /// initialization. The creation is durable: replay returns the same agent.
       ///
       /// `constructor` is a value tree whose root encodes the target agent
-      /// constructor's parameter list. This fallible form returns an RPC error
-      /// if the client cannot be created and is intended for reflective and
-      /// other dynamic clients.
-      create: static func(agent-type-name: string, %constructor: schema-value-tree, phantom-id: option<uuid>, agent-config: list<typed-agent-config-value>) -> result<wasm-rpc, rpc-error>;
+      /// constructor's parameter list.
+      create: static async func(agent-type-name: string, %constructor: schema-value-tree, options: create-options) -> result<created, rpc-error>;
+
+      /// The ID of the agent this client connects to. On a client of `upsert` it creates the
+      /// agent when it is missing, without invoking a method.
+      agent-id: async func() -> result<agent-id, rpc-error>;
+
+      /// Binds the current durable agent incarnation without creating it or waiting
+      /// for its constructor to finish.
+      ///
+      /// Use this to schedule work on self from inside the constructor. The agent's
+      /// identity already exists then, but initialization is still in progress.
+      /// Normal RPC client construction reuses an initialized agent without running
+      /// its constructor again, but waits if initialization is still in progress.
+      /// Calling it on self from the constructor would therefore deadlock.
+      ///
+      /// Binding does not make awaited self-calls reentrant. Scheduled work runs
+      /// after construction finishes. Method calls still require method authority.
+      /// Typed clients must validate the returned agent type. The returned ID and
+      /// connection preserve the recorded incarnation during replay.
+      bind-self: static func() -> result<tuple<agent-id, wasm-rpc>, rpc-error>;
 
       /// Invokes a remote method with the given parameters, and awaits the result.
       ///
       /// `input` encodes the method's parameter list. The returned result is
       /// `none` for a `unit` output and `some(value)` for a `single` output.
-      invoke-and-await: func(method-name: string, input: schema-value-tree, scope-card: option<borrow<permission-card>>) -> result<invocation-result-with-metadata, rpc-error>;
-
-      /// Triggers the invocation of a remote method with the given parameters,
-      /// and returns its final identity immediately.
-      /// Scope lending is not supported: `scope-card` must be `none`.
-      invoke: func(method-name: string, input: schema-value-tree, scope-card: option<borrow<permission-card>>) -> result<invocation-metadata, rpc-error>;
-
-      /// Invokes a remote method with the given parameters, and returns a `future-invoke-result` value which can
-      /// be polled for the result together with the final invocation identity.
       ///
-      /// With this function it is possible to call multiple (different) agents simultaneously.
-      async-invoke-and-await: func(method-name: string, input: schema-value-tree, scope-card: option<borrow<permission-card>>) -> async-invocation-with-metadata;
+      /// Calls run concurrently with other calls of the same agent. Dropping an unfinished
+      /// call withdraws the invocation on a best-effort basis while it has not started.
+      invoke-and-await: async func(method-name: string, input: schema-value-tree, scope-card: option<borrow<permission-card>>) -> result<invocation-result-with-metadata, rpc-error>;
 
-      /// Schedules an invocation for later and returns its final identity.
-      /// Scope lending is not supported: `scope-card` must be `none`.
-      schedule-invocation: func(scheduled-time: datetime, method-name: string, input: schema-value-tree, scope-card: option<borrow<permission-card>>) -> result<scheduled-invocation-receipt, rpc-error>;
+      /// Triggers the invocation of a remote method with the given parameters, and returns
+      /// its handle once the target has durably accepted it, without waiting for its result.
+      trigger: async func(method-name: string, input: schema-value-tree) -> result<invocation, rpc-error>;
 
-      /// Schedules an invocation for later and returns its final identity and
-      /// cancellation capability. Call cancel on the returned resource to
-      /// cancel the invocation before the scheduled time.
-      /// Scope lending is not supported: `scope-card` must be `none`.
-      schedule-cancelable-invocation: func(scheduled-time: datetime, method-name: string, input: schema-value-tree, scope-card: option<borrow<permission-card>>) -> result<cancelable-scheduled-invocation-receipt, rpc-error>;
+      /// Schedules an invocation of a remote method for the given time, and returns its
+      /// handle once the target has durably accepted it. The returned handle can cancel the
+      /// invocation until it starts.
+      schedule: async func(scheduled-time: datetime, method-name: string, input: schema-value-tree) -> result<invocation, rpc-error>;
     }
 
-    /// Represents an asynchronous invocation result
-    resource future-invoke-result {
-      /// Awaits the result of the invocation.
-      get: async func() -> result<option<schema-value-tree>, rpc-error>;
-      /// Best-effort attempt to cancel the remote invocation by idempotency key.
-      /// If the invocation has already started or completed, this is a no-op.
-      cancel: func();
-    }
-
-    /// Cancellation token for scheduled invocations
-    resource cancellation-token {
-      /// Cancel the scheduled invocation
-      cancel: func();
+    /// The handle of an accepted invocation of an agent method, addressed by its ID.
+    ///
+    /// The ID only locates the invocation: every operation is authorized on the target,
+    /// which answers the invocation's recorded immediate caller or a caller with the
+    /// applicable management permission. Only such a caller learns that the agent or the
+    /// invocation no longer exists: once the agent is deleted, the target has no evidence of
+    /// the starter, so a caller without management permission is denied. Dropping the handle
+    /// releases only local resources; it does not cancel the invocation.
+    resource invocation {
+      /// Rebuilds the handle of the invocation with the given ID. Makes no remote call.
+      get: static func(id: invocation-id) -> invocation;
+      /// The ID of the invocation
+      id: func() -> invocation-id;
+      /// The current lifecycle state of the invocation. Fails with `not-found` when its
+      /// agent or the invocation no longer exists.
+      status: async func() -> result<invocation-status, rpc-error>;
+      /// Awaits the result of the invocation, without starting, resuming or resubmitting it.
+      /// The result is `none` for a `unit` output and `some(value)` for a `single` output.
+      /// Fails with `cancelled` when the invocation was cancelled before it started.
+      %await: async func() -> result<option<schema-value-tree>, rpc-error>;
+      /// Withdraws the invocation if it has not started yet, and returns `true`.
+      /// Returns `false` when the invocation already finished or was already cancelled,
+      /// and fails with `cannot-cancel-running` when it is running. A cancel that the
+      /// host sends again after a crash or a transient failure, before its first answer
+      /// was recorded, returns `false` when that first attempt withdrew the invocation.
+      cancel: async func() -> result<bool, rpc-error>;
     }
 
     /// Get the current value of the config key.

@@ -30,12 +30,100 @@
 
 use golem_schema_derive::PoemSchema;
 use poem_openapi::registry::{MetaSchema, MetaSchemaRef, Registry};
-use poem_openapi::types::Type;
+use poem_openapi::types::{ParseFromJSON, ToJSON, Type};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use test_r::test;
 
 test_r::enable!();
+
+#[test]
+fn jiff_timestamps_have_datetime_schemas() {
+    use jiff::Timestamp;
+
+    #[derive(Serialize, Deserialize, PoemSchema)]
+    struct Timestamps {
+        required: Timestamp,
+        optional: Option<jiff::Timestamp>,
+        many: Vec<jiff::Timestamp>,
+    }
+
+    let mut registry = Registry::default();
+    Timestamps::register(&mut registry);
+    let schema = registry.schemas.get("Timestamps").unwrap();
+    let MetaSchemaRef::Inline(required) = &schema.properties[0].1 else {
+        panic!("timestamp schema must be inline");
+    };
+    assert_eq!(required.ty, "string");
+    assert_eq!(required.format, Some("date-time"));
+    let MetaSchemaRef::Inline(optional) = &schema.properties[1].1 else {
+        panic!("optional timestamp schema must be inline");
+    };
+    assert!(optional.nullable);
+    assert_eq!(optional.format, Some("date-time"));
+    let value = serde_json::to_value(Timestamps {
+        required: Timestamp::UNIX_EPOCH,
+        optional: Some(Timestamp::new(-1, 123456789).unwrap()),
+        many: vec![Timestamp::UNIX_EPOCH],
+    })
+    .unwrap();
+    validate(&registry, &Timestamps::schema_ref(), &value).unwrap();
+}
+
+mod recursive_internal_newtype {
+    use super::*;
+    use test_r::test;
+
+    #[derive(Serialize, Deserialize, PoemSchema)]
+    struct RecursivePayload {
+        children: Vec<RecursiveInternal>,
+    }
+
+    #[derive(Serialize, Deserialize, PoemSchema)]
+    #[serde(tag = "kind")]
+    enum RecursiveInternal {
+        Node(RecursivePayload),
+    }
+
+    #[derive(Serialize, Deserialize, PoemSchema)]
+    struct CollidingRecursivePayload {
+        children: Vec<CollidingRecursiveInternal>,
+        #[serde(rename = "kind")]
+        payload_kind: String,
+    }
+
+    #[derive(Serialize, Deserialize, PoemSchema)]
+    #[serde(tag = "kind")]
+    enum CollidingRecursiveInternal {
+        Node(CollidingRecursivePayload),
+    }
+
+    #[test]
+    fn recursive_internal_newtype_registers_from_enum_root() {
+        let registry = register::<RecursiveInternal>();
+        let value = RecursiveInternal::Node(RecursivePayload { children: vec![] });
+        let json = serde_json::to_value(value).unwrap();
+        validate(&registry, &RecursiveInternal::schema_ref(), &json).unwrap();
+    }
+
+    #[test]
+    fn recursive_internal_newtype_registers_from_payload_root() {
+        let registry = register::<RecursivePayload>();
+        let value = RecursivePayload {
+            children: vec![RecursiveInternal::Node(RecursivePayload {
+                children: vec![],
+            })],
+        };
+        let json = serde_json::to_value(value).unwrap();
+        validate(&registry, &RecursivePayload::schema_ref(), &json).unwrap();
+    }
+
+    #[test]
+    fn recursive_discriminator_collision_is_rejected_from_either_root() {
+        assert!(std::panic::catch_unwind(register::<CollidingRecursivePayload>).is_err());
+        assert!(std::panic::catch_unwind(register::<CollidingRecursiveInternal>).is_err());
+    }
+}
 
 // ----------------------------------------------------------------------
 // Representative types mirroring the real schema-model serde shapes.
@@ -122,6 +210,12 @@ enum NullableContentLike {
     Maybe(Option<String>),
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, PoemSchema)]
+#[serde(tag = "kind", content = "value", rename_all = "kebab-case")]
+enum CharContentLike {
+    Char(char),
+}
+
 /// Internally-tagged enum, mirrors `ResultValuePayload`
 /// (`tag = "tag", rename_all = "kebab-case"`): each variant serializes as an
 /// object carrying the tag inline alongside its own fields
@@ -140,6 +234,32 @@ enum ResultLike {
 enum InternalUnitLike {
     Pending,
     Done { code: u32 },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, PoemSchema)]
+#[serde(tag = "type")]
+enum InternalSharedPayloadLike {
+    Get(MetaLike),
+    Patch(MetaLike),
+    PathVariable(VariableLike),
+    RemainingPathVariable(VariableLike),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, PoemSchema)]
+#[serde(rename_all = "camelCase")]
+struct VariableLike {
+    variable_name: String,
+}
+
+#[derive(Serialize, Deserialize, PoemSchema)]
+struct PayloadWithTagField {
+    r#type: String,
+}
+
+#[derive(Serialize, Deserialize, PoemSchema)]
+#[serde(tag = "type")]
+enum InternalPayloadTagCollision {
+    Item(PayloadWithTagField),
 }
 
 /// Struct with a tuple-bearing field, mirrors `SchemaValue::Map`
@@ -330,6 +450,45 @@ fn adjacent_newtype_variant_over_option_is_nullable() {
 }
 
 #[test]
+fn adjacent_char_content_is_a_single_character_string() {
+    let registry = register::<CharContentLike>();
+    let meta = schema(&registry, "CharContentLike");
+    let branch = inline(&meta.one_of[0]);
+    assert_eq!(branch.required, vec!["kind", "value"]);
+    assert_eq!(inline(prop(branch, "kind")).enum_items, vec![json!("char")]);
+    let content = inline(prop(branch, "value"));
+    assert_eq!(content.ty, "string");
+    assert_eq!(content.min_length, Some(1));
+    assert_eq!(content.max_length, Some(1));
+    let json_schema = serde_json::to_value(content).unwrap();
+    assert_eq!(json_schema["type"], "string");
+    assert_eq!(json_schema["minLength"], 1);
+    assert_eq!(json_schema["maxLength"], 1);
+
+    for character in ['a', '🦀'] {
+        let value = CharContentLike::Char(character);
+        let json = json!({"kind": "char", "value": character.to_string()});
+        assert_eq!(serde_json::to_value(&value).unwrap(), json);
+        assert_eq!(
+            serde_json::from_value::<CharContentLike>(json.clone()).unwrap(),
+            value
+        );
+        assert_eq!(value.to_json(), Some(json.clone()));
+        assert_eq!(
+            CharContentLike::parse_from_json(Some(json.clone())).unwrap(),
+            value
+        );
+        validate(&registry, &CharContentLike::schema_ref(), &json).unwrap();
+    }
+    for invalid in ["", "ab", "🦀🦀"] {
+        let json = json!({"kind": "char", "value": invalid});
+        assert!(serde_json::from_value::<CharContentLike>(json.clone()).is_err());
+        assert!(CharContentLike::parse_from_json(Some(json.clone())).is_err());
+        assert!(validate(&registry, &CharContentLike::schema_ref(), &json).is_err());
+    }
+}
+
+#[test]
 fn internally_tagged_enum_is_one_of_objects_with_inline_tag() {
     let registry = register::<ResultLike>();
     let meta = schema(&registry, "ResultLike");
@@ -390,6 +549,48 @@ fn internally_tagged_unit_variant_carries_only_tag() {
         validate(&registry, &InternalUnitLike::schema_ref(), &json)
             .unwrap_or_else(|e| panic!("value {json} did not validate: {e}"));
     }
+}
+
+#[test]
+fn internally_tagged_newtypes_with_shared_payloads_keep_distinct_tags() {
+    let registry = register::<InternalSharedPayloadLike>();
+    for value in [
+        InternalSharedPayloadLike::Get(MetaLike::default()),
+        InternalSharedPayloadLike::Patch(MetaLike::default()),
+        InternalSharedPayloadLike::PathVariable(VariableLike {
+            variable_name: "id".to_string(),
+        }),
+        InternalSharedPayloadLike::RemainingPathVariable(VariableLike {
+            variable_name: "rest".to_string(),
+        }),
+    ] {
+        let json = serde_json::to_value(&value).unwrap();
+        validate(&registry, &InternalSharedPayloadLike::schema_ref(), &json)
+            .unwrap_or_else(|e| panic!("value {json} did not validate: {e}"));
+    }
+
+    for invalid in [
+        json!({}),
+        json!({"type": "Unknown"}),
+        json!({"type": "PathVariable"}),
+        json!({"type": "RemainingPathVariable", "variableName": 42}),
+    ] {
+        assert!(
+            validate(
+                &registry,
+                &InternalSharedPayloadLike::schema_ref(),
+                &invalid
+            )
+            .is_err(),
+            "invalid value {invalid} must not validate"
+        );
+    }
+}
+
+#[test]
+#[should_panic(expected = "newtype payload declares discriminator `type`")]
+fn internally_tagged_newtype_rejects_payload_discriminator_collision() {
+    register::<InternalPayloadTagCollision>();
 }
 
 #[test]
@@ -571,6 +772,12 @@ fn validate_meta(registry: &Registry, meta: &MetaSchema, value: &Value) -> Resul
                 .ok_or_else(|| format!("expected string, got {value}"))?;
             if !meta.enum_items.is_empty() && !meta.enum_items.iter().any(|e| e == value) {
                 return Err(format!("string `{s}` not in enum {:?}", meta.enum_items));
+            }
+            let length = s.chars().count();
+            if meta.min_length.is_some_and(|min| length < min)
+                || meta.max_length.is_some_and(|max| length > max)
+            {
+                return Err(format!("string `{s}` violates length constraints"));
             }
             Ok(())
         }

@@ -1,7 +1,11 @@
 use super::*;
 
 pub(in crate::durable_host::replay_state) fn is_auto_skippable_hint(entry: &OplogEntry) -> bool {
-    entry.is_hint() && !matches!(entry, OplogEntry::CompletionDelivered { .. })
+    entry.is_hint()
+        && !matches!(
+            entry,
+            OplogEntry::CompletionDelivered { .. } | OplogEntry::FilesystemOrderingPoint { .. }
+        )
 }
 
 impl CursorTx<'_> {
@@ -54,6 +58,65 @@ impl CursorTx<'_> {
         result
     }
 
+    /// The owner of `entry` at `read_idx` when it is a `Start`, validated against the recorded
+    /// prefix without changing any state but [`Self::is_committed_start`]'s cache. A reader that
+    /// changes state for a `Start` before it commits it validates the owner first, so a divergent
+    /// `Start` leaves no state behind and every later read reports the same divergence. An oplog
+    /// read that fails while it decides whether a reference is pruned fails the read as any cursor
+    /// read does: a transient failure requires recovery, any other fails the oplog.
+    pub(super) async fn validate_start_owner(
+        &mut self,
+        read_idx: OplogIndex,
+        entry: &OplogEntry,
+    ) -> Result<Option<crate::durable_host::replay_state::owners::RecordOwner>, WorkerExecutorError>
+    {
+        if !matches!(entry, OplogEntry::Start { .. }) {
+            return Ok(None);
+        }
+        let pruned = match self.st.owners.unresolved_reference(read_idx, entry) {
+            Some(reference) => self.is_committed_start(reference).await?,
+            None => false,
+        };
+        self.st
+            .owners
+            .validate_start(read_idx, entry, pruned)
+            .map(Some)
+            .map_err(|divergence| {
+                WorkerExecutorError::replay_divergence(ReplayDivergence {
+                    oplog_index: read_idx,
+                    expected: crate::durable_host::replay_state::claims::recorded_step(entry),
+                    actual: ReplayStep::described(divergence),
+                    mismatched: Vec::new(),
+                    replay_start: None,
+                })
+            })
+    }
+
+    /// Whether the earlier entry at `index` is a `Start` the cursor committed: a visible entry
+    /// that the recorded prefix holds as a `Start`. The cursor commits every visible entry it
+    /// passes, so the owner map dropped the owner of such a `Start` when it does not hold it. The
+    /// last `Start` confirmed this way is cached (`CursorState::pruned_start`).
+    async fn is_committed_start(&mut self, index: OplogIndex) -> Result<bool, WorkerExecutorError> {
+        if self.st.pruned_start == Some(index) {
+            return Ok(true);
+        }
+        if index > self.cursor.last_replayed_index()
+            || index > self.cursor.replay_target()
+            || self.st.skipped_regions.is_in_deleted_region(index)
+        {
+            return Ok(false);
+        }
+        let entries = self.cursor.read_oplog(index, 1).await?;
+        let committed = matches!(
+            entries.first(),
+            Some((read, OplogEntry::Start { .. })) if *read == index
+        );
+        if committed {
+            self.st.pruned_start = Some(index);
+        }
+        Ok(committed)
+    }
+
     async fn commit_entry_inner(
         &mut self,
         read_idx: OplogIndex,
@@ -63,8 +126,15 @@ impl CursorTx<'_> {
         // Apply the fallible commit-only side effects *before* publishing the cursor advance, so a
         // failure (e.g. a corrupt `GolemApiFork` payload) cannot leave the cursor advanced while
         // resolver routing / progress signalling below never run — a partial-publish on the error
-        // path. None of these effects depend on the cursor position.
+        // path. None of these effects depend on the cursor position. The owner of a `Start` is
+        // validated first, so a divergent `Start` changes nothing.
+        let owner = self.validate_start_owner(read_idx, entry).await?;
         self.apply_commit_effects(read_idx, entry).await?;
+        if let Some(owner) = owner {
+            self.st.owners.record_start(read_idx, entry, owner);
+        } else if let Some(start) = terminal_start_index(entry) {
+            self.st.owners.commit_terminal(start, entry);
+        }
         if let OplogEntry::Start {
             parent_start_index,
             function_name,
@@ -111,8 +181,10 @@ impl CursorTx<'_> {
         // skipped-region jump for the next read via `get_out_of_skipped_region`, and must precede
         // `skip_forward` (which reads forward from the advanced cursor).
         self.move_replay_idx(read_idx).await?;
-        if matches!(entry, OplogEntry::CompletionDelivered { .. })
-            || self.is_stream_observation(read_idx)
+        if matches!(
+            entry,
+            OplogEntry::CompletionDelivered { .. } | OplogEntry::FilesystemOrderingPoint { .. }
+        ) || self.is_stream_observation(read_idx)
         {
             self.st.skip_hints_after_delivery = true;
         } else {
@@ -139,7 +211,7 @@ impl CursorTx<'_> {
     ) -> Result<(), WorkerExecutorError> {
         // Skipping hint entries and recording log entries
         let mut logs: HashMap<(u64, u64), usize> = HashMap::new();
-        while self.cursor.is_replay() {
+        while self.cursor.has_replay_remaining() {
             // Speculative peek: does not advance the published cursor. The cursor is advanced (via
             // `move_replay_idx`) only when a hint entry is actually skipped past below; the first
             // non-hint entry leaves the cursor untouched, so no speculative position is ever
@@ -221,17 +293,6 @@ impl CursorTx<'_> {
     ) -> Result<(), WorkerExecutorError> {
         if let Some(wallet) = &self.cursor.wallet {
             if let Some(parent) = oplog_entry.entity_parent_start_index() {
-                // Hints can precede even the claim of their future entity Start. Validate the
-                // exact reference before retaining its prefix; a released claim cannot recreate it.
-                if wallet.entity_replay_wallet(parent).is_err()
-                    && !self.st.starts.is_claimed_ahead(&parent)
-                    && self.custom_subtree_root(parent).is_none()
-                    && self
-                        .future_entity_start_can_be_claimed(read_idx, parent)
-                        .await?
-                {
-                    wallet.register_replayed_entity(parent);
-                }
                 wallet.capture_entity_prefix(parent);
             }
             if matches!(
@@ -258,6 +319,11 @@ impl CursorTx<'_> {
             target_revision, ..
         } = oplog_entry
         {
+            // The history after the update was recorded under the target revision's `serial` flag.
+            self.st.invocation_overlap = self
+                .cursor
+                .overlap
+                .after_update(read_idx, *target_revision)?;
             self.record_wallet_replay_event(
                 read_idx,
                 ReplayEvent::UpdateReplayed {
@@ -265,13 +331,15 @@ impl CursorTx<'_> {
                 },
             );
         }
-        // The sequential adapter persists GolemApiFork as a matched
-        // `Start { function_name: GolemApiFork, .. }` + `End { response: Some(..), .. }`
-        // pair. On Start we remember the `Start`'s `OplogIndex`, on the matching
-        // End (via `start_index`) we decode the response and emit `ForkReplayed`
-        // if necessary.
         match oplog_entry {
-            OplogEntry::AgentInvocationStarted { wallet_pin, .. } => {
+            OplogEntry::AgentInvocationStarted {
+                invocation_id,
+                wallet_pin,
+                ..
+            } => {
+                self.st
+                    .owners
+                    .commit_invocation_started(read_idx, *invocation_id);
                 self.record_wallet_replay_event(
                     read_idx,
                     ReplayEvent::InvocationWalletPinned {
@@ -307,11 +375,29 @@ impl CursorTx<'_> {
                     },
                 );
                 if let Some(wallet) = &self.cursor.wallet {
-                    wallet.record_derivation(*entity_parent_start_index, card.as_ref().clone())?;
+                    wallet.record_derivation(
+                        read_idx,
+                        *entity_parent_start_index,
+                        card.as_ref().clone(),
+                    )?;
                 }
             }
-            OplogEntry::AgentInvocationFinished { .. } => {
-                if let Some(wallet) = &self.cursor.wallet {
+            OplogEntry::AgentInvocationFinished { invocation_id, .. }
+            | OplogEntry::AgentInvocationFailed {
+                entity_parent_start_index: None,
+                invocation_id,
+                ..
+            } => {
+                // The background work of an open anchor still replays after its terminal;
+                // `ReplayState::close_invocation_anchor` finishes the invocation's wallet replay
+                // once that work settled.
+                if !self
+                    .st
+                    .owners
+                    .open_invocation(invocation_id)
+                    .is_some_and(|(_, open)| open.records_result_at_return())
+                    && let Some(wallet) = &self.cursor.wallet
+                {
                     wallet.finish_replayed_invocation();
                 }
             }
@@ -411,44 +497,6 @@ impl CursorTx<'_> {
                     },
                 );
             }
-            OplogEntry::Start { function_name, .. }
-                if function_name == &HostFunctionName::GolemApiFork =>
-            {
-                self.st.pending_fork_starts.insert(read_idx);
-            }
-            OplogEntry::End {
-                start_index,
-                response: Some(response_payload),
-                ..
-            } => {
-                let is_pending = self.st.pending_fork_starts.remove(start_index);
-                if is_pending {
-                    let response = self
-                        .cursor
-                        .oplog
-                        .download_payload(response_payload.clone())
-                        .await
-                        .map_err(|err| {
-                            WorkerExecutorError::runtime(format!(
-                                "failed to download GolemApiFork oplog payload at index {read_idx}: {err}"
-                            ))
-                        })?;
-                    let result: HostResponseGolemApiFork =
-                        if let HostResponse::GolemApiFork(result) = response {
-                            result
-                        } else {
-                            return Err(WorkerExecutorError::unexpected_oplog_entry(
-                                "HostResponse::GolemApiFork",
-                                format!("{response:?}"),
-                            ));
-                        };
-                    if result.result == Ok(ForkResult::Forked) {
-                        self.record_replay_event(ReplayEvent::ForkReplayed {
-                            new_phantom_id: result.forked_phantom_id,
-                        });
-                    }
-                }
-            }
             _ => {}
         }
 
@@ -465,27 +513,27 @@ impl CursorTx<'_> {
     /// `ReplayFinished` is queued whenever the cursor reaches the target, including when it gets
     /// there via a skip/jump that never consumes the target entry. Consumers withhold the event
     /// until the primary publishes live admission after reconstruction settlement. The forced
-    /// transition in [`Self::switch_to_live`] is the only other path to live and emits its own
-    /// `ReplayFinished`.
+    /// exhaustion in [`Self::exhaust_replay_prefix`] is the only other path to the replay tail
+    /// and emits its own `ReplayFinished`.
     ///
-    /// Exactly-once holds because the `was_replay && is_live` edge is true only on the single advance
-    /// that crosses into live: once live, the replay-driving loops stop and no further
-    /// `move_replay_idx` runs until the replay target is grown (`set_replay_target`) or a new cursor
-    /// is built (`new`), each of which starts a fresh replay epoch that emits its own
-    /// `ReplayFinished` on completion.
+    /// Exactly-once holds because the `was_replay && at_replay_tail` edge is true only on the
+    /// advance that exhausts replay. At the tail, the replay-driving loops stop and no further
+    /// `move_replay_idx` runs until the replay target grows (`set_replay_target`) or a new cursor
+    /// is built (`new`). Each starts a fresh replay epoch that emits its own `ReplayFinished`
+    /// on completion.
     pub(in crate::durable_host::replay_state) async fn move_replay_idx(
         &mut self,
         new_idx: OplogIndex,
     ) -> Result<(), UnreadableOplog> {
-        let was_replay = self.cursor.is_replay();
+        let was_replay = self.cursor.has_replay_remaining();
         self.cursor.position.last_replayed_index.set(new_idx);
         self.get_out_of_skipped_region().await?;
-        if self.cursor.is_live()
+        if self.cursor.at_replay_tail()
             && let Some(wallet) = &self.cursor.wallet
         {
             wallet.finish_replay_prefix();
         }
-        if was_replay && self.cursor.is_live() {
+        if was_replay && self.cursor.at_replay_tail() {
             self.record_replay_event(ReplayEvent::ReplayFinished);
         }
         Ok(())
@@ -497,7 +545,7 @@ impl CursorTx<'_> {
         let initial_snapshot_skip_end = self.st.initial_snapshot_skip_end.take();
         // Loop: after jumping a region, the freshly looked-up next region may start immediately
         // after the jump target (adjacent regions recorded separately), requiring another jump.
-        while self.cursor.is_replay() {
+        while self.cursor.has_replay_remaining() {
             match self.st.next_skipped_region.clone() {
                 Some(region) if region.start == (self.cursor.last_replayed_index().next()) => {
                     let target = region.end.next(); // we want to continue reading _after_ the region
@@ -705,6 +753,11 @@ impl CursorTx<'_> {
         &mut self,
         event: ReplayEvent,
     ) {
+        // A bootstrap cursor replays only the durable calls of a core initializer; the replay
+        // events of the history belong to the main cursor.
+        if self.cursor.bootstrap.is_some() {
+            return;
+        }
         if let Some((start_idx, entry_idx)) = self.retaining_for
             && !matches!(event, ReplayEvent::ReplayFinished)
         {

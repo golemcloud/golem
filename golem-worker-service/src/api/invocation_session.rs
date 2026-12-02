@@ -29,23 +29,26 @@ use crate::service::worker::{
 };
 use futures::{SinkExt, StreamExt};
 use golem_api_grpc::invocation_session_protocol::InvocationSessionState;
+use golem_api_grpc::proto::golem::worker::v1::WorkerExecutionError;
 use golem_api_grpc::proto::golem::worker::{
-    DurableStreamMapping, InputStreamEnd, InputStreamItem, InvocationAccepted, InvocationRejected,
+    DurableStreamMapping, InputStreamItem, InvocationAccepted, InvocationRejected,
     InvocationRejectionReason, InvocationRequest, InvocationResponse, InvocationSessionResult,
-    OutputStreamEnd, OutputStreamError, OutputStreamItem, ResumeOperation, StreamCancel,
-    StreamCancelReason, StreamCancelRole, StreamCursor, StreamMappingRole, ToolByteStreamRole,
-    input_stream_item, invocation_request, invocation_response, invocation_session_completion,
-    invocation_session_result,
+    OutputStreamItem, ResumeOperation, StreamCursor, StreamDirection, StreamEnd, StreamMappingRole,
+    StreamTerminalAuthor, ToolByteStreamRole, input_stream_item, invocation_request,
+    invocation_response, invocation_session_completion, invocation_session_result,
 };
 use golem_common::SafeDisplay;
+use golem_common::model::InvocationId;
+#[cfg(test)]
+use golem_common::model::invocation_session_public::encode_client_text;
 use golem_common::model::invocation_session_public::{
     BinaryMessage, BinaryMessageKind, BinaryMessageMetadata, DecimalU64, MAX_LOGICAL_VALUE_SIZE,
     MAX_STREAM_MAPPINGS, MAX_WEBSOCKET_MESSAGE_SIZE, PublicAttachmentRevokedReason,
-    PublicByteStreamRole, PublicClientCancelReason, PublicClientMessage, PublicErrorCode,
-    PublicInputHighWater, PublicInvocationOutcome, PublicInvocationResult,
-    PublicOutputStreamOutcome, PublicResumeOperation, PublicServerCancelReason,
-    PublicServerMessage, PublicStreamDirection, PublicStreamMapping, PublicTypedValue,
-    decode_binary_message, decode_client_text, encode_binary_message, encode_text,
+    PublicByteStreamRole, PublicClientMessage, PublicErrorCode, PublicInputHighWater,
+    PublicInvocationOutcome, PublicInvocationResult, PublicResumeOperation, PublicServerMessage,
+    PublicStreamDirection, PublicStreamError, PublicStreamMapping, PublicStreamOutcome,
+    PublicTypedValue, decode_binary_message, decode_client_text, encode_binary_message,
+    encode_text,
 };
 use golem_common::schema::agent::reachable_defs;
 use golem_common::schema::fingerprint::{
@@ -56,7 +59,7 @@ use golem_common::schema::public_json::{
     decode_public_schema_value_with_charge, encode_public_schema_value_with_charge,
 };
 use golem_common::schema::stream::SchemaValueStream;
-use golem_common::schema::validation::validate_value;
+use golem_common::schema::validation::{ValueError, validate_value};
 use golem_common::schema::{
     BinaryValuePayload, SchemaGraph, SchemaType, SchemaValue, schema_value_to_proto_with_streams,
 };
@@ -64,7 +67,9 @@ use golem_schema::proto::golem::schema::SchemaValue as ProtoSchemaValue;
 use golem_service_base::clients::registry::RegistryServiceError;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::auth::AuthCtx;
+use golem_service_base::model::auth::surface::Surface;
 use poem::web::websocket::{CloseCode, Message, WebSocketStream};
+use prost::Message as _;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -82,6 +87,7 @@ const SESSION_BYTE_BUDGET: usize = 64 * 1024 * 1024;
 const OUTPUT_BYTE_BUDGET: usize = 32 * 1024 * 1024;
 const INPUT_BYTE_BUDGET: usize = SESSION_BYTE_BUDGET - OUTPUT_BYTE_BUDGET;
 const CONTROL_BYTE_BUDGET: usize = 64 * 1024;
+const MAX_FAILURE_STDERR_BYTES: usize = 1024 * 1024;
 const INPUT_UNACKNOWLEDGED_BYTE_BUDGET: usize = 16 * 1024 * 1024;
 const STREAM_BYTE_BUDGET: usize = 16 * 1024 * 1024;
 const STREAM_ITEM_BUDGET: usize = 256;
@@ -97,7 +103,7 @@ mod oversize_tests;
 
 struct AdmittedRequest {
     request: InvocationRequest,
-    _admission: InboundAdmission,
+    _admission: Option<InboundAdmission>,
 }
 
 struct AdmittedMessage {
@@ -354,6 +360,9 @@ struct PendingInput {
 struct AdapterError {
     code: PublicErrorCode,
     message: String,
+    /// The error comes only from the private response and the pinned schemas, so a resume
+    /// receives the same response and fails the same way.
+    repeats_on_resume: bool,
 }
 
 impl AdapterError {
@@ -361,11 +370,19 @@ impl AdapterError {
         Self {
             code,
             message: message.into(),
+            repeats_on_resume: false,
         }
     }
 
     fn protocol(message: impl Into<String>) -> Self {
         Self::new(PublicErrorCode::ProtocolError, message)
+    }
+
+    fn unresolvable_stream_schema(message: impl Into<String>) -> Self {
+        Self {
+            repeats_on_resume: true,
+            ..Self::protocol(message)
+        }
     }
 }
 
@@ -435,6 +452,17 @@ struct ChannelState {
     pending_input: VecDeque<PendingInputAdmission>,
     exposed: bool,
     terminal: bool,
+    invalid_input: Option<InvalidInput>,
+}
+
+/// An input item of the channel failed validation. The client frames that follow on the
+/// channel are dropped, because the client sent them before it saw the end of the input.
+enum InvalidInput {
+    /// This service ended the input at the invalid item. The public `stream-end` replaces the
+    /// acknowledgement of that terminal.
+    Ended { message: String },
+    /// The input has a terminal already, or the client saw its `stream-end`.
+    Dropped,
 }
 
 struct TokenContext {
@@ -457,6 +485,8 @@ struct ProvisionalBinding {
 
 struct AdapterState {
     protocol_state: InvocationSessionState,
+    standalone_tool: bool,
+    raw_input: Option<golem_common::model::agent::JsonMethodInput>,
     graph: Option<SchemaGraph>,
     output_schema: Option<SchemaType>,
     identity: Option<SessionAgentIdentity>,
@@ -489,6 +519,8 @@ impl AdapterState {
     fn with_first_channel(first_channel: u32) -> Self {
         Self {
             protocol_state: InvocationSessionState::default(),
+            standalone_tool: false,
+            raw_input: None,
             graph: None,
             output_schema: None,
             identity: None,
@@ -507,17 +539,32 @@ impl AdapterState {
     }
 
     fn initialize(&mut self, started: &StartedPublicAgentSession) -> Result<(), AdapterError> {
+        self.standalone_tool = started.standalone_tool;
         self.protocol_state
             .validate_trusted_request(&started.initial_request)
             .map_err(AdapterError::protocol)?;
+        if let Some(invocation_request::Request::Start(start)) = &started.initial_request.request
+            && let Some(input) = &start.captured_method_input
+        {
+            let input = golem_common::serialization::deserialize(input)
+                .map_err(|error| AdapterError::protocol(error.to_string()))?;
+            if let golem_common::model::agent::AgentMethodInput::PublicJson(input) = input {
+                self.raw_input = Some(input);
+                self.next_transport_id = 0;
+            }
+        }
         self.graph = Some(started.schema.clone());
         self.output_schema = started.output_schema.clone();
         self.application = Some(started.application.0.clone());
         self.environment = Some(started.environment.0.clone());
         self.identity = Some(SessionAgentIdentity {
-            component_id: started.agent_id.component_id.0,
-            component_revision: started.component_revision.get(),
-            agent_id: started.agent_id.agent_id.clone(),
+            component_id: started.component_id.0,
+            component_revision: matches!(
+                started.target,
+                SessionInvocationTarget::ExternalTool { .. }
+            )
+            .then_some(started.component_revision.get()),
+            agent_id: started.agent_id,
             target: started.target.clone(),
         });
         Ok(())
@@ -616,6 +663,7 @@ impl AdapterState {
                 pending_input: VecDeque::new(),
                 exposed: false,
                 terminal: false,
+                invalid_input: None,
             },
         );
         Ok(SchemaValueStream::from_host_endpoint(transport_id))
@@ -680,6 +728,7 @@ impl AdapterState {
                 PublicInputHighWater {
                     sequence: DecimalU64(state.next_input_sequence),
                     terminal: state.terminal,
+                    outcome: public_server_outcome(mapping)?,
                 },
             ),
             provisional_ref: state.provisional_ref,
@@ -759,13 +808,36 @@ impl AdapterState {
                 .map(|state| state.schema.clone())
                 .ok_or_else(|| AdapterError::protocol("stream channel is unavailable"))?
         } else {
-            resolve_stream_element_schema_v1(graph, SchemaFingerprintV1(private.schema_fingerprint))
-                .map_err(|_| AdapterError::protocol("stream schema fingerprint is invalid"))?
-                .map(|graph| graph.root)
-                .ok_or_else(|| AdapterError::protocol("stream schema is not in the pinned graph"))?
+            // The root of the pinned graph is the method's input. An output stream that the
+            // acceptance or an acknowledgement announces is part of the method's output schema,
+            // which shares the pinned definitions.
+            let output_graph;
+            let search = match (private.direction, &self.output_schema) {
+                (PublicStreamDirection::Output, Some(output)) => {
+                    output_graph = SchemaGraph {
+                        defs: graph.defs.clone(),
+                        root: output.clone(),
+                    };
+                    &output_graph
+                }
+                _ => graph,
+            };
+            resolve_stream_element_schema_v1(
+                search,
+                SchemaFingerprintV1(private.schema_fingerprint),
+            )
+            .map_err(|_| {
+                AdapterError::unresolvable_stream_schema("stream schema fingerprint is invalid")
+            })?
+            .map(|graph| graph.root)
+            .ok_or_else(|| {
+                AdapterError::unresolvable_stream_schema("stream schema is not in the pinned graph")
+            })?
         };
         let expected_fingerprint = schema_fingerprint_v1(graph, Some(&schema))
-            .map_err(|_| AdapterError::protocol("stream schema cannot be fingerprinted"))?
+            .map_err(|_| {
+                AdapterError::unresolvable_stream_schema("stream schema cannot be fingerprinted")
+            })?
             .0;
         if expected_fingerprint != private.schema_fingerprint {
             return Err(AdapterError::new(
@@ -792,6 +864,7 @@ impl AdapterState {
                     pending_input: VecDeque::new(),
                     exposed: false,
                     terminal: false,
+                    invalid_input: None,
                 },
             );
             channel
@@ -840,6 +913,7 @@ impl AdapterState {
             Some(PublicInputHighWater {
                 sequence: DecimalU64(sequence),
                 terminal,
+                outcome: public_server_outcome(&private.mapping)?,
             })
         } else {
             None
@@ -915,6 +989,7 @@ pub async fn serve_public_invocation_session(
     keyring: Arc<InvocationSessionTokenKeyring>,
     auth: AuthCtx,
     config: InvocationSessionConfig,
+    environment_id: golem_common::model::environment::EnvironmentId,
 ) {
     serve_invocation_session_connection(
         invocation_session_websocket(socket, config),
@@ -924,6 +999,7 @@ pub async fn serve_public_invocation_session(
                 worker_service,
                 keyring,
                 auth,
+                environment_id,
                 outbound,
                 budgets,
                 setup_complete,
@@ -1057,12 +1133,20 @@ async fn serve_session_messages(
     worker_service: Arc<WorkerService>,
     keyring: Arc<InvocationSessionTokenKeyring>,
     auth: AuthCtx,
+    environment_id: golem_common::model::environment::EnvironmentId,
     outbound: Outbound,
     budgets: SessionBudgets,
     setup_complete: tokio::sync::oneshot::Sender<()>,
 ) {
     let bindings = token_bindings(&auth);
-    let initial = match receive_initial(&mut websocket_stream, &outbound, &keyring, &bindings).await
+    let initial = match receive_initial(
+        &mut websocket_stream,
+        &outbound,
+        &keyring,
+        &bindings,
+        environment_id,
+    )
+    .await
     {
         Ok(Some(initial)) => initial,
         Ok(None) | Err(()) => {
@@ -1105,6 +1189,7 @@ async fn serve_session_messages(
                             ProvisionalOwner::Initial,
                         )
                     },
+                    Surface::Attach,
                 )
                 .await;
             drop(_admission);
@@ -1117,28 +1202,36 @@ async fn serve_session_messages(
             let token_environment = start.environment.clone();
             let token_idempotency_key = start.idempotency_key.clone();
             let result = worker_service
-                .invoke_public_tool_session_v1(start, Box::pin(tail), auth.clone(), |identity| {
-                    let encoded = encode_session_agent_identity(identity).map_err(|error| {
-                        PublicSchemaValueError::new(error.code, error.to_string())
-                    })?;
-                    keyring
-                        .sign(
-                            &bindings,
-                            &InvocationSessionTokenPayload::Session(SessionTokenPayload {
-                                application: token_application,
-                                environment: token_environment,
-                                agent: encoded,
-                                idempotency_key: token_idempotency_key,
-                                logical_invocation_id: Uuid::nil(),
-                                attachment_id: Uuid::nil(),
-                                expected_attachment_generation: 0,
-                                callee_incarnation: Uuid::nil(),
-                                stream_key_id: keyring.active_key_id().to_string(),
-                            }),
-                        )
-                        .map(|_| ())
-                        .map_err(|error| PublicSchemaValueError::new(error.code, error.to_string()))
-                })
+                .invoke_public_tool_session_v1(
+                    start,
+                    Box::pin(tail),
+                    auth.clone(),
+                    |identity| {
+                        let encoded = encode_session_agent_identity(identity).map_err(|error| {
+                            PublicSchemaValueError::new(error.code, error.to_string())
+                        })?;
+                        keyring
+                            .sign(
+                                &bindings,
+                                &InvocationSessionTokenPayload::Session(SessionTokenPayload {
+                                    application: token_application,
+                                    environment: token_environment,
+                                    agent: encoded,
+                                    idempotency_key: token_idempotency_key,
+                                    logical_invocation_id: Uuid::nil(),
+                                    attachment_id: Uuid::nil(),
+                                    expected_attachment_generation: 0,
+                                    callee_incarnation: Uuid::nil(),
+                                    stream_key_id: keyring.active_key_id().to_string(),
+                                }),
+                            )
+                            .map(|_| ())
+                            .map_err(|error| {
+                                PublicSchemaValueError::new(error.code, error.to_string())
+                            })
+                    },
+                    Surface::Attach,
+                )
                 .await;
             drop(_admission);
             result
@@ -1147,7 +1240,12 @@ async fn serve_session_messages(
             resume, _admission, ..
         } => {
             let result = worker_service
-                .resume_public_agent_session_v1(resume, Box::pin(tail), auth.clone())
+                .resume_public_agent_session_v1(
+                    resume,
+                    Box::pin(tail),
+                    auth.clone(),
+                    Surface::Attach,
+                )
                 .await;
             drop(_admission);
             result
@@ -1164,6 +1262,7 @@ async fn serve_session_messages(
                     code,
                     message,
                     retryable: false,
+                    stderr: None,
                     version: 1,
                 },
             )
@@ -1210,6 +1309,7 @@ async fn serve_session_messages(
         );
         let server = handle_private_responses(
             responses,
+            Some(worker_service.clone()),
             outbound.clone(),
             state,
             keyring,
@@ -1305,6 +1405,7 @@ async fn receive_initial<S>(
     outbound: &Outbound,
     keyring: &InvocationSessionTokenKeyring,
     bindings: &InvocationSessionTokenBindings,
+    environment_id: golem_common::model::environment::EnvironmentId,
 ) -> Result<Option<InitialMessage>, ()>
 where
     S: futures::Stream<Item = std::io::Result<AdmittedMessage>> + Unpin,
@@ -1358,6 +1459,7 @@ where
                         ..
                     } => Ok(Some(InitialMessage::Start {
                         start: PublicAgentSessionStart {
+                            environment_id,
                             selector: *selector,
                             config,
                             idempotency_key,
@@ -1382,6 +1484,7 @@ where
                         ..
                     } => Ok(Some(InitialMessage::ToolStart {
                         start: PublicToolSessionStart {
+                            environment_id,
                             application,
                             environment,
                             target,
@@ -1495,6 +1598,7 @@ where
                             .collect();
                         Ok(Some(InitialMessage::Resume {
                             resume: PublicAgentSessionResume {
+                                environment_id,
                                 identity,
                                 session,
                                 attempt_id,
@@ -1560,7 +1664,7 @@ async fn handle_client_messages<S>(
                     Ok(message) => translate_client_text(message, &state).await,
                     Err(error) => Err(AdapterError::from(error)),
                 }
-                .map(|request| (request, admission, text.len().max(1)))
+                .map(|request| (request.into_iter().collect(), admission, text.len().max(1)))
             }
             message @ Message::Binary(_) => {
                 if message_size(&message) > MAX_WEBSOCKET_MESSAGE_SIZE {
@@ -1578,10 +1682,16 @@ async fn handle_client_messages<S>(
                 .map(|request| (request, admission, size))
             }
         };
-        let (request, admission, _frame_size) = match request {
+        let (translated, admission, _frame_size): (Vec<TranslatedRequest>, _, _) = match request {
             Ok(request) => request,
             Err(error) => {
-                let safe_message = safe_rejection_message(error.code);
+                let safe_message = match error.code {
+                    // Value diagnostics carry the path and the restriction, not the value.
+                    PublicErrorCode::ValidationError | PublicErrorCode::UnsupportedValue => {
+                        error.message.clone()
+                    }
+                    code => safe_rejection_message(code),
+                };
                 send_rejection(
                     &outbound,
                     Some(attempt_id),
@@ -1593,66 +1703,77 @@ async fn handle_client_messages<S>(
                 return;
             }
         };
-        let TranslatedRequest {
-            request,
-            input,
-            cancelled_output,
-        } = request;
-        if let Some(channel) = cancelled_output {
-            outbound.cancel_output(channel).await;
-        }
-        if let Some(input) = input {
-            let admission = match acquire_input_admission(
-                &budgets,
-                input.terminal,
-                input.channel,
-                input.byte_charge,
-            )
-            .await
-            {
-                Ok(admission) => admission,
-                Err(error) => {
-                    let safe_message = safe_rejection_message(error.code);
-                    send_rejection(
+        // The frame admission is released with the last request that the frame produced.
+        let mut admission = Some(admission);
+        let count = translated.len();
+        for (index, translated) in translated.into_iter().enumerate() {
+            let TranslatedRequest {
+                request,
+                input,
+                cancelled_output,
+            } = translated;
+            if let Some(channel) = cancelled_output {
+                outbound.cancel_output(channel).await;
+            }
+            if let Some(input) = input {
+                let admission = match acquire_input_admission(
+                    &budgets,
+                    input.terminal,
+                    input.channel,
+                    input.byte_charge,
+                )
+                .await
+                {
+                    Ok(admission) => admission,
+                    Err(error) => {
+                        let safe_message = safe_rejection_message(error.code);
+                        send_rejection(
+                            &outbound,
+                            Some(attempt_id),
+                            error.code,
+                            safe_message.clone(),
+                        )
+                        .await;
+                        close_protocol(&outbound, &safe_message).await;
+                        return;
+                    }
+                };
+                let mut state = state.lock().await;
+                let Some(channel) = state.channels.get_mut(&input.channel) else {
+                    drop(state);
+                    close_protocol(
                         &outbound,
-                        Some(attempt_id),
-                        error.code,
-                        safe_message.clone(),
+                        "input channel disappeared while admitting a frame",
                     )
                     .await;
-                    close_protocol(&outbound, &safe_message).await;
                     return;
-                }
-            };
-            let mut state = state.lock().await;
-            let Some(channel) = state.channels.get_mut(&input.channel) else {
-                drop(state);
-                close_protocol(
-                    &outbound,
-                    "input channel disappeared while admitting a frame",
-                )
-                .await;
+                };
+                channel.pending_input.push_back(admission);
+            }
+            if requests
+                .send(AdmittedRequest {
+                    request,
+                    _admission: if index + 1 == count {
+                        admission.take()
+                    } else {
+                        None
+                    },
+                })
+                .await
+                .is_err()
+            {
                 return;
-            };
-            channel.pending_input.push_back(admission);
-        }
-        if requests
-            .send(AdmittedRequest {
-                request,
-                _admission: admission,
-            })
-            .await
-            .is_err()
-        {
-            return;
+            }
         }
     }
 }
 
+/// Translates a client text message into a private request. `None` means that the message is
+/// dropped: it is a frame of an input that ended at an invalid item.
 async fn translate_client_text(
     message: PublicClientMessage,
     state: &Arc<Mutex<AdapterState>>,
-) -> Result<TranslatedRequest, AdapterError> {
+) -> Result<Option<TranslatedRequest>, AdapterError> {
     let mut state = state.lock().await;
     match message {
         PublicClientMessage::InputStreamItem {
@@ -1662,6 +1783,9 @@ async fn translate_client_text(
             ..
         } => {
             let (transport_id, durable_stream_id, epoch, schema) = input_channel(&state, channel)?;
+            if state.channels[&channel].invalid_input.is_some() {
+                return Ok(None);
+            }
             let graph = state.graph.clone().unwrap();
             let provisional_refs = state
                 .provisional_refs
@@ -1694,7 +1818,12 @@ async fn translate_client_text(
                         next_channel,
                         next_transport_id,
                     );
-                    return Err(error.into());
+                    return end_input_at_invalid_item(
+                        &mut state,
+                        channel,
+                        sequence.0,
+                        error.into(),
+                    );
                 }
             };
             let value = match schema_value_to_proto_with_streams(decoded, |stream| {
@@ -1737,7 +1866,7 @@ async fn translate_client_text(
                     AdapterError::new(PublicErrorCode::InvalidSequence, "sequence overflow")
                 })?;
             }
-            Ok(TranslatedRequest {
+            Ok(Some(TranslatedRequest {
                 request,
                 input: Some(PendingInput {
                     channel,
@@ -1745,53 +1874,50 @@ async fn translate_client_text(
                     byte_charge,
                 }),
                 cancelled_output: None,
-            })
+            }))
         }
-        PublicClientMessage::InputStreamEnd {
-            channel, sequence, ..
+        PublicClientMessage::StreamEnd {
+            channel,
+            direction,
+            sequence,
+            outcome,
+            ..
         } => {
-            let (transport_id, durable_stream_id, epoch, _) = input_channel(&state, channel)?;
-            let request = request(invocation_request::Request::InputEnd(InputStreamEnd {
-                transport_stream_id: transport_id,
-                sequence: sequence.0,
-                durable_stream_id: Some(durable_stream_id.into()),
-                epoch,
-            }));
-            state
-                .protocol_state
-                .validate_trusted_request(&request)
-                .map_err(request_protocol_error)?;
-            Ok(TranslatedRequest {
-                request,
-                input: Some(PendingInput {
-                    channel,
-                    terminal: true,
-                    byte_charge: 1,
-                }),
-                cancelled_output: None,
-            })
-        }
-        PublicClientMessage::StreamCancel {
-            channel, reason, ..
-        } => {
-            let cancelled_output = state
-                .channels
-                .get(&channel)
-                .filter(|channel| channel.direction == PublicStreamDirection::Output)
-                .map(|_| channel);
-            let request = translate_cancel(&state, channel, reason)?;
+            if direction == PublicStreamDirection::Input
+                && state
+                    .channels
+                    .get(&channel)
+                    .is_some_and(|channel| channel.invalid_input.is_some())
+            {
+                return Ok(None);
+            }
+            let request = translate_stream_end(&state, channel, direction, sequence, outcome)?;
+            let byte_charge = request.encoded_len().max(1);
+            if byte_charge > MAX_LOGICAL_VALUE_SIZE {
+                return Err(AdapterError::new(
+                    PublicErrorCode::ResourceExhausted,
+                    "stream terminal exceeds the logical value limit",
+                ));
+            }
             state
                 .protocol_state
                 .validate_received_trusted_request(&request)
                 .map_err(request_protocol_error)?;
-            let channel_state = state.channels.get_mut(&channel).unwrap();
-            channel_state.terminal = true;
-            channel_state.pending_input.clear();
-            Ok(TranslatedRequest {
+            let is_input = direction == PublicStreamDirection::Input;
+            if !is_input {
+                let channel_state = state.channels.get_mut(&channel).unwrap();
+                channel_state.terminal = true;
+                channel_state.pending_input.clear();
+            }
+            Ok(Some(TranslatedRequest {
                 request,
-                input: None,
-                cancelled_output,
-            })
+                input: is_input.then_some(PendingInput {
+                    channel,
+                    terminal: true,
+                    byte_charge,
+                }),
+                cancelled_output: (!is_input).then_some(channel),
+            }))
         }
         PublicClientMessage::InvocationStart { .. }
         | PublicClientMessage::ToolStart { .. }
@@ -1801,70 +1927,94 @@ async fn translate_client_text(
     }
 }
 
+/// Translates a client binary message into private requests. A packed `u8` frame with an invalid
+/// byte forwards the bytes before it and then ends the input at the invalid byte. No request means
+/// that the frame is dropped: it is a frame of an input that ended at an invalid item.
 async fn translate_client_binary(
     message: BinaryMessage,
     state: &Arc<Mutex<AdapterState>>,
-) -> Result<TranslatedRequest, AdapterError> {
+) -> Result<Vec<TranslatedRequest>, AdapterError> {
     let mut state = state.lock().await;
     let channel = message.metadata.channel;
+    let sequence = message.metadata.sequence.0;
+    let mut item_count = message.metadata.item_count.0;
+    let mut invalid_byte = None;
     let (transport_id, durable_stream_id, epoch, schema) = input_channel(&state, channel)?;
+    if state.channels[&channel].invalid_input.is_some() {
+        return Ok(Vec::new());
+    }
     let graph = state.graph.as_ref().unwrap();
     let lane = binary_lane(graph, &schema);
-    let (payload, byte_charge) = match (lane, message.metadata.kind) {
-        (Some(BinaryMessageKind::InputU8), BinaryMessageKind::InputU8) => {
-            if message.metadata.item_count.0 != message.payload.len() as u64 {
+    let translated = 'validated: {
+        Ok(match (lane, message.metadata.kind) {
+            (Some(BinaryMessageKind::InputU8), BinaryMessageKind::InputU8) => {
+                if message.metadata.item_count.0 != message.payload.len() as u64 {
+                    return Err(AdapterError::new(
+                        PublicErrorCode::InvalidSequence,
+                        "u8 binary item count does not match payload size",
+                    ));
+                }
+                let mut payload = message.payload;
+                match validate_packed_u8(graph, &schema, &payload, PublicErrorCode::ValidationError)
+                {
+                    Ok(()) => {}
+                    Err((0, error)) => break 'validated Err(error),
+                    Err((index, error)) => {
+                        payload.truncate(index);
+                        item_count = index as u64;
+                        invalid_byte = Some(error);
+                    }
+                }
+                let byte_charge = payload.len().checked_mul(2).ok_or_else(|| {
+                    AdapterError::new(
+                        PublicErrorCode::ResourceExhausted,
+                        "u8 byte charge overflow",
+                    )
+                })?;
+                (input_stream_item::Payload::PackedU8(payload), byte_charge)
+            }
+            (Some(BinaryMessageKind::InputBinary), BinaryMessageKind::InputBinary) => {
+                if message.metadata.item_count.0 != 1 {
+                    return Err(AdapterError::new(
+                        PublicErrorCode::InvalidSequence,
+                        "binary stream frames contain exactly one logical item",
+                    ));
+                }
+                let value = SchemaValue::Binary(BinaryValuePayload {
+                    bytes: message.payload,
+                    mime_type: message.metadata.mime_type,
+                });
+                if let Err(error) =
+                    validate_direct_value(graph, &schema, &value, PublicErrorCode::ValidationError)
+                {
+                    break 'validated Err(error);
+                }
+                let byte_charge = direct_binary_charge(&value)?;
+                let value: ProtoSchemaValue = value
+                    .try_into()
+                    .map_err(|_| AdapterError::protocol("failed to encode binary input item"))?;
+                (input_stream_item::Payload::Value(value), byte_charge)
+            }
+            _ => {
                 return Err(AdapterError::new(
-                    PublicErrorCode::InvalidSequence,
-                    "u8 binary item count does not match payload size",
+                    PublicErrorCode::InvalidChannel,
+                    "binary frame kind does not match the channel element schema",
                 ));
             }
-            validate_packed_u8(
-                graph,
-                &schema,
-                &message.payload,
-                PublicErrorCode::ValidationError,
-            )?;
-            let byte_charge = message.payload.len().checked_mul(2).ok_or_else(|| {
-                AdapterError::new(
-                    PublicErrorCode::ResourceExhausted,
-                    "u8 byte charge overflow",
-                )
-            })?;
-            (
-                input_stream_item::Payload::PackedU8(message.payload),
-                byte_charge,
-            )
-        }
-        (Some(BinaryMessageKind::InputBinary), BinaryMessageKind::InputBinary) => {
-            if message.metadata.item_count.0 != 1 {
-                return Err(AdapterError::new(
-                    PublicErrorCode::InvalidSequence,
-                    "binary stream frames contain exactly one logical item",
-                ));
-            }
-            let value = SchemaValue::Binary(BinaryValuePayload {
-                bytes: message.payload,
-                mime_type: message.metadata.mime_type,
-            });
-            validate_direct_value(graph, &schema, &value, PublicErrorCode::ValidationError)?;
-            let byte_charge = direct_binary_charge(&value)?;
-            let value: ProtoSchemaValue = value
-                .try_into()
-                .map_err(|_| AdapterError::protocol("failed to encode binary input item"))?;
-            (input_stream_item::Payload::Value(value), byte_charge)
-        }
-        _ => {
-            return Err(AdapterError::new(
-                PublicErrorCode::InvalidChannel,
-                "binary frame kind does not match the channel element schema",
-            ));
+        })
+    };
+    let (payload, byte_charge) = match translated {
+        Ok(translated) => translated,
+        Err(error) => {
+            return Ok(
+                end_input_at_invalid_item(&mut state, channel, sequence, error)?
+                    .into_iter()
+                    .collect(),
+            );
         }
     };
-    let next_input_sequence = message
-        .metadata
-        .sequence
-        .0
-        .checked_add(message.metadata.item_count.0)
+    let next_input_sequence = sequence
+        .checked_add(item_count)
         .ok_or_else(|| AdapterError::new(PublicErrorCode::InvalidSequence, "sequence overflow"))?;
     let request = request(invocation_request::Request::InputItem(InputStreamItem {
         transport_stream_id: transport_id,
@@ -1878,10 +2028,10 @@ async fn translate_client_binary(
         .validate_trusted_request(&request)
         .map_err(request_protocol_error)?;
     let channel_state = state.channels.get_mut(&channel).unwrap();
-    if message.metadata.sequence.0 == channel_state.next_input_sequence {
+    if sequence == channel_state.next_input_sequence {
         channel_state.next_input_sequence = next_input_sequence;
     }
-    Ok(TranslatedRequest {
+    let mut translated = vec![TranslatedRequest {
         request,
         input: Some(PendingInput {
             channel,
@@ -1889,11 +2039,21 @@ async fn translate_client_binary(
             byte_charge,
         }),
         cancelled_output: None,
-    })
+    }];
+    if let Some(error) = invalid_byte {
+        translated.extend(end_input_at_invalid_item(
+            &mut state,
+            channel,
+            next_input_sequence,
+            error,
+        )?);
+    }
+    Ok(translated)
 }
 
 async fn handle_private_responses<S>(
     mut responses: S,
+    worker_service: Option<Arc<WorkerService>>,
     outbound: Outbound,
     state: Arc<Mutex<AdapterState>>,
     keyring: Arc<InvocationSessionTokenKeyring>,
@@ -1922,6 +2082,74 @@ async fn handle_private_responses<S>(
                 return;
             }
         };
+        let (selected, original) = match response.response.as_ref() {
+            Some(invocation_response::Response::Ready(ready))
+            | Some(invocation_response::Response::Accepted(ready)) => (
+                ready.component_revision,
+                ready.captured_method_input.as_deref(),
+            ),
+            _ => (None, None),
+        };
+        if let (Some(service), Some(revision)) = (&worker_service, selected) {
+            let identity = state.lock().await.identity.clone();
+            if let Some(identity) = identity
+                && matches!(identity.target, SessionInvocationTarget::Method { .. })
+            {
+                let selected = async {
+                    let revision = golem_common::model::component::ComponentRevision::new(revision)
+                        .map_err(|error| AdapterError::protocol(error.to_string()))?;
+                    let (graph, output) = service
+                        .selected_public_method_schema(&identity, revision)
+                        .await
+                        .map_err(|error| AdapterError::protocol(error.to_string()))?;
+                    let mut state = state.lock().await;
+                    if state.raw_input.is_none()
+                        && state.provisional_refs.is_empty()
+                        && let Some(original) = original
+                    {
+                        let original = golem_common::serialization::deserialize(original)
+                            .map_err(|error| AdapterError::protocol(error.to_string()))?;
+                        if let golem_common::model::agent::AgentMethodInput::PublicJson(input) =
+                            original
+                        {
+                            state.raw_input = Some(input);
+                            state.next_transport_id = 0;
+                        }
+                    }
+                    if let Some(input) = state.raw_input.take() {
+                        let json = serde_json::from_str(input.as_str())
+                            .map_err(|error| AdapterError::protocol(error.to_string()))?;
+                        decode_public_schema_value_with_charge(
+                            &graph,
+                            &graph.root,
+                            &json,
+                            PublicStreamReferencePolicy::Provisional,
+                            |reference, schema| {
+                                state.register_provisional(
+                                    reference,
+                                    schema,
+                                    ProvisionalOwner::Initial,
+                                )
+                            },
+                        )?;
+                    }
+                    state.graph = Some(graph);
+                    state.output_schema = output;
+                    Ok::<_, AdapterError>(())
+                }
+                .await;
+                if selected.is_err() {
+                    fail_session(
+                        &outbound,
+                        &state,
+                        attempt_id,
+                        PublicErrorCode::InternalError,
+                    )
+                    .await;
+                    return;
+                }
+            }
+        }
         let translated = translate_private_response(
             response,
             &state,
@@ -1939,13 +2167,34 @@ async fn handle_private_responses<S>(
                     error = ?error,
                     "Invocation session response translation failed"
                 );
-                fail_session(
+                if !error.repeats_on_resume {
+                    fail_session(
+                        &outbound,
+                        &state,
+                        attempt_id,
+                        PublicErrorCode::InternalError,
+                    )
+                    .await;
+                    return;
+                }
+                // A resume would fail the same way, so the attempt ends with a rejection that
+                // the client does not retry. The invocation itself continues on the agent.
+                send_rejection(
                     &outbound,
-                    &state,
-                    attempt_id,
+                    Some(attempt_id),
                     PublicErrorCode::InternalError,
+                    "the server could not translate an invocation session response; the invocation continues on the agent",
                 )
                 .await;
+                let _ = outbound
+                    .send(
+                        Message::close_with(
+                            CloseCode::Error,
+                            "invocation session response translation failed",
+                        ),
+                        None,
+                    )
+                    .await;
                 return;
             }
         };
@@ -2003,28 +2252,7 @@ async fn fail_session(
     attempt_id: Uuid,
     code: PublicErrorCode,
 ) {
-    let (accepted, open_channels) = {
-        let mut state = state.lock().await;
-        let accepted = state.tokens.is_some();
-        let open_channels = if accepted {
-            state
-                .channels
-                .iter_mut()
-                .filter_map(|(channel, state)| {
-                    if state.exposed && !state.terminal {
-                        state.terminal = true;
-                        state.pending_input.clear();
-                        Some(*channel)
-                    } else {
-                        None
-                    }
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        (accepted, open_channels)
-    };
+    let accepted = state.lock().await.tokens.is_some();
     if !accepted {
         send_rejection(
             outbound,
@@ -2041,41 +2269,14 @@ async fn fail_session(
             .await;
         return;
     }
-    for channel in open_channels {
-        if send_text(
-            outbound,
-            &PublicServerMessage::StreamCancel {
-                channel,
-                reason: PublicServerCancelReason::InvocationFailed,
-                version: 1,
-            },
+    // An attachment failure is not an authoritative invocation outcome. Closing without
+    // completion lets the client resume and recover the recorded stream terminals.
+    let _ = outbound
+        .send(
+            Message::close_with(CloseCode::Error, "session attachment failed"),
+            None,
         )
-        .await
-        .is_err()
-        {
-            return;
-        }
-    }
-    if send_text(
-        outbound,
-        &PublicServerMessage::InvocationFinished {
-            outcome: PublicInvocationOutcome::Failure {
-                code,
-                message: safe_rejection_message(code),
-            },
-            version: 1,
-        },
-    )
-    .await
-    .is_ok()
-    {
-        let _ = outbound
-            .send(
-                Message::close_with(CloseCode::Normal, "invocation finished"),
-                None,
-            )
-            .await;
-    }
+        .await;
 }
 
 async fn translate_private_response(
@@ -2094,9 +2295,11 @@ async fn translate_private_response(
     let response = response
         .response
         .ok_or_else(|| AdapterError::protocol("private response has no payload"))?;
+    let ready = matches!(response, invocation_response::Response::Ready(_));
     match response {
-        invocation_response::Response::Accepted(accepted) => {
-            let message = translate_accepted(
+        invocation_response::Response::Accepted(accepted)
+        | invocation_response::Response::Ready(accepted) => {
+            let mut message = translate_accepted(
                 &mut state,
                 accepted,
                 keyring,
@@ -2104,6 +2307,28 @@ async fn translate_private_response(
                 token_key_id,
                 attempt_id,
             )?;
+            if ready {
+                let PublicServerMessage::InvocationAccepted {
+                    attempt_id,
+                    agent_id,
+                    idempotency_key,
+                    mappings,
+                    session_token,
+                    version,
+                    ..
+                } = message
+                else {
+                    unreachable!()
+                };
+                message = PublicServerMessage::InvocationReady {
+                    attempt_id,
+                    agent_id,
+                    idempotency_key,
+                    mappings,
+                    session_token,
+                    version,
+                };
+            }
             Ok(vec![frame(text_message(&message)?)])
         }
         invocation_response::Response::Rejected(rejected) => {
@@ -2116,8 +2341,16 @@ async fn translate_private_response(
                 worker_error = ?rejected.worker_error,
                 "Private invocation session response was rejected"
             );
-            Ok(vec![frame(text_message(
-                &PublicServerMessage::InvocationRejected {
+            let message = match agent_failure(rejected.worker_error.as_ref()) {
+                Some(failure) => PublicServerMessage::InvocationRejected {
+                    attempt_id: Some(attempt_id),
+                    code: failure.code,
+                    message: failure.message,
+                    retryable: false,
+                    stderr: failure.stderr,
+                    version: 1,
+                },
+                None => PublicServerMessage::InvocationRejected {
                     attempt_id: Some(attempt_id),
                     code,
                     message: safe_rejection_message(code),
@@ -2125,9 +2358,11 @@ async fn translate_private_response(
                         code,
                         PublicErrorCode::ResourceExhausted | PublicErrorCode::RoutingMiss
                     ),
+                    stderr: None,
                     version: 1,
                 },
-            )?)])
+            };
+            Ok(vec![frame(text_message(&message)?)])
         }
         invocation_response::Response::Result(result) => {
             translate_result(&mut state, result, keyring)
@@ -2135,17 +2370,8 @@ async fn translate_private_response(
         invocation_response::Response::OutputItem(item) => {
             translate_output_item(&mut state, item, keyring)
         }
-        invocation_response::Response::OutputEnd(end) => {
-            translate_output_end(&mut state, end, keyring, PublicOutputStreamOutcome::Ok)
-        }
-        invocation_response::Response::OutputError(error) => {
-            tracing::warn!(
-                attempt_id = %attempt_id,
-                transport_stream_id = error.transport_stream_id,
-                error = %error.details,
-                "Invocation session output stream producer failed"
-            );
-            translate_output_error(&mut state, error, keyring)
+        invocation_response::Response::StreamEnd(end) => {
+            translate_stream_terminal(&mut state, end, keyring)
         }
         invocation_response::Response::InputAck(ack) => {
             let mut mappings = Vec::new();
@@ -2181,6 +2407,23 @@ async fn translate_private_response(
             channel_state.next_input_sequence = highest_contiguous_sequence;
             if terminal {
                 channel_state.terminal = true;
+                if let Some(InvalidInput::Ended { message }) = channel_state
+                    .invalid_input
+                    .take_if(|invalid| matches!(invalid, InvalidInput::Ended { .. }))
+                {
+                    channel_state.invalid_input = Some(InvalidInput::Dropped);
+                    let message = text_message(&PublicServerMessage::StreamEnd {
+                        channel,
+                        direction: PublicStreamDirection::Input,
+                        cursor_token: None,
+                        outcome: PublicStreamOutcome::Failed {
+                            error: PublicStreamError::Interrupted { message },
+                        },
+                        sequence: DecimalU64(ack.highest_contiguous_sequence),
+                        version: 1,
+                    })?;
+                    return Ok(vec![cancel_frame(message, channel)]);
+                }
             }
             Ok(vec![frame(text_message(
                 &PublicServerMessage::InputStreamAck {
@@ -2191,21 +2434,6 @@ async fn translate_private_response(
                     version: 1,
                 },
             )?)])
-        }
-        invocation_response::Response::StreamCancel(cancel) => {
-            let channel = channel_for_transport(&state, cancel.transport_stream_id)?;
-            if let Some(channel_state) = state.channels.get_mut(&channel) {
-                channel_state.terminal = true;
-                channel_state.pending_input.clear();
-            }
-            Ok(vec![cancel_frame(
-                text_message(&PublicServerMessage::StreamCancel {
-                    channel,
-                    reason: server_cancel_reason(cancel.reason),
-                    version: 1,
-                })?,
-                channel,
-            )])
         }
         invocation_response::Response::AttachmentRevoked(_revoked) => Ok(vec![frame(
             text_message(&PublicServerMessage::AttachmentRevoked {
@@ -2227,9 +2455,17 @@ async fn translate_private_response(
                         worker_error = ?failure.worker_error,
                         "Invocation session finished with failure"
                     );
-                    PublicInvocationOutcome::Failure {
-                        code: PublicErrorCode::InvocationFailed,
-                        message: "invocation failed".to_string(),
+                    match agent_failure(failure.worker_error.as_ref()) {
+                        Some(failure) => PublicInvocationOutcome::Failure {
+                            code: failure.code,
+                            message: failure.message,
+                            stderr: failure.stderr,
+                        },
+                        None => PublicInvocationOutcome::Failure {
+                            code: PublicErrorCode::InvocationFailed,
+                            message: "invocation failed".to_string(),
+                            stderr: None,
+                        },
                     }
                 }
                 None => {
@@ -2240,6 +2476,7 @@ async fn translate_private_response(
                     PublicInvocationOutcome::Failure {
                         code: PublicErrorCode::InvocationFailed,
                         message: "invocation failed".to_string(),
+                        stderr: None,
                     }
                 }
             };
@@ -2285,14 +2522,12 @@ fn translate_accepted(
         .map(|value| required_uuid(Some(value), "callee fingerprint"))
         .transpose()?
         .unwrap_or_else(|| deterministic_uuid(b"non-durable-callee"));
-    let idempotency_key: golem_common::model::IdempotencyKey = accepted
+    let idempotency_key: InvocationId = accepted
         .idempotency_key
-        .clone()
         .ok_or_else(|| AdapterError::protocol("accepted response has no idempotency key"))?
         .into();
     let agent_id: golem_common::model::AgentId = accepted
         .agent_id
-        .clone()
         .ok_or_else(|| AdapterError::protocol("accepted response has no agent identity"))?
         .try_into()
         .map_err(|_| AdapterError::protocol("accepted response has invalid agent identity"))?;
@@ -2300,13 +2535,13 @@ fn translate_accepted(
         .identity
         .as_mut()
         .ok_or_else(|| AdapterError::protocol("session identity is unavailable"))?;
-    if identity.component_id != agent_id.component_id.0 || identity.agent_id != agent_id.agent_id {
+    if identity.agent_id != agent_id {
         return Err(AdapterError::protocol(
             "accepted agent identity differs from the pinned invocation",
         ));
     }
     if let Some(revision) = accepted.component_revision {
-        identity.component_revision = revision;
+        identity.component_revision = Some(revision);
     }
     match &identity.target {
         SessionInvocationTarget::Method { method, .. } => {
@@ -2336,8 +2571,7 @@ fn translate_accepted(
             }
         }
     }
-    let logical_invocation_id =
-        invocation_uuid(&agent_id, &idempotency_key.value, callee_incarnation);
+    let logical_invocation_id = invocation_uuid(&agent_id, &idempotency_key, callee_incarnation);
     state.tokens = Some(TokenContext {
         bindings: bindings.clone(),
         key_id: token_key_id.to_string(),
@@ -2353,7 +2587,7 @@ fn translate_accepted(
                 application: state.application.clone().unwrap_or_default(),
                 environment: state.environment.clone().unwrap_or_default(),
                 agent: encoded_identity,
-                idempotency_key: idempotency_key.value.clone(),
+                idempotency_key: idempotency_key.to_string(),
                 logical_invocation_id,
                 attachment_id,
                 expected_attachment_generation: accepted.epoch,
@@ -2390,7 +2624,18 @@ fn translate_accepted(
     }
     Ok(PublicServerMessage::InvocationAccepted {
         attempt_id,
-        idempotency_key: idempotency_key.value,
+        invocation_id: golem_common::model::OwnedInvocationId::new(
+            match accepted.tool_name.filter(|_| state.standalone_tool) {
+                Some(name) => golem_common::model::InvocationOwner::Tool(
+                    golem_common::model::tool::ToolName::try_from(name)
+                        .map_err(AdapterError::protocol)?,
+                ),
+                None => golem_common::model::InvocationOwner::Agent(agent_id),
+            },
+            idempotency_key,
+        ),
+        agent_id,
+        idempotency_key,
         mappings,
         session_token,
         version: 1,
@@ -2410,10 +2655,20 @@ fn translate_result(
     let mut mappings = Vec::new();
     let result = match result.result {
         Some(invocation_session_result::Result::NoResult(_)) => PublicInvocationResult::None,
+        Some(invocation_session_result::Result::MethodResult(value))
+            if state.output_schema.is_none() =>
+        {
+            let value = decode_public_session_schema_value(value)
+                .map_err(|_| AdapterError::protocol("private result value is malformed"))?;
+            if !matches!(value, SchemaValue::Tuple { elements } if elements.is_empty()) {
+                return Err(AdapterError::protocol(
+                    "private invocation returned a value for a unit method",
+                ));
+            }
+            PublicInvocationResult::None
+        }
         Some(invocation_session_result::Result::MethodResult(value)) => {
-            let schema = state.output_schema.clone().ok_or_else(|| {
-                AdapterError::protocol("private invocation returned a value for a unit method")
-            })?;
+            let schema = state.output_schema.clone().unwrap();
             let value = decode_public_session_schema_value(value)
                 .map_err(|_| AdapterError::protocol("private result value is malformed"))?;
             let graph = state.graph.clone().unwrap();
@@ -2574,7 +2829,8 @@ fn translate_output_item(
             &schema,
             &item.packed_u8,
             PublicErrorCode::ProtocolError,
-        )?;
+        )
+        .map_err(|(_, error)| error)?;
         let byte_charge = item.packed_u8.len().checked_mul(2).ok_or_else(|| {
             AdapterError::new(
                 PublicErrorCode::ResourceExhausted,
@@ -2657,48 +2913,154 @@ fn translate_output_item(
     )])
 }
 
-fn translate_output_end(
+fn translate_stream_terminal(
     state: &mut AdapterState,
-    end: OutputStreamEnd,
+    end: StreamEnd,
     keyring: &InvocationSessionTokenKeyring,
-    outcome: PublicOutputStreamOutcome,
 ) -> Result<Vec<TranslatedFrame>, AdapterError> {
     let channel = channel_for_transport(state, end.transport_stream_id)?;
-    let cursor_token = sign_cursor_token(keyring, state, channel, end.durable_offset)?;
-    state.channels.get_mut(&channel).unwrap().terminal = true;
-    Ok(vec![stream_terminal_frame(
-        text_message(&PublicServerMessage::OutputStreamEnd {
+    let direction = match StreamDirection::try_from(end.direction) {
+        Ok(StreamDirection::Input) => PublicStreamDirection::Input,
+        Ok(StreamDirection::Output) => PublicStreamDirection::Output,
+        _ => return Err(AdapterError::protocol("unknown stream terminal direction")),
+    };
+    if state.channels[&channel].direction != direction {
+        return Err(AdapterError::protocol(
+            "stream terminal direction does not match channel",
+        ));
+    }
+    let terminal: golem_common::model::durable_stream::StreamTerminal = end
+        .outcome
+        .ok_or_else(|| AdapterError::protocol("stream terminal has no outcome"))?
+        .try_into()
+        .map_err(|_| AdapterError::protocol("invalid stream terminal outcome"))?;
+    let outcome = PublicStreamOutcome::try_from(terminal)
+        .map_err(|_| AdapterError::protocol("invalid public stream terminal outcome"))?;
+    let cursor_token = if direction == PublicStreamDirection::Output {
+        Some(sign_cursor_token(
+            keyring,
+            state,
             channel,
-            cursor_token: Some(cursor_token),
-            outcome,
-            sequence: DecimalU64(end.producer_sequence),
-            version: 1,
-        })?,
+            end.durable_offset,
+        )?)
+    } else {
+        None
+    };
+    let channel_state = state.channels.get_mut(&channel).unwrap();
+    channel_state.terminal = true;
+    let message = text_message(&PublicServerMessage::StreamEnd {
         channel,
-        1,
-    )])
+        direction,
+        cursor_token,
+        outcome,
+        sequence: DecimalU64(end.producer_sequence),
+        version: 1,
+    })?;
+    if direction == PublicStreamDirection::Input {
+        channel_state.pending_input.clear();
+        Ok(vec![cancel_frame(message, channel)])
+    } else {
+        let byte_charge = message_size(&message).max(1);
+        Ok(vec![stream_terminal_frame(message, channel, byte_charge)])
+    }
 }
 
-fn translate_output_error(
+/// Ends an input stream at an item that fails validation, instead of failing the session.
+///
+/// Only a value error of the next expected item ends the input; every other error stays fatal.
+/// The private terminal is a `Protocol` `interrupted` failure. After a consumer cancellation of
+/// the input, the item and the frames after it are dropped like the other discarded frames.
+fn end_input_at_invalid_item(
     state: &mut AdapterState,
-    error: OutputStreamError,
-    keyring: &InvocationSessionTokenKeyring,
-) -> Result<Vec<TranslatedFrame>, AdapterError> {
-    translate_output_end(
-        state,
-        OutputStreamEnd {
-            transport_stream_id: error.transport_stream_id,
-            producer_sequence: error.producer_sequence,
-            durable_stream_id: error.durable_stream_id,
-            durable_offset: error.durable_offset,
-            epoch: error.epoch,
-        },
-        keyring,
-        PublicOutputStreamOutcome::Error {
-            code: PublicErrorCode::ProducerError,
-            message: "output producer failed".to_string(),
-        },
-    )
+    channel: u32,
+    sequence: u64,
+    error: AdapterError,
+) -> Result<Option<TranslatedRequest>, AdapterError> {
+    use golem_common::model::durable_stream::{StreamError, StreamTerminal};
+    let reason = match error.code {
+        PublicErrorCode::ValidationError => "does not satisfy the element schema",
+        PublicErrorCode::UnsupportedValue => "contains an unsupported value",
+        _ => return Err(error),
+    };
+    let channel_state = &state.channels[&channel];
+    let transport_id = channel_state.transport_id;
+    if state.protocol_state.input_consumer_cancelled(transport_id) {
+        state.channels.get_mut(&channel).unwrap().invalid_input = Some(InvalidInput::Dropped);
+        return Ok(None);
+    }
+    match state.protocol_state.next_input_sequence(transport_id) {
+        Some(next) if next == sequence => {}
+        Some(next) if sequence > next => {
+            return Err(AdapterError::new(
+                PublicErrorCode::InputGap,
+                format!("input expected sequence {next}, got {sequence}"),
+            ));
+        }
+        Some(_) => {
+            return Err(AdapterError::new(
+                PublicErrorCode::InputConflict,
+                "input retry conflicts with a committed item",
+            ));
+        }
+        None => return Err(error),
+    }
+    let durable_stream_id = channel_state
+        .durable
+        .as_ref()
+        .ok_or_else(|| AdapterError::protocol("input channel has no durable mapping"))?
+        .durable_stream_id;
+    let message = format!("input item {sequence} {reason}: {}", error.message);
+    let outcome = StreamTerminal::Failed(StreamError::Interrupted(message.clone()))
+        .try_into()
+        .map_err(|_| AdapterError::protocol("invalid private stream terminal outcome"))?;
+    let request = request(invocation_request::Request::StreamEnd(StreamEnd {
+        transport_stream_id: transport_id,
+        producer_sequence: sequence,
+        direction: StreamDirection::Input as i32,
+        outcome: Some(outcome),
+        authored_by: StreamTerminalAuthor::Protocol as i32,
+        durable_stream_id: Some(durable_stream_id.into()),
+        epoch: state.attachment_epoch,
+        durable_offset: Vec::new(),
+    }));
+    state
+        .protocol_state
+        .validate_trusted_request(&request)
+        .map_err(request_protocol_error)?;
+    let byte_charge = request.encoded_len().max(1);
+    state.channels.get_mut(&channel).unwrap().invalid_input = Some(InvalidInput::Ended { message });
+    Ok(Some(TranslatedRequest {
+        request,
+        input: Some(PendingInput {
+            channel,
+            terminal: true,
+            byte_charge,
+        }),
+        cancelled_output: None,
+    }))
+}
+
+/// The public outcome of an input that the server ended, from its private high-water.
+fn public_server_outcome(
+    mapping: &DurableStreamMapping,
+) -> Result<Option<PublicStreamOutcome>, AdapterError> {
+    let Some(high_water) = &mapping.high_water else {
+        return Ok(None);
+    };
+    let Some(outcome) = high_water.server_outcome.clone() else {
+        return Ok(None);
+    };
+    if !high_water.terminal {
+        return Err(AdapterError::protocol(
+            "an open input high-water has a server outcome",
+        ));
+    }
+    let terminal: golem_common::model::durable_stream::StreamTerminal = outcome
+        .try_into()
+        .map_err(|_| AdapterError::protocol("invalid input server outcome"))?;
+    PublicStreamOutcome::try_from(terminal)
+        .map(Some)
+        .map_err(|_| AdapterError::protocol("invalid public input server outcome"))
 }
 
 fn input_channel(
@@ -2726,18 +3088,18 @@ fn input_channel(
     ))
 }
 
-fn translate_cancel(
+fn translate_stream_end(
     state: &AdapterState,
     channel: u32,
-    reason: PublicClientCancelReason,
+    direction: PublicStreamDirection,
+    sequence: DecimalU64,
+    outcome: PublicStreamOutcome,
 ) -> Result<InvocationRequest, AdapterError> {
     let attachment_epoch = state.attachment_epoch;
     let channel_state = state.channels.get(&channel).ok_or_else(|| {
         AdapterError::new(PublicErrorCode::InvalidChannel, "unknown stream channel")
     })?;
-    if !channel_state.exposed
-        || (channel_state.terminal && channel_state.direction == PublicStreamDirection::Input)
-    {
+    if channel_state.direction != direction || !channel_state.exposed {
         return Err(AdapterError::new(
             PublicErrorCode::InvalidChannel,
             "stream channel is not open",
@@ -2747,27 +3109,31 @@ fn translate_cancel(
         .durable
         .as_ref()
         .ok_or_else(|| AdapterError::protocol("stream channel has no durable mapping"))?;
-    let role = match channel_state.direction {
-        PublicStreamDirection::Input => StreamCancelRole::InputProducer,
-        PublicStreamDirection::Output => StreamCancelRole::OutputConsumer,
-    };
-    let reason = match reason {
-        PublicClientCancelReason::Cancelled => StreamCancelReason::Cancelled,
-        PublicClientCancelReason::ConsumerDrop => StreamCancelReason::ConsumerDrop,
-        PublicClientCancelReason::SourceUnavailable => StreamCancelReason::SourceUnavailable,
-    };
-    Ok(request(invocation_request::Request::StreamCancel(
-        StreamCancel {
-            transport_stream_id: channel_state.transport_id,
-            producer_sequence: 0,
-            role: role as i32,
-            reason: reason as i32,
-            details: None,
-            durable_stream_id: Some(durable.durable_stream_id.into()),
-            epoch: attachment_epoch,
-            durable_offset: Vec::new(),
+    let consumer_cancelled = matches!(&outcome, PublicStreamOutcome::ConsumerCancelled { .. });
+    if consumer_cancelled != (direction == PublicStreamDirection::Output) {
+        return Err(AdapterError::protocol(
+            "stream terminal outcome is invalid for client direction",
+        ));
+    }
+    let terminal: golem_common::model::durable_stream::StreamTerminal = outcome
+        .try_into()
+        .map_err(|_| AdapterError::protocol("invalid stream terminal outcome"))?;
+    let outcome = terminal
+        .try_into()
+        .map_err(|_| AdapterError::protocol("invalid private stream terminal outcome"))?;
+    Ok(request(invocation_request::Request::StreamEnd(StreamEnd {
+        transport_stream_id: channel_state.transport_id,
+        producer_sequence: sequence.0,
+        direction: match direction {
+            PublicStreamDirection::Input => StreamDirection::Input as i32,
+            PublicStreamDirection::Output => StreamDirection::Output as i32,
         },
-    )))
+        outcome: Some(outcome),
+        authored_by: StreamTerminalAuthor::Guest as i32,
+        durable_stream_id: Some(durable.durable_stream_id.into()),
+        epoch: attachment_epoch,
+        durable_offset: Vec::new(),
+    })))
 }
 
 fn sign_stream_token(
@@ -2778,7 +3144,6 @@ fn sign_stream_token(
     let handle = private.mapping.handle.as_ref().unwrap();
     let producer: golem_common::model::AgentId = handle
         .producer
-        .clone()
         .ok_or_else(|| AdapterError::protocol("stream mapping has no producer"))?
         .try_into()
         .map_err(|_| AdapterError::protocol("stream mapping producer is invalid"))?;
@@ -2865,7 +3230,7 @@ fn token_bindings(auth: &AuthCtx) -> InvocationSessionTokenBindings {
     }
 }
 
-fn public_start_error(error: PublicAgentSessionStartError) -> (PublicErrorCode, String) {
+pub(crate) fn public_start_error(error: PublicAgentSessionStartError) -> (PublicErrorCode, String) {
     match error {
         PublicAgentSessionStartError::Protocol(error) => (error.code, error.message),
         PublicAgentSessionStartError::Worker(error) => {
@@ -2875,6 +3240,7 @@ fn public_start_error(error: PublicAgentSessionStartError) -> (PublicErrorCode, 
                     PublicErrorCode::ValidationError
                 }
                 WorkerServiceError::AuthError(AuthServiceError::Unauthorized(_))
+                | WorkerServiceError::AgentAccessDenied { .. }
                 | WorkerServiceError::RegistryServiceError(
                     RegistryServiceError::Unauthorized(_)
                     | RegistryServiceError::CouldNotAuthenticate(_),
@@ -2930,6 +3296,46 @@ fn is_routing_miss(rejected: &InvocationRejected) -> bool {
         })
 }
 
+/// A failure of the agent itself, which the caller sees as the agent reported it: its error text
+/// and what the failed invocation wrote to stderr. The unary HTTP API returns the same details.
+/// Other worker errors describe the platform, so the caller sees only the generic text of their
+/// public code.
+struct AgentFailure {
+    code: PublicErrorCode,
+    message: String,
+    stderr: Option<String>,
+}
+
+fn agent_failure(worker_error: Option<&WorkerExecutionError>) -> Option<AgentFailure> {
+    let (code, error, stderr) = match WorkerExecutorError::try_from(worker_error?.clone()).ok()? {
+        WorkerExecutorError::InvocationFailed { error, stderr } => {
+            (PublicErrorCode::InvocationFailed, error, stderr)
+        }
+        WorkerExecutorError::PreviousInvocationFailed { error, stderr } => {
+            (PublicErrorCode::PreviousInvocationFailed, error, stderr)
+        }
+        _ => return None,
+    };
+    Some(AgentFailure {
+        code,
+        message: error.message().to_string(),
+        stderr: (!stderr.is_empty()).then(|| stderr_tail(stderr)),
+    })
+}
+
+/// The end of a failed invocation's stderr, at most `MAX_FAILURE_STDERR_BYTES` long, so that the
+/// failure fits in one WebSocket message within the session's output budget.
+fn stderr_tail(stderr: String) -> String {
+    if stderr.len() <= MAX_FAILURE_STDERR_BYTES {
+        return stderr;
+    }
+    let mut start = stderr.len() - MAX_FAILURE_STDERR_BYTES;
+    while !stderr.is_char_boundary(start) {
+        start += 1;
+    }
+    stderr[start..].to_string()
+}
+
 fn safe_rejection_message(code: PublicErrorCode) -> String {
     match code {
         PublicErrorCode::UnsupportedSubprotocol => "required WebSocket subprotocol is unsupported",
@@ -2956,6 +3362,7 @@ fn safe_rejection_message(code: PublicErrorCode) -> String {
         PublicErrorCode::ResourceExhausted => "session resource limit exceeded",
         PublicErrorCode::ProducerError => "stream producer failed",
         PublicErrorCode::InvocationFailed => "invocation failed",
+        PublicErrorCode::PreviousInvocationFailed => "previous invocation failed",
         PublicErrorCode::ProtocolError => "invocation protocol failed",
         PublicErrorCode::RoutingMiss => {
             "the agent's shard is moving between executors; retry the invocation"
@@ -2982,21 +3389,32 @@ fn validate_direct_value(
     value: &SchemaValue,
     code: PublicErrorCode,
 ) -> Result<(), AdapterError> {
-    validate_value(graph, schema, value)
-        .map_err(|_| AdapterError::new(code, "binary item does not satisfy its element schema"))
+    validate_value(graph, schema, value).map_err(|errors| {
+        AdapterError::new(
+            code,
+            errors
+                .iter()
+                .map(ValueError::diagnostic)
+                .collect::<Vec<_>>()
+                .join("; "),
+        )
+    })
 }
 
+/// Validates each byte of a packed `u8` payload. An error carries the index of the first invalid
+/// byte.
 fn validate_packed_u8(
     graph: &SchemaGraph,
     schema: &SchemaType,
     payload: &[u8],
     code: PublicErrorCode,
-) -> Result<(), AdapterError> {
+) -> Result<(), (usize, AdapterError)> {
     let mut validated = [false; 256];
-    for byte in payload {
+    for (position, byte) in payload.iter().enumerate() {
         let index = *byte as usize;
         if !validated[index] {
-            validate_direct_value(graph, schema, &SchemaValue::U8(*byte), code)?;
+            validate_direct_value(graph, schema, &SchemaValue::U8(*byte), code)
+                .map_err(|error| (position, error))?;
             validated[index] = true;
         }
     }
@@ -3060,7 +3478,7 @@ fn required_uuid(
 
 fn invocation_uuid(
     agent_id: &golem_common::model::AgentId,
-    idempotency_key: &str,
+    idempotency_key: &InvocationId,
     callee_incarnation: Uuid,
 ) -> Uuid {
     let identity = format!("{}\0{idempotency_key}\0{callee_incarnation}", agent_id);
@@ -3083,18 +3501,6 @@ fn mapping_uuid(
         PublicStreamDirection::Output => 2,
     });
     Uuid::new_v5(&logical_invocation_id, &value)
-}
-
-fn server_cancel_reason(reason: i32) -> PublicServerCancelReason {
-    match StreamCancelReason::try_from(reason) {
-        Ok(StreamCancelReason::ConsumerDrop) => PublicServerCancelReason::ConsumerDrop,
-        Ok(StreamCancelReason::Transport) => PublicServerCancelReason::TransportDetached,
-        Ok(StreamCancelReason::SourceUnavailable) => PublicServerCancelReason::SourceUnavailable,
-        Ok(StreamCancelReason::ProducerDeleting) => PublicServerCancelReason::ProducerDeleted,
-        Ok(StreamCancelReason::InvocationFailed) => PublicServerCancelReason::InvocationFailed,
-        Ok(StreamCancelReason::Protocol) => PublicServerCancelReason::ProtocolError,
-        _ => PublicServerCancelReason::Cancelled,
-    }
 }
 
 fn request(request: invocation_request::Request) -> InvocationRequest {
@@ -3224,6 +3630,7 @@ async fn send_text(sender: &Outbound, message: &PublicServerMessage) -> Result<(
                 code: *code,
                 message: safe_rejection_message(*code),
                 retryable: *retryable,
+                stderr: None,
                 version: *version,
             })
             .map_err(|_| ())?;
@@ -3247,6 +3654,7 @@ async fn send_rejection(
             code,
             message: message.into(),
             retryable: false,
+            stderr: None,
             version: 1,
         },
     )
@@ -3296,7 +3704,6 @@ mod tests {
     use super::*;
     use crate::config::{InvocationSessionTokenConfig, InvocationSessionTokenKeyConfig};
     use golem_api_grpc::proto::golem::common::EnvironmentId;
-    use golem_api_grpc::proto::golem::component::ComponentId;
     use golem_api_grpc::proto::golem::worker::{
         AgentId as ProtoAgentId, DurableStreamHandle, IdempotencyKey as ProtoIdempotencyKey,
         InputStreamAck, InvocationStart, ResumeAttach, StreamInvocationIdentity,
@@ -3317,16 +3724,23 @@ mod tests {
         }
     }
 
-    fn proto_agent_id() -> ProtoAgentId {
-        ProtoAgentId {
-            component_id: Some(ComponentId {
-                value: Some(proto_uuid(20)),
-            }),
-            name: "agent".to_string(),
-        }
+    fn session_agent_id() -> golem_common::model::AgentId {
+        golem_common::model::AgentId::from_parts(7, 20)
     }
 
-    fn idempotency_key() -> Option<ProtoIdempotencyKey> {
+    fn proto_agent_id() -> ProtoAgentId {
+        session_agent_id().into()
+    }
+
+    fn session_environment_id() -> golem_common::model::environment::EnvironmentId {
+        golem_common::model::environment::EnvironmentId(Uuid::from_u128(30))
+    }
+
+    fn idempotency_key() -> Option<ProtoUuid> {
+        Some(proto_uuid(5))
+    }
+
+    fn request_idempotency_key() -> Option<ProtoIdempotencyKey> {
         Some(ProtoIdempotencyKey {
             value: "session-key".to_string(),
         })
@@ -3428,7 +3842,7 @@ mod tests {
                 InvocationStart {
                     method_name: Some("run".to_string()),
                     input: Some(input),
-                    idempotency_key: idempotency_key(),
+                    idempotency_key: request_idempotency_key(),
                     ..Default::default()
                 },
             )))
@@ -3476,6 +3890,7 @@ mod tests {
                     pending_input: VecDeque::new(),
                     exposed: true,
                     terminal: false,
+                    invalid_input: None,
                 },
             );
         }
@@ -3485,6 +3900,7 @@ mod tests {
             .collect();
         Arc::new(Mutex::new(AdapterState {
             protocol_state,
+            standalone_tool: false,
             graph: Some(graph),
             output_schema: None,
             identity: None,
@@ -3495,6 +3911,7 @@ mod tests {
             channels,
             channel_by_transport,
             provisional_refs: HashMap::new(),
+            raw_input: None,
             private_mappings: HashMap::new(),
             byte_roles: HashMap::new(),
             tokens: Some(TokenContext {
@@ -3547,6 +3964,316 @@ mod tests {
             .push_back(admission);
     }
 
+    fn restricted_u8() -> SchemaType {
+        SchemaType::U8 {
+            restrictions: Some(NumericRestrictions {
+                min: Some(NumericBound::Unsigned(10)),
+                max: Some(NumericBound::Unsigned(20)),
+                unit: None,
+            }),
+            metadata: MetadataEnvelope::default(),
+        }
+    }
+
+    /// Asserts that `translated` ends the input at `sequence` with a terminal that carries
+    /// `diagnostic`, and returns the terminal message.
+    fn assert_ends_input_at_invalid_item(
+        translated: impl IntoIterator<Item = TranslatedRequest>,
+        sequence: u64,
+        diagnostic: &str,
+    ) -> String {
+        use golem_common::model::durable_stream::{StreamError, StreamTerminal};
+        let mut translated = translated.into_iter().collect::<Vec<_>>();
+        assert!(
+            translated.len() <= 1,
+            "the invalid item produced several requests"
+        );
+        let translated = translated
+            .pop()
+            .expect("the invalid item was dropped instead of ending the input");
+        assert!(translated.input.unwrap().terminal);
+        let Some(invocation_request::Request::StreamEnd(end)) = translated.request.request else {
+            panic!("the invalid item did not end the input")
+        };
+        assert_eq!(end.direction(), StreamDirection::Input);
+        assert_eq!(end.producer_sequence, sequence);
+        assert_eq!(end.authored_by(), StreamTerminalAuthor::Protocol);
+        let terminal = StreamTerminal::try_from(end.outcome.unwrap()).unwrap();
+        let StreamTerminal::Failed(StreamError::Interrupted(message)) = terminal else {
+            panic!("unexpected terminal {terminal:?}")
+        };
+        assert!(
+            message.starts_with(&format!("input item {sequence} ")) && message.contains(diagnostic),
+            "unexpected terminal message {message:?}"
+        );
+        message
+    }
+
+    fn decode_frame(frame: &TranslatedFrame) -> PublicServerMessage {
+        let Message::Text(text) = &frame.message else {
+            panic!("frame is not text")
+        };
+        golem_common::model::invocation_session_public::decode_server_text(text.as_bytes()).unwrap()
+    }
+
+    #[test]
+    #[test_r::timeout("15s")]
+    async fn invalid_input_item_ends_only_its_input_stream() {
+        let state = active_input_state_with_stream_count(restricted_u8(), 2);
+        let keyring = keyring();
+        let bindings = token_bindings(&AuthCtx::system());
+        let ack = |sequence, offset| {
+            translate_private_response(
+                input_ack(sequence, durable_offset(offset)),
+                &state,
+                &keyring,
+                &bindings,
+                keyring.active_key_id(),
+                Uuid::from_u128(2),
+            )
+        };
+
+        translate_client_text(input_item(0, 11), &state)
+            .await
+            .unwrap()
+            .unwrap();
+        admit_input(&state, false).await;
+        ack(0, 1).await.unwrap();
+
+        let translated = translate_client_text(input_item(1, 9), &state)
+            .await
+            .unwrap();
+        assert_ends_input_at_invalid_item(translated, 1, "below minimum 10");
+        admit_input(&state, true).await;
+
+        // The client sent these frames before it saw the end of its input.
+        assert!(
+            translate_client_text(input_item(2, 12), &state)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            translate_client_text(
+                PublicClientMessage::StreamEnd {
+                    channel: 1,
+                    direction: PublicStreamDirection::Input,
+                    sequence: DecimalU64(3),
+                    outcome: PublicStreamOutcome::Finished,
+                    version: 1,
+                },
+                &state,
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+
+        // The other input stream continues.
+        let other = translate_client_text(
+            PublicClientMessage::InputStreamItem {
+                channel: 2,
+                sequence: DecimalU64(0),
+                value: serde_json::json!({"kind": "u8", "value": 12}),
+                version: 1,
+            },
+            &state,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let Some(invocation_request::Request::InputItem(item)) = other.request.request else {
+            panic!("the item of the other stream was not forwarded")
+        };
+        assert_eq!(item.transport_stream_id, 8);
+
+        // The client gets a stream-local failure in place of the terminal ACK.
+        let frames = ack(1, 2).await.unwrap();
+        assert_eq!(frames.len(), 1);
+        let PublicServerMessage::StreamEnd {
+            channel,
+            direction,
+            outcome,
+            sequence,
+            cursor_token,
+            ..
+        } = decode_frame(&frames[0])
+        else {
+            panic!("the end of the invalid input is not a stream-end")
+        };
+        assert_eq!(channel, 1);
+        assert_eq!(direction, PublicStreamDirection::Input);
+        assert_eq!(sequence, DecimalU64(1));
+        assert!(cursor_token.is_none());
+        assert!(matches!(
+            outcome,
+            PublicStreamOutcome::Failed {
+                error: PublicStreamError::Interrupted { .. }
+            }
+        ));
+        assert!(state.lock().await.channels[&1].terminal);
+        assert!(
+            translate_client_text(input_item(2, 12), &state)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // An invalid item that is not the next expected item stays a fatal protocol error.
+        let state = active_input_state_with_schema(restricted_u8());
+        let Err(gap) = translate_client_text(input_item(1, 9), &state).await else {
+            panic!("an invalid item after a gap was accepted")
+        };
+        assert_eq!(gap.code, PublicErrorCode::InputGap);
+    }
+
+    #[test]
+    #[test_r::timeout("15s")]
+    async fn packed_u8_frame_ends_the_input_at_its_invalid_byte() {
+        let state = active_input_state_with_schema(restricted_u8());
+        let keyring = keyring();
+        let bindings = token_bindings(&AuthCtx::system());
+        let mut translated = translate_client_binary(
+            BinaryMessage {
+                metadata: BinaryMessageMetadata {
+                    channel: 1,
+                    cursor_token: None,
+                    item_count: DecimalU64(4),
+                    kind: BinaryMessageKind::InputU8,
+                    mime_type: None,
+                    sequence: DecimalU64(0),
+                    version: 1,
+                },
+                // Items 0 and 1 are valid, item 2 is below the minimum, item 3 is valid again.
+                payload: vec![11, 12, 9, 13],
+            },
+            &state,
+        )
+        .await
+        .unwrap();
+        assert_eq!(translated.len(), 2);
+        let end = translated.pop();
+        let prefix = translated.pop().unwrap();
+        assert!(!prefix.input.unwrap().terminal);
+        let Some(invocation_request::Request::InputItem(item)) = prefix.request.request else {
+            panic!("the valid bytes before the invalid byte were not forwarded")
+        };
+        assert_eq!(item.sequence, 0);
+        assert_eq!(
+            item.payload,
+            Some(input_stream_item::Payload::PackedU8(vec![11, 12]))
+        );
+        assert_ends_input_at_invalid_item(end, 2, "below minimum 10");
+
+        admit_input(&state, false).await;
+        admit_input(&state, true).await;
+        let ack = |sequence, logical_item_count| {
+            let mut response = input_ack(sequence, durable_offset(sequence + 1));
+            if let Some(invocation_response::Response::InputAck(ack)) = &mut response.response {
+                ack.logical_item_count = logical_item_count;
+            }
+            translate_private_response(
+                response,
+                &state,
+                &keyring,
+                &bindings,
+                keyring.active_key_id(),
+                Uuid::from_u128(2),
+            )
+        };
+        let frames = ack(1, 2).await.unwrap();
+        let PublicServerMessage::InputStreamAck {
+            highest_contiguous_sequence,
+            terminal,
+            ..
+        } = decode_frame(&frames[0])
+        else {
+            panic!("the forwarded bytes were not acknowledged")
+        };
+        assert_eq!(highest_contiguous_sequence, DecimalU64(2));
+        assert!(!terminal);
+        let frames = ack(2, 1).await.unwrap();
+        let PublicServerMessage::StreamEnd {
+            sequence, outcome, ..
+        } = decode_frame(&frames[0])
+        else {
+            panic!("the end of the invalid input is not a stream-end")
+        };
+        assert_eq!(sequence, DecimalU64(2));
+        let PublicStreamOutcome::Failed {
+            error: PublicStreamError::Interrupted { message },
+        } = outcome
+        else {
+            panic!("unexpected outcome {outcome:?}")
+        };
+        assert!(message.starts_with("input item 2 "), "{message}");
+    }
+
+    #[test]
+    #[test_r::timeout("15s")]
+    async fn invalid_input_item_after_a_consumer_cancellation_is_dropped() {
+        use golem_common::model::durable_stream::StreamTerminal;
+        let keyring = keyring();
+        let bindings = token_bindings(&AuthCtx::system());
+        let state = active_input_state_with_schema(restricted_u8());
+        let respond = |response| {
+            translate_private_response(
+                response,
+                &state,
+                &keyring,
+                &bindings,
+                keyring.active_key_id(),
+                Uuid::from_u128(2),
+            )
+        };
+        translate_client_text(input_item(0, 11), &state)
+            .await
+            .unwrap()
+            .unwrap();
+        admit_input(&state, false).await;
+        respond(input_ack(0, durable_offset(1))).await.unwrap();
+        // The callee stops reading: the executor cancels the consumer side.
+        let frames = respond(InvocationResponse {
+            response: Some(invocation_response::Response::StreamEnd(StreamEnd {
+                transport_stream_id: 7,
+                producer_sequence: 1,
+                direction: StreamDirection::Input as i32,
+                outcome: Some(
+                    StreamTerminal::ConsumerCancelled { details: None }
+                        .try_into()
+                        .unwrap(),
+                ),
+                authored_by: StreamTerminalAuthor::Host as i32,
+                durable_stream_id: Some(proto_uuid(107)),
+                epoch: 1,
+                durable_offset: durable_offset(2),
+            })),
+        })
+        .await
+        .unwrap();
+        assert_eq!(frames.len(), 1);
+
+        // Frames that the client sent before it saw the cancellation.
+        for message in [
+            input_item(1, 9),
+            input_item(2, 12),
+            PublicClientMessage::StreamEnd {
+                channel: 1,
+                direction: PublicStreamDirection::Input,
+                sequence: DecimalU64(3),
+                outcome: PublicStreamOutcome::Finished,
+                version: 1,
+            },
+        ] {
+            assert!(
+                translate_client_text(message, &state)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
     #[test]
     #[test_r::timeout("15s")]
     async fn input_ack_progresses_past_a_burst_from_independently_buffered_streams() {
@@ -3597,6 +4324,9 @@ mod tests {
             budgets.clone(),
             attempt,
         );
+        // Manual polls must stop on backpressure, not Tokio's cooperative task budget.
+        let reader = tokio::task::unconstrained(reader);
+        let client = tokio::task::unconstrained(client);
         futures::pin_mut!(reader, client);
         assert!(futures::poll!(&mut reader).is_pending());
         assert!(futures::poll!(&mut client).is_pending());
@@ -3623,6 +4353,7 @@ mod tests {
         let keyring = Arc::new(keyring());
         let server = handle_private_responses(
             tokio_stream::wrappers::ReceiverStream::new(received_responses),
+            None,
             outbound,
             state,
             keyring.clone(),
@@ -3678,10 +4409,7 @@ mod tests {
             },
             WorkerExecutorError::ShardingNotReady,
             WorkerExecutorError::OplogFenced {
-                agent_id: golem_common::model::AgentId {
-                    component_id: golem_common::model::component::ComponentId::new(),
-                    agent_id: "fenced".to_string(),
-                },
+                agent_id: session_agent_id(),
                 expected_epoch: 1,
                 actual_epoch: Some(2),
             },
@@ -3700,6 +4428,47 @@ mod tests {
             PublicErrorCode::InternalError
         );
         assert_eq!(PublicErrorCode::RoutingMiss.as_str(), "routing-miss");
+    }
+
+    /// A failure of the agent reaches the caller with the agent's error text and stderr, which
+    /// survive the private wire; a platform error keeps the generic text of its public code.
+    #[test]
+    fn agent_failures_carry_the_agent_error_and_stderr() {
+        let failure = |error: WorkerExecutorError| agent_failure(Some(&error.into()));
+        let guest_error = || golem_common::model::oplog::AgentError::Unknown("boom".to_string());
+
+        let failed = failure(WorkerExecutorError::InvocationFailed {
+            error: guest_error(),
+            stderr: "trace\n".to_string(),
+        })
+        .unwrap();
+        assert_eq!(failed.code, PublicErrorCode::InvocationFailed);
+        assert_eq!(failed.message, "boom");
+        assert_eq!(failed.stderr.as_deref(), Some("trace\n"));
+
+        let previous = failure(WorkerExecutorError::PreviousInvocationFailed {
+            error: guest_error(),
+            stderr: String::new(),
+        })
+        .unwrap();
+        assert_eq!(previous.code, PublicErrorCode::PreviousInvocationFailed);
+        assert_eq!(previous.message, "boom");
+        assert_eq!(previous.stderr, None);
+
+        assert!(failure(WorkerExecutorError::unknown("internal detail")).is_none());
+        assert!(agent_failure(None).is_none());
+
+        // The kept tail starts at a character boundary: the cut falls inside the 'é'.
+        let stderr = format!("é{}", "x".repeat(MAX_FAILURE_STDERR_BYTES - 1));
+        let long = failure(WorkerExecutorError::InvocationFailed {
+            error: guest_error(),
+            stderr: format!("dropped{stderr}"),
+        })
+        .unwrap();
+        assert_eq!(
+            long.stderr.unwrap(),
+            "x".repeat(MAX_FAILURE_STDERR_BYTES - 1)
+        );
     }
 
     #[test]
@@ -3748,8 +4517,10 @@ mod tests {
         }
 
         translate_client_text(
-            PublicClientMessage::InputStreamEnd {
+            PublicClientMessage::StreamEnd {
                 channel: 1,
+                direction: PublicStreamDirection::Input,
+                outcome: PublicStreamOutcome::Finished,
                 sequence: DecimalU64(1),
                 version: 1,
             },
@@ -3780,6 +4551,348 @@ mod tests {
                 ..
             }
         ));
+
+        assert!(
+            translate_client_text(
+                PublicClientMessage::StreamEnd {
+                    channel: 1,
+                    direction: PublicStreamDirection::Input,
+                    outcome: PublicStreamOutcome::Failed {
+                        error: golem_common::model::invocation_session_public::PublicStreamError::Interrupted {
+                            message: "changed outcome".into(),
+                        },
+                    },
+                    sequence: DecimalU64(1),
+                    version: 1,
+                },
+                &state,
+            )
+            .await
+            .is_err()
+        );
+        translate_client_text(
+            PublicClientMessage::StreamEnd {
+                channel: 1,
+                direction: PublicStreamDirection::Input,
+                outcome: PublicStreamOutcome::Finished,
+                sequence: DecimalU64(1),
+                version: 1,
+            },
+            &state,
+        )
+        .await
+        .unwrap();
+        admit_input(&state, true).await;
+        let retry_frames = translate_private_response(
+            input_ack(1, durable_offset(2)),
+            &state,
+            &keyring(),
+            &token_bindings(&AuthCtx::system()),
+            keyring().active_key_id(),
+            Uuid::from_u128(2),
+        )
+        .await
+        .unwrap();
+        assert_eq!(retry_frames[0].message, frames[0].message);
+    }
+
+    #[test]
+    async fn typed_stream_terminals_preserve_outcomes_and_directions() {
+        use golem_common::model::durable_stream::{StreamError, StreamTerminal};
+        let declared = golem_common::schema::TypedSchemaValue::new(
+            SchemaGraph {
+                defs: vec![],
+                root: SchemaType::u8(),
+            },
+            SchemaValue::U8(42),
+        );
+        let terminals = vec![
+            StreamTerminal::Finished,
+            StreamTerminal::Failed(StreamError::Failed(Box::new(declared))),
+            StreamTerminal::Failed(StreamError::Trapped("trap details".into())),
+            StreamTerminal::Failed(StreamError::Cancelled),
+            StreamTerminal::Failed(StreamError::Abandoned),
+            StreamTerminal::Failed(StreamError::Interrupted("interruption details".into())),
+            StreamTerminal::Failed(StreamError::ResourceExhausted("budget details".into())),
+            StreamTerminal::ConsumerCancelled { details: None },
+            StreamTerminal::ConsumerCancelled {
+                details: Some("consumer details".into()),
+            },
+        ];
+        for direction in [PublicStreamDirection::Input, PublicStreamDirection::Output] {
+            for terminal in &terminals {
+                if direction == PublicStreamDirection::Input
+                    && !matches!(terminal, StreamTerminal::ConsumerCancelled { .. })
+                {
+                    continue;
+                }
+                let state = active_input_state();
+                let mut state = state.lock().await;
+                state.channels.get_mut(&1).unwrap().direction = direction;
+                let frames = translate_stream_terminal(
+                    &mut state,
+                    StreamEnd {
+                        transport_stream_id: 7,
+                        producer_sequence: 3,
+                        durable_stream_id: Some(proto_uuid(107)),
+                        durable_offset: durable_offset(4),
+                        epoch: 1,
+                        direction: match direction {
+                            PublicStreamDirection::Input => StreamDirection::Input as i32,
+                            PublicStreamDirection::Output => StreamDirection::Output as i32,
+                        },
+                        authored_by: StreamTerminalAuthor::Guest as i32,
+                        outcome: Some(terminal.clone().try_into().unwrap()),
+                    },
+                    &keyring(),
+                )
+                .unwrap();
+                let Message::Text(text) = &frames[0].message else {
+                    panic!("terminal is not text")
+                };
+                let PublicServerMessage::StreamEnd {
+                    direction: actual_direction,
+                    outcome,
+                    sequence,
+                    cursor_token,
+                    version,
+                    ..
+                } = golem_common::model::invocation_session_public::decode_server_text(
+                    text.as_bytes(),
+                )
+                .unwrap()
+                else {
+                    panic!("terminal has the wrong message type")
+                };
+                assert_eq!(actual_direction, direction);
+                assert_eq!(sequence, DecimalU64(3));
+                assert_eq!(version, 1);
+                assert_eq!(StreamTerminal::try_from(outcome).unwrap(), *terminal);
+                assert_eq!(
+                    cursor_token.is_some(),
+                    direction == PublicStreamDirection::Output
+                );
+            }
+        }
+    }
+
+    #[test]
+    async fn input_failures_use_sequential_terminal_acknowledgements() {
+        use golem_common::model::durable_stream::{StreamError, StreamTerminal};
+        for terminal in [
+            StreamTerminal::Failed(StreamError::Cancelled),
+            StreamTerminal::Failed(StreamError::Trapped("input trap".into())),
+            StreamTerminal::Failed(StreamError::Abandoned),
+            StreamTerminal::Failed(StreamError::Interrupted("input interrupted".into())),
+            StreamTerminal::Failed(StreamError::ResourceExhausted("input budget".into())),
+        ] {
+            let state = active_input_state();
+            let translated = translate_client_text(
+                PublicClientMessage::StreamEnd {
+                    channel: 1,
+                    direction: PublicStreamDirection::Input,
+                    sequence: DecimalU64(0),
+                    outcome: terminal.clone().try_into().unwrap(),
+                    version: 1,
+                },
+                &state,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(translated.cancelled_output.is_none());
+            let pending = translated.input.unwrap();
+            assert!(pending.terminal);
+            assert!(pending.byte_charge > 1);
+            assert!(!state.lock().await.channels[&1].terminal);
+            let Some(invocation_request::Request::StreamEnd(end)) = translated.request.request
+            else {
+                panic!("input failure is not a stream end")
+            };
+            assert_eq!(end.direction(), StreamDirection::Input);
+            assert_eq!(end.authored_by(), StreamTerminalAuthor::Guest);
+            assert_eq!(
+                StreamTerminal::try_from(end.outcome.unwrap()).unwrap(),
+                terminal
+            );
+            admit_input(&state, true).await;
+            let frames = translate_private_response(
+                input_ack(0, durable_offset(1)),
+                &state,
+                &keyring(),
+                &token_bindings(&AuthCtx::system()),
+                keyring().active_key_id(),
+                Uuid::new_v4(),
+            )
+            .await
+            .unwrap();
+            let Message::Text(text) = &frames[0].message else {
+                panic!("ACK is not text")
+            };
+            assert!(matches!(
+                golem_common::model::invocation_session_public::decode_server_text(text.as_bytes())
+                    .unwrap(),
+                PublicServerMessage::InputStreamAck {
+                    terminal: true,
+                    highest_contiguous_sequence: DecimalU64(0),
+                    ..
+                }
+            ));
+            assert!(state.lock().await.channels[&1].terminal);
+        }
+    }
+
+    #[test]
+    async fn invalid_client_terminal_roles_and_unknown_outcomes_are_rejected() {
+        for (direction, outcome) in [
+            (
+                PublicStreamDirection::Input,
+                PublicStreamOutcome::ConsumerCancelled { details: None },
+            ),
+            (PublicStreamDirection::Output, PublicStreamOutcome::Finished),
+        ] {
+            let state = active_input_state();
+            state.lock().await.channels.get_mut(&1).unwrap().direction = direction;
+            assert!(
+                translate_client_text(
+                    PublicClientMessage::StreamEnd {
+                        channel: 1,
+                        direction,
+                        sequence: DecimalU64(0),
+                        outcome,
+                        version: 1
+                    },
+                    &state
+                )
+                .await
+                .is_err()
+            );
+        }
+        let state = active_input_state();
+        assert!(
+            translate_client_text(
+                PublicClientMessage::StreamEnd {
+                    channel: 1,
+                    direction: PublicStreamDirection::Output,
+                    sequence: DecimalU64(0),
+                    outcome: PublicStreamOutcome::ConsumerCancelled { details: None },
+                    version: 1
+                },
+                &state
+            )
+            .await
+            .is_err()
+        );
+        assert!(decode_client_text(br#"{"type":"stream-end","channel":1,"direction":"input","sequence":"0","outcome":{"kind":"unknown"},"version":1}"#).is_err());
+        let mut state = state.lock().await;
+        assert!(
+            translate_stream_terminal(
+                &mut state,
+                StreamEnd {
+                    transport_stream_id: 7,
+                    direction: StreamDirection::Input as i32,
+                    outcome: Some(golem_api_grpc::proto::golem::worker::StreamTerminal {
+                        terminal: None
+                    }),
+                    ..Default::default()
+                },
+                &keyring()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    async fn closed_or_dropped_websockets_only_detach_the_request_stream() {
+        for ending in 0..3 {
+            let state = active_input_state();
+            let budgets = SessionBudgets::new();
+            let messages = match ending {
+                0 => vec![Ok(AdmittedMessage {
+                    message: Message::Close(None),
+                    admission: budgets.admit_inbound_frame(1).await.unwrap(),
+                })],
+                1 => vec![Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "socket dropped",
+                ))],
+                _ => vec![],
+            };
+            let (requests, mut received) = mpsc::channel(1);
+            let (sender, mut outgoing) = mpsc::channel(1);
+            handle_client_messages(
+                futures::stream::iter(messages),
+                requests,
+                Outbound {
+                    sender,
+                    budgets: budgets.clone(),
+                },
+                state.clone(),
+                budgets,
+                Uuid::new_v4(),
+            )
+            .await;
+            assert!(
+                received.recv().await.is_none(),
+                "socket loss synthesized a request"
+            );
+            assert!(
+                outgoing.recv().await.is_none(),
+                "socket loss synthesized a public terminal"
+            );
+            assert!(!state.lock().await.channels[&1].terminal);
+        }
+    }
+
+    #[test]
+    #[test_r::timeout("15s")]
+    async fn input_terminal_of_an_invalid_item_reaches_the_executor_when_the_client_closes() {
+        let state = active_input_state_with_schema(restricted_u8());
+        let budgets = SessionBudgets::new();
+        let mut messages = Vec::new();
+        for item in [input_item(0, 11), input_item(1, 9)] {
+            messages.push(Ok(AdmittedMessage {
+                message: Message::text(encode_client_text(&item).unwrap()),
+                admission: budgets.admit_inbound_frame(1).await.unwrap(),
+            }));
+        }
+        messages.push(Ok(AdmittedMessage {
+            message: Message::Close(None),
+            admission: budgets.admit_inbound_frame(1).await.unwrap(),
+        }));
+        // The executor has not acknowledged anything when the client closes.
+        let (requests, mut received) = mpsc::channel(4);
+        let (sender, mut outgoing) = mpsc::channel(4);
+        handle_client_messages(
+            futures::stream::iter(messages),
+            requests,
+            Outbound {
+                sender,
+                budgets: budgets.clone(),
+            },
+            state.clone(),
+            budgets,
+            Uuid::new_v4(),
+        )
+        .await;
+        let Some(invocation_request::Request::InputItem(item)) =
+            received.recv().await.unwrap().request.request
+        else {
+            panic!("the valid item was not forwarded")
+        };
+        assert_eq!(item.sequence, 0);
+        let Some(invocation_request::Request::StreamEnd(end)) =
+            received.recv().await.unwrap().request.request
+        else {
+            panic!("the input terminal was not forwarded before the request stream ended")
+        };
+        assert_eq!(end.producer_sequence, 1);
+        assert_eq!(end.authored_by(), StreamTerminalAuthor::Protocol);
+        assert!(received.recv().await.is_none());
+        assert!(
+            outgoing.recv().await.is_none(),
+            "the invalid item was rejected instead of ending its input"
+        );
     }
 
     #[test]
@@ -3799,13 +4912,19 @@ mod tests {
     fn acceptance_pins_executor_revision_and_exposes_native_byte_roots() {
         let keyring = keyring();
         let bindings = token_bindings(&AuthCtx::system());
-        for (native, revision) in [(false, None), (false, Some(17)), (true, Some(9))] {
+        for (native, standalone, revision) in [
+            (false, false, None),
+            (false, false, Some(17)),
+            (true, false, Some(9)),
+            (true, true, Some(9)),
+        ] {
             let mut state = AdapterState::new();
+            state.standalone_tool = standalone;
             state.graph = Some(SchemaGraph::empty());
             state.identity = Some(SessionAgentIdentity {
                 component_id: Uuid::from_u128(20),
-                component_revision: 12,
-                agent_id: "agent".to_string(),
+                component_revision: Some(12),
+                agent_id: session_agent_id(),
                 target: if native {
                     SessionInvocationTarget::ExternalTool {
                         tool_name: "tool".to_string(),
@@ -3861,7 +4980,23 @@ mod tests {
                 Uuid::from_u128(2),
             )
             .unwrap();
+            let wire = serde_json::to_value(&accepted).unwrap();
+            assert_eq!(
+                wire["invocationId"],
+                format!(
+                    "{}.{}",
+                    if standalone {
+                        "tool".to_string()
+                    } else {
+                        session_agent_id().to_string()
+                    },
+                    InvocationId(Uuid::from_u128(5)),
+                ),
+            );
             let PublicServerMessage::InvocationAccepted {
+                idempotency_key,
+                agent_id: accepted_agent_id,
+                invocation_id,
                 mappings,
                 session_token,
                 ..
@@ -3869,6 +5004,17 @@ mod tests {
             else {
                 panic!("expected acceptance")
             };
+            assert_eq!(
+                invocation_id.to_string(),
+                format!(
+                    "{}.{idempotency_key}",
+                    if standalone {
+                        "tool".to_string()
+                    } else {
+                        accepted_agent_id.to_string()
+                    }
+                ),
+            );
             let verified = keyring
                 .verify(
                     &session_token,
@@ -3880,11 +5026,22 @@ mod tests {
             let InvocationSessionTokenPayload::Session(session) = verified.payload else {
                 panic!("expected session token")
             };
+            assert_eq!(idempotency_key, InvocationId(Uuid::from_u128(5)));
+            assert_eq!(session.idempotency_key, idempotency_key.to_string());
+            let agent_id: golem_common::model::AgentId = proto_agent_id().try_into().unwrap();
+            assert_eq!(accepted_agent_id, agent_id);
+            assert_eq!(
+                session.logical_invocation_id,
+                Uuid::new_v5(
+                    &Uuid::NAMESPACE_URL,
+                    format!("{agent_id}\0{idempotency_key}\0{}", Uuid::from_u128(4)).as_bytes(),
+                )
+            );
             assert_eq!(
                 decode_session_agent_identity(&session.agent)
                     .unwrap()
                     .component_revision,
-                revision.unwrap_or(12)
+                revision.or(Some(12))
             );
             assert_eq!(mappings.len(), if native { 2 } else { 0 });
             if native {
@@ -3904,6 +5061,87 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn acceptance_carries_the_input_outcome_that_the_server_selected() {
+        use golem_common::model::durable_stream::{StreamError, StreamTerminal};
+        let keyring = keyring();
+        let bindings = token_bindings(&AuthCtx::system());
+        for terminal in [true, false] {
+            let mut state = AdapterState::new();
+            state.identity = Some(SessionAgentIdentity {
+                component_id: Uuid::from_u128(20),
+                component_revision: Some(12),
+                agent_id: session_agent_id(),
+                target: SessionInvocationTarget::ExternalTool {
+                    tool_name: "tool".to_string(),
+                    command_path: vec!["run".to_string()],
+                },
+            });
+            state.application = Some("app".to_string());
+            state.environment = Some("env".to_string());
+            let schema = SchemaType::u8();
+            let graph = SchemaGraph {
+                defs: Vec::new(),
+                root: SchemaType::stream(Some(schema.clone())),
+            };
+            state.graph = Some(graph.clone());
+            let fingerprint = schema_fingerprint_v1(&graph, Some(&schema)).unwrap().0;
+            let mut stdin = private_mapping(7, StreamMappingRole::Input, fingerprint);
+            stdin.tool_byte_stream_role = Some(ToolByteStreamRole::Stdin as i32);
+            stdin.high_water = Some(golem_api_grpc::proto::golem::worker::InputStreamHighWater {
+                highest_contiguous_sequence: 2,
+                resulting_offset: durable_offset(2),
+                terminal,
+                server_outcome: Some(
+                    StreamTerminal::Failed(StreamError::Interrupted(
+                        "input item 2 does not satisfy the element schema".to_string(),
+                    ))
+                    .try_into()
+                    .unwrap(),
+                ),
+            });
+            let accepted = translate_accepted(
+                &mut state,
+                InvocationAccepted {
+                    agent_id: Some(proto_agent_id()),
+                    idempotency_key: idempotency_key(),
+                    component_revision: Some(12),
+                    attachment_id: Some(proto_uuid(1)),
+                    attempt_id: Some(proto_uuid(2)),
+                    epoch: 1,
+                    callee_fingerprint: Some(proto_uuid(4)),
+                    tool_name: Some("tool".to_string()),
+                    command_path: vec!["run".to_string()],
+                    stream_mappings: vec![stdin],
+                    ..Default::default()
+                },
+                &keyring,
+                &bindings,
+                keyring.active_key_id(),
+                Uuid::from_u128(2),
+            );
+            if !terminal {
+                assert!(accepted.is_err(), "an open high-water carried an outcome");
+                continue;
+            }
+            let PublicServerMessage::InvocationAccepted { mappings, .. } = accepted.unwrap() else {
+                panic!("expected acceptance")
+            };
+            assert_eq!(
+                mappings[0].input_high_water,
+                Some(PublicInputHighWater {
+                    sequence: DecimalU64(2),
+                    terminal: true,
+                    outcome: Some(PublicStreamOutcome::Failed {
+                        error: PublicStreamError::Interrupted {
+                            message: "input item 2 does not satisfy the element schema".to_string(),
+                        },
+                    }),
+                })
+            );
         }
     }
 
@@ -3940,8 +5178,8 @@ mod tests {
         let mut state = AdapterState::new();
         state.identity = Some(SessionAgentIdentity {
             component_id: Uuid::from_u128(20),
-            component_revision: 12,
-            agent_id: "agent".to_string(),
+            component_revision: Some(12),
+            agent_id: session_agent_id(),
             target: SessionInvocationTarget::Method {
                 agent_type: "test-agent".to_string(),
                 method: "run".to_string(),
@@ -4048,16 +5286,25 @@ mod tests {
             min_bytes: Some(2),
             max_bytes: Some(3),
         });
-        let restricted_binary = active_input_state_with_schema(binary_schema);
-        for (payload, mime_type) in [
-            (vec![1], Some("application/octet-stream".to_string())),
-            (vec![1, 2], Some("text/plain".to_string())),
+        let restricted_binary = active_input_state_with_schema(binary_schema.clone());
+        for (payload, mime_type, diagnostic) in [
+            (
+                vec![1],
+                Some("application/octet-stream".to_string()),
+                "below min-bytes 2",
+            ),
+            (
+                vec![1, 2],
+                Some("text/plain".to_string()),
+                "mime-type not in the allow-list",
+            ),
             (
                 vec![1, 2, 3, 4],
                 Some("application/octet-stream".to_string()),
+                "above max-bytes 3",
             ),
         ] {
-            let Err(error) = translate_client_binary(
+            let translated = translate_client_binary(
                 BinaryMessage {
                     metadata: BinaryMessageMetadata {
                         channel: 1,
@@ -4070,13 +5317,12 @@ mod tests {
                     },
                     payload,
                 },
-                &restricted_binary,
+                &active_input_state_with_schema(binary_schema.clone()),
             )
             .await
-            else {
-                panic!("binary value outside its schema restrictions was accepted")
-            };
-            assert_eq!(error.code, PublicErrorCode::ValidationError);
+            .unwrap();
+            let message = assert_ends_input_at_invalid_item(translated, 0, diagnostic);
+            assert!(!message.contains("text/plain"), "{message}");
         }
 
         translate_client_binary(
@@ -4097,15 +5343,7 @@ mod tests {
         .await
         .unwrap();
 
-        let restricted_u8 = SchemaType::U8 {
-            restrictions: Some(NumericRestrictions {
-                min: Some(NumericBound::Unsigned(10)),
-                max: Some(NumericBound::Unsigned(20)),
-                unit: None,
-            }),
-            metadata: MetadataEnvelope::default(),
-        };
-        let Err(error) = translate_client_binary(
+        let translated = translate_client_binary(
             BinaryMessage {
                 metadata: BinaryMessageMetadata {
                     channel: 1,
@@ -4118,13 +5356,11 @@ mod tests {
                 },
                 payload: vec![9],
             },
-            &active_input_state_with_schema(restricted_u8),
+            &active_input_state_with_schema(restricted_u8()),
         )
         .await
-        else {
-            panic!("packed u8 value outside its numeric restrictions was accepted")
-        };
-        assert_eq!(error.code, PublicErrorCode::ValidationError);
+        .unwrap();
+        assert_ends_input_at_invalid_item(translated, 0, "below minimum 10");
 
         let maximum_binary = translate_client_binary(
             BinaryMessage {
@@ -4142,6 +5378,8 @@ mod tests {
             &active_input_state_with_schema(SchemaType::binary(BinaryRestrictions::default())),
         )
         .await
+        .unwrap()
+        .pop()
         .unwrap();
         let pending = maximum_binary.input.unwrap();
         assert_eq!(pending.byte_charge, MAX_LOGICAL_VALUE_SIZE);
@@ -4232,8 +5470,312 @@ mod tests {
         assert!(matches!(terminal.message, Message::Text(text) if text == "terminal"));
     }
 
+    /// The state of a method session once its component revision is selected: the pinned graph
+    /// is the record of the method's input, and the method returns a stream of numbers.
+    fn selected_method_state() -> AdapterState {
+        let mut state = AdapterState::new();
+        state.graph = Some(SchemaGraph {
+            defs: Vec::new(),
+            root: SchemaType::record_from_fields([("count", SchemaType::u32())]),
+        });
+        state.output_schema = Some(SchemaType::stream(Some(SchemaType::f64())));
+        state.identity = Some(SessionAgentIdentity {
+            component_id: Uuid::from_u128(20),
+            component_revision: None,
+            agent_id: session_agent_id(),
+            target: SessionInvocationTarget::Method {
+                agent_type: "test-agent".to_string(),
+                method: "run".to_string(),
+            },
+        });
+        state.application = Some("app".to_string());
+        state.environment = Some("env".to_string());
+        state
+            .protocol_state
+            .validate_trusted_request(&request(invocation_request::Request::Start(
+                InvocationStart {
+                    method_name: Some("run".to_string()),
+                    input: Some(ProtoSchemaValue {
+                        value: Some(schema_value::Value::U8Value(1)),
+                    }),
+                    idempotency_key: request_idempotency_key(),
+                    ..Default::default()
+                },
+            )))
+            .unwrap();
+        state
+    }
+
+    fn method_attempt_id() -> Uuid {
+        "00000000-0000-4000-8000-000000000002".parse().unwrap()
+    }
+
+    fn stream_fingerprint(element: SchemaType) -> [u8; 32] {
+        schema_fingerprint_v1(&SchemaGraph::empty(), Some(&element))
+            .unwrap()
+            .0
+    }
+
+    fn method_acceptance(
+        attempt_id: Uuid,
+        component_revision: Option<u64>,
+        stream_mappings: Vec<DurableStreamMapping>,
+    ) -> InvocationAccepted {
+        InvocationAccepted {
+            agent_id: Some(proto_agent_id()),
+            idempotency_key: idempotency_key(),
+            component_revision,
+            attachment_id: Some(proto_uuid(1)),
+            attempt_id: Some(attempt_id.into()),
+            epoch: 1,
+            stream_mappings,
+            environment_id: Some(EnvironmentId {
+                value: Some(proto_uuid(3)),
+            }),
+            callee_fingerprint: Some(proto_uuid(4)),
+            method_name: Some("run".to_string()),
+            ..Default::default()
+        }
+    }
+
+    /// An acceptance, a readiness after queueing and the acceptance of a resume can carry the
+    /// result stream, when the agent registered it before the executor answered. Its element
+    /// schema is in the method's output schema, not in the pinned input graph.
     #[test]
-    async fn fatal_failure_terminalizes_all_open_streams_before_finishing() {
+    async fn an_output_stream_that_the_acceptance_announces_resolves_against_the_output_schema() {
+        let keyring = keyring();
+        let bindings = token_bindings(&AuthCtx::system());
+        let attempt_id = method_attempt_id();
+        let output = private_mapping(
+            8,
+            StreamMappingRole::Output,
+            stream_fingerprint(SchemaType::f64()),
+        );
+        for queued in [false, true] {
+            let state = Arc::new(Mutex::new(selected_method_state()));
+            let translate = |response| {
+                translate_private_response(
+                    InvocationResponse {
+                        response: Some(response),
+                    },
+                    &state,
+                    &keyring,
+                    &bindings,
+                    keyring.active_key_id(),
+                    attempt_id,
+                )
+            };
+            if queued {
+                translate(invocation_response::Response::Accepted(method_acceptance(
+                    attempt_id,
+                    None,
+                    Vec::new(),
+                )))
+                .await
+                .unwrap();
+            }
+            let accepted = method_acceptance(attempt_id, Some(12), vec![output.clone()]);
+            let frames = translate(if queued {
+                invocation_response::Response::Ready(accepted)
+            } else {
+                invocation_response::Response::Accepted(accepted)
+            })
+            .await
+            .unwrap_or_else(|error| panic!("queued={queued}: {error:?}"));
+            let Message::Text(text) = &frames[0].message else {
+                panic!("acceptance was not text")
+            };
+            let mappings = match golem_common::model::invocation_session_public::decode_server_text(
+                text.as_bytes(),
+            )
+            .unwrap()
+            {
+                PublicServerMessage::InvocationAccepted { mappings, .. } if !queued => mappings,
+                PublicServerMessage::InvocationReady { mappings, .. } if queued => mappings,
+                other => panic!("queued={queued}: unexpected message {other:?}"),
+            };
+            let output_mapping = mappings
+                .iter()
+                .find(|mapping| mapping.direction == PublicStreamDirection::Output)
+                .expect("the acceptance exposes the result stream");
+
+            // The result names the stream that the acceptance exposed, with the same token.
+            let frames = translate(invocation_response::Response::Result(
+                InvocationSessionResult {
+                    result: Some(invocation_session_result::Result::MethodResult(
+                        stream_value(8),
+                    )),
+                    component_revision: Some(12),
+                    agent_id: Some(proto_agent_id()),
+                    idempotency_key: idempotency_key(),
+                    new_stream_mappings: vec![output.clone()],
+                    ..Default::default()
+                },
+            ))
+            .await
+            .unwrap_or_else(|error| panic!("queued={queued}: {error:?}"));
+            let Message::Text(text) = &frames[0].message else {
+                panic!("result was not text")
+            };
+            let PublicServerMessage::InvocationResult { mappings, .. } =
+                golem_common::model::invocation_session_public::decode_server_text(text.as_bytes())
+                    .unwrap()
+            else {
+                panic!("result translated to the wrong public message")
+            };
+            assert_eq!(mappings.len(), 1);
+            assert_eq!(mappings[0].channel, output_mapping.channel);
+            assert_eq!(mappings[0].stream_token, output_mapping.stream_token);
+        }
+    }
+
+    /// The messages that the adapter sends for `responses` on a method session.
+    async fn messages_for_responses(
+        attempt_id: Uuid,
+        responses: Vec<Result<InvocationResponse, tonic::Status>>,
+    ) -> Vec<Message> {
+        let state = Arc::new(Mutex::new(selected_method_state()));
+        let (sender, mut receiver) = mpsc::channel(8);
+        let outbound = Outbound {
+            sender,
+            budgets: SessionBudgets::new(),
+        };
+        handle_private_responses(
+            futures::stream::iter(responses),
+            None,
+            outbound,
+            state,
+            Arc::new(keyring()),
+            token_bindings(&AuthCtx::system()),
+            keyring().active_key_id().to_string(),
+            attempt_id,
+        )
+        .await;
+        let mut messages = Vec::new();
+        while let Some(queued) = receiver.recv().await {
+            messages.push(queued.message);
+        }
+        messages
+    }
+
+    fn decode_public(message: &Message) -> PublicServerMessage {
+        let Message::Text(text) = message else {
+            panic!("expected a text message, got {message:?}")
+        };
+        golem_common::model::invocation_session_public::decode_server_text(text.as_bytes()).unwrap()
+    }
+
+    /// A stream schema that the pinned schemas do not contain makes every resume fail the same
+    /// way, so the attempt ends with a rejection that the client does not retry, also after
+    /// acceptance.
+    #[test]
+    async fn an_unresolvable_stream_schema_ends_the_attempt_without_a_retry() {
+        let attempt_id = method_attempt_id();
+        // No stream of the method has this element schema.
+        let unknown = private_mapping(
+            8,
+            StreamMappingRole::Output,
+            stream_fingerprint(SchemaType::bool()),
+        );
+        let messages = messages_for_responses(
+            attempt_id,
+            vec![
+                Ok(InvocationResponse {
+                    response: Some(invocation_response::Response::Accepted(method_acceptance(
+                        attempt_id,
+                        None,
+                        Vec::new(),
+                    ))),
+                }),
+                Ok(InvocationResponse {
+                    response: Some(invocation_response::Response::Ready(method_acceptance(
+                        attempt_id,
+                        Some(12),
+                        vec![unknown],
+                    ))),
+                }),
+            ],
+        )
+        .await;
+
+        assert_eq!(messages.len(), 3, "{messages:?}");
+        assert!(matches!(
+            decode_public(&messages[0]),
+            PublicServerMessage::InvocationAccepted { .. }
+        ));
+        match decode_public(&messages[1]) {
+            PublicServerMessage::InvocationRejected {
+                attempt_id: rejected_attempt,
+                code,
+                retryable,
+                ..
+            } => {
+                assert_eq!(rejected_attempt, Some(attempt_id));
+                assert_eq!(code, PublicErrorCode::InternalError);
+                assert!(!retryable);
+            }
+            other => panic!("expected a rejection, got {other:?}"),
+        }
+        assert!(matches!(
+            &messages[2],
+            Message::Close(Some((CloseCode::Error, _)))
+        ));
+    }
+
+    /// A translation error that comes from the state of this connection need not repeat on a
+    /// resume, so after acceptance the adapter closes the socket for a resume and sends no
+    /// rejection.
+    #[test]
+    async fn a_connection_state_error_after_acceptance_lets_the_client_resume() {
+        let attempt_id = method_attempt_id();
+        let output = private_mapping(
+            8,
+            StreamMappingRole::Output,
+            stream_fingerprint(SchemaType::f64()),
+        );
+        let mut rebound = output.clone();
+        rebound.handle.as_mut().unwrap().stream_id = Some(proto_uuid(999));
+        let messages = messages_for_responses(
+            attempt_id,
+            vec![
+                Ok(InvocationResponse {
+                    response: Some(invocation_response::Response::Accepted(method_acceptance(
+                        attempt_id,
+                        Some(12),
+                        vec![output],
+                    ))),
+                }),
+                Ok(InvocationResponse {
+                    response: Some(invocation_response::Response::Result(
+                        InvocationSessionResult {
+                            result: Some(invocation_session_result::Result::MethodResult(
+                                stream_value(8),
+                            )),
+                            component_revision: Some(12),
+                            agent_id: Some(proto_agent_id()),
+                            idempotency_key: idempotency_key(),
+                            new_stream_mappings: vec![rebound],
+                            ..Default::default()
+                        },
+                    )),
+                }),
+            ],
+        )
+        .await;
+
+        assert_eq!(messages.len(), 2, "{messages:?}");
+        assert!(matches!(
+            decode_public(&messages[0]),
+            PublicServerMessage::InvocationAccepted { .. }
+        ));
+        assert!(matches!(
+            &messages[1],
+            Message::Close(Some((CloseCode::Error, reason))) if reason == "session attachment failed"
+        ));
+    }
+
+    #[test]
+    async fn backend_transport_loss_detaches_without_inventing_completion() {
         let mut state = AdapterState::new();
         state.tokens = Some(TokenContext {
             bindings: token_bindings(&AuthCtx::system()),
@@ -4258,50 +5800,44 @@ mod tests {
                     pending_input: VecDeque::new(),
                     exposed: true,
                     terminal: false,
+                    invalid_input: None,
                 },
             );
         }
         let state = Arc::new(Mutex::new(state));
-        let budgets = SessionBudgets::new();
-        let (sender, mut receiver) = mpsc::channel(8);
-        let outbound = Outbound { sender, budgets };
-        fail_session(
-            &outbound,
-            &state,
-            Uuid::from_u128(2),
-            PublicErrorCode::InvocationFailed,
-        )
-        .await;
+        for responses in [
+            Vec::new(),
+            vec![Err(tonic::Status::unavailable("backend disconnected"))],
+        ] {
+            let budgets = SessionBudgets::new();
+            let (sender, mut receiver) = mpsc::channel(8);
+            let outbound = Outbound { sender, budgets };
+            handle_private_responses(
+                futures::stream::iter(responses),
+                None,
+                outbound,
+                state.clone(),
+                Arc::new(keyring()),
+                token_bindings(&AuthCtx::system()),
+                keyring().active_key_id().to_string(),
+                Uuid::from_u128(2),
+            )
+            .await;
 
-        let mut cancelled = HashSet::new();
-        for _ in 0..2 {
-            let Message::Text(text) = receiver.recv().await.unwrap().message else {
-                panic!("stream terminal was not text")
-            };
-            let PublicServerMessage::StreamCancel {
-                channel,
-                reason: PublicServerCancelReason::InvocationFailed,
-                ..
-            } = golem_common::model::invocation_session_public::decode_server_text(text.as_bytes())
-                .unwrap()
-            else {
-                panic!("fatal stream terminal had the wrong shape")
-            };
-            cancelled.insert(channel);
+            assert!(matches!(
+                receiver.recv().await.unwrap().message,
+                Message::Close(Some((CloseCode::Error, _)))
+            ));
+            assert!(receiver.recv().await.is_none());
+            assert!(
+                state
+                    .lock()
+                    .await
+                    .channels
+                    .values()
+                    .all(|channel| !channel.terminal)
+            );
         }
-        assert_eq!(cancelled, HashSet::from([1, 2]));
-        let Message::Text(text) = receiver.recv().await.unwrap().message else {
-            panic!("invocation terminal was not text")
-        };
-        assert!(matches!(
-            golem_common::model::invocation_session_public::decode_server_text(text.as_bytes())
-                .unwrap(),
-            PublicServerMessage::InvocationFinished { .. }
-        ));
-        assert!(matches!(
-            receiver.recv().await.unwrap().message,
-            Message::Close(Some((CloseCode::Normal, _)))
-        ));
     }
 
     #[test]
@@ -4322,7 +5858,7 @@ mod tests {
                     input: Some(ProtoSchemaValue {
                         value: Some(schema_value::Value::U8Value(1)),
                     }),
-                    idempotency_key: idempotency_key(),
+                    idempotency_key: request_idempotency_key(),
                     ..Default::default()
                 },
             )))
@@ -4366,9 +5902,16 @@ mod tests {
             .unwrap();
         protocol_state
             .validate_response(&InvocationResponse {
-                response: Some(invocation_response::Response::OutputEnd(OutputStreamEnd {
+                response: Some(invocation_response::Response::StreamEnd(StreamEnd {
                     transport_stream_id: 8,
                     producer_sequence: 0,
+                    direction: StreamDirection::Output as i32,
+                    authored_by: StreamTerminalAuthor::Guest as i32,
+                    outcome: Some(
+                        golem_common::model::durable_stream::StreamTerminal::Finished
+                            .try_into()
+                            .unwrap(),
+                    ),
                     durable_stream_id: Some(proto_uuid(108)),
                     durable_offset: durable_offset(1),
                     epoch: 1,
@@ -4384,6 +5927,7 @@ mod tests {
         };
         let state = Arc::new(Mutex::new(AdapterState {
             protocol_state,
+            standalone_tool: false,
             graph: Some(graph),
             output_schema: None,
             identity: None,
@@ -4404,10 +5948,12 @@ mod tests {
                     pending_input: VecDeque::new(),
                     exposed: true,
                     terminal: true,
+                    invalid_input: None,
                 },
             )]),
             channel_by_transport: HashMap::from([(8, 1)]),
             provisional_refs: HashMap::new(),
+            raw_input: None,
             private_mappings: HashMap::new(),
             byte_roles: HashMap::new(),
             tokens: None,
@@ -4415,15 +5961,83 @@ mod tests {
         }));
 
         translate_client_text(
-            PublicClientMessage::StreamCancel {
+            PublicClientMessage::StreamEnd {
                 channel: 1,
-                reason: PublicClientCancelReason::ConsumerDrop,
+                direction: PublicStreamDirection::Output,
+                sequence: DecimalU64(0),
+                outcome: PublicStreamOutcome::ConsumerCancelled { details: None },
                 version: 1,
             },
             &state,
         )
         .await
         .expect("a received cancellation may race with a terminal not yet observed by the client");
+    }
+
+    #[test]
+    fn method_results_distinguish_unit_from_an_explicit_empty_tuple() {
+        for output_schema in [None, Some(SchemaType::tuple(Vec::new()))] {
+            let mut state = AdapterState::new();
+            state.graph = Some(SchemaGraph::anonymous(SchemaType::tuple(Vec::new())));
+            state.output_schema = output_schema.clone();
+            let value: ProtoSchemaValue = SchemaValue::Tuple {
+                elements: Vec::new(),
+            }
+            .try_into()
+            .unwrap();
+            let frames = translate_result(
+                &mut state,
+                InvocationSessionResult {
+                    result: Some(invocation_session_result::Result::MethodResult(value)),
+                    ..Default::default()
+                },
+                &keyring(),
+            )
+            .unwrap();
+            let Message::Text(text) = &frames[0].message else {
+                panic!("method result was not text")
+            };
+            let PublicServerMessage::InvocationResult {
+                result, mappings, ..
+            } = golem_common::model::invocation_session_public::decode_server_text(text.as_bytes())
+                .unwrap()
+            else {
+                panic!("method result translated to the wrong public message")
+            };
+            assert!(mappings.is_empty());
+            match (output_schema, *result) {
+                (None, PublicInvocationResult::None) => {}
+                (Some(schema), PublicInvocationResult::Value { graph, value }) => {
+                    assert_eq!(graph.root, schema);
+                    assert_eq!(
+                        value,
+                        serde_json::json!({ "kind": "tuple", "value": { "elements": [] } })
+                    );
+                }
+                other => panic!("method result did not match its output schema: {other:?}"),
+            }
+        }
+
+        for value in [
+            SchemaValue::U8(7),
+            SchemaValue::Tuple {
+                elements: vec![SchemaValue::U8(7)],
+            },
+        ] {
+            let Err(error) = translate_result(
+                &mut AdapterState::new(),
+                InvocationSessionResult {
+                    result: Some(invocation_session_result::Result::MethodResult(
+                        value.try_into().unwrap(),
+                    )),
+                    ..Default::default()
+                },
+                &keyring(),
+            ) else {
+                panic!("unit method accepted a non-unit value")
+            };
+            assert_eq!(error.code, PublicErrorCode::ProtocolError);
+        }
     }
 
     #[test]
@@ -4440,8 +6054,8 @@ mod tests {
         state.output_schema = Some(SchemaType::stream(Some(SchemaType::u8())));
         state.identity = Some(SessionAgentIdentity {
             component_id: Uuid::from_u128(20),
-            component_revision: 12,
-            agent_id: "agent".to_string(),
+            component_revision: Some(12),
+            agent_id: session_agent_id(),
             target: SessionInvocationTarget::Method {
                 agent_type: "test-agent".to_string(),
                 method: "run".to_string(),
@@ -4457,7 +6071,7 @@ mod tests {
                     input: Some(ProtoSchemaValue {
                         value: Some(schema_value::Value::U8Value(1)),
                     }),
-                    idempotency_key: idempotency_key(),
+                    idempotency_key: request_idempotency_key(),
                     ..Default::default()
                 },
             )))
@@ -4683,16 +6297,24 @@ mod tests {
         assert_eq!(error.code, PublicErrorCode::StreamConflict);
 
         let output_error = InvocationResponse {
-            response: Some(invocation_response::Response::OutputError(
-                OutputStreamError {
-                    transport_stream_id: 8,
-                    producer_sequence: 3,
-                    details: "upstream failed".to_string(),
-                    durable_stream_id: Some(proto_uuid(108)),
-                    durable_offset: durable_offset(2),
-                    epoch: 1,
-                },
-            )),
+            response: Some(invocation_response::Response::StreamEnd(StreamEnd {
+                transport_stream_id: 8,
+                producer_sequence: 3,
+                direction: StreamDirection::Output as i32,
+                authored_by: StreamTerminalAuthor::Guest as i32,
+                outcome: Some(
+                    golem_common::model::durable_stream::StreamTerminal::Failed(
+                        golem_common::model::durable_stream::StreamError::Trapped(
+                            "upstream failed".to_string(),
+                        ),
+                    )
+                    .try_into()
+                    .unwrap(),
+                ),
+                durable_stream_id: Some(proto_uuid(108)),
+                durable_offset: durable_offset(2),
+                epoch: 1,
+            })),
         };
         let error_frames = translate_private_response(
             output_error,
@@ -4708,18 +6330,19 @@ mod tests {
         let Message::Text(error_text) = &error_frames[0].message else {
             panic!("output error was not text")
         };
-        assert!(!error_text.contains("upstream failed"));
+        assert!(error_text.contains("upstream failed"));
         assert!(matches!(
             golem_common::model::invocation_session_public::decode_server_text(
                 error_text.as_bytes()
             )
             .unwrap(),
-            PublicServerMessage::OutputStreamEnd {
+            PublicServerMessage::StreamEnd {
                 channel: 1,
+                direction: PublicStreamDirection::Output,
                 sequence: DecimalU64(3),
-                outcome: PublicOutputStreamOutcome::Error {
-                    code: PublicErrorCode::ProducerError,
-                    ..
+                outcome: PublicStreamOutcome::Failed {
+                    error:
+                        golem_common::model::invocation_session_public::PublicStreamError::Trapped { .. },
                 },
                 ..
             }
@@ -4733,8 +6356,8 @@ mod tests {
         let logical_invocation_id = Uuid::from_u128(10);
         let identity = SessionAgentIdentity {
             component_id: Uuid::from_u128(20),
-            component_revision: 12,
-            agent_id: "agent".to_string(),
+            component_revision: Some(12),
+            agent_id: session_agent_id(),
             target: SessionInvocationTarget::Method {
                 agent_type: "test-agent".to_string(),
                 method: "run".to_string(),
@@ -4744,7 +6367,7 @@ mod tests {
             application: "app".to_string(),
             environment: "env".to_string(),
             agent: encode_session_agent_identity(&identity).unwrap(),
-            idempotency_key: "session-key".to_string(),
+            idempotency_key: InvocationId(Uuid::from_u128(5)).to_string(),
             logical_invocation_id,
             attachment_id: Uuid::from_u128(1),
             expected_attachment_generation: 1,
@@ -4772,7 +6395,7 @@ mod tests {
             version: 1,
         };
         let budgets = SessionBudgets::new();
-        let message = Message::text(encode_text(&message).unwrap());
+        let message = Message::text(encode_client_text(&message).unwrap());
         let admission = budgets
             .admit_inbound_frame(message_size(&message))
             .await
@@ -4784,13 +6407,20 @@ mod tests {
             sender,
             budgets: budgets.clone(),
         };
-        let initial = receive_initial(&mut websocket, &outbound, &keyring, &bindings)
-            .await
-            .unwrap()
-            .unwrap();
+        let initial = receive_initial(
+            &mut websocket,
+            &outbound,
+            &keyring,
+            &bindings,
+            session_environment_id(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         let InitialMessage::Resume { resume, .. } = initial else {
             panic!("resume message was decoded as a start")
         };
+        assert_eq!(resume.environment_id, session_environment_id());
         assert_eq!(resume.identity, identity);
         assert_eq!(resume.operation, ResumeOperation::Takeover);
         assert_eq!(resume.cursors.len(), 1);
@@ -4814,8 +6444,8 @@ mod tests {
         let logical_invocation_id = Uuid::from_u128(10);
         let identity = SessionAgentIdentity {
             component_id: Uuid::from_u128(20),
-            component_revision: 12,
-            agent_id: "agent".to_string(),
+            component_revision: Some(12),
+            agent_id: session_agent_id(),
             target: SessionInvocationTarget::Method {
                 agent_type: "test-agent".to_string(),
                 method: "run".to_string(),
@@ -4825,7 +6455,7 @@ mod tests {
             application: "app".to_string(),
             environment: "env".to_string(),
             agent: encode_session_agent_identity(&identity).unwrap(),
-            idempotency_key: "session-key".to_string(),
+            idempotency_key: InvocationId(Uuid::from_u128(5)).to_string(),
             logical_invocation_id,
             attachment_id: Uuid::from_u128(1),
             expected_attachment_generation: 1,
@@ -4858,7 +6488,7 @@ mod tests {
             version: 1,
         };
         let budgets = SessionBudgets::new();
-        let message = Message::text(encode_text(&message).unwrap());
+        let message = Message::text(encode_client_text(&message).unwrap());
         let admission = budgets
             .admit_inbound_frame(message_size(&message))
             .await
@@ -4870,7 +6500,15 @@ mod tests {
             sender,
             budgets: budgets.clone(),
         };
-        match receive_initial(&mut websocket, &outbound, &keyring, &bindings).await {
+        match receive_initial(
+            &mut websocket,
+            &outbound,
+            &keyring,
+            &bindings,
+            session_environment_id(),
+        )
+        .await
+        {
             Ok(Some(InitialMessage::Resume { resume, .. })) => Ok(resume),
             Ok(_) => panic!("resume message was not decoded as a resume"),
             Err(()) => {
@@ -4907,7 +6545,7 @@ mod tests {
                 operation: resume.operation as i32,
                 cursors,
                 auth_ctx: None,
-                principal: None,
+                caller: Some(golem_common::model::caller::Caller::anonymous().into()),
             })),
         }
     }

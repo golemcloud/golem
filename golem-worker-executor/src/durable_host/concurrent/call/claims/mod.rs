@@ -13,40 +13,76 @@
 // limitations under the License.
 
 use super::*;
+use crate::durable_host::call_coordinator::process_pending_replay_events_initiation;
+use crate::durable_host::concurrent::initiation::{InitiationAccess, InlineInitiationAccess};
+
+/// Claims `claim` for a Store whose replay may have continued live locally. A `required` claim
+/// must find its recorded `Start`. It runs with strict historical admission even in a Store that
+/// continued live, so a missing `Start` is a divergence at the entry the cursor names. At the end
+/// of the history, the recorded history ends where the replay makes the call. A matching `Start`
+/// in a deleted region keeps its own index.
+pub(super) async fn claim_for_store(
+    replay_state: ReplayState,
+    claim: StartClaim,
+    store_continued_live: bool,
+    required: bool,
+    deferred_observation: bool,
+    on_claim: impl Fn(OplogIndex, &OplogEntry) + Clone + Send + Sync + 'static,
+    admission: Option<(
+        crate::durable_host::tool::operation::OwnerToolOperation,
+        String,
+    )>,
+) -> Result<ReplayStartClaimOutcome, WorkerExecutorError> {
+    let outcome = replay_state
+        .claim_start_for_store_with_observation(
+            claim.clone(),
+            store_continued_live && !required,
+            on_claim,
+            admission,
+            deferred_observation,
+        )
+        .await?;
+    if !required {
+        return Ok(outcome);
+    }
+    match outcome {
+        outcome @ ReplayStartClaimOutcome::Claimed { .. } => Ok(outcome),
+        ReplayStartClaimOutcome::DeletedRegion { start_index } => Err(
+            WorkerExecutorError::replay_divergence(claim.divergence_in_deleted_region(start_index)),
+        ),
+        ReplayStartClaimOutcome::ReplayEnded => Err(WorkerExecutorError::replay_divergence(
+            claim.divergence_at(replay_state.last_replayed_index().next(), None),
+        )),
+        ReplayStartClaimOutcome::StoreAlreadyLive => Err(WorkerExecutorError::runtime(format!(
+            "invariant: the required claim of {} ran with live admission",
+            claim.expected_description()
+        ))),
+    }
+}
 
 /// Retains an accepted replay claim independently of the Store task that requested it.
 ///
 /// The claim reads only the shared replay state, never the Store, so a Store-holding caller can
 /// await it as well as an accessor call can.
 pub(super) async fn owned_access_claim<Ctx: WorkerCtx>(
-    access: &mut impl DurableContext<Ctx>,
-    recorded_start_required: bool,
+    access: &mut impl InitiationAccess<Ctx>,
     claim: impl Future<Output = Result<ReplayStartClaimOutcome, WorkerExecutorError>> + Send + 'static,
 ) -> Result<ReplayStartClaimOutcome, WorkerExecutorError> {
-    let (tasks, sink, context) = access.with_ctx(|ctx| {
-        (
-            ctx.public_state.worker().tasks.clone(),
-            ctx.state.dropped_call_event_sender(),
-            ambient_trap_context(ctx),
-        )
-    });
+    let (tasks, sink, context) = access
+        .window(|ctx| {
+            (
+                ctx.public_state.worker().tasks.clone(),
+                ctx.state.dropped_call_event_sender(),
+                ambient_trap_context(ctx),
+            )
+        })
+        .await?;
     let (send, receive) = oneshot::channel();
     let (settled, settlement) = oneshot::channel();
     drop(
         tasks
             .spawn_metadata(async move {
-                let result = claim.await.and_then(|outcome| {
-                    if recorded_start_required
-                        && !matches!(outcome, ReplayStartClaimOutcome::Claimed { .. })
-                    {
-                        Err(WorkerExecutorError::unexpected_oplog_entry(
-                            "recorded accessor Start",
-                            "replay ended before the required claim",
-                        ))
-                    } else {
-                        Ok(outcome)
-                    }
-                });
+                let result = claim.await;
                 let completion = result.as_ref().map(|_| ()).map_err(Clone::clone);
                 let _ = send.send(result);
                 let _ = settled.send(completion);
@@ -119,38 +155,30 @@ impl<Pair: HostPayloadPair, P: DropPolicy, Ctx: WorkerCtx> BegunCall<Pair, P, Ct
     /// Store still claims while unclaimed retained `Start`s exist (see
     /// [`ReplayState::claim_start_for_store`]).
     pub(super) fn store_continued_live(&self) -> bool {
-        self.replaying_incomplete_entity && self.local_live_tail.load(Ordering::Acquire)
+        self.store_replay_state.continued_live()
     }
 
     fn replay_to_live_role(&self) -> ReplayToLiveRole {
-        if self.primary_runtime {
-            ReplayToLiveRole::PrimaryAgent
-        } else {
-            ReplayToLiveRole::NonPrimary
-        }
+        self.store_replay_state.role()
     }
 
     fn begin_switch_to_live(
         &self,
     ) -> impl Future<Output = Result<BeginReplayToLive, WorkerExecutorError>> + Send + 'static {
-        let replaying_incomplete_entity = self.replaying_incomplete_entity;
+        let store_replay_state = self.store_replay_state.clone();
         let tool_entity = self.tool_entity;
         let tool_operation = self.tool_operation.clone();
         let public_state = self.public_state.clone();
         let linear_memory = self.linear_memory.clone();
         let replay_state = self.replay_state.clone();
-        let role = self.replay_to_live_role();
-        let local_live_tail = self.local_live_tail.clone();
         async move {
             crate::durable_host::begin_replay_to_live(
-                replaying_incomplete_entity,
+                &store_replay_state,
                 tool_entity,
                 tool_operation,
                 &public_state,
                 &linear_memory,
                 &replay_state,
-                role,
-                local_live_tail,
             )
             .await
         }
@@ -180,6 +208,18 @@ impl<Pair: HostPayloadPair, P: DropPolicy, Ctx: WorkerCtx> BegunCall<Pair, P, Ct
         access: &mut impl DurableContext<Ctx>,
         span_observer: Option<Arc<dyn CallSpanObserver>>,
     ) -> Result<Option<ReplayCallHandle>, WorkerExecutorError> {
+        self.resolve_against_history_initiation(
+            &mut InlineInitiationAccess::new(access),
+            span_observer,
+        )
+        .await
+    }
+
+    pub(super) async fn resolve_against_history_initiation(
+        &mut self,
+        access: &mut impl InitiationAccess<Ctx>,
+        span_observer: Option<Arc<dyn CallSpanObserver>>,
+    ) -> Result<Option<ReplayCallHandle>, WorkerExecutorError> {
         if self.is_live {
             return Ok(None);
         }
@@ -189,10 +229,14 @@ impl<Pair: HostPayloadPair, P: DropPolicy, Ctx: WorkerCtx> BegunCall<Pair, P, Ct
                 &self.execution_scope,
                 &self.retry,
             )?;
-            let observer = span_observer.clone().map(|observer| {
-                let activity = access.with_ctx(|ctx| ctx.tail_work_tracker().activity());
-                (observer, Arc::new(activity))
-            });
+            let observer = if let Some(observer) = span_observer.clone() {
+                let activity = access
+                    .window(|ctx| ctx.tail_work_tracker().activity())
+                    .await?;
+                Some((observer, Arc::new(activity)))
+            } else {
+                None
+            };
             let claiming = self.replay_state.clone();
             let admission = self
                 .tool_operation
@@ -200,38 +244,45 @@ impl<Pair: HostPayloadPair, P: DropPolicy, Ctx: WorkerCtx> BegunCall<Pair, P, Ct
                 .map(|operation| (operation, Pair::FQFN.to_string()));
             let owned_claim = claim.clone();
             let store_continued_live = self.store_continued_live();
+            let deferred_observation = self.claim_options.deferred_observation;
             let recorded_start_required = self.claim_options.require_recorded_start
-                || (!self.replaying_incomplete_entity && !self.primary_runtime);
-            let outcome = owned_access_claim(access, recorded_start_required, async move {
-                claiming
-                    .claim_start_for_store_with_admission(
-                        owned_claim,
-                        store_continued_live,
-                        move |index, entry| {
-                            if let Some((observer, _activity)) = &observer {
-                                observer.clone().started(index, entry, true);
-                            }
-                        },
-                        admission,
-                    )
-                    .await
-            })
+                || (!self.store_replay_state.is_incomplete_entity()
+                    && self.replay_to_live_role() != ReplayToLiveRole::PrimaryAgent);
+            let outcome = owned_access_claim(
+                access,
+                claim_for_store(
+                    claiming,
+                    owned_claim,
+                    store_continued_live,
+                    recorded_start_required,
+                    deferred_observation,
+                    move |index, entry| {
+                        if let Some((observer, _activity)) = &observer {
+                            observer.clone().started(index, entry, true);
+                        }
+                    },
+                    admission,
+                ),
+            )
             .await?;
             let replay_ended = match outcome {
                 ReplayStartClaimOutcome::Claimed { handle, .. } => return Ok(Some(handle)),
                 ReplayStartClaimOutcome::ReplayEnded => true,
-                ReplayStartClaimOutcome::DeletedRegion
+                ReplayStartClaimOutcome::DeletedRegion { .. }
                 | ReplayStartClaimOutcome::StoreAlreadyLive => false,
             };
             if self.claim_options.require_recorded_start {
                 return Err(WorkerExecutorError::unexpected_oplog_entry(
+                    self.replay_state.last_replayed_index().next(),
                     format!("recorded {} Start", Pair::HOST_FUNCTION_NAME),
                     "completed parent has no recorded host-internal child",
                 ));
             }
-            let primary_replay_tail = self.primary_runtime && replay_ended;
-            if !self.replaying_incomplete_entity && !primary_replay_tail {
+            let primary_replay_tail =
+                self.replay_to_live_role() == ReplayToLiveRole::PrimaryAgent && replay_ended;
+            if !self.store_replay_state.is_incomplete_entity() && !primary_replay_tail {
                 return Err(WorkerExecutorError::unexpected_oplog_entry(
+                    self.replay_state.last_replayed_index().next(),
                     format!("recorded {} Start", Pair::HOST_FUNCTION_NAME),
                     format!(
                         "replay continuation at {} is valid only for the primary agent replay tail or an incomplete entity",
@@ -261,13 +312,11 @@ impl<Pair: HostPayloadPair, P: DropPolicy, Ctx: WorkerCtx> BegunCall<Pair, P, Ct
                 }
             } else {
                 crate::durable_host::begin_local_live_continuation(
-                    self.replaying_incomplete_entity,
+                    &self.store_replay_state,
                     self.tool_entity,
                     self.tool_operation.clone(),
                     &self.public_state,
                     &self.linear_memory,
-                    self.replay_to_live_role(),
-                    self.local_live_tail.clone(),
                     &self.replay_state,
                     self.replay_state.replay_target(),
                 )
@@ -276,8 +325,10 @@ impl<Pair: HostPayloadPair, P: DropPolicy, Ctx: WorkerCtx> BegunCall<Pair, P, Ct
             let finished = pending
                 .finish_at(Some(admission_refusal_before_start(&claim, Pair::FQFN)?))
                 .await?;
-            if finished == FinishReplayToLive::Live && self.primary_runtime {
-                access.process_replay_events().await?;
+            if finished == FinishReplayToLive::Live
+                && self.replay_to_live_role() == ReplayToLiveRole::PrimaryAgent
+            {
+                process_pending_replay_events_initiation(access).await?;
             }
             finished.require_live()?;
             let previous = self.retry.durable_execution_state();
@@ -287,6 +338,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy, Ctx: WorkerCtx> BegunCall<Pair, P, Ct
                     is_live: true,
                     snapshotting_mode: previous.snapshotting_mode,
                     max_in_function_retry_delay: previous.max_in_function_retry_delay,
+                    durable_wait: previous.durable_wait,
                 },
                 Pair::FQFN,
             )
@@ -323,7 +375,7 @@ async fn prepare_replay_continuation<Pair: HostPayloadPair, Ctx: WorkerCtx>(
     live_call_permit: &mut Option<LiveCallPermit>,
     counter: Arc<AtomicUsize>,
     unpersisted: bool,
-    access: &mut impl DurableContext<Ctx>,
+    access: &mut impl InitiationAccess<Ctx>,
 ) -> Result<(), WorkerExecutorError> {
     if unpersisted {
         return Ok(());
@@ -334,11 +386,13 @@ async fn prepare_replay_continuation<Pair: HostPayloadPair, Ctx: WorkerCtx>(
     let readiness = recovery.await_new_call_readiness::<Pair>().await;
     if let Err(error) = readiness {
         replay_state.abandon_replay_for_failure().await?;
-        access.with_ctx(|ctx| {
-            ctx.state
-                .authoritative_replay_failure
-                .store(true, Ordering::Release)
-        });
+        access
+            .window(|ctx| {
+                ctx.state
+                    .authoritative_replay_failure
+                    .store(true, Ordering::Release)
+            })
+            .await?;
         return Err(error);
     }
     Ok(())
@@ -353,9 +407,7 @@ pub(in crate::durable_host::concurrent) async fn publish_incomplete_replay_tail_
     let (
         replay_state,
         linear_memory,
-        role,
-        local_live_tail,
-        replaying_incomplete_entity,
+        store_replay_state,
         tool_entity,
         tool_operation,
         public_state,
@@ -363,13 +415,7 @@ pub(in crate::durable_host::concurrent) async fn publish_incomplete_replay_tail_
         (
             ctx.state.replay_state.clone(),
             ctx.linear_memory.clone(),
-            if ctx.runtime == OwnerRuntime::Agent {
-                ReplayToLiveRole::PrimaryAgent
-            } else {
-                ReplayToLiveRole::NonPrimary
-            },
-            ctx.state.local_live_tail(),
-            ctx.state.entity_execution_mode == Some(InvocationExecutionMode::ReplayingIncomplete),
+            ctx.state.store_replay_state.clone(),
             matches!(
                 ctx.runtime,
                 OwnerRuntime::Entity(AgentEntity::Tool(_) | AgentEntity::ToolMiddleware(_))
@@ -379,14 +425,12 @@ pub(in crate::durable_host::concurrent) async fn publish_incomplete_replay_tail_
         )
     });
     let pending = match crate::durable_host::begin_replay_to_live(
-        replaying_incomplete_entity,
+        &store_replay_state,
         tool_entity,
         tool_operation,
         &public_state,
         &linear_memory,
         &replay_state,
-        role,
-        local_live_tail,
     )
     .await?
     {
@@ -398,7 +442,9 @@ pub(in crate::durable_host::concurrent) async fn publish_incomplete_replay_tail_
         BeginReplayToLive::Pending(pending) => pending,
     };
     let outcome = pending.finish_at(boundary).await?;
-    if outcome == FinishReplayToLive::Live && role == ReplayToLiveRole::PrimaryAgent {
+    if outcome == FinishReplayToLive::Live
+        && store_replay_state.role() == ReplayToLiveRole::PrimaryAgent
+    {
         access.process_replay_events().await?;
     }
     Ok(outcome)
@@ -522,25 +568,40 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         D: HasData + ?Sized,
         Ctx: WorkerCtx,
     {
-        let primary_live = store.with(|mut access| {
-            let ctx = get_ctx(access.data_mut());
-            ctx.state.durable_call_is_live() && ctx.runtime == OwnerRuntime::Agent
-        });
+        Self::claim_replay_initiation(
+            &mut InlineInitiationAccess::new(&mut AccessorContext::new(store, get_ctx)),
+            identity,
+            function_type,
+            claim_options,
+        )
+        .await
+    }
+
+    pub(super) async fn claim_replay_initiation<Ctx: WorkerCtx>(
+        access: &mut impl InitiationAccess<Ctx>,
+        identity: AccessCallIdentity,
+        function_type: DurableFunctionType,
+        claim_options: AccessClaimOptions,
+    ) -> Result<ReplayAccessStartOutcome<Self>, WorkerExecutorError> {
+        let primary_live = access
+            .window(|ctx| ctx.state.durable_call_is_live() && ctx.runtime == OwnerRuntime::Agent)
+            .await?;
         if primary_live {
             return Ok(ReplayAccessStartOutcome::ReplayEnded);
         }
-        process_pending_replay_events_access(store, get_ctx).await?;
-        let mut prepared = store.with(|mut access| {
-            let ctx = get_ctx(access.data_mut());
-            Self::prepare_access_start(
-                ctx,
-                function_type,
-                claim_options,
-                identity.custom_invocation_scope,
-                false,
-                identity.invocation_id,
-            )
-        })?;
+        process_pending_replay_events_initiation(access).await?;
+        let mut prepared = access
+            .window(move |ctx| {
+                Self::prepare_access_start(
+                    ctx,
+                    function_type,
+                    claim_options,
+                    identity.custom_invocation_scope,
+                    false,
+                    identity.invocation_id,
+                )
+            })
+            .await??;
         let claim = Self::replay_start_claim(
             &prepared.claim_options,
             &prepared.execution_scope,
@@ -554,25 +615,30 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                 &mut prepared.live_call_permit,
                 prepared.live_host_calls.clone(),
                 prepared.unpersisted,
-                &mut AccessorContext::new(store, get_ctx),
+                access,
             )
             .await?;
             prepared.switch_to_live().await?;
-            return if prepared.replaying_incomplete_entity || prepared.primary_runtime {
+            return if prepared.store_replay_state.is_incomplete_entity()
+                || prepared.replay_to_live_role() == ReplayToLiveRole::PrimaryAgent
+            {
                 Ok(ReplayAccessStartOutcome::ReplayEnded)
             } else {
                 Err(WorkerExecutorError::unexpected_oplog_entry(
+                    prepared.replay_state.last_replayed_index().next(),
                     format!("recorded {} Start", Pair::HOST_FUNCTION_NAME),
                     "replay ended before a completed-entity reconstruction claim",
                 ))
             };
         }
-        if let Err(err) = drain_dropped_call_events_access(store, get_ctx).await {
+        if let Err(err) =
+            super::super::drop_events::drain_dropped_call_events_initiation(access).await?
+        {
             return Err(err.source);
         }
 
         match prepared
-            .resolve_against_history(&mut AccessorContext::new(store, get_ctx), None)
+            .resolve_against_history_initiation(access, None)
             .await?
         {
             Some(handle) => {
@@ -589,10 +655,9 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                     cleanup_sink: prepared.cleanup_sink,
                     _phantom: PhantomData,
                 };
-                let handle = store.with(|mut access| {
-                    let ctx = get_ctx(access.data_mut());
-                    Self::finish_access_start(ctx, executed)
-                });
+                let handle = access
+                    .window(move |ctx| Self::finish_access_start(ctx, executed))
+                    .await?;
                 Ok(ReplayAccessStartOutcome::Claimed(handle))
             }
             None => Ok(ReplayAccessStartOutcome::ReplayEnded),
@@ -702,7 +767,10 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         Ok(claim
             .with_observational_owner(execution_scope.observational_owner)
             .with_invocation_id(execution_scope.invocation_id)
-            .with_host_internal_calls(claim_options.host_internal_calls))
+            .with_host_internal_calls(claim_options.host_internal_calls)
+            .with_abandoned_host_internal_calls(
+                claim_options.abandon_incomplete_host_internal_calls,
+            ))
     }
 
     pub(super) async fn reproduce_refusal_for_claimed_start<Ctx: WorkerCtx>(
@@ -776,6 +844,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         ) {
             self.state = pending_call.accept_terminal().into_session();
             return Err(WorkerExecutorError::unexpected_oplog_entry(
+                self.start_idx,
                 "an incomplete parent for a live demand-stream child",
                 format!("completed scope at {}", self.start_idx),
             ));
@@ -826,6 +895,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         if !self.retry.can_reexecute_on_incomplete_replay() {
             self.state = pending_call.accept_terminal().into_session();
             return Err(WorkerExecutorError::unexpected_oplog_entry(
+                self.start_idx,
                 "End or Cancelled",
                 format!(
                     "invariant: {} child at Start {} has no owner authorization for incomplete repair",

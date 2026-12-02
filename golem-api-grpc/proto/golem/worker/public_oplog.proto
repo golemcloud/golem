@@ -9,7 +9,6 @@ import "golem/common/uuid.proto";
 import "golem/component/agent.proto";
 import "golem/component/plugin.proto";
 import "golem/worker/agent_config.proto";
-import "golem/worker/idempotency_key.proto";
 import "golem/worker/invocation_context.proto";
 import "golem/worker/retry_policy.proto";
 import "golem/worker/worker_id.proto";
@@ -22,16 +21,18 @@ import "golem/schema/schema.proto";
 // removed and replaced by `Start`, `End`, `Cancelled`. Their tag numbers are reserved to
 // prevent accidental reuse should we ever need rolling-version compatibility in the future.
 message OplogEntry {
-  reserved 2, 7, 12, 13, 14, 15, 41;
-  reserved "HostCall", "NoOp", "BeginAtomicRegion", "EndAtomicRegion", "BeginRemoteWrite", "EndRemoteWrite", "FilesystemStorageUsageUpdate";
+  reserved 2, 7, 8, 12, 13, 14, 15, 41;
+  reserved "HostCall", "NoOp", "Jump", "BeginAtomicRegion", "EndAtomicRegion", "BeginRemoteWrite", "EndRemoteWrite", "FilesystemStorageUsageUpdate";
 
   oneof entry {
     CreateParameters Create = 1;
     AgentInvocationStartedParameters AgentInvocationStarted = 3;
     AgentInvocationFinishedParameters AgentInvocationFinished = 4;
+    AgentInvocationFailedParameters AgentInvocationFailed = 71;
+    AgentInvocationSettledParameters AgentInvocationSettled = 73;
+    AgentInvocationReturnedParameters AgentInvocationReturned = 74;
     TimestampParameter Suspend = 5;
     ErrorParameters Error = 6;
-    JumpParameters Jump = 8;
     TimestampParameter Interrupted = 9;
     TimestampParameter Exited = 10;
     PendingAgentInvocationParameters PendingAgentInvocation = 16;
@@ -74,8 +75,7 @@ message OplogEntry {
     CardTransferConfirmedParameters CardTransferConfirmed = 59;
     DurableStreamRecordParameters StreamRegistered = 60;
     DurableStreamRecordParameters StreamItems = 61;
-    DurableStreamRecordParameters StreamEnd = 62;
-    DurableStreamRecordParameters StreamCancel = 63;
+    DurableStreamRecordParameters StreamTerminal = 62;
     DurableStreamRecordParameters StreamSession = 64;
     TimestampParameter Resumed = 65;
     TimestampParameter RecoverySucceeded = 66;
@@ -83,7 +83,23 @@ message OplogEntry {
     ToolAttachmentReadParameters ToolAttachmentRead = 68;
     ToolAttachmentControlParameters ToolAttachmentControl = 69;
     SpanClosedParameters SpanClosed = 70;
+    MemorySizeReconciledParameters MemorySizeReconciled = 72;
+    FilesystemOrderingPointParameters FilesystemOrderingPoint = 75;
+    SecretStandInCreatedParameters SecretStandInCreated = 76;
   }
+}
+
+message SecretStandInCreatedParameters {
+  google.protobuf.Timestamp timestamp = 1;
+  string secret = 2;
+}
+
+message AgentInvocationReturnedParameters {
+  google.protobuf.Timestamp timestamp = 1;
+  golem.common.UUID invocation_id = 2;
+  golem.schema.TypedSchemaValue result = 3;
+  optional string method_name = 4;
+  uint64 component_revision = 5;
 }
 
 // Identifies which host-owned stream a HostStreamFrame oplog entry belongs to.
@@ -108,7 +124,8 @@ message PluginInstallationDescription {
   string plugin_version = 3;
   map<string, string> parameters = 4;
   bool registered = 5;
-  golem.component.EnvironmentPluginGrantId environment_plugin_grant_id = 6;
+  golem.component.PluginInstallationId installation_id = 6;
+  string installation_name = 7;
 }
 
 message PublicTypedAgentConfigEntry {
@@ -128,10 +145,19 @@ message CreateParameters {
   uint64 initial_total_linear_memory_size = 10;
   repeated PluginInstallationDescription initial_active_plugins = 11;
   golem.common.EnvironmentId environment_id = 12;
-  optional golem.common.UUID original_phantom_id = 13;
   golem.common.UUID instance_id = 14;
   golem.component.AgentMode agent_mode = 15;
   OwnerKind owner_kind = 16;
+  optional string agent_type_name = 17;
+  bool never_live = 18;
+  optional PublicStandaloneToolInvocation standalone_tool = 19;
+}
+
+message PublicStandaloneToolInvocation {
+  string tool_name = 1;
+  repeated string command_path = 2;
+  golem.common.UUID invocation_id = 3;
+  golem.component.PublicCaller caller = 4;
 }
 
 // Identifies a durable call by the oplog index of the record that numbers it and its place among
@@ -139,6 +165,78 @@ message CreateParameters {
 message DurableInvocationId {
   uint64 anchor = 1;
   uint64 ordinal = 2;
+}
+
+// The first entry at which a replay did not reproduce the recorded execution.
+message ReplayDivergence {
+  uint64 oplog_index = 1;
+  ReplayStep expected = 2;
+  ReplayStep actual = 3;
+  repeated StartIdentityField mismatched = 4;
+  optional ReplayStart replay_start = 5;
+}
+
+// Where a recovery replay started.
+message ReplayStart {
+  oneof start {
+    // A replay from a loaded snapshot.
+    ReplaySnapshotStart snapshot = 1;
+    // A replay without a snapshot.
+    ReplayFullStart full_replay = 2;
+  }
+}
+
+// A replay from the snapshot at snapshot_index, after the recovery rejected these snapshots.
+message ReplaySnapshotStart {
+  uint64 snapshot_index = 1;
+  repeated uint64 rejected_snapshots = 2;
+}
+
+// A replay without a snapshot, after the recovery rejected these snapshots.
+message ReplayFullStart {
+  repeated uint64 rejected_snapshots = 1;
+}
+
+// One step of a replay.
+message ReplayStep {
+  oneof step {
+    ReplayHostCall host_call = 1;
+    golem.common.Empty invocation_end = 2;
+    golem.common.Empty end_of_history = 3;
+    string other = 4;
+  }
+}
+
+// The identity of a recorded `Start`, or of the call that a replay made in its place.
+message ReplayHostCall {
+  string function_name = 1;
+  WrappedFunctionType durable_function_type = 2;
+  optional uint64 parent_start_index = 3;
+  optional DurableInvocationId invocation_id = 4;
+  optional uint64 observational_owner = 5;
+  bool carries_request = 6;
+  optional golem.schema.TypedSchemaValue request = 7;
+}
+
+// An identity field of a recorded `Start`.
+enum StartIdentityField {
+  START_IDENTITY_FIELD_FUNCTION_NAME = 0;
+  START_IDENTITY_FIELD_FUNCTION_TYPE = 1;
+  START_IDENTITY_FIELD_INVOCATION_ID = 2;
+  START_IDENTITY_FIELD_OBSERVATIONAL_OWNER = 3;
+  START_IDENTITY_FIELD_REQUEST_PRESENCE = 4;
+  START_IDENTITY_FIELD_PARENT = 5;
+}
+
+// Why an update failed.
+enum UpdateFailureClass {
+  UPDATE_FAILURE_CLASS_DIVERGENCE = 0;
+  UPDATE_FAILURE_CLASS_TARGET_TRAP = 1;
+  UPDATE_FAILURE_CLASS_NOT_REPLAYABLE = 2;
+  UPDATE_FAILURE_CLASS_TARGET_REJECTED = 3;
+  UPDATE_FAILURE_CLASS_INTERRUPTED = 4;
+  UPDATE_FAILURE_CLASS_OPERATIONAL = 5;
+  UPDATE_FAILURE_CLASS_OTHER = 6;
 }
 
 message StartParameters {
@@ -226,6 +324,12 @@ message CompletionDeliveredParameters {
   uint64 start_index = 2;
 }
 
+message FilesystemOrderingPointParameters {
+  google.protobuf.Timestamp timestamp = 1;
+  uint64 anchor = 2;
+  uint64 point = 3;
+}
+
 message AgentInvocationStartedParameters {
   google.protobuf.Timestamp timestamp = 1;
   PublicAgentInvocation invocation = 2;
@@ -248,57 +352,87 @@ message AgentInvocationFinishedParameters {
   int64 consumed_fuel = 3;
   uint64 component_revision = 4;
   optional string method_name = 5;
+  golem.common.UUID invocation_id = 6;
+}
+
+message AgentInvocationFailedParameters {
+  google.protobuf.Timestamp timestamp = 1;
+  golem.common.UUID invocation_id = 2;
+  string error = 3;
+  uint64 start_index = 4;
+}
+
+message AgentInvocationSettledParameters {
+  google.protobuf.Timestamp timestamp = 1;
+  golem.common.UUID invocation_id = 2;
+  int64 consumed_fuel = 3;
 }
 
 message PublicAgentInvocation {
+  // 3 was a save snapshot invocation without parameters.
+  reserved 3;
   oneof invocation {
     PublicAgentInitializationInvocation agent_initialization = 1;
     PublicAgentMethodInvocation agent_method = 2;
-    golem.common.Empty save_snapshot = 3;
     LoadSnapshotInvocationParameters load_snapshot = 4;
     ProcessOplogEntriesInvocationParameters process_oplog_entries = 5;
     ManualUpdateInvocationParameters manual_update = 6;
     PublicExternalToolInvocation external_tool = 7;
+    SaveSnapshotInvocationParameters save_snapshot = 8;
   }
 }
 
 message PublicExternalToolInvocation {
-  golem.worker.IdempotencyKey idempotency_key = 1;
+  golem.common.UUID invocation_id = 1;
   string tool_name = 2;
   repeated string command_path = 3;
   golem.schema.TypedSchemaValue input = 4;
   string trace_id = 5;
   repeated string trace_states = 6;
   repeated golem.worker.InvocationSpan invocation_context = 7;
+  golem.component.PublicCaller caller = 8;
 }
 
 message PublicAgentInitializationInvocation {
-  golem.worker.IdempotencyKey idempotency_key = 1;
+  golem.common.UUID invocation_id = 1;
   golem.schema.TypedSchemaValue constructor_parameters = 2;
   string trace_id = 3;
   repeated string trace_states = 4;
   repeated golem.worker.InvocationSpan invocation_context = 5;
+  golem.component.PublicCaller caller = 6;
 }
 
 message PublicAgentMethodInvocation {
-  golem.worker.IdempotencyKey idempotency_key = 1;
+  golem.common.UUID invocation_id = 1;
   string method_name = 2;
+  // Component-independent original-method-input diagnostic envelope, not the executed
+  // method's input schema. Includes captured JSON fields that execution rejects;
+  // native values are typed and host capabilities are redacted before encoding.
   golem.schema.TypedSchemaValue function_input = 3;
   string trace_id = 4;
   repeated string trace_states = 5;
   repeated golem.worker.InvocationSpan invocation_context = 6;
+  golem.component.PublicCaller caller = 7;
+}
+
+message SaveSnapshotInvocationParameters {
+  golem.component.PublicCaller caller = 1;
 }
 
 message LoadSnapshotInvocationParameters {
   SnapshotData snapshot = 1;
+  golem.component.PublicCaller caller = 2;
 }
 
 message ProcessOplogEntriesInvocationParameters {
-  golem.worker.IdempotencyKey idempotency_key = 1;
+  golem.common.UUID invocation_id = 1;
+  golem.component.PublicCaller caller = 2;
 }
 
 message ManualUpdateInvocationParameters {
   uint64 target_revision = 1;
+  // Who requested the update. Required.
+  golem.component.PublicCaller requester = 2;
 }
 
 message PublicAgentInvocationResult {
@@ -422,22 +556,26 @@ message ErrorParameters {
   uint64 retry_from = 3;
   optional RetryPolicyState retry_policy_state = 5;
   OplogErrorKind kind = 6;
+  optional golem.common.UUID invocation_id = 7;
+  google.protobuf.Timestamp retry_at = 8;
+  optional uint64 retrying_start_index = 9;
 }
 
-message JumpParameters {
-  google.protobuf.Timestamp timestamp = 1;
-  uint64 start = 2;
-  uint64 end = 3;
+message OplogRegion {
+  uint64 start = 1;
+  uint64 end = 2;
 }
 
 message SetRetryPolicyParameters {
   google.protobuf.Timestamp timestamp = 1;
   golem.worker.retry.NamedRetryPolicy named_policy = 2;
+  optional DurableInvocationId invocation_id = 3;
 }
 
 message RemoveRetryPolicyParameters {
   google.protobuf.Timestamp timestamp = 1;
   string policy_name = 2;
+  optional DurableInvocationId invocation_id = 3;
 }
 
 message CardRevokedParameters {
@@ -512,8 +650,13 @@ message CardHolder {
   oneof holder {
     golem.common.UUID account = 1;
     golem.common.UUID application = 2;
-    AgentId agent = 3;
+    AgentCardHolder agent = 3;
   }
+}
+
+message AgentCardHolder {
+  golem.common.EnvironmentId environment_id = 1;
+  AgentId agent_id = 2;
 }
 
 message CardDerivedParameters {
@@ -618,6 +761,9 @@ message PendingUpdateParameters {
   uint64 target_revision = 2;
   UpdateDescription update_description = 3;
   uint64 update_attempt_index = 4;
+  // Who requested the update. Required. It is never the caller of the update's snapshot save
+  // or load.
+  golem.component.PublicCaller requester = 5;
 }
 
 message SuccessfulUpdateParameters {
@@ -626,6 +772,7 @@ message SuccessfulUpdateParameters {
   uint64 new_component_size = 3;
   repeated PluginInstallationDescription new_active_plugins = 10;
   optional SnapshotAssistedUpdateDetails snapshot_assisted_details = 11;
+  optional OplogRegion bootstrap = 12;
 }
 
 message SnapshotAssistedUpdateDetails {
@@ -641,6 +788,8 @@ message FailedUpdateParameters {
   optional string details = 3;
   optional FailedSnapshotAssistedUpdateDetails snapshot_assisted_details = 4;
   optional uint64 update_attempt_index = 5;
+  UpdateFailureClass failure_class = 6;
+  optional ReplayDivergence divergence = 7;
 }
 
 message FailedSnapshotAssistedUpdateDetails {
@@ -653,6 +802,11 @@ message FailedSnapshotAssistedUpdateDetails {
 message GrowMemoryParameters {
   google.protobuf.Timestamp timestamp = 1;
   uint64 delta = 2;
+}
+
+message MemorySizeReconciledParameters {
+  google.protobuf.Timestamp timestamp = 1;
+  uint64 bytes = 2;
 }
 
 message CreateResourceParameters {
@@ -691,7 +845,7 @@ message RevertParameters {
 
 message CancelInvocationParameters {
   google.protobuf.Timestamp timestamp = 1;
-  IdempotencyKey idempotency_key = 2;
+  golem.common.UUID invocation_id = 2;
 }
 
 enum OplogLogLevel {
@@ -726,6 +880,7 @@ message SnapshotDataParameters {
     MultipartSnapshotData multipart = 4;
   }
   optional string filesystem_snapshot = 5;
+  optional OplogRegion bootstrap = 6;
 }
 
 message SnapshotConfirmedParameters {
@@ -774,6 +929,7 @@ message OplogProcessorCheckpointParameters {
   uint64 confirmed_up_to = 4;
   uint64 sending_up_to = 5;
   uint64 last_batch_start = 6;
+  uint64 source_component_revision = 7;
 }
 
 message OplogEntryWithIndex {

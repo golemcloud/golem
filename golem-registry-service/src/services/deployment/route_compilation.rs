@@ -20,10 +20,9 @@ use super::ok_or_continue;
 use crate::model::api_definition::{
     UnboundCompiledRoute, UnboundRouteSecurity, UnboundSecuritySchemeRouteSecurity,
 };
-use golem_common::model::Empty;
 use golem_common::model::agent::{
-    AgentMode, AgentTypeName, CachePolicy, HttpEndpointDetails, HttpMethod, HttpMountDetails,
-    PhantomIdBinding, RegisteredAgentTypeImplementer, SystemVariable,
+    AgentIdBinding, AgentMode, AgentTypeName, CachePolicy, HttpEndpointDetails, HttpMethod,
+    HttpMountDetails, RegisteredAgentTypeImplementer, SystemVariable,
 };
 use golem_common::model::deployment::{
     HttpApiReadOnlyMethodBoundToNonGetVerb, HttpApiReadOnlyTtlBelowOneSecond,
@@ -38,12 +37,15 @@ use golem_common::schema::{
     AgentMethodSchema, AgentTypeSchema, InputSchema, NamedFieldType, OutputSchema, SchemaGraph,
     SchemaType,
 };
+use golem_schema::Empty;
+use golem_schema::http as schema_http;
 use golem_service_base::custom_api::{
-    AgentFilesystemBehaviour, AgentRouteMode, CallAgentBehaviour, CompiledInputSchema,
-    CompiledOutputSchema, ConstructorParameter, CorsOptions, CorsPreflightBehaviour,
-    CorsPreflightMethodPolicy, HttpRouterBehaviour, OpenApiSpecBehaviour, OpenApiSpecFormat,
-    OriginPattern, PathSegment, PhantomSelection, RequestBodySchema, RouteBehaviour, RouteMatch,
-    RouterMethod, SessionFromHeaderRouteSecurity, WebhookCallbackBehaviour,
+    AgentRouteMode, AgentSelection, CallAgentBehaviour, CompiledInputSchema, CompiledOutputSchema,
+    ConstructorParameter, CorsOptions, CorsPreflightBehaviour, CorsPreflightMethodPolicy,
+    CreateAgentBehaviour, MethodParameter, MountAgent, MountAgentMethod, MountBehaviour,
+    MountFileSource, MountTarget, OpenApiSpecBehaviour, OpenApiSpecFormat, OriginPattern,
+    PathSegment, RequestBodySchema, RouteBehaviour, RouteMatch, RouterMethod,
+    SessionFromHeaderRouteSecurity, WebhookCallbackBehaviour,
 };
 use heck::ToKebabCase;
 use itertools::Itertools;
@@ -106,29 +108,47 @@ pub fn compile_fallback_mount(
     route_id: i32,
 ) -> Result<Option<UnboundCompiledRoute>, DeployValidationError> {
     let invalid = make_invalid_agent_mount_error_maker(deployment, mount, agent);
+    let agent_selection = compile_agent_selection(agent, mount).map_err(&invalid)?;
+    if mount.agent_id_binding.is_some() && !constructor_parameters.is_empty() {
+        return Err(invalid(
+            "Agent ID selection cannot bind constructor parameters".into(),
+        ));
+    }
+    let mount_agent = MountAgent {
+        component_id: implementer.component_id,
+        component_revision: implementer.component_revision,
+        agent_type: agent.type_name.clone(),
+        constructor_input: compiled_input(agent, &agent.constructor.input_schema),
+        constructor_parameters: constructor_parameters.clone(),
+        agent_selection,
+    };
     let behavior = if agent.kind == golem_common::schema::AgentTypeKind::HttpRouter {
-        let compile_method = |method: &AgentMethodSchema| RouterMethod {
-            method_name: method.name.clone(),
-            input: compiled_input(agent, &method.input_schema),
-            output: compiled_output(agent, &method.output_schema),
+        let compile_method = |method: &AgentMethodSchema| {
+            MountTarget::AgentMethod(MountAgentMethod {
+                agent: mount_agent.clone(),
+                method: RouterMethod {
+                    method_name: method.name.clone(),
+                    input: compiled_input(agent, &method.input_schema),
+                    output: compiled_output(agent, &method.output_schema),
+                },
+            })
         };
-        RouteBehaviour::HttpRouter(HttpRouterBehaviour {
-            component_id: implementer.component_id,
-            component_revision: implementer.component_revision,
-            agent_type: agent.type_name.clone(),
-            constructor_input: compiled_input(agent, &agent.constructor.input_schema),
+        RouteBehaviour::Mount(MountBehaviour {
             handler: agent
                 .methods
                 .iter()
                 .find(|method| !method.http_endpoint.is_empty())
                 .map(compile_method),
-            openapi_provider_method: mount
+            openapi_provider: mount
                 .openapi_provider_method
                 .as_ref()
                 .and_then(|name| agent.methods.iter().find(|method| &method.name == name))
                 .map(compile_method),
-            static_bindings: mount.static_bindings.clone(),
-            file_index: Vec::new(),
+            file_bindings: mount.static_bindings.clone(),
+            files: MountFileSource::Router {
+                agent: mount_agent,
+                file_index: Vec::new(),
+            },
             file_response_headers: mount.file_response_headers.clone(),
         })
     } else if !mount.filesystem_bindings.is_empty() {
@@ -138,22 +158,22 @@ pub fn compile_fallback_mount(
             .filter(|segment| {
                 matches!(
                     segment,
-                    golem_common::model::agent::PathSegment::PathVariable(_)
+                    golem_common::model::agent::PathSegment::Segment(
+                        schema_http::PathSegment::PathVariable(_)
+                    )
                 )
             })
             .count();
-        if captures != constructor_parameters.len() {
+        if mount.agent_id_binding.is_none() && captures != constructor_parameters.len() {
             return Err(invalid(
                 "Filesystem mount captures must bind exactly the constructor parameters".into(),
             ));
         }
-        RouteBehaviour::AgentFilesystem(AgentFilesystemBehaviour {
-            component_id: implementer.component_id,
-            component_revision: implementer.component_revision,
-            agent_type: agent.type_name.clone(),
-            constructor_input: compiled_input(agent, &agent.constructor.input_schema),
-            constructor_parameters,
-            filesystem_bindings: mount.filesystem_bindings.clone(),
+        RouteBehaviour::Mount(MountBehaviour {
+            handler: None,
+            openapi_provider: None,
+            files: MountFileSource::Live { agent: mount_agent },
+            file_bindings: mount.filesystem_bindings.clone(),
             file_response_headers: mount.file_response_headers.clone(),
         })
     } else {
@@ -188,20 +208,119 @@ pub fn compile_fallback_mount(
     }))
 }
 
-pub(super) fn expand_http_mount(mount: &HttpMountDetails) -> Vec<HttpMountDetails> {
-    let mut alternatives = vec![mount.clone()];
-    if let Some(PhantomIdBinding::Path(details)) = &mount.phantom_id_binding
-        && details.optional
-    {
-        let mut absent = mount.clone();
-        absent.path_prefix.retain(|segment| {
-            !matches!(segment,
-            golem_common::model::agent::PathSegment::PathVariable(variable)
-                if variable.variable_name == details.name)
-        });
-        alternatives.push(absent);
+fn compile_agent_selection(
+    agent: &AgentTypeSchema,
+    mount: &HttpMountDetails,
+) -> Result<AgentSelection, String> {
+    use golem_common::model::agent::PathSegment as AgentPathSegment;
+
+    if mount.agent_id_binding.is_some() {
+        super::http_parameter_conversion::build_http_agent_constructor_parameters(
+            mount,
+            &agent.schema,
+            &agent.constructor.input_schema,
+            &|error| error,
+        )?;
     }
-    alternatives
+    match &mount.agent_id_binding {
+        None if agent.kind == golem_common::schema::AgentTypeKind::HttpRouter => {
+            Ok(AgentSelection::Key)
+        }
+        None if mount.phantom_agent || agent.mode == AgentMode::Ephemeral => {
+            Ok(AgentSelection::Fresh)
+        }
+        None => Ok(AgentSelection::Key),
+        Some(_)
+            if mount.phantom_agent
+                || agent.mode != AgentMode::Durable
+                || agent.kind != golem_common::schema::AgentTypeKind::Regular =>
+        {
+            Err("Agent ID selection requires a durable regular agent without phantomAgent".into())
+        }
+        Some(AgentIdBinding::Query(details)) => Ok(AgentSelection::Query {
+            name: details.name.clone(),
+        }),
+        Some(AgentIdBinding::Path(details)) => {
+            let index = mount.path_prefix.iter().filter_map(|segment| match segment {
+                AgentPathSegment::Segment(segment @ (schema_http::PathSegment::PathVariable(_) | schema_http::PathSegment::RemainingPathVariable(_))) => Some(segment),
+                _ => None,
+            }).position(|segment| matches!(segment,
+                schema_http::PathSegment::PathVariable(variable) if variable.variable_name == details.name
+            )).ok_or_else(|| "Required agent ID path selector is missing from mount".to_string())?;
+            Ok(AgentSelection::Path {
+                index: (index as u32).into(),
+            })
+        }
+    }
+}
+
+pub fn compile_create_route(
+    environment: &Environment,
+    deployment: &HttpApiDeployment,
+    agent: &AgentTypeSchema,
+    implementer: &RegisteredAgentTypeImplementer,
+    mount: &HttpMountDetails,
+    options: &HttpApiDeploymentAgentOptions,
+    route_id: i32,
+) -> Result<Option<UnboundCompiledRoute>, DeployValidationError> {
+    let Some(create_path) = &mount.create_route else {
+        return Ok(None);
+    };
+    let invalid = make_invalid_agent_mount_error_maker(deployment, mount, agent);
+    if mount.agent_id_binding.is_none() {
+        return Err(invalid("Create routes require agent ID selection".into()));
+    }
+    let agent_selection = compile_agent_selection(agent, mount).map_err(&invalid)?;
+    let path: Vec<_> = create_path
+        .iter()
+        .map(|segment| compile_agent_path_segment(agent, implementer, segment))
+        .collect();
+    if path
+        .iter()
+        .any(|segment| !matches!(segment, PathSegment::Literal { .. }))
+    {
+        return Err(invalid(
+            "Create routes permit only literal and system path segments".into(),
+        ));
+    }
+    let location = mount
+        .path_prefix
+        .iter()
+        .map(|segment| compile_agent_path_segment(agent, implementer, segment))
+        .collect();
+    let behaviour = RouteBehaviour::CreateAgent(CreateAgentBehaviour {
+        agent: MountAgent {
+            component_id: implementer.component_id,
+            component_revision: implementer.component_revision,
+            agent_type: agent.type_name.clone(),
+            constructor_input: compiled_input(agent, &agent.constructor.input_schema),
+            constructor_parameters: vec![],
+            agent_selection,
+        },
+        location,
+    });
+    let route_match: RouteMatch =
+        HttpMethod::Method(schema_http::HttpMethod::Post(Empty {})).into();
+    route_match.validate(&path, &behaviour).map_err(invalid)?;
+    let security = resolve_route_security(environment, options, agent, mount, None)?;
+    let allowed_patterns = mount
+        .cors_options
+        .allowed_patterns
+        .iter()
+        .cloned()
+        .map(OriginPattern)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    Ok(Some(UnboundCompiledRoute {
+        domain: deployment.domain.clone(),
+        route_id,
+        route_match,
+        path,
+        behaviour,
+        security,
+        cors: CorsOptions { allowed_patterns },
+    }))
 }
 
 pub fn add_agent_method_http_routes(
@@ -217,54 +336,32 @@ pub fn add_agent_method_http_routes(
     compiled_routes: &mut Vec<UnboundCompiledRoute>,
     errors: &mut Vec<DeployValidationError>,
     warnings: &mut Vec<DeployValidationWarning>,
+    stream_limits: &crate::config::DurableStreamRouteLimits,
 ) {
     let constructor_input = compiled_input(agent, &agent.constructor.input_schema);
-    let phantom_selection = match &http_mount.phantom_id_binding {
-        None => PhantomSelection::Policy {
-            phantom: http_mount.phantom_agent || agent.mode == AgentMode::Ephemeral,
-        },
-        Some(PhantomIdBinding::Query(details)) => PhantomSelection::Query {
-            name: details.name.clone(),
-            optional: details.optional,
-        },
-        Some(PhantomIdBinding::Path(details)) => {
-            let index = http_mount
-                .path_prefix
-                .iter()
-                .filter(|segment| {
-                    matches!(
-                        segment,
-                        golem_common::model::agent::PathSegment::PathVariable(_)
-                            | golem_common::model::agent::PathSegment::RemainingPathVariable(_)
-                    )
-                })
-                .position(|segment| {
-                    matches!(segment,
-                    golem_common::model::agent::PathSegment::PathVariable(variable)
-                        if variable.variable_name == details.name)
-                });
-            match index {
-                Some(index) => PhantomSelection::Path {
-                    index: (index as u32).into(),
-                },
-                None if details.optional => PhantomSelection::Original,
-                None => {
-                    errors.push(make_invalid_agent_mount_error_maker(
-                        deployment, http_mount, agent,
-                    )(
-                        "Required phantom path selector is missing from mount".into(),
-                    ));
-                    return;
-                }
-            }
+    if http_mount.agent_id_binding.is_some() && !constructor_parameters.is_empty() {
+        errors.push(make_invalid_agent_mount_error_maker(
+            deployment, http_mount, agent,
+        )(
+            "Agent ID selection cannot bind constructor parameters".into(),
+        ));
+        return;
+    }
+    let agent_selection = match compile_agent_selection(agent, http_mount) {
+        Ok(selection) => selection,
+        Err(error) => {
+            errors.push(make_invalid_agent_mount_error_maker(
+                deployment, http_mount, agent,
+            )(error));
+            return;
         }
     };
 
     for agent_method in agent_methods {
-        let route_mode = if agent_method.uses_streams(&agent.schema) {
+        let default_route_mode = if agent_method.uses_streams(&agent.schema) {
             AgentRouteMode::DurableStreams
         } else {
-            AgentRouteMode::Rest
+            AgentRouteMode::Plain
         };
         collect_read_only_warnings(implementer, agent, http_mount, agent_method, warnings);
 
@@ -275,6 +372,17 @@ pub fn add_agent_method_http_routes(
                 http_endpoint,
                 agent,
                 agent_method,
+            );
+            let route_mode = http_endpoint.mode.unwrap_or(default_route_mode);
+            ok_or_continue!(
+                super::durable_streams::validate_mode(
+                    agent,
+                    agent_method,
+                    http_endpoint,
+                    route_mode,
+                )
+                .map_err(&make_route_validation_error),
+                errors
             );
 
             let mut cors = CorsOptions {
@@ -318,18 +426,14 @@ pub fn add_agent_method_http_routes(
                         agent,
                         agent_method,
                         http_mount,
-                        http_endpoint
+                        http_endpoint,
+                        stream_limits,
+                        route_id,
                     )
                     .map(|(http_input, policy)| (http_input, Some(policy)))
                     .map_err(&make_route_validation_error),
                     errors
                 )
-            } else if http_endpoint.durable_streams.is_some() {
-                errors.push(make_route_validation_error(
-                    "Durable Streams route options can only be set on a method that uses streams"
-                        .into(),
-                ));
-                continue;
             } else {
                 (agent_method.input_schema.clone(), None)
             };
@@ -353,6 +457,27 @@ pub fn add_agent_method_http_routes(
                 ),
                 errors
             );
+
+            if route_mode == AgentRouteMode::DurableStreams
+                && let Some(name) = method_parameters
+                    .iter()
+                    .find_map(|parameter| match parameter {
+                        MethodParameter::Query {
+                            query_parameter_name,
+                            ..
+                        } if ["offset", "live", "cursor"]
+                            .contains(&query_parameter_name.as_str()) =>
+                        {
+                            Some(query_parameter_name)
+                        }
+                        _ => None,
+                    })
+            {
+                errors.push(make_route_validation_error(format!(
+                    "Query input '{name}' conflicts with a Durable Streams query control"
+                )));
+                continue;
+            }
 
             let path_segments: Vec<PathSegment> = http_mount
                 .path_prefix
@@ -388,7 +513,7 @@ pub fn add_agent_method_http_routes(
                 agent_type: agent.type_name.clone(),
                 agent_mode: agent.mode,
                 method_name: agent_method.name.clone(),
-                phantom_selection: phantom_selection.clone(),
+                agent_selection: agent_selection.clone(),
                 constructor_input: constructor_input.clone(),
                 constructor_parameters: constructor_parameters.clone(),
                 method_input: compiled_input(agent, &agent_method.input_schema),
@@ -433,7 +558,7 @@ fn add_durable_stream_route_family(
     current_route_id: &mut i32,
     routes: &mut Vec<UnboundCompiledRoute>,
 ) -> Result<(), &'static str> {
-    base.route_match = HttpMethod::Put(Empty {}).into();
+    base.route_match = HttpMethod::Method(schema_http::HttpMethod::Put(Empty {})).into();
     let mut session_path = base.path.clone();
     session_path.push(PathSegment::Literal {
         value: "invocations".into(),
@@ -449,15 +574,42 @@ fn add_durable_stream_route_family(
         display_name: "slot".into(),
     });
     let endpoints = [
-        (&session_path, HttpMethod::Put(Empty {})),
-        (&session_path, HttpMethod::Head(Empty {})),
-        (&session_path, HttpMethod::Get(Empty {})),
-        (&session_path, HttpMethod::Delete(Empty {})),
-        (&stream_path, HttpMethod::Put(Empty {})),
-        (&stream_path, HttpMethod::Head(Empty {})),
-        (&stream_path, HttpMethod::Get(Empty {})),
-        (&stream_path, HttpMethod::Delete(Empty {})),
-        (&stream_path, HttpMethod::Post(Empty {})),
+        (
+            &session_path,
+            HttpMethod::Method(schema_http::HttpMethod::Put(Empty {})),
+        ),
+        (
+            &session_path,
+            HttpMethod::Method(schema_http::HttpMethod::Head(Empty {})),
+        ),
+        (
+            &session_path,
+            HttpMethod::Method(schema_http::HttpMethod::Get(Empty {})),
+        ),
+        (
+            &session_path,
+            HttpMethod::Method(schema_http::HttpMethod::Delete(Empty {})),
+        ),
+        (
+            &stream_path,
+            HttpMethod::Method(schema_http::HttpMethod::Put(Empty {})),
+        ),
+        (
+            &stream_path,
+            HttpMethod::Method(schema_http::HttpMethod::Head(Empty {})),
+        ),
+        (
+            &stream_path,
+            HttpMethod::Method(schema_http::HttpMethod::Get(Empty {})),
+        ),
+        (
+            &stream_path,
+            HttpMethod::Method(schema_http::HttpMethod::Delete(Empty {})),
+        ),
+        (
+            &stream_path,
+            HttpMethod::Method(schema_http::HttpMethod::Post(Empty {})),
+        ),
     ];
     let base_endpoint_count = endpoints.len();
     const FORK_ENDPOINT_COUNT: usize = 7;
@@ -502,12 +654,15 @@ fn add_durable_stream_route_family(
                 },
             ]);
         }
-        let mut methods = vec![HttpMethod::Head(Empty {}), HttpMethod::Get(Empty {})];
+        let mut methods = vec![
+            HttpMethod::Method(schema_http::HttpMethod::Head(Empty {})),
+            HttpMethod::Method(schema_http::HttpMethod::Get(Empty {})),
+        ];
         if stream {
             methods.extend([
-                HttpMethod::Put(Empty {}),
-                HttpMethod::Post(Empty {}),
-                HttpMethod::Delete(Empty {}),
+                HttpMethod::Method(schema_http::HttpMethod::Put(Empty {})),
+                HttpMethod::Method(schema_http::HttpMethod::Post(Empty {})),
+                HttpMethod::Method(schema_http::HttpMethod::Delete(Empty {})),
             ]);
         }
         for method in methods {
@@ -567,7 +722,7 @@ fn collect_read_only_warnings(
     for http_endpoint in &agent_method.http_endpoint {
         if !matches!(
             http_endpoint.http_method,
-            HttpMethod::Get(_) | HttpMethod::Head(_)
+            HttpMethod::Method(schema_http::HttpMethod::Get(_) | schema_http::HttpMethod::Head(_))
         ) {
             let rendered = render_agent_http_path(
                 http_mount
@@ -673,7 +828,7 @@ pub fn add_cors_preflight_http_routes(
         compiled_routes.push(UnboundCompiledRoute {
             route_id,
             domain: deployment.domain.clone(),
-            route_match: HttpMethod::Options(Empty {}).into(),
+            route_match: HttpMethod::Method(schema_http::HttpMethod::Options(Empty {})).into(),
             path: path_segments,
             behaviour: RouteBehaviour::CorsPreflight(CorsPreflightBehaviour { method_policies }),
             security: UnboundRouteSecurity::None,
@@ -705,7 +860,11 @@ fn cors_preflight_paths(route: &UnboundCompiledRoute) -> Vec<Vec<PathSegment>> {
     ) && path_variables > behaviour.base_path_variables as usize;
     let method = route.route_match.method();
     if !stream_path {
-        return if matches!(method, Some(HttpMethod::Delete(_))) && !policy.allow_invocation_delete {
+        return if matches!(
+            method,
+            Some(HttpMethod::Method(schema_http::HttpMethod::Delete(_)))
+        ) && !policy.allow_invocation_delete
+        {
             Vec::new()
         } else {
             vec![route.path.clone()]
@@ -716,9 +875,14 @@ fn cors_preflight_paths(route: &UnboundCompiledRoute) -> Vec<Vec<PathSegment>> {
         .slots
         .iter()
         .filter(|slot| {
-            (!matches!(method, Some(HttpMethod::Post(_)))
-                || policy.allow_external_writes && slot.writable())
-                && (!matches!(method, Some(HttpMethod::Delete(_))) || policy.allow_stream_delete)
+            (!matches!(
+                method,
+                Some(HttpMethod::Method(schema_http::HttpMethod::Post(_)))
+            ) || policy.allow_external_writes && slot.writable())
+                && (!matches!(
+                    method,
+                    Some(HttpMethod::Method(schema_http::HttpMethod::Delete(_)))
+                ) || policy.allow_stream_delete)
         })
         .map(|slot| {
             let mut path = route.path[..route.path.len() - 1].to_vec();
@@ -741,6 +905,12 @@ fn collect_allowed_request_headers(compiled_route: &UnboundCompiledRoute) -> BTr
     };
     let mut headers =
         golem_service_base::custom_api::cors_allowed_request_headers(body, parameters, session);
+    if matches!(&compiled_route.behaviour, RouteBehaviour::CallAgent(_)) {
+        headers.insert("idempotency-key".to_owned());
+    }
+    if matches!(compiled_route.behaviour, RouteBehaviour::CreateAgent(_)) {
+        headers.extend(["content-type".to_string(), "idempotency-key".to_string()]);
+    }
     if matches!(&compiled_route.behaviour, RouteBehaviour::CallAgent(agent)
         if agent.route_mode == AgentRouteMode::DurableStreams)
     {
@@ -777,7 +947,7 @@ pub fn add_webhook_callback_routes(
         let compiled = UnboundCompiledRoute {
             route_id,
             domain: deployment.domain.clone(),
-            route_match: HttpMethod::Post(Empty {}).into(),
+            route_match: HttpMethod::Method(schema_http::HttpMethod::Post(Empty {})).into(),
             path: typed_segments,
             behaviour: RouteBehaviour::WebhookCallback(WebhookCallbackBehaviour {
                 component_id: agent_type.implemented_by.component_id,
@@ -815,7 +985,7 @@ pub fn add_openapi_spec_routes(
         compiled_routes.push(UnboundCompiledRoute {
             route_id,
             domain: deployment.domain.clone(),
-            route_match: HttpMethod::Get(Empty {}).into(),
+            route_match: HttpMethod::Method(schema_http::HttpMethod::Get(Empty {})).into(),
             path,
             behaviour: RouteBehaviour::OpenApiSpec(OpenApiSpecBehaviour {
                 format,
@@ -963,16 +1133,18 @@ pub fn make_invalid_agent_mount_error_maker(
 
 pub fn render_http_method(method: &HttpMethod) -> String {
     match &method {
-        HttpMethod::Get(_) => "GET".to_string(),
-        HttpMethod::Head(_) => "HEAD".to_string(),
-        HttpMethod::Post(_) => "POST".to_string(),
-        HttpMethod::Put(_) => "PUT".to_string(),
-        HttpMethod::Delete(_) => "DELETE".to_string(),
-        HttpMethod::Connect(_) => "CONNECT".to_string(),
-        HttpMethod::Options(_) => "OPTIONS".to_string(),
-        HttpMethod::Trace(_) => "TRACE".to_string(),
-        HttpMethod::Patch(_) => "PATCH".to_string(),
-        HttpMethod::Custom(custom) => custom.value.clone(),
+        HttpMethod::Method(method) => match method {
+            schema_http::HttpMethod::Get(_) => "GET".to_string(),
+            schema_http::HttpMethod::Head(_) => "HEAD".to_string(),
+            schema_http::HttpMethod::Post(_) => "POST".to_string(),
+            schema_http::HttpMethod::Put(_) => "PUT".to_string(),
+            schema_http::HttpMethod::Delete(_) => "DELETE".to_string(),
+            schema_http::HttpMethod::Connect(_) => "CONNECT".to_string(),
+            schema_http::HttpMethod::Options(_) => "OPTIONS".to_string(),
+            schema_http::HttpMethod::Trace(_) => "TRACE".to_string(),
+            schema_http::HttpMethod::Patch(_) => "PATCH".to_string(),
+            schema_http::HttpMethod::Custom(custom) => custom.value.clone(),
+        },
         HttpMethod::Any(_) => "<any>".to_string(),
     }
 }
@@ -982,12 +1154,12 @@ fn render_agent_http_path<'a>(
 ) -> String {
     use golem_common::model::agent::{PathSegment, SystemVariable, SystemVariableSegment};
     path.map(|p| match p {
-        PathSegment::Literal(v) => v.value.clone(),
-        PathSegment::PathVariable(v) => {
+        PathSegment::Segment(schema_http::PathSegment::Literal(v)) => v.value.clone(),
+        PathSegment::Segment(schema_http::PathSegment::PathVariable(v)) => {
             let name = &v.variable_name;
             format!("{{{name}}}")
         }
-        PathSegment::RemainingPathVariable(v) => {
+        PathSegment::Segment(schema_http::PathSegment::RemainingPathVariable(v)) => {
             let name = &v.variable_name;
             format!("{{{name}}}+")
         }
@@ -1009,15 +1181,21 @@ fn compile_agent_path_segment(
     use golem_common::model::agent::PathSegment as AgentPathSegment;
 
     match path_segment {
-        AgentPathSegment::Literal(inner) => PathSegment::Literal {
-            value: inner.value.clone(),
-        },
-        AgentPathSegment::PathVariable(inner) => PathSegment::Variable {
-            display_name: inner.variable_name.to_kebab_case(),
-        },
-        AgentPathSegment::RemainingPathVariable(inner) => PathSegment::CatchAll {
-            display_name: inner.variable_name.to_kebab_case(),
-        },
+        AgentPathSegment::Segment(schema_http::PathSegment::Literal(inner)) => {
+            PathSegment::Literal {
+                value: inner.value.clone(),
+            }
+        }
+        AgentPathSegment::Segment(schema_http::PathSegment::PathVariable(inner)) => {
+            PathSegment::Variable {
+                display_name: inner.variable_name.to_kebab_case(),
+            }
+        }
+        AgentPathSegment::Segment(schema_http::PathSegment::RemainingPathVariable(inner)) => {
+            PathSegment::CatchAll {
+                display_name: inner.variable_name.to_kebab_case(),
+            }
+        }
         AgentPathSegment::SystemVariable(system_var) => {
             let literal = match system_var.value {
                 SystemVariable::AgentType => agent.type_name.0.to_kebab_case(),
@@ -1029,7 +1207,7 @@ fn compile_agent_path_segment(
 }
 
 fn parse_literal_only_path_segments(input: &str) -> Result<Vec<PathSegment>, String> {
-    let target = golem_common::model::agent::http_files::HttpRequestTarget::parse(input)?;
+    let target = golem_schema::http::HttpRequestTarget::parse(input)?;
     if target.query().is_some() {
         return Err("Configured HTTP prefix cannot contain a query".into());
     }
@@ -1094,7 +1272,7 @@ pub fn validate_path_segments(
 ) -> Result<(), &'static str> {
     for segment in segments {
         if let PathSegment::Literal { value } = segment
-            && !golem_common::model::agent::http_files::valid_decoded_segment(value)
+            && !golem_schema::http::valid_decoded_segment(value)
         {
             return Err("Invalid decoded path segment");
         }
@@ -1116,14 +1294,11 @@ pub fn validate_path_segments(
 mod tests {
     use super::*;
     use crate::model::api_definition::UnboundRouteSecurity;
-    use chrono::Utc;
-    use golem_common::model::Empty;
     use golem_common::model::account::AccountId;
     use golem_common::model::agent::{
         AgentMode, CorsOptions as AgentCorsOptions, DurableStreamInputSlotSource,
         DurableStreamOutputSlotSource, DurableStreamRouteLoadOptions, DurableStreamRouteOptions,
-        DurableStreamSlotOptions, DurableStreamSlotSource, HttpMountDetails, LiteralSegment,
-        Snapshotting,
+        DurableStreamSlotOptions, DurableStreamSlotSource, HttpMountDetails, Snapshotting,
     };
     use golem_common::model::application::{ApplicationId, ApplicationName};
     use golem_common::model::component::{ComponentId, ComponentRevision};
@@ -1138,7 +1313,12 @@ mod tests {
     use golem_common::schema::{
         AgentConstructorSchema, AgentMethodSchema, AgentTypeSchema, InputSchema, OutputSchema,
     };
-    use golem_service_base::custom_api::{CompiledSchema, MethodParameter};
+    use golem_schema::Empty;
+    use golem_schema::http::LiteralSegment;
+    use golem_service_base::custom_api::{
+        CompiledSchema, MethodParameter, PathSegmentType, QueryOrHeaderType,
+    };
+    use jiff::Timestamp;
     use std::collections::{BTreeMap, BTreeSet};
     use test_r::test;
     use uuid::Uuid;
@@ -1195,7 +1375,7 @@ mod tests {
                 input_schema: InputSchema::Parameters(vec![]),
                 output_schema: OutputSchema::Unit,
                 http_endpoint: vec![HttpEndpointDetails {
-                    http_method: HttpMethod::Get(Empty {}),
+                    http_method: HttpMethod::Method(schema_http::HttpMethod::Get(Empty {})),
                     path_suffix: vec![],
                     header_vars: vec![],
                     query_vars: vec![],
@@ -1203,21 +1383,24 @@ mod tests {
                     cors_options: AgentCorsOptions {
                         allowed_patterns: vec![],
                     },
+                    mode: None,
                     durable_streams: None,
                 }],
                 read_only: None,
             }],
             dependencies: vec![],
             mode,
+            serial: true,
             http_mount: Some(HttpMountDetails {
-                path_prefix: vec![golem_common::model::agent::PathSegment::Literal(
-                    LiteralSegment {
+                path_prefix: vec![golem_common::model::agent::PathSegment::Segment(
+                    schema_http::PathSegment::Literal(LiteralSegment {
                         value: "notes".to_string(),
-                    },
+                    }),
                 )],
                 auth_details: None,
                 phantom_agent,
-                phantom_id_binding: None,
+                agent_id_binding: None,
+                create_route: None,
                 cors_options: AgentCorsOptions {
                     allowed_patterns: vec![],
                 },
@@ -1227,8 +1410,9 @@ mod tests {
                 file_response_headers: vec![],
                 openapi_provider_method: None,
             }),
-            snapshotting: Snapshotting::Disabled(Empty {}),
+            snapshotting: Snapshotting::Disabled(Default::default()),
             config: vec![],
+            a2a: None,
         }
     }
 
@@ -1245,7 +1429,7 @@ mod tests {
             agents: BTreeMap::new(),
             webhooks_prefix: "/webhooks".to_string(),
             openapi_endpoint_prefix: "/".to_string(),
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
         }
     }
 
@@ -1297,10 +1481,101 @@ mod tests {
             &mut compiled_routes,
             &mut errors,
             &mut warnings,
+            &Default::default(),
         );
 
         assert!(warnings.is_empty());
         (compiled_routes, errors)
+    }
+
+    #[test]
+    fn defaults_follow_all_streams_and_explicit_modes_are_not_replaced() {
+        use golem_common::schema::{NamedField, NamedFieldType};
+        for shape in 0..4 {
+            let mut agent = test_agent(AgentMode::Durable, false);
+            let stream = SchemaType::stream(Some(SchemaType::string()));
+            match shape {
+                0 => {
+                    agent.methods[0].input_schema =
+                        InputSchema::parameters([NamedField::user_supplied("events", stream)])
+                }
+                1 => agent.methods[0].output_schema = OutputSchema::Single(Box::new(stream)),
+                2 => {
+                    agent.methods[0].output_schema =
+                        OutputSchema::Single(Box::new(SchemaType::record(vec![NamedFieldType {
+                            name: "events".into(),
+                            body: stream,
+                            metadata: Default::default(),
+                        }])))
+                }
+                _ => {}
+            }
+            let expected = if shape == 3 {
+                AgentRouteMode::Plain
+            } else {
+                AgentRouteMode::DurableStreams
+            };
+            let (routes, errors) = compile_test_routes(&agent);
+            assert!(errors.is_empty(), "{errors:?}");
+            for route in &routes {
+                if let RouteBehaviour::CallAgent(call) = &route.behaviour {
+                    assert_eq!(call.route_mode, expected);
+                    let proto: golem_api_grpc::proto::golem::customapi::RouteBehaviour =
+                        RouteBehaviour::CallAgent(call.clone()).into();
+                    let mut missing_mode = proto.clone();
+                    let Some(
+                        golem_api_grpc::proto::golem::customapi::route_behaviour::Kind::CallAgent(
+                            missing_mode_call,
+                        ),
+                    ) = &mut missing_mode.kind
+                    else {
+                        panic!()
+                    };
+                    missing_mode_call.route_mode = 0;
+                    assert!(RouteBehaviour::try_from(missing_mode).is_err());
+                    let RouteBehaviour::CallAgent(restored) =
+                        RouteBehaviour::try_from(proto).unwrap()
+                    else {
+                        panic!()
+                    };
+                    assert_eq!(restored.route_mode, expected);
+                }
+            }
+            agent.methods[0].http_endpoint[0].mode = Some(AgentRouteMode::Plain);
+            let (explicit, errors) = compile_test_routes(&agent);
+            if shape == 3 {
+                assert!(errors.is_empty(), "{errors:?}");
+                assert_eq!(routes.len(), explicit.len());
+                for (default, explicit) in routes.iter().zip(&explicit) {
+                    assert_eq!(default.path, explicit.path);
+                    assert_eq!(default.route_match, explicit.route_match);
+                }
+                agent.methods[0].http_endpoint[0].mode = Some(AgentRouteMode::DurableStreams);
+                assert!(!compile_test_routes(&agent).1.is_empty());
+            } else {
+                assert!(explicit.is_empty());
+                assert!(format!("{errors:?}").contains("mode not served yet"));
+            }
+        }
+    }
+
+    #[test]
+    fn durable_stream_query_controls_cannot_be_method_inputs() {
+        use golem_common::schema::NamedField;
+        for name in ["offset", "live", "cursor"] {
+            let mut agent = test_agent(AgentMode::Durable, false);
+            agent.methods[0].input_schema =
+                InputSchema::parameters([NamedField::user_supplied(name, SchemaType::string())]);
+            assert!(compile_test_routes(&agent).1.is_empty());
+
+            // A stream output selects Durable Streams mode by default.
+            agent.methods[0].output_schema =
+                OutputSchema::Single(Box::new(SchemaType::stream(Some(SchemaType::string()))));
+            let (_, errors) = compile_test_routes(&agent);
+            assert!(
+                format!("{errors:?}").contains("conflicts with a Durable Streams query control")
+            );
+        }
     }
 
     #[test]
@@ -1319,9 +1594,6 @@ mod tests {
                 name: Some("incoming".into()),
                 content_type: Some("application/json".into()),
             }],
-            allow_external_writes: Some(true),
-            allow_stream_delete: Some(false),
-            allow_invocation_delete: Some(false),
             load: Some(DurableStreamRouteLoadOptions {
                 max_concurrent_readers_per_stream: Some(8),
                 max_append_requests_per_second_per_stream: Some(25),
@@ -1375,13 +1647,14 @@ mod tests {
             };
             assert_eq!(call.route_mode, AgentRouteMode::DurableStreams);
             let policy = call.durable_streams.as_ref().unwrap();
+            assert_eq!(policy.family_id, 0);
             assert_eq!(policy.slots.len(), 1);
             assert_eq!(policy.slots[0].canonical_name, "events");
             assert_eq!(policy.slots[0].public_name, "incoming");
             assert_eq!(policy.slots[0].content_type, "application/json");
             assert!(policy.allow_external_writes);
-            assert!(!policy.allow_stream_delete);
-            assert!(!policy.allow_invocation_delete);
+            assert!(policy.allow_stream_delete);
+            assert!(policy.allow_invocation_delete);
             assert_eq!(
                 policy
                     .load
@@ -1400,16 +1673,13 @@ mod tests {
             );
             assert_eq!(call.method_parameters.len(), 1);
             assert_eq!(call.method_input.input_schema.fields().len(), 2);
-            let RequestBodySchema::JsonBody { ref expected } = call.body else {
-                panic!()
-            };
+            assert!(matches!(call.body, RequestBodySchema::Unused));
             assert_eq!(
-                expected.graph.root,
-                SchemaType::record(vec![NamedFieldType {
-                    name: "limit".into(),
-                    body: SchemaType::u32(),
-                    metadata: Default::default(),
-                }])
+                call.method_parameters,
+                vec![MethodParameter::Query {
+                    query_parameter_name: "limit".into(),
+                    parameter_type: QueryOrHeaderType::Primitive(PathSegmentType::U32),
+                }]
             );
             let bytes = desert_rust::serialize(&route, Vec::new()).unwrap();
             let restored: UnboundCompiledRoute = desert_rust::deserialize(&bytes).unwrap();
@@ -1433,8 +1703,53 @@ mod tests {
         )));
         assert!(!identities.contains(&("GET".into(), "notes".into())));
         let rest = compiled_call_agent_behaviour(AgentMode::Durable, false);
-        assert_eq!(rest.route_mode, AgentRouteMode::Rest);
+        assert_eq!(rest.route_mode, AgentRouteMode::Plain);
         assert_eq!(rest.durable_streams, None);
+    }
+
+    #[test]
+    fn durable_stream_families_keep_distinct_base_ids_through_transports() {
+        let mut agent = test_agent(AgentMode::Durable, false);
+        agent.methods[0].output_schema =
+            OutputSchema::Single(Box::new(SchemaType::stream(Some(SchemaType::string()))));
+        let mut second_endpoint = agent.methods[0].http_endpoint[0].clone();
+        second_endpoint
+            .path_suffix
+            .push(golem_common::model::agent::PathSegment::Segment(
+                schema_http::PathSegment::Literal(LiteralSegment {
+                    value: "other".into(),
+                }),
+            ));
+        agent.methods[0].http_endpoint.push(second_endpoint);
+
+        let (routes, errors) = compile_test_routes_from(&agent, 37);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(routes.len(), 34);
+        let mut endpoint_ids = BTreeSet::new();
+        let mut families = BTreeMap::<i32, usize>::new();
+        for route in routes {
+            assert!(endpoint_ids.insert(route.route_id));
+            let expected_family = if route.route_id < 54 { 37 } else { 54 };
+            let RouteBehaviour::CallAgent(call) = &route.behaviour else {
+                panic!()
+            };
+            assert_eq!(
+                call.durable_streams.as_ref().unwrap().family_id,
+                expected_family
+            );
+            let bytes = desert_rust::serialize(&route, Vec::new()).unwrap();
+            let restored: UnboundCompiledRoute = desert_rust::deserialize(&bytes).unwrap();
+            assert_eq!(restored.route_id, route.route_id);
+            let proto: golem_api_grpc::proto::golem::customapi::RouteBehaviour =
+                restored.behaviour.into();
+            let RouteBehaviour::CallAgent(restored) = RouteBehaviour::try_from(proto).unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(restored.durable_streams, call.durable_streams);
+            *families.entry(expected_family).or_default() += 1;
+        }
+        assert_eq!(families, BTreeMap::from([(37, 17), (54, 17)]));
     }
 
     #[test]
@@ -1467,9 +1782,6 @@ mod tests {
                     content_type: Some("application/vnd.golem.bytes".into()),
                 },
             ],
-            allow_external_writes: Some(true),
-            allow_stream_delete: Some(false),
-            allow_invocation_delete: Some(false),
             load: None,
         });
         let (mut routes, errors) = compile_test_routes(&agent);
@@ -1506,9 +1818,9 @@ mod tests {
         let outgoing = &preflights["notes/invocations/{session}/streams/outgoing"];
         assert!(incoming.contains("POST"));
         assert!(!outgoing.contains("POST"));
-        assert!(!incoming.contains("DELETE"));
-        assert!(!outgoing.contains("DELETE"));
-        assert!(!preflights["notes/invocations/{session}"].contains("DELETE"));
+        assert!(incoming.contains("DELETE"));
+        assert!(outgoing.contains("DELETE"));
+        assert!(preflights["notes/invocations/{session}"].contains("DELETE"));
 
         let base = routes
             .iter_mut()
@@ -1536,16 +1848,13 @@ mod tests {
         let mut agent = test_agent(AgentMode::Durable, false);
         agent.methods[0].http_endpoint[0].durable_streams = Some(DurableStreamRouteOptions {
             slots: vec![],
-            allow_external_writes: None,
-            allow_stream_delete: Some(false),
-            allow_invocation_delete: None,
             load: None,
         });
 
         let (routes, errors) = compile_test_routes(&agent);
         assert!(routes.is_empty());
         assert_eq!(errors.len(), 1);
-        assert!(format!("{:?}", errors[0]).contains("only be set on a method that uses streams"));
+        assert!(format!("{:?}", errors[0]).contains("options require durableStreams mode"));
     }
 
     #[test]
@@ -1579,20 +1888,21 @@ mod tests {
 
     #[test]
     fn durable_stream_base_capture_count_survives_route_family_and_serialization() {
-        use golem_common::model::agent::{PathSegment as AgentPathSegment, PathVariable};
+        use golem_common::model::agent::PathSegment as AgentPathSegment;
+        use golem_schema::http::PathVariable;
         let mut agent = test_agent(AgentMode::Durable, false);
         agent.methods[0].output_schema =
             OutputSchema::Single(Box::new(SchemaType::stream(Some(SchemaType::string()))));
         agent.http_mount.as_mut().unwrap().path_prefix = vec![
-            AgentPathSegment::PathVariable(PathVariable {
+            AgentPathSegment::Segment(schema_http::PathSegment::PathVariable(PathVariable {
                 variable_name: "tenant".into(),
-            }),
-            AgentPathSegment::Literal(LiteralSegment {
+            })),
+            AgentPathSegment::Segment(schema_http::PathSegment::Literal(LiteralSegment {
                 value: "invocations".into(),
-            }),
-            AgentPathSegment::PathVariable(PathVariable {
+            })),
+            AgentPathSegment::Segment(schema_http::PathSegment::PathVariable(PathVariable {
                 variable_name: "session".into(),
-            }),
+            })),
         ];
         let (routes, errors) = compile_test_routes(&agent);
         assert!(errors.is_empty(), "{errors:?}");
@@ -1604,6 +1914,7 @@ mod tests {
                 golem_service_base::custom_api::DURABLE_STREAM_REQUEST_HEADERS
                     .iter()
                     .map(|h| (*h).to_owned())
+                    .chain(["idempotency-key".to_owned()])
                     .collect::<BTreeSet<_>>()
             );
             for header in [
@@ -1656,7 +1967,7 @@ mod tests {
             agents: BTreeMap::new(),
             webhooks_prefix: "/webhooks".to_string(),
             openapi_endpoint_prefix: openapi_endpoint.to_string(),
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
         }
     }
 
@@ -1781,10 +2092,10 @@ mod tests {
             UnboundCompiledRoute {
                 domain: Domain("example.com".to_string()),
                 route_id: 1,
-                route_match: HttpMethod::Get(Empty {}).into(),
+                route_match: HttpMethod::Method(schema_http::HttpMethod::Get(Empty {})).into(),
                 path: path.clone(),
                 behaviour: RouteBehaviour::CallAgent(CallAgentBehaviour {
-                    route_mode: AgentRouteMode::Rest,
+                    route_mode: AgentRouteMode::Plain,
                     base_path_variables: 0,
                     durable_streams: None,
                     component_id: golem_common::model::component::ComponentId(uuid::Uuid::nil()),
@@ -1794,9 +2105,7 @@ mod tests {
                     agent_mode: AgentMode::Durable,
                     constructor_input: empty_compiled_input(),
                     constructor_parameters: vec![],
-                    phantom_selection: golem_service_base::custom_api::PhantomSelection::Policy {
-                        phantom: false,
-                    },
+                    agent_selection: AgentSelection::Key,
                     method_name: "list".to_string(),
                     method_input: empty_compiled_input(),
                     body: RequestBodySchema::Unused,
@@ -1819,10 +2128,10 @@ mod tests {
             UnboundCompiledRoute {
                 domain: Domain("example.com".to_string()),
                 route_id: 2,
-                route_match: HttpMethod::Post(Empty {}).into(),
+                route_match: HttpMethod::Method(schema_http::HttpMethod::Post(Empty {})).into(),
                 path: path.clone(),
                 behaviour: RouteBehaviour::CallAgent(CallAgentBehaviour {
-                    route_mode: AgentRouteMode::Rest,
+                    route_mode: AgentRouteMode::Plain,
                     base_path_variables: 0,
                     durable_streams: None,
                     component_id: golem_common::model::component::ComponentId(uuid::Uuid::nil()),
@@ -1832,9 +2141,7 @@ mod tests {
                     agent_mode: AgentMode::Durable,
                     constructor_input: empty_compiled_input(),
                     constructor_parameters: vec![],
-                    phantom_selection: golem_service_base::custom_api::PhantomSelection::Policy {
-                        phantom: false,
-                    },
+                    agent_selection: AgentSelection::Key,
                     method_name: "add".to_string(),
                     method_input: empty_compiled_input(),
                     body: RequestBodySchema::JsonBody {
@@ -1876,7 +2183,12 @@ mod tests {
         let get_policy = preflight
             .method_policies
             .iter()
-            .find(|policy| matches!(policy.method, HttpMethod::Get(_)))
+            .find(|policy| {
+                matches!(
+                    policy.method,
+                    HttpMethod::Method(schema_http::HttpMethod::Get(_))
+                )
+            })
             .expect("missing GET policy");
         assert_eq!(
             get_policy.allowed_origins,
@@ -1884,13 +2196,18 @@ mod tests {
         );
         assert_eq!(
             get_policy.allowed_headers,
-            BTreeSet::from(["x-list-token".to_string()])
+            BTreeSet::from(["idempotency-key".to_string(), "x-list-token".to_string()])
         );
 
         let post_policy = preflight
             .method_policies
             .iter()
-            .find(|policy| matches!(policy.method, HttpMethod::Post(_)))
+            .find(|policy| {
+                matches!(
+                    policy.method,
+                    HttpMethod::Method(schema_http::HttpMethod::Post(_))
+                )
+            })
             .expect("missing POST policy");
         assert_eq!(
             post_policy.allowed_origins,
@@ -1898,15 +2215,21 @@ mod tests {
         );
         assert_eq!(
             post_policy.allowed_headers,
-            BTreeSet::from(["content-type".to_string(), "x-session".to_string(),])
+            BTreeSet::from([
+                "content-type".to_string(),
+                "idempotency-key".to_string(),
+                "x-session".to_string()
+            ])
         );
         compiled_routes
             .retain(|route| !matches!(route.behaviour, RouteBehaviour::CorsPreflight(_)));
         for method in [
-            HttpMethod::Options(Empty {}),
-            HttpMethod::Custom(golem_common::model::agent::CustomHttpMethod {
-                value: "OPTIONS".into(),
-            }),
+            HttpMethod::Method(schema_http::HttpMethod::Options(Empty {})),
+            HttpMethod::Method(schema_http::HttpMethod::Custom(
+                golem_schema::http::CustomHttpMethod {
+                    value: "OPTIONS".into(),
+                },
+            )),
         ] {
             compiled_routes[0].route_match = method.into();
             add_cors_preflight_http_routes(&deployment, &mut route_id, &mut compiled_routes);
@@ -1921,20 +2244,14 @@ mod tests {
     #[test]
     fn ephemeral_agents_force_http_routes_to_be_phantom() {
         let behaviour = compiled_call_agent_behaviour(AgentMode::Ephemeral, false);
-        assert_eq!(
-            behaviour.phantom_selection,
-            golem_service_base::custom_api::PhantomSelection::Policy { phantom: true }
-        );
+        assert_eq!(behaviour.agent_selection, AgentSelection::Fresh);
         assert_eq!(behaviour.agent_mode, AgentMode::Ephemeral);
     }
 
     #[test]
     fn durable_agents_keep_explicit_http_phantom_flag() {
         let behaviour = compiled_call_agent_behaviour(AgentMode::Durable, true);
-        assert_eq!(
-            behaviour.phantom_selection,
-            golem_service_base::custom_api::PhantomSelection::Policy { phantom: true }
-        );
+        assert_eq!(behaviour.agent_selection, AgentSelection::Fresh);
         assert_eq!(behaviour.agent_mode, AgentMode::Durable);
     }
 
@@ -1968,6 +2285,7 @@ mod tests {
             &mut compiled_routes,
             &mut errors,
             &mut warnings,
+            &Default::default(),
         );
 
         assert!(errors.is_empty());
@@ -1976,8 +2294,7 @@ mod tests {
 
     fn read_only_until_write() -> golem_common::model::agent::ReadOnlyConfig {
         golem_common::model::agent::ReadOnlyConfig {
-            cache_policy: CachePolicy::UntilWrite(Empty {}),
-            uses_principal: false,
+            cache_policy: CachePolicy::UntilWrite(Default::default()),
         }
     }
 
@@ -1986,14 +2303,14 @@ mod tests {
             cache_policy: CachePolicy::Ttl(golem_common::model::agent::CachePolicyTtl {
                 duration_nanos: nanos,
             }),
-            uses_principal: false,
         }
     }
 
     #[test]
     fn warning_emitted_for_read_only_method_bound_to_post() {
         let mut agent = test_agent(AgentMode::Durable, false);
-        agent.methods[0].http_endpoint[0].http_method = HttpMethod::Post(Empty {});
+        agent.methods[0].http_endpoint[0].http_method =
+            HttpMethod::Method(schema_http::HttpMethod::Post(Empty {}));
         agent.methods[0].read_only = Some(read_only_until_write());
 
         let warnings = run_route_compilation_for_warnings(agent);
@@ -2056,7 +2373,8 @@ mod tests {
     #[test]
     fn no_warning_for_non_read_only_method_bound_to_post() {
         let mut agent = test_agent(AgentMode::Durable, false);
-        agent.methods[0].http_endpoint[0].http_method = HttpMethod::Post(Empty {});
+        agent.methods[0].http_endpoint[0].http_method =
+            HttpMethod::Method(schema_http::HttpMethod::Post(Empty {}));
 
         let warnings = run_route_compilation_for_warnings(agent);
 

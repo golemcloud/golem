@@ -23,44 +23,47 @@ mod tests;
 use crate::base_model::oplog::attachment::{
     ByteStreamCloseCause, ByteStreamFailure, ToolAttachmentId,
 };
+use crate::base_model::oplog::secret::{SecretStandInIdentity, SecretStandInRef};
 use crate::model::agent::AgentTypeName;
 use crate::model::agent::{ResolvedRevert, RevertWorkerTarget};
-use crate::model::card::PermissionTarget;
+use crate::model::agent_secret::AgentSecretRevision;
 use crate::model::card::ScopeCard;
 use crate::model::component::ComponentRevision;
 use crate::model::durable_stream::StreamInvocationId;
 use crate::model::entity::{EntityCallMode, ToolInputDecodeFailure};
 use crate::model::environment::EnvironmentId;
 use crate::model::oplog::payload::external_durable_stream::{
-    DurableStreamAppendPayload, DurableStreamAppendReceipt, DurableStreamBatch,
+    DurableStreamAppendPayload, DurableStreamAppendReceipt, DurableStreamAuth, DurableStreamBatch,
     DurableStreamCheckpoint, DurableStreamError, DurableStreamReaderOptions,
     DurableStreamTransport, DurableStreamWriterOptions,
 };
 use crate::model::oplog::payload::types::{
     FileSystemError, ObjectMetadata, PermissionCardDeriveError, PermissionCardRevokeError,
-    SecretRevealAudit, SecretRevealError, SerializableDateTime, SerializableFileTimes,
-    SerializableP3FileSystemError, SerializableP3IpSocketAddress, SerializableP3SocketErrorCode,
-    SerializableP3UdpDatagram, SerializablePermissionCardLiveness, SerializablePermissionError,
-    SerializableSocketError, SerializableToolDiscoverySnapshot, SerializableWebsocketError,
-    SerializableWebsocketMessage, SerializableWebsocketReconstructionPolicy,
+    SecretEgressError, SecretRevealAudit, SecretRevealError, SerializableDateTime,
+    SerializableDnsError, SerializableDnsRecord, SerializableDnsRecordType,
+    SerializableFileLockError, SerializableFileStat, SerializableP3FileSystemError,
+    SerializableP3IpSocketAddress, SerializableP3SocketErrorCode, SerializableP3UdpDatagram,
+    SerializableP3UdpEndpoint, SerializablePermissionCardLiveness, SerializablePermissionError,
+    SerializableSocketError, SerializableTcpStreamError, SerializableToolDiscoverySnapshot,
+    SerializableWebsocketError, SerializableWebsocketMessage,
+    SerializableWebsocketReconstructionPolicy,
 };
 use crate::model::oplog::types::{
     AgentMetadataForGuests, SerializableDbColumn, SerializableDbResult, SerializableDbValue,
-    SerializableHttpErrorCode, SerializableInvokeResult, SerializableIpAddresses,
+    SerializableHttpErrorCode, SerializableInvocationStatus, SerializableIpAddresses,
     SerializableP3HttpBodyChunk, SerializableP3HttpClientSend, SerializableP3HttpClientSendResult,
     SerializableP3HttpConsumeBodyResult, SerializableP3HttpRequestBodyFrame,
-    SerializableP3IpNameLookupError, SerializableP3TcpChunk, SerializableRdbmsError,
-    SerializableRdbmsRequest, SerializableRpcError, SerializableScheduleId,
-    SerializableStreamError, SerializableToolInvocationResult, SerializableToolRpcError,
+    SerializableP3HttpWriteOutcome, SerializableP3IpNameLookupError, SerializableP3TcpChunk,
+    SerializableRdbmsError, SerializableRdbmsRequest, SerializableRpcError,
+    SerializableToolInvocationResult, SerializableToolRpcError,
 };
 use crate::model::oplog::{CardInstallFailure, PayloadId};
 use crate::model::retry_policy::{NamedRetryPolicy, PredicateValue, RetryPolicy};
 use crate::model::{
-    AgentFingerprint, AgentId, ComponentId, ForkResult, IdempotencyKey, OplogIndex, PromiseId,
-    ScanCursor,
+    AgentFingerprint, AgentId, ComponentId, ForkResult, InvocationId, InvocationRequestKey,
+    OplogIndex, OwnedInvocationId, PromiseId, ScanCursor,
 };
 use crate::oplog_payload;
-use crate::schema::schema_value::SecretValuePayload;
 use crate::schema::{RegisteredAgentTypeSchema, SchemaGraph, SchemaValue, TypedSchemaValue};
 use crate::serialization::serialize;
 use desert_rust::{
@@ -121,10 +124,6 @@ oplog_payload! {
         GolemApiComponentSlug {
             component_slug: String
         },
-        GolemApiComponentSlugAndAgentName {
-            component_slug: String,
-            agent_name: String
-        },
         GolemApiForkAgent {
             source_agent_id: AgentId,
             target_agent_id: AgentId,
@@ -149,20 +148,24 @@ oplog_payload! {
         },
         DurableStreamReaderNew {
             options: DurableStreamReaderOptions,
-            auth: Option<SecretValuePayload>,
+            auth: Option<DurableStreamAuth>,
         },
         DurableStreamWriterNew {
             options: DurableStreamWriterOptions,
-            auth: Option<SecretValuePayload>,
+            auth: Option<DurableStreamAuth>,
         },
         DurableStreamRead {
             resource_id: String,
+            options: DurableStreamReaderOptions,
+            auth: Option<DurableStreamAuth>,
             checkpoint: DurableStreamCheckpoint,
             transport: DurableStreamTransport,
             content_type: Option<String>,
         },
         DurableStreamAppend {
             resource_id: String,
+            options: DurableStreamWriterOptions,
+            auth: Option<DurableStreamAuth>,
             payload: DurableStreamAppendPayload,
             sequence: u64,
             close: bool,
@@ -175,7 +178,7 @@ oplog_payload! {
         },
         GolemRpcInvoke {
             remote_agent_id: AgentId,
-            idempotency_key: IdempotencyKey,
+            request_key: InvocationRequestKey,
             method_name: String,
             input: SchemaValue,
             #[schema(skip)]
@@ -191,7 +194,7 @@ oplog_payload! {
         },
         GolemRpcScheduledInvocation {
             remote_agent_id: AgentId,
-            idempotency_key: IdempotencyKey,
+            request_key: InvocationRequestKey,
             method_name: String,
             input: SchemaValue,
             datetime: SerializableDateTime,
@@ -202,8 +205,8 @@ oplog_payload! {
             #[transient(None::<TypedSchemaValue>)]
             remote_agent_parameters: Option<TypedSchemaValue>, // enriched field, only filled when exposed as public oplog entry
         },
-        GolemRpcScheduledInvocationCancellation {
-            schedule_id: SerializableScheduleId
+        GolemRpcInvocationHandle {
+            invocation_id: OwnedInvocationId
         },
         KVBucket {
             bucket: String
@@ -236,6 +239,13 @@ oplog_payload! {
         },
         P3SocketsResolveName {
             name: String
+        },
+        NetworkDnsResolve {
+            name: String,
+            record_type: SerializableDnsRecordType,
+        },
+        FileLockAcquire {
+            path: String,
         },
         WebsocketConnect {
             url: String,
@@ -273,9 +283,12 @@ oplog_payload! {
         PermissionCardLiveness {
             card_id: Uuid,
         },
-        /// The ids of the cards behind the handles that a card operation decides on, in argument
-        /// order.
+        /// The invocation that a card operation decides for, and the ids of the cards behind the
+        /// handles that it decides on, in argument order. `invocation_id` is the ID of the agent
+        /// or entity invocation that the deciding host call is attributed to, or `None` for work
+        /// that no invocation is attributed to.
         PermissionCardDecision {
+            invocation_id: Option<InvocationId>,
             card_ids: Vec<Uuid>,
         },
         PermissionCardTransfer {
@@ -304,11 +317,18 @@ oplog_payload! {
         GolemRpcCreate {
             remote_agent_id: AgentId
         },
-        GolemRpcAsyncInvokeRejection {
+        GolemRpcGetById {
             remote_agent_id: AgentId,
-            idempotency_key: IdempotencyKey,
-            method_name: String,
-            error: SerializableRpcError
+            agent_type_name: AgentTypeName
+        },
+        GolemRpcCreateAgent {
+            agent_type_name: crate::model::agent::AgentTypeName,
+            keyed: bool
+        },
+        GolemRpcBindSelf {
+            remote_agent_id: AgentId,
+            target_environment_id: EnvironmentId,
+            fingerprint: AgentFingerprint
         },
         GolemContextSpanResource {
             creation_index: Option<OplogIndex>
@@ -333,11 +353,15 @@ oplog_payload! {
             nanos: u64
         },
         P3SocketsUdpSend {
-            data: Vec<u8>,
             remote_address: Option<SerializableP3IpSocketAddress>
         },
         P3HttpClientSend {
             request: SerializableP3HttpClientSend
+        },
+        P3HttpRequestBodyWrite {
+            sequence: u64,
+            offered: u64,
+            outcome: SerializableP3HttpWriteOutcome,
         },
         /// Payload of a `HostStreamFrame` hint oplog entry recording one frame of a
         /// P3 HTTP outgoing request body. Not a host-call request: these frames are
@@ -350,8 +374,12 @@ oplog_payload! {
             card_id: Uuid
         },
         SecretReveal {
-            secret_id: Uuid,
+            identity: SecretStandInIdentity,
             expected_type: SchemaGraph
+        },
+        SecretDisguise {
+            identity: SecretStandInIdentity,
+            config_key: Option<Vec<String>>,
         },
         GolemToolGetTool {
             name: String
@@ -384,6 +412,28 @@ oplog_payload! {
         P3SocketsConnect {
             remote_address: SerializableP3IpSocketAddress
         },
+        P3SocketsBind {
+            local_address: SerializableP3IpSocketAddress
+        },
+        SocketsTcpBind {
+            local_address: SerializableP3IpSocketAddress
+        },
+        SocketsTcpConnect {
+            remote_address: SerializableP3IpSocketAddress
+        },
+        SocketsUdpBind {
+            local_address: SerializableP3IpSocketAddress
+        },
+        SocketsUdpStream {
+            remote_address: Option<SerializableP3IpSocketAddress>
+        },
+        SocketsUdpReceive {
+            max_results: u64
+        },
+        SocketsUdpSend {
+            /// The destination of each datagram; the datagrams themselves are never stored.
+            remote_addresses: Vec<Option<SerializableP3IpSocketAddress>>
+        },
         GolemToolInvoke {
             tool_name: String,
             command_path: Vec<String>,
@@ -392,20 +442,13 @@ oplog_payload! {
             has_stdin: bool,
         },
         GolemApiGetAgents {
-            component_id: ComponentId,
+            agent_type_name: AgentTypeName,
         },
         CliEnvironmentGetEnvironment {
             environment: Vec<(String, String)>
         },
-        GolemRpcActivate {
-            remote_agent_id: AgentId,
-            method_name: String,
-            decision: Result<(), SerializableRpcError>,
-        },
         GolemToolResponseSecretHoldAdmission {
             value: TypedSchemaValue,
-            #[schema(skip)]
-            targets: Vec<PermissionTarget>,
         },
         GolemToolAwaitInvokeResults {
             /// The entity invocation `Start` of each accepted call whose result the guest awaits.
@@ -414,7 +457,7 @@ oplog_payload! {
         EntityInvocation {
             metadata: Vec<u8>,
             input: TypedSchemaValue,
-            stream_session_idempotency_key: IdempotencyKey,
+            stream_session_idempotency_key: InvocationId,
         },
         GolemToolInvocationRejected {
             attempt_ordinal: u64,
@@ -429,7 +472,7 @@ oplog_payload! {
             error: SerializableToolRpcError,
         },
         GolemAgentGetAgentTypeByAgentId {
-            agent_id: String
+            agent_id: AgentId
         },
         ToolAttachmentWrite { request: ToolAttachmentWriteRequest },
         ToolAttachmentEndpoint { attachment: ToolAttachmentId, operation_ordinal: u64 },
@@ -445,6 +488,12 @@ oplog_payload! {
         },
         SocketsUdpPermissionCheck {
             addresses: Vec<String>
+        },
+        GolemRpcPrepareInvocation {
+            invocation_start_index: OplogIndex,
+            remote_agent_id: AgentId,
+            method_name: String,
+            request_key: InvocationRequestKey,
         },
     }
 }
@@ -479,7 +528,7 @@ oplog_payload! {
             time: SerializableDateTime,
         },
         FileSystemStat {
-            result: Result<SerializableFileTimes, FileSystemError>,
+            result: Result<SerializableFileStat, FileSystemError>,
         },
         GolemAgentGetConfigValue {
             result: Result<SchemaValue, String>,
@@ -496,8 +545,8 @@ oplog_payload! {
         GolemAgentWebhookUrl {
             result: Result<String, String>
         },
-        GolemApiAgentId {
-            result: Result<Option<AgentId>, String>
+        GolemAgentLookupAgentId {
+            result: Result<Option<AgentId>, SerializableRpcError>
         },
         GolemApiAgentMetadata {
             result: Result<Option<AgentMetadataForGuests>, String>
@@ -509,7 +558,8 @@ oplog_payload! {
             result: Result<Option<ComponentId>, String>
         },
         GolemApiFork {
-            forked_phantom_id: Uuid,
+            /// The fork target. Absent when the fork was denied.
+            forked_agent_id: Option<AgentId>,
             result: Result<ForkResult, String>,
         },
         GolemApiIdempotencyKey {
@@ -531,7 +581,9 @@ oplog_payload! {
             result: Result<Vec<RegisteredAgentTypeSchema>, String>
         },
         GolemAgentAgentType {
-            result: Result<Option<RegisteredAgentTypeSchema>, String>
+            result: Result<Option<RegisteredAgentTypeSchema>, String>,
+            /// The type ID of the found agent type, which the IDs of its agents carry.
+            type_id: Option<crate::model::type_id::TypeId>
         },
         GolemRdbmsColumns {
             result: Result<Vec<SerializableDbColumn>, SerializableRdbmsError>
@@ -552,15 +604,17 @@ oplog_payload! {
             request: Result<SerializableRdbmsRequest, SerializableRdbmsError>
         },
         GolemRpcInvokeAndAwait {
-            result: Result<SchemaValue, SerializableRpcError>
+            result: types::RecordedRpcResult
         },
-        GolemRpcInvokeGet {
-            result: SerializableInvokeResult
+        GolemRpcInvocationAccepted {
+            result: Result<OwnedInvocationId, SerializableRpcError>
         },
-        GolemRpcScheduledInvocation {
-            schedule_id: SerializableScheduleId
+        GolemRpcInvocationStatus {
+            result: Result<SerializableInvocationStatus, SerializableRpcError>
         },
-        GolemRpcUnitOrFailure { result: Result<(), SerializableRpcError> },
+        GolemRpcInvocationCancel {
+            result: Result<bool, SerializableRpcError>
+        },
         GolemRpcUnit {},
         KVGet {
             result: Result<Option<Vec<u8>>, String>
@@ -600,6 +654,12 @@ oplog_payload! {
         P3SocketsResolveName {
             result: Result<SerializableIpAddresses, SerializableP3IpNameLookupError>
         },
+        NetworkDnsResolve {
+            result: Result<Vec<SerializableDnsRecord>, SerializableDnsError>
+        },
+        FileLockAcquire {
+            result: Result<(), SerializableFileLockError>
+        },
         WebsocketConnectResponse {
             result: Result<(), SerializableWebsocketError>,
         },
@@ -614,12 +674,6 @@ oplog_payload! {
         },
         WebsocketCloseResponse {
             result: Result<(), SerializableWebsocketError>,
-        },
-        StreamCheckWrite {
-            result: Result<u64, SerializableStreamError>
-        },
-        StreamSkip {
-            result: Result<u64, SerializableStreamError>
         },
         /// Persisted when a quota-token is constructed.
         /// Credit value is always 0 on a fresh acquire, but the timestamp is the
@@ -674,7 +728,15 @@ oplog_payload! {
             result: Result<(Vec<u8>, Option<u64>), String>
         },
         GolemRpcCreate {
-            target_fingerprint: AgentFingerprint,
+            result: Result<AgentFingerprint, SerializableRpcError>,
+            target_environment_id: EnvironmentId
+        },
+        GolemRpcCreated {
+            result: Result<(AgentId, AgentFingerprint), SerializableRpcError>,
+            /// The deployed agent type that the live call looked up, so replay binds the client
+            /// to the same type without a registry lookup.
+            agent_type: Option<RegisteredAgentTypeSchema>,
+            type_id: Option<crate::model::type_id::TypeId>,
             target_environment_id: EnvironmentId
         },
         P3KeyvalueIncomingValueStream {
@@ -684,13 +746,15 @@ oplog_payload! {
             contents: Vec<u8>
         },
         P3SocketsUdpSend {
-            result: Result<(), SerializableP3SocketErrorCode>
+            result: Result<(), SerializableP3SocketErrorCode>,
+            endpoint: Option<SerializableP3UdpEndpoint>,
         },
         P3SocketsUdpReceive {
-            result: Result<SerializableP3UdpDatagram, SerializableP3SocketErrorCode>
+            result: Result<SerializableP3UdpDatagram, SerializableP3SocketErrorCode>,
+            endpoint: Option<SerializableP3UdpEndpoint>,
         },
         P3FileSystemStat {
-            result: Result<SerializableFileTimes, SerializableP3FileSystemError>,
+            result: Result<SerializableFileStat, SerializableP3FileSystemError>,
         },
         P3HttpClientSendResult {
             result: SerializableP3HttpClientSendResult
@@ -710,18 +774,24 @@ oplog_payload! {
         P3SocketsTcpReceiveChunk {
             chunk: SerializableP3TcpChunk
         },
+        P3SocketsTcpSendChunk {
+            result: Result<u64, SerializableP3SocketErrorCode>
+        },
         P3SocketsTcpAcquire {
             result: Result<(), SerializableP3SocketErrorCode>
         },
         P3HttpClientRequestBodyTransmission {
             result: Result<(), SerializableHttpErrorCode>
         },
+        P3HttpRequestBodyWrite {},
         SecretRevealed {
             secret_id: Uuid,
-            pinned_revision: u64,
             resolved_at: SerializableDateTime,
-            result: Result<(), SecretRevealError>,
+            result: Result<AgentSecretRevision, SecretRevealError>,
             audit: SecretRevealAudit,
+        },
+        SecretDisguised {
+            result: Result<SecretStandInRef, SecretEgressError>,
         },
         GolemApiCard {
             result: Result<Uuid, String>
@@ -745,6 +815,9 @@ oplog_payload! {
             result: Result<Option<Vec<u8>>, String>,
             next_oplog_index: OplogIndex,
             current_component_revision: ComponentRevision,
+            /// The last entry that a guest search reads. The first page of the search fixes it
+            /// and replay restores it. `None` for a `get-oplog` read.
+            last_oplog_index: Option<OplogIndex>,
         },
         GolemApiOplogEntries {
             result: Result<Vec<u8>, String>
@@ -755,14 +828,82 @@ oplog_payload! {
         ConfigGetAllResponse {
             result: Result<Vec<(String, String)>, String>,
         },
-        P3SocketsConnect {
-            result: Result<(), SerializableP3SocketErrorCode>
+        P3SocketsUdpConnect {
+            result: Result<(), SerializableP3SocketErrorCode>,
+            endpoint: Option<SerializableP3UdpEndpoint>,
+            disconnected: bool,
+        },
+        /// `local_address` is the native local address that the disconnect left, when it is not
+        /// the one the entry derives: a rebuilt socket keeps the port it was bound on.
+        P3SocketsUdpDisconnect {
+            result: Result<(), SerializableP3SocketErrorCode>,
+            local_address: Option<SerializableP3IpSocketAddress>,
+        },
+        P3SocketsTcpConnect {
+            result: Result<(SerializableP3IpSocketAddress, SerializableP3IpSocketAddress), SerializableP3SocketErrorCode>,
+            closed: bool,
+        },
+        P3SocketsBind {
+            result: Result<SerializableP3IpSocketAddress, SerializableP3SocketErrorCode>
+        },
+        SocketsTcpBind {
+            result: Result<SerializableP3IpSocketAddress, SerializableSocketError>
+        },
+        SocketsTcpStartConnect {
+            result: Result<(), SerializableSocketError>
+        },
+        SocketsTcpFinishConnect {
+            /// The local and remote addresses of the connection.
+            result: Result<(SerializableP3IpSocketAddress, SerializableP3IpSocketAddress), SerializableSocketError>
+        },
+        /// The bytes that a P2 TCP input stream read.
+        SocketsTcpStreamRead {
+            result: Result<Vec<u8>, SerializableTcpStreamError>
+        },
+        /// A byte count of a P2 TCP stream: the bytes skipped or written, or the write permit.
+        SocketsTcpStreamCount {
+            result: Result<u64, SerializableTcpStreamError>
+        },
+        SocketsTcpStreamFlush {
+            result: Result<(), SerializableTcpStreamError>
+        },
+        SocketsUdpBind {
+            result: Result<SerializableP3IpSocketAddress, SerializableSocketError>
+        },
+        /// `lost` is set when the call found that the socket could not get its recorded local
+        /// address back after a reconstruction.
+        /// `local_address` is the new native local address when the call changed it, as P3 UDP
+        /// records an endpoint change: the interface address that a connect selects for a
+        /// wildcard bind, or a port that a failed connect released. `disconnected` is set, as in
+        /// `P3SocketsUdpConnect`, when a failed call left the socket disconnected.
+        SocketsUdpStream {
+            result: Result<(), SerializableSocketError>,
+            lost: bool,
+            local_address: Option<SerializableP3IpSocketAddress>,
+            disconnected: bool,
+        },
+        /// `local_address` is the new native local address when the call changed it: the port
+        /// that an endpoint rebuild on port 0 selected.
+        SocketsUdpReceive {
+            result: Result<Vec<SerializableP3UdpDatagram>, SerializableSocketError>,
+            lost: bool,
+            local_address: Option<SerializableP3IpSocketAddress>,
+        },
+        /// `local_address` is as in `SocketsUdpReceive`.
+        SocketsUdpCheckSend {
+            result: Result<u64, SerializableSocketError>,
+            lost: bool,
+            local_address: Option<SerializableP3IpSocketAddress>,
+        },
+        /// The number of datagrams sent. `local_address` is the new native local address when
+        /// the send changed it: after a disconnect released the port, the send binds a new one.
+        SocketsUdpSend {
+            result: Result<u64, SerializableSocketError>,
+            lost: bool,
+            local_address: Option<SerializableP3IpSocketAddress>,
         },
         P3FileSystemWriteAdmission {
             result: Result<(), SerializableP3FileSystemError>,
-        },
-        GolemRpcScheduledInvocationError {
-            error: SerializableRpcError
         },
         GolemToolInvokeResult {
             result: Result<SerializableToolInvocationResult, SerializableToolRpcError>
@@ -775,9 +916,6 @@ oplog_payload! {
         },
         CliEnvironmentGetEnvironment {
             environment: Vec<(String, String)>
-        },
-        GolemRpcActivate {
-            result: Result<AgentFingerprint, SerializableRpcError>
         },
         GolemToolResponseSecretHoldAdmission {
             admitted: bool,
@@ -806,45 +944,9 @@ oplog_payload! {
             wallet_id_hash: Vec<u8>,
             generation: u64,
         },
-    }
-}
-
-#[derive(
-    Clone,
-    Debug,
-    PartialEq,
-    BinaryCodec,
-    golem_schema_derive::IntoSchema,
-    golem_schema_derive::FromSchema,
-)]
-pub struct HostResponseGolemRpcScheduledInvocationCompat {
-    pub result: Result<SerializableScheduleId, SerializableRpcError>,
-}
-
-impl From<HostResponseGolemRpcScheduledInvocationCompat> for HostResponse {
-    fn from(value: HostResponseGolemRpcScheduledInvocationCompat) -> Self {
-        match value.result {
-            Ok(schedule_id) => HostResponseGolemRpcScheduledInvocation { schedule_id }.into(),
-            Err(error) => HostResponseGolemRpcScheduledInvocationError { error }.into(),
-        }
-    }
-}
-
-impl TryFrom<HostResponse> for HostResponseGolemRpcScheduledInvocationCompat {
-    type Error = String;
-
-    fn try_from(value: HostResponse) -> Result<Self, Self::Error> {
-        match value {
-            HostResponse::GolemRpcScheduledInvocation(value) => Ok(Self {
-                result: Ok(value.schedule_id),
-            }),
-            HostResponse::GolemRpcScheduledInvocationError(value) => Ok(Self {
-                result: Err(value.error),
-            }),
-            other => Err(format!(
-                "Expected GolemRpcScheduledInvocation or GolemRpcScheduledInvocationError, got {other:?}"
-            )),
-        }
+        GolemRpcPrepareInvocation {
+            result: Result<AgentFingerprint, SerializableRpcError>,
+        },
     }
 }
 
@@ -924,12 +1026,12 @@ pub mod host_functions {
         (RandomInsecureGetInsecureRandomU64 => "random::insecure", "get_insecure_random_u64", NoInput, RandomU64),
         (RandomGetRandomBytes => "random", "get_random_bytes", RandomBytes, RandomBytes),
         (RandomGetRandomU64 => "random", "get_random_u64", NoInput, RandomU64),
-        (GolemRpcFutureInvokeResultGet => "golem::rpc::future-invoke-result", "get", GolemRpcInvoke, GolemRpcInvokeGet, denied = denied::rpc::future_invoke_result_get),
         (GolemRpcWasmRpcInvokeAndAwaitResult => "golem::rpc::wasm-rpc", "invoke_and_await", GolemRpcInvoke, GolemRpcInvokeAndAwait, denied = denied::rpc::invoke_and_await),
-        (GolemRpcWasmRpcInvoke => "golem::rpc::wasm-rpc", "invoke", GolemRpcInvoke, GolemRpcUnitOrFailure, denied = denied::rpc::invoke),
-        (GolemRpcWasmRpcScheduleInvocation => "golem::rpc::wasm-rpc", "schedule_invocation", GolemRpcScheduledInvocation, GolemRpcScheduledInvocationCompat, denied = denied::rpc::schedule_invocation),
-        (GolemRpcCancellationTokenCancel => "golem::rpc::cancellation-token", "cancel", GolemRpcScheduledInvocationCancellation, GolemRpcUnit),
-        (GolemRpcFutureInvokeResultCancel => "golem::rpc::future-invoke-result", "cancel", GolemRpcInvoke, GolemRpcUnit),
+        (GolemRpcWasmRpcTrigger => "golem::rpc::wasm-rpc", "trigger", GolemRpcInvoke, GolemRpcInvocationAccepted, denied = denied::rpc::invocation_accepted),
+        (GolemRpcWasmRpcSchedule => "golem::rpc::wasm-rpc", "schedule", GolemRpcScheduledInvocation, GolemRpcInvocationAccepted, denied = denied::rpc::invocation_accepted),
+        (GolemRpcInvocationStatus => "golem::rpc::invocation", "status", GolemRpcInvocationHandle, GolemRpcInvocationStatus),
+        (GolemRpcInvocationAwait => "golem::rpc::invocation", "await", GolemRpcInvocationHandle, GolemRpcInvokeAndAwait),
+        (GolemRpcInvocationCancel => "golem::rpc::invocation", "cancel", GolemRpcInvocationHandle, GolemRpcInvocationCancel),
         (IoPollReady => "io::poll::pollable", "ready", NoInput, PollReady),
         (IoPollPoll => "io::poll", "poll", PollCount, PollResult),
         (WallClockNow => "wall_clock", "now", NoInput, WallClock),
@@ -956,6 +1058,8 @@ pub mod host_functions {
         (FilesystemTypesDescriptorStatAt => "filesystem::types::descriptor", "stat_at", FileSystemPath, FileSystemStat, denied = denied::filesystem::stat),
         (SocketsIpNameLookupResolveAddresses => "sockets::ip_name_lookup", "resolve_addresses", SocketsResolveName, SocketsResolveName, denied = denied::sockets::resolve_name),
         (P3SocketsIpNameLookupResolveAddresses => "sockets::ip-name-lookup", "resolve-addresses", P3SocketsResolveName, P3SocketsResolveName, denied = denied::sockets::p3_resolve_name),
+        (GolemNetworkDnsResolve => "golem::network::dns", "resolve", NetworkDnsResolve, NetworkDnsResolve, denied = denied::sockets::dns_resolve),
+        (GolemFileLockAcquire => "golem::file-lock::locks", "acquire", FileLockAcquire, FileLockAcquire),
         (GolemAgentGetAllAgentTypes => "golem::agent", "get_all_agent_types", NoInput, GolemAgentAgentTypes),
         (GolemAgentGetAgentType => "golem::agent", "get_agent_type", GolemAgentGetAgentType, GolemAgentAgentType),
         (GolemAgentCreateWebhook => "golem::agent", "create_webhook", GolemApiPromiseId, GolemAgentWebhookUrl, denied = denied::golem_api::webhook_url),
@@ -974,7 +1078,6 @@ pub mod host_functions {
         (GolemApiForkWorker => "golem::api", "fork_worker", GolemApiForkAgent, GolemApiUnit, denied = denied::golem_api::unit),
         (GolemApiRevertWorker => "golem::api", "revert_worker", GolemApiRevertAgent, GolemApiUnit, denied = denied::golem_api::unit),
         (GolemApiResolveComponentId => "golem::api", "resolve_component_id", GolemApiComponentSlug, GolemApiComponentId),
-        (GolemApiResolveAgentIdStrict => "golem::api", "resolve_agent_id_strict", GolemApiComponentSlugAndAgentName, GolemApiAgentId, denied = denied::golem_api::agent_id_not_found),
         (GolemApiFork => "golem::api", "fork", NoInput, GolemApiFork, denied = denied::golem_api::fork),
         (WebsocketClientConnect => "golem:websocket/client", "connect", WebsocketConnect, WebsocketConnectResponse),
         (WebsocketClientSend => "golem:websocket/client", "send", WebsocketSend, WebsocketSendResponse),
@@ -988,8 +1091,10 @@ pub mod host_functions {
         (GolemApiRetryGetRetryPolicyByName => "golem::api::retry", "get_retry_policy_by_name", GolemRetryPolicyByName, GolemRetryNamedPolicy),
         (GolemApiRetryResolveRetryPolicy => "golem::api::retry", "resolve_retry_policy", GolemRetryResolvePolicy, GolemRetryResolvedPolicy),
         (GolemApiRetryNextRetryDelay => "golem::api::retry", "next_retry_delay", GolemRetryNextDelay, GolemRetryNextDelay),
-        (GolemRpcWasmRpcNew => "golem::rpc::wasm-rpc", "new", GolemRpcCreate, GolemRpcCreate),
-        (GolemRpcWasmRpcAsyncInvokeRejection => "golem::rpc::wasm-rpc", "async-invoke-rejection", GolemRpcAsyncInvokeRejection, GolemRpcInvokeAndAwait),
+        (GolemRpcWasmRpcUpsert => "golem::rpc::wasm-rpc", "upsert", GolemRpcCreate, GolemRpcCreate),
+        (GolemRpcWasmRpcGetById => "golem::rpc::wasm-rpc", "get-by-id", GolemRpcGetById, GolemRpcCreated),
+        (GolemRpcWasmRpcCreate => "golem::rpc::wasm-rpc", "create", GolemRpcCreateAgent, GolemRpcCreated),
+        (GolemRpcWasmRpcBindSelf => "golem::rpc::wasm-rpc", "bind-self", GolemRpcBindSelf, GolemRpcUnit),
         (GolemContextStartSpan => "golem::api::context", "start-span", NoInput, GolemApiUnit),
         (GolemContextSpanFinish => "golem::api::context::span", "finish", GolemContextSpanResource, GolemApiUnit),
         (GolemContextSpanSetAttributes => "golem::api::context::span", "set-attributes", GolemContextSpanAttributes, GolemApiUnit),
@@ -1018,18 +1123,19 @@ pub mod host_functions {
         (P3SocketsTypesTcpSocketReceiveChunk => "sockets::types::tcp-socket", "receive-chunk", NoInput, P3SocketsTcpReceiveChunk),
         (P3SocketsTypesTcpSocketSendAcquire => "sockets::types::tcp-socket", "send-acquire", NoInput, P3SocketsTcpAcquire),
         (P3SocketsTypesTcpSocketReceiveAcquire => "sockets::types::tcp-socket", "receive-acquire", NoInput, P3SocketsTcpAcquire),
+        (P3SocketsTypesTcpSocketSendChunk => "sockets::types::tcp-socket", "send-chunk", NoInput, P3SocketsTcpSendChunk),
         (P3SocketsTypesUdpSocketSend => "sockets::types::udp-socket", "send", P3SocketsUdpSend, P3SocketsUdpSend, denied = denied::sockets::p3_udp_send),
         (P3SocketsTypesUdpSocketReceive => "sockets::types::udp-socket", "receive", NoInput, P3SocketsUdpReceive),
         (P3HttpClientSend => "http::client", "send", P3HttpClientSend, P3HttpClientSendResult, denied = denied::http::p3_send),
         (P3HttpClientConsumeBody => "http::types::response", "consume-body", NoInput, P3HttpClientConsumeBodyResult),
         (P3HttpClientConsumeBodyChunk => "http::types::response", "consume-body-chunk", NoInput, P3HttpClientConsumeBodyChunk),
         (P3HttpClientRequestBodyTransmission => "http::types::request", "body-transmission", NoInput, P3HttpClientRequestBodyTransmission),
+        (P3HttpRequestContentsWrite => "http::types::request", "contents-write", P3HttpRequestBodyWrite, P3HttpRequestBodyWrite),
+        (P3HttpRequestTrailersWrite => "http::types::request", "trailers-write", P3HttpRequestBodyWrite, P3HttpRequestBodyWrite),
         (GolemSecretsReveal => "golem::secrets::reveal", "reveal", SecretReveal, SecretRevealed),
+        (GolemSecretsDisguise => "golem::secrets::disguise", "disguise", SecretDisguise, SecretDisguised),
         (GolemApiDeriveCard => "golem::api", "derive-card", GolemApiCard, GolemApiCard),
         (GolemApiInstallCard => "golem::api", "install-card", GolemApiCard, GolemApiInstallCard),
-        (FilesystemInputStreamRead => "filesystem::input_stream", "read", NoInput, StreamSkip),
-        (FilesystemInputStreamSkip => "filesystem::input_stream", "skip", NoInput, StreamSkip),
-        (FilesystemOutputStreamCheckWrite => "filesystem::output_stream", "check_write", NoInput, StreamCheckWrite),
         (GolemPermissionsDerivePersist => "golem::permissions::derive", "persist-derived-card", PermissionCardDerive, PermissionCardDerived),
         (GolemPermissionsRevokePersist => "golem::permissions::revoke", "persist-revoked-cards", PermissionCardRevoke, PermissionCardsRevoked),
         (GolemPermissionsCardLiveness => "golem::permissions::types", "card-liveness", PermissionCardLiveness, PermissionCardLiveness),
@@ -1052,14 +1158,17 @@ pub mod host_functions {
         (WasiConfigGetAll => "wasi:config/store", "get-all", ConfigGetAll, ConfigGetAllResponse),
         (P3FilesystemTypesDescriptorWriteViaStream => "filesystem::types::descriptor", "write-via-stream", NoInput, P3FileSystemWriteAdmission, denied = denied::filesystem::p3_write_admission),
         (P3FilesystemTypesDescriptorAppendViaStream => "filesystem::types::descriptor", "append-via-stream", NoInput, P3FileSystemWriteAdmission, denied = denied::filesystem::p3_write_admission),
-        (P3SocketsTypesTcpSocketConnect => "sockets::types::tcp-socket", "connect", P3SocketsConnect, P3SocketsConnect, denied = denied::sockets::p3_connect),
-        (P3SocketsTypesUdpSocketConnect => "sockets::types::udp-socket", "connect", P3SocketsConnect, P3SocketsConnect, denied = denied::sockets::p3_connect),
+        (P3SocketsTypesTcpSocketConnect => "sockets::types::tcp-socket", "connect", P3SocketsConnect, P3SocketsTcpConnect, denied = denied::sockets::p3_tcp_connect),
+        (P3SocketsTypesTcpSocketBind => "sockets::types::tcp-socket", "bind", P3SocketsBind, P3SocketsBind),
+        (P3SocketsTypesUdpSocketConnect => "sockets::types::udp-socket", "connect", P3SocketsConnect, P3SocketsUdpConnect, denied = denied::sockets::p3_udp_connect),
+        (P3SocketsTypesUdpSocketBind => "sockets::types::udp-socket", "bind", P3SocketsBind, P3SocketsBind),
+        (P3SocketsTypesUdpSocketDisconnect => "sockets::types::udp-socket", "disconnect", NoInput, P3SocketsUdpDisconnect),
         (GolemToolRpcInvokeAndAwait => "golem::tool::host::tool-rpc", "invoke-and-await", GolemToolInvoke, GolemToolInvokeResult),
         (GolemToolRpcInvoke => "golem::tool::host::tool-rpc", "invoke", GolemToolInvoke, GolemToolUnitOrFailure),
         (GolemToolRpcAsyncInvokeAndAwait => "golem::tool::host::tool-rpc", "async-invoke-and-await", GolemToolInvoke, GolemToolInvokeResult),
         (GolemApiGetAgents => "golem::api::get-agents", "get-next", GolemApiGetAgents, GolemApiAgents, denied = denied::golem_api::agents),
         (WasiCliEnvironmentGetEnvironment => "cli::environment", "get-environment", CliEnvironmentGetEnvironment, CliEnvironmentGetEnvironment),
-        (GolemRpcWasmRpcActivate => "golem::rpc::wasm-rpc", "activate", GolemRpcActivate, GolemRpcActivate),
+        (GolemRpcWasmRpcPrepareInvocation => "golem::rpc::wasm-rpc", "prepare-invocation", GolemRpcPrepareInvocation, GolemRpcPrepareInvocation),
         (GolemToolResponseSecretHoldAdmission => "golem::tool::internal", "response-secret-hold-admission", GolemToolResponseSecretHoldAdmission, GolemToolResponseSecretHoldAdmission),
         (GolemToolAwaitInvokeResults => "golem::tool::internal", "await-invoke-results", GolemToolAwaitInvokeResults, GolemToolAwaitInvokeResults),
         (GolemEntityInvoke => "golem::entity", "invoke", EntityInvocation, EntityInvocation),
@@ -1067,6 +1176,7 @@ pub mod host_functions {
         (McpToolCall => "golem::tool::mcp", "call", McpToolCall, McpToolCall),
         (McpToolPresence => "golem::tool::mcp", "presence", McpToolPresence, McpToolPresence),
         (GolemAgentGetAgentTypeByAgentId => "golem::agent", "get_agent_type_by_agent_id", GolemAgentGetAgentTypeByAgentId, GolemAgentAgentType),
+        (GolemAgentLookupAgentId => "golem::agent", "lookup_agent_id", GolemApiAgentId, GolemAgentLookupAgentId),
         (GolemToolCreateStdin => "golem::tool::host", "create-stdin", NoInput, ToolAttachmentCreated),
         (GolemToolCreateOutput => "golem::tool::host", "create-output", NoInput, ToolAttachmentCreated),
         (GolemToolStdinWrite => "golem::tool::host::tool-stdin-writer", "write", ToolAttachmentWrite, ToolAttachmentWrite),
@@ -1079,6 +1189,26 @@ pub mod host_functions {
         (FilesystemPermissionCheck => "filesystem::permissions", "check", FileSystemPermissionCheck, PermissionCheck, denied = denied::filesystem::permission_check),
         (SocketsTcpConnectPermissionCheck => "sockets::tcp::permissions", "check-connect", SocketsTcpConnectPermissionCheck, PermissionCheck, denied = denied::filesystem::permission_check),
         (SocketsUdpPermissionCheck => "sockets::udp::permissions", "check", SocketsUdpPermissionCheck, PermissionCheck, denied = denied::filesystem::permission_check),
+        (SocketsTcpStartBind => "sockets::tcp", "start_bind", SocketsTcpBind, SocketsTcpBind),
+        (SocketsTcpStartConnect => "sockets::tcp", "start_connect", SocketsTcpConnect, SocketsTcpStartConnect),
+        (SocketsTcpFinishConnect => "sockets::tcp", "finish_connect", NoInput, SocketsTcpFinishConnect),
+        (SocketsTcpInputStreamRead => "sockets::tcp::input_stream", "read", NoInput, SocketsTcpStreamRead),
+        (SocketsTcpInputStreamBlockingRead => "sockets::tcp::input_stream", "blocking_read", NoInput, SocketsTcpStreamRead),
+        (SocketsTcpInputStreamSkip => "sockets::tcp::input_stream", "skip", NoInput, SocketsTcpStreamCount),
+        (SocketsTcpInputStreamBlockingSkip => "sockets::tcp::input_stream", "blocking_skip", NoInput, SocketsTcpStreamCount),
+        (SocketsTcpOutputStreamCheckWrite => "sockets::tcp::output_stream", "check_write", NoInput, SocketsTcpStreamCount),
+        (SocketsTcpOutputStreamWriteReady => "sockets::tcp::output_stream", "write_ready", NoInput, SocketsTcpStreamCount),
+        (SocketsTcpOutputStreamWrite => "sockets::tcp::output_stream", "write", NoInput, SocketsTcpStreamCount),
+        (SocketsTcpOutputStreamBlockingWriteAndFlush => "sockets::tcp::output_stream", "blocking_write_and_flush", NoInput, SocketsTcpStreamCount),
+        (SocketsTcpOutputStreamWriteZeroes => "sockets::tcp::output_stream", "write_zeroes", NoInput, SocketsTcpStreamCount),
+        (SocketsTcpOutputStreamBlockingWriteZeroesAndFlush => "sockets::tcp::output_stream", "blocking_write_zeroes_and_flush", NoInput, SocketsTcpStreamCount),
+        (SocketsTcpOutputStreamFlush => "sockets::tcp::output_stream", "flush", NoInput, SocketsTcpStreamFlush),
+        (SocketsTcpOutputStreamBlockingFlush => "sockets::tcp::output_stream", "blocking_flush", NoInput, SocketsTcpStreamFlush),
+        (SocketsUdpStartBind => "sockets::udp", "start_bind", SocketsUdpBind, SocketsUdpBind),
+        (SocketsUdpStream => "sockets::udp", "stream", SocketsUdpStream, SocketsUdpStream),
+        (SocketsUdpReceive => "sockets::udp", "receive", SocketsUdpReceive, SocketsUdpReceive),
+        (SocketsUdpCheckSend => "sockets::udp", "check_send", NoInput, SocketsUdpCheckSend),
+        (SocketsUdpSend => "sockets::udp", "send", SocketsUdpSend, SocketsUdpSend),
         (GolemPermissionsSelfWallet => "golem::permissions::wallet", "self-wallet", NoInput, PermissionWallet),
         (GolemPermissionsSelfVersion => "golem::permissions::wallet", "self-version", NoInput, PermissionWalletVersion)
     }

@@ -9,14 +9,14 @@ use crate::otlp_json::{
 };
 use crate::state::{PendingSpan, PendingSpanLink, WorkerState};
 use golem_rust::bindings::golem::api::oplog::{
-    AgentMode, DurableStreamEventSummary, DurableStreamOutcome, FailedUpdateParameters,
-    GrowMemoryParameters, LogLevel, LogParameters, OplogEntry, OwnerKind,
+    AgentMode, DurableStreamEventSummary, DurableStreamOutcome, DurableStreamTerminalOutcome,
+    FailedUpdateParameters, GrowMemoryParameters, LogLevel, LogParameters, OplogEntry, OwnerKind,
     RawAgentInvocationFinishedParameters, RawAgentInvocationStartedParameters,
     RawCancelledParameters, RawCreateParameters, RawCreateResourceParameters,
     RawDropResourceParameters, RawEndParameters, RawOplogProcessorCheckpointParameters,
     RawSnapshotParameters, RawStartParameters, RawSuccessfulUpdateParameters,
     RemoteTransactionParameters, SpanAttributes, SpanData, SpanFinished, SpanKind, SpanOutcome,
-    SpanStarted,
+    SpanStarted, StreamTerminalOrigin,
 };
 use std::collections::HashMap;
 
@@ -61,58 +61,38 @@ pub(crate) fn process_entries_from(
             OplogEntry::AgentInvocationFinished(params) => {
                 handle_invocation_finished(state, params, &mut completed_spans, &mut metrics);
             }
-            OplogEntry::Error(params) => {
-                let error_msg = worker_error_to_string(&params.error);
+            OplogEntry::AgentInvocationReturned(params) => {
+                handle_stream_summary(
+                    &params.timestamp,
+                    DurableStreamEventSummary::SessionResult,
+                    &mut metrics,
+                );
+            }
+            OplogEntry::AgentInvocationSettled(params) => {
+                let time_ns = datetime_to_nanos(&params.timestamp).to_string();
+                push_fuel_consumed(&mut metrics, time_ns, params.consumed_fuel);
+            }
+            OplogEntry::AgentInvocationFailed(params) => {
                 let time_ns = datetime_to_nanos(&params.timestamp);
-                state.terminal_error = Some((error_msg.clone(), time_ns));
-                let error_kind = oplog_error_kind_name(&params.kind);
-
-                metrics.push(counter_metric(
-                    "golem.error.count",
-                    "1",
-                    "Agent errors",
-                    &time_ns.to_string(),
-                    vec![
-                        KeyValue {
-                            key: "error.type".to_string(),
-                            value: OtlpValue {
-                                string_value: worker_error_variant_name(&params.error),
-                            },
-                        },
-                        KeyValue {
-                            key: "error.kind".to_string(),
-                            value: OtlpValue {
-                                string_value: error_kind.to_string(),
-                            },
-                        },
-                    ],
-                ));
-
-                log_records.push(OtlpLogRecord {
-                    time_unix_nano: time_ns.to_string(),
-                    observed_time_unix_nano: time_ns.to_string(),
-                    severity_number: 17,
-                    severity_text: "ERROR".to_string(),
-                    body: Some(OtlpValue {
-                        string_value: error_msg,
-                    }),
-                    attributes: vec![
-                        KeyValue {
-                            key: "error.type".to_string(),
-                            value: OtlpValue {
-                                string_value: worker_error_variant_name(&params.error),
-                            },
-                        },
-                        KeyValue {
-                            key: "error.kind".to_string(),
-                            value: OtlpValue {
-                                string_value: error_kind.to_string(),
-                            },
-                        },
-                    ],
-                    trace_id: non_empty_trace_id(&state.trace_id),
-                    span_id: None,
-                });
+                handle_error(
+                    state,
+                    &params.error,
+                    time_ns,
+                    "invocation-local",
+                    &mut log_records,
+                    &mut metrics,
+                );
+                finish_invocation(state, time_ns, true, &mut completed_spans, &mut metrics);
+            }
+            OplogEntry::Error(params) => {
+                handle_error(
+                    state,
+                    &params.error,
+                    datetime_to_nanos(&params.timestamp),
+                    oplog_error_kind_name(&params.kind),
+                    &mut log_records,
+                    &mut metrics,
+                );
             }
             OplogEntry::Interrupted(ts) => {
                 let time_ns = timestamp_to_nanos(&ts);
@@ -183,6 +163,16 @@ pub(crate) fn process_entries_from(
             OplogEntry::GrowMemory(params) => {
                 handle_grow_memory(state, params, &mut metrics);
             }
+            OplogEntry::MemorySizeReconciled(params) => {
+                state.total_memory_bytes = params.bytes;
+                metrics.push(gauge_metric(
+                    "golem.memory.total_bytes",
+                    "By",
+                    "Total linear memory and GC heap size",
+                    &datetime_to_nanos(&params.timestamp).to_string(),
+                    state.total_memory_bytes,
+                ));
+            }
             OplogEntry::Start(params) => {
                 handle_start(state, params, entry_index, &mut metrics);
             }
@@ -252,8 +242,7 @@ pub(crate) fn process_entries_from(
             }
             OplogEntry::StreamRegistered(params)
             | OplogEntry::StreamItems(params)
-            | OplogEntry::StreamEnd(params)
-            | OplogEntry::StreamCancel(params)
+            | OplogEntry::StreamTerminal(params)
             | OplogEntry::StreamSession(params) => {
                 if let Some(summary) = params.summary {
                     handle_stream_summary(&params.timestamp, summary, &mut metrics);
@@ -261,9 +250,6 @@ pub(crate) fn process_entries_from(
             }
             OplogEntry::Revert(params) => {
                 discard_openings_in_region(state, &params.dropped_region);
-            }
-            OplogEntry::Jump(params) => {
-                discard_openings_in_region(state, &params.jump);
             }
             _ => {} // ignore all other entry types
         }
@@ -306,15 +292,34 @@ fn handle_stream_summary(
     metrics: &mut Vec<OtlpMetric>,
 ) {
     let time = datetime_to_nanos(timestamp).to_string();
-    let (event, count, outcome) = match summary {
-        DurableStreamEventSummary::Registered => ("registered", 1, None),
-        DurableStreamEventSummary::Items(count) => ("items", count, None),
-        DurableStreamEventSummary::End(value) => ("end", 1, Some(value)),
-        DurableStreamEventSummary::Cancelled => ("cancelled", 1, None),
-        DurableStreamEventSummary::SessionResult => ("session-result", 1, None),
-        DurableStreamEventSummary::SessionFinished(value) => ("session-finished", 1, Some(value)),
-        DurableStreamEventSummary::SessionCancellation => ("session-cancellation", 1, None),
-        DurableStreamEventSummary::SessionExpired => ("session-expired", 1, None),
+    let (event, count, outcome, origin) = match summary {
+        DurableStreamEventSummary::Registered => ("registered", 1, None, None),
+        DurableStreamEventSummary::Items(count) => ("items", count, None, None),
+        DurableStreamEventSummary::Terminal(value) => (
+            "terminal",
+            1,
+            Some(match value.outcome {
+                DurableStreamTerminalOutcome::Finished => "finished",
+                DurableStreamTerminalOutcome::Failed => "failed",
+                DurableStreamTerminalOutcome::ConsumerCancelled => "consumer-cancelled",
+            }),
+            Some(match value.origin {
+                StreamTerminalOrigin::Source => "source",
+                StreamTerminalOrigin::Control => "control",
+            }),
+        ),
+        DurableStreamEventSummary::SessionResult => ("session-result", 1, None, None),
+        DurableStreamEventSummary::SessionFinished(value) => (
+            "session-finished",
+            1,
+            Some(match value {
+                DurableStreamOutcome::Success => "success",
+                DurableStreamOutcome::Error => "error",
+            }),
+            None,
+        ),
+        DurableStreamEventSummary::SessionCancellation => ("session-cancellation", 1, None, None),
+        DurableStreamEventSummary::SessionExpired => ("session-expired", 1, None, None),
     };
     let mut attributes = vec![KeyValue {
         key: "event".to_string(),
@@ -326,11 +331,15 @@ fn handle_stream_summary(
         attributes.push(KeyValue {
             key: "outcome".to_string(),
             value: OtlpValue {
-                string_value: match outcome {
-                    DurableStreamOutcome::Success => "success",
-                    DurableStreamOutcome::Error => "error",
-                }
-                .to_string(),
+                string_value: outcome.to_string(),
+            },
+        });
+    }
+    if let Some(origin) = origin {
+        attributes.push(KeyValue {
+            key: "origin".to_string(),
+            value: OtlpValue {
+                string_value: origin.to_string(),
             },
         });
     }
@@ -364,6 +373,51 @@ fn discard_openings_in_region(
     state
         .implicit_spans
         .retain(|span| !span.opening_index.is_some_and(is_inside));
+}
+
+fn handle_error(
+    state: &mut WorkerState,
+    error: &golem_rust::bindings::golem::api::oplog::WorkerError,
+    time_ns: u128,
+    error_kind: &str,
+    log_records: &mut Vec<OtlpLogRecord>,
+    metrics: &mut Vec<OtlpMetric>,
+) {
+    let error_msg = worker_error_to_string(error);
+    state.terminal_error = Some((error_msg.clone(), time_ns));
+    let attributes = vec![
+        KeyValue {
+            key: "error.type".to_string(),
+            value: OtlpValue {
+                string_value: worker_error_variant_name(error),
+            },
+        },
+        KeyValue {
+            key: "error.kind".to_string(),
+            value: OtlpValue {
+                string_value: error_kind.to_string(),
+            },
+        },
+    ];
+    metrics.push(counter_metric(
+        "golem.error.count",
+        "1",
+        "Agent errors",
+        &time_ns.to_string(),
+        attributes.clone(),
+    ));
+    log_records.push(OtlpLogRecord {
+        time_unix_nano: time_ns.to_string(),
+        observed_time_unix_nano: time_ns.to_string(),
+        severity_number: 17,
+        severity_text: "ERROR".to_string(),
+        body: Some(OtlpValue {
+            string_value: error_msg,
+        }),
+        attributes,
+        trace_id: non_empty_trace_id(&state.trace_id),
+        span_id: None,
+    });
 }
 
 fn oplog_error_kind_name(
@@ -572,13 +626,14 @@ fn handle_create(
             OwnerKind::ComponentAgent => "component-agent",
             OwnerKind::EphemeralExternalTool => "ephemeral-external-tool",
             OwnerKind::OplogProcessor => "oplog-processor",
+            OwnerKind::StandaloneTool => "standalone-tool",
         },
     });
 
     metrics.push(gauge_metric(
         "golem.memory.initial_bytes",
         "By",
-        "Initial linear memory size",
+        "Initial linear memory and GC heap size",
         &time_ns,
         params.initial_total_linear_memory_size,
     ));
@@ -586,7 +641,7 @@ fn handle_create(
     metrics.push(gauge_metric(
         "golem.memory.total_bytes",
         "By",
-        "Total linear memory size",
+        "Total linear memory and GC heap size",
         &time_ns,
         state.total_memory_bytes,
     ));
@@ -612,7 +667,7 @@ fn handle_grow_memory(
     metrics.push(OtlpMetric {
         name: "golem.memory.growth_bytes".to_string(),
         unit: "By".to_string(),
-        description: "Linear memory growth".to_string(),
+        description: "Linear memory and GC heap growth".to_string(),
         sum: Some(OtlpSum {
             aggregation_temporality: 1,
             is_monotonic: true,
@@ -630,7 +685,7 @@ fn handle_grow_memory(
     metrics.push(gauge_metric(
         "golem.memory.total_bytes",
         "By",
-        "Total linear memory size",
+        "Total linear memory and GC heap size",
         &time_ns,
         state.total_memory_bytes,
     ));
@@ -863,32 +918,14 @@ fn handle_invocation_finished(
     metrics: &mut Vec<OtlpMetric>,
 ) {
     let end_time_ns = datetime_to_nanos(&params.timestamp);
-    flush_implicit_spans(state, end_time_ns, false, completed);
+    finish_invocation(state, end_time_ns, false, completed, metrics);
+    push_fuel_consumed(metrics, end_time_ns.to_string(), params.consumed_fuel);
+}
 
-    let time_ns = end_time_ns.to_string();
-
-    if let Some(start_ns) = state.invocation_start_ns.take() {
-        let duration_ns = end_time_ns.saturating_sub(start_ns);
-        metrics.push(OtlpMetric {
-            name: "golem.invocation.duration_ns".to_string(),
-            unit: "ns".to_string(),
-            description: "Invocation duration".to_string(),
-            sum: Some(OtlpSum {
-                aggregation_temporality: 1,
-                is_monotonic: true,
-                data_points: vec![OtlpNumberDataPoint {
-                    start_time_unix_nano: time_ns.clone(),
-                    time_unix_nano: time_ns.clone(),
-                    as_int: Some(duration_ns.to_string()),
-                    as_double: None,
-                    attributes: Vec::new(),
-                }],
-            }),
-            gauge: None,
-        });
-    }
-
-    if params.consumed_fuel > 0 {
+/// The fuel an invocation consumed up to its result is recorded in `AgentInvocationFinished`,
+/// and the fuel its background work consumed after the result in `AgentInvocationSettled`.
+fn push_fuel_consumed(metrics: &mut Vec<OtlpMetric>, time_ns: String, consumed_fuel: i64) {
+    if consumed_fuel > 0 {
         metrics.push(OtlpMetric {
             name: "golem.invocation.fuel_consumed".to_string(),
             unit: "1".to_string(),
@@ -899,7 +936,37 @@ fn handle_invocation_finished(
                 data_points: vec![OtlpNumberDataPoint {
                     start_time_unix_nano: time_ns.clone(),
                     time_unix_nano: time_ns,
-                    as_int: Some(params.consumed_fuel.to_string()),
+                    as_int: Some(consumed_fuel.to_string()),
+                    as_double: None,
+                    attributes: Vec::new(),
+                }],
+            }),
+            gauge: None,
+        });
+    }
+}
+
+fn finish_invocation(
+    state: &mut WorkerState,
+    end_time_ns: u128,
+    is_error: bool,
+    completed: &mut Vec<OtlpSpan>,
+    metrics: &mut Vec<OtlpMetric>,
+) {
+    flush_implicit_spans(state, end_time_ns, is_error, completed);
+    if let Some(start_ns) = state.invocation_start_ns.take() {
+        let time_ns = end_time_ns.to_string();
+        metrics.push(OtlpMetric {
+            name: "golem.invocation.duration_ns".to_string(),
+            unit: "ns".to_string(),
+            description: "Invocation duration".to_string(),
+            sum: Some(OtlpSum {
+                aggregation_temporality: 1,
+                is_monotonic: true,
+                data_points: vec![OtlpNumberDataPoint {
+                    start_time_unix_nano: time_ns.clone(),
+                    time_unix_nano: time_ns,
+                    as_int: Some(end_time_ns.saturating_sub(start_ns).to_string()),
                     as_double: None,
                     attributes: Vec::new(),
                 }],
@@ -1090,12 +1157,13 @@ mod tests {
     use super::*;
     use golem_rust::bindings::golem::api::context::{Attribute, AttributeValue};
     use golem_rust::bindings::golem::api::oplog::{
-        EnvironmentId, JumpParameters, LocalSpanData, OplogErrorKind, OplogPayload, OplogRegion,
-        RawCreateResourceParameters, RawErrorParameters, RawInvocationWalletPin,
-        RawSpanClosedParameters, ResourceTypeId, RevertParameters, SpanLink, Timestamp,
-        WalletVersionToken, WorkerError, WrappedFunctionType,
+        EnvironmentId, LocalSpanData, OplogErrorKind, OplogPayload, OplogRegion,
+        RawAgentInvocationSettledParameters, RawCreateResourceParameters, RawErrorParameters,
+        RawInvocationRequestOperation, RawInvocationWalletPin, RawSpanClosedParameters,
+        ResourceTypeId, RevertParameters, SpanLink, Timestamp, WalletVersionToken, WorkerError,
+        WrappedFunctionType,
     };
-    use golem_rust::schema::wit::wire::{AccountId, AgentId, ComponentId, Uuid};
+    use golem_rust::schema::wit::wire::{AccountId, AgentId, Uuid};
     use golem_rust::wasip3::clocks::system_clock::Instant;
 
     #[test]
@@ -1156,6 +1224,41 @@ mod tests {
     }
 
     #[test]
+    fn fuel_after_the_result_is_exported_with_the_fuel_up_to_the_result() {
+        let mut state = state();
+        let OplogEntry::AgentInvocationFinished(mut finished) = invocation_finished() else {
+            unreachable!()
+        };
+        finished.consumed_fuel = 5;
+        let output = process_entries(
+            &mut state,
+            vec![
+                OplogEntry::AgentInvocationFinished(finished),
+                OplogEntry::AgentInvocationSettled(RawAgentInvocationSettledParameters {
+                    timestamp: instant(21, 0),
+                    invocation_id: Uuid {
+                        high_bits: 0,
+                        low_bits: 1,
+                    },
+                    consumed_fuel: 7,
+                }),
+            ],
+        );
+        let fuel: Vec<_> = output
+            .metrics
+            .iter()
+            .filter(|metric| metric.name == "golem.invocation.fuel_consumed")
+            .map(|metric| {
+                metric.sum.as_ref().unwrap().data_points[0]
+                    .as_int
+                    .clone()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(fuel, vec!["5".to_string(), "7".to_string()]);
+    }
+
+    #[test]
     fn logs_use_recorded_context_instead_of_ambient_invocation() {
         let mut state = state();
         state.trace_id = "ambient-trace".to_string();
@@ -1213,6 +1316,54 @@ mod tests {
         assert!(attributes.iter().any(|attribute| {
             attribute.key == "golem.oplog.index" && attribute.value.string_value == "0"
         }));
+
+        for (outcome, expected_outcome) in [
+            (DurableStreamTerminalOutcome::Finished, "finished"),
+            (DurableStreamTerminalOutcome::Failed, "failed"),
+            (
+                DurableStreamTerminalOutcome::ConsumerCancelled,
+                "consumer-cancelled",
+            ),
+        ] {
+            for (origin, expected_origin) in [
+                (StreamTerminalOrigin::Source, "source"),
+                (StreamTerminalOrigin::Control, "control"),
+            ] {
+                let output = process_entries(
+                    &mut state,
+                    vec![OplogEntry::StreamTerminal(
+                        golem_rust::bindings::golem::api::oplog::RawDurableStreamRecordParameters {
+                            timestamp: instant(12, 0),
+                            record: OplogPayload::Inline(Vec::new()),
+                            summary: Some(DurableStreamEventSummary::Terminal(
+                                golem_rust::bindings::golem::api::oplog::DurableStreamTerminalSummary {
+                                    outcome,
+                                    origin,
+                                },
+                            )),
+                        },
+                    )],
+                );
+                let metric = output
+                    .metrics
+                    .iter()
+                    .find(|metric| metric.name == "golem.durable_stream.event_count")
+                    .unwrap();
+                let point = &metric.sum.as_ref().unwrap().data_points[0];
+                assert_eq!(point.as_int.as_deref(), Some("1"));
+                assert_eq!(point.attributes.len(), 4);
+                for (key, expected) in [
+                    ("event", "terminal"),
+                    ("outcome", expected_outcome),
+                    ("origin", expected_origin),
+                    ("golem.oplog.index", "0"),
+                ] {
+                    assert!(point.attributes.iter().any(|attribute| {
+                        attribute.key == key && attribute.value.string_value == expected
+                    }));
+                }
+            }
+        }
     }
 
     fn close(span_id: &str, outcome: SpanOutcome) -> SpanFinished {
@@ -1244,11 +1395,10 @@ mod tests {
         };
         OplogEntry::Create(RawCreateParameters {
             timestamp: instant(10, 0),
-            agent_id: AgentId {
-                component_id: ComponentId { uuid: uuid(1) },
-                agent_id: "agent".to_string(),
-            },
+            agent_id: AgentId { uuid: uuid(1) },
+            agent_type_name: Some("Agent".to_string()),
             owner_kind: OwnerKind::ComponentAgent,
+            standalone_tool: None,
             agent_mode: AgentMode::Durable,
             component_revision: 1,
             env: Vec::new(),
@@ -1259,9 +1409,84 @@ mod tests {
             initial_total_linear_memory_size: initial_memory,
             initial_active_plugins: Vec::new(),
             local_agent_config: Vec::new(),
-            original_phantom_id: None,
             instance_id: uuid(instance),
+            never_live: false,
         })
+    }
+
+    #[test]
+    fn memory_reconciliation_resets_total_without_counting_growth_across_batches() {
+        use golem_rust::bindings::golem::api::oplog::MemorySizeReconciledParameters;
+
+        for reconciled_bytes in [0, 40, 180] {
+            for split in 1..=4 {
+                let mut state = state();
+                let mut entries = vec![
+                    create(10, 100),
+                    OplogEntry::GrowMemory(GrowMemoryParameters {
+                        timestamp: instant(11, 3),
+                        delta: 20,
+                    }),
+                    OplogEntry::MemorySizeReconciled(MemorySizeReconciledParameters {
+                        timestamp: instant(12, 7),
+                        bytes: reconciled_bytes,
+                    }),
+                    OplogEntry::GrowMemory(GrowMemoryParameters {
+                        timestamp: instant(13, 9),
+                        delta: 7,
+                    }),
+                ];
+                let remaining = entries.split_off(split);
+                let first = process_entries_from(&mut state, 0, entries);
+                let second = process_entries_from(&mut state, split as u64, remaining);
+                assert_eq!(state.total_memory_bytes, reconciled_bytes + 7);
+
+                let metrics: Vec<_> = first.metrics.into_iter().chain(second.metrics).collect();
+                let totals: Vec<_> = metrics
+                    .iter()
+                    .filter(|metric| metric.name == "golem.memory.total_bytes")
+                    .map(|metric| {
+                        assert!(metric.sum.is_none());
+                        let points = &metric.gauge.as_ref().unwrap().data_points;
+                        assert_eq!(points.len(), 1);
+                        (points[0].time_unix_nano.clone(), points[0].as_int.clone())
+                    })
+                    .collect();
+                assert_eq!(
+                    totals,
+                    vec![
+                        ("10000000000".to_string(), Some("100".to_string())),
+                        ("11000000003".to_string(), Some("120".to_string())),
+                        (
+                            "12000000007".to_string(),
+                            Some(reconciled_bytes.to_string())
+                        ),
+                        (
+                            "13000000009".to_string(),
+                            Some((reconciled_bytes + 7).to_string())
+                        ),
+                    ]
+                );
+                let growth: Vec<_> = metrics
+                    .iter()
+                    .filter(|metric| metric.name == "golem.memory.growth_bytes")
+                    .map(|metric| {
+                        assert!(metric.gauge.is_none());
+                        let sum = metric.sum.as_ref().unwrap();
+                        assert!(sum.is_monotonic);
+                        assert_eq!(sum.data_points.len(), 1);
+                        (
+                            sum.data_points[0].time_unix_nano.as_str(),
+                            sum.data_points[0].as_int.as_deref(),
+                        )
+                    })
+                    .collect();
+                assert_eq!(
+                    growth,
+                    vec![("11000000003", Some("20")), ("13000000009", Some("7"))]
+                );
+            }
+        }
     }
 
     fn local_span(span_id: &str, parent: Option<&str>, inherited: bool) -> SpanData {
@@ -1275,18 +1500,32 @@ mod tests {
         })
     }
 
+    const INVOCATION: Uuid = Uuid {
+        high_bits: 0,
+        low_bits: 1,
+    };
+    const FAILED_INVOCATION: Uuid = Uuid {
+        high_bits: 0,
+        low_bits: 2,
+    };
+    const NEXT_INVOCATION: Uuid = Uuid {
+        high_bits: 0,
+        low_bits: 3,
+    };
+
     fn invocation_started(trace_id: &str, context: Vec<SpanData>) -> OplogEntry {
-        invocation_started_with_key("invocation", trace_id, context)
+        invocation_started_with_id(INVOCATION, trace_id, context)
     }
 
-    fn invocation_started_with_key(
-        idempotency_key: &str,
+    fn invocation_started_with_id(
+        invocation_id: Uuid,
         trace_id: &str,
         context: Vec<SpanData>,
     ) -> OplogEntry {
         OplogEntry::AgentInvocationStarted(RawAgentInvocationStartedParameters {
             timestamp: instant(12, 0),
-            idempotency_key: idempotency_key.to_string(),
+            invocation_id,
+            operation: RawInvocationRequestOperation::AgentMethod("run".to_string()),
             payload: OplogPayload::Inline(Vec::new()),
             trace_id: trace_id.to_string(),
             trace_states: Vec::new(),
@@ -1305,11 +1544,113 @@ mod tests {
     fn invocation_finished() -> OplogEntry {
         OplogEntry::AgentInvocationFinished(RawAgentInvocationFinishedParameters {
             timestamp: instant(20, 0),
-            result: OplogPayload::Inline(Vec::new()),
+            invocation_id: INVOCATION,
+            result: golem_rust::bindings::golem::api::oplog::FinishedResult::Payload(
+                OplogPayload::Inline(Vec::new()),
+            ),
             method_name: None,
             consumed_fuel: 0,
             component_revision: 0,
         })
+    }
+
+    #[test]
+    fn caller_remote_results_count_once_each_but_scalar_results_do_not() {
+        use golem_rust::bindings::golem::api::oplog::RawDurableStreamRecordParameters;
+        let mut state = state();
+        let output = process_entries(
+            &mut state,
+            vec![
+                OplogEntry::StreamSession(RawDurableStreamRecordParameters {
+                    timestamp: instant(12, 0),
+                    record: OplogPayload::Inline(vec![17, 29]),
+                    summary: Some(DurableStreamEventSummary::SessionResult),
+                }),
+                invocation_finished(),
+                OplogEntry::StreamSession(RawDurableStreamRecordParameters {
+                    timestamp: instant(14, 0),
+                    record: OplogPayload::Inline(vec![31, 43]),
+                    summary: Some(DurableStreamEventSummary::SessionResult),
+                }),
+            ],
+        );
+        let events: Vec<_> = output
+            .metrics
+            .iter()
+            .filter(|metric| metric.name == "golem.durable_stream.event_count")
+            .collect();
+        assert_eq!(events.len(), 2);
+        for event in events {
+            let point = &event.sum.as_ref().unwrap().data_points[0];
+            assert_eq!(point.as_int.as_deref(), Some("1"));
+            assert_eq!(point.attributes.len(), 1);
+            assert_eq!(point.attributes[0].key, "event");
+            assert_eq!(point.attributes[0].value.string_value, "session-result");
+        }
+    }
+
+    #[test]
+    fn an_early_return_does_not_finish_or_count_the_invocation_twice() {
+        use golem_rust::bindings::golem::api::oplog::{
+            FinishedResult, RawAgentInvocationReturnedParameters,
+        };
+        let mut state = state();
+        process_entries(&mut state, vec![invocation_started("trace-a", vec![])]);
+        let returned = process_entries(
+            &mut state,
+            vec![OplogEntry::AgentInvocationReturned(
+                RawAgentInvocationReturnedParameters {
+                    timestamp: instant(15, 0),
+                    invocation_id: INVOCATION,
+                    result: OplogPayload::Inline(vec![17, 29]),
+                    method_name: Some("run".into()),
+                    component_revision: 0,
+                },
+            )],
+        );
+        assert!(returned.spans.is_empty());
+        assert_eq!(returned.metrics.len(), 1);
+        let result_event = &returned.metrics[0];
+        assert_eq!(result_event.name, "golem.durable_stream.event_count");
+        let point = &result_event.sum.as_ref().unwrap().data_points[0];
+        assert_eq!(point.as_int.as_deref(), Some("1"));
+        assert_eq!(point.attributes.len(), 1);
+        assert_eq!(point.attributes[0].key, "event");
+        assert_eq!(point.attributes[0].value.string_value, "session-result");
+        assert!(state.invocation_start_ns.is_some());
+        let OplogEntry::AgentInvocationFinished(mut finished) = invocation_finished() else {
+            unreachable!()
+        };
+        finished.result = FinishedResult::Returned(7);
+        finished.consumed_fuel = 43;
+        let output = process_entries(
+            &mut state,
+            vec![OplogEntry::AgentInvocationFinished(finished)],
+        );
+        assert!(state.invocation_start_ns.is_none());
+        assert!(
+            !output
+                .metrics
+                .iter()
+                .any(|metric| metric.name == "golem.durable_stream.event_count")
+        );
+        assert_eq!(
+            output
+                .metrics
+                .iter()
+                .filter(|metric| metric.name == "golem.invocation.duration_ns")
+                .count(),
+            1
+        );
+        let fuel = output
+            .metrics
+            .iter()
+            .find(|metric| metric.name == "golem.invocation.fuel_consumed")
+            .unwrap();
+        assert_eq!(
+            fuel.sum.as_ref().unwrap().data_points[0].as_int.as_deref(),
+            Some("43")
+        );
     }
 
     fn revert_original_start() -> OplogEntry {
@@ -1622,7 +1963,7 @@ mod tests {
             &mut state,
             90,
             vec![start(
-                "golem::rpc::wasm-rpc::new",
+                "golem::rpc::wasm-rpc::upsert",
                 Some(opening("rpc-connection")),
             )],
         );
@@ -1651,7 +1992,7 @@ mod tests {
     }
 
     #[test]
-    fn jump_discards_openings_at_both_region_edges_and_keeps_outside_opening() {
+    fn revert_discards_openings_at_both_region_edges_and_keeps_outside_opening() {
         let mut state = state();
         for (span_id, opening_index) in [("implicit-outside", 39), ("implicit-inside", 40)] {
             state.implicit_spans.push(PendingSpan {
@@ -1673,9 +2014,9 @@ mod tests {
                 start("internal", Some(opening("outside"))),
                 start("internal", Some(opening("left-edge"))),
                 start("internal", Some(opening("right-edge"))),
-                OplogEntry::Jump(JumpParameters {
+                OplogEntry::Revert(RevertParameters {
                     timestamp: instant(12, 0),
-                    jump: OplogRegion { start: 40, end: 41 },
+                    dropped_region: OplogRegion { start: 40, end: 41 },
                 }),
             ],
         );
@@ -1803,28 +2144,103 @@ mod tests {
     }
 
     #[test]
+    fn invocation_local_failure_finishes_implicit_spans_and_duration_without_another_invocation() {
+        let mut state = state();
+        handle_span_started(&mut state, opening("explicit"), None);
+        let failed = process_entries(
+            &mut state,
+            vec![
+                invocation_started(
+                    "trace-failed",
+                    vec![local_span("failed-invocation", None, false)],
+                ),
+                OplogEntry::AgentInvocationFailed(
+                    golem_rust::bindings::golem::api::oplog::RawAgentInvocationFailedParameters {
+                        timestamp: instant(18, 0),
+                        invocation_id: Uuid {
+                            high_bits: 0,
+                            low_bits: 1,
+                        },
+                        error: WorkerError::Unknown("boom".to_string()),
+                        start_index: 0,
+                    },
+                ),
+            ],
+        );
+
+        assert_eq!(failed.spans.len(), 1);
+        assert_eq!(failed.spans[0].span_id, "failed-invocation");
+        assert_eq!(failed.spans[0].trace_id, "trace-failed");
+        assert_eq!(failed.spans[0].end_time_unix_nano, "18000000000");
+        assert_eq!(failed.spans[0].status.as_ref().unwrap().code, 2);
+        assert_eq!(
+            failed.spans[0].status.as_ref().unwrap().message.as_deref(),
+            Some("unknown: boom")
+        );
+        let duration = failed
+            .metrics
+            .iter()
+            .find(|metric| metric.name == "golem.invocation.duration_ns")
+            .unwrap();
+        let points = &duration.sum.as_ref().unwrap().data_points;
+        assert_eq!(points.len(), 1);
+        assert_eq!(points[0].as_int.as_deref(), Some("6000000000"));
+        assert_eq!(points[0].time_unix_nano, "18000000000");
+        assert!(failed.log_records[0].attributes.iter().any(|attribute| {
+            attribute.key == "error.kind" && attribute.value.string_value == "invocation-local"
+        }));
+        assert!(state.invocation_start_ns.is_none());
+        assert!(state.implicit_spans.is_empty());
+        assert_eq!(state.pending_spans.len(), 1);
+
+        let later = process_entries(
+            &mut state,
+            vec![OplogEntry::End(RawEndParameters {
+                timestamp: instant(30, 0),
+                start_index: 0,
+                response: None,
+                forced_commit: false,
+                span_finished: Some(close("explicit", SpanOutcome::Completed)),
+                span_attributes: None,
+            })],
+        );
+        assert_eq!(later.spans.len(), 1);
+        assert_eq!(later.spans[0].span_id, "explicit");
+        assert_eq!(later.spans[0].trace_id, "trace-a");
+        assert!(later.spans[0].status.is_none());
+        assert!(later.metrics.is_empty());
+        assert!(state.pending_spans.is_empty());
+    }
+
+    #[test]
     fn next_invocation_start_closes_failed_implicit_span_after_revert() {
-        for next_key in ["failed-key", "next-key"] {
+        for next_invocation in [FAILED_INVOCATION, NEXT_INVOCATION] {
             let mut state = state();
             handle_span_started(&mut state, opening("explicit"), None);
             let failed = process_entries(
                 &mut state,
                 vec![
-                    invocation_started_with_key(
-                        "failed-key",
+                    invocation_started_with_id(
+                        FAILED_INVOCATION,
                         "trace-failed",
                         vec![local_span("failed-invocation", None, false)],
                     ),
                     OplogEntry::Error(RawErrorParameters {
                         timestamp: instant(18, 0),
                         kind: OplogErrorKind::Invocation,
+                        invocation_id: Some(FAILED_INVOCATION),
                         error: WorkerError::Unknown("boom".to_string()),
                         retry_from: 0,
                         retry_policy_state: None,
+                        retry_at: None,
+                        retrying_start_index: None,
                     }),
                 ],
             );
 
+            assert!(failed.log_records[0].attributes.iter().any(|attribute| {
+                attribute.key == "error.kind" && attribute.value.string_value == "invocation"
+            }));
             assert!(failed.spans.is_empty());
             assert_eq!(state.implicit_spans.len(), 1);
             assert_eq!(state.pending_spans.len(), 1);
@@ -1833,8 +2249,8 @@ mod tests {
                 &mut state,
                 vec![
                     revert_original_start(),
-                    invocation_started_with_key(
-                        next_key,
+                    invocation_started_with_id(
+                        next_invocation,
                         "trace-retry",
                         vec![local_span("retry-invocation", None, false)],
                     ),

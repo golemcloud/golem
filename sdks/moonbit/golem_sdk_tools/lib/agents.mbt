@@ -53,6 +53,7 @@ pub(all) struct HttpEndpointInfo {
   auth : Bool?
   cors : Array[String]
   durable_streams : DurableStreamRouteInfo?
+  mode : String?
 } derive(Debug, Eq)
 
 ///|
@@ -71,9 +72,6 @@ pub(all) struct DurableStreamSlotInfo {
 ///|
 pub(all) struct DurableStreamRouteInfo {
   slots : Array[DurableStreamSlotInfo]
-  allow_external_writes : Bool?
-  allow_stream_delete : Bool?
-  allow_invocation_delete : Bool?
   max_concurrent_readers_per_stream : UInt32?
   max_append_requests_per_second_per_stream : UInt32?
 } derive(Debug, Eq)
@@ -84,7 +82,8 @@ pub(all) struct HttpMountInfo {
   path : String
   auth : Bool?
   phantom : Bool
-  phantom_id_binding : PhantomIdBindingInfo?
+  agent_id_binding : AgentIdBindingInfo?
+  create_route : String?
   cors : Array[String]
   webhook_suffix : String?
   router : Bool
@@ -95,9 +94,9 @@ pub(all) struct HttpMountInfo {
 } derive(Debug, Eq)
 
 ///|
-pub(all) enum PhantomIdBindingInfo {
-  Path(String, Bool)
-  Query(String, Bool)
+pub(all) enum AgentIdBindingInfo {
+  Path(String)
+  Query(String)
 } derive(Debug, Eq)
 
 ///|
@@ -110,7 +109,6 @@ pub(all) enum ReadOnlyCachePolicy {
 
 ///|
 /// Read-only configuration parsed from a `#derive.read_only` annotation.
-/// `uses_principal` is derived from the method signature, not from user input.
 pub(all) struct ReadOnlyInfo {
   cache_policy : ReadOnlyCachePolicy
 } derive(Debug, Eq)
@@ -161,6 +159,7 @@ pub(all) struct AgentInfo {
   fields : Array[(String, Bool)]
   http_mount : HttpMountInfo?
   config_type : String?
+  a2a : A2aInfo?
 } derive(Debug)
 
 ///|
@@ -510,8 +509,6 @@ fn parse_uint(s : String) -> UInt32? {
 /// - `#derive.read_only(cache="until-write")`          — `UntilWrite`
 /// - `#derive.read_only(cache="ttl", ttl=<nanos>)`     — `Ttl(nanos)`
 ///
-/// Note: `uses_principal` is never accepted as user input — it is derived from the
-/// method signature (presence of a `Principal` parameter).
 fn extract_read_only(attrs : @list.List[@attribute.Attribute]) -> ReadOnlyInfo? {
   let mut result : ReadOnlyInfo? = None
   attrs.each(fn(attr) {
@@ -623,20 +620,68 @@ pub fn is_multimodal_type(pt : ParamType) -> Bool {
 }
 
 ///|
-/// Returns true if the parameter type is `Principal` or `@common.Principal`.
-pub fn is_principal_type(pt : ParamType) -> Bool {
+/// Returns true if the parameter type is the injected `InvocationContext`: the SDK supplies it,
+/// so it is not part of the input schema and no caller supplies it.
+pub fn is_invocation_context_type(pt : ParamType) -> Bool {
   match pt {
-    Simple(name) => name == "Principal" || name == "@common.Principal"
+    Simple(name) =>
+      name == "InvocationContext" ||
+      name == "@agents.InvocationContext" ||
+      name == "@caller.InvocationContext" ||
+      name == "@tool.InvocationContext"
     _ => false
   }
 }
 
 ///|
-/// Filters out `Principal` and `Config[T]` parameters from a parameter list.
+/// The message of every refusal of a live value in a signature or a value type.
+pub let live_value_message : String = "Principal and Caller cannot appear in a method, constructor or tool signature, or inside a value type. Read the caller with ctx.caller() (@agents.InvocationContext), and store ctx.caller().original.principal_ref() as a PrincipalRef."
+
+///|
+/// Returns true if the type is, or contains, a `Principal`, a `Caller` or a `TokenProvenance`
+/// (bare, or qualified with `@common.`, `@agentCommon.`, `@tool.`, `@agents.` or `@caller.`).
+pub fn contains_live_value_type(pt : ParamType) -> Bool {
+  match pt {
+    Simple(name) => {
+      let bare = match name.rev_find(".") {
+        Some(i) => name.unsafe_substring(start=i + 1, end=name.length())
+        None => name
+      }
+      (
+        bare == "Principal" ||
+        bare == "Caller" ||
+        bare == "TokenProvenance" ||
+        bare == "UserPrincipal" ||
+        bare == "AccountPrincipal" ||
+        bare == "AgentPrincipal" ||
+        bare == "ToolPrincipal"
+      ) &&
+      (
+        name == bare ||
+        name.has_prefix("@common.") ||
+        name.has_prefix("@agentCommon.") ||
+        name.has_prefix("@tool.") ||
+        name.has_prefix("@agents.") ||
+        name.has_prefix("@caller.")
+      )
+    }
+    Optional(inner) | List(inner) | MultimodalType(inner) =>
+      contains_live_value_type(inner)
+    ResultType(ok, err) =>
+      contains_live_value_type(ok) || contains_live_value_type(err)
+    Tuple(items) | Parameterized(_, items) =>
+      items.iter().any(contains_live_value_type)
+  }
+}
+
+///|
+/// Filters out `InvocationContext` and `Config[T]` parameters from a parameter list.
 pub fn visible_params(
   params : Array[(String, ParamType)],
 ) -> Array[(String, ParamType)] {
-  params.filter(fn(p) { !is_principal_type(p.1) && !is_config_type(p.1) })
+  params.filter(fn(p) {
+    !is_invocation_context_type(p.1) && !is_config_type(p.1)
+  })
 }
 
 ///|
@@ -704,10 +749,12 @@ pub fn find_config_param(
 }
 
 ///|
-/// Returns the index of the first `Principal` parameter, if any.
-pub fn find_principal_index(params : Array[(String, ParamType)]) -> Int32? {
+/// Returns the index of the first `InvocationContext` parameter, if any.
+pub fn find_invocation_context_index(
+  params : Array[(String, ParamType)],
+) -> Int32? {
   for i, p in params {
-    if is_principal_type(p.1) {
+    if is_invocation_context_type(p.1) {
       return Some(i)
     }
   }
@@ -868,54 +915,67 @@ fn extract_mount_phantom(attrs : @list.List[@attribute.Attribute]) -> Bool {
 }
 
 ///|
-fn extract_mount_phantom_id(
+fn extract_mount_agent_id(
   attrs : @list.List[@attribute.Attribute],
-) -> PhantomIdBindingInfo? raise AgentParseError {
-  let mut result : PhantomIdBindingInfo? = None
+) -> AgentIdBindingInfo? raise AgentParseError {
+  let mut result : AgentIdBindingInfo? = None
   for attr in attrs {
-    if attr.raw == "#derive.mount_phantom_id" ||
-      attr.raw.has_prefix("#derive.mount_phantom_id(") {
+    if attr.raw == "#derive.mount_agent_id" ||
+      attr.raw.has_prefix("#derive.mount_agent_id(") {
       if result is Some(_) {
-        http_fail("duplicate mount_phantom_id declaration")
+        http_fail("duplicate mount_agent_id declaration")
       }
       match attr.parsed {
-        Some(Apply({ qual: Some("derive"), name: "mount_phantom_id", }, props)) => {
+        Some(Apply({ qual: Some("derive"), name: "mount_agent_id", }, props)) => {
           let mut source : (String, String)? = None
-          let mut optional = false
-          let seen : Array[String] = []
           for prop in props {
             match prop {
               Labeled(key, String(name)) if key == "path" || key == "query" => {
                 if source is Some(_) || name.is_empty() {
-                  http_fail(
-                    "declare exactly one nonempty phantom selector source",
-                  )
+                  http_fail("declare exactly one nonempty agent ID source")
                 }
                 source = Some((key, name))
               }
-              Labeled("optional", Bool(value)) => {
-                if seen.contains("optional") {
-                  http_fail("duplicate phantom selector optional flag")
-                }
-                seen.push("optional")
-                optional = value
-              }
               _ =>
                 http_fail(
-                  "mount_phantom_id requires path/query = string and optional = bool",
+                  "mount_agent_id requires exactly one path/query = string",
                 )
             }
           }
           result = match source {
-            Some(("path", name)) => Some(Path(name, optional))
-            Some((_, name)) => Some(Query(name, optional))
+            Some(("path", name)) => Some(Path(name))
+            Some((_, name)) => Some(Query(name))
             None => {
-              http_fail("declare exactly one phantom selector source")
+              http_fail("declare exactly one agent ID source")
               None
             }
           }
         }
-        _ => http_fail("invalid mount_phantom_id declaration")
+        _ => http_fail("invalid mount_agent_id declaration")
+      }
+    }
+  }
+  result
+}
+
+///|
+fn extract_mount_create(
+  attrs : @list.List[@attribute.Attribute],
+) -> String? raise AgentParseError {
+  let mut result : String? = None
+  for attr in attrs {
+    if attr.raw == "#derive.mount_create" ||
+      attr.raw.has_prefix("#derive.mount_create(") {
+      if result is Some(_) {
+        http_fail("duplicate mount_create declaration")
+      }
+      match attr.parsed {
+        Some(Apply({ qual: Some("derive"), name: "mount_create", }, props)) =>
+          match props.to_array() {
+            [Expr(String(path))] => result = Some(path)
+            _ => http_fail("mount_create requires one full path string")
+          }
+        _ => http_fail("invalid mount_create declaration")
       }
     }
   }
@@ -1027,28 +1087,12 @@ fn quoted_value(
 }
 
 ///|
-fn bool_value(
-  value : String,
-  annotation : String,
-  key : String,
-) -> Bool raise AgentParseError {
-  if value == "true" {
-    true
-  } else if value == "false" {
-    false
-  } else {
-    raise AgentParseError(
-      "#derive.\{annotation} property '\{key}' must be true or false",
-    )
-  }
-}
-
-///|
 fn uint_value(
   value : String,
   annotation : String,
   key : String,
 ) -> UInt32 raise AgentParseError {
+  let value = quoted_value(value, annotation, key)
   if value.is_empty() {
     raise AgentParseError(
       "#derive.\{annotation} property '\{key}' must be an unsigned integer",
@@ -1078,9 +1122,6 @@ fn extract_durable_streams(
 ) -> DurableStreamRouteInfo? raise AgentParseError {
   let slots : Array[DurableStreamSlotInfo] = []
   let mut route_seen = false
-  let mut allow_external_writes : Bool? = None
-  let mut allow_stream_delete : Bool? = None
-  let mut allow_invocation_delete : Bool? = None
   let mut max_readers : UInt32? = None
   let mut max_appends : UInt32? = None
   attrs.each(attr => {
@@ -1130,18 +1171,6 @@ fn extract_durable_streams(
       let props = parse_derive_properties(attr.raw, "durable_streams")
       for key, value in props {
         match key {
-          "allow_external_writes" =>
-            allow_external_writes = Some(
-              bool_value(value, "durable_streams", key),
-            )
-          "allow_stream_delete" =>
-            allow_stream_delete = Some(
-              bool_value(value, "durable_streams", key),
-            )
-          "allow_invocation_delete" =>
-            allow_invocation_delete = Some(
-              bool_value(value, "durable_streams", key),
-            )
           "max_concurrent_readers_per_stream" =>
             max_readers = Some(uint_value(value, "durable_streams", key))
           "max_append_requests_per_second_per_stream" =>
@@ -1159,9 +1188,6 @@ fn extract_durable_streams(
   } else {
     Some({
       slots,
-      allow_external_writes,
-      allow_stream_delete,
-      allow_invocation_delete,
       max_concurrent_readers_per_stream: max_readers,
       max_append_requests_per_second_per_stream: max_appends,
     })
@@ -1183,8 +1209,21 @@ fn extract_endpoint(
           )
         }
         let found : Array[(String, String)] = []
+        let mut mode : String? = None
         props.each(fn(prop) {
           match prop {
+            Labeled("mode", String(value)) => {
+              if mode is Some(_) {
+                raise AgentParseError("Duplicate endpoint mode")
+              }
+              if value != "durableStreams" &&
+                value != "plain" &&
+                value != "sse" &&
+                value != "webSocket" {
+                raise AgentParseError("Unknown HTTP route mode '\{value}'")
+              }
+              mode = Some(value)
+            }
             Labeled(label, String(path)) =>
               if http_methods.contains(label) {
                 found.push((label, path))
@@ -1210,6 +1249,7 @@ fn extract_endpoint(
             auth: None,
             cors: [],
             durable_streams: None,
+            mode,
           })
         }
       }
@@ -1306,6 +1346,7 @@ fn build_endpoint_info(
       auth: None,
       cors: [],
       durable_streams: None,
+      mode: None,
     })
   }
   match endpoint {
@@ -1434,6 +1475,7 @@ pub fn parse_agents(
   let agent_names : Map[String, String] = Map([])
   let agent_modes : Map[String, AgentMode] = Map([])
   let agent_snapshotting : Map[String, AgentSnapshotting] = Map([])
+  let agent_a2a : Map[String, A2aInfo] = Map([])
   let agent_constructors : Map[
     String,
     (Array[(String, ParamType)], String, String?),
@@ -1495,6 +1537,18 @@ pub fn parse_agents(
           agent_names[name] = desc
           agent_modes[name] = mode
           agent_snapshotting[name] = snapshotting
+          if router {
+            if type_decl.attrs.iter().any(a => a.raw.has_prefix("#derive.a2a")) {
+              raise AgentParseError(
+                "#derive.a2a cannot be used on an #derive.http_router",
+              )
+            }
+          } else {
+            match extract_a2a(type_decl.attrs) {
+              Some(a2a) => agent_a2a[name] = a2a
+              None => ()
+            }
+          }
           agent_methods[name] = []
           // Check for derive(ToJson) and derive(FromJson)
           let mut has_to_json = false
@@ -1535,7 +1589,8 @@ pub fn parse_agents(
                 path,
                 auth: extract_mount_auth(type_decl.attrs),
                 phantom: extract_mount_phantom(type_decl.attrs),
-                phantom_id_binding: extract_mount_phantom_id(type_decl.attrs),
+                agent_id_binding: extract_mount_agent_id(type_decl.attrs),
+                create_route: extract_mount_create(type_decl.attrs),
                 cors: extract_mount_cors(type_decl.attrs),
                 webhook_suffix: extract_mount_webhook(type_decl.attrs),
                 router,
@@ -1662,6 +1717,38 @@ pub fn parse_agents(
                   let method_name = fun_decl.name.name
                   let desc = if doc == "" { method_name } else { doc }
                   let hint = extract_prompt_hint(fun_decl.attrs)
+                  for attr in fun_decl.attrs {
+                    match attr.parsed {
+                      Some(
+                        Apply(
+                          { qual: Some("derive"), name: "endpoint", },
+                          props
+                        )
+                      ) =>
+                        for prop in props {
+                          match prop {
+                            Labeled("prefix" | "route_id", _) =>
+                              raise AgentParseError(
+                                "Tool-only endpoint option on agent method '\{method_name}'",
+                              )
+                            _ => ()
+                          }
+                        }
+                      Some(
+                        Apply(
+                          {
+                            qual: Some("derive"),
+                            name: "endpoint_response_header",
+                          },
+                          _
+                        )
+                      ) =>
+                        raise AgentParseError(
+                          "Tool-only endpoint option on agent method '\{method_name}'",
+                        )
+                      _ => ()
+                    }
+                  }
                   let endpoint = build_endpoint_info(fun_decl.attrs)
                   if has_http_annotation(fun_decl.attrs, "openapi_provider") {
                     if agent_providers.contains(name) {
@@ -1795,6 +1882,7 @@ pub fn parse_agents(
           .unwrap_or(None)
           .map(m => { ..m, openapi_provider_method: agent_providers.get(name), }),
           config_type,
+          a2a: agent_a2a.get(name),
         })
       }
       None => raise AgentParseError("Agent '\{name}' has no ::new constructor")
@@ -1802,6 +1890,7 @@ pub fn parse_agents(
   }
   // Validate multimodal nesting
   for agent in agents {
+    validate_a2a(agent)
     // Validate constructor params. A multimodal parameter may be mixed with
     // other parameters (matching the Rust/TS SDKs); only nesting is rejected.
     for param in agent.constructor_params {
@@ -1826,14 +1915,29 @@ pub fn parse_agents(
           )
         }
       }
-      // Validate at most one Principal param per method
-      let principal_count = meth.params
-        .filter(fn(p) { is_principal_type(p.1) })
+      // Validate at most one InvocationContext param per method
+      let context_count = meth.params
+        .filter(fn(p) { is_invocation_context_type(p.1) })
         .length()
-      if principal_count > 1 {
+      if context_count > 1 {
         raise AgentParseError(
-          "Method '\{meth.name}' of agent '\{agent.name}' has \{principal_count} Principal parameters; at most one is allowed",
+          "Method '\{meth.name}' of agent '\{agent.name}' has \{context_count} InvocationContext parameters; at most one is allowed",
         )
+      }
+      // A Principal, Caller or TokenProvenance is a live value, never method data.
+      for p in meth.params {
+        if contains_live_value_type(p.1) {
+          raise AgentParseError(
+            "Parameter '\{p.0}' of method '\{meth.name}' of agent '\{agent.name}': \{live_value_message}",
+          )
+        }
+      }
+      match meth.return_type {
+        Some(rt) if contains_live_value_type(rt) =>
+          raise AgentParseError(
+            "Return type of method '\{meth.name}' of agent '\{agent.name}': \{live_value_message}",
+          )
+        _ => ()
       }
       // Validate ephemeral + read-only combination
       if meth.read_only is Some(_) && agent.mode is Ephemeral {
@@ -1842,14 +1946,21 @@ pub fn parse_agents(
         )
       }
     }
-    // Validate at most one Principal param per constructor
-    let ctor_principal_count = agent.constructor_params
-      .filter(fn(p) { is_principal_type(p.1) })
+    // Validate at most one InvocationContext param per constructor
+    let ctor_context_count = agent.constructor_params
+      .filter(fn(p) { is_invocation_context_type(p.1) })
       .length()
-    if ctor_principal_count > 1 {
+    if ctor_context_count > 1 {
       raise AgentParseError(
-        "Constructor of agent '\{agent.name}' has \{ctor_principal_count} Principal parameters; at most one is allowed",
+        "Constructor of agent '\{agent.name}' has \{ctor_context_count} InvocationContext parameters; at most one is allowed",
       )
+    }
+    for p in agent.constructor_params {
+      if contains_live_value_type(p.1) {
+        raise AgentParseError(
+          "Constructor parameter '\{p.0}' of agent '\{agent.name}': \{live_value_message}",
+        )
+      }
     }
     // Validate at most one Config[T] param per constructor
     let config_params = agent.constructor_params.filter(fn(p) {
@@ -1872,6 +1983,157 @@ pub fn parse_agents(
       }
     }
   }
-  validate_http_routes(agents)
+  let value_types = Map::from_array(
+    parse_value_types(files).map(value_type => (value_type.name, value_type)),
+  )
+  validate_http_routes(agents, value_types~)
   agents
+}
+
+///|
+/// A skill parsed from `skill(...)` inside `#derive.a2a(...)`.
+pub(all) struct A2aSkillInfo {
+  id : String
+  name : String
+  description : String?
+  tags : Array[String]
+  examples : Array[String]
+} derive(Debug, Eq)
+
+///|
+/// The A2A handler declaration parsed from `#derive.a2a(...)` on an agent struct:
+///
+/// ```text
+/// #derive.a2a(
+///   handler="on_message",
+///   accepts("text/plain"),
+///   produces("text/plain"),
+///   skill(id="order-help", name="Order help", description="...", tags("orders"), examples("...")),
+/// )
+/// ```
+pub(all) struct A2aInfo {
+  handler : String
+  accepts : Array[String]
+  produces : Array[String]
+  skills : Array[A2aSkillInfo]
+} derive(Debug, Eq)
+
+///|
+fn a2a_strings(
+  props : @list.List[@attribute.Prop],
+  what : String,
+) -> Array[String] raise AgentParseError {
+  let out : Array[String] = []
+  for prop in props.to_array() {
+    match prop {
+      Expr(String(s)) => out.push(s)
+      _ =>
+        raise AgentParseError(
+          "#derive.a2a \{what}(...) takes only string literals",
+        )
+    }
+  }
+  out
+}
+
+///|
+fn a2a_skill(
+  props : @list.List[@attribute.Prop],
+) -> A2aSkillInfo raise AgentParseError {
+  let mut id : String? = None
+  let mut name : String? = None
+  let mut description : String? = None
+  let tags : Array[String] = []
+  let examples : Array[String] = []
+  for prop in props.to_array() {
+    match prop {
+      Labeled("id", String(s)) => id = Some(s)
+      Labeled("name", String(s)) => name = Some(s)
+      Labeled("description", String(s)) => description = Some(s)
+      Expr(Apply({ qual: None, name: "tags", }, values)) =>
+        tags.append(a2a_strings(values, "tags"))
+      Expr(Apply({ qual: None, name: "examples", }, values)) =>
+        examples.append(a2a_strings(values, "examples"))
+      _ =>
+        raise AgentParseError(
+          "#derive.a2a skill(...) takes id=, name=, description=, tags(...) and examples(...)",
+        )
+    }
+  }
+  guard id is Some(id) && name is Some(name) else {
+    raise AgentParseError("#derive.a2a skill(...) requires id= and name=")
+  }
+  { id, name, description, tags, examples, }
+}
+
+///|
+/// Extracts the A2A handler declaration from a `#derive.a2a(...)` attribute.
+fn extract_a2a(
+  attrs : @list.List[@attribute.Attribute],
+) -> A2aInfo? raise AgentParseError {
+  let mut result : A2aInfo? = None
+  for attr in attrs.to_array() {
+    guard attr.raw == "#derive.a2a" || attr.raw.has_prefix("#derive.a2a(") else {
+      continue
+    }
+    guard attr.parsed
+      is Some(Apply({ qual: Some("derive"), name: "a2a", }, props)) else {
+      raise AgentParseError(
+        "#derive.a2a is malformed; write #derive.a2a(handler=\"method\", ...)",
+      )
+    }
+    if result is Some(_) {
+      raise AgentParseError("An agent can have only one #derive.a2a attribute")
+    }
+    let mut handler : String? = None
+    let accepts : Array[String] = []
+    let produces : Array[String] = []
+    let skills : Array[A2aSkillInfo] = []
+    for prop in props.to_array() {
+      match prop {
+        Labeled("handler", String(s)) | Expr(String(s)) => {
+          if handler is Some(_) {
+            raise AgentParseError("#derive.a2a takes one handler=")
+          }
+          handler = Some(s)
+        }
+        Expr(Apply({ qual: None, name: "accepts", }, values)) =>
+          accepts.append(a2a_strings(values, "accepts"))
+        Expr(Apply({ qual: None, name: "produces", }, values)) =>
+          produces.append(a2a_strings(values, "produces"))
+        Expr(Apply({ qual: None, name: "skill", }, values)) =>
+          skills.push(a2a_skill(values))
+        _ =>
+          raise AgentParseError(
+            "#derive.a2a takes handler=, accepts(...), produces(...) and skill(...)",
+          )
+      }
+    }
+    guard handler is Some(handler) && handler != "" else {
+      raise AgentParseError("#derive.a2a requires a nonempty handler=")
+    }
+    result = Some({ handler, accepts, produces, skills, })
+  }
+  result
+}
+
+///|
+/// Checks what the code generator sees of an A2A handler: the method exists and
+/// takes one `@multimodal.Standard` parameter. The host checks the rest of the
+/// handler's shape when the component is deployed.
+fn validate_a2a(agent : AgentInfo) -> Unit raise AgentParseError {
+  guard agent.a2a is Some(a2a) else { return }
+  guard agent.methods.iter().find_first(m => m.name == a2a.handler)
+    is Some(method) else {
+    raise AgentParseError(
+      "Agent '\{agent.name}' declares A2A handler '\{a2a.handler}', but it has no method with that name",
+    )
+  }
+  match visible_params(method.params) {
+    [(_, Simple("@multimodal.Standard"))] => ()
+    _ =>
+      raise AgentParseError(
+        "Agent '\{agent.name}' A2A handler '\{a2a.handler}' must take exactly one @multimodal.Standard parameter",
+      )
+  }
 }

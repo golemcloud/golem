@@ -1,6 +1,8 @@
 use golem_rust::retry::{NamedPolicy, Policy, Predicate, Props, with_named_policy_async};
 use golem_rust::wasip3::http::types;
-use golem_rust::wasip3::wit_bindgen::rt::async_support::{FutureReader, FutureWriter};
+use golem_rust::wasip3::wit_bindgen::rt::async_support::{
+    FutureReader, FutureWriter, StreamWriter,
+};
 use golem_rust::{agent_definition, agent_implementation};
 
 #[agent_definition]
@@ -73,6 +75,11 @@ pub trait HttpClient4 {
 
     async fn post_with_writer_get(&self) -> String;
 
+    /// Reads the server-sent event stream at `/events`, whose events carry no `id:` field, with
+    /// a raw wasip3 GET. Returns `events=[<data>,...]` followed by ` end` when the stream ended,
+    /// or by ` incomplete(<error>) after <n> events` when the body ended with an error.
+    async fn read_sse_without_ids(&self) -> String;
+
     /// Sends a non-idempotent POST concurrently with a GET.
     async fn post_non_idempotent_with_concurrent_get(&self) -> String;
 
@@ -89,6 +96,11 @@ pub trait HttpClient4 {
 
     /// Sends a buffered POST with a retry policy that retries HTTP 500 responses.
     async fn post_with_status_retry_policy(&self) -> String;
+
+    /// Sends the terminal POST from a future spawned inside a retry policy scope that retries
+    /// HTTP 500 responses, then sends it again after the scope ends. Returns both responses and
+    /// whether the scoped policy is visible after the scope, separated by `|`.
+    async fn post_in_and_after_status_retry_scope(&self) -> String;
 
     /// Sends a raw wasip3 POST whose bounded body is terminal before send.
     async fn p3_terminal_post(&self) -> String;
@@ -168,6 +180,18 @@ pub trait HttpClient4 {
     /// Consumes the upload reader retained by the preceding invocation.
     async fn consume_retained_upload_reader(&mut self) -> String;
 
+    /// Retains an unsent request and its body writers for a later invocation.
+    async fn retain_unsent_request(&mut self) -> String;
+
+    /// Returns an unsent request body to the guest, optionally cancelling its first write.
+    async fn consume_unsent_request_body(&self, write_first: bool, cancel: bool) -> String;
+
+    /// Cancels a pending body write after starting send, then writes the body again.
+    async fn send_retained_request(&mut self) -> u16;
+
+    /// Cancels an unjoined queued write, or writes contents after completed trailers.
+    async fn send_intercepted_request(&mut self, scenario: u8) -> u16;
+
     /// Sends a raw wasip3 GET over `https` to a plain-HTTP server, which fails
     /// the TLS handshake with a permanent (non-retried) `ErrorCode`. The error
     /// returned by `client::send` is stored in agent state and returned.
@@ -236,6 +260,12 @@ async fn do_get_for_quota_wait(url: String) -> Result<String, String> {
 struct HttpClient4Impl {
     last_send_error: Option<String>,
     last_full_response: Option<String>,
+    retained_request: Option<(
+        types::Request,
+        StreamWriter<u8>,
+        FutureWriter<Result<Option<types::Trailers>, types::ErrorCode>>,
+        FutureReader<Result<(), types::ErrorCode>>,
+    )>,
     retained_response: Option<types::Response>,
     retained_completion: Option<FutureReader<Result<(), types::ErrorCode>>>,
     retained_trailers: Option<FutureWriter<Result<Option<types::Trailers>, types::ErrorCode>>>,
@@ -247,10 +277,197 @@ impl HttpClient4 for HttpClient4Impl {
         Self {
             last_send_error: None,
             last_full_response: None,
+            retained_request: None,
             retained_response: None,
             retained_completion: None,
             retained_trailers: None,
         }
+    }
+
+    async fn consume_unsent_request_body(&self, write_first: bool, cancel: bool) -> String {
+        use futures_concurrency::future::Join;
+        use golem_rust::wasip3::wit_bindgen::rt::async_support::StreamResult;
+        use golem_rust::wasip3::{wit_future, wit_stream};
+        use std::future::{Future, IntoFuture, poll_fn};
+        use std::task::Poll;
+
+        let headers = types::Fields::from_list(&[]).unwrap();
+        let (mut writer, reader) = wit_stream::new();
+        let (trailers, trailers_reader) = wit_future::new(|| Ok(None));
+        let (request, transmit) = types::Request::new(headers, Some(reader), trailers_reader, None);
+        let mut write = Box::pin(writer.write(b"unsent".to_vec()));
+        if write_first {
+            poll_fn(|cx| {
+                assert!(write.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+        }
+        if cancel {
+            let (result, remaining) = write.as_mut().cancel();
+            assert_eq!(result, StreamResult::Cancelled);
+            assert_eq!(remaining.into_vec(), b"unsent");
+            drop(write);
+            write = Box::pin(writer.write(b"unsent".to_vec()));
+        }
+        let (done, done_reader) = wit_future::new(|| Ok(()));
+        let (mut body, returned_trailers) = types::Request::consume_body(request, done_reader);
+        let mut returned_trailers = Box::pin(returned_trailers.into_future());
+        poll_fn(|cx| {
+            assert!(returned_trailers.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        drop(returned_trailers);
+        drop(trailers);
+        let ((written, remaining), (read, bytes), ()) =
+            (write, body.read(Vec::with_capacity(16)), async {
+                let (result, ()) = (transmit, async { done.write(Ok(())).await.unwrap() })
+                    .join()
+                    .await;
+                result.unwrap();
+            })
+                .join()
+                .await;
+        assert_eq!(written, StreamResult::Complete(6));
+        assert!(remaining.into_vec().is_empty());
+        assert_eq!(read, StreamResult::Complete(6));
+        assert_eq!(bytes, b"unsent");
+        "unsent".to_string()
+    }
+
+    async fn retain_unsent_request(&mut self) -> String {
+        use golem_rust::wasip3::{wit_future, wit_stream};
+
+        let port = std::env::var("PORT").unwrap();
+        let headers = types::Fields::from_list(&[]).unwrap();
+        let (writer, reader) = wit_stream::new();
+        let (trailers, trailers_reader) = wit_future::new(|| Ok(None));
+        let (request, transmit) = types::Request::new(headers, Some(reader), trailers_reader, None);
+        request.set_method(&types::Method::Post).unwrap();
+        request.set_scheme(Some(&types::Scheme::Http)).unwrap();
+        request
+            .set_authority(Some(&format!("localhost:{port}")))
+            .unwrap();
+        request.set_path_with_query(Some("/deferred")).unwrap();
+        self.retained_request = Some((request, writer, trailers, transmit));
+        "unsent".to_string()
+    }
+
+    async fn send_retained_request(&mut self) -> u16 {
+        use futures_concurrency::future::Join;
+        use golem_rust::wasip3::wit_bindgen::rt::async_support::StreamResult;
+        use std::future::{Future, poll_fn};
+        use std::task::Poll;
+
+        let (request, mut writer, trailers, transmit) = self.retained_request.take().unwrap();
+        let mut write = Box::pin(writer.write(b"deferred".to_vec()));
+        poll_fn(|cx| {
+            assert!(write.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        let mut send = Box::pin(golem_rust::wasip3::http::client::send(request));
+        poll_fn(|cx| {
+            assert!(send.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        let (result, remaining) = write.as_mut().cancel();
+        let remaining = remaining.into_vec();
+        assert!(matches!(
+            (result, remaining.as_slice()),
+            (StreamResult::Cancelled, b"deferred") | (StreamResult::Complete(8), [])
+        ));
+        drop(write);
+        let (response, (), result) = (
+            send,
+            async {
+                if !remaining.is_empty() {
+                    assert!(writer.write_all(remaining).await.is_empty());
+                }
+                drop(writer);
+                trailers.write(Ok(None)).await.unwrap();
+            },
+            transmit,
+        )
+            .join()
+            .await;
+        result.unwrap();
+        let response = response.unwrap();
+        let status = response.get_status_code();
+        drop(response);
+        status
+    }
+
+    async fn send_intercepted_request(&mut self, scenario: u8) -> u16 {
+        use futures_concurrency::future::Join;
+        use golem_rust::wasip3::wit_stream::StreamPayload;
+        use std::future::{Future, poll_fn};
+        use std::task::Poll;
+
+        let (request, mut writer, trailers, transmit) = self.retained_request.take().unwrap();
+        let mut send = Box::pin(golem_rust::wasip3::http::client::send(request));
+        poll_fn(|cx| {
+            assert!(send.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        let (response, (), result) = (
+            send,
+            async {
+                let mut trailers = Some(trailers);
+                if scenario == 2 {
+                    trailers.take().unwrap().write(Ok(None)).await.unwrap();
+                }
+                if scenario == 1 {
+                    let bytes = b"deferred".to_vec();
+                    let vtable = <u8 as StreamPayload>::VTABLE;
+                    // Keep the write unjoined so only native cancel can consume its queued event.
+                    // The buffer stays alive and unchanged until cancellation returns its ownership.
+                    assert_eq!(
+                        unsafe {
+                            (vtable.start_write)(writer.handle(), bytes.as_ptr(), bytes.len())
+                        },
+                        u32::MAX
+                    );
+                    let port = std::env::var("PORT").unwrap();
+                    let headers = types::Fields::from_list(&[]).unwrap();
+                    let (done, trailers) = golem_rust::wasip3::wit_future::new(|| Ok(None));
+                    let (request, transmitted) = types::Request::new(headers, None, trailers, None);
+                    request.set_method(&types::Method::Get).unwrap();
+                    request.set_scheme(Some(&types::Scheme::Http)).unwrap();
+                    request
+                        .set_authority(Some(&format!("localhost:{port}")))
+                        .unwrap();
+                    request.set_path_with_query(Some("/release-write")).unwrap();
+                    let (response, (), result) = (
+                        golem_rust::wasip3::http::client::send(request),
+                        async { done.write(Ok(None)).await.unwrap() },
+                        transmitted,
+                    )
+                        .join()
+                        .await;
+                    result.unwrap();
+                    assert_eq!(response.unwrap().get_status_code(), 200);
+                    assert_eq!(
+                        unsafe { (vtable.cancel_write)(writer.handle()) },
+                        (8 << 4) | 2
+                    );
+                } else {
+                    assert!(writer.write_all(b"deferred".to_vec()).await.is_empty());
+                }
+                drop(writer);
+                if let Some(trailers) = trailers {
+                    trailers.write(Ok(None)).await.unwrap();
+                }
+            },
+            transmit,
+        )
+            .join()
+            .await;
+        result.unwrap();
+        response.unwrap().get_status_code()
     }
 
     async fn transition_clock_probe(&self, post: bool) -> u16 {
@@ -311,6 +528,10 @@ impl HttpClient4 for HttpClient4Impl {
     async fn post_with_writer_get(&self) -> String {
         let port = std::env::var("PORT").unwrap();
         do_post_inference_streamed(&port, true).await
+    }
+
+    async fn read_sse_without_ids(&self) -> String {
+        do_read_sse_without_ids().await
     }
 
     async fn post_non_idempotent_with_concurrent_get(&self) -> String {
@@ -374,15 +595,27 @@ impl HttpClient4 for HttpClient4Impl {
     }
 
     async fn post_with_status_retry_policy(&self) -> String {
-        let policy = NamedPolicy::named(
-            "http-status-retry-test",
-            Policy::immediate().max_retries(10),
-        )
-        .applies_when(Predicate::eq(Props::STATUS_CODE, 500u16));
+        with_named_policy_async(&status_retry_policy(), || async {
+            do_p3_terminal_post().await
+        })
+        .await
+        .unwrap()
+    }
 
-        with_named_policy_async(&policy, || async { do_p3_terminal_post().await })
-            .await
-            .unwrap()
+    async fn post_in_and_after_status_retry_scope(&self) -> String {
+        let inside = with_named_policy_async(&status_retry_policy(), || async {
+            let (sender, receiver) = futures_channel::oneshot::channel();
+            wit_bindgen::spawn_local(async move {
+                let _ = sender.send(do_p3_terminal_post().await);
+            });
+            receiver.await.expect("the spawned post should report")
+        })
+        .await
+        .unwrap();
+        let visible_after =
+            golem_rust::retry::get_retry_policy_by_name(STATUS_RETRY_POLICY).is_some();
+        let after = do_p3_terminal_post().await;
+        format!("{inside}|{visible_after}|{after}")
     }
 
     async fn p3_terminal_post(&self) -> String {
@@ -1491,6 +1724,80 @@ async fn do_post_inference_streamed(port: &str, get_after_write: bool) -> String
     }
 }
 
+/// Reads `/events` as a server-sent event stream and collects the `data:` field of every complete
+/// event. Each body chunk is committed before the next read, so a crash after a chunk finds it
+/// in the durable oplog.
+async fn do_read_sse_without_ids() -> String {
+    use golem_rust::wasip3::http::{client, types};
+    use golem_rust::wasip3::wit_bindgen::StreamResult;
+    use golem_rust::wasip3::wit_future;
+
+    let port = std::env::var("PORT").unwrap();
+    let headers = types::Fields::from_list(
+        &std::iter::once(("accept".to_string(), b"text/event-stream".to_vec()))
+            .chain(
+                std::env::var("SSE_IDEMPOTENCY_KEY")
+                    .ok()
+                    .map(|key| ("idempotency-key".to_string(), key.into_bytes())),
+            )
+            .collect::<Box<[_]>>(),
+    )
+    .unwrap();
+    // Dropping the writer ends the empty request body without trailers, so the recorded
+    // request is complete and the host can resend it.
+    let (_, request_done_rx) = wit_future::new(|| Ok(None));
+    let (request, _transmit) = types::Request::new(headers, None, request_done_rx, None);
+    request.set_method(&types::Method::Get).unwrap();
+    request.set_scheme(Some(&types::Scheme::Http)).unwrap();
+    request
+        .set_authority(Some(&format!("localhost:{port}")))
+        .unwrap();
+    request.set_path_with_query(Some("/events")).unwrap();
+
+    let response = match client::send(request).await {
+        Ok(response) => response,
+        Err(error) => return format!("error({error:?})"),
+    };
+    let (response_done_tx, response_done_rx) = wit_future::new(|| Ok(()));
+    let (mut body, trailers) = types::Response::consume_body(response, response_done_rx);
+    let mut pending = String::new();
+    let mut events = Vec::new();
+    let mut buffer = Vec::with_capacity(1024);
+    loop {
+        let (result, next_buffer) = body.read(buffer).await;
+        buffer = next_buffer;
+        match result {
+            StreamResult::Complete(n) => {
+                pending.push_str(&String::from_utf8_lossy(&buffer[..n]));
+                buffer.clear();
+                while let Some(end) = pending.find("\n\n") {
+                    let event: String = pending.drain(..end + 2).collect();
+                    events.extend(
+                        event
+                            .lines()
+                            .filter_map(|line| line.strip_prefix("data: "))
+                            .map(str::to_string),
+                    );
+                }
+                golem_rust::oplog_commit(0);
+            }
+            StreamResult::Dropped => break,
+            StreamResult::Cancelled => panic!("event stream read was cancelled"),
+        }
+    }
+    drop(body);
+    let trailers = trailers.await;
+    let _ = response_done_tx.write(Ok(())).await;
+    let received = format!("events=[{}]", events.join(","));
+    match trailers {
+        Ok(_) => format!("{received} end"),
+        Err(error) => format!(
+            "{received} incomplete({error:?}) after {} events",
+            events.len()
+        ),
+    }
+}
+
 async fn do_put_with_p3_oversized_body() -> String {
     use futures_concurrency::prelude::*;
     use golem_rust::wasip3::http::{client, types};
@@ -1703,6 +2010,13 @@ async fn do_put_with_p3_declared_small_body_open_until_response() -> String {
     };
 
     (send, hold_body_open).race().await
+}
+
+const STATUS_RETRY_POLICY: &str = "http-status-retry-test";
+
+fn status_retry_policy() -> NamedPolicy {
+    NamedPolicy::named(STATUS_RETRY_POLICY, Policy::immediate().max_retries(10))
+        .applies_when(Predicate::eq(Props::STATUS_CODE, 500u16))
 }
 
 async fn do_p3_terminal_post() -> String {

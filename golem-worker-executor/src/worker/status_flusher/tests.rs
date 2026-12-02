@@ -12,17 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use golem_common::model::InvocationId;
+
 use super::*;
 use crate::span_test_support::{Tracing, get_tracing_dependency as test_r_get_dep_tracing};
 use async_trait::async_trait;
 use golem_common::model::agent::AgentMode;
-use golem_common::model::component::ComponentId;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::oplog::OplogIndex;
 use golem_common::model::{AgentId, AgentStatus, AgentStatusRecord};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use test_r::test;
-use uuid::Uuid;
 
 use crate::services::worker::{GetWorkerMetadataResult, WorkerService};
 
@@ -87,6 +87,7 @@ impl WorkerService for MockWorkerService {
         _owned_agent_id: &OwnedAgentId,
         _agent_mode: AgentMode,
         _fingerprint: golem_common::model::AgentFingerprint,
+        _route_scope: &str,
         _public_session_id: &str,
     ) -> Result<
         Option<golem_common::model::DurableStreamPublicBinding>,
@@ -107,7 +108,7 @@ impl WorkerService for MockWorkerService {
         _agent_mode: AgentMode,
         _fingerprint: golem_common::model::AgentFingerprint,
         _status: &AgentStatusRecord,
-        _key: &golem_common::model::IdempotencyKey,
+        _key: &InvocationId,
     ) -> Result<
         Option<golem_common::model::DurableStreamSessionStatus>,
         crate::durable_host::durable_stream::SessionError,
@@ -131,6 +132,14 @@ impl WorkerService for MockWorkerService {
     ) -> Result<(), WorkerExecutorError> {
         Ok(())
     }
+    async fn run_excluding_removal<'a>(
+        &self,
+        _agent_id: &AgentId,
+        operation: futures::future::BoxFuture<'a, Result<bool, WorkerExecutorError>>,
+    ) -> Result<bool, WorkerExecutorError> {
+        operation.await
+    }
+
     async fn remove_cached_status(
         &self,
         _owned_agent_id: &OwnedAgentId,
@@ -207,13 +216,7 @@ impl WorkerService for MockWorkerService {
 }
 
 fn agent_id() -> OwnedAgentId {
-    OwnedAgentId::new(
-        EnvironmentId::new(),
-        &AgentId {
-            component_id: ComponentId(Uuid::new_v4()),
-            agent_id: "test".to_string(),
-        },
-    )
+    OwnedAgentId::new(EnvironmentId::new(), &AgentId::from_parts(7, 1))
 }
 
 fn status(status: AgentStatus, oplog_idx: u64) -> AgentStatusRecord {

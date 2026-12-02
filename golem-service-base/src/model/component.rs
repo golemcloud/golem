@@ -15,10 +15,13 @@
 use applying::Apply;
 use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::application::{ApplicationId, ApplicationName};
-use golem_common::model::component::{ComponentId, ComponentName, ComponentRevision};
+use golem_common::model::component::{
+    ComponentId, ComponentName, ComponentPackageMetadata, ComponentRevision,
+};
 use golem_common::model::component_metadata::ComponentMetadata;
 use golem_common::model::diff;
 use golem_common::model::environment::{EnvironmentId, EnvironmentName};
+use std::collections::BTreeMap;
 use std::time::SystemTime;
 
 #[derive(Debug, Clone)]
@@ -35,9 +38,10 @@ pub struct Component {
     pub environment_name: EnvironmentName,
     pub component_size: u64,
     pub metadata: ComponentMetadata,
-    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: jiff::Timestamp,
     /// Hash of the wasm before any transformations
     pub wasm_hash: diff::Hash,
+    pub package_metadata: Option<ComponentPackageMetadata>,
     pub object_store_key: String,
 }
 
@@ -56,6 +60,7 @@ impl From<Component> for golem_common::model::component::ComponentDto {
             metadata: metadata.into(),
             created_at: value.created_at,
             wasm_hash: value.wasm_hash,
+            package_metadata: value.package_metadata,
             hash: value.hash,
         }
     }
@@ -108,7 +113,8 @@ impl TryFrom<golem_api_grpc::proto::golem::component::Component> for Component {
             .ok_or("missing created_at")?
             .apply(SystemTime::try_from)
             .map_err(|_| "Failed to convert timestamp".to_string())?
-            .into();
+            .try_into()
+            .map_err(|err: jiff::Error| err.to_string())?;
 
         let hash = value.hash.ok_or("Missing hash field")?.try_into()?;
 
@@ -116,6 +122,21 @@ impl TryFrom<golem_api_grpc::proto::golem::component::Component> for Component {
             .wasm_hash
             .ok_or("Missing wasm hash field")?
             .try_into()?;
+        let package_metadata = value
+            .package_metadata
+            .map(|metadata| {
+                Ok::<_, String>(ComponentPackageMetadata {
+                    source: metadata.source,
+                    package_digest: metadata.package_digest,
+                    layer_digest: metadata.layer_digest,
+                    tool_guest_names: metadata
+                        .tool_guest_names
+                        .into_iter()
+                        .map(|(local, guest)| Ok((local.parse()?, guest.parse()?)))
+                        .collect::<Result<BTreeMap<_, _>, String>>()?,
+                })
+            })
+            .transpose()?;
 
         Ok(Self {
             id,
@@ -131,6 +152,7 @@ impl TryFrom<golem_api_grpc::proto::golem::component::Component> for Component {
             metadata,
             created_at,
             wasm_hash,
+            package_metadata,
             hash,
             object_store_key: value.object_store_key,
         })
@@ -153,12 +175,25 @@ impl TryFrom<Component> for golem_api_grpc::proto::golem::component::Component {
             environment_id: Some(value.environment_id.into()),
             application_name: value.application_name.0,
             environment_name: value.environment_name.0,
-            created_at: Some(prost_types::Timestamp::from(SystemTime::from(
-                value.created_at,
-            ))),
+            created_at: Some(prost_types::Timestamp::from(
+                SystemTime::try_from(value.created_at)
+                    .map_err(|err| format!("Invalid component timestamp: {err}"))?,
+            )),
             wasm_hash: Some(value.wasm_hash.into()),
             hash: Some(value.hash.into()),
             object_store_key: value.object_store_key,
+            package_metadata: value.package_metadata.map(|metadata| {
+                golem_api_grpc::proto::golem::component::ComponentPackageMetadata {
+                    source: metadata.source,
+                    package_digest: metadata.package_digest,
+                    layer_digest: metadata.layer_digest,
+                    tool_guest_names: metadata
+                        .tool_guest_names
+                        .into_iter()
+                        .map(|(local, guest)| (local.to_string(), guest.to_string()))
+                        .collect(),
+                }
+            }),
         })
     }
 }

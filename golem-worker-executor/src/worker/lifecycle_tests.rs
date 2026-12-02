@@ -1,4 +1,5 @@
 use super::*;
+use golem_common::model::InvocationId;
 use test_r::{test, timeout};
 
 #[test]
@@ -20,10 +21,7 @@ async fn entity_fence_keeps_attached_store_and_registration_until_the_body_exits
     }
     let owner = OwnedAgentId::new(
         golem_common::model::environment::EnvironmentId::new(),
-        &AgentId {
-            component_id: ComponentId::new(),
-            agent_id: "fenced-body".into(),
-        },
+        &AgentId::from_parts(7, 1),
     );
     let activation = Arc::new(
         EntityActivation::new(
@@ -49,13 +47,11 @@ async fn entity_fence_keeps_attached_store_and_registration_until_the_body_exits
         EntityInvocationId::new(entity.clone(), OplogIndex::from_u64(2)).unwrap(),
         OplogIndex::from_u64(1),
         activation,
-        Principal::Agent(golem_common::model::agent::AgentPrincipal {
-            agent_id: owner.agent_id.clone(),
-        }),
+        crate::test_callers::agent_principal(owner.agent_id),
         InvocationExecutionMode::Live,
-        IdempotencyKey::fresh(),
+        InvocationId(Uuid::new_v4()),
         false,
-        IdempotencyKey::fresh(),
+        InvocationId(Uuid::new_v4()),
     )
     .unwrap();
     let slot = Arc::new(entity_slot::EntitySlot::new(entity.clone()));
@@ -72,19 +68,18 @@ async fn entity_fence_keeps_attached_store_and_registration_until_the_body_exits
             AgentMode::Durable,
         ))),
     );
-    registration
-        .attach_linear_memory(
-            crate::services::linear_memory::LinearMemoryTracker::new_with_metering(
-                64,
-                64,
-                AgentMode::Durable,
-                false,
-                resources.resource_limits(),
-                Arc::new(StdMutex::new(MemoryGrant::inert(64))),
-                false,
-            ),
-        )
-        .unwrap();
+    let memory = crate::services::linear_memory::LinearMemoryTracker::new_with_metering(
+        64,
+        64,
+        AgentMode::Durable,
+        false,
+        false,
+        resources.resource_limits(),
+        Arc::new(StdMutex::new(MemoryGrant::inert(64))),
+        false,
+    );
+    memory.grow(64, Instant::now());
+    registration.attach_linear_memory(memory).unwrap();
     let primary_dropped = Arc::new(AtomicBool::new(false));
     let entity_dropped = Arc::new(AtomicBool::new(false));
     let engine = wasmtime::Engine::default();
@@ -133,7 +128,7 @@ pub(super) fn running_lifecycle(
     owner_generation_started: bool,
 ) -> WorkerInstance {
     WorkerInstance::Running(RunningWorker {
-        handle: None,
+        handle: tokio::spawn(async {}),
         sender: tokio::sync::mpsc::unbounded_channel().0,
         queue: Default::default(),
         waiting_for_command: Default::default(),

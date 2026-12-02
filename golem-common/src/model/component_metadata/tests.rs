@@ -138,7 +138,7 @@ fn component_metadata_grpc_roundtrip_preserves_agent_initial_permissions() {
         lower_negative: Vec::new(),
         upper_positive: Vec::new(),
         upper_negative: Vec::new(),
-        created_at: chrono::Utc::now(),
+        created_at: jiff::Timestamp::now(),
         expires_at: None,
         system_card: false,
     };
@@ -203,11 +203,13 @@ fn component_metadata_grpc_roundtrip_preserves_shared_memory_flag() {
 fn sample_tool() -> Tool {
     Tool {
         requires_filesystem: false,
+        http_mount: None,
         version: "1.2.3".to_string(),
         commands: CommandTree {
             nodes: vec![CommandNode {
                 name: "grep".to_string(),
                 aliases: vec!["search".to_string()],
+                http: None,
                 doc: Doc {
                     summary: "Search files".to_string(),
                     description: "Searches files recursively".to_string(),
@@ -411,9 +413,11 @@ fn component_metadata_response_pairs_declarations_with_optional_type_ids() {
         methods: vec![],
         dependencies: vec![],
         mode: AgentMode::Durable,
+        serial: true,
         http_mount: None,
-        snapshotting: Snapshotting::Disabled(crate::model::Empty {}),
+        snapshotting: Snapshotting::Disabled(golem_schema::Empty {}),
         config: vec![],
+        a2a: None,
     };
     let allocated_agent = agent("grep");
     let unallocated_agent = agent("unallocated");
@@ -603,6 +607,7 @@ fn tool_deployment_state_proto_rejects_revealable_secrets_outside_readable_scope
         secret_keys_revealable: SecretKeyScope::All,
         filesystem_access: crate::model::tool::ToolFilesystemAccess::Unset,
         source,
+        shell: false,
     };
     let component_id = ComponentId::new();
     let mut component_binding = binding.clone();
@@ -683,6 +688,7 @@ fn tool_deployment_state_proto_roundtrip_preserves_coherent_snapshot() {
         secret_keys_revealable: SecretKeyScope::All,
         filesystem_access: crate::model::tool::ToolFilesystemAccess::Allowed,
         source,
+        shell: false,
     };
     let component_id = ComponentId::new();
     let mut component_binding = binding.clone();

@@ -41,15 +41,14 @@ import scala.scalajs.js.JSConverters._
  * applied, and the HTTP endpoint / mount / snapshotting / read-only conversions
  * target the `golem.host.js` facades.
  */
-private[autowire] object AgentRequestBuilder {
+private[golem] object AgentRequestBuilder {
 
   def fromWire(metadata: WireAgentMetadata, mode: String): JsAgentType = {
     def parameters(values: List[WireParameterMetadata]): JsInputSchema = JsInputSchema.parameters(values.map { p =>
       JsNamedField(
         p.name,
         p.source match {
-          case FieldSource.UserSupplied          => JsFieldSource.userSupplied
-          case FieldSource.AutoInjectedPrincipal => JsFieldSource.autoInjectedPrincipal
+          case FieldSource.UserSupplied => JsFieldSource.userSupplied
         },
         p.schema,
         SchemaWireInterop.metadataToJs(p.metadata)
@@ -83,6 +82,7 @@ private[autowire] object AgentRequestBuilder {
       }.toJSArray,
       new js.Array[JsAgentDependency](),
       mode,
+      true,
       encodeSnapshotting(metadata.snapshotting),
       metadata.config.map { c =>
         JsAgentConfigDeclaration(
@@ -94,7 +94,8 @@ private[autowire] object AgentRequestBuilder {
           c.schema
         )
       }.toJSArray,
-      metadata.httpMount.map(encodeHttpMount).orUndefined
+      metadata.httpMount.map(encodeHttpMount).orUndefined,
+      metadata.a2a.map(encodeA2a).orUndefined
     )
   }
 
@@ -140,7 +141,8 @@ private[autowire] object AgentRequestBuilder {
       methods = methods,
       snapshotting = encodeSnapshotting(metadata.snapshotting),
       config = metadata.config.map(toConfigDecl),
-      httpMount = metadata.httpMount.fold[js.UndefOr[JsHttpMountDetails]](js.undefined)(m => encodeHttpMount(m))
+      httpMount = metadata.httpMount.fold[js.UndefOr[JsHttpMountDetails]](js.undefined)(m => encodeHttpMount(m)),
+      a2a = metadata.a2a.map(encodeA2a).orUndefined
     )
   }
 
@@ -148,8 +150,7 @@ private[autowire] object AgentRequestBuilder {
     AgentTypeEncoderV2.Param(
       name = p.name,
       source = p.source match {
-        case FieldSource.UserSupplied          => AgentTypeEncoderV2.FieldSource.UserSupplied
-        case FieldSource.AutoInjectedPrincipal => AgentTypeEncoderV2.FieldSource.AutoInjectedPrincipal
+        case FieldSource.UserSupplied => AgentTypeEncoderV2.FieldSource.UserSupplied
       },
       graph = p.graph,
       metadata = p.metadata
@@ -167,10 +168,11 @@ private[autowire] object AgentRequestBuilder {
     JsHttpMountDetails(
       pathPrefix = encodePathSegments(mount.pathPrefix),
       phantomAgent = mount.phantomAgent,
-      phantomIdBinding = mount.phantomIdBinding.map {
-        case PhantomIdBinding.Path(name, optional)  => JsPhantomIdBinding.path(name, optional)
-        case PhantomIdBinding.Query(name, optional) => JsPhantomIdBinding.query(name, optional)
+      agentIdBinding = mount.agentIdBinding.map {
+        case AgentIdBinding.Path(name)  => JsAgentIdBinding.path(name)
+        case AgentIdBinding.Query(name) => JsAgentIdBinding.query(name)
       }.orUndefined,
+      createRoute = mount.createRoute.map(encodePathSegments).orUndefined,
       corsOptions = JsCorsOptions(js.Array(mount.corsAllowedPatterns: _*)),
       webhookSuffix = encodePathSegments(mount.webhookSuffix),
       staticBindings = encodeFileMappings(mount.staticBindings),
@@ -220,11 +222,12 @@ private[autowire] object AgentRequestBuilder {
       corsOptions = corsOptions,
       authDetails = authDetails,
       durableStreams =
-        ep.durableStreams.fold[js.UndefOr[JsDurableStreamRouteOptions]](js.undefined)(encodeDurableStreams)
+        ep.durableStreams.fold[js.UndefOr[JsDurableStreamRouteOptions]](js.undefined)(encodeDurableStreams),
+      mode = ep.mode.map(_.wireValue).orUndefined
     )
   }
 
-  private def encodeDurableStreams(options: DurableStreamRouteOptions): JsDurableStreamRouteOptions = {
+  private[golem] def encodeDurableStreams(options: DurableStreamRouteOptions): JsDurableStreamRouteOptions = {
     val slots = js.Array(options.slots.map { slot =>
       val source = slot.source match {
         case DurableStreamSlotSource.Input(name)  => JsDurableStreamSlotSource.input(name)
@@ -240,9 +243,6 @@ private[autowire] object AgentRequestBuilder {
     )
     JsDurableStreamRouteOptions(
       slots,
-      options.allowExternalWrites.orUndefined,
-      options.allowStreamDelete.orUndefined,
-      options.allowInvocationDelete.orUndefined,
       load
     )
   }
@@ -266,8 +266,18 @@ private[autowire] object AgentRequestBuilder {
       case CachePolicy.UntilWrite => JsCachePolicy.untilWrite
       case CachePolicy.Ttl(nanos) => JsCachePolicy.ttl(js.BigInt(nanos.toString))
     }
-    JsReadOnlyConfig(policy, config.usesPrincipal)
+    JsReadOnlyConfig(policy)
   }
+
+  private def encodeA2a(a2a: A2aDetails): JsA2aDetails =
+    JsA2aDetails(
+      a2a.handler,
+      a2a.accepts.toJSArray,
+      a2a.produces.toJSArray,
+      a2a.skills.map { skill =>
+        JsA2aSkill(skill.id, skill.name, skill.description.orUndefined, skill.tags.toJSArray, skill.examples.toJSArray)
+      }.toJSArray
+    )
 
   private def encodeSnapshotting(snapshotting: Snapshotting): JsSnapshotting = snapshotting match {
     case Snapshotting.Disabled        => JsSnapshotting.disabled
@@ -280,7 +290,7 @@ private[autowire] object AgentRequestBuilder {
       JsSnapshotting.enabled(jsConfig)
   }
 
-  private def encodeHttpMethod(method: HttpMethod): JsHttpMethod = method match {
+  private[golem] def encodeHttpMethod(method: HttpMethod): JsHttpMethod = method match {
     case HttpMethod.Get            => JsHttpMethod.get
     case HttpMethod.Post           => JsHttpMethod.post
     case HttpMethod.Put            => JsHttpMethod.put

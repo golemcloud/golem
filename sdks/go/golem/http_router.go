@@ -21,6 +21,7 @@ import (
 	"reflect"
 
 	common "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_agent_common"
+	coreHTTP "github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_core_http"
 	witTypes "go.bytecodealliance.org/pkg/wit/types"
 )
 
@@ -130,10 +131,9 @@ const (
 )
 
 // routerHandleIn is the handler method's input: the host requires exactly one
-// user-supplied parameter, named "request"; the principal is filled by the host.
+// user-supplied parameter, named "request"; the caller reaches the handler through its context.
 type routerHandleIn struct {
-	Request   HTTPRequest
-	Principal Principal
+	Request HTTPRequest
 }
 
 // routerID and routerState fill the type parameters an agent method needs; a
@@ -162,7 +162,7 @@ func defineRouterInto[Cfg any](d *definitions, spec RouterSpec) *HTTPRouter[Cfg]
 		snapshot:  SnapshotDisabled,
 		idType:    reflect.TypeFor[routerID](),
 		methods:   map[string]*methodEntry{},
-		newState:  func(reflect.Value, Principal) any { return &routerState{} },
+		newState:  func(reflect.Value, func() Caller) any { return &routerState{} },
 		zeroState: func() any { return &routerState{} },
 		router:    &routerEntry{staticFiles: spec.StaticFiles, fileHeaders: spec.FileResponseHeaders},
 	}
@@ -221,8 +221,8 @@ func (r *HTTPRouter[Cfg]) HandleRaw(h func(ctx context.Context, req HTTPRequest)
 	}
 	m := MethodDef[routerID, routerHandleIn, HTTPResponse]{name: routerHandleMethod, desc: "Handles an HTTP request"}
 	bindMethodInto[routerID, routerState, routerHandleIn, HTTPResponse](r.d, e, m,
-		func(_ *Context[routerState], in routerHandleIn) HTTPResponse {
-			return h(r.scope(in.Principal), in.Request)
+		func(c *Context[routerState], in routerHandleIn) HTTPResponse {
+			return h(r.scope(c.caller), in.Request)
 		})
 	return Registered{}
 }
@@ -253,26 +253,26 @@ func (r *HTTPRouter[Cfg]) OpenAPI(provide func(ctx context.Context) string) Regi
 }
 
 // routerScopeKey keys the router a context belongs to, and
-// routerPrincipalKey the principal of the request it serves.
+// routerCallerKey the caller of the request it serves.
 type (
-	routerScopeKey     struct{}
-	routerPrincipalKey struct{}
+	routerScopeKey  struct{}
+	routerCallerKey struct{}
 )
 
-func (r *HTTPRouter[Cfg]) scope(principal Principal) context.Context {
+func (r *HTTPRouter[Cfg]) scope(caller func() Caller) context.Context {
 	ctx := context.WithValue(context.Background(), routerScopeKey{}, r.name)
-	return context.WithValue(ctx, routerPrincipalKey{}, principal)
+	return context.WithValue(ctx, routerCallerKey{}, caller)
 }
 
-// Principal returns the principal of the request ctx belongs to — r.Context()
-// in a [net/http.Handler], or the ctx passed to a raw handler. Behind a mount
-// with Auth it is the authenticated user; otherwise it is an
+// Caller returns who caused the request ctx belongs to — r.Context() in a
+// [net/http.Handler], or the ctx passed to a raw handler. Behind a mount with
+// Auth the original principal is the authenticated user; otherwise it is an
 // [AnonymousPrincipal]. The OpenAPI provider serves no request, so there it is
-// nil.
-func (r *HTTPRouter[Cfg]) Principal(ctx context.Context) Principal {
-	checkRouterScope(ctx, r.name, "Principal")
-	p, _ := ctx.Value(routerPrincipalKey{}).(Principal)
-	return p
+// an anonymous caller. The host is asked on the first call.
+func (r *HTTPRouter[Cfg]) Caller(ctx context.Context) Caller {
+	checkRouterScope(ctx, r.name, "Caller")
+	read, _ := ctx.Value(routerCallerKey{}).(func() Caller)
+	return callerOf(read)
 }
 
 // Config returns the router's config. ctx must be the context of one of this
@@ -297,6 +297,9 @@ func checkRouterScope(ctx context.Context, router, accessor string) {
 // buildRouterHTTP compiles a router's mount: literal segments only, its static
 // files, the handler's catch-all binding and the OpenAPI provider's role.
 func buildRouterHTTP(e *agentEntry, mp parsedPath, rec func(method, format string, args ...any)) (witTypes.Option[common.HttpMountDetails], map[string][]common.HttpEndpointDetails) {
+	if e.mount.AgentID.declared() || e.mount.CreateRoute != "" {
+		rec("", "router mount cannot declare AgentID or CreateRoute")
+	}
 	for _, s := range mp.segs {
 		if s.kind != literalSeg {
 			rec("", "router mount %q must be made of literal segments; a router has no identity to capture", e.mount.Path)
@@ -316,14 +319,16 @@ func buildRouterHTTP(e *agentEntry, mp parsedPath, rec func(method, format strin
 		provider = witTypes.Some(routerOpenAPIMethod)
 	}
 	mount := common.HttpMountDetails{
-		PathPrefix:    witSegments(mp.segs),
-		AuthDetails:   witTypes.Some(common.AuthDetails{Required: e.mount.Auth}),
-		PhantomAgent:  false,
-		CorsOptions:   common.CorsOptions{AllowedPatterns: e.mount.CORS},
-		WebhookSuffix: []common.PathSegment{},
+		PathPrefix:     witSegments(mp.segs),
+		AuthDetails:    witTypes.Some(common.AuthDetails{Required: e.mount.Auth}),
+		PhantomAgent:   false,
+		AgentIdBinding: witTypes.None[common.AgentIdBinding](),
+		CreateRoute:    witTypes.None[[]common.PathSegment](),
+		CorsOptions:    common.CorsOptions{AllowedPatterns: e.mount.CORS},
+		WebhookSuffix:  []common.PathSegment{},
 
 		StaticBindings:        files,
-		FilesystemBindings:    []common.FileMapping{},
+		FilesystemBindings:    []coreHTTP.FileMapping{},
 		FileResponseHeaders:   fileHeaders,
 		OpenapiProviderMethod: provider,
 	}
@@ -334,8 +339,8 @@ func buildRouterHTTP(e *agentEntry, mp parsedPath, rec func(method, format strin
 		endpoints[routerHandleMethod] = []common.HttpEndpointDetails{{
 			HttpMethod:     common.MakeHttpMethodAny(),
 			PathSuffix:     []common.PathSegment{},
-			HeaderVars:     []common.HeaderVariable{},
-			QueryVars:      []common.QueryVariable{},
+			HeaderVars:     []coreHTTP.HeaderVariable{},
+			QueryVars:      []coreHTTP.QueryVariable{},
 			AuthDetails:    witTypes.None[common.AuthDetails](),
 			CorsOptions:    common.CorsOptions{AllowedPatterns: []string{}},
 			DurableStreams: witTypes.None[common.DurableStreamRouteOptions](),

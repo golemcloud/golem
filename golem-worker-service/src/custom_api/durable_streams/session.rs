@@ -16,13 +16,14 @@
 //! PUT/DELETE handling and the session summary, plus the input/output schema
 //! inspection that decides which slots a route declares.
 
-use super::super::call_agent::principal_from_request;
+use super::super::call_agent::caller_from_request;
 use super::super::error::RequestHandlerError;
 use super::super::route_resolver::ResolvedRouteEntry;
 use super::super::{ResponseBody, RichRequest, RouteExecutionResult};
 use super::encoding::{metadata_response, offset_text};
 use super::expiry::{add_expiry_headers, policies_match};
 use super::{DurableStreamsHandler, body_response, response, route_method};
+use crate::service::worker::{AcceptedInvocation, RoutedTarget};
 use golem_api_grpc::proto::golem::worker::{
     AgentInvocationMode, InvocationContext, InvocationStart,
 };
@@ -53,7 +54,7 @@ impl DurableStreamsHandler {
         request: &mut RichRequest,
         route: &ResolvedRouteEntry,
         behaviour: &CallAgentBehaviour,
-        agent_id: &AgentId,
+        target: &RoutedTarget,
         session: &str,
         creation_intent: StreamSessionCreationIntent,
         expiry_policy: Option<StreamSessionExpiryPolicy>,
@@ -96,20 +97,32 @@ impl DurableStreamsHandler {
             stream.take_host_endpoint::<u64>()
         })
         .map_err(|e| anyhow::anyhow!("invalid durable stream input: {e}"))?;
-        let principal = principal_from_request(request)?;
-        let start = InvocationStart {
-            agent_id: Some(agent_id.clone().into()),
+        let caller = caller_from_request(request)?;
+        let mut start = InvocationStart {
+            requires_own_record: false,
+            target: None,
+            constructor: None,
+            component_id: None,
             method_name: Some(behaviour.method_name.clone()),
             external_tool: None,
+            captured_method_input: None,
+            allow_streams: true,
             input: Some(input),
             idempotency_key: Some(IdempotencyKey::new(session.to_owned()).into()),
+            request_key: Some(
+                golem_common::model::invocation_id::InvocationRequestKey::RouteSession {
+                    scope: super::route_scope(route),
+                    key: IdempotencyKey::new(session.to_owned()),
+                }
+                .into(),
+            ),
             context: Some(InvocationContext {
                 parent: None,
                 env: Default::default(),
                 tracing: Some(request.invocation_context().into()),
             }),
             auth_ctx: Some(AuthCtx::System.into()),
-            principal: Some(principal.into()),
+            caller: Some(caller.into()),
             environment_id: Some(route.route.environment_id.into()),
             config: vec![],
             component_owner_account_id: Some(route.route.account_id.into()),
@@ -122,18 +135,33 @@ impl DurableStreamsHandler {
             scope_card: None,
             origin_invocation: None,
         };
-        self.worker_service
+        target.apply(&mut start);
+        let created = self
+            .worker_service
             .create_stream_session(
-                agent_id,
+                &target.agent_id,
                 CreateStreamSessionRequest {
                     public_session_id: session.to_owned(),
+                    route_scope: super::route_scope(route),
                     expiry_policy,
                     creation_intent: creation_intent as i32,
                     invocation: Some(start),
                 },
             )
-            .await
-            .map_err(Into::into)
+            .await?;
+        request.accepted_invocation = Some(AcceptedInvocation {
+            id: golem_common::model::OwnedInvocationId::new(
+                target.agent_id,
+                created
+                    .invocation_key
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("created stream session has no invocation identity")
+                    })?
+                    .into(),
+            ),
+            environment_id: route.route.environment_id,
+        });
+        Ok(created)
     }
 
     /// `PUT` on the session collection: creates a session under a freshly
@@ -143,7 +171,7 @@ impl DurableStreamsHandler {
         request: &mut RichRequest,
         route: &ResolvedRouteEntry,
         behaviour: &CallAgentBehaviour,
-        agent_id: &AgentId,
+        target: &RoutedTarget,
         session: &str,
         expiry_policy: Option<StreamSessionExpiryPolicy>,
     ) -> Result<RouteExecutionResult, RequestHandlerError> {
@@ -152,7 +180,7 @@ impl DurableStreamsHandler {
                 request,
                 route,
                 behaviour,
-                agent_id,
+                target,
                 session,
                 StreamSessionCreationIntent::ExplicitPut,
                 expiry_policy,
@@ -184,11 +212,12 @@ impl DurableStreamsHandler {
         request: &mut RichRequest,
         route: &ResolvedRouteEntry,
         behaviour: &CallAgentBehaviour,
-        agent_id: &AgentId,
+        target: &RoutedTarget,
         session: &str,
         slot: Option<&str>,
         expiry_policy: Option<StreamSessionExpiryPolicy>,
     ) -> Result<RouteExecutionResult, RequestHandlerError> {
+        let agent_id = &target.agent_id;
         if let Some(slot) = slot {
             let Some(declared_slot) = declared_slot(behaviour, slot)? else {
                 return Ok(response(StatusCode::NOT_FOUND));
@@ -221,7 +250,7 @@ impl DurableStreamsHandler {
                             request,
                             route,
                             behaviour,
-                            agent_id,
+                            target,
                             session,
                             StreamSessionCreationIntent::ExplicitPut,
                             expiry_policy,
@@ -237,7 +266,7 @@ impl DurableStreamsHandler {
                             0,
                             0,
                             StreamSlotReadAdmission::Continuation,
-                            created.invocation_key.clone(),
+                            created.invocation_key,
                         )
                         .await?
                     else {
@@ -248,6 +277,18 @@ impl DurableStreamsHandler {
                     };
                     return created_slot_response(&metadata, created.replayed, declared_slot);
                 }
+                request.accepted_invocation = Some(AcceptedInvocation {
+                    id: golem_common::model::OwnedInvocationId::new(
+                        *agent_id,
+                        metadata
+                            .invocation_key
+                            .ok_or_else(|| {
+                                anyhow::anyhow!("stream slot has no invocation identity")
+                            })?
+                            .into(),
+                    ),
+                    environment_id: route.route.environment_id,
+                });
                 return metadata_response(&metadata, true, declared_slot);
             }
             if self
@@ -269,7 +310,7 @@ impl DurableStreamsHandler {
                 request,
                 route,
                 behaviour,
-                agent_id,
+                target,
                 session,
                 StreamSessionCreationIntent::ExplicitPut,
                 expiry_policy,
@@ -286,7 +327,7 @@ impl DurableStreamsHandler {
                     0,
                     0,
                     StreamSlotReadAdmission::Continuation,
-                    created.invocation_key.clone(),
+                    created.invocation_key,
                 )
                 .await?
             {
@@ -320,12 +361,13 @@ impl DurableStreamsHandler {
             .control_export_stream(
                 agent_id,
                 DurableStreamAttachmentControlRequest {
-                    producer_agent_id: Some(agent_id.clone().into()),
+                    producer_agent_id: Some((*agent_id).into()),
                     producer_environment_id: Some(route.route.environment_id.into()),
                     auth_ctx: Some(AuthCtx::System.into()),
                     export_control: Some(ExportStreamControl {
                         session,
                         slot,
+                        route_scope: super::route_scope(route),
                         expected_method: route_method(route).to_owned(),
                     }),
                     ..Default::default()
@@ -373,7 +415,7 @@ impl DurableStreamsHandler {
             return Ok(response(StatusCode::NOT_FOUND));
         };
         let mut streams = Vec::new();
-        let mut closed = true;
+        let mut closed = !read.queued;
         for slot in &read.slots {
             let declared_slot = behaviour
                 .durable_streams
@@ -393,7 +435,7 @@ impl DurableStreamsHandler {
                     0,
                     0,
                     StreamSlotReadAdmission::Continuation,
-                    read.invocation_key.clone(),
+                    read.invocation_key,
                 )
                 .await?
             else {

@@ -18,6 +18,9 @@ use crate::model::text_format::*;
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use golem_common::model::Timestamp;
+use golem_common::model::caller::{PublicCaller, PublicPrincipal};
+use golem_common::model::oplog::public_oplog_entry::FailedUpdateParams;
+use golem_common::model::oplog::public_oplog_entry::PendingUpdateParams;
 use golem_common::model::oplog::{
     MultipartPartData, OmittedOplogEntry, OplogCursor, PluginInstallationDescription,
     PublicAgentInvocation, PublicAgentInvocationResult, PublicEntityCallMode,
@@ -32,9 +35,7 @@ use serde_json::Value;
 #[cfg(test)]
 use crate::agent_id_display::SourceLanguage;
 #[cfg(test)]
-use crate::model::agent::{
-    AgentGetView, AgentMetadataView, AgentsMetadataResponseView, RawAgentId,
-};
+use crate::model::agent::{AgentGetView, AgentMetadataView, AgentsMetadataResponseView};
 #[cfg(test)]
 use golem_common::model::AgentStatus;
 #[cfg(test)]
@@ -213,15 +214,13 @@ impl OplogEntryPresentation {
                 | Entry::DropResource(_)
                 | Entry::StreamRegistered(_)
                 | Entry::StreamItems(_)
-                | Entry::StreamEnd(_)
-                | Entry::StreamCancel(_)
+                | Entry::StreamTerminal(_)
                 | Entry::StreamSession(_),
             ) => OplogEntryCategory::State,
             Some(
                 Entry::Create(_)
                 | Entry::Suspend(_)
                 | Entry::RecoverySucceeded(_)
-                | Entry::Jump(_)
                 | Entry::Interrupted(_)
                 | Entry::Exited(_)
                 | Entry::PendingUpdate(_)
@@ -295,9 +294,6 @@ impl OplogEntryPresentation {
             }
             Some(Entry::RolledBackRemoteTransaction(params)) => {
                 format!("rolled back transaction #{}", params.begin_index)
-            }
-            Some(Entry::Jump(params)) => {
-                format!("jump #{}..#{}", params.jump.start, params.jump.end)
             }
             Some(Entry::Revert(params)) => format!(
                 "reverted through #{}",
@@ -489,6 +485,51 @@ impl StructuredOutput for AgentOplogEntryView {
     const KIND: &'static str = "agent.oplog";
 }
 
+/// One page of an oplog, which `agent oplog --page` emits. Each entry is the `agent.oplog`
+/// document that `agent oplog` streams for it, so the entries of every page, in order, are the
+/// stream.
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentOplogPageView {
+    #[serde(serialize_with = "serialize_oplog_documents")]
+    pub entries: Vec<AgentOplogEntryView>,
+    /// The cursor of the next page, when the oplog has entries after this page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+}
+
+fn serialize_oplog_documents<S: serde::Serializer>(
+    entries: &[AgentOplogEntryView],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    use serde::ser::{Error, SerializeSeq};
+    let mut documents = serializer.serialize_seq(Some(entries.len()))?;
+    for entry in entries {
+        let document = crate::model::cli_output::to_structured_output_value(entry.clone())
+            .map_err(S::Error::custom)?;
+        documents.serialize_element(&document)?;
+    }
+    documents.end()
+}
+
+impl StructuredOutput for AgentOplogPageView {
+    const KIND: &'static str = "agent.oplog-page";
+}
+
+impl TextOutput for AgentOplogPageView {
+    fn log(&self) {
+        for entry in &self.entries {
+            entry.log();
+        }
+        if let Some(cursor) = &self.cursor {
+            logln("");
+            logln(format!(
+                "Cursor of the next page: {}",
+                format_id(cursor.as_str())
+            ));
+        }
+    }
+}
+
 impl TextOutput for AgentOplogEntryView {
     fn log(&self) {
         logln(format!(
@@ -513,6 +554,87 @@ impl TextOutput for AgentOplogEntryView {
             }
         }
     }
+}
+
+/// The lines of a failed update entry, each starting with `pad`.
+fn render_failed_update_lines(params: &FailedUpdateParams, pad: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    lines.push(format_message_highlight("FAILED UPDATE"));
+    lines.push(format!(
+        "{pad}at:                {}",
+        format_id(&params.timestamp)
+    ));
+    lines.push(format!(
+        "{pad}target revision:   {}",
+        format_id(&params.target_revision),
+    ));
+    if let Some(update_attempt_index) = params.update_attempt_index {
+        lines.push(format!(
+            "{pad}update attempt:    {}",
+            format_id(&update_attempt_index),
+        ));
+    }
+    lines.push(format!(
+        "{pad}failure class:     {}",
+        format_id(&params.failure_class),
+    ));
+    if let Some(details) = &params.details {
+        lines.push(format!("{pad}error:             {}", format_error(details)));
+    }
+    if let Some(divergence) = &params.divergence {
+        lines.push(format!(
+            "{pad}divergence at:     {}",
+            format_id(&divergence.oplog_index)
+        ));
+        lines.push(format!("{pad}  expected:        {}", divergence.expected));
+        lines.push(format!("{pad}  actual:          {}", divergence.actual));
+        if !divergence.mismatched.is_empty() {
+            lines.push(format!(
+                "{pad}  mismatched:      {}",
+                divergence
+                    .mismatched
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        if let Some(start) = &divergence.replay_start {
+            lines.push(format!("{pad}  replay started:  {start}"));
+        }
+        for (label, step) in [
+            ("expected", &divergence.expected),
+            ("actual", &divergence.actual),
+        ] {
+            if let golem_common::model::oplog::ReplayStep::HostCall(call) = step
+                && let Some(request) = &call.request
+            {
+                lines.push(format!(
+                    "{pad}  {label} input: {}",
+                    typed_schema_value_to_string(request)
+                ));
+            }
+        }
+    }
+    if let Some(details) = &params.snapshot_assisted_details {
+        lines.push(format!(
+            "{pad}pending update:    {}",
+            format_id(&details.pending_update_index)
+        ));
+        lines.push(format!(
+            "{pad}source revision:   {}",
+            format_id(&details.source_component_revision)
+        ));
+        lines.push(format!(
+            "{pad}revision start:    {}",
+            format_id(&details.source_revision_start_index)
+        ));
+        lines.push(format!(
+            "{pad}snapshot index:   {}",
+            format_id(&details.snapshot_index)
+        ));
+    }
+    lines
 }
 
 fn render_oplog_attribution_lines(attribution: &PublicOplogEntryAttribution) -> Vec<String> {
@@ -592,6 +714,9 @@ impl TextOutput for PublicOplogEntry {
                 }
                 if let Some(parent) = params.parent.as_ref() {
                     logln(format!("{pad}parent:            {}", format_id(parent)));
+                }
+                if params.never_live {
+                    logln(format!("{pad}never live:         {}", format_id(&true)));
                 }
                 logln(format!("{pad}initial active plugins:"));
                 for plugin in &params.initial_active_plugins {
@@ -688,6 +813,15 @@ impl TextOutput for PublicOplogEntry {
                 ));
                 logln(format!("{pad}start index:       {}", params.start_index));
             }
+            PublicOplogEntry::FilesystemOrderingPoint(params) => {
+                logln(format_message_highlight("FILESYSTEM ORDERING POINT"));
+                logln(format!(
+                    "{pad}at:                {}",
+                    format_id(&params.timestamp)
+                ));
+                logln(format!("{pad}anchor:            {}", params.anchor));
+                logln(format!("{pad}point:             {}", params.point));
+            }
             PublicOplogEntry::AgentInvocationStarted(params) => {
                 log_agent_invocation(
                     AgentInvocationRenderKind::Started,
@@ -711,6 +845,19 @@ impl TextOutput for PublicOplogEntry {
                     logln(format!("{pad}scope card:        {scope_card_id}"));
                 }
             }
+            PublicOplogEntry::AgentInvocationReturned(params) => {
+                logln(format_message_highlight("INVOKE RETURNED"));
+                logln(format!(
+                    "{pad}at:                {}",
+                    format_id(&params.timestamp)
+                ));
+                logln(format!(
+                    "{pad}invocation id:     {}",
+                    format_id(&params.invocation_id)
+                ));
+                logln(format!("{pad}output:"));
+                log_typed_schema_value(pad, &params.result);
+            }
             PublicOplogEntry::AgentInvocationFinished(params) => {
                 let variant_label = match &params.result {
                     PublicAgentInvocationResult::AgentInitialization(_) => "initialization",
@@ -729,6 +876,10 @@ impl TextOutput for PublicOplogEntry {
                 logln(format!(
                     "{pad}at:                {}",
                     format_id(&params.timestamp)
+                ));
+                logln(format!(
+                    "{pad}invocation id:     {}",
+                    format_id(&params.invocation_id)
                 ));
                 logln(format!(
                     "{pad}consumed fuel:     {}",
@@ -763,6 +914,34 @@ impl TextOutput for PublicOplogEntry {
                     }
                 }
             }
+            PublicOplogEntry::AgentInvocationFailed(params) => {
+                logln(format_message_highlight("INVOKE FAILED"));
+                logln(format!(
+                    "{pad}at:                {}",
+                    format_id(&params.timestamp)
+                ));
+                logln(format!(
+                    "{pad}invocation id:     {}",
+                    format_id(&params.invocation_id)
+                ));
+                logln(format!("{pad}start index:       {}", params.start_index));
+                logln(format!(
+                    "{pad}error:             {}",
+                    format_error(&params.error)
+                ));
+            }
+            PublicOplogEntry::AgentInvocationSettled(params) => {
+                logln(format_message_highlight("INVOKE SETTLED"));
+                logln(format!(
+                    "{pad}at:                {}",
+                    format_id(&params.timestamp)
+                ));
+                logln(format!(
+                    "{pad}invocation id:     {}",
+                    format_id(&params.invocation_id)
+                ));
+                logln(format!("{pad}consumed fuel:     {}", params.consumed_fuel));
+            }
             PublicOplogEntry::Suspend(params) => {
                 logln(format_message_highlight("SUSPEND"));
                 logln(format!(
@@ -777,7 +956,22 @@ impl TextOutput for PublicOplogEntry {
                     format_id(&params.timestamp)
                 ));
                 logln(format!("{pad}kind:              {:?}", params.kind));
+                if let Some(invocation_id) = &params.invocation_id {
+                    logln(format!(
+                        "{pad}invocation id:     {}",
+                        format_id(invocation_id)
+                    ));
+                }
                 logln(format!("{pad}retry from:        {}", params.retry_from));
+                if let Some(retry_at) = &params.retry_at {
+                    logln(format!("{pad}retry at:          {}", format_id(retry_at)));
+                }
+                if let Some(retrying_start_index) = &params.retrying_start_index {
+                    logln(format!(
+                        "{pad}retrying start:    {}",
+                        format_id(retrying_start_index)
+                    ));
+                }
                 logln(format!(
                     "{pad}error:             {}",
                     format_error(&params.error)
@@ -788,21 +982,6 @@ impl TextOutput for PublicOplogEntry {
                 logln(format!(
                     "{pad}at:                {}",
                     format_id(&params.timestamp)
-                ));
-            }
-            PublicOplogEntry::Jump(params) => {
-                logln(format_message_highlight("JUMP"));
-                logln(format!(
-                    "{pad}at:                {}",
-                    format_id(&params.timestamp)
-                ));
-                logln(format!(
-                    "{pad}from:              {}",
-                    format_id(&params.jump.start)
-                ));
-                logln(format!(
-                    "{pad}to:                {}",
-                    format_id(&params.jump.end)
                 ));
             }
             PublicOplogEntry::Interrupted(params) => {
@@ -832,44 +1011,8 @@ impl TextOutput for PublicOplogEntry {
             }
             PublicOplogEntry::PendingUpdate(params) => {
                 logln(format_message_highlight("ENQUEUED UPDATE"));
-                logln(format!(
-                    "{pad}at:                {}",
-                    format_id(&params.timestamp)
-                ));
-                logln(format!(
-                    "{pad}target revision:   {}",
-                    format_id(&params.target_revision),
-                ));
-                logln(format!(
-                    "{pad}update attempt:    {}",
-                    format_id(&params.update_attempt_index),
-                ));
-                match &params.description {
-                    PublicUpdateDescription::Automatic(_) => {
-                        logln(format!(
-                            "{pad}type:              {}",
-                            format_id("automatic")
-                        ));
-                    }
-                    PublicUpdateDescription::SnapshotAssistedAutomatic(_) => {
-                        logln(format!(
-                            "{pad}type:              {}",
-                            format_id("snapshot assisted automatic")
-                        ));
-                    }
-                    PublicUpdateDescription::SnapshotBased(inner_params) => {
-                        logln(format!(
-                            "{pad}type:              {}",
-                            format_id("snapshot based")
-                        ));
-                        logln(format!(
-                            "{pad}snapshot:          {}",
-                            BASE64_STANDARD.encode(&inner_params.payload),
-                        ));
-                        if let Some(name) = &inner_params.filesystem_snapshot {
-                            logln(format!("{pad}filesystem:        {}", format_id(name)));
-                        }
-                    }
+                for line in render_pending_update_lines(pad, params) {
+                    logln(line);
                 }
             }
             PublicOplogEntry::SuccessfulUpdate(params) => {
@@ -892,6 +1035,12 @@ impl TextOutput for PublicOplogEntry {
                         format_id(&details.snapshot_index),
                     ));
                 }
+                if let Some(bootstrap) = &params.bootstrap {
+                    logln(format!(
+                        "{pad}bootstrap:         {}",
+                        format_id(&format!("{}..={}", bootstrap.start, bootstrap.end)),
+                    ));
+                }
                 logln(format!("{pad}new active plugins:"));
                 for plugin in &params.new_active_plugins {
                     logln(format!(
@@ -903,41 +1052,8 @@ impl TextOutput for PublicOplogEntry {
                 }
             }
             PublicOplogEntry::FailedUpdate(params) => {
-                logln(format_message_highlight("FAILED UPDATE"));
-                logln(format!(
-                    "{pad}at:                {}",
-                    format_id(&params.timestamp)
-                ));
-                logln(format!(
-                    "{pad}target revision:   {}",
-                    format_id(&params.target_revision),
-                ));
-                if let Some(update_attempt_index) = params.update_attempt_index {
-                    logln(format!(
-                        "{pad}update attempt:    {}",
-                        format_id(&update_attempt_index),
-                    ));
-                }
-                if let Some(details) = &params.details {
-                    logln(format!("{pad}error:             {}", format_error(details)));
-                }
-                if let Some(details) = &params.snapshot_assisted_details {
-                    logln(format!(
-                        "{pad}pending update:    {}",
-                        format_id(&details.pending_update_index)
-                    ));
-                    logln(format!(
-                        "{pad}source revision:   {}",
-                        format_id(&details.source_component_revision)
-                    ));
-                    logln(format!(
-                        "{pad}revision start:    {}",
-                        format_id(&details.source_revision_start_index)
-                    ));
-                    logln(format!(
-                        "{pad}snapshot index:   {}",
-                        format_id(&details.snapshot_index)
-                    ));
+                for line in render_failed_update_lines(params, pad) {
+                    logln(line);
                 }
             }
             PublicOplogEntry::GrowMemory(params) => {
@@ -949,6 +1065,17 @@ impl TextOutput for PublicOplogEntry {
                 logln(format!(
                     "{pad}increase:          {}",
                     format_id(&format_binary_size(&params.delta)),
+                ));
+            }
+            PublicOplogEntry::MemorySizeReconciled(params) => {
+                logln(format_message_highlight("MEMORY SIZE RECONCILED"));
+                logln(format!(
+                    "{pad}at:                {}",
+                    format_id(&params.timestamp)
+                ));
+                logln(format!(
+                    "{pad}allocation:        {}",
+                    format_id(&format_binary_size(&params.bytes))
                 ));
             }
             PublicOplogEntry::CreateResource(params) => {
@@ -1035,8 +1162,8 @@ impl TextOutput for PublicOplogEntry {
                     format_id(&params.timestamp)
                 ));
                 logln(format!(
-                    "{pad}idempotency key:   {}",
-                    format_id(&params.idempotency_key),
+                    "{pad}invocation id:     {}",
+                    format_id(&params.invocation_id),
                 ));
             }
             PublicOplogEntry::BeginRemoteTransaction(params) => {
@@ -1103,6 +1230,12 @@ impl TextOutput for PublicOplogEntry {
                 if let Some(name) = &params.filesystem_snapshot {
                     logln(format!("{pad}filesystem:        {}", format_id(name)));
                 }
+                if let Some(bootstrap) = &params.bootstrap {
+                    logln(format!(
+                        "{pad}bootstrap:         {}",
+                        format_id(&format!("{}..={}", bootstrap.start, bootstrap.end)),
+                    ));
+                }
                 log_snapshot_data(pad, &params.data);
             }
             PublicOplogEntry::SnapshotConfirmed(params) => {
@@ -1137,6 +1270,11 @@ impl TextOutput for PublicOplogEntry {
                     format_id(&params.timestamp)
                 ));
                 logln(format!(
+                    "{pad}installation:      {} ({})",
+                    format_id(&params.plugin.installation_name),
+                    format_id(&params.plugin.installation_id)
+                ));
+                logln(format!(
                     "{pad}plugin:            {} v{}",
                     format_id(&params.plugin.plugin_name),
                     format_id(&params.plugin.plugin_version)
@@ -1168,6 +1306,12 @@ impl TextOutput for PublicOplogEntry {
                     "{pad}priority:          {}",
                     format_id(&params.policy.priority)
                 ));
+                if let Some(invocation_id) = &params.invocation_id {
+                    logln(format!(
+                        "{pad}invocation id:     {}",
+                        format_id(invocation_id)
+                    ));
+                }
             }
             PublicOplogEntry::RemoveRetryPolicy(params) => {
                 logln(format_message_highlight("REMOVE RETRY POLICY"));
@@ -1179,6 +1323,12 @@ impl TextOutput for PublicOplogEntry {
                     "{pad}name:              {}",
                     format_id(&params.name)
                 ));
+                if let Some(invocation_id) = &params.invocation_id {
+                    logln(format!(
+                        "{pad}invocation id:     {}",
+                        format_id(invocation_id)
+                    ));
+                }
             }
             PublicOplogEntry::CardRevoked(params) => {
                 logln(format_message_highlight("CARD REVOKED"));
@@ -1272,19 +1422,8 @@ impl TextOutput for PublicOplogEntry {
                     typed_schema_value_to_string(&params.record)
                 ));
             }
-            PublicOplogEntry::StreamEnd(params) => {
-                logln(format_message_highlight("STREAM END"));
-                logln(format!(
-                    "{pad}at:                {}",
-                    format_id(&params.timestamp)
-                ));
-                logln(format!(
-                    "{pad}record:            {}",
-                    typed_schema_value_to_string(&params.record)
-                ));
-            }
-            PublicOplogEntry::StreamCancel(params) => {
-                logln(format_message_highlight("STREAM CANCEL"));
+            PublicOplogEntry::StreamTerminal(params) => {
+                logln(format_message_highlight("STREAM TERMINAL"));
                 logln(format!(
                     "{pad}at:                {}",
                     format_id(&params.timestamp)
@@ -1368,6 +1507,14 @@ impl TextOutput for PublicOplogEntry {
                     "{pad}reason:            {}",
                     format_id(&format!("{:?}", params.reason))
                 ));
+            }
+            PublicOplogEntry::SecretStandInCreated(params) => {
+                logln(format_message_highlight("SECRET STAND-IN CREATED"));
+                logln(format!(
+                    "{pad}at:                {}",
+                    format_id(&params.timestamp)
+                ));
+                logln(format!("{pad}secret:            {}", params.secret));
             }
             PublicOplogEntry::CardDerived(params) => {
                 logln(format_message_highlight("CARD DERIVED"));
@@ -1482,6 +1629,11 @@ impl TextOutput for PublicOplogEntry {
 
 fn log_plugin_description(pad: &str, value: &PluginInstallationDescription) {
     logln(format!(
+        "{pad}installation:      {} ({})",
+        format_id(&value.installation_name),
+        format_id(&value.installation_id)
+    ));
+    logln(format!(
         "{pad}plugin name:       {}",
         format_id(&value.plugin_name)
     ));
@@ -1529,9 +1681,10 @@ fn render_agent_invocation(
     match invocation {
         PublicAgentInvocation::AgentInitialization(params) => {
             lines.push(format!(
-                "{pad}idempotency key:   {}",
-                format_id(&params.idempotency_key)
+                "{pad}invocation id:     {}",
+                format_id(&params.invocation_id)
             ));
+            lines.extend(render_caller_lines(pad, &params.caller));
             lines.push(format!("{pad}input:"));
             lines.push(render_typed_schema_value_line(
                 pad,
@@ -1540,9 +1693,10 @@ fn render_agent_invocation(
         }
         PublicAgentInvocation::AgentMethodInvocation(params) => {
             lines.push(format!(
-                "{pad}idempotency key:   {}",
-                format_id(&params.idempotency_key)
+                "{pad}invocation id:     {}",
+                format_id(&params.invocation_id)
             ));
+            lines.extend(render_caller_lines(pad, &params.caller));
             lines.push(format!("{pad}input:"));
             lines.push(render_typed_schema_value_line(pad, &params.function_input));
         }
@@ -1553,31 +1707,132 @@ fn render_agent_invocation(
                 params.command_path.join("/")
             ));
             lines.push(format!(
-                "{pad}idempotency key:   {}",
-                format_id(&params.idempotency_key)
+                "{pad}invocation id:     {}",
+                format_id(&params.invocation_id)
             ));
+            lines.extend(render_caller_lines(pad, &params.caller));
             lines.push(format!("{pad}input:"));
             lines.push(render_typed_schema_value_line(pad, &params.input));
         }
-        PublicAgentInvocation::SaveSnapshot(_) => {}
+        PublicAgentInvocation::SaveSnapshot(params) => {
+            lines.extend(render_caller_lines(pad, &params.caller));
+        }
         PublicAgentInvocation::LoadSnapshot(params) => {
+            lines.extend(render_caller_lines(pad, &params.caller));
             lines.extend(render_snapshot_data_lines(pad, &params.snapshot));
         }
         PublicAgentInvocation::ProcessOplogEntries(params) => {
             lines.push(format!(
-                "{pad}idempotency key:   {}",
-                format_id(&params.idempotency_key)
+                "{pad}invocation id:     {}",
+                format_id(&params.invocation_id)
             ));
+            lines.extend(render_caller_lines(pad, &params.caller));
         }
         PublicAgentInvocation::ManualUpdate(params) => {
             lines.push(format!(
                 "{pad}target revision:   {}",
                 format_id(&params.target_revision)
             ));
+            lines.extend(render_requester_lines(pad, &params.requester));
         }
     }
 
     lines
+}
+
+/// The lines of a `PendingUpdate` entry below its title: the update, and who requested it.
+fn render_pending_update_lines(pad: &str, params: &PendingUpdateParams) -> Vec<String> {
+    let mut lines = vec![
+        format!("{pad}at:                {}", format_id(&params.timestamp)),
+        format!(
+            "{pad}target revision:   {}",
+            format_id(&params.target_revision)
+        ),
+        format!(
+            "{pad}update attempt:    {}",
+            format_id(&params.update_attempt_index)
+        ),
+    ];
+    match &params.description {
+        PublicUpdateDescription::Automatic(_) => {
+            lines.push(format!(
+                "{pad}type:              {}",
+                format_id("automatic")
+            ));
+        }
+        PublicUpdateDescription::SnapshotAssistedAutomatic(_) => {
+            lines.push(format!(
+                "{pad}type:              {}",
+                format_id("snapshot assisted automatic")
+            ));
+        }
+        PublicUpdateDescription::SnapshotBased(inner_params) => {
+            lines.push(format!(
+                "{pad}type:              {}",
+                format_id("snapshot based")
+            ));
+            lines.push(format!(
+                "{pad}snapshot:          {}",
+                BASE64_STANDARD.encode(&inner_params.payload),
+            ));
+            if let Some(name) = &inner_params.filesystem_snapshot {
+                lines.push(format!("{pad}filesystem:        {}", format_id(name)));
+            }
+        }
+    }
+    lines.extend(render_requester_lines(pad, &params.requester));
+    lines
+}
+
+/// The requester of an update: the caller of the update request, with its role and token lines.
+fn render_requester_lines(pad: &str, requester: &PublicCaller) -> Vec<String> {
+    let mut lines = vec![format!("{pad}requested by:")];
+    lines.extend(render_caller_lines(&format!("{pad}  "), requester));
+    lines
+}
+
+/// The role lines of a caller, its tokens, and the claims of its users when the entry holds them
+/// (only for a reader that asked for them). The claims of an immediate caller that is the same
+/// principal as the original one show once.
+fn render_caller_lines(pad: &str, caller: &PublicCaller) -> Vec<String> {
+    let mut lines = vec![format!(
+        "{pad}original caller:   {}",
+        format_id(&caller.original)
+    )];
+    lines.extend(render_claims_line(pad, &caller.original));
+    lines.push(format!(
+        "{pad}immediate caller:  {}",
+        format_id(&caller.immediate)
+    ));
+    if caller.immediate == caller.original {
+        if caller.immediate.claims().is_some() {
+            lines.push(format!("{pad}claims:            same as original"));
+        }
+    } else {
+        lines.extend(render_claims_line(pad, &caller.immediate));
+    }
+    if caller.tokens.is_empty() {
+        lines.push(format!("{pad}tokens:            none"));
+    } else {
+        lines.push(format!("{pad}tokens:"));
+        for token in &caller.tokens {
+            match &token.maker {
+                Some(maker) => lines.push(format!(
+                    "{pad}  - {} made by {}",
+                    format_id(&token.id),
+                    format_id(maker)
+                )),
+                None => lines.push(format!("{pad}  - {} (no maker)", format_id(&token.id))),
+            }
+        }
+    }
+    lines
+}
+
+fn render_claims_line(pad: &str, principal: &PublicPrincipal) -> Option<String> {
+    principal
+        .claims()
+        .map(|claims| format!("{pad}claims:            {claims}"))
 }
 
 fn render_agent_invocation_header(
@@ -1740,12 +1995,91 @@ fn render_snapshot_data_lines(pad: &str, snapshot: &PublicSnapshotData) -> Vec<S
     }
 }
 
+/// Test support for the output surfaces of the oplog: the text and structured output, the MCP
+/// tool, the HTML export and the live viewer.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::{AgentOplogEntryContent, AgentOplogEntryView};
+    use golem_common::model::caller::{
+        Pair, PublicCaller, PublicClaims, PublicPrincipal, PublicUserPrincipal,
+    };
+    use golem_common::model::card::{PublicInvocationWalletPin, WalletVersionToken};
+    use golem_common::model::invocation_context::TraceId;
+    use golem_common::model::oplog::public_oplog_entry::AgentInvocationStartedParams;
+    use golem_common::model::oplog::{
+        AgentMethodInvocationParameters, PublicAgentInvocation, PublicOplogEntry,
+        PublicOplogEntryAttribution,
+    };
+    use golem_common::model::{InvocationId, Timestamp};
+    use golem_common::schema::{SchemaGraph, SchemaType, SchemaValue, TypedSchemaValue};
+
+    /// The claims of [`entry_of_a_signed_in_user`], as the identity provider gave them.
+    pub(crate) const CLAIMS: &str =
+        r#"{"sub":"bob","email":"bob@mail.example","groups":["dev","ops"],"level":3}"#;
+
+    /// The JSON pointer of the claims of the original caller in an `agent.oplog` document.
+    pub(crate) const CLAIMS_POINTER: &str = "/entry/invocation/caller/original/claims";
+
+    /// A method invocation at index 2 that the user `bob` started. The entry holds the claims of
+    /// the user only when the reader asked for them (`with_claims`), as the server gives it.
+    pub(crate) fn entry_of_a_signed_in_user(with_claims: bool) -> AgentOplogEntryView {
+        entry_of_a_user_with(with_claims.then_some(CLAIMS))
+    }
+
+    /// The entry of [`entry_of_a_signed_in_user`], with `claims` as the claims of the user.
+    pub(crate) fn entry_of_a_user_with(claims: Option<&str>) -> AgentOplogEntryView {
+        let bob = PublicPrincipal::User(PublicUserPrincipal {
+            pair: Pair::new("http://test-idp.com", "bob"),
+            authenticated_at: Timestamp::from(0),
+            claims: claims.map(|claims| PublicClaims::from_json(claims.to_string()).unwrap()),
+        });
+        let entry = PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
+            timestamp: Timestamp::from(0),
+            invocation: PublicAgentInvocation::AgentMethodInvocation(
+                AgentMethodInvocationParameters {
+                    invocation_id: InvocationId(uuid::Uuid::from_u128(2)),
+                    method_name: "increment".to_string(),
+                    function_input: TypedSchemaValue::new(
+                        SchemaGraph::anonymous(SchemaType::string()),
+                        SchemaValue::String("input".to_string()),
+                    ),
+                    trace_id: TraceId::generate(),
+                    trace_states: vec![],
+                    invocation_context: vec![],
+                    caller: PublicCaller {
+                        original: bob.clone(),
+                        immediate: bob,
+                        tokens: vec![],
+                    },
+                },
+            ),
+            wallet_pin: PublicInvocationWalletPin {
+                wallet_token: WalletVersionToken {
+                    wallet_id_hash: [0; 32],
+                    generation: 1,
+                },
+                scope_card_id: None,
+            },
+        });
+        AgentOplogEntryView {
+            index: 2,
+            attribution: PublicOplogEntryAttribution::agent(),
+            entry: AgentOplogEntryContent::Full(entry),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use comfy_table::{Cell, Table as ComfyTable};
+    use golem_common::model::InvocationId;
+    use golem_common::model::caller::{
+        Pair, PublicAgentPrincipal, PublicTokenProvenance, PublicUserPrincipal,
+    };
     use golem_common::model::component::ComponentRevision;
     use golem_common::model::invocation_context::TraceId;
+    use golem_common::model::oplog::SaveSnapshotParameters;
     use golem_common::model::oplog::payload::types::{SecretRevealAudit, SerializableDateTime};
     use golem_common::model::oplog::public_oplog_entry::{EndParams, StartParams};
     use golem_common::model::oplog::{
@@ -1755,22 +2089,150 @@ mod tests {
         PublicDurableFunctionType, PublicEntityInvocationContext, PublicToolInvocationOperation,
         RawSnapshotData,
     };
-    use golem_common::model::{Empty, IdempotencyKey};
     use golem_common::schema::{
         IntoTypedSchemaValue, NamedFieldType, PermissionCardSpec, PermissionCardValuePayload,
         QuotaTokenSpec, QuotaTokenValuePayload, SchemaGraph, SchemaType, SchemaValue, SecretSpec,
         SecretValuePayload,
     };
+    use golem_schema::Empty;
     use test_r::test;
 
     fn timestamp() -> Timestamp {
         Timestamp::from(0)
     }
 
-    fn agent_metadata(agent_id: &str) -> AgentMetadataView {
+    fn bob(claims: Option<golem_common::model::caller::PublicClaims>) -> PublicPrincipal {
+        PublicPrincipal::User(PublicUserPrincipal {
+            pair: Pair::new("http://test-idp.com", "bob"),
+            authenticated_at: Timestamp::from(0),
+            claims,
+        })
+    }
+
+    /// A user at the root, an agent as the immediate caller, and two tokens, one without a maker.
+    fn caller() -> PublicCaller {
+        PublicCaller {
+            original: bob(None),
+            immediate: PublicPrincipal::Agent(PublicAgentPrincipal {
+                pair: Pair::new("https://golem.example", "agent:relay"),
+                agent_id: golem_common::model::AgentId::from_parts(7, 0xc0),
+                agent_type: "Relay".to_string(),
+                environment_id: golem_common::model::environment::EnvironmentId(
+                    uuid::Uuid::from_u128(0xe0),
+                ),
+            }),
+            tokens: vec![
+                PublicTokenProvenance {
+                    id: uuid::Uuid::from_u128(0x70c1),
+                    maker: Some(Pair::new("https://golem.example", "account:1")),
+                },
+                PublicTokenProvenance {
+                    id: uuid::Uuid::from_u128(0x70c2),
+                    maker: None,
+                },
+            ],
+        }
+    }
+
+    /// The role and token lines of [`caller`].
+    const CALLER_LINES: [&str; 5] = [
+        r#"original caller:   user ("http://test-idp.com","bob")"#,
+        r#"immediate caller:  agent ("https://golem.example","agent:relay")"#,
+        "tokens:",
+        r#"- 00000000-0000-0000-0000-0000000070c1 made by ("https://golem.example","account:1")"#,
+        "- 00000000-0000-0000-0000-0000000070c2 (no maker)",
+    ];
+
+    /// A failed update shows its class, and a divergence shows its index, both steps, the
+    /// mismatched fields, where the replay started and the known requests; the JSON form keeps
+    /// the same fields.
+    #[test]
+    fn a_failed_update_renders_its_class_and_divergence() {
+        use golem_common::model::oplog::{
+            PublicDurableFunctionType, ReplayDivergence, ReplayHostCall, ReplayStart, ReplayStep,
+            StartIdentityField, UpdateFailureClass,
+        };
+        let call = |function_name: &str, request: Option<&str>| ReplayHostCall {
+            function_name: function_name.to_string(),
+            durable_function_type: PublicDurableFunctionType::ReadLocal(Empty {}),
+            parent_start_index: None,
+            invocation_id: None,
+            observational_owner: None,
+            carries_request: true,
+            request: request
+                .map(|request| Box::new(request.to_string().into_typed_schema_value().unwrap())),
+        };
+        let params = FailedUpdateParams {
+            timestamp: timestamp(),
+            target_revision: ComponentRevision::new(2).unwrap(),
+            details: Some("UPDATE_REPLAY_FAILED: diverged".to_string()),
+            snapshot_assisted_details: None,
+            update_attempt_index: Some(golem_common::model::OplogIndex::from_u64(9)),
+            failure_class: UpdateFailureClass::Divergence,
+            divergence: Some(Box::new(ReplayDivergence {
+                oplog_index: golem_common::model::OplogIndex::from_u64(7),
+                expected: ReplayStep::HostCall(call("random::get_random_bytes", Some("recorded"))),
+                actual: ReplayStep::HostCall(call("random::get_random_u64", None)),
+                mismatched: vec![StartIdentityField::FunctionName],
+                replay_start: Some(ReplayStart::full_replay(vec![
+                    golem_common::model::OplogIndex::from_u64(3),
+                    golem_common::model::OplogIndex::from_u64(5),
+                ])),
+            })),
+        };
+
+        colored::control::set_override(false);
+        let rendered = render_failed_update_lines(&params, "  ").join("\n");
+        assert_contains_all(
+            &rendered,
+            &[
+                "failure class:     divergence",
+                "divergence at:     7",
+                "expected:        Start { random::get_random_bytes, ReadLocal",
+                "actual:          Start { random::get_random_u64, ReadLocal",
+                "mismatched:      function-name",
+                "replay started:  without a snapshot after the snapshots at oplog indexes 3, 5 were rejected",
+                "expected input: \"recorded\"",
+            ],
+        );
+        assert!(!rendered.contains("actual input"), "{rendered}");
+        let other = FailedUpdateParams {
+            failure_class: UpdateFailureClass::TargetRejected,
+            divergence: None,
+            ..params.clone()
+        };
+        let rendered = render_failed_update_lines(&other, "  ").join("\n");
+        assert!(
+            rendered.contains("failure class:     target-rejected"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("divergence at"), "{rendered}");
+
+        let json = serde_json::to_value(PublicOplogEntry::FailedUpdate(params)).unwrap();
+        assert_eq!(json["failureClass"], "divergence");
+        assert_eq!(json["divergence"]["oplogIndex"], 7);
+        assert_eq!(
+            json["divergence"]["expected"]["functionName"],
+            "random::get_random_bytes"
+        );
+        assert_eq!(json["divergence"]["mismatched"][0], "function-name");
+        assert_eq!(json["divergence"]["replayStart"]["type"], "FullReplay");
+        assert_eq!(
+            json["divergence"]["replayStart"]["rejectedSnapshots"],
+            serde_json::json!([3, 5])
+        );
+    }
+
+    fn agent_metadata(agent_key: &str) -> AgentMetadataView {
         AgentMetadataView {
             component_name: ComponentName("shop:cart".to_string()),
-            agent_id: RawAgentId(agent_id.to_string()),
+            agent_id: golem_common::model::AgentId::from_parts(7, 1),
+            agent_type: agent_key.split_once('(').map(|(agent_type, _)| {
+                golem_common::model::agent::AgentTypeName(agent_type.to_string())
+            }),
+            agent_key: Some(agent_key.to_string()),
+            origin: golem_common::model::agent::AgentOrigin::Keyed,
+            fingerprint: golem_common::model::AgentFingerprint(uuid::Uuid::nil()),
             created_by: golem_common::model::account::AccountId(uuid::Uuid::nil()),
             environment_id: golem_common::model::environment::EnvironmentId(uuid::Uuid::nil()),
             env: HashMap::new(),
@@ -1778,6 +2240,7 @@ mod tests {
             config: Vec::new(),
             default_config: Vec::new(),
             status: AgentStatus::Running,
+            underlying_status: None,
             component_revision: ComponentRevision::new(1).expect("valid revision"),
             retry_count: 0,
             pending_invocation_count: 0,
@@ -1885,6 +2348,37 @@ mod tests {
         }));
     }
 
+    #[test]
+    fn sandboxed_agent_shows_its_replayed_state_in_agent_get_and_list() {
+        let mut agent = agent_metadata(r#"Counter("sandbox")"#);
+        agent.status = AgentStatus::Sandboxed;
+        agent.underlying_status = Some(AgentStatus::Running);
+
+        let table = AgentsMetadataResponseView::format_table_wide(
+            std::slice::from_ref(&agent),
+            120,
+            false,
+            false,
+        );
+        assert!(table.contains("Sandboxed"), "{table}");
+        assert!(!table.contains("Running"), "{table}");
+
+        let fields = AgentGetView::from_metadata(agent, true).fields();
+        assert!(
+            fields.iter().any(|(name, value)| name == "Status"
+                && strip_ansi_escapes::strip_str(value) == "Sandboxed (replayed state: Running)"),
+            "{fields:?}"
+        );
+
+        let fields =
+            AgentGetView::from_metadata(agent_metadata(r#"Counter("live")"#), true).fields();
+        assert!(
+            fields.iter().any(|(name, value)| name == "Status"
+                && strip_ansi_escapes::strip_str(value) == "Running"),
+            "{fields:?}"
+        );
+    }
+
     /// Agent id cells carry their own coloring, which only lines up if
     /// comfy-table measures cell content with the ANSI escapes stripped. That
     /// needs its `custom_styling` feature, so this fails if the feature is
@@ -1921,27 +2415,29 @@ mod tests {
 
     fn agent_initialization() -> PublicAgentInvocation {
         PublicAgentInvocation::AgentInitialization(AgentInitializationParameters {
-            idempotency_key: IdempotencyKey::new("init-key".to_string()),
+            invocation_id: InvocationId(uuid::Uuid::from_u128(1)),
             constructor_parameters: typed_string_value("constructor"),
             trace_id: TraceId::generate(),
             trace_states: vec!["trace-state".to_string()],
             invocation_context: vec![],
+            caller: caller(),
         })
     }
 
     fn agent_method_invocation() -> PublicAgentInvocation {
         PublicAgentInvocation::AgentMethodInvocation(AgentMethodInvocationParameters {
-            idempotency_key: IdempotencyKey::new("method-key".to_string()),
+            invocation_id: InvocationId(uuid::Uuid::from_u128(2)),
             method_name: "generated-method".to_string(),
             function_input: typed_string_value("input"),
             trace_id: TraceId::generate(),
             trace_states: vec!["trace-state".to_string()],
             invocation_context: vec![],
+            caller: caller(),
         })
     }
 
     fn save_snapshot() -> PublicAgentInvocation {
-        PublicAgentInvocation::SaveSnapshot(Empty {})
+        PublicAgentInvocation::SaveSnapshot(SaveSnapshotParameters { caller: caller() })
     }
 
     fn load_snapshot() -> PublicAgentInvocation {
@@ -1950,18 +2446,21 @@ mod tests {
                 data: vec![1, 2, 3],
                 mime_type: "application/octet-stream".to_string(),
             }),
+            caller: caller(),
         })
     }
 
     fn process_oplog_entries() -> PublicAgentInvocation {
         PublicAgentInvocation::ProcessOplogEntries(ProcessOplogEntriesParameters {
-            idempotency_key: IdempotencyKey::new("process-key".to_string()),
+            invocation_id: InvocationId(uuid::Uuid::from_u128(3)),
+            caller: caller(),
         })
     }
 
     fn manual_update() -> PublicAgentInvocation {
         PublicAgentInvocation::ManualUpdate(ManualUpdateParameters {
             target_revision: ComponentRevision::new(5).unwrap(),
+            requester: caller(),
         })
     }
 
@@ -1981,6 +2480,19 @@ mod tests {
                 "expected rendered output to contain {expected:?}, got:\n{rendered}"
             );
         }
+    }
+
+    /// Every invocation with a caller shows both roles and the tokens, and no claims line when the
+    /// entry holds no claims. A manual update has no caller: it shows the same lines for its
+    /// requester, under `requested by:`.
+    fn assert_caller_lines(invocation: &PublicAgentInvocation, rendered: &str) {
+        assert_contains_all(rendered, &CALLER_LINES);
+        assert_eq!(
+            rendered.contains("requested by:"),
+            invocation.caller().is_none(),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("claims:"), "{rendered}");
     }
 
     fn assert_debug_noise_absent(rendered: &str) {
@@ -2069,7 +2581,7 @@ mod tests {
     #[test]
     fn oplog_typed_values_show_safe_secret_metadata() {
         let secret_id = uuid::Uuid::from_u128(1);
-        let permission_card_id = uuid::Uuid::from_u128(2);
+        let permission_card_id = uuid::Uuid::from_u128(0xca4d);
         let schema = SchemaType::record(vec![
             NamedFieldType {
                 name: "credential".to_string(),
@@ -2093,9 +2605,10 @@ mod tests {
                 fields: vec![
                     SchemaValue::Secret(SecretValuePayload {
                         secret_id,
+                        environment_id: uuid::Uuid::nil().into(),
+                        owner: golem_schema::schema::schema_value::SecretOwner::Environment,
                         config_key: Some(vec!["database".to_string(), "password".to_string()]),
-                        version: 7,
-                        resolved_at: chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
+                        resolved_at: jiff::Timestamp::new(1_700_000_000, 0).unwrap(),
                         category: Some("api-key".to_string()),
                     }),
                     SchemaValue::QuotaToken(QuotaTokenValuePayload {
@@ -2103,7 +2616,7 @@ mod tests {
                         resource_name: "private-quota-resource".to_string(),
                         expected_use: 1,
                         last_credit: 0,
-                        last_credit_at: chrono::DateTime::from_timestamp(1_700_000_001, 0).unwrap(),
+                        last_credit_at: jiff::Timestamp::new(1_700_000_001, 0).unwrap(),
                     }),
                     SchemaValue::PermissionCard(PermissionCardValuePayload {
                         card_id: permission_card_id,
@@ -2132,13 +2645,13 @@ mod tests {
                     &secret_id.to_string(),
                     "database",
                     "password",
-                    "\"version\":7",
-                    "\"resolvedAt\":\"2023-11-14T22:13:20+00:00\"",
+                    "\"resolvedAt\":\"2023-11-14T22:13:20Z\"",
                     "\"category\":\"api-key\"",
                     "<redacted: quota-token>",
                     "<redacted: permission-card>",
                 ],
             );
+            assert!(!rendered.contains("\"version\":"));
             assert!(!rendered.contains("<redacted: secret>"));
             assert!(!rendered.contains("secretValue"));
             assert!(!rendered.contains("private-quota-resource"));
@@ -2150,24 +2663,24 @@ mod tests {
     fn oplog_secret_reveal_payloads_show_audit_metadata_without_secret_values() {
         let secret_id = uuid::Uuid::from_u128(3);
         let request = HostRequestSecretReveal {
-            secret_id,
+            identity: golem_common::base_model::oplog::secret::SecretStandInIdentity {
+                environment_id: golem_common::model::environment::EnvironmentId(uuid::Uuid::nil()),
+                owner: golem_schema::schema::schema_value::SecretOwner::Environment,
+                secret_id,
+            },
             expected_type: SchemaGraph::anonymous(SchemaType::string()),
         }
         .into_typed_schema_value()
         .expect("secret reveal request must be schema-encodable");
         let response = HostResponseSecretRevealed {
             secret_id,
-            pinned_revision: 11,
             resolved_at: SerializableDateTime {
                 seconds: 1_700_000_004,
                 nanoseconds: 0,
             },
-            result: Ok(()),
+            result: Ok(golem_common::model::agent_secret::AgentSecretRevision::new(11).unwrap()),
             audit: SecretRevealAudit {
-                calling_agent: golem_common::model::AgentId {
-                    component_id: golem_common::model::component::ComponentId(uuid::Uuid::nil()),
-                    agent_id: "secret-reveal-auditor".to_string(),
-                },
+                calling_agent: golem_common::model::AgentId::from_parts(7, 1),
                 config_key: Some(vec!["database".to_string(), "password".to_string()]),
                 timestamp: SerializableDateTime {
                     seconds: 1_700_000_005,
@@ -2187,7 +2700,7 @@ mod tests {
             &rendered,
             &[
                 &secret_id.to_string(),
-                "secret-reveal-auditor",
+                &golem_common::model::AgentId::from_parts(7, 1).to_string(),
                 "database",
                 "password",
                 "1700000004",
@@ -2205,7 +2718,7 @@ mod tests {
                 agent_initialization(),
                 vec![
                     "INVOKE initialize",
-                    "idempotency key:   init-key",
+                    "invocation id:     00000000-0000-0000-0000-000000000001",
                     "input:",
                     "constructor",
                 ],
@@ -2214,7 +2727,7 @@ mod tests {
                 agent_method_invocation(),
                 vec![
                     "INVOKE generated-method",
-                    "idempotency key:   method-key",
+                    "invocation id:     00000000-0000-0000-0000-000000000002",
                     "input:",
                     "input",
                 ],
@@ -2232,7 +2745,7 @@ mod tests {
                 process_oplog_entries(),
                 vec![
                     "INVOKE process oplog entries",
-                    "idempotency key:   process-key",
+                    "invocation id:     00000000-0000-0000-0000-000000000003",
                 ],
             ),
             (
@@ -2244,6 +2757,7 @@ mod tests {
         for (invocation, expected) in cases {
             let rendered = render_for_test(AgentInvocationRenderKind::Started, &invocation);
             assert_contains_all(&rendered, &expected);
+            assert_caller_lines(&invocation, &rendered);
             assert_debug_noise_absent(&rendered);
             assert!(
                 !rendered.contains("entries:"),
@@ -2259,7 +2773,7 @@ mod tests {
                 agent_initialization(),
                 vec![
                     "ENQUEUED AGENT INITIALIZATION",
-                    "idempotency key:   init-key",
+                    "invocation id:     00000000-0000-0000-0000-000000000001",
                     "input:",
                     "constructor",
                 ],
@@ -2268,7 +2782,7 @@ mod tests {
                 agent_method_invocation(),
                 vec![
                     "ENQUEUED INVOCATION generated-method",
-                    "idempotency key:   method-key",
+                    "invocation id:     00000000-0000-0000-0000-000000000002",
                     "input:",
                     "input",
                 ],
@@ -2286,7 +2800,7 @@ mod tests {
                 process_oplog_entries(),
                 vec![
                     "ENQUEUED PROCESS OPLOG ENTRIES",
-                    "idempotency key:   process-key",
+                    "invocation id:     00000000-0000-0000-0000-000000000003",
                 ],
             ),
             (
@@ -2298,11 +2812,103 @@ mod tests {
         for (invocation, expected) in cases {
             let rendered = render_for_test(AgentInvocationRenderKind::Pending, &invocation);
             assert_contains_all(&rendered, &expected);
+            assert_caller_lines(&invocation, &rendered);
             assert_debug_noise_absent(&rendered);
             assert!(
                 !rendered.contains("entries:"),
                 "process-oplog-entry count must not be rendered without a public count field:\n{rendered}"
             );
         }
+    }
+
+    #[test]
+    fn pending_update_renders_its_requester_under_requested_by() {
+        let params = PendingUpdateParams {
+            timestamp: timestamp(),
+            target_revision: ComponentRevision::new(3).unwrap(),
+            description: PublicUpdateDescription::Automatic(golem_schema::Empty {}),
+            update_attempt_index: golem_common::model::OplogIndex::from_u64(12),
+            requester: caller(),
+        };
+        let rendered =
+            strip_ansi_escapes::strip_str(render_pending_update_lines("    ", &params).join("\n"));
+        let at = format!("    at:                {}", timestamp());
+        assert_eq!(
+            rendered,
+            [
+                at.as_str(),
+                "    target revision:   3",
+                "    update attempt:    12",
+                "    type:              automatic",
+                "    requested by:",
+                r#"      original caller:   user ("http://test-idp.com","bob")"#,
+                r#"      immediate caller:  agent ("https://golem.example","agent:relay")"#,
+                "      tokens:",
+                r#"        - 00000000-0000-0000-0000-0000000070c1 made by ("https://golem.example","account:1")"#,
+                "        - 00000000-0000-0000-0000-0000000070c2 (no maker)",
+            ]
+            .join("\n")
+        );
+
+        // The claims of a requester show only when the entry holds them.
+        let claims = golem_common::model::caller::PublicClaims::from_json(
+            r#"{"email":"bob@mail.example"}"#.to_string(),
+        )
+        .unwrap();
+        let mut with_claims = params;
+        with_claims.requester.original = bob(Some(claims));
+        let rendered = strip_ansi_escapes::strip_str(
+            render_pending_update_lines("    ", &with_claims).join("\n"),
+        );
+        assert!(
+            rendered.contains(r#"      claims:            {"email":"bob@mail.example"}"#),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn caller_claims_render_only_when_the_entry_holds_them() {
+        let claims = golem_common::model::caller::PublicClaims::from_json(
+            r#"{"email":"bob@mail.example","sub":"bob"}"#.to_string(),
+        )
+        .unwrap();
+
+        // An entry caller: both roles are the same user, so the claims show once.
+        let entry_caller = PublicCaller {
+            original: bob(Some(claims.clone())),
+            immediate: bob(Some(claims.clone())),
+            tokens: Vec::new(),
+        };
+        let rendered =
+            strip_ansi_escapes::strip_str(render_caller_lines("    ", &entry_caller).join("\n"));
+        assert_eq!(
+            rendered,
+            [
+                r#"    original caller:   user ("http://test-idp.com","bob")"#,
+                r#"    claims:            {"email":"bob@mail.example","sub":"bob"}"#,
+                r#"    immediate caller:  user ("http://test-idp.com","bob")"#,
+                "    claims:            same as original",
+                "    tokens:            none",
+            ]
+            .join("\n")
+        );
+
+        // Without claims in the entry, there is no claims line.
+        let hidden = PublicCaller {
+            original: bob(None),
+            immediate: bob(None),
+            tokens: Vec::new(),
+        };
+        let rendered = render_caller_lines("    ", &hidden).join("\n");
+        assert!(!rendered.contains("claims:"), "{rendered}");
+
+        // Different roles show their own claims.
+        let mut relayed = caller();
+        relayed.original = bob(Some(claims));
+        let rendered =
+            strip_ansi_escapes::strip_str(render_caller_lines("    ", &relayed).join("\n"));
+        assert_eq!(rendered.matches("claims:").count(), 1, "{rendered}");
+        assert!(rendered.contains("bob@mail.example"), "{rendered}");
+        assert!(!rendered.contains("same as original"), "{rendered}");
     }
 }

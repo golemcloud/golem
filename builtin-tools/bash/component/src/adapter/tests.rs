@@ -101,12 +101,14 @@ fn fixture() -> Tool {
     Tool {
         version: "1.0.0".into(),
         requires_filesystem: false,
+        http_mount: None,
         schema: SchemaGraph::empty(),
         commands: CommandTree {
             nodes: vec![CommandNode {
                 name: "fixture".into(),
                 aliases: vec![],
                 doc: Doc::default(),
+                http: None,
                 globals: Globals::default(),
                 subcommands: vec![],
                 body: Some(CommandBody {
@@ -317,6 +319,36 @@ fn projection_uses_the_cli_parser_and_finishes_help_before_input() {
         assert_eq!(output.stderr, format!("{expected}\n").as_bytes());
         assert_eq!(output.exit_code, 2);
     }
+}
+
+#[test]
+fn a_bound_tool_that_declares_an_error_with_exit_code_zero_is_refused() {
+    let zero = |name: &str| ErrorCase {
+        name: name.into(),
+        doc: Doc::default(),
+        kind: ErrorKind::RuntimeError,
+        exit_code: 0,
+        payload: None,
+    };
+    let mut tool = fixture();
+    tool.commands.nodes[0].body.as_mut().unwrap().errors = vec![zero("first"), zero("second")];
+    let error = Catalog::new(BTreeMap::from([("exit-probe".into(), tool)]))
+        .err()
+        .expect("a declared error with exit code 0 refuses the catalog");
+    let refusal = |case: &str| {
+        format!(
+            "error case \"{case}\" in command \"fixture\" has exit code 0, which means success; \
+             a declared error needs an exit code from 1 to 255"
+        )
+    };
+    assert_eq!(
+        error,
+        format!(
+            "invalid tool \"exit-probe\": {}; {}",
+            refusal("first"),
+            refusal("second")
+        )
+    );
 }
 
 #[test]

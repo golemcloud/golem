@@ -47,8 +47,7 @@ object AgentTypeEncoderV2 {
 
   sealed trait FieldSource
   object FieldSource {
-    case object UserSupplied          extends FieldSource
-    case object AutoInjectedPrincipal extends FieldSource
+    case object UserSupplied extends FieldSource
   }
 
   /** A single named parameter with its own self-contained schema graph. */
@@ -89,7 +88,8 @@ object AgentTypeEncoderV2 {
     snapshotting: JsSnapshotting,
     config: List[ConfigDecl] = Nil,
     httpMount: js.UndefOr[JsHttpMountDetails] = js.undefined,
-    sourceLanguage: String = "scala"
+    sourceLanguage: String = "scala",
+    a2a: js.UndefOr[JsA2aDetails] = js.undefined
   )
 
   // --- Encoder --------------------------------------------------------------
@@ -157,9 +157,11 @@ object AgentTypeEncoderV2 {
       methods = methodsJs,
       dependencies = new js.Array[JsAgentDependency](),
       mode = req.mode,
+      serial = true,
       snapshotting = req.snapshotting,
       config = configJs,
-      httpMount = req.httpMount
+      httpMount = req.httpMount,
+      a2a = req.a2a
     )
   }
 
@@ -177,7 +179,6 @@ object AgentTypeEncoderV2 {
 
   private def encodeSource(source: FieldSource): JsFieldSource =
     source match {
-      case FieldSource.UserSupplied          => JsFieldSource.userSupplied
-      case FieldSource.AutoInjectedPrincipal => JsFieldSource.autoInjectedPrincipal
+      case FieldSource.UserSupplied => JsFieldSource.userSupplied
     }
 }

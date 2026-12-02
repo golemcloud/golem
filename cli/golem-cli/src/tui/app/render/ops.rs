@@ -798,20 +798,20 @@ fn stream_item_line(item: &AgentStreamItem, width: usize) -> Line<'static> {
         }
         AgentStreamItem::InvocationStarted {
             function,
-            idempotency_key,
+            invocation_id,
             ..
         } => (
             "CALL",
-            format!("started {function} · {idempotency_key}"),
+            format!("started {function} · {invocation_id}"),
             visual.accent_hover,
         ),
         AgentStreamItem::InvocationFinished {
             function,
-            idempotency_key,
+            invocation_id,
             ..
         } => (
             "CALL",
-            format!("finished {function} · {idempotency_key}"),
+            format!("finished {function} · {invocation_id}"),
             visual.success,
         ),
         AgentStreamItem::PluginError {
@@ -995,11 +995,11 @@ fn render_ops_oplog(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     ) {
         (Some(from), Some(to)) => format!(
             "Time {}→{}",
-            from.format("%H:%M:%S%.3fZ"),
-            to.format("%H:%M:%S%.3fZ")
+            from.strftime("%H:%M:%S%.3fZ"),
+            to.strftime("%H:%M:%S%.3fZ")
         ),
-        (Some(from), None) => format!("From {}", from.format("%H:%M:%S%.3fZ")),
-        (None, Some(to)) => format!("To {}", to.format("%H:%M:%S%.3fZ")),
+        (Some(from), None) => format!("From {}", from.strftime("%H:%M:%S%.3fZ")),
+        (None, Some(to)) => format!("To {}", to.strftime("%H:%M:%S%.3fZ")),
         (None, None) => String::new(),
     };
     let scope_status = match app.ops.oplog.agents.as_slice() {
@@ -2841,16 +2841,14 @@ pub(in crate::tui::app) fn metric_bucket_range(
 }
 
 fn metric_timestamp_label(timestamp_unix_nanos: i64) -> String {
-    let seconds = timestamp_unix_nanos.div_euclid(1_000_000_000);
-    let nanos = timestamp_unix_nanos.rem_euclid(1_000_000_000) as u32;
-    chrono::DateTime::<chrono::Utc>::from_timestamp(seconds, nanos)
-        .map(|timestamp| timestamp.format("%Y-%m-%d %H:%M:%S%.3fZ").to_string())
+    datetime_from_unix_nanos(timestamp_unix_nanos)
+        .map(|timestamp| timestamp.strftime("%Y-%m-%d %H:%M:%S%.3fZ").to_string())
         .unwrap_or_else(|| format!("{timestamp_unix_nanos} ns"))
 }
 
 pub(in crate::tui::app) fn format_metrics_range_input(timestamp_unix_nanos: i64) -> String {
     datetime_from_unix_nanos(timestamp_unix_nanos)
-        .map(|timestamp| timestamp.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+        .map(|timestamp| format!("{timestamp:.3}"))
         .unwrap_or_else(|| timestamp_unix_nanos.to_string())
 }
 
@@ -2859,10 +2857,13 @@ pub(in crate::tui::app) fn parse_metrics_range(
     to: &str,
 ) -> Result<crate::model::local_observability::LocalMetricTimeRange, String> {
     let parse = |label: &str, value: &str| {
-        chrono::DateTime::parse_from_rfc3339(value.trim())
+        value
+            .trim()
+            .parse::<jiff::Timestamp>()
             .map_err(|_| format!("{label} must be an RFC3339 timestamp with a timezone"))?
-            .timestamp_nanos_opt()
-            .ok_or_else(|| format!("{label} is outside the supported timestamp range"))
+            .as_nanosecond()
+            .try_into()
+            .map_err(|_| format!("{label} is outside the supported timestamp range"))
     };
     let from_unix_nanos = parse("From", from)?;
     let to_unix_nanos = parse("To", to)?;
@@ -2877,10 +2878,8 @@ pub(in crate::tui::app) fn parse_metrics_range(
 
 pub(in crate::tui::app) fn datetime_from_unix_nanos(
     timestamp_unix_nanos: i64,
-) -> Option<chrono::DateTime<chrono::Utc>> {
-    let seconds = timestamp_unix_nanos.div_euclid(1_000_000_000);
-    let nanos = timestamp_unix_nanos.rem_euclid(1_000_000_000) as u32;
-    chrono::DateTime::<chrono::Utc>::from_timestamp(seconds, nanos)
+) -> Option<jiff::Timestamp> {
+    jiff::Timestamp::from_nanosecond(timestamp_unix_nanos.into()).ok()
 }
 
 fn metric_cursor_value_line(

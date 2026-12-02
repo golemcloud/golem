@@ -3,8 +3,8 @@ use super::*;
 mod completed_history {
     use super::*;
     use anyhow::Context as _;
+    use golem_common::model::InterruptKind;
     use golem_common::model::oplog::OplogEntry;
-    use golem_service_base::error::worker_executor::InterruptKind;
     use golem_worker_executor::services::HasOplog;
     use pretty_assertions::assert_eq;
     use test_r::test;
@@ -57,7 +57,7 @@ mod completed_history {
             .component_dep(&context.default_environment_id, agent_counters)
             .store()
             .await?;
-        let name = agent_id!("Counter", "monthly-completed-replay");
+        let name = agent_key!("Counter", "monthly-completed-replay");
         let id = executor.start_agent(&component.id, name.clone()).await?;
         let key = IdempotencyKey::fresh();
         let result = executor
@@ -65,7 +65,7 @@ mod completed_history {
             .await?
             .into_typed::<u32>()?;
         assert_eq!(result, 1);
-        let owned = OwnedAgentId::new(context.default_environment_id, &id);
+        let owned = id.clone();
         let active = executor.production_active_agent(&owned).await.unwrap();
         let worker = active.primary();
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -77,25 +77,29 @@ mod completed_history {
         .context("initial idle permit release")?;
         assert!(worker.is_loaded().await);
         let fingerprint = worker.get_initial_worker_metadata().fingerprint;
+        let stored_key = executor
+            .external_invocation_key(&id.agent_id, &key, "increment")
+            .await?;
         let original_tip = worker.oplog().current_oplog_index().await;
         let original = worker
             .oplog()
             .read_exact(OplogIndex::INITIAL, original_tip.as_u64())
             .await?;
-        let original_raw = executor.stored_oplog(&id).await;
+        let original_raw = executor.stored_oplog(&id.agent_id).await;
         let started = |entries: &std::collections::BTreeMap<OplogIndex, OplogEntry>,
-                       key: &IdempotencyKey| {
+                       key: &golem_common::model::InvocationId| {
             entries
                 .iter()
                 .filter_map(|(index, entry)| match entry {
                     OplogEntry::AgentInvocationStarted {
-                        idempotency_key, ..
+                        invocation_id: idempotency_key,
+                        ..
                     } if idempotency_key == key => Some(*index),
                     _ => None,
                 })
                 .collect::<Vec<_>>()
         };
-        let starts = started(&original, &key);
+        let starts = started(&original, &stored_key);
         assert_eq!(starts.len(), 1);
         let finished_index = *original
             .range(starts[0].next()..)
@@ -118,9 +122,9 @@ mod completed_history {
         );
         eprintln!("[monthly-replay] original committed oplog: {original:#?}");
         let (replay_start, replay_finished, payload) =
-            completed_invocation_payload(&original, &key)?;
+            completed_invocation_payload(&original, &stored_key)?;
         assert_eq!((replay_start, replay_finished), (starts[0], finished_index));
-        let (replay, release_replay) = executor.gate_next_oplog_payload_read(&id, payload);
+        let (replay, release_replay) = executor.gate_next_oplog_payload_read(&id.agent_id, payload);
         // The public crash API ignores Idle. Restart the resident Worker through the same stop path.
         worker.set_interrupting(InterruptKind::Restart).await?;
         tokio::time::timeout(Duration::from_secs(10), replay)
@@ -198,8 +202,8 @@ mod completed_history {
                 .await?,
             original
         );
-        assert_eq!(started(&stopped, &key), starts);
-        let stopped_raw = executor.stored_oplog(&id).await;
+        assert_eq!(started(&stopped, &stored_key), starts);
+        let stopped_raw = executor.stored_oplog(&id.agent_id).await;
         assert!(stopped_raw.len() >= original_raw.len());
         assert_eq!(&stopped_raw[..original_raw.len()], original_raw.as_slice());
         assert_eq!(
@@ -249,6 +253,9 @@ mod completed_history {
             result
         );
         let new_key = IdempotencyKey::fresh();
+        let stored_new_key = executor
+            .external_invocation_key(&id.agent_id, &new_key, "increment")
+            .await?;
         assert_eq!(
             executor
                 .invoke_and_await_agent_with_key(
@@ -289,9 +296,9 @@ mod completed_history {
                 .await?,
             original
         );
-        assert_eq!(started(&recovered, &key), starts);
-        assert_eq!(started(&recovered, &new_key).len(), 1);
-        let recovered_raw = executor.stored_oplog(&id).await;
+        assert_eq!(started(&recovered, &stored_key), starts);
+        assert_eq!(started(&recovered, &stored_new_key).len(), 1);
+        let recovered_raw = executor.stored_oplog(&id.agent_id).await;
         assert!(recovered_raw.len() >= stopped_raw.len());
         assert_eq!(&recovered_raw[..stopped_raw.len()], stopped_raw.as_slice());
         assert_eq!(
@@ -335,8 +342,8 @@ mod post_export {
 
     use super::*;
     use anyhow::Context as _;
+    use golem_common::model::InterruptKind;
     use golem_common::model::oplog::OplogEntry;
-    use golem_service_base::error::worker_executor::InterruptKind;
     use golem_worker_executor::services::HasOplog;
     use golem_worker_executor::services::oplog::CommitLevel;
     use golem_worker_executor::worker::Worker;
@@ -430,7 +437,7 @@ mod post_export {
             .component_dep(&context.default_environment_id, http_tests)
             .store()
             .await?;
-        let name = agent_id!("HttpClient4");
+        let name = agent_key!("HttpClient4");
         let id = executor
             .start_agent_with(
                 &component.id,
@@ -439,8 +446,8 @@ mod post_export {
                 Vec::new(),
             )
             .await?;
-        wait_for_invocation_pair(&executor, &id, OplogIndex::INITIAL).await?;
-        let owned = OwnedAgentId::new(context.default_environment_id, &id);
+        wait_for_invocation_pair(&executor, &id.agent_id, OplogIndex::INITIAL).await?;
+        let owned = id.clone();
         let active = executor.production_active_agent(&owned).await.unwrap();
         let worker = active.primary();
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -451,6 +458,9 @@ mod post_export {
         .await
         .context("initial idle permit release")?;
         let key = IdempotencyKey::fresh();
+        let stored_key = executor
+            .external_invocation_key(&id.agent_id, &key, "get_in_spawned_task_after_return")
+            .await?;
         executor
             .invoke_agent_with_key(
                 &component,
@@ -463,15 +473,17 @@ mod post_export {
         tokio::time::timeout(Duration::from_secs(10), request)
             .await
             .context("spawned HTTP request entered held handler")??;
-        let (started, chunk) = pending_tail(&worker, &key).await?;
-        let prefix = executor.stored_oplog(&id).await;
+        let (started, finished, chunk) = pending_tail(&worker, &stored_key).await?;
+        let prefix = executor.stored_oplog(&id.agent_id).await;
         limits.initialize_account(context.account_id).await?;
         let admitted_revision = registry.current_limits().monthly_policy_revision;
         eprintln!(
-            "[monthly-tail] method Start={started}, HTTP chunk Start={chunk}, response body held"
+            "[monthly-tail] method Start={started}, Finished={finished}, HTTP chunk Start={chunk}, response body held"
         );
 
-        let (selected, release_outcome) = executor.gate_next_invocation_outcome_append(&id).await;
+        let (selected, release_outcome) = executor
+            .gate_next_invocation_outcome_append(&id.agent_id)
+            .await;
         let mut raw = worker.raw_interrupt_for_test();
         let mut exhausted = policy;
         exhausted.available_memory_gb_seconds = 0;
@@ -488,7 +500,10 @@ mod post_export {
             Some(registry.current_limits().monthly_policy_revision)
         );
         assert!(matches!(cause, InterruptKind::Suspend(_)));
-        assert_eq!(pending_tail(&worker, &key).await?, (started, chunk));
+        assert_eq!(
+            pending_tail(&worker, &stored_key).await?,
+            (started, finished, chunk)
+        );
         let mut receipt = published_interrupt_receipt(worker.as_ref()).await?;
         assert!(matches!(
             receipt.try_recv(),
@@ -538,15 +553,15 @@ mod post_export {
                 worker.oplog().current_oplog_index().await.as_u64(),
             )
             .await?;
-        let stopped_raw = executor.stored_oplog(&id).await;
+        let stopped_raw = executor.stored_oplog(&id.agent_id).await;
         assert!(stopped_raw.len() >= prefix.len());
         assert_eq!(&stopped_raw[..prefix.len()], prefix.as_slice());
         assert!(
             !stopped
                 .values()
-                .any(|entry| matches!(entry, OplogEntry::Jump { .. }))
+                .any(|entry| matches!(entry, OplogEntry::Revert { .. }))
         );
-        assert_eq!(stopped.values().filter(|e| matches!(e, OplogEntry::AgentInvocationStarted { idempotency_key, .. } if idempotency_key == &key)).count(), 1);
+        assert_eq!(stopped.values().filter(|e| matches!(e, OplogEntry::AgentInvocationStarted { invocation_id: idempotency_key, .. } if idempotency_key == &stored_key)).count(), 1);
         assert_eq!(
             stopped
                 .values()
@@ -554,12 +569,19 @@ mod post_export {
                 .count(),
             2
         );
+        // The constructor's result and the method's result, recorded at its export's return.
         assert_eq!(
             stopped
                 .values()
                 .filter(|e| matches!(e, OplogEntry::AgentInvocationFinished { .. }))
                 .count(),
-            1
+            2
+        );
+        assert!(
+            !stopped.values().any(|e| matches!(e,
+                OplogEntry::AgentInvocationSettled { invocation_id, .. } if invocation_id == &stored_key
+            )),
+            "the stop retired the drain before it settled"
         );
         assert_eq!(
             stopped
@@ -573,10 +595,19 @@ mod post_export {
                 .values()
                 .any(|e| matches!(e, OplogEntry::Error { .. } | OplogEntry::Interrupted { .. }))
         );
-        assert!(!stopped.range(started.next()..).any(|(_, e)| matches!(
-            e,
-            OplogEntry::AgentInvocationFinished { .. } | OplogEntry::Cancelled { .. }
-        )));
+        assert_eq!(
+            stopped
+                .range(started.next()..)
+                .filter(|(_, e)| matches!(e, OplogEntry::AgentInvocationFinished { .. }))
+                .map(|(index, _)| *index)
+                .collect::<Vec<_>>(),
+            vec![finished]
+        );
+        assert!(
+            !stopped
+                .range(started.next()..)
+                .any(|(_, e)| matches!(e, OplogEntry::Cancelled { .. }))
+        );
         assert!(
             !stopped.values().any(|e| matches!(e,
                 OplogEntry::End { start_index, .. } | OplogEntry::Cancelled { start_index, .. }
@@ -592,17 +623,20 @@ mod post_export {
         limits.run_batch_for_test().await;
         assert_eq!(registry.applied_memory_byte_nanoseconds(), usage);
         eprintln!(
-            "[monthly-tail] cleanup joined, receipt once, one Suspend, keyed method unfinished, no false HTTP cancellation, tail inactive, permit released, settled byte-nanoseconds={usage}; oplog={stopped:#?}"
+            "[monthly-tail] cleanup joined, receipt once, one Suspend, keyed method's drain unsettled, no false HTTP cancellation, tail inactive, permit released, settled byte-nanoseconds={usage}; oplog={stopped:#?}"
         );
         server_shutdown.cancel();
         tokio::time::timeout(Duration::from_secs(10), server).await???;
         Ok(())
     }
 
+    /// Waits for the committed method `Start`, its `Finished` recorded at the export's return,
+    /// and the spawned task's open HTTP body chunk `Start` after it, before the invocation
+    /// settles.
     async fn pending_tail(
         worker: &Worker<Context>,
-        key: &IdempotencyKey,
-    ) -> anyhow::Result<(OplogIndex, OplogIndex)> {
+        key: &golem_common::model::InvocationId,
+    ) -> anyhow::Result<(OplogIndex, OplogIndex, OplogIndex)> {
         tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let oplog = worker.oplog();
@@ -610,25 +644,36 @@ mod post_export {
             oplog.commit(CommitLevel::Always).await?;
             let entries = oplog.read_exact(OplogIndex::INITIAL, observed_tip.as_u64()).await?;
             let starts = entries.iter().filter_map(|(index, entry)| match entry {
-                OplogEntry::AgentInvocationStarted { idempotency_key, .. } if idempotency_key == key => Some(*index),
+                OplogEntry::AgentInvocationStarted { invocation_id: idempotency_key, .. } if idempotency_key == key => Some(*index),
                 _ => None,
             }).collect::<Vec<_>>();
             if let [started] = starts.as_slice() {
-                assert!(!entries.range(started.next()..).any(|(_, e)| matches!(e, OplogEntry::AgentInvocationFinished { .. })));
+                let finishes = entries.range(started.next()..).filter_map(|(index, entry)| match entry {
+                    OplogEntry::AgentInvocationFinished { invocation_id, awaits_settlement, .. } => {
+                        assert_eq!(invocation_id, key);
+                        assert!(*awaits_settlement);
+                        Some(*index)
+                    }
+                    _ => None,
+                }).collect::<Vec<_>>();
+                assert!(!entries.values().any(|entry| matches!(entry,
+                    OplogEntry::AgentInvocationSettled { invocation_id, .. } if invocation_id == key
+                )));
                 let chunks = entries.range(started.next()..).filter_map(|(index, entry)| match entry {
                     OplogEntry::Start { function_name, .. } if function_name.to_string() == "http::types::response::consume-body-chunk" => Some(*index),
                     _ => None,
                 }).collect::<Vec<_>>();
-                if let [chunk] = chunks.as_slice() {
+                if let ([finished], [chunk]) = (finishes.as_slice(), chunks.as_slice()) {
+                    assert!(finished < chunk, "the result is recorded before the spawned body read");
                     assert!(!entries.values().any(|entry| matches!(entry,
                         OplogEntry::End { start_index, .. } | OplogEntry::Cancelled { start_index, .. }
                             if start_index == chunk
                     )));
-                    return Ok((*started, *chunk));
+                    return Ok((*started, *finished, *chunk));
                 }
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-    }).await.context("committed method and HTTP Starts without Finished or HTTP terminal")?
+    }).await.context("committed method Start, its Finished and the HTTP chunk Start, without Settled or HTTP terminal")?
     }
 }

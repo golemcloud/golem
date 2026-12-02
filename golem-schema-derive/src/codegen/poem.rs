@@ -93,6 +93,12 @@ fn expand_struct(
     serde: &SerdeTypeAttrs,
     data: &DataStruct,
 ) -> syn::Result<TokenStream> {
+    if serde.tag.is_some() || serde.content.is_some() {
+        return Err(syn::Error::new_spanned(
+            ident,
+            "PoemSchema does not support `#[serde(tag)]` or `#[serde(content)]` on structs",
+        ));
+    }
     match &data.fields {
         Fields::Named(named) => {
             if serde.transparent {
@@ -105,8 +111,22 @@ fn expand_struct(
                      structs (e.g. `struct TypeId(String)`)",
                 ));
             }
-            let schema_body = object_schema_block(&named.named, serde.rename_all)?;
-            Ok(emit_registered(ident, name, &schema_body, true))
+            let (registers, object_schema) = object_schema_parts(&named.named, serde.rename_all)?;
+            let schema_body = quote! {{
+                #(#registers)*
+                Self::__golem_poem_object_schema()
+            }};
+            let registered = emit_registered(ident, name, &schema_body, true);
+            Ok(quote! {
+                impl #ident {
+                    #[doc(hidden)]
+                    pub fn __golem_poem_object_schema() -> ::poem_openapi::registry::MetaSchema {
+                        #object_schema
+                    }
+                }
+
+                #registered
+            })
         }
         Fields::Unnamed(unnamed) => {
             if unnamed.unnamed.len() == 1 {
@@ -293,8 +313,9 @@ fn expand_adjacent_enum(
                 // The enum's `rename_all` applies to variant names only, never
                 // to struct-variant field names (serde uses `rename_all_fields`
                 // for that, which this derive rejects).
-                let content_obj = object_schema_block(&named.named, None)?;
+                let (registers, content_obj) = object_schema_parts(&named.named, None)?;
                 quote! {{
+                    #(#registers)*
                     let mut __vprops: ::std::vec::Vec<(
                         &'static str,
                         ::poem_openapi::registry::MetaSchemaRef,
@@ -337,8 +358,9 @@ fn expand_adjacent_enum(
 /// Internally-tagged enum (`#[serde(tag = "...")]` without `content`): each
 /// variant serializes as an object that carries the tag property inline
 /// alongside the variant's own fields (`{ "tag": "<case>", ...fields }`).
-/// serde only supports struct and unit variants in this representation, so
-/// newtype/tuple variants are rejected.
+/// Newtype payloads must be named structs derived with `PoemSchema`. Their
+/// object schemas are available without registering dependencies, so tag-field
+/// checks never inspect recursive registration placeholders.
 fn expand_internal_enum(
     ident: &Ident,
     name: &str,
@@ -407,11 +429,54 @@ fn expand_internal_enum(
                     ));
                 }}
             }
+            Fields::Unnamed(fields) if fields.unnamed.len() == 1 => {
+                let field = &fields.unnamed[0];
+                if let Some(attr) = field
+                    .attrs
+                    .iter()
+                    .find(|attr| attr.path().is_ident("serde"))
+                {
+                    return Err(syn::Error::new_spanned(
+                        attr,
+                        "PoemSchema does not support serde attributes on internally tagged newtype payloads",
+                    ));
+                }
+                let inner = &field.ty;
+                reject_tuple_type(inner)?;
+                quote! {{
+                    let __payload = <#inner>::__golem_poem_object_schema();
+                    assert!(
+                        !__payload.properties.iter().any(|(name, _)| *name == #tag_lit),
+                        "PoemSchema internally tagged newtype payload declares discriminator `{}`",
+                        #tag_lit,
+                    );
+                    <#inner as ::poem_openapi::types::Type>::register(registry);
+                    let mut __props: ::std::vec::Vec<(
+                        &'static str,
+                        ::poem_openapi::registry::MetaSchemaRef,
+                    )> = ::std::vec::Vec::new();
+                    #tag_prop
+                    __one_of.push(::poem_openapi::registry::MetaSchemaRef::Inline(
+                        ::std::boxed::Box::new(::poem_openapi::registry::MetaSchema {
+                            all_of: ::std::vec![
+                                ::poem_openapi::registry::MetaSchemaRef::Inline(
+                                    ::std::boxed::Box::new(::poem_openapi::registry::MetaSchema {
+                                        required: ::std::vec![#tag_lit],
+                                        properties: __props,
+                                        ..::poem_openapi::registry::MetaSchema::new("object")
+                                    }),
+                                ),
+                                <#inner as ::poem_openapi::types::Type>::schema_ref(),
+                            ],
+                            ..::poem_openapi::registry::MetaSchema::new("object")
+                        }),
+                    ));
+                }}
+            }
             Fields::Unnamed(_) => {
                 return Err(syn::Error::new_spanned(
                     &variant.ident,
-                    "PoemSchema does not support newtype/tuple variants in \
-                     internally-tagged enums; serde requires struct or unit variants",
+                    "PoemSchema only supports single-field newtype variants in internally-tagged enums",
                 ));
             }
         };
@@ -434,16 +499,15 @@ fn expand_internal_enum(
 
 // --- shared codegen ------------------------------------------------------
 
-/// Build a block expression that registers every field type and evaluates to
-/// an object `MetaSchema` describing the given named fields.
-fn object_schema_block(
+/// Separate dependency registration from the immutable object shape. The shape
+/// only uses schema references and is safe to inspect during recursive registration.
+fn object_schema_parts(
     fields: &Punctuated<Field, Comma>,
     rename_all: Option<RenameRule>,
-) -> syn::Result<TokenStream> {
+) -> syn::Result<(Vec<TokenStream>, TokenStream)> {
     let (registers, prop_pushes, req_pushes) = field_schema_parts(fields, rename_all)?;
 
-    Ok(quote! {{
-        #(#registers)*
+    let shape = quote! {{
         let mut __props: ::std::vec::Vec<(
             &'static str,
             ::poem_openapi::registry::MetaSchemaRef,
@@ -456,7 +520,8 @@ fn object_schema_block(
             properties: __props,
             ..::poem_openapi::registry::MetaSchema::new("object")
         }
-    }})
+    }};
+    Ok((registers, shape))
 }
 
 /// Build, for a set of named fields, the per-field token fragments shared by
@@ -623,7 +688,17 @@ fn json_codec(ident: &Ident) -> TokenStream {
 /// applying serde's `Option<T>` → nullable rule (poem's `Option<T>` is not
 /// nullable by itself, so we merge `nullable: true` explicitly).
 fn type_schema_ref_expr(ty: &Type) -> TokenStream {
-    if is_option_type(ty) {
+    if matches!(ty, Type::Path(path) if path.qself.is_none() && path.path.is_ident("char")) {
+        quote! {
+            ::poem_openapi::registry::MetaSchemaRef::Inline(::std::boxed::Box::new(
+                ::poem_openapi::registry::MetaSchema {
+                    min_length: ::core::option::Option::Some(1),
+                    max_length: ::core::option::Option::Some(1),
+                    ..::poem_openapi::registry::MetaSchema::new("string")
+                }
+            ))
+        }
+    } else if is_option_type(ty) {
         quote! {
             ::poem_openapi::registry::MetaSchemaRef::merge(
                 <#ty as ::poem_openapi::types::Type>::schema_ref(),
@@ -638,12 +713,11 @@ fn type_schema_ref_expr(ty: &Type) -> TokenStream {
     }
 }
 
-/// Register statement(s) for a field/variant-content type. Types that contain
-/// a tuple (which has no `poem_openapi::types::Type` impl) are walked
-/// structurally so each leaf component is still registered; all other types
-/// delegate to `<T as Type>::register`.
+/// Register statement(s) for a field/variant-content type. Walk tuples and Jiff
+/// timestamps structurally because they have no `poem_openapi::types::Type` impl.
+/// Register other leaf types with `<T as Type>::register`.
 fn register_expr(ty: &Type) -> TokenStream {
-    if type_contains_tuple(ty) {
+    if type_needs_synthesis(ty) {
         synth_register(ty)
     } else {
         quote! { <#ty as ::poem_openapi::types::Type>::register(registry); }
@@ -652,33 +726,44 @@ fn register_expr(ty: &Type) -> TokenStream {
 
 /// `MetaSchemaRef` expression for a field/variant-content type. Tuple-bearing
 /// types are synthesized as array schemas (serde serializes tuples as JSON
-/// arrays); all other types delegate to their own `Type::schema_ref` (with the
+/// arrays), and Jiff timestamps as date-time strings. Other types delegate to
+/// their own `Type::schema_ref` (with the
 /// `Option<T>` → nullable rule applied by [`type_schema_ref_expr`]).
 fn schema_ref_expr(ty: &Type) -> TokenStream {
-    if type_contains_tuple(ty) {
+    if type_needs_synthesis(ty) {
         synth_schema_ref(ty)
     } else {
         type_schema_ref_expr(ty)
     }
 }
 
-/// Whether `ty` is, or structurally contains, a (non-empty) tuple — looking
+/// Whether `ty` needs an inline schema for a tuple or Jiff timestamp — looking
 /// through the `Vec<_>` / `Option<_>` / `Box<_>` / slice / array wrappers this
 /// derive knows how to synthesize.
-fn type_contains_tuple(ty: &Type) -> bool {
+fn type_needs_synthesis(ty: &Type) -> bool {
     match ty {
         Type::Tuple(t) => !t.elems.is_empty(),
-        Type::Slice(s) => type_contains_tuple(&s.elem),
-        Type::Array(a) => type_contains_tuple(&a.elem),
-        Type::Paren(p) => type_contains_tuple(&p.elem),
-        Type::Group(g) => type_contains_tuple(&g.elem),
-        _ => container_inner(ty).is_some_and(type_contains_tuple),
+        Type::Slice(s) => type_needs_synthesis(&s.elem),
+        Type::Array(a) => type_needs_synthesis(&a.elem),
+        Type::Paren(p) => type_needs_synthesis(&p.elem),
+        Type::Group(g) => type_needs_synthesis(&g.elem),
+        _ => is_jiff_timestamp(ty) || container_inner(ty).is_some_and(type_needs_synthesis),
     }
+}
+
+fn is_jiff_timestamp(ty: &Type) -> bool {
+    let Type::Path(path) = ty else { return false };
+    let segments = &path.path.segments;
+    (segments.len() == 1 && segments[0].ident == "Timestamp")
+        || (segments.len() == 2 && segments[0].ident == "jiff" && segments[1].ident == "Timestamp")
 }
 
 /// Recursively register the leaf component types reachable through tuples and
 /// the known wrapper types.
 fn synth_register(ty: &Type) -> TokenStream {
+    if is_jiff_timestamp(ty) {
+        return quote! {};
+    }
     match ty {
         Type::Tuple(t) => {
             let regs = t.elems.iter().map(synth_register);
@@ -702,6 +787,16 @@ fn synth_register(ty: &Type) -> TokenStream {
 /// `Vec`/slice become arrays; `Option` adds `nullable`; `Box` is transparent;
 /// everything else delegates to the type's own `schema_ref`.
 fn synth_schema_ref(ty: &Type) -> TokenStream {
+    if is_jiff_timestamp(ty) {
+        return quote! {
+            ::poem_openapi::registry::MetaSchemaRef::Inline(::std::boxed::Box::new(
+                ::poem_openapi::registry::MetaSchema {
+                    format: ::core::option::Option::Some("date-time"),
+                    ..::poem_openapi::registry::MetaSchema::new("string")
+                }
+            ))
+        };
+    }
     match ty {
         Type::Tuple(t) => {
             let arity = t.elems.len();

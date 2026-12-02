@@ -127,6 +127,41 @@ impl DeploymentService {
             .collect()
     }
 
+    pub async fn list_retained_agent_types(
+        &self,
+        environment_id: EnvironmentId,
+        name: &AgentTypeName,
+    ) -> Result<Vec<DeployedRegisteredAgentType>, DeploymentError> {
+        self.deployment_repo
+            .list_retained_agent_types(environment_id.0, &name.0)
+            .await?
+            .into_iter()
+            .map(|record| record.try_into().map_err(Into::into))
+            .collect()
+    }
+
+    /// Authorizes viewing the environment. A deleted environment is still authorized for the
+    /// callers that could view it, so its agents are not found for them, while an environment
+    /// that never existed is not found for every caller.
+    pub async fn authorize_environment(
+        &self,
+        environment_id: EnvironmentId,
+        auth: &AuthCtx,
+    ) -> Result<(), DeploymentError> {
+        let environment = self
+            .environment_service
+            .get(environment_id, true, &AuthCtx::system())
+            .await
+            .map_err(|error| match error {
+                EnvironmentError::EnvironmentNotFound(environment_id) => {
+                    DeploymentError::ParentEnvironmentNotFound(environment_id)
+                }
+                other => other.into(),
+            })?;
+        authorize_environment_permission(auth, &environment, EnvironmentVerb::View)?;
+        Ok(())
+    }
+
     pub async fn resolve_type_id(
         &self,
         environment_id: EnvironmentId,
@@ -140,6 +175,18 @@ impl DeploymentService {
                     .map(|(kind, name, _)| (kind, name))
                     .map_err(Into::into)
             })
+            .transpose()
+    }
+
+    pub async fn resolve_tool_type_id(
+        &self,
+        environment_id: EnvironmentId,
+        tool_name: &ToolName,
+    ) -> Result<Option<golem_common::model::type_id::TypeId>, DeploymentError> {
+        self.deployment_repo
+            .get_environment_tool_type_id(environment_id.0, tool_name.as_str())
+            .await?
+            .map(|row| row.into_model().map(|(_, _, id)| id).map_err(Into::into))
             .transpose()
     }
 
@@ -423,7 +470,7 @@ impl DeploymentService {
             .get_deployment_and_environment(environment_id, deployment_revision, auth)
             .await?;
 
-        authorize_get_tool_permission(auth, &environment, tool_name)?;
+        authorize_get_tool_permission(auth, &environment)?;
 
         let registered: RegisteredTool = self
             .deployment_repo
@@ -665,19 +712,19 @@ fn user_invokable_agent_types(
         .collect()
 }
 
+/// A tool is named, not designated by an ID, so a caller without `ViewTools` gets a `403`, and only
+/// an unknown tool is "not found" (4.1 Rule 3; 5.3 Rule 21).
 fn authorize_get_tool_permission(
     auth: &AuthCtx,
     environment: &Environment,
-    tool_name: &ToolName,
 ) -> Result<(), DeploymentError> {
     authorize_environment_permission(auth, environment, EnvironmentVerb::ViewTools)
-        .map_err(|_| DeploymentError::ToolNotFound(tool_name.clone()))
+        .map_err(DeploymentError::Unauthorized)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use golem_common::model::Empty;
     use golem_common::model::agent::{
         AgentMode, AgentTypeName, RegisteredAgentTypeImplementer, Snapshotting,
     };
@@ -686,6 +733,7 @@ mod tests {
     use golem_common::model::card::{EffectiveSurface, EnvironmentResourcePattern, GrantSurface};
     use golem_common::model::environment::{EnvironmentName, EnvironmentRevision};
     use golem_common::schema::{AgentConstructorSchema, AgentTypeSchema, InputSchema, SchemaGraph};
+    use golem_schema::Empty;
     use test_r::test;
 
     fn test_environment() -> Environment {
@@ -743,9 +791,11 @@ mod tests {
                 methods: vec![],
                 dependencies: vec![],
                 mode: AgentMode::Durable,
+                serial: true,
                 http_mount: None,
                 snapshotting: Snapshotting::Disabled(Empty {}),
                 config: vec![],
+                a2a: None,
             },
             implemented_by: RegisteredAgentTypeImplementer {
                 component_id: ComponentId::new(),
@@ -785,8 +835,10 @@ mod tests {
         assert_eq!(visible, vec![regular], "{id}: regular control");
     }
 
+    /// A tool is named, not designated by an ID, so a denied lookup is a `403` (4.1 Rule 3),
+    /// and it names no grant to a caller that may not view the tool.
     #[test]
-    fn get_tool_authorization_failure_is_hidden_as_tool_not_found() {
+    fn get_tool_authorization_failure_is_forbidden() {
         let environment = test_environment();
         let auth = AuthCtx::agent_with_effective_surface(
             environment.owner_account_id,
@@ -803,15 +855,28 @@ mod tests {
                 upper: Vec::new(),
             },
         );
-        let tool_name = ToolName::try_from("grep").unwrap();
 
         assert!(
             authorize_environment_permission(&auth, &environment, EnvironmentVerb::ViewDeployment)
                 .is_ok()
         );
-        assert!(matches!(
-            authorize_get_tool_permission(&auth, &environment, &tool_name),
-            Err(DeploymentError::ToolNotFound(name)) if name == tool_name
-        ));
+        let denied = authorize_get_tool_permission(&auth, &environment).unwrap_err();
+        assert!(
+            matches!(denied, DeploymentError::Unauthorized(_)),
+            "{denied:?}"
+        );
+        match crate::api::error::ApiError::from(denied) {
+            crate::api::error::ApiError::Forbidden(body) => {
+                assert_eq!(
+                    body.0.code,
+                    golem_common::base_model::api::error_code::AUTH_FORBIDDEN
+                );
+                assert_eq!(
+                    body.0.error,
+                    golem_service_base::model::auth::denial::FORBIDDEN_MESSAGE
+                );
+            }
+            other => panic!("expected 403, got {other:?}"),
+        }
     }
 }

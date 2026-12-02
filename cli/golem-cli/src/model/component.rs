@@ -15,28 +15,33 @@
 use crate::agent_id_display::SourceLanguage;
 use crate::agent_id_display::render_type_for_language;
 use crate::log::LogColorize;
-use crate::model::agent::RawAgentId;
-use crate::model::app::{ComponentLayerId, ComponentLayerProperties, InitialComponentFile};
+use crate::model::app::{
+    AgentLayerProperties, ComponentLayerId, ComponentLayerProperties, InitialComponentFile,
+};
 use crate::model::app_raw;
 use crate::model::cli_output::StructuredOutput;
 use crate::model::environment::ResolvedEnvironmentIdentity;
+use crate::model::language::GuestLanguage;
 use crate::model::masking::{
     Masked, MaskingConfig, is_sensitive_key, mask_secret, mask_sensitive_map,
     mask_typed_agent_config_entries,
 };
 use crate::model::text_format::*;
-use chrono::{DateTime, Utc};
 use colored::Colorize;
 use colored::control::SHOULD_COLORIZE;
 use golem_common::base_model::component_metadata::AgentTypeProvisionConfig;
+use golem_common::model::AgentId;
 use golem_common::model::agent::TypedAgentConfigEntry;
 use golem_common::model::agent::{AgentConfigSource, AgentFileContentHash, AgentTypeName};
+use golem_common::model::card::owner::{AgentOwnerLeaf, AgentOwnerLeafPattern, AgentOwnerPattern};
 use golem_common::model::card::recipient::{
     RecipientMonomorphizationContext, RecipientOwnerContext, RecipientPattern,
 };
 use golem_common::model::card::{
-    PolymorphicCard, PolymorphicManifestPermissionPattern,
-    parse_polymorphic_manifest_permission_grant, parse_polymorphic_permission,
+    AgentPermissionMonomorphizationContext, ClassPermissionTarget, EnvResourcePattern, EnvVarName,
+    EnvVerb, PermissionTarget, PolymorphicCard, PolymorphicManifestPermissionPattern, StoredCard,
+    agent_effective_surface_from_wallet, parse_polymorphic_manifest_permission_grant,
+    parse_polymorphic_permission,
 };
 use golem_common::model::component::{
     AgentConfigEntryDto, ComponentDto, ComponentId, ComponentRevision,
@@ -52,12 +57,13 @@ use golem_common::model::tool::{ToolDeploymentMetadata, ToolName, ToolProvisionC
 use golem_common::model::tool_middleware::{ToolMiddlewareDeploymentMetadata, ToolMiddlewareName};
 use golem_common::model::{diff, tool};
 use golem_common::schema::agent::{
-    AgentTypeKind, AgentTypeSchema, ComponentConfigSchema, FieldSource, InputSchema, OutputSchema,
+    AgentTypeKind, AgentTypeSchema, ComponentConfigSchema, InputSchema, OutputSchema,
 };
 use golem_common::schema::graph::SchemaGraph;
 use golem_common::schema::tool::Tool;
 use heck::{ToLowerCamelCase, ToSnakeCase};
 use itertools::Itertools;
+use jiff::Timestamp;
 use serde::Serializer;
 use serde::ser::Error;
 use serde::{Deserialize, Serialize};
@@ -65,6 +71,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use uuid::Uuid;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedInitialPermissionCard {
@@ -127,18 +134,13 @@ fn parse_manifest_grants(
         .map(|grants| grants.into_iter().flatten().collect())
 }
 
-pub enum ComponentRevisionSelection<'a> {
-    ByAgentId(&'a RawAgentId),
+pub enum ComponentRevisionSelection {
+    /// The component revision of the agent with this ID in the environment.
+    ByAgentId(EnvironmentId, AgentId),
     ByExplicitRevision(ComponentRevision),
 }
 
-impl<'a> From<&'a RawAgentId> for ComponentRevisionSelection<'a> {
-    fn from(value: &'a RawAgentId) -> Self {
-        Self::ByAgentId(value)
-    }
-}
-
-impl From<ComponentRevision> for ComponentRevisionSelection<'_> {
+impl From<ComponentRevision> for ComponentRevisionSelection {
     fn from(value: ComponentRevision) -> Self {
         Self::ByExplicitRevision(value)
     }
@@ -179,7 +181,7 @@ pub struct ComponentView {
     pub component_id: ComponentId,
     pub component_revision: u64,
     pub component_size: u64,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     pub environment_id: EnvironmentId,
     pub exports: Vec<String>,
     pub agent_types: Vec<AgentTypeSchema>,
@@ -274,8 +276,7 @@ pub struct AgentTypeManifestProvisionConfig {
     pub env: BTreeMap<String, String>,
     pub config: Vec<AgentConfigEntryDto>,
     pub initial_card: Option<ParsedInitialPermissionCard>,
-    pub files_source: PathBuf,
-    pub files: Vec<app_raw::InitialComponentFile>,
+    pub files: Vec<crate::model::app::ProvisionFile>,
     pub plugins: Vec<app_raw::PluginInstallation>,
 }
 
@@ -288,6 +289,7 @@ impl AgentTypeManifestProvisionConfig {
         let files = self
             .files
             .iter()
+            .map(|file| &file.file)
             .map(|f| {
                 let archive_path = ArchiveFilePath(f.target_path.clone());
                 let options = AgentFileOptions {
@@ -316,7 +318,7 @@ impl AgentTypeManifestProvisionConfig {
 
 pub fn resolve_initial_permission(
     initial_card: Option<ParsedInitialPermissionCard>,
-    files: &[app_raw::InitialComponentFile],
+    files: &[crate::model::app::ProvisionFile],
     context: &RecipientMonomorphizationContext,
 ) -> AgentTypeInitialPermissions {
     let mut permissions = initial_card
@@ -327,7 +329,7 @@ pub fn resolve_initial_permission(
             ))
         });
     let recipient = initial_permission_recipient(context).render();
-    for file in files {
+    for file in files.iter().map(|file| &file.file) {
         let path = file.target_path.as_abs_str();
         let descendants = if path == "/" {
             "/**".to_string()
@@ -415,9 +417,91 @@ pub fn initial_permission_from_manifest_card(
     .map_err(anyhow::Error::msg)
 }
 
+/// The environment variables that hold the identity of the running agent: its ID and the name of
+/// its agent type.
+pub const AGENT_IDENTITY_ENV_VARS: [&str; 2] = ["GOLEM_AGENT_ID", "GOLEM_AGENT_TYPE"];
+
+/// The least grant that lets an agent read its own environment variable `var`.
+pub fn own_env_var_read_grant(var: &str) -> String {
+    format!("env(?agent) @ ?agent : read : {var}")
+}
+
+/// Returns the [`AGENT_IDENTITY_ENV_VARS`] that the initial permissions do not let their holder
+/// read.
+///
+/// The check evaluates the initial card alone, with the same card algebra the executor uses to
+/// filter the environment of the agent, for a representative agent of the type.
+///
+/// The result is an approximation in both directions. Another card in the wallet of the agent can
+/// grant the read, so the check can report a variable that the agent can read. A scope card or an
+/// inherited card can also remove the read, so the check can miss a variable that the agent cannot
+/// read.
+pub fn unreadable_agent_identity_env_vars(
+    permissions: &AgentTypeInitialPermissions,
+    context: &RecipientMonomorphizationContext,
+) -> Vec<&'static str> {
+    let agent_type = match &context.owner {
+        RecipientOwnerContext::AgentType(agent_type) => agent_type.clone(),
+        RecipientOwnerContext::ComponentExternalToolOwner => {
+            AgentTypeName(context.component.0.clone())
+        }
+    };
+    let card = StoredCard::Polymorphic(permissions.to_polymorphic_card());
+    AGENT_IDENTITY_ENV_VARS
+        .into_iter()
+        .filter(|var| !card_allows_own_env_var_read(&card, context, agent_type.clone(), var))
+        .collect()
+}
+
+/// Returns whether the card lets an agent of the type read its own environment variable `var`.
+///
+/// A card reaches every agent of a type only through `?agent` or `Type(*)`, and neither depends
+/// on the agent ID, so the representative agent has the nil ID.
+fn card_allows_own_env_var_read(
+    card: &StoredCard,
+    context: &RecipientMonomorphizationContext,
+    agent_type: AgentTypeName,
+    var: &str,
+) -> bool {
+    let agent = AgentOwnerLeaf {
+        agent_id: AgentId(Uuid::nil()),
+        agent_type: Some(agent_type),
+    };
+    let agent_context = AgentPermissionMonomorphizationContext {
+        account: context.account.clone(),
+        application: context.application.clone(),
+        environment: context.environment.clone(),
+        component: context.component.clone(),
+        agent: agent.clone(),
+        owner: context.owner.clone(),
+    };
+    let read = PermissionTarget::Env(ClassPermissionTarget {
+        verb: Some(EnvVerb::Read),
+        owner: AgentOwnerPattern::Agent {
+            account: context.account.clone(),
+            application: context.application.clone(),
+            environment: context.environment.clone(),
+            component: context.component.clone(),
+            agent: AgentOwnerLeafPattern::Agent(agent),
+        },
+        resource: EnvResourcePattern::VarName(EnvVarName(var.to_string())),
+    });
+    agent_effective_surface_from_wallet(&agent_context, [card])
+        .authorize(&read)
+        .unwrap_or(false)
+}
+
+/// Returns whether the SDK of the agent type reads the [`AGENT_IDENTITY_ENV_VARS`] from the
+/// environment. The Scala SDK reads the metadata of the agent instead; an unknown language counts as
+/// reading them.
+pub fn agent_type_reads_identity_from_env(agent_type: &AgentTypeSchema) -> bool {
+    GuestLanguage::from_string(&agent_type.source_language) != Some(GuestLanguage::Scala)
+}
+
 #[derive(Debug)]
 pub struct ComponentDeployProperties {
     pub wasm_path: PathBuf,
+    pub package_metadata: Option<golem_common::model::component::ComponentPackageMetadata>,
     pub config_schema: ComponentConfigSchema,
     pub component_config: Vec<AgentConfigEntryDto>,
     pub component_initial_card: Option<ParsedInitialPermissionCard>,
@@ -474,7 +558,7 @@ pub struct PendingRemoteInitialFile {
 pub struct ToolManifestProvisionConfig {
     pub config: golem_common::model::json::NormalizedJsonValue,
     pub env: BTreeMap<String, String>,
-    pub files: Vec<crate::model::app::ToolProvisionFile>,
+    pub files: Vec<crate::model::app::ProvisionFile>,
     pub plugins: Vec<app_raw::PluginInstallation>,
 }
 
@@ -643,7 +727,6 @@ pub(crate) fn render_input_schema(
     input
         .fields()
         .iter()
-        .filter(|field| matches!(field.source, FieldSource::UserSupplied))
         .map(|field| {
             let rendered_type = render_type_for_language(lang, graph, &field.schema, true);
             if show_param_names {
@@ -673,10 +756,10 @@ pub(crate) fn render_output_schema(
 #[cfg(test)]
 mod tests {
     use super::{
-        AgentTypeManifestProvisionConfig, ParsedInitialPermissionCard, app_raw,
-        resolve_initial_permission, show_exported_agent_constructors,
+        AgentTypeManifestProvisionConfig, ParsedInitialPermissionCard,
+        agent_type_reads_identity_from_env, app_raw, resolve_initial_permission,
+        show_exported_agent_constructors, unreadable_agent_identity_env_vars,
     };
-    use golem_common::model::Empty;
     use golem_common::model::account::AccountEmail;
     use golem_common::model::agent::{AgentMode, AgentTypeName, Snapshotting};
     use golem_common::model::application::ApplicationName;
@@ -693,6 +776,7 @@ mod tests {
     use golem_common::schema::{
         AgentConstructorSchema, AgentTypeKind, AgentTypeSchema, InputSchema, SchemaGraph,
     };
+    use golem_schema::Empty;
     use test_r::test;
 
     fn manifest_card() -> ParsedInitialPermissionCard {
@@ -724,9 +808,11 @@ mod tests {
             methods: vec![],
             dependencies: vec![],
             mode: AgentMode::Durable,
+            serial: true,
             http_mount: None,
             snapshotting: Snapshotting::Disabled(Empty {}),
             config: vec![],
+            a2a: None,
         }
     }
 
@@ -909,10 +995,13 @@ mod tests {
     fn initial_files_add_matching_filesystem_permissions() {
         let context = test_context();
         let config = AgentTypeManifestProvisionConfig {
-            files: vec![app_raw::InitialComponentFile {
-                source_path: "assets".to_string(),
-                target_path: CanonicalFilePath::from_abs_str("/assets").unwrap(),
-                permissions: Some(AgentFilePermissions::ReadWrite),
+            files: vec![crate::model::app::ProvisionFile {
+                source: "golem.yaml".into(),
+                file: app_raw::InitialComponentFile {
+                    source_path: "assets".to_string(),
+                    target_path: CanonicalFilePath::from_abs_str("/assets").unwrap(),
+                    permissions: Some(AgentFilePermissions::ReadWrite),
+                },
             }],
             ..Default::default()
         };
@@ -943,6 +1032,201 @@ mod tests {
                 "filesystem(?agent) @ account@example.com/shop/prod/cart-svc/Cart : delete : /assets/**",
             ]
         );
+    }
+
+    const FILESYSTEM_READ: &str = "filesystem(?agent) @ ?agent : read : /**";
+    const NETWORK_CONNECT: &str = "network() @ ?agent : connect : api.openai.com:443";
+    const ENV_READ_ANY: &str = "env(?agent) @ ?agent : read : *";
+
+    fn parsed_card(
+        lower_positive: &[&str],
+        lower_negative: &[&str],
+        upper_positive: &[&str],
+        upper_negative: &[&str],
+    ) -> ParsedInitialPermissionCard {
+        let grants = |grants: &[&str]| grants.iter().map(|grant| grant.to_string()).collect();
+        ParsedInitialPermissionCard::from_grant_strings(
+            grants(lower_positive),
+            grants(lower_negative),
+            grants(upper_positive),
+            grants(upper_negative),
+        )
+        .unwrap()
+    }
+
+    const AGENT_ID_READ: &str = "env(?agent) @ ?agent : read : GOLEM_AGENT_ID";
+    const AGENT_TYPE_READ: &str = "env(?agent) @ ?agent : read : GOLEM_AGENT_TYPE";
+    const BOTH: [&str; 2] = ["GOLEM_AGENT_ID", "GOLEM_AGENT_TYPE"];
+
+    fn unreadable_identity_vars(
+        lower_positive: &[&str],
+        lower_negative: &[&str],
+        upper_positive: &[&str],
+        upper_negative: &[&str],
+    ) -> Vec<&'static str> {
+        let context = test_context();
+        let card = parsed_card(
+            lower_positive,
+            lower_negative,
+            upper_positive,
+            upper_negative,
+        );
+        let permissions = resolve_initial_permission(Some(card), &[], &context);
+        unreadable_agent_identity_env_vars(&permissions, &context)
+    }
+
+    #[test]
+    fn card_without_env_grant_reads_no_identity_var() {
+        assert_eq!(
+            unreadable_identity_vars(&[FILESYSTEM_READ, NETWORK_CONNECT], &[], &[], &[]),
+            BOTH
+        );
+    }
+
+    #[test]
+    fn card_with_both_identity_read_grants_reads_both() {
+        assert!(
+            unreadable_identity_vars(
+                &[FILESYSTEM_READ, AGENT_ID_READ, AGENT_TYPE_READ],
+                &[],
+                &[],
+                &[]
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn card_with_only_the_agent_id_read_grant_does_not_read_the_agent_type() {
+        assert_eq!(
+            unreadable_identity_vars(&[AGENT_ID_READ], &[], &[], &[]),
+            ["GOLEM_AGENT_TYPE"]
+        );
+    }
+
+    #[test]
+    fn card_with_env_read_of_any_variable_reads_both() {
+        assert!(unreadable_identity_vars(&[ENV_READ_ANY], &[], &[], &[]).is_empty());
+    }
+
+    #[test]
+    fn card_with_any_env_verb_and_variable_reads_both() {
+        assert!(
+            unreadable_identity_vars(&["env(?agent) @ ?agent : * : *"], &[], &[], &[]).is_empty()
+        );
+    }
+
+    #[test]
+    fn card_with_env_grant_on_every_agent_of_the_type_reads_both() {
+        assert!(
+            unreadable_identity_vars(
+                &["env(?component/Cart(*)) @ ?agent : read : *"],
+                &[],
+                &[],
+                &[]
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn card_with_env_grant_on_every_agent_of_another_type_reads_no_identity_var() {
+        assert_eq!(
+            unreadable_identity_vars(
+                &["env(?component/Other(*)) @ ?agent : read : *"],
+                &[],
+                &[],
+                &[]
+            ),
+            BOTH
+        );
+    }
+
+    #[test]
+    fn card_with_env_grant_for_another_variable_reads_no_identity_var() {
+        assert_eq!(
+            unreadable_identity_vars(
+                &["env(?agent) @ ?agent : read : GOLEM_AGENT_KEY"],
+                &[],
+                &[],
+                &[]
+            ),
+            BOTH
+        );
+    }
+
+    #[test]
+    fn card_with_env_grant_on_another_owner_reads_no_identity_var() {
+        assert_eq!(
+            unreadable_identity_vars(
+                &["env(?env/other-svc/Other(*)) @ ?agent : read : *"],
+                &[],
+                &[],
+                &[]
+            ),
+            BOTH
+        );
+    }
+
+    #[test]
+    fn card_with_env_grant_for_another_recipient_reads_no_identity_var() {
+        assert_eq!(
+            unreadable_identity_vars(
+                &["env(?agent) @ ?component/Other : read : *"],
+                &[],
+                &[],
+                &[]
+            ),
+            BOTH
+        );
+    }
+
+    #[test]
+    fn lower_bound_negative_grant_excludes_its_variable() {
+        assert_eq!(
+            unreadable_identity_vars(&[ENV_READ_ANY], &[AGENT_ID_READ], &[], &[]),
+            ["GOLEM_AGENT_ID"]
+        );
+    }
+
+    #[test]
+    fn upper_bound_negative_grant_excludes_its_variable() {
+        assert_eq!(
+            unreadable_identity_vars(&[ENV_READ_ANY], &[], &[], &[AGENT_TYPE_READ]),
+            ["GOLEM_AGENT_TYPE"]
+        );
+    }
+
+    #[test]
+    fn upper_bound_without_env_grant_excludes_both() {
+        assert_eq!(
+            unreadable_identity_vars(&[ENV_READ_ANY], &[], &[FILESYSTEM_READ], &[]),
+            BOTH
+        );
+    }
+
+    #[test]
+    fn default_card_reads_both() {
+        let context = test_context();
+        let permissions = resolve_initial_permission(None, &[], &context);
+
+        assert!(unreadable_agent_identity_env_vars(&permissions, &context).is_empty());
+    }
+
+    #[test]
+    fn only_scala_agent_types_do_not_read_identity_from_env() {
+        let with_language = |language: &str| AgentTypeSchema {
+            source_language: language.to_string(),
+            ..agent_type(AgentTypeKind::Regular, "Cart")
+        };
+
+        for language in ["rust", "typescript", "go", "moonbit", "", "unknown"] {
+            assert!(
+                agent_type_reads_identity_from_env(&with_language(language)),
+                "{language}"
+            );
+        }
+        assert!(!agent_type_reads_identity_from_env(&with_language("scala")));
     }
 
     fn test_context() -> RecipientMonomorphizationContext {
@@ -1251,6 +1535,10 @@ impl StructuredOutput for ComponentGetView {
 pub struct ComponentManifestTraceView {
     pub component_name: ComponentName,
     pub properties: ComponentLayerProperties,
+    /// The resolved layers of each agent type of the component. Empty when the component is not
+    /// built, because the agent types come from the built component.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub agents: BTreeMap<AgentTypeName, AgentLayerProperties>,
 }
 
 impl StructuredOutput for ComponentManifestTraceView {
@@ -1269,6 +1557,10 @@ impl StructuredOutput for ComponentManifestTraceView {
 impl TextOutput for ComponentManifestTraceView {
     fn log(&self) {
         log_manifest_trace_properties(&self.properties);
+        for (agent_type_name, properties) in &self.agents {
+            log_manifest_trace_agent_header(agent_type_name);
+            log_manifest_trace_properties(properties);
+        }
     }
 
     fn log_masked(self, config: MaskingConfig) -> anyhow::Result<()> {
@@ -1278,6 +1570,12 @@ impl TextOutput for ComponentManifestTraceView {
             let mut properties = serde_json::to_value(&self.properties)?;
             mask_component_layer_properties(&mut properties);
             log_manifest_trace_value(&properties);
+            for (agent_type_name, properties) in &self.agents {
+                let mut properties = serde_json::to_value(properties)?;
+                mask_component_layer_properties(&mut properties);
+                log_manifest_trace_agent_header(agent_type_name);
+                log_manifest_trace_value(&properties);
+            }
         }
         Ok(())
     }
@@ -1287,17 +1585,30 @@ impl ComponentManifestTraceView {
     fn to_masked_value(&self, config: MaskingConfig) -> anyhow::Result<Value> {
         let mut value = serde_json::to_value(self)?;
         if !config.show_secrets
-            && let Some(properties) = value
-                .as_object_mut()
-                .and_then(|object| object.get_mut("properties"))
+            && let Some(object) = value.as_object_mut()
         {
-            mask_component_layer_properties(properties);
+            if let Some(properties) = object.get_mut("properties") {
+                mask_component_layer_properties(properties);
+            }
+            if let Some(agents) = object.get_mut("agents").and_then(Value::as_object_mut) {
+                for properties in agents.values_mut() {
+                    mask_component_layer_properties(properties);
+                }
+            }
         }
         Ok(value)
     }
 }
 
-fn log_manifest_trace_properties(properties: &ComponentLayerProperties) {
+fn log_manifest_trace_agent_header(agent_type_name: &AgentTypeName) {
+    logln("");
+    logln(format!(
+        "Agent type {}:",
+        agent_type_name.0.log_color_highlight()
+    ));
+}
+
+fn log_manifest_trace_properties(properties: &impl Serialize) {
     let rendered = if SHOULD_COLORIZE.should_colorize() {
         to_colored_json(properties)
     } else {

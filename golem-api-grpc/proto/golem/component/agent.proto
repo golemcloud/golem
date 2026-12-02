@@ -4,10 +4,14 @@ package golem.component;
 
 import "golem/common/account_id.proto";
 import "golem/common/empty.proto";
+import "golem/common/environment.proto";
+import "golem/common/uuid.proto";
 import "golem/component/agent_files.proto";
 import "golem/component/plugin.proto";
+import "golem/http/http.proto";
 import "golem/worker/agent_config.proto";
 import "golem/worker/worker_id.proto";
+import "google/protobuf/timestamp.proto";
 
 enum AgentMode {
   DURABLE = 0;
@@ -16,7 +20,8 @@ enum AgentMode {
 
 message ReadOnlyConfig {
   CachePolicy cache_policy = 1;
-  bool uses_principal = 2;
+  reserved 2;
+  reserved "uses_principal";
 }
 
 message CachePolicy {
@@ -41,102 +46,45 @@ message HttpMountDetails {
   bool phantom_agent = 3;
   CorsOptions cors_options = 4;
   repeated PathSegment webhook_suffix = 5;
-  repeated FileMapping static_bindings = 6;
-  repeated FileMapping filesystem_bindings = 7;
+  repeated golem.http.FileMapping static_bindings = 6;
+  repeated golem.http.FileMapping filesystem_bindings = 7;
   // The name of a parameterless router method that returns the OpenAPI document as a string.
   optional string openapi_provider_method = 8;
-  repeated FileResponseHeader file_response_headers = 9;
-  optional PhantomIdBinding phantom_id_binding = 10;
+  repeated golem.http.FileResponseHeader file_response_headers = 9;
+  optional AgentIdBinding agent_id_binding = 10;
+  optional HttpCreateRoute create_route = 11;
 }
 
-message PhantomIdBinding {
+message HttpCreateRoute {
+  repeated PathSegment path = 1;
+}
+
+message AgentIdBinding {
   oneof source {
-    PhantomIdBindingDetails path = 1;
-    PhantomIdBindingDetails query = 2;
+    AgentIdBindingDetails path = 1;
+    AgentIdBindingDetails query = 2;
   }
 }
 
-message PhantomIdBindingDetails {
+message AgentIdBindingDetails {
   string name = 1;
-  bool optional = 2;
-}
-
-message FileResponseHeader {
-  string name = 1;
-  string value = 2;
-}
-
-message FileMapping {
-  oneof value {
-    ExactFileMapping exact = 1;
-    SubtreeFileMapping subtree = 2;
-  }
-}
-
-message ExactFileMapping {
-  repeated string public_path = 1;
-  string file_path = 2;
-}
-
-message SubtreeFileMapping {
-  repeated string public_prefix = 1;
-  string filesystem_root = 2;
 }
 
 message HttpEndpointDetails {
   HttpMethod http_method = 1;
   repeated PathSegment path_suffix = 2;
-  repeated HeaderVariable header_vars = 3;
-  repeated QueryVariable query_vars = 4;
+  repeated golem.http.HeaderVariable header_vars = 3;
+  repeated golem.http.QueryVariable query_vars = 4;
   optional AgentHttpAuthDetails auth_details = 5;
   CorsOptions cors_options = 6;
-  optional DurableStreamRouteOptions durable_streams = 7;
-}
-
-message DurableStreamRouteOptions {
-  repeated DurableStreamSlotOptions slots = 1;
-  optional bool allow_external_writes = 2;
-  optional bool allow_stream_delete = 3;
-  optional bool allow_invocation_delete = 4;
-  optional DurableStreamRouteLoadOptions load = 5;
-}
-
-message DurableStreamSlotOptions {
-  DurableStreamSlotSource source = 1;
-  optional string name = 2;
-  optional string content_type = 3;
-}
-
-message DurableStreamSlotSource {
-  oneof value {
-    string input = 1;
-    string output = 2;
-  }
-}
-
-message DurableStreamRouteLoadOptions {
-  optional uint32 max_concurrent_readers_per_stream = 1;
-  optional uint32 max_append_requests_per_second_per_stream = 2;
-}
-
-enum StandardHttpMethod {
-  STANDARD_HTTP_METHOD_UNSPECIFIED = 0;
-  STANDARD_HTTP_METHOD_GET = 1;
-  STANDARD_HTTP_METHOD_HEAD = 2;
-  STANDARD_HTTP_METHOD_POST = 3;
-  STANDARD_HTTP_METHOD_PUT = 4;
-  STANDARD_HTTP_METHOD_DELETE = 5;
-  STANDARD_HTTP_METHOD_CONNECT = 6;
-  STANDARD_HTTP_METHOD_OPTIONS = 7;
-  STANDARD_HTTP_METHOD_TRACE = 8;
-  STANDARD_HTTP_METHOD_PATCH = 9;
+  optional golem.http.DurableStreamRouteOptions durable_streams = 7;
+  optional golem.http.HttpRouteMode mode = 8;
 }
 
 message HttpMethod {
   oneof value {
-    StandardHttpMethod standard = 1;
-    string custom = 2;
-    golem.common.Empty any = 3;
+    golem.http.HttpMethod method = 1;
+    golem.common.Empty any = 2;
   }
 }
 
@@ -146,15 +94,9 @@ message CorsOptions {
 
 message PathSegment {
   oneof value {
-    LiteralSegment literal = 1;
+    golem.http.PathSegment segment = 1;
     SystemVariableSegment system_variable = 2;
-    PathVariable path_variable = 3;
-    PathVariable remaining_path_variable = 4;
   }
-}
-
-message LiteralSegment {
-  string value = 1;
 }
 
 message SystemVariableSegment {
@@ -165,20 +107,6 @@ enum SystemVariable {
   SYSTEM_VARIABLE_UNSPECIFIED = 0;
   SYSTEM_VARIABLE_AGENT_TYPE = 1;
   SYSTEM_VARIABLE_AGENT_VERSION = 2;
-}
-
-message PathVariable {
-  string variable_name = 1;
-}
-
-message HeaderVariable {
-  string header_name = 1;
-  string variable_name = 2;
-}
-
-message QueryVariable {
-  string query_param_name = 1;
-  string variable_name = 2;
 }
 
 message Snapshotting {
@@ -200,37 +128,117 @@ message AgentHttpAuthDetails {
   bool required = 1;
 }
 
+message Pair {
+  string issuer = 1;
+  string subject = 2;
+}
+
 message Principal {
+  reserved 1 to 4;
+  reserved "oidc", "golem_user";
   oneof value {
-    OidcPrincipal oidc = 1;
-    AgentPrincipal agent = 2;
-    GolemUserPrincipal golem_user = 3;
-    golem.common.Empty anonymous = 4;
+    UserPrincipal user = 5;
+    AccountPrincipal account = 6;
+    AgentPrincipal agent = 7;
+    ToolPrincipal tool = 8;
+    golem.common.Empty anonymous = 9;
   }
 }
 
-message OidcPrincipal {
-  string sub = 1;
-  string issuer = 2;
+message UserPrincipal {
+  Pair pair = 1;
+  string claims = 2;
+  google.protobuf.Timestamp authenticated_at = 3;
+}
 
-  optional string email = 3;
-  optional string name = 4;
-  optional bool email_verified = 5;
+enum AccountAuthentication {
+  ACCOUNT_AUTHENTICATION_UNSPECIFIED = 0;
+  ACCOUNT_AUTHENTICATION_API_TOKEN = 1;
+  ACCOUNT_AUTHENTICATION_BOOTSTRAP_TOKEN = 2;
+  ACCOUNT_AUTHENTICATION_SIGN_IN = 3;
+}
 
-  optional string given_name = 6;
-  optional string family_name = 7;
-  optional string picture = 8;
-  optional string preferred_username = 9;
-
-  string claims = 10;
+message AccountPrincipal {
+  string issuer = 1;
+  golem.common.AccountId account_id = 2;
+  AccountAuthentication authentication = 3;
 }
 
 message AgentPrincipal {
-  golem.worker.AgentId agent_id = 1;
+  string issuer = 1;
+  golem.worker.AgentId agent_id = 2;
+  golem.common.UUID fingerprint = 3;
+  string agent_type = 4;
+  golem.common.EnvironmentId environment_id = 5;
 }
 
-message GolemUserPrincipal {
-  golem.common.AccountId account_id = 1;
+message ToolPrincipal {
+  string issuer = 1;
+  golem.common.EnvironmentId environment_id = 2;
+  string tool_name = 3;
+}
+
+message TokenProvenance {
+  golem.common.UUID id = 1;
+  optional Pair maker = 2;
+}
+
+message Caller {
+  Principal original = 1;
+  // Absent when the immediate principal is the same as the original one.
+  Principal immediate = 2;
+  repeated TokenProvenance tokens = 3;
+}
+
+// The public form of a caller, as a reader of an oplog sees it.
+message PublicCaller {
+  PublicPrincipal original = 1;
+  // Absent when the immediate principal is the same as the original one. The decoder rebuilds
+  // both roles.
+  PublicPrincipal immediate = 2;
+  repeated PublicTokenProvenance tokens = 3;
+}
+
+message PublicPrincipal {
+  oneof value {
+    PublicUserPrincipal user = 1;
+    PublicAccountPrincipal account = 2;
+    PublicAgentPrincipal agent = 3;
+    PublicToolPrincipal tool = 4;
+    golem.common.Empty anonymous = 5;
+  }
+}
+
+message PublicUserPrincipal {
+  Pair pair = 1;
+  google.protobuf.Timestamp authenticated_at = 2;
+  // The claim set as the text of one JSON object, exactly as Golem received it. Absent unless
+  // the reader asked for the claims.
+  optional string claims = 3;
+}
+
+message PublicAccountPrincipal {
+  Pair pair = 1;
+  golem.common.AccountId account_id = 2;
+  AccountAuthentication authentication = 3;
+}
+
+message PublicAgentPrincipal {
+  Pair pair = 1;
+  golem.worker.AgentId agent_id = 2;
+  string agent_type = 3;
+  golem.common.EnvironmentId environment_id = 4;
+}
+
+message PublicToolPrincipal {
+  Pair pair = 1;
+  golem.common.EnvironmentId environment_id = 2;
+  string tool_name = 3;
+}
+
+message PublicTokenProvenance {
+  golem.common.UUID id = 1;
+  optional Pair maker = 2;
 }
 
 enum AgentConfigSource {
