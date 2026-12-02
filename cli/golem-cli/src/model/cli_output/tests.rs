@@ -6247,17 +6247,21 @@ fn arb_invocation_summary() -> BoxedStrategy<golem_client::model::InvocationSumm
         proptest::option::of(arb_small_string()),
         proptest::option::of(arb_datetime()),
         arb_datetime(),
+        any::<bool>(),
     )
         .prop_map(
-            |(uuid, agent, state, kind, operation, accepted_at, changed_at)| InvocationSummary {
-                invocation_id: format!("{agent}.{uuid}"),
-                agent_id: agent,
-                environment_id: uuid,
-                state,
-                kind,
-                operation,
-                accepted_at,
-                changed_at,
+            |(uuid, agent, state, kind, operation, accepted_at, changed_at, cancel_requested)| {
+                InvocationSummary {
+                    invocation_id: format!("{agent}.{uuid}"),
+                    agent_id: agent,
+                    environment_id: uuid,
+                    state,
+                    kind,
+                    operation,
+                    accepted_at,
+                    changed_at,
+                    cancel_requested,
+                }
             },
         )
         .boxed()

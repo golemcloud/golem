@@ -125,7 +125,7 @@ object WasmRpcApiSpec extends ZIOSpecDefault {
         rawInvocation(
           status = () => rejected("not-found", "gone"),
           awaitResult = () => rejected("cancelled", "withdrawn"),
-          cancel = () => rejected("cannot-cancel-running", "running")
+          cancel = () => rejected("denied", "not the starter")
         )
       )
       for {
@@ -135,7 +135,7 @@ object WasmRpcApiSpec extends ZIOSpecDefault {
       } yield assertTrue(
         status.contains(AgentRpcError.NotFound("gone")),
         result.contains(AgentRpcError.Cancelled("withdrawn")),
-        cancel.contains(AgentRpcError.CannotCancelRunning("running"))
+        cancel.contains(AgentRpcError.Denied("not the starter"))
       )
     }
   )

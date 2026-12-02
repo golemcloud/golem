@@ -396,10 +396,6 @@ impl From<WorkerExecutorError> for ApiEndpointError {
             WorkerExecutorError::InvocationCancelled => {
                 Self::conflict(api::error_code::INVOCATION_CANCELLED, error)
             }
-            // Until running invocations can be cancelled, this is a conflict instead of `202`.
-            WorkerExecutorError::CannotCancelRunningInvocation => {
-                Self::conflict(api::error_code::CANNOT_CANCEL_RUNNING_INVOCATION, error)
-            }
             WorkerExecutorError::InvocationFailed { error, stderr } => Self::internal_worker(
                 api::error_code::INTERNAL_AGENT_EXECUTION_FAILED,
                 "Invocation Failed".to_string(),
@@ -891,21 +887,12 @@ mod tests {
     }
 
     #[test]
-    fn cancelled_and_running_cancel_map_to_distinct_conflicts() {
-        for (error, code) in [
-            (
-                WorkerExecutorError::InvocationCancelled,
-                api::error_code::INVOCATION_CANCELLED,
-            ),
-            (
-                WorkerExecutorError::CannotCancelRunningInvocation,
-                api::error_code::CANNOT_CANCEL_RUNNING_INVOCATION,
-            ),
-        ] {
-            match ApiEndpointError::from(error) {
-                ApiEndpointError::Conflict(Json(body)) => assert_eq!(body.code, code),
-                other => panic!("expected Conflict, got: {other:?}"),
+    fn a_cancelled_invocation_maps_to_its_conflict() {
+        match ApiEndpointError::from(WorkerExecutorError::InvocationCancelled) {
+            ApiEndpointError::Conflict(Json(body)) => {
+                assert_eq!(body.code, api::error_code::INVOCATION_CANCELLED)
             }
+            other => panic!("expected Conflict, got: {other:?}"),
         }
     }
 

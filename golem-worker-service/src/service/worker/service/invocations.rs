@@ -546,12 +546,10 @@ impl WorkerService {
             )
             .await?;
         // The executor rejects an unknown ID as an invalid request, so the ID is resolved first.
-        let summary = self
-            .invocation_summary(environment_id, &agent_id, invocation_id, auth_ctx.clone())
+        // A terminal invocation is still asked: a request after its result reaches the
+        // background work that runs until it settles.
+        self.invocation_summary(environment_id, &agent_id, invocation_id, auth_ctx.clone())
             .await?;
-        if summary.state.is_terminal() {
-            return Ok(summary);
-        }
         self.worker_client
             .cancel_invocation(
                 &agent_id,
@@ -839,6 +837,7 @@ fn summary_from_proto(
         changed_at: golem_common::model::poem::datetime::OpenApiTimestamp(timestamp(
             summary.changed_at.ok_or_else(|| invalid("change time"))?,
         )?),
+        cancel_requested: summary.cancel_requested,
     })
 }
 

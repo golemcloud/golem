@@ -1238,11 +1238,13 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .any(|pending| pending.has_idempotency_key(&idempotency_key));
         // An ephemeral target runs one invocation. Once its execution began, its constructor
         // runs for that invocation, so the invocation counts as started: withdrawing it would
-        // leave the target with a constructor and no method.
-        let started = status
-            .running
-            .get(&idempotency_key)
-            .is_some_and(|running| running.accepts_cancel_request())
+        // leave the target with a constructor and no method. An agent that exited or failed for
+        // good runs no more code, so its failed invocation records no request.
+        let started = (!super::invocations::runs_no_more(&status)
+            && status
+                .running
+                .get(&idempotency_key)
+                .is_some_and(|running| running.accepts_cancel_request()))
             || (pending
                 && self.agent_mode() == AgentMode::Ephemeral
                 && status.ephemeral_execution_begun);

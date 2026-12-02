@@ -94,8 +94,9 @@ export type InvocationStatus = AgentHost.InvocationStatus
  * Closing the scope that owns the handle, or interrupting `awaitResult`, only detaches: the
  * invocation keeps running.
  *
- * `trigger` and `schedule` reject methods with streams, and never send a scope card. Cancelling
- * a running invocation is not supported: `cancel` fails with `RpcCannotCancelRunning`.
+ * `trigger` and `schedule` reject methods with streams, and never send a scope card. `cancel`
+ * withdraws an invocation that has not started, and asks a running one to stop: its code
+ * observes the request and decides when to return.
  *
  * @since 1.6.0
  * @category models
@@ -109,14 +110,16 @@ export interface Invocation<A, E = never> {
   readonly status: Effect.Effect<InvocationStatus, RemoteCallError>
   /**
    * Awaits the result without starting, resuming or resubmitting the invocation. Fails with
-   * `RpcCancelled` when the invocation was cancelled before it started. Interruption only
-   * detaches.
+   * `RpcCancelled` when the invocation was withdrawn before it started, or ended early because a
+   * cancel request reached it. Interruption only detaches.
    */
   readonly awaitResult: Effect.Effect<A, RemoteCallError | E>
   /**
-   * Withdraws the invocation if it has not started yet, and succeeds with `true`. Succeeds with
-   * `false` when it already finished or was already cancelled, and fails with
-   * `RpcCannotCancelRunning` when it is running.
+   * Withdraws the invocation if it has not started yet, and succeeds with `true`. When it has
+   * started, records a cancel request, which the invocation's code observes, and succeeds with
+   * `true`, also when a request was already recorded; the invocation keeps running until its code
+   * returns. Succeeds with `false` when the invocation already finished and its background work
+   * ended, or was already withdrawn.
    */
   readonly cancel: Effect.Effect<boolean, RemoteCallError>
 }

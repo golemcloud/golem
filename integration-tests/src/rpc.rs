@@ -26,5 +26,4 @@ pub enum RpcCallOutcome {
     RemoteInternalError { details: String },
     Conflict { details: String },
     Cancelled { details: String },
-    CannotCancelRunning { details: String },
 }

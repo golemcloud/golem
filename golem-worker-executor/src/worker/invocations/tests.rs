@@ -405,6 +405,7 @@ fn listed(
         accepted_at: Some(Timestamp::from(1)),
         changed_at: Timestamp::from(last_change * 10),
         last_change: index(last_change),
+        cancel_requested: false,
     }
 }
 

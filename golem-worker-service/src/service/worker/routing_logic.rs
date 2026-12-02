@@ -402,7 +402,6 @@ impl From<WorkerExecutorError> for ResponseMapResult {
             | WorkerExecutorError::AgentNeverLive { .. }
             | WorkerExecutorError::CreateIdempotencyKeyConflict { .. }
             | WorkerExecutorError::InvocationCancelled
-            | WorkerExecutorError::CannotCancelRunningInvocation
             | WorkerExecutorError::ComponentNotFound { .. } => {
                 ResponseMapResult::Expected(error.into())
             }

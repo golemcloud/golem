@@ -386,11 +386,9 @@ impl RustRuntimeConfig {
                         /// Observing or cancelling an invocation needs the caller to be the
                         /// starter of the invocation or a manager of its target.
                         PermissionDenied { message: String },
-                        /// The awaited invocation was cancelled.
+                        /// The awaited invocation was cancelled: withdrawn before it started, or
+                        /// ended early because a cancel request reached it.
                         Cancelled { message: String },
-                        /// The invocation is already running, and running invocations cannot be
-                        /// cancelled.
-                        CannotCancelRunning { message: String },
                     }
 
                     impl From<golem_rust::golem_agentic::golem::agent::host::RpcError> for ClientError {
@@ -406,7 +404,6 @@ impl RustRuntimeConfig {
                                 golem_rust::GolemReflectError::Conflict(message) => ClientError::Conflict { message },
                                 golem_rust::GolemReflectError::Denied(message) => ClientError::PermissionDenied { message },
                                 golem_rust::GolemReflectError::Cancelled(message) => ClientError::Cancelled { message },
-                                golem_rust::GolemReflectError::CannotCancelRunning(message) => ClientError::CannotCancelRunning { message },
                                 golem_rust::GolemReflectError::SchemaEncode(message) => ClientError::SchemaEncodeFailed { message },
                                 golem_rust::GolemReflectError::SchemaDecode(message) => ClientError::SchemaDecodeFailed { message },
                                 error => ClientError::RpcFailed { message: error.to_string() },

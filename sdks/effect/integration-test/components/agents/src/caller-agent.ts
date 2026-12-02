@@ -119,7 +119,7 @@ export const Caller = defineAgent({
           runningStatus = yield* slow.status
         }
         const cancelRunning = yield* slow.cancel.pipe(
-          Effect.match({ onFailure: errorTag, onSuccess: (b) => `unexpected:${String(b)}` }),
+          Effect.match({ onFailure: errorTag, onSuccess: (b) => String(b) }),
         )
         const slowValue = yield* slow.awaitResult
 

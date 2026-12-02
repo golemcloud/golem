@@ -1424,7 +1424,7 @@ enum HandleAnswer {
     Status { status: String },
     Value { value: u64 },
     Unit,
-    Cancel { withdrawn: bool },
+    Cancel { cancelled: bool },
     Error { error: RpcCallOutcome },
 }
 
@@ -1520,16 +1520,11 @@ async fn guest_invocation_handles_reach_a_target_on_another_executor(
         }
     })
     .await??;
-    let refused = probe_answer(&user, &component, &probe_key, "held_cancel", data_value!()).await?;
-    assert!(
-        matches!(
-            refused,
-            HandleAnswer::Error {
-                error: RpcCallOutcome::CannotCancelRunning { .. }
-            }
-        ),
-        "{refused:?}"
-    );
+    for _ in 0..2 {
+        let requested =
+            probe_answer(&user, &component, &probe_key, "held_cancel", data_value!()).await?;
+        assert_eq!(requested, HandleAnswer::Cancel { cancelled: true });
+    }
     let withdrawn = probe_answer(
         &user,
         &component,
@@ -1538,7 +1533,7 @@ async fn guest_invocation_handles_reach_a_target_on_another_executor(
         data_value!(pending.clone()),
     )
     .await?;
-    assert_eq!(withdrawn, HandleAnswer::Cancel { withdrawn: true });
+    assert_eq!(withdrawn, HandleAnswer::Cancel { cancelled: true });
     let cancelled = probe_answer(
         &user,
         &component,
@@ -1564,7 +1559,7 @@ async fn guest_invocation_handles_reach_a_target_on_another_executor(
         data_value!(pending.clone()),
     )
     .await?;
-    assert_eq!(repeated, HandleAnswer::Cancel { withdrawn: false });
+    assert_eq!(repeated, HandleAnswer::Cancel { cancelled: false });
 
     user.complete_promise(&counter.environment_id, &promise, vec![])
         .await?;
@@ -1592,7 +1587,7 @@ async fn guest_invocation_handles_reach_a_target_on_another_executor(
         data_value!(running.clone()),
     )
     .await?;
-    assert_eq!(after_completion, HandleAnswer::Cancel { withdrawn: false });
+    assert_eq!(after_completion, HandleAnswer::Cancel { cancelled: false });
     assert_eq!(
         user.invoke_and_await_agent(&component, &counter_key, "get_value", data_value!())
             .await?

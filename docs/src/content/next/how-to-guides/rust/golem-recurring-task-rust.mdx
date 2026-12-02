@@ -108,8 +108,8 @@ if let Some(id) = self.pending.take() {
 ```
 
 `cancel` returns `true` when it withdrew the tick before it started and `false` when the tick
-already finished or was already cancelled. It fails with `GolemReflectError::CannotCancelRunning`
-for a running invocation; the agent runs one invocation at a time, so its own pending tick is not
+already finished or was already withdrawn. For a running invocation it records a cancel request,
+which the invocation's code observes; the agent runs one invocation at a time, so its own pending tick is not
 running while `stop` runs. The agent that scheduled the tick may cancel it; other callers need
 management permission. Keep the state flag as well: a tick whose ID is not in `self.pending`,
 for example one started from the CLI, still exits without doing work. Keep only one pending tick

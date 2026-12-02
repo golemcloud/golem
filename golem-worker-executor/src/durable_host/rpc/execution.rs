@@ -74,8 +74,7 @@ pub fn classify_rpc_error(err: &InternalRpcError) -> HostFailureKind {
         | InternalRpcError::NotFound { .. }
         | InternalRpcError::RemoteAgentError { .. }
         | InternalRpcError::Conflict { .. }
-        | InternalRpcError::Cancelled { .. }
-        | InternalRpcError::CannotCancelRunning { .. } => HostFailureKind::Permanent,
+        | InternalRpcError::Cancelled { .. } => HostFailureKind::Permanent,
         InternalRpcError::RemoteInternalError { .. } => HostFailureKind::Transient,
     }
 }

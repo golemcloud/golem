@@ -407,10 +407,6 @@ pub enum RpcError {
     Cancelled {
         details: String,
     },
-    /// A cancellation found the invocation already running.
-    CannotCancelRunning {
-        details: String,
-    },
 }
 
 impl From<SerializableRpcError> for RpcError {
@@ -425,9 +421,6 @@ impl From<SerializableRpcError> for RpcError {
             SerializableRpcError::RemoteAgentError { error } => Self::RemoteAgentError { error },
             SerializableRpcError::Conflict { details } => Self::Conflict { details },
             SerializableRpcError::Cancelled { details } => Self::Cancelled { details },
-            SerializableRpcError::CannotCancelRunning { details } => {
-                Self::CannotCancelRunning { details }
-            }
         }
     }
 }
@@ -446,9 +439,6 @@ impl From<RpcError> for SerializableRpcError {
             }
             RpcError::Conflict { details } => SerializableRpcError::Conflict { details },
             RpcError::Cancelled { details } => SerializableRpcError::Cancelled { details },
-            RpcError::CannotCancelRunning { details } => {
-                SerializableRpcError::CannotCancelRunning { details }
-            }
         }
     }
 }
@@ -465,9 +455,6 @@ impl Display for RpcError {
             RpcError::RemoteAgentError { error } => write!(f, "Remote agent error: {error}"),
             RpcError::Conflict { details } => write!(f, "Conflict: {details}"),
             RpcError::Cancelled { details } => write!(f, "Cancelled: {details}"),
-            RpcError::CannotCancelRunning { details } => {
-                write!(f, "Cannot cancel a running invocation: {details}")
-            }
         }
     }
 }
@@ -519,11 +506,6 @@ impl From<WorkerExecutorError> for RpcError {
             error @ WorkerExecutorError::InvocationCancelled => RpcError::Cancelled {
                 details: error.to_string(),
             },
-            error @ WorkerExecutorError::CannotCancelRunningInvocation => {
-                RpcError::CannotCancelRunning {
-                    details: error.to_string(),
-                }
-            }
             WorkerExecutorError::InvalidRequest { details } => RpcError::RemoteAgentError {
                 error: Box::new(ModelAgentError::InvalidInput(details)),
             },
@@ -559,7 +541,6 @@ impl From<crate::preview2::golem::agent::host::RpcError> for RpcError {
             WitRpcError::RemoteInternalError(details) => Self::RemoteInternalError { details },
             WitRpcError::Conflict(details) => Self::Conflict { details },
             WitRpcError::Cancelled(details) => Self::Cancelled { details },
-            WitRpcError::CannotCancelRunning(details) => Self::CannotCancelRunning { details },
             WitRpcError::RemoteAgentError(err) => {
                 match golem_common::schema::agent::wit::decode_agent_error(err) {
                     Ok(error) => Self::RemoteAgentError {
@@ -583,7 +564,6 @@ impl From<RpcError> for crate::preview2::golem::agent::host::RpcError {
             RpcError::RemoteInternalError { details } => Self::RemoteInternalError(details),
             RpcError::Conflict { details } => Self::Conflict(details),
             RpcError::Cancelled { details } => Self::Cancelled(details),
-            RpcError::CannotCancelRunning { details } => Self::CannotCancelRunning(details),
             RpcError::RemoteAgentError { error } => {
                 match golem_common::schema::agent::wit::encode_agent_error(&error) {
                     Ok(error) => Self::RemoteAgentError(error),

@@ -51,6 +51,7 @@ use self::progress::Ticker;
 use crate::agent_help_hints::is_agent_help_enabled;
 use crate::command_handler::Handlers;
 use crate::command_handler::interactive::stdin_is_terminal;
+use crate::command_handler::invocation;
 use crate::command_handler::tool::ToolOwner;
 use crate::context::Context;
 use crate::error::service::{MapServiceError, ServiceError, ServiceErrorKind};
@@ -232,9 +233,13 @@ async fn within<T>(
     }
 }
 
-/// Asks Golem to cancel the call under its accepted key. True when the call was still queued and
-/// is now cancelled; Golem does not stop a call that has started.
-async fn cancel_call(ctx: &Arc<Context>, owner: &ToolOwner, key: &CallKey) -> anyhow::Result<bool> {
+/// Asks Golem to cancel the call under its accepted key, and reads what the call's state is
+/// after the request. A call that has started only records the request and runs on.
+async fn cancel_call(
+    ctx: &Arc<Context>,
+    owner: &ToolOwner,
+    key: &CallKey,
+) -> anyhow::Result<CancelOutcome> {
     let agent = owner
         .agent_id
         .as_ref()
@@ -242,7 +247,7 @@ async fn cancel_call(ctx: &Arc<Context>, owner: &ToolOwner, key: &CallKey) -> an
     let accepted = key
         .accepted()
         .ok_or_else(|| anyhow!("the server had not accepted the command"))?;
-    Ok(ctx
+    let answer = ctx
         .golem_clients()
         .await?
         .invocation
@@ -250,9 +255,13 @@ async fn cancel_call(ctx: &Arc<Context>, owner: &ToolOwner, key: &CallKey) -> an
             &owner.environment.environment_id.0,
             &format!("{agent}.{accepted}"),
         )
-        .await
-        .map(|invocation| invocation.state == golem_client::model::InvocationState::Cancelled)
-        .map_service_error()?)
+        .await;
+    let summary = invocation::cancel_answer(answer).map_service_error()?;
+    Ok(match summary.state {
+        golem_client::model::InvocationState::Cancelled => CancelOutcome::Cancelled,
+        state if invocation::is_terminal(&state) => CancelOutcome::Finished,
+        _ => CancelOutcome::Running { error: None },
+    })
 }
 
 impl SshCommandHandler {
@@ -991,19 +1000,13 @@ impl SshCommandHandler {
     async fn cancel(&self, session: &Session, key: &CallKey) -> CancelOutcome {
         let request = cancel_call(&self.ctx, &session.owner, key);
         classify_cancel(match tokio::time::timeout(CANCEL_WAIT, request).await {
-            Ok(Ok(cancelled)) => Ok(cancelled),
-            Ok(Err(error)) => Err((
-                error
-                    .downcast_ref::<ServiceError>()
-                    .and_then(|error| error.error_code())
-                    .map(str::to_string),
-                match error_response(&error) {
-                    Some((_, _, messages)) if !messages.is_empty() => messages.join("; "),
-                    Some((_, rendered, _)) => rendered,
-                    None => format!("{error:#}"),
-                },
-            )),
-            Err(_) => Err((None, "no answer to the cancel request".to_string())),
+            Ok(Ok(outcome)) => Ok(outcome),
+            Ok(Err(error)) => Err(match error_response(&error) {
+                Some((_, _, messages)) if !messages.is_empty() => messages.join("; "),
+                Some((_, rendered, _)) => rendered,
+                None => format!("{error:#}"),
+            }),
+            Err(_) => Err("no answer to the cancel request".to_string()),
         })
     }
 

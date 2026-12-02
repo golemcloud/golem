@@ -458,7 +458,7 @@ Awaited RPC methods and scoped client helpers are generated as `async`. `trigger
 return an `@rpc.Invocation[T]` handle (`id`, `status`, `await_result`, `cancel`, `drop`), and
 `get_<m>_invocation(id)` rebuilds a handle from its ID. The ID only locates the invocation; the
 target authorizes every operation for the recorded starter or a manager. Dropping a handle only
-detaches, a running invocation cannot be cancelled (`RpcError::CannotCancelRunning`), and trigger
+detaches, `cancel` records a cancel request for a running invocation, which its code observes, and trigger
 and schedule never attach a scope card and are not generated for stream-bearing methods. A remote
 RPC failure raises the typed `@agentHost.RpcError`.
 

@@ -46,7 +46,7 @@ for {
 - The ID only locates the invocation; it is not authority. Only the agent that started the invocation, or a caller with the applicable management permission, can observe or cancel it; others fail with `AgentRpcError.Denied`.
 - Store `invocation.id` to await the result in a later invocation of the same agent: `Invocation.get[Out](id).awaitResult()`. `Invocation.get` makes no remote call; `Out` must have a `Schema`.
 - Dropping the handle, or not awaiting `awaitResult()`, only detaches: the invocation keeps running.
-- `cancel()` withdraws the invocation if it has not started and returns `true`; it returns `false` when the invocation already finished or was already cancelled. Cancelling a running invocation is not supported: it fails with `AgentRpcError.CannotCancelRunning`.
+- `cancel()` withdraws the invocation if it has not started and returns `true`; for a running invocation it records a cancel request, which the invocation's code observes, and returns `true` as well. It returns `false` when the invocation already finished or was already withdrawn.
 - `awaitResult()` of a cancelled invocation fails with `AgentRpcError.Cancelled`; unknown or deleted work fails with `AgentRpcError.NotFound`.
 
 ## When to Use

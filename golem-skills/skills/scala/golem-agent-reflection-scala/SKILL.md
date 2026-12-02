@@ -148,8 +148,8 @@ and caller-defined `trigger` and `schedule` return
 `Future[Either[GolemReflectError, Invocation[Output]]]`, where `Invocation` is
 the `golem.runtime.rpc.Invocation` handle (`id`, `status()`, `awaitResult()`,
 `cancel()`); its operations fail with `AgentRpcException`. The handle's ID is a
-locator, not authority; dropping the handle only detaches; a running
-invocation cannot be cancelled. Reflected live streams are supported by
+locator, not authority; dropping the handle only detaches; `cancel()` on a
+running invocation records a cancel request, which its code observes. Reflected live streams are supported by
 awaited value calls. Trigger and scheduled discovered or caller-defined calls
 reject methods whose input or output schema contains a stream, and never lend
 a scope card.

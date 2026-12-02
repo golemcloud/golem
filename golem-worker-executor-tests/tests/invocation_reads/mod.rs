@@ -636,6 +636,13 @@ async fn invocation_handle_wait_does_not_resume_an_interrupted_target(
     assert_eq!(entries.len(), 1);
     let key = id_of(&entries[0]);
     assert_eq!(state_of(&entries[0]), InvocationLifecycleState::Waiting);
+    // A waiting invocation has started, so a cancel records a request and answers `true`.
+    assert!(matches!(
+        handle_success(
+            &handle_operation(&executor, &target, &target.agent_id, key, Operation::Cancel).await?
+        ),
+        Some(success::Result::Cancelled(true))
+    ));
     executor.interrupt(&target).await?;
     executor
         .wait_for_status(&target, AgentStatus::Interrupted, CALL_TIMEOUT)

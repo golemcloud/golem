@@ -80,7 +80,7 @@ describe("DynamicClient", () => {
       const events: string[] = []
       const scheduledHandle = {
         ...fakeRpcInvocation("agent", undefined, events),
-        cancel: () => Promise.reject({ tag: "cannot-cancel-running", val: "running" }),
+        cancel: () => Promise.reject({ tag: "denied", val: "not the starter" }),
       }
       const connection = {
         trigger: async () => fakeRpcInvocation("agent", tree, events),
@@ -102,8 +102,8 @@ describe("DynamicClient", () => {
             .schedule({ seconds: 1n, nanoseconds: 0 }, tree)
           expect(scheduled.id).toEqual(sdkInvocationMetadata("agent").invocationId)
           expect(yield* Effect.flip(scheduled.cancel)).toEqual({
-            _tag: "RpcCannotCancelRunning",
-            reason: "running",
+            _tag: "RpcCallError",
+            cause: { tag: "denied", val: "not the starter" },
           })
           expect(events).toEqual(["handle-cancel"])
         }),

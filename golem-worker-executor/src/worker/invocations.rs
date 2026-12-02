@@ -72,6 +72,9 @@ pub struct InvocationListEntry {
     /// The oplog index of the last change of its state. Inside one agent this is the order of
     /// the changes.
     pub last_change: OplogIndex,
+    /// Whether a recorded cancel request is in effect: from the request until the invocation
+    /// and its background work end. A request is a flag, never a state.
+    pub cancel_requested: bool,
 }
 
 impl InvocationListEntry {
@@ -91,6 +94,7 @@ impl InvocationListEntry {
             operation: position.operation,
             accepted_at: position.accepted_at.map(Timestamp::rounded),
             changed_at: position.changed_at.rounded(),
+            cancel_requested: false,
         }
     }
 
@@ -109,6 +113,7 @@ impl InvocationListEntry {
             accepted_at: Some(pending.timestamp.rounded()),
             changed_at: pending.timestamp.rounded(),
             last_change: pending.oplog_index,
+            cancel_requested: false,
         }
     }
 
@@ -124,10 +129,7 @@ impl InvocationListEntry {
             return None;
         };
         let state = match status.status {
-            AgentStatus::Failed if status.last_error_kind != Some(OplogErrorKind::Recovery) => {
-                InvocationState::Failed
-            }
-            AgentStatus::Exited => InvocationState::Failed,
+            _ if runs_no_more(status) => InvocationState::Failed,
             AgentStatus::Interrupted => InvocationState::Interrupted,
             AgentStatus::Suspended => InvocationState::Waiting,
             AgentStatus::Retrying => InvocationState::Retrying,
@@ -141,7 +143,19 @@ impl InvocationListEntry {
             accepted_at: Some(running.request().accepted_at.rounded()),
             changed_at: last_change_at.rounded(),
             last_change: *last_change,
+            cancel_requested: false,
         })
+    }
+}
+
+/// Whether the agent exited or failed for good: it runs no more code, so its running invocation
+/// has failed and a cancel request of it would reach nothing. A failure during recovery is not
+/// final.
+pub(crate) fn runs_no_more(status: &AgentStatusRecord) -> bool {
+    match status.status {
+        AgentStatus::Failed => status.last_error_kind != Some(OplogErrorKind::Recovery),
+        AgentStatus::Exited => true,
+        _ => false,
     }
 }
 
@@ -781,6 +795,10 @@ pub(crate) fn merge_invocations(
         entry.state = InvocationState::Failed;
         entry.changed_at = failed_at.rounded();
         entry.last_change = failure_index;
+    }
+    let agent_runs = !runs_no_more(status);
+    for entry in &mut entries {
+        entry.cancel_requested = agent_runs && status.cancel_requests.contains_key(&entry.key);
     }
     entries.sort_by(|left, right| {
         right

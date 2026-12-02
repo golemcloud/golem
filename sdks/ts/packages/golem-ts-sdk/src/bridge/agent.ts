@@ -48,10 +48,11 @@ export type RemoteCallErrorCause<Value = TypedSchemaValue> =
    * derives has another key.
    */
   | { readonly tag: 'conflict'; readonly details: string }
-  /** The awaited invocation was cancelled before it started. */
-  | { readonly tag: 'cancelled'; readonly details: string }
-  /** A cancellation found the invocation already running. */
-  | { readonly tag: 'cannot-cancel-running'; readonly details: string };
+  /**
+   * The awaited invocation was withdrawn before it started, or ended early because a cancel
+   * request reached it.
+   */
+  | { readonly tag: 'cancelled'; readonly details: string };
 
 export class RemoteCallError<Value = TypedSchemaValue> extends Error {
   readonly _tag = 'RemoteCallError';
@@ -154,9 +155,8 @@ let mapInvocationOutput: <T, U>(invocation: Invocation<T>, f: (value: T) => U) =
  * {@link Invocation.awaitResult}, only detaches: the invocation keeps running.
  *
  * `trigger` and `schedule` reject methods with stream inputs or outputs, and never send a scope
- * card.
- * Cancelling a running invocation is not supported: {@link Invocation.cancel} fails with
- * `cannot-cancel-running`.
+ * card. {@link Invocation.cancel} withdraws an invocation that has not started, and asks a
+ * running one to stop: its code observes the request and decides when to return.
  */
 export class Invocation<T> {
   /** The ID of the invocation. */
@@ -236,9 +236,11 @@ export class Invocation<T> {
   }
 
   /**
-   * Withdraws the invocation if it has not started yet, and resolves to `true`. Resolves to
-   * `false` when the invocation already finished or was already cancelled, and rejects with a
-   * `cannot-cancel-running` {@link RemoteCallError} when it is running.
+   * Withdraws the invocation if it has not started yet, and resolves to `true`. When it has
+   * started, records a cancel request, which the invocation's code observes, and resolves to
+   * `true`, also when a request was already recorded; the invocation keeps running until its code
+   * returns. Resolves to `false` when the invocation already finished and its background work
+   * ended, or was already withdrawn.
    */
   async cancel(): Promise<boolean> {
     try {
@@ -399,7 +401,6 @@ function isRpcError(error: unknown): error is RpcError {
     case 'remote-agent-error':
     case 'conflict':
     case 'cancelled':
-    case 'cannot-cancel-running':
       return true;
     default:
       return false;
@@ -421,7 +422,6 @@ function mapRemoteCallErrorCause<Value>(
     case 'remote-internal-error':
     case 'conflict':
     case 'cancelled':
-    case 'cannot-cancel-running':
       return { tag: error.tag, details: error.val };
     case 'remote-agent-error':
       return { tag: error.tag, error: mapRemoteAgentError(error.val, decode) };
@@ -438,7 +438,6 @@ function isRemoteCallErrorCause(cause: unknown): cause is RemoteCallErrorCause {
     case 'remote-internal-error':
     case 'conflict':
     case 'cancelled':
-    case 'cannot-cancel-running':
       return typeof tagged.details === 'string';
     case 'remote-agent-error':
       return isRemoteAgentError(tagged.error);

@@ -438,7 +438,10 @@ async fn cancellation_racing_start_reports_withdrawal_only_without_a_method_effe
         };
         released?;
         let cancelled = cancelled?;
-        let Some(&success::Result::Cancelled(accepted)) = handle_success(&cancelled) else {
+        // `true` answers both a withdrawal and a request recorded for a started invocation,
+        // which ignores it; `false` answers a cancel after the invocation completed. Only the
+        // oplog tells a withdrawal apart.
+        let Some(&success::Result::Cancelled(answered_true)) = handle_success(&cancelled) else {
             anyhow::bail!("unexpected cancellation outcome: {cancelled:?}");
         };
         let observed = within(
@@ -447,37 +450,47 @@ async fn cancellation_racing_start_reports_withdrawal_only_without_a_method_effe
             handle_operation(&executor, &target, &target.agent_id, key, Operation::Await),
         )
         .await??;
+        let oplog = executor.stored_oplog(&target.agent_id).await;
+        let withdrawn = oplog.invocation(&key).started.is_empty();
+        let requested = oplog.iter().any(|entry| {
+            matches!(entry,
+            OplogEntry::InvocationCancelRequested { invocation_id, .. }
+                if *invocation_id == key)
+        });
+        assert!(
+            answered_true || !withdrawn,
+            "a withdrawal answers true: {cancelled:?}"
+        );
+        // A request committed while the invocation settles can still answer `false`, so only
+        // this direction holds.
+        assert!(
+            !(answered_true && !withdrawn) || requested,
+            "a started invocation answers true only after its request is recorded: {cancelled:?}"
+        );
+        assert!(
+            !(withdrawn && requested),
+            "a withdrawn invocation records no request: {cancelled:?}"
+        );
         let value = executor
             .invoke_and_await_agent(&component, &agent, "get_value", data_value!())
             .await?
             .into_typed::<u64>()?;
-        let started = executor
-            .stored_oplog(&target.agent_id)
-            .await
-            .invocation(&key)
-            .started
-            .len();
-        // An accepted cancel withdraws the invocation before its start, or requests the cancel of
-        // the started invocation, which may still complete. Only a started invocation that
-        // returned its output has the method's effect.
-        let withdrawn = started == 0;
-        assert!(accepted || !withdrawn, "a withdrawal answers true: {cancelled:?}");
-        match handle_success(&observed) {
-            Some(success::Result::Output(output)) => {
-                assert!(!withdrawn, "a withdrawn invocation has no output");
-                assert_eq!(value, 20, "{cancelled:?}");
-                assert_eq!(
-                    output.result,
-                    Some(invocation_session_result::Result::MethodResult(
-                        schema_value(&20u64).try_into().unwrap()
-                    ))
-                );
-            }
-            Some(success::Result::InvocationFailure(_)) => {
-                assert!(accepted, "only an accepted cancel fails the invocation");
-                assert_eq!(value, 13, "{cancelled:?}");
-            }
-            _ => anyhow::bail!("unexpected await outcome: {observed:?}"),
+        assert_eq!(value, if withdrawn { 13 } else { 20 }, "{cancelled:?}");
+        if withdrawn {
+            assert!(matches!(
+                handle_success(&observed),
+                Some(success::Result::InvocationFailure(_))
+            ));
+        } else {
+            let Some(success::Result::Output(output)) = handle_success(&observed) else {
+                anyhow::bail!("started invocation has no output: {observed:?}");
+            };
+            assert_eq!(
+                output.result,
+                Some(invocation_session_result::Result::MethodResult(
+                    schema_value(&20u64).try_into().unwrap()
+                ))
+            );
         }
         assert!(matches!(
             handle_success(

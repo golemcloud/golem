@@ -69,7 +69,7 @@ again := worker.Dispatch.Invocation(id)
 ```
 
 - `AwaitResult` waits without starting or resubmitting the invocation. It fails with a `*golem.RemoteCallError` of kind `golem.RemoteCancelled` when the invocation was cancelled. Several goroutines may await the same handle.
-- `Cancel() (bool, error)` returns `true` when it withdrew an invocation that had not started, `false` when it already finished or was already cancelled, and fails with kind `golem.RemoteCannotCancelRunning` while it runs.
+- `Cancel() (bool, error)` returns `true` when it withdrew an invocation that had not started. It records a cancel request for a running invocation, which its code observes, and returns `true` as well; the invocation keeps running until its code returns. It returns `false` when the invocation already finished and its background work ended, or was already withdrawn.
 - The ID only locates the invocation. Only the agent that triggered it, or a caller with management permission, can read its status, await it or cancel it; others get kind `golem.RemoteDenied`.
 - A handle cannot be sent to another agent as a method argument: send its `ID()` instead.
 - Generated cross-component clients have the same forms: `Trigger<M>`, `MustTrigger<M>` and `<M>Invocation(id)`.

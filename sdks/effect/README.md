@@ -131,10 +131,11 @@ the invocation. The handle has the invocation `id` and the Effects `status`, `aw
   invocation, or a caller with the applicable management permission, can observe or cancel it.
   Rebuild a handle from a stored ID with `InvocationId.get(id, Counter.methods.add)`.
 - Closing the scope, or interrupting `awaitResult`, only detaches: the invocation keeps running.
-- `cancel` withdraws an invocation that has not started and succeeds with `true`; it succeeds with
-  `false` when the invocation already finished or was already cancelled. Cancelling a running
-  invocation is not supported and fails with `RpcCannotCancelRunning`. `awaitResult` of a
-  withdrawn invocation fails with `RpcCancelled`.
+- `cancel` withdraws an invocation that has not started, and records a cancel request for a
+  running one, which its code observes; both succeed with `true`. It succeeds with `false` when
+  the invocation already finished and its background work ended, or was already withdrawn.
+  `awaitResult` of a withdrawn invocation, or of one that ended early because of the request,
+  fails with `RpcCancelled`.
 - `trigger` and `schedule` never send a scope card. Methods whose schema contains a live stream
   cannot be triggered or scheduled, because streams require an awaited invocation.
 

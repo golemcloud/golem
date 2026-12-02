@@ -3438,10 +3438,12 @@ paths:
       - Invocation
       summary: Cancel an invocation
       description: |-
-        A `pending` or `scheduled` invocation becomes `cancelled` at once and never runs. A
-        terminal invocation keeps its state. Both answer `200` with the invocation's state.
-        Cancelling an invocation that already started is not supported yet and answers `409`
-        with the code `CANNOT_CANCEL_RUNNING_INVOCATION`.
+        A `pending` or `scheduled` invocation becomes `cancelled` at once and never runs, and
+        the answer is `200`. A started invocation records a cancel request, which its code
+        observes through `invocation-context`; the answer is `202` with `cancelRequested` set,
+        and the invocation ends when its code returns. A request after the invocation's result
+        still reaches its background work. A terminal invocation keeps its state, and the answer
+        is `200`.
       parameters:
       - name: environment_id
         schema:
@@ -3460,7 +3462,13 @@ paths:
         explode: true
       responses:
         '200':
-          description: ''
+          description: 'The invocation is terminal: it was withdrawn, or it had already ended.'
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/InvocationSummary'
+        '202':
+          description: 'The invocation has started and is not terminal: a cancel request is recorded.'
           content:
             application/json; charset=utf-8:
               schema:
@@ -6957,6 +6965,7 @@ components:
       - environmentId
       - state
       - changedAt
+      - cancelRequested
       properties:
         invocationId:
           type: string
@@ -6980,6 +6989,12 @@ components:
         changedAt:
           type: string
           format: date-time
+        cancelRequested:
+          type: boolean
+          description: |-
+            Whether a recorded cancel request is in effect: from the request until the invocation
+            and its background work end. A request is a flag, never a state: the invocation keeps
+            running until its code observes the request and returns.
     InvocationToolResult:
       type: object
       title: InvocationToolResult
