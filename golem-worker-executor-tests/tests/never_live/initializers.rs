@@ -18,12 +18,12 @@
 //! component's start function, at instantiation.
 
 use super::{
-    Fixture, assert_only_update_entries, assert_stopped_for_good, assert_successes, entry_kinds,
-    marked_update, settled_update_outcomes, the_failure, tip,
+    Fixture, assert_not_replayable, assert_only_update_entries, assert_stopped_for_good,
+    assert_successes, entry_kinds, marked_update, settled_update_outcomes, the_failure, tip,
 };
 use crate::Tracing;
 use golem_common::model::OplogIndex;
-use golem_common::model::oplog::{PublicOplogEntry, UpdateFailureClass};
+use golem_common::model::oplog::PublicOplogEntry;
 use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::TestDsl;
 use golem_worker_executor_test_utils::{
@@ -169,12 +169,7 @@ async fn a_never_live_fork_whose_start_function_reaches_the_end_of_its_history_f
         .auto_update_worker(&fork, start_function, false)
         .await?;
     let outcomes = settled_update_outcomes(&executor, &fork, before).await?;
-    let failed = the_failure(&outcomes)?;
-    assert_eq!(
-        failed.failure_class,
-        UpdateFailureClass::NotReplayable,
-        "{failed:?}"
-    );
+    assert_not_replayable(the_failure(&outcomes)?, None);
     let oplog = executor.get_oplog(&fork, OplogIndex::INITIAL).await?;
     assert_only_update_entries(&entry_kinds(&oplog, before));
     assert_stopped_for_good(&executor, &fork, 1).await?;

@@ -330,6 +330,27 @@ pub(crate) fn the_failure(
     }
 }
 
+/// Asserts that `failed` is a never-live refusal: the class `NotReplayable`, the code
+/// `UPDATE_NOT_REPLAYABLE`, and, if given, the refused boundary `refused` in the details.
+pub(crate) fn assert_not_replayable(failed: &FailedUpdateParams, refused: Option<&str>) {
+    assert_eq!(
+        failed.failure_class,
+        UpdateFailureClass::NotReplayable,
+        "{failed:?}"
+    );
+    let details = failed.details.as_deref().unwrap_or_default();
+    assert!(
+        details.starts_with("UPDATE_NOT_REPLAYABLE: "),
+        "the code is not UPDATE_NOT_REPLAYABLE: {failed:?}"
+    );
+    if let Some(refused) = refused {
+        assert!(
+            details.contains(refused),
+            "the refused boundary {refused} is not named: {failed:?}"
+        );
+    }
+}
+
 /// Asserts that `outcomes` are exactly `count` successful updates.
 pub(crate) fn assert_successes(outcomes: &[PublicOplogEntryWithIndex], count: usize) {
     assert_eq!(outcomes.len(), count, "{outcomes:?}");
@@ -608,7 +629,7 @@ async fn a_key_value_read_in_the_load_hook_of_a_never_live_fork_is_refused_as_no
     let (marked, outcomes) = marked_update(&executor, &source_id, cut, target.revision).await?;
     assert_eq!(storage.calls("get"), reads);
     let failed = the_failure(&outcomes)?;
-    assert_eq!(failed.failure_class, UpdateFailureClass::NotReplayable);
+    assert_not_replayable(failed, None);
     assert!(
         failed.snapshot_assisted_details.is_some(),
         "the record is not the baseline: {failed:?}"
@@ -924,18 +945,7 @@ async fn replay_a_quota_throttle_on_a_never_live_fork(
         let PublicOplogEntry::FailedUpdate(failed) = &outcome.entry else {
             return Err(anyhow!("the update did not fail: {outcome:?}"));
         };
-        assert_eq!(
-            failed.failure_class,
-            UpdateFailureClass::NotReplayable,
-            "{failed:?}"
-        );
-        assert!(
-            failed
-                .details
-                .as_deref()
-                .is_some_and(|details| details.contains("throttle-resume")),
-            "the refused boundary is not named: {failed:?}"
-        );
+        assert_not_replayable(failed, Some("throttle-resume"));
     }
     assert!(
         !resumed.lock().unwrap().contains(&fork),

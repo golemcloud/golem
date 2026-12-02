@@ -17,15 +17,14 @@
 
 use super::peers::{TcpPeer, UdpPeer};
 use super::{
-    Fixture, assert_stopped_for_good, assert_successes, incomplete_start, marked_update,
-    settled_update_outcomes, snapshot_every_invocation, the_failure, tip, unmarked_update,
-    wait_for_update_outcomes,
+    Fixture, assert_not_replayable, assert_stopped_for_good, assert_successes, incomplete_start,
+    marked_update, settled_update_outcomes, snapshot_every_invocation, the_failure, tip,
+    unmarked_update, wait_for_update_outcomes,
 };
 use crate::Tracing;
 use anyhow::anyhow;
 use futures::FutureExt;
 use golem_common::model::card::{CardId, CardManagedByRuntimeDerived, StoredCard};
-use golem_common::model::oplog::public_oplog_entry::FailedUpdateParams;
 use golem_common::model::oplog::{PublicOplogEntry, PublicOplogEntryWithIndex, UpdateFailureClass};
 use golem_common::model::{
     AgentId, NamedRetryPolicy, OplogIndex, OwnedAgentId, Predicate, PredicateValue, RdbmsPoolKey,
@@ -149,23 +148,6 @@ async fn rpc_peer_invocations(fixture: &Fixture, port: u16) -> anyhow::Result<us
         .iter()
         .filter(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationStarted(_)))
         .count())
-}
-
-fn assert_not_replayable(failed: &FailedUpdateParams, refused: Option<&str>) {
-    assert_eq!(
-        failed.failure_class,
-        UpdateFailureClass::NotReplayable,
-        "{failed:?}"
-    );
-    if let Some(refused) = refused {
-        assert!(
-            failed
-                .details
-                .as_deref()
-                .is_some_and(|details| details.contains(refused)),
-            "the refused boundary {refused} is not named: {failed:?}"
-        );
-    }
 }
 
 /// Asserts that the update of an unmarked fork failed because its load hook broke the read-only
