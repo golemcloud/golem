@@ -26,13 +26,15 @@ const unique = values => assert.equal(new Set(values).size, values.length, 'dupl
 const escape = value => text(value).replace(/[&<>|{}\r\n]/g, c => `&#${c.charCodeAt(0)};`);
 
 function physicalPath(file) {
-  let ancestor = path.resolve(file);
+  // Preserve symlink/.. traversal until the filesystem resolves existing ancestors.
+  let ancestor = path.isAbsolute(file) ? file : `${process.cwd()}${path.sep}${file}`;
   const missing = [];
   for (;;) {
     try {
-      return path.join(fs.realpathSync(ancestor), ...missing.reverse());
+      return path.join(fs.realpathSync.native(ancestor), ...missing.reverse());
     } catch (error) {
       if (error.code !== 'ENOENT' || path.dirname(ancestor) === ancestor) throw error;
+      assert(!fs.lstatSync(ancestor, { throwIfNoEntry: false })?.isSymbolicLink(), 'unsupported dangling publication alias');
       missing.push(path.basename(ancestor));
       ancestor = path.dirname(ancestor);
     }
@@ -396,9 +398,10 @@ export function main(args) {
   const campaign = loadCampaign(manifest);
   if (operation === 'export') assert(target, 'export directory required');
   const output = target ?? path.join(root, `docs/src/content/${campaign.docsVersion}/develop/nodejs-compatibility.mdx`);
-  const destination = physicalPath(output);
+  const outputs = operation === 'export' ? [output, ...['report.json', 'report.md', 'report.mdx'].map(file => path.join(output, file))] : [output];
   const content = physicalPath(path.join(root, 'docs/src/content'));
-  if (physicalPath(manifest) === physicalPath(path.join(root, 'docs/compatibility/campaign.json')) || destination === content || destination.startsWith(`${content}${path.sep}`)) {
+  const destinations = outputs.map(physicalPath);
+  if (physicalPath(manifest) === physicalPath(path.join(root, 'docs/compatibility/campaign.json')) || destinations.some(destination => destination === content || destination.startsWith(`${content}${path.sep}`))) {
     assert.notEqual(campaign.status, 'contract-fixture', 'contract fixtures cannot be published');
   }
   if (operation === 'export') {

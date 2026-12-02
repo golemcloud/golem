@@ -173,6 +173,44 @@ test('fixture render retains flaky/import denominators and is not release-admiss
   assert.equal(fs.readFileSync(path.join(external, 'new/nested/report.mdx'), 'utf8'), renderCampaign(loadCampaign(f.manifest)));
 });
 
+test('fixture publication checks every written file and rejects unresolved aliases before writes', async t => {
+  const f = fixture(t);
+  const project = path.join(f.directory, 'project');
+  const script = path.join(project, 'scripts/node-compatibility.mjs');
+  const content = path.join(project, 'docs/src/content');
+  const existingPage = path.join(content, 'next/develop/nodejs-compatibility.mdx');
+  fs.mkdirSync(path.dirname(script), { recursive: true });
+  fs.mkdirSync(path.dirname(existingPage), { recursive: true });
+  fs.copyFileSync(fileURLToPath(new URL('./node-compatibility.mjs', import.meta.url)), script);
+  put(path.join(project, 'docs/package.json'), {});
+  fs.symlinkSync(fileURLToPath(new URL('../docs/node_modules', import.meta.url)), path.join(project, 'docs/node_modules'), 'dir');
+  const { main: isolatedMain } = await import(pathToFileURL(script));
+  const originalPage = 'Existing isolated page, not a measured campaign.\n';
+  fs.writeFileSync(existingPage, originalPage);
+  const external = path.join(f.directory, 'export');
+  fs.mkdirSync(external);
+  fs.symlinkSync(existingPage, path.join(external, 'report.mdx'));
+  const missingPage = path.join(content, `${path.basename(f.directory)}.mdx`);
+  assert(!fs.existsSync(missingPage));
+  const dangling = path.join(f.directory, 'dangling.mdx');
+  fs.symlinkSync(missingPage, dangling);
+  const directoryAlias = path.join(f.directory, 'next-alias');
+  fs.symlinkSync(path.join(content, 'next'), directoryAlias, 'dir');
+  const parentOutput = `${directoryAlias}/../${path.basename(missingPage)}`;
+  for (const [operation, output, error] of [
+    ['export', external, /contract fixtures cannot be published/],
+    ['generate', dangling, /unsupported dangling publication alias/],
+    ['generate', parentOutput, /contract fixtures cannot be published/],
+    ['check', parentOutput, /contract fixtures cannot be published/],
+  ]) {
+    assert.throws(() => isolatedMain([operation, f.manifest, output]), error);
+    assert.equal(fs.readFileSync(existingPage, 'utf8'), originalPage);
+    assert(!fs.existsSync(missingPage));
+    assert(!fs.existsSync(path.join(external, 'report.json')));
+    assert(!fs.existsSync(path.join(external, 'report.md')));
+  }
+});
+
 test('API anchors cannot take another generated section heading', t => {
   const f = fixture(t);
   f.campaign.apis.push({ ...f.campaign.apis[0], id: 'typescript--preinitialized--api-extra' });
