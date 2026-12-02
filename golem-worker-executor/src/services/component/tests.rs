@@ -821,6 +821,43 @@ async fn revision_lookup_in_flight_during_an_environment_invalidation_is_not_kep
 
 #[test]
 #[timeout("10s")]
+async fn a_deployment_keeps_the_cached_metadata_of_a_revision() {
+    let component_id = ComponentId::new();
+    let environment_id = EnvironmentId::new();
+    let component = make_component(component_id, environment_id);
+    let revision = component.revision;
+    let registry = Arc::new(MockRegistryService::new([component]));
+    let service = ComponentServiceDefault::new(
+        registry.clone(),
+        1,
+        8,
+        Duration::from_secs(60),
+        0,
+        Arc::new(CompiledComponentServiceDisabled::new()),
+    );
+    service
+        .get_metadata(component_id, Some(revision))
+        .await
+        .unwrap();
+    // From here, a call to the registry for the revision fails.
+    registry.hide_component(component_id);
+
+    service
+        .invalidate_current_deployed_metadata_for_environment(environment_id)
+        .await;
+
+    assert_eq!(
+        service
+            .get_metadata(component_id, Some(revision))
+            .await
+            .map(|metadata| metadata.revision),
+        Ok(revision),
+        "the metadata of a revision does not change with a deployment, so the cache answers"
+    );
+}
+
+#[test]
+#[timeout("10s")]
 async fn current_metadata_lookup_ignores_other_environment_invalidations() {
     let component_id = ComponentId::new();
     let environment_id = EnvironmentId::new();

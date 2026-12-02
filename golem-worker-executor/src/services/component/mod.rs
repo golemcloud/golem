@@ -117,18 +117,31 @@ pub fn configured(
 pub struct ComponentServiceDefault {
     component_cache: LoadedComponentCache,
     component_metadata_cache: Cache<ComponentKey, (), FetchedMetadata, WorkerExecutorError>,
-    current_component_metadata_cache: Cache<ComponentId, (), FetchedMetadata, WorkerExecutorError>,
+    current_component_metadata_cache:
+        Cache<ComponentId, (), FetchedCurrentMetadata, WorkerExecutorError>,
     current_metadata_generations: Arc<InvalidationGenerations<EnvironmentId>>,
+    revision_metadata_generations: Arc<InvalidationGenerations<EnvironmentId>>,
     compiled_component_service: Arc<dyn CompiledComponentService>,
     registry_client: Arc<dyn RegistryService>,
     compilation_limiter: CompilationLimiter,
 }
 
-/// Metadata with the generation of `current_metadata_generations` recorded before the registry
-/// call that fetched it. An invalidation of its environment after that point makes it stale.
+/// The metadata of one revision, with the generation of `revision_metadata_generations` recorded
+/// before the registry call that fetched it. An invalidation of all metadata of its environment
+/// after that point makes it stale. A deployment does not.
 #[derive(Clone)]
 struct FetchedMetadata {
     generation: u64,
+    metadata: Component,
+}
+
+/// The metadata of the deployed revision. `generation` is of `current_metadata_generations` and
+/// `revision_generation` is of `revision_metadata_generations`, both recorded before the registry
+/// call that fetched it.
+#[derive(Clone)]
+struct FetchedCurrentMetadata {
+    generation: u64,
+    revision_generation: u64,
     metadata: Component,
 }
 
@@ -153,6 +166,7 @@ impl ComponentServiceDefault {
                 time_to_idle,
             ),
             current_metadata_generations: Arc::default(),
+            revision_metadata_generations: Arc::default(),
             compiled_component_service,
             compilation_limiter: CompilationLimiter::new(max_concurrent_compilations),
         }
@@ -225,18 +239,21 @@ impl ComponentService for ComponentServiceDefault {
             None => loop {
                 let client = self.registry_client.clone();
                 let generations = self.current_metadata_generations.clone();
+                let revision_generations = self.revision_metadata_generations.clone();
                 let fetched = self
                     .current_component_metadata_cache
                     .get_or_insert_simple_spawned(&component_id, move || async move {
                         let generation = generations.current();
+                        let revision_generation = revision_generations.current();
                         let metadata = client
                             .get_deployed_component_metadata(component_id)
                             .await
                             .map_err(|error| {
                             registry_error(RegistryCall::Metadata, component_id, None, error)
                         })?;
-                        Ok(FetchedMetadata {
+                        Ok(FetchedCurrentMetadata {
                             generation,
+                            revision_generation,
                             metadata,
                         })
                     })
@@ -253,7 +270,10 @@ impl ComponentService for ComponentServiceDefault {
                                 component_revision: fetched.metadata.revision,
                             },
                             || {
-                                let fetched = fetched.clone();
+                                let fetched = FetchedMetadata {
+                                    generation: fetched.revision_generation,
+                                    metadata: fetched.metadata.clone(),
+                                };
                                 Box::pin(async move { Ok(fetched) })
                             },
                         )
@@ -341,6 +361,8 @@ impl ComponentService for ComponentServiceDefault {
     async fn invalidate_all_metadata_for_environment(&self, environment_id: EnvironmentId) {
         self.invalidate_current_deployed_metadata_for_environment(environment_id)
             .await;
+        self.revision_metadata_generations
+            .invalidate(environment_id);
 
         let keys = self
             .component_metadata_cache
@@ -359,6 +381,7 @@ impl ComponentService for ComponentServiceDefault {
 
     async fn invalidate_all(&self) {
         self.invalidate_current_deployed_metadata().await;
+        self.revision_metadata_generations.invalidate_all();
 
         let metadata_keys = self.component_metadata_cache.keys().await;
         for key in metadata_keys {
@@ -374,9 +397,10 @@ struct ComponentKey {
 }
 
 impl ComponentServiceDefault {
-    /// Looks up the metadata of one revision through the cache. A lookup that was in flight while
-    /// its environment was invalidated, for example because the environment was deleted, does
-    /// not keep its answer: the answer is removed from the cache and the result is `None`.
+    /// Looks up the metadata of one revision through the cache. The answer of a lookup that was in
+    /// flight during an invalidation of all metadata of its environment is not kept. An example
+    /// is a deletion of the environment. Such an answer is removed from the cache, and the result
+    /// is `None`.
     async fn fresh_revision_metadata(
         &self,
         key: ComponentKey,
@@ -386,7 +410,7 @@ impl ComponentServiceDefault {
             component_revision,
         } = key.clone();
         let client = self.registry_client.clone();
-        let generations = self.current_metadata_generations.clone();
+        let generations = self.revision_metadata_generations.clone();
         let fetched = self
             .component_metadata_cache
             .get_or_insert_simple(&key, || {
@@ -411,7 +435,7 @@ impl ComponentServiceDefault {
             })
             .await?;
         if self
-            .current_metadata_generations
+            .revision_metadata_generations
             .is_current(fetched.metadata.environment_id, fetched.generation)
         {
             return Ok(Some(fetched.metadata));
@@ -515,7 +539,7 @@ fn create_component_metadata_cache(
 fn create_current_component_metadata_cache(
     max_capacity: usize,
     time_to_idle: Duration,
-) -> Cache<ComponentId, (), FetchedMetadata, WorkerExecutorError> {
+) -> Cache<ComponentId, (), FetchedCurrentMetadata, WorkerExecutorError> {
     Cache::new(
         Some(max_capacity),
         FullCacheEvictionMode::LeastRecentlyUsed(1),
