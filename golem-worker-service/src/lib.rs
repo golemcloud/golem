@@ -16,6 +16,7 @@ pub mod api;
 pub mod bootstrap;
 pub mod config;
 pub mod custom_api;
+pub mod denials;
 pub mod grpcapi;
 pub mod ingress;
 pub mod invocation_session_token;
@@ -34,8 +35,7 @@ use crate::public_endpoint::PublicEndpoint;
 use crate::service::registry_event_subscriber::WorkerServiceRegistryInvalidationHandler;
 use anyhow::{Context, anyhow};
 use golem_common::poem::{
-    CliClientInfoMiddleware, LazyEndpointExt, OpenTelemetryMetrics, OpenTelemetryTracing,
-    PrometheusExporter,
+    CliClientInfoMiddleware, HttpMetrics, LazyEndpointExt, OpenTelemetryTracing, PrometheusExporter,
 };
 use golem_service_base::body_limit::RequestBodyLimit;
 use golem_service_base::clients::registry::{GrpcRegistryService, RegistryService};
@@ -114,8 +114,7 @@ impl WorkerService {
         prometheus_registry: Registry,
     ) -> anyhow::Result<Self> {
         config.validate_http_limits().map_err(anyhow::Error::msg)?;
-        // The installation's Golem issuer lives in the registry database; every service of the
-        // installation asks the registry for it.
+        // The registry stores the installation's Golem issuer; the worker service asks for it at startup.
         let golem_issuer = GrpcRegistryService::new(&config.registry_service)
             .get_golem_issuer()
             .await
@@ -315,7 +314,7 @@ impl WorkerService {
         );
         let route: Arc<BoxEndpoint<'static>> = Arc::new(
             public_endpoint
-                .with(OpenTelemetryMetrics::new())
+                .with(HttpMetrics)
                 .with_if_lazy(tracer.is_some(), || {
                     OpenTelemetryTracing::new(tracer.unwrap())
                 })
@@ -363,7 +362,7 @@ impl WorkerService {
             self.services.mcp_capability_lookup.clone(),
             self.mcp_endpoint(),
         )
-        .with(OpenTelemetryMetrics::new())
+        .with(HttpMetrics)
         .with_if_lazy(tracer.is_some(), || {
             OpenTelemetryTracing::new(tracer.unwrap())
         });

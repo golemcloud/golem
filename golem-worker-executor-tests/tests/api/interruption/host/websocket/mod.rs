@@ -9,12 +9,12 @@ mod timed_receive;
 
 use super::*;
 use anyhow::{Context as _, ensure};
+use golem_common::model::InterruptKind;
 use golem_common::model::agent::AgentMode;
 use golem_common::model::oplog::{
     AgentError, OplogEntry, OplogErrorKind, PublicAgentInvocation, PublicDurableFunctionType,
     PublicOplogEntryWithIndex,
 };
-use golem_service_base::error::worker_executor::InterruptKind;
 use golem_worker_executor::services::{HasOplog, HasWebSocketConnectionPool, UsesAllDeps};
 use golem_worker_executor::worker::Worker;
 use golem_worker_executor_test_utils::callers;
@@ -141,8 +141,8 @@ fn receive_start(
             }
             PublicOplogEntry::Cancelled(_)
             | PublicOplogEntry::CompletionDiscarded(_)
-            | PublicOplogEntry::Jump(_) => {
-                anyhow::bail!("no invented terminal or replay jump: {entry:?}")
+            | PublicOplogEntry::Revert(_) => {
+                anyhow::bail!("no invented terminal or revert: {entry:?}")
             }
             _ => {}
         }
@@ -643,7 +643,9 @@ fn assert_settled_history(entries: &[PublicOplogEntryWithIndex]) -> anyhow::Resu
             PublicOplogEntry::Cancelled(_)
             | PublicOplogEntry::Error(_)
             | PublicOplogEntry::CompletionDiscarded(_)
-            | PublicOplogEntry::Jump(_) => anyhow::bail!("unexpected terminal/jump: {entry:?}"),
+            | PublicOplogEntry::Revert(_) => {
+                anyhow::bail!("unexpected terminal or revert: {entry:?}")
+            }
             _ => {}
         }
     }

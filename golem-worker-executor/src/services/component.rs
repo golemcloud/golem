@@ -118,7 +118,7 @@ pub struct ComponentServiceDefault {
     component_metadata_cache: Cache<ComponentKey, (), Component, WorkerExecutorError>,
     current_component_metadata_cache:
         Cache<ComponentId, (), FetchedCurrentMetadata, WorkerExecutorError>,
-    current_metadata_generations: Arc<InvalidationGenerations>,
+    current_metadata_generations: Arc<InvalidationGenerations<EnvironmentId>>,
     compiled_component_service: Arc<dyn CompiledComponentService>,
     registry_client: Arc<dyn RegistryService>,
     compilation_limiter: CompilationLimiter,
@@ -396,7 +396,6 @@ impl ComponentServiceDefault {
             id: component_id,
             revision: component_revision,
             wasm_hash,
-            environment_id,
             ..
         } = *metadata;
         match self
@@ -430,7 +429,7 @@ impl ComponentServiceDefault {
             record_compilation_time(compilation_time);
             debug!(%component_id, compilation_time_ms = compilation_time.as_millis(), "Compiled component");
 
-            if let Err(error) = self.compiled_component_service.put(environment_id, wasm_hash, component_id, component_revision, &component).await {
+            if let Err(error) = self.compiled_component_service.put(wasm_hash, component_id, component_revision, &component).await {
                 warn!(%component_id, %component_revision, %error, "Failed to upload compiled component");
             }
             Ok(component)
@@ -527,7 +526,7 @@ pub(crate) fn component_support_error(metadata: &ComponentMetadata) -> Option<&'
 pub(crate) fn compilation_join_error(error: tokio::task::JoinError) -> WorkerExecutorError {
     if error.is_cancelled() {
         WorkerExecutorError::Interrupted {
-            kind: golem_service_base::error::worker_executor::InterruptKind::Restart,
+            kind: golem_common::model::InterruptKind::Restart,
         }
     } else {
         WorkerExecutorError::runtime(format!("Component compilation task failed: {error}"))
@@ -890,9 +889,11 @@ mod tests {
         async fn get_agent_secret_revision(
             &self,
             _environment_id: EnvironmentId,
+            _owner: golem_common::model::agent_secret::AgentSecretOwner,
             _agent_secret_id: golem_common::model::agent_secret::AgentSecretId,
             _path: golem_common::model::agent_secret::CanonicalAgentSecretPath,
-            _revision: golem_common::model::agent_secret::AgentSecretRevision,
+            _selector: golem_common::model::agent_secret::AgentSecretRevisionSelector,
+            _mode: golem_common::model::agent_secret::AgentSecretReadMode,
         ) -> Result<
             Option<golem_service_base::model::agent_secret::AgentSecret>,
             RegistryServiceError,
@@ -986,7 +987,6 @@ mod tests {
             let artifact = wasmtime::component::Component::from_binary(&engine, bytes)?;
             compiled
                 .put(
-                    metadata.environment_id,
                     metadata.wasm_hash,
                     metadata.id,
                     metadata.revision,

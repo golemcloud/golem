@@ -168,10 +168,11 @@ pub(super) fn input_poll(
             ensure!(!method.iter().any(|entry| matches!(&entry.entry, PublicOplogEntry::End(end) if end.start_index == *index)));
         }
     }
-    ensure!(!method.iter().any(|entry| matches!(
-        entry.entry,
-        PublicOplogEntry::Jump(_) | PublicOplogEntry::Revert(_)
-    )));
+    ensure!(
+        !method
+            .iter()
+            .any(|entry| matches!(entry.entry, PublicOplogEntry::Revert(_)))
+    );
     Ok(polls[2])
 }
 

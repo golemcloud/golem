@@ -743,7 +743,7 @@ async fn go_custom_durability_recovers_with_one_completed_and_one_incomplete_sib
     assert!(
         entries
             .iter()
-            .all(|entry| !matches!(&entry.entry, PublicOplogEntry::Jump(_))),
+            .all(|entry| !matches!(&entry.entry, PublicOplogEntry::Revert(_))),
         "call-local recovery does not roll back sibling history"
     );
     drop(executor);

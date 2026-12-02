@@ -17,6 +17,7 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::{
     StreamSessionCreationIntent, create_worker_response, fork_worker_response,
     resume_worker_response, worker_executor_client::WorkerExecutorClient,
 };
+use golem_common::model::InterruptKind;
 use golem_common::model::account::AccountId;
 use golem_common::model::agent::{AgentConfigEntryDto, ResolvedRevert, RevertWorkerTarget};
 use golem_common::model::agent::{
@@ -32,8 +33,8 @@ use golem_common::model::environment::EnvironmentId;
 use golem_common::model::invocation_context::InvocationContextStack;
 use golem_common::model::oplog::{OplogIndex, PublicOplogEntry};
 use golem_common::model::{
-    AgentFingerprint, AgentId, AgentInvocationOutput, IdempotencyKey, InvocationStatus,
-    OwnedAgentId, PromiseId,
+    AgentFingerprint, AgentId, AgentInvocationOutput, AgentStatus, IdempotencyKey,
+    InvocationStatus, OwnedAgentId, PromiseId, Timestamp,
 };
 use golem_common::schema::{FromSchema, SchemaValue};
 use golem_schema::proto::golem::schema::SchemaValue as ProtoSchemaValue;
@@ -55,6 +56,7 @@ use golem_worker_executor_test_utils::{
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 use tokio_stream::StreamExt;
 use tonic::transport::Channel;
 use tonic_tracing_opentelemetry::middleware::client::OtelGrpcService;
@@ -285,6 +287,21 @@ struct StreamingRemoteRpc {
 
 #[async_trait]
 impl Rpc for StreamingRemoteRpc {
+    async fn invocation_handle(
+        &self,
+        invocation_id: &golem_common::model::OwnedInvocationId,
+        caller: &golem_common::model::caller::Caller,
+        operation: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation,
+        auth: &AuthCtx,
+    ) -> Result<
+        golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleSuccess,
+        golem_service_base::error::worker_executor::WorkerExecutorError,
+    > {
+        self.inner
+            .invocation_handle(invocation_id, caller, operation, auth)
+            .await
+    }
+
     async fn create_and_initialize(
         &self,
         target: ResolvedTarget,
@@ -315,19 +332,6 @@ impl Rpc for StreamingRemoteRpc {
             .await
     }
 
-    async fn cancel_scheduled_invocation(
-        &self,
-        target: &OwnedAgentId,
-        key: golem_common::model::InvocationId,
-        receipt: golem_common::model::ScheduleId,
-        canceller: &golem_common::model::caller::Principal,
-        auth: &AuthCtx,
-    ) -> Result<bool, RpcError> {
-        self.inner
-            .cancel_scheduled_invocation(target, key, receipt, canceller, auth)
-            .await
-    }
-
     async fn schedule_invocation(
         &self,
         owned_agent_id: &OwnedAgentId,
@@ -337,7 +341,7 @@ impl Rpc for StreamingRemoteRpc {
         scheduled_at: jiff::Timestamp,
         self_agent_id: &golem_common::model::AgentId,
         auth_ctx: &AuthCtx,
-    ) -> Result<golem_common::model::ScheduleId, RpcError> {
+    ) -> Result<(), RpcError> {
         self.inner
             .schedule_invocation(
                 owned_agent_id,
@@ -556,6 +560,16 @@ pub(crate) fn remote_rpc_preparing_on(
 
 #[async_trait]
 impl WorkerProxy for LocalResumeProxy {
+    async fn invocation_handle(
+        &self,
+        request: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleRequest,
+    ) -> Result<
+        golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleSuccess,
+        WorkerProxyError,
+    > {
+        self.inner.invocation_handle(request).await
+    }
+
     async fn prepare(
         &self,
         agent: &ResolvedTarget,
@@ -753,6 +767,7 @@ impl WorkerProxy for LocalResumeProxy {
         environment: EnvironmentId,
         auth: &AuthCtx,
         card: Option<ScopeCard>,
+        requires_own_record: bool,
     ) -> Result<AgentInvocationOutput, WorkerProxyError> {
         self.inner
             .invoke_agent(
@@ -772,6 +787,7 @@ impl WorkerProxy for LocalResumeProxy {
                 environment,
                 auth,
                 card,
+                requires_own_record,
             )
             .await
     }
@@ -972,19 +988,6 @@ impl WorkerProxy for LocalResumeProxy {
         auth: &AuthCtx,
     ) -> Result<bool, WorkerProxyError> {
         self.inner.cancel_invocation(agent, key, auth).await
-    }
-
-    async fn cancel_scheduled_invocation(
-        &self,
-        target: &OwnedAgentId,
-        key: golem_common::model::InvocationId,
-        receipt: golem_common::model::agent::ScheduleId,
-        canceller: &golem_common::model::caller::Principal,
-        auth: &AuthCtx,
-    ) -> Result<bool, WorkerProxyError> {
-        self.inner
-            .cancel_scheduled_invocation(target, key, receipt, canceller, auth)
-            .await
     }
 
     async fn lookup_invocation_status(
@@ -1329,7 +1332,24 @@ async fn exported_fork_initial_content_and_receipt_survive_lost_resume_response(
         matches!(rejected.result, Some(fork_stream_slot_response::Result::Rejected(ref rejection)) if rejection.reason == Reason::TooLarge as i32),
         "{rejected:?}"
     );
-    executor.interrupt(&source).await?;
+    // Keep the session writable, but unload its guest so no guest commit can consume the
+    // hook or flush the injected entry before the fork commits its captured horizon.
+    let suspend_timeout = Duration::from_secs(30);
+    executor
+        .interrupt_loaded_worker(
+            &source.agent_id,
+            InterruptKind::Suspend(Timestamp::now_utc()),
+        )
+        .await?;
+    executor
+        .wait_for_status(&source, AgentStatus::Suspended, suspend_timeout)
+        .await?;
+    tokio::time::timeout(suspend_timeout, async {
+        while executor.worker_is_loaded(&source).await {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
     executor.append_after_next_oplog_commit(&source.agent_id);
     let lost = executor
         .client
@@ -1369,10 +1389,13 @@ async fn exported_fork_initial_content_and_receipt_survive_lost_resume_response(
         .append_to_stream_slot(source_append)
         .await?
         .into_inner();
-    assert!(matches!(
-        accepted.result,
-        Some(append_to_stream_slot_response::Result::Accepted(_))
-    ));
+    assert!(
+        matches!(
+            accepted.result,
+            Some(append_to_stream_slot_response::Result::Accepted(_))
+        ),
+        "source must remain writable after the fork: {accepted:?}"
+    );
     // Live admission must be folded before any status-cache eviction or full oplog refold.
     let live_admissions = executor.export_fork_admissions(&source.agent_id).await?;
     assert_eq!(live_admissions.reservations.len(), 1);
@@ -2141,7 +2164,7 @@ async fn stream_slot_reads_after_reload_with_archived_oplog_prefix(
     let Some(create_stream_session_response::Result::Success(_)) = created.result else {
         anyhow::bail!("{created:?}");
     };
-    let read = |executor: &TestWorkerExecutor| {
+    let read = |executor: &TestWorkerExecutor, admission: StreamSlotReadAdmission| {
         let mut client = executor.client.clone();
         let request = ReadStreamSlotRequest {
             route_scope: "[\"environment\",\"1\",\"route\"]".into(),
@@ -2153,7 +2176,7 @@ async fn stream_slot_reads_after_reload_with_archived_oplog_prefix(
             expected_method: "echo".into(),
             max_items: 0,
             max_bytes: 1_000_000,
-            admission: StreamSlotReadAdmission::Head as i32,
+            admission: admission as i32,
             ..Default::default()
         };
         async move {
@@ -2170,7 +2193,9 @@ async fn stream_slot_reads_after_reload_with_archived_oplog_prefix(
             anyhow::Ok(read)
         }
     };
-    let head = read(&executor).await?;
+    // The `echo` invocation prepares the session after it is created, and only a `WaitReady` read
+    // waits for that preparation.
+    let head = read(&executor, StreamSlotReadAdmission::WaitReady).await?;
     assert!(head.writable, "the pending session accepts external writes");
     assert!(
         archived_oplog_chunks(deps, &context, &source, 1)
@@ -2256,7 +2281,7 @@ async fn stream_slot_reads_after_reload_with_archived_oplog_prefix(
     // Load the agent again, as a restart or a shard reassignment does.
     drop(executor);
     let executor = start_with_oplog_config(deps, &context, Some(oplog_config())).await?;
-    let head = read(&executor).await?;
+    let head = read(&executor, StreamSlotReadAdmission::Head).await?;
     assert!(
         head.writable,
         "the reloaded session still accepts external writes"

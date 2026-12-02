@@ -26,8 +26,10 @@ use golem_api_grpc::proto::golem::shardmanager::v1::{
 };
 use golem_common::config::{ConfigExample, HasConfigExamples};
 use golem_common::model::environment::EnvironmentId;
+use golem_common::model::golem_issuer::GolemIssuer;
 use golem_common::model::protobuf::{
-    ip_addr_to_proto, lease_expiry_from_ttl, shard_epochs_from_proto, shard_epochs_to_proto,
+    executor_count_from_proto, ip_addr_to_proto, lease_expiry_from_ttl, shard_epochs_from_proto,
+    shard_epochs_to_proto,
 };
 use golem_common::model::quota::{ResourceDefinitionId, ResourceName};
 use golem_common::model::{RetryConfig, RoutingTable, ShardEpoch, ShardId, ShardLeaseRevision};
@@ -40,6 +42,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::future::Future;
 use std::net::IpAddr;
+use std::num::NonZeroUsize;
 use std::time::Instant;
 use uuid::Uuid;
 
@@ -165,11 +168,12 @@ impl From<ExecutorEndpoint> for GrpcExecutorEndpoint {
     }
 }
 
-/// What a successful `Register` returns: the cluster's shard count plus this
-/// executor's shard lease.
+/// What a successful `Register` returns: the installation issuer, the cluster's shard count,
+/// and this executor's shard lease.
 #[derive(Debug, Clone)]
 pub struct ShardRegistration {
     pub number_of_shards: u32,
+    pub golem_issuer: GolemIssuer,
     pub lease: ShardLease,
 }
 
@@ -181,6 +185,8 @@ pub struct ShardRegistration {
 #[derive(Debug, Clone)]
 pub struct ShardLease {
     pub shard_epochs: BTreeMap<ShardId, ShardEpoch>,
+    /// The number of executors with a lease in the state at `revision`.
+    pub executor_count: NonZeroUsize,
     /// On this executor's own monotonic clock, anchored at the moment the
     /// request this lease answers was sent - see [`shard_lease_from_wire`].
     pub expires_at: Instant,
@@ -200,8 +206,11 @@ fn shard_lease_from_wire(
     lease: golem_api_grpc::proto::golem::shardmanager::v1::ShardLease,
     sent_at: Instant,
 ) -> Result<ShardLease, String> {
+    let executor_count =
+        executor_count_from_proto(lease.executor_count, "ShardLease.executor_count")?;
     Ok(ShardLease {
         shard_epochs: shard_epochs_from_proto(lease.shard_epochs)?,
+        executor_count,
         expires_at: expires_at_from_ttl(lease.lease_ttl, sent_at)?,
         revision: ShardLeaseRevision::from_wire(&lease.incarnation_id, lease.revision)
             .map_err(|error| format!("ShardLease.{error}"))?,
@@ -362,9 +371,19 @@ impl ShardManager for GrpcShardManager {
                         Some(register_response::Result::Success(success)) => {
                             Ok(ShardRegistration {
                                 number_of_shards: success.number_of_shards,
+                                golem_issuer: success.golem_issuer.parse().map_err(|error| {
+                                    ShardManagerError::ConversionError(format!(
+                                        "RegisterSuccess.golem_issuer: {error}"
+                                    ))
+                                })?,
                                 lease: ShardLease {
                                     shard_epochs: shard_epochs_from_proto(success.shard_epochs)
                                         .map_err(ShardManagerError::ConversionError)?,
+                                    executor_count: executor_count_from_proto(
+                                        success.executor_count,
+                                        "RegisterSuccess.executor_count",
+                                    )
+                                    .map_err(ShardManagerError::ConversionError)?,
                                     expires_at: expires_at_from_ttl(success.lease_ttl, sent_at)
                                         .map_err(ShardManagerError::ConversionError)?,
                                     revision: ShardLeaseRevision::from_wire(
@@ -458,7 +477,7 @@ impl ShardManager for GrpcShardManager {
         resource_name: ResourceName,
         endpoint: ExecutorEndpoint,
     ) -> Result<QuotaLease, QuotaError> {
-        let response = self
+        let (sent_at, response) = self
             .router
             .call("acquire_quota_lease", Attempts::Retried, move |client| {
                 let request = AcquireQuotaLeaseRequest {
@@ -466,16 +485,18 @@ impl ShardManager for GrpcShardManager {
                     resource_name: resource_name.0.clone(),
                     endpoint: Some(endpoint.into()),
                 };
-                Box::pin(client.acquire_quota_lease(request))
+                Box::pin(async move {
+                    let (sent_at, response) = issued(client.acquire_quota_lease(request)).await;
+                    response.map(|response| (sent_at, response.into_inner()))
+                })
             })
-            .await?
-            .into_inner();
+            .await?;
 
         match response.result {
             None => Err(QuotaError::empty_response()),
             Some(acquire_quota_lease_response::Result::Success(success)) => {
                 let lease = success.lease.ok_or_else(QuotaError::empty_response)?;
-                lease.try_into().map_err(QuotaError::ConversionError)
+                QuotaLease::from_wire(lease, sent_at).map_err(QuotaError::ConversionError)
             }
             Some(acquire_quota_lease_response::Result::Error(error)) => Err(error.into()),
         }
@@ -489,7 +510,7 @@ impl ShardManager for GrpcShardManager {
         unused: u64,
         pending_reservations: Vec<PendingReservation>,
     ) -> Result<QuotaLease, QuotaError> {
-        let response = self
+        let (sent_at, response) = self
             .router
             .call("renew_quota_lease", Attempts::Retried, move |client| {
                 let request = RenewQuotaLeaseRequest {
@@ -503,16 +524,18 @@ impl ShardManager for GrpcShardManager {
                         .map(Into::into)
                         .collect(),
                 };
-                Box::pin(client.renew_quota_lease(request))
+                Box::pin(async move {
+                    let (sent_at, response) = issued(client.renew_quota_lease(request)).await;
+                    response.map(|response| (sent_at, response.into_inner()))
+                })
             })
-            .await?
-            .into_inner();
+            .await?;
 
         match response.result {
             None => Err(QuotaError::empty_response()),
             Some(renew_quota_lease_response::Result::Success(success)) => {
                 let lease = success.lease.ok_or_else(QuotaError::empty_response)?;
-                lease.try_into().map_err(QuotaError::ConversionError)
+                QuotaLease::from_wire(lease, sent_at).map_err(QuotaError::ConversionError)
             }
             Some(renew_quota_lease_response::Result::Error(error)) => Err(error.into()),
         }
@@ -534,32 +557,33 @@ impl ShardManager for GrpcShardManager {
             })
             .collect();
 
-        let response = self
+        let (sent_at, response) = self
             .router
             .call(
                 "batch_renew_quota_leases",
                 Attempts::Retried,
                 move |client| {
-                    Box::pin(
-                        client.batch_renew_quota_leases(BatchRenewQuotaLeasesRequest {
-                            renewals: grpc_renewals.clone(),
-                        }),
-                    )
+                    let request = BatchRenewQuotaLeasesRequest {
+                        renewals: grpc_renewals.clone(),
+                    };
+                    Box::pin(async move {
+                        let (sent_at, response) =
+                            issued(client.batch_renew_quota_leases(request)).await;
+                        response.map(|response| (sent_at, response.into_inner()))
+                    })
                 },
             )
-            .await?
-            .into_inner();
+            .await?;
 
         Ok(response
             .results
             .into_iter()
             .map(|r| match r.result {
                 None => Err(QuotaError::empty_response()),
-                Some(renew_quota_lease_result::Result::Success(s)) => s
-                    .lease
-                    .ok_or_else(QuotaError::empty_response)?
-                    .try_into()
-                    .map_err(QuotaError::ConversionError),
+                Some(renew_quota_lease_result::Result::Success(s)) => {
+                    let lease = s.lease.ok_or_else(QuotaError::empty_response)?;
+                    QuotaLease::from_wire(lease, sent_at).map_err(QuotaError::ConversionError)
+                }
                 Some(renew_quota_lease_result::Result::Error(e)) => Err(e.into()),
             })
             .collect())
@@ -879,6 +903,7 @@ mod tests {
         let incarnation = Uuid::new_v4();
         let on_the_wire = golem_api_grpc::proto::golem::shardmanager::v1::ShardLease {
             shard_epochs: vec![],
+            executor_count: 7,
             lease_ttl: Some(prost_types::Duration {
                 seconds: 60,
                 nanos: 0,
@@ -892,6 +917,7 @@ mod tests {
 
         let lease = shard_lease_from_wire(on_the_wire, sent_at).unwrap();
 
+        assert_eq!(lease.executor_count.get(), 7);
         assert_eq!(lease.expires_at, sent_at + Duration::from_secs(60));
         assert!(
             lease.expires_at < Instant::now() + Duration::from_secs(60),
@@ -911,6 +937,7 @@ mod tests {
     fn a_lease_without_its_manager_process_does_not_decode() {
         let on_the_wire = golem_api_grpc::proto::golem::shardmanager::v1::ShardLease {
             shard_epochs: vec![],
+            executor_count: 3,
             lease_ttl: Some(prost_types::Duration {
                 seconds: 60,
                 nanos: 0,

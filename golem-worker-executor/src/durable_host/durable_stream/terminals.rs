@@ -458,6 +458,9 @@ impl DurableStreamStore {
             },
         )
         .await
+        // A consumer that waits passively for external input resumes only on a wake, as for an
+        // accepted append, so it observes the terminal of a deleted slot or a cancelled session.
+        .inspect(|_| self.wake_for_input())
     }
 
     async fn commit_cancel_open_owned(

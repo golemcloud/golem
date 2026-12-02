@@ -690,14 +690,19 @@ async fn capture_snapshot(
                     .await
                     .map_err(anyhow::Error::msg)?,
             ))),
-            OplogEntry::AgentInvocationFinished { result, .. } => {
-                Some(RecordedPayload::Result(Box::new(
-                    oplog
-                        .download_payload(result.clone())
-                        .await
-                        .map_err(anyhow::Error::msg)?,
-                )))
-            }
+            OplogEntry::AgentInvocationFinished {
+                invocation_id,
+                result,
+                ..
+            } => Some(RecordedPayload::Result(Box::new(
+                golem_worker_executor::services::oplog::resolve_finished_result(
+                    &oplog,
+                    OplogIndex::from_u64(offset as u64 + 1),
+                    *invocation_id,
+                    result.clone(),
+                )
+                .await?,
+            ))),
             OplogEntry::Start {
                 request: Some(request),
                 ..
@@ -1036,7 +1041,6 @@ fn oracle_fixture() -> OplogSnapshot {
             function_name: HostFunctionName::Custom("oracle-scope".into()),
             invocation_id: None,
             observational_owner: None,
-            driver: None,
             request: None,
             denial: None,
             durable_function_type: DurableFunctionType::WriteLocal,
@@ -1080,7 +1084,6 @@ fn oracle_fixture() -> OplogSnapshot {
             function_name: "oracle-scope".into(),
             invocation_id: None,
             observational_owner: None,
-            driver: None,
             request: None,
             denial: None,
             durable_function_type: DurableFunctionType::WriteLocal.into(),

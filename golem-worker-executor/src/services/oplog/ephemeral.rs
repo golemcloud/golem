@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::durable_host::durable_stream::SessionError;
 use crate::metrics::oplog::record_oplog_call;
 use crate::services::oplog::multilayer::{
     ArchiveSource, BackgroundTransferMessage, InstrumentedOplogArchive, MultiLayerOplogService,
@@ -122,7 +123,7 @@ enum EphemeralJob {
         session_key: golem_common::model::durable_stream::StreamSessionKey,
         expected_watermark: OplogIndex,
         expected_committed: OplogIndex,
-        status: Box<Result<Option<DurableStreamSessionStatus>, String>>,
+        status: Box<Result<Option<DurableStreamSessionStatus>, SessionError>>,
         done: tokio::sync::oneshot::Sender<Option<super::RawDurableStreamSessionStatus>>,
     },
     LastAddedNonHintEntry {
@@ -139,7 +140,7 @@ struct RawSessionLookup {
     watermark: OplogIndex,
     committed: OplogIndex,
     buffer: VecDeque<OplogEntry>,
-    cached: Option<Result<Option<DurableStreamSessionStatus>, String>>,
+    cached: Option<Result<Option<DurableStreamSessionStatus>, SessionError>>,
 }
 
 /// Snapshot of the uncommitted buffer and commit watermark, used to serve reads outside the
@@ -167,7 +168,6 @@ struct EphemeralOplogState {
     writer_watermark: Arc<AtomicU64>,
     last_added_non_hint_entry: Option<OplogIndex>,
     durable_stream_sessions: super::raw_session::RawSessionCache,
-    owned_starts: super::owned_starts::OwnedStartCheck,
     fence: Arc<OnceLock<OplogFence>>,
     /// The archive write the writer task could not store, latched like the fence.
     failure: Arc<OnceLock<OplogError>>,
@@ -192,7 +192,6 @@ impl EphemeralOplogState {
     /// single commit-threshold check, so the pair is never split by a commit.
     fn push(&mut self, entry: OplogEntry) -> OplogIndex {
         let is_hint = entry.is_hint();
-        self.owned_starts.append(self.last_oplog_idx.next(), &entry);
         self.durable_stream_sessions
             .apply_entry(self.last_oplog_idx.next(), &entry);
         self.buffer.push_back(entry);
@@ -358,7 +357,6 @@ impl EphemeralOplog {
             writer_watermark,
             last_added_non_hint_entry: None,
             durable_stream_sessions: super::raw_session::RawSessionCache::default(),
-            owned_starts: Default::default(),
             fence: fence.clone(),
             failure,
             lower: lower.clone(),
@@ -472,7 +470,7 @@ impl EphemeralOplog {
                     EphemeralJob::RawDurableStreamSessionStatus { session_key, done } => {
                         let cached = state
                             .durable_stream_sessions
-                            .cached(&session_key)
+                            .cached(&actor_owned_agent_id.agent_id, &session_key)
                             .transpose();
                         let _ = done.send(RawSessionLookup {
                             watermark: state.last_oplog_idx,
@@ -902,7 +900,6 @@ impl EphemeralOplog {
         lower_services: &NEVec<Arc<dyn super::multilayer::OplogArchiveService>>,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
-        account_id: golem_common::model::account::AccountId,
         entry_count_limit: u64,
         transfer_tx: &UnboundedSender<BackgroundTransferMessage>,
         multi_layer_oplog_service: &MultiLayerOplogService,
@@ -932,11 +929,7 @@ impl EphemeralOplog {
                 shard_epoch = None;
             }
             if i != (lower_services.len().get() - 1) {
-                let instrumented = Arc::new(InstrumentedOplogArchive::new(
-                    raw,
-                    account_id,
-                    owned_agent_id.environment_id(),
-                ));
+                let instrumented = Arc::new(InstrumentedOplogArchive::new(raw));
                 let wrapped = if fresh {
                     WrappedOplogArchive::new_fresh(
                         i,
@@ -959,11 +952,7 @@ impl EphemeralOplog {
                 };
                 lower.push(Arc::new(wrapped));
             } else {
-                lower.push(Arc::new(InstrumentedOplogArchive::new(
-                    raw,
-                    account_id,
-                    owned_agent_id.environment_id(),
-                )));
+                lower.push(Arc::new(InstrumentedOplogArchive::new(raw)));
             }
         }
         Ok(NEVec::try_from_vec(lower).expect("At least one lower layer is required"))
@@ -1206,8 +1195,9 @@ impl Oplog for EphemeralOplog {
                 })
                 .await
             }
-            // Ephemeral agents fold their status at the explicit commit that ends each
-            // invocation, so the oplog reports nothing between explicit commits.
+            // `DurableOnly` commits nothing for an ephemeral agent. `ReportOnly` commits nothing
+            // and has nothing to report: an ephemeral oplog calls no auto-commit listener, and the
+            // explicit commit at the end of each invocation reports its own entries.
             CommitLevel::DurableOnly | CommitLevel::ReportOnly => Ok(BTreeMap::new()),
         }
     }

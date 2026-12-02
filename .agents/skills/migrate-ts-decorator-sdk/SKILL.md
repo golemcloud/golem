@@ -21,8 +21,8 @@ or adapters that preserve the removed surface.
 | private class fields (`this.value = 0`) | state object returned by `init()`; read/write via `this` in handlers |
 | method signature types (`increment(): Promise<number>`) | `method({ input: {...}, returns: <schema> })` with Standard Schema |
 | `this.getId()` | `this.getId()` (same, on the handler `this`) |
-| `getPrincipal()` | `this.getPrincipal()` |
-| injected `Principal` constructor/method param | a bare `s.principal()` parameter (auto-injected with the per-call caller principal) |
+| `getPrincipal()` | `ctx.caller.original` in a handler (`ctx` is the second argument) or in `init` (`ctx`); store `ctx.caller.original.ref` (a `PrincipalRef`) to remember the creator |
+| injected `Principal` constructor/method param | `ctx.caller` from the invocation context; the `Principal` parameter goes (a `Principal` in a signature is a build error) |
 
 There are **no agent classes or decorators, and no decorator type-generation step during
 authoring**. Handlers are plain functions whose `this` is the state. The SDK build still generates
@@ -116,7 +116,7 @@ Register the agent by importing its module from `src/main.ts` (`import './counte
 
 - `@description('...')` → `method({ description: '...' })`; agent-level `@description` → `defineAgent({ description })`.
 - `@prompt('...')` → `method({ promptHint: '...' })`; agent-level → `defineAgent({ promptHint })`.
-- `@readonly()` → `method({ readOnly: true })`; `@readonly({ cache, usesPrincipal })` → `method({ readOnly: { cache: 'no-cache' | 'until-write' | { ttlNanos }, usesPrincipal } })`.
+- `@readonly()` → `method({ readOnly: true })`; `@readonly({ cache, usesPrincipal })` → `method({ readOnly: { cache: 'no-cache' | 'until-write' | { ttlNanos } } })`; drop `usesPrincipal`, because the cache is always kept per caller.
 - `@endpoint({ post: '/x' })` → `method({ http: http.post('/x') })`, with a mount declared via `defineAgent({ http: http.mount('/prefix/{idVar}', { cors, auth }) })`.
 - `@agent({ mount, cors })` → `defineAgent({ http: http.mount(mount, { cors }) })`.
 
@@ -193,7 +193,7 @@ Use the current forms below and verify them against the SDK source rather than r
 removed decorator surface.
 
 **Current forms:**
-- **`readOnly` cache policies.** `@readonly({ cache: 'no-cache' | 'until-write' | { ttl } })` → `method({ readOnly: { cache: 'no-cache' | 'until-write' | { ttlNanos: <bigint> }, usesPrincipal?: boolean } })`. Bare `readOnly: true` uses the `until-write` policy (the base default); principal-dependent caching → `usesPrincipal: true`.
+- **`readOnly` cache policies.** `@readonly({ cache: 'no-cache' | 'until-write' | { ttl } })` → `method({ readOnly: { cache: 'no-cache' | 'until-write' | { ttlNanos: <bigint> } } })`. Bare `readOnly: true` uses the `until-write` policy (the base default). The cache is always kept per caller, so there is no principal switch.
 - **Config-on-RPC (`getWithConfig`).** Only a create takes overrides:
   `Agent.getWithConfig(id, overrides)` → `await Def.client.create(id, { keyed: true, config })`
   for the keyed agent of `id`, which rejects with `conflict` when that agent exists, or
@@ -201,10 +201,12 @@ removed decorator surface.
   `getById(agentId)` take no overrides. Secret overrides are rejected because secrets remain
   host-provisioned.
 - **Cancelable / abortable RPC.** Pass `{ signal }` to an awaited client method, for example
-  `await client.run(input, { signal })`. `client.run.schedule(at, input)` returns a
-  `CancellationToken` whose `.cancel()` cancels the scheduled invocation. Fire-and-forget remains
-  `client.run.trigger(input)`. There are no `.abortable` or `.scheduleCancelable` client methods.
-- **`Principal` as data + auto-injected input.** `s.principal()` carries a `Principal` as a method return / nested value, and a bare `s.principal()` method (or constructor) parameter is auto-injected with the per-call caller principal — it consumes no wire field and is not bound from HTTP/RPC callers (the replacement for the decorator's injected `Principal` parameter). `this.getPrincipal()` still reads the init-time principal.
+  `await client.run(input, { signal })`; aborting withdraws a not-yet-started invocation on a
+  best-effort basis. `await client.run.trigger(input)` and `await client.run.schedule(at, input)`
+  resolve to an `Invocation` handle once the target accepted the invocation; its `.cancel()`
+  withdraws it before it starts, and `Invocation.get(id, Def.methods.run)` rebuilds it from a
+  stored ID. There are no `.abortable`, `.scheduleCancelable` or cancellation-token APIs.
+- **The caller comes from the invocation context.** Every method handler receives the invocation context as its second argument, and `init` receives it as `ctx`: `ctx.caller.original` is the principal that started the call chain, and `ctx.caller.immediate` made this call. A `Principal` or `Caller` is a live value: it cannot be a method input, a result or part of a value type. To keep an identity as data, store `ctx.caller.original.ref`, a `PrincipalRef`, declared with `s.principalRef()`; compare with `equals`. The default snapshot cannot save a `PrincipalRef` value yet, so with it keep `ref.toString()` in a string field and parse it back with `PrincipalRef.parse` when you use it.
 
 **Known remaining deltas (verify against `src/` before assuming this list is exhaustive):**
 - **Custom snapshot is a bare `Uint8Array`.** No `{ data, mimeType }` return, no `application/json` vs `multipart/mixed` selection, and no automatic SQLite multipart part. `save` returns bytes, `load` takes bytes.

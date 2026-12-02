@@ -20,7 +20,7 @@ use super::{
     from_proto_invocation_context, golem,
 };
 use golem_common::model::InvocationRequestKey;
-use golem_common::model::caller::Caller;
+use golem_common::model::caller::{Caller, Principal};
 
 impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 'static>
     WorkerExecutorImpl<Ctx, Svcs>
@@ -109,7 +109,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                     worker
                         .deleted_incarnation_as_not_found(expected_fingerprint, bound)
                         .await?;
-                    match worker.lookup_invocation_result(&ik).await {
+                    match worker.lookup_invocation_result(&ik).await? {
                         crate::model::LookupResult::Complete(Ok(mut output)) => {
                             publish_acceptance(
                                 acceptance_committed,
@@ -285,29 +285,61 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                         ),
                     );
                     if worker.prepared_stream_session(&ik).await?.is_none()
-                        && let Some(attached) = worker
-                        .stream_session_records(&key, None)
-                        .await?
-                        .into_iter()
-                        .find_map(|record| {
-                            if let golem_common::model::durable_stream::StreamSessionRecord::Attached(record) = record { Some(record) } else { None }
-                        })
+                        && let Some((index, attached)) =
+                            worker.retained_stream_attachment(&key).await?
                     {
-                        let requested = super::request::capture_session_acceptance(request,
-                            self.services.config().limits.live_stream_event_broadcast_capacity.get())?;
-                        let original = worker.accepted_invocation_payload(&ik).await?
-                            .ok_or_else(|| WorkerExecutorError::runtime("stream attachment has no retained request"))?;
-                        if !crate::worker::same_origin_queued_request(&original, &invocation.clone().into_parts().1, &attached.acceptance, &requested) {
-                            return Err(WorkerExecutorError::invalid_request("IdempotencyConflict: queued observer differs from the retained origin request"));
+                        let requested = super::request::capture_session_acceptance(
+                            request,
+                            self.services
+                                .config()
+                                .limits
+                                .live_stream_event_broadcast_capacity
+                                .get(),
+                        )?;
+                        let original =
+                            worker
+                                .accepted_invocation_payload(&ik)
+                                .await?
+                                .ok_or_else(|| {
+                                    WorkerExecutorError::runtime(
+                                        "stream attachment has no retained request",
+                                    )
+                                })?;
+                        if !crate::worker::same_origin_queued_request(
+                            &original,
+                            &invocation.clone().into_parts().1,
+                            &attached.acceptance,
+                            &requested,
+                        )
+                        .map_err(|error| worker.stream_origin_read_error(index, error))?
+                        {
+                            return Err(WorkerExecutorError::invalid_request(
+                                "IdempotencyConflict: queued observer differs from the retained origin request",
+                            ));
                         }
-                        let streams = worker.queued_method_session(ik, attached.epoch, attached.attempt_id).await?;
+                        let streams = worker
+                            .queued_method_session(ik, attached.epoch, attached.attempt_id)
+                            .await?;
                         let _ = acceptance_committed.send(());
-                        accepted.send(AcceptedInvocation {
-                            agent_id: final_agent_id, idempotency_key: ik,
-                            component_revision: None, durable_streams: Some(streams), prepared: None,
-                            durable_replayed: true, joined_origin_observer: true,
-                            queued: Some((attached, Box::pin(worker.clone().wait_method_session_ready(ik)))),
-                        }).map_err(|_| WorkerExecutorError::runtime("invocation session ended before observer acceptance"))?;
+                        accepted
+                            .send(AcceptedInvocation {
+                                agent_id: final_agent_id,
+                                idempotency_key: ik,
+                                component_revision: None,
+                                durable_streams: Some(streams),
+                                prepared: None,
+                                durable_replayed: true,
+                                joined_origin_observer: true,
+                                queued: Some((
+                                    attached,
+                                    Box::pin(worker.clone().wait_method_session_ready(ik)),
+                                )),
+                            })
+                            .map_err(|_| {
+                                WorkerExecutorError::runtime(
+                                    "invocation session ended before observer acceptance",
+                                )
+                            })?;
                         let mut output = worker.await_enqueued_invocation(ik).await?;
                         output.agent_id = Some(final_agent_id);
                         output.idempotency_key = Some(ik);
@@ -447,12 +479,14 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                             Some(result)
                         },
                     };
-                    let retained = worker.stream_session_records(&session_key, None).await?
-                        .into_iter().find_map(|record| if let golem_common::model::durable_stream::StreamSessionRecord::Attached(record) = record { Some(record) } else { None });
-                    let (streams, queued) = if let Some(retained) = retained {
-                        if retained.acceptance != attached.acceptance
-                            || retained.attempt_id != attempt_id
-                        {
+                    let retained = worker.retained_stream_attachment(&session_key).await?;
+                    let (streams, queued) = if let Some((index, retained)) = retained {
+                        if !worker.retained_attachment_matches(
+                            index,
+                            &retained,
+                            &attached.acceptance,
+                            attempt_id,
+                        )? {
                             return Err(WorkerExecutorError::invalid_request(
                                 "AttemptConflict: retained stream acceptance differs",
                             ));
@@ -545,15 +579,25 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                     ),
                     (None, _) => None,
                 };
+                // An agent's or a tool's remote schedule would record the refusal of a failed
+                // deletion as permanent, though the agent stays in place, so it gets a retryable
+                // error instead. Other callers get the deletion's refusal, as for the other modes.
+                let retry_failed_deletion =
+                    matches!(caller.immediate, Principal::Agent(_) | Principal::Tool(_));
                 // A pinned incarnation that is being deleted refuses the request before its
                 // scope is bound, as a deletion can already have stopped its state actor.
                 if let Some((worker, _)) = &pinned {
-                    worker
+                    let checked = worker
                         .deleted_incarnation_as_not_found(
                             expected_fingerprint,
                             worker.try_get_latest_worker_metadata().await,
                         )
-                        .await?;
+                        .await;
+                    if retry_failed_deletion {
+                        worker.failed_deletion_as_retryable(checked).await?;
+                    } else {
+                        checked?;
+                    }
                 }
                 let (worker, _response_lease) = match pinned {
                     Some(pinned) => pinned,
@@ -596,9 +640,13 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
 
                 match schedule_at {
                     Some(scheduled_time) => {
-                        worker
-                            .schedule_invocation(invocation, scheduled_time)
-                            .await?;
+                        let scheduled =
+                            worker.schedule_invocation(invocation, scheduled_time).await;
+                        if retry_failed_deletion {
+                            worker.failed_deletion_as_retryable(scheduled).await?;
+                        } else {
+                            scheduled?;
+                        }
                         let metadata = worker.get_initial_worker_metadata();
                         publish_acceptance(
                             acceptance_committed,
@@ -620,8 +668,14 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                         })
                     }
                     None => {
-                        let result = worker.invoke_and_start(invocation).await?;
-                        if let crate::worker::ResultOrSubscription::Finished(Err(err)) = &result {
+                        let result = worker
+                            .invoke_and_start(invocation, request.requires_own_record)
+                            .await?;
+                        // A caller that keeps a handle gets the acceptance of an invocation that
+                        // already ended with an error; the handle reports the error.
+                        if let crate::worker::ResultOrSubscription::Finished(Err(err)) = &result
+                            && !request.requires_own_record
+                        {
                             return Err(err.clone());
                         }
                         publish_acceptance(
@@ -631,15 +685,6 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                             &ik,
                             None,
                         )?;
-                        match result {
-                            crate::worker::ResultOrSubscription::Finished(Err(err)) => {
-                                unreachable!(
-                                    "finished errors are handled before acceptance: {err}"
-                                );
-                            }
-                            crate::worker::ResultOrSubscription::Finished(Ok(_)) => {}
-                            crate::worker::ResultOrSubscription::Pending(_) => {}
-                        }
                         Ok(AgentInvocationOutput {
                             result: AgentInvocationResult::AgentInitialization,
                             consumed_fuel: None,

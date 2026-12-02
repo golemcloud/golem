@@ -113,7 +113,8 @@ A restore does **not** run the constructor passed to `Implement`: whatever it di
 ```go
 agent.OnRestore(func(ic *golem.InitContext[session.ID, state, golem.NoConfig], s *state) error {
     // rebuild runtime-only fields of s, e.g. from ic.ID().User;
-    // ic also has AgentID(), Principal() and Config()
+    // ic also has AgentID(), Config() and Caller(); during a restore,
+    // Caller() returns the agent itself, not the creator
     return nil
 })
 ```
@@ -128,7 +129,7 @@ A snapshot holds only the agent's in-memory state: the JSON of the exported fiel
 - Do not write files in `Save`, `SaveParts`, `Load`, `LoadParts` or `OnRestore`, and do not copy file contents into the snapshot to keep them. Golem does not run `Save` again in a replay, and the load methods run in read-only mode.
 - On an executor without filesystem snapshots, Golem takes a snapshot only while the agent's files are its initial files. After the agent changes its files, Golem takes no automatic snapshot: a start uses an older restore point or replays the full oplog, which writes the files again without data loss.
 
-Filesystem snapshots are off by default on standalone executors and on local servers, except `golem server run` on macOS. See [Agent files and snapshots](https://learn.golem.cloud/next/develop/snapshotting#agent-files-and-snapshots).
+The native macOS local server enables filesystem snapshots by default. Standalone executors and other local-server platforms disable them by default. Set `filesystem_snapshots.enabled = true` to enable them there. See [Agent files and snapshots](https://learn.golem.cloud/next/develop/snapshotting#agent-files-and-snapshots).
 
 ## Full example: session agent with custom snapshot
 
@@ -221,7 +222,7 @@ func init() {
 - Implement `Save` and `Load` as a pair on the state (usually pointer receiver); the host calls `Save` to capture and `Load` to restore.
 - `Save`/`Load` return an `error`; a non-nil `Load` error fails restoration.
 - A restore never runs the constructor: the state starts from its zero value, `Load` (or the JSON default) fills it, and `OnRestore` rebuilds the rest. Do not rely on fields the constructor sets unless they are in the snapshot or rebuilt in `OnRestore`.
-- The SDK stores the agent's principal (`ctx.Principal()`) beside your payload and restores it for the agent; `Save`/`Load` see only your own bytes.
+- The snapshot holds only your payload; `Save`/`Load` see only your own bytes. To remember who created the agent, keep `ctx.Caller().Original.Ref()` (a `golem.PrincipalRef`) in the state you save.
 
 ### Related Skills
 

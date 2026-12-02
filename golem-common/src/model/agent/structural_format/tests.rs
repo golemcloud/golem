@@ -69,6 +69,116 @@ mod schema_native_tests {
     }
 
     #[test]
+    fn json_roundtrips_with_structural_delimiters_and_null() {
+        for json in ["{\"text\":\"a,b)\",\"x\":[1,null]}", "null", "\"text\""] {
+            let value = typed(
+                vec![("payload", SchemaType::json())],
+                vec![SchemaValue::Json(json.into())],
+            );
+            assert!(roundtrip(&value).starts_with("@json\""));
+        }
+        let value = typed(
+            vec![("payload", SchemaType::json())],
+            vec![SchemaValue::Json("{".into())],
+        );
+        assert!(format_structural_typed(&value).is_err());
+        assert!(parse_structural_typed("@json\"{\"", value.graph(), value.root_type()).is_err());
+        for depth in [127, 128, 200] {
+            let text = format!("{}null{}", "[".repeat(depth), "]".repeat(depth));
+            let value = typed(
+                vec![("payload", SchemaType::json())],
+                vec![SchemaValue::Json(text.clone())],
+            );
+            if depth <= 127 {
+                roundtrip(&value);
+            } else {
+                assert!(format_structural_typed(&value).is_err());
+                let structural = format!("@json{}", serde_json::to_string(&text).unwrap());
+                assert!(
+                    parse_structural_typed(&structural, value.graph(), value.root_type()).is_err()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn json_canonical_text_and_parser_agree() {
+        for (input, expected) in [
+            (
+                r#"{ "z":1.00, "a": [1e2,-0.0,15e-1] }"#,
+                r#"{"a":[1e2,0,15e-1],"z":1}"#,
+            ),
+            (r#"{"a":2,"\u0061":1.0}"#, r#"{"a":1}"#),
+            ("1.7976931348623157e308", "17976931348623157e292"),
+            ("179769313486231580e291", "179769313486231580e291"),
+            ("-179769313486231580e291", "-179769313486231580e291"),
+            ("5e-324", "5e-324"),
+            ("1e-999999999999999999999", "1e-999999999999999999999"),
+        ] {
+            let value = typed(
+                vec![("payload", SchemaType::json())],
+                vec![SchemaValue::Json(input.into())],
+            );
+            let canonical = format!("@json{}", serde_json::to_string(expected).unwrap());
+            assert_eq!(format_structural_typed(&value).unwrap(), canonical);
+            for text in [
+                canonical.clone(),
+                format!("@json{}", serde_json::to_string(input).unwrap()),
+            ] {
+                let parsed =
+                    parse_structural_typed(&text, value.graph(), value.root_type()).unwrap();
+                assert_eq!(
+                    parsed,
+                    SchemaValue::Record {
+                        fields: vec![SchemaValue::Json(expected.into())]
+                    }
+                );
+                let parsed = TypedSchemaValue::new(value.graph().clone(), parsed);
+                assert_eq!(format_structural_typed(&parsed).unwrap(), canonical);
+            }
+        }
+        for rejected in [
+            "1e309",
+            "-1e309",
+            "NaN",
+            "Infinity",
+            "1797693134862315800e290",
+            "-1797693134862315800e290",
+        ] {
+            let value = typed(
+                vec![("payload", SchemaType::json())],
+                vec![SchemaValue::Json(rejected.into())],
+            );
+            assert!(format_structural_typed(&value).is_err());
+        }
+
+        let value = typed(
+            vec![(
+                "payload",
+                SchemaType::map(SchemaType::json(), SchemaType::bool()),
+            )],
+            vec![SchemaValue::Map {
+                entries: vec![
+                    (SchemaValue::Json("1".into()), SchemaValue::Bool(true)),
+                    (SchemaValue::Json("1.0".into()), SchemaValue::Bool(false)),
+                ],
+            }],
+        );
+        assert!(matches!(
+            format_structural_typed(&value),
+            Err(StructuralFormatError::DuplicateMapKey(_))
+        ));
+        assert!(matches!(
+            parse_structural_typed(
+                r#"m[(@json"1",true),(@json"1.0",false)]"#,
+                value.graph(),
+                value.root_type()
+            ),
+            Err(StructuralFormatError::DuplicateMapKey(_))
+        ));
+    }
+
+    #[test]
     fn primitives_roundtrip_and_format() {
         let v = typed(
             vec![
@@ -401,8 +511,9 @@ mod schema_native_tests {
             vec![("secret", SchemaType::secret(Default::default()))],
             vec![SchemaValue::Secret(SecretValuePayload {
                 secret_id: Uuid::nil(),
+                environment_id: Uuid::nil().into(),
+                owner: golem_schema::schema::schema_value::SecretOwner::Environment,
                 config_key: None,
-                version: 1,
                 resolved_at: JiffTimestamp::now(),
                 category: None,
             })],
@@ -423,7 +534,11 @@ mod schema_native_tests {
         let secret_id = Uuid::parse_str("00000000-0000-0000-0000-000000000123").unwrap();
 
         let request = HostRequestSecretReveal {
-            secret_id,
+            identity: crate::base_model::oplog::secret::SecretStandInIdentity {
+                environment_id: crate::model::environment::EnvironmentId(Uuid::nil()),
+                owner: golem_schema::schema::schema_value::SecretOwner::Environment,
+                secret_id,
+            },
             expected_type: SchemaGraph::anonymous(SchemaType::string()),
         }
         .into_typed_schema_value()
@@ -433,12 +548,11 @@ mod schema_native_tests {
 
         let response = HostResponseSecretRevealed {
             secret_id,
-            pinned_revision: 7,
             resolved_at: SerializableDateTime {
                 seconds: 1_700_000_000,
                 nanoseconds: 0,
             },
-            result: Ok(()),
+            result: Ok(crate::model::agent_secret::AgentSecretRevision::INITIAL),
             audit: SecretRevealAudit {
                 calling_agent: AgentId::from_parts(7, 1),
                 config_key: Some(vec!["db".to_string(), "password".to_string()]),
@@ -848,6 +962,26 @@ mod canonical_key_tests {
             let (types, values): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
             let formatted = format(types.clone(), values.clone());
             prop_assert_eq!(parse(&formatted, types).unwrap(), values);
+        }
+
+        #[test]
+        fn json_number_canonicalization_is_exact_and_idempotent(
+            (coefficient, exponent) in prop_oneof![
+                (1u64..=u64::MAX, -340i32..280),
+                (179769313486231500u64..179769313486231600u64, Just(291i32)),
+            ],
+            negative in any::<bool>(),
+        ) {
+            let sign = if negative { "-" } else { "" };
+            let original = format!("{sign}{coefficient}e{exponent}");
+            let equivalent = format!("{sign}{coefficient}0.00e{}", exponent - 1);
+            prop_assume!(golem_schema::schema::json::parse(&original).is_ok());
+            let canonical = format(vec![SchemaType::json()], vec![SchemaValue::Json(original)]);
+            if golem_schema::schema::json::parse(&equivalent).is_ok() {
+                prop_assert_eq!(&canonical, &format(vec![SchemaType::json()], vec![SchemaValue::Json(equivalent)]));
+            }
+            let parsed = parse(&canonical, vec![SchemaType::json()]).unwrap();
+            prop_assert_eq!(format(vec![SchemaType::json()], parsed), canonical);
         }
 
         #[test]

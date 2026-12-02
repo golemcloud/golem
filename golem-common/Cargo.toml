@@ -18,7 +18,7 @@ harness = false
 default = ["full"]
 
 client = ["golem-schema/native-stream"]
-javascript = ["dep:camino", "dep:wasm-rquickjs"]
+javascript = ["dep:camino", "dep:tokio", "dep:walkdir", "dep:wasm-rquickjs", "dep:wasmtime"]
 # Exposes `schema::proptest_strategies` (proptest generators for SchemaType /
 # SchemaValue / SchemaGraph) to downstream crates' test code.
 proptest = ["dep:proptest", "golem-schema/proptest"]
@@ -95,6 +95,7 @@ bytes = { workspace = true }
 camino = { workspace = true, optional = true }
 combine = { workspace = true }
 console-subscriber = { workspace = true, optional = true }
+data-encoding = { workspace = true }
 derive_more = { workspace = true }
 desert_rust = { workspace = true, optional = true }
 figment = { workspace = true, optional = true }
@@ -107,6 +108,7 @@ humantime = { workspace = true }
 humantime-serde = { workspace = true }
 ident-mash = { workspace = true }
 im = { workspace = true }
+ipnet = { workspace = true }
 iso8601-timestamp = { workspace = true }
 itertools = { workspace = true, optional = true }
 jiff = { workspace = true }
@@ -150,6 +152,7 @@ typed-path = { workspace = true }
 url = { workspace = true }
 urlencoding = { workspace = true }
 uuid = { workspace = true }
+walkdir = { workspace = true, optional = true }
 wasm-rquickjs = { workspace = true, optional = true }
 wasmtime = { workspace = true, optional = true }
 wasmtime-wasi = { workspace = true, optional = true }
@@ -193,12 +196,12 @@ harness = false
 anyhow = { workspace = true }
 assert2 = { workspace = true }
 criterion = { workspace = true }
+figment = { workspace = true, features = ["test"] }
 futures = { workspace = true }
 golem-schema = { workspace = true, features = ["proptest"] }
 goldenfile = { workspace = true }
 indoc = { workspace = true }
 jsonschema = { workspace = true }
-opentelemetry-prometheus-text-exporter = { workspace = true }
 pretty_assertions = { workspace = true, features = ["unstable"] }
 proptest = { workspace = true }
 tempfile = { workspace = true }

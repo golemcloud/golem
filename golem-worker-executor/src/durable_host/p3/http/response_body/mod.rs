@@ -147,6 +147,18 @@ impl<Ctx: WorkerCtx> types::HostResponse for DurableP3View<'_, Ctx> {
 /// Result fed to the guest-facing trailers `FutureReader` once the body closes.
 pub(super) type HttpTrailersOutcome = Result<Option<HeaderMap>, ErrorCode>;
 
+/// Opens [`RuntimeStore::relays`](crate::worker::suspension::RuntimeStore::relays) on the Store
+/// of `store` while the result is held.
+pub(super) fn relays<Ctx: WorkerCtx, U: Send + 'static>(
+    store: &mut Access<U, DurableP3<Ctx>>,
+) -> Option<crate::worker::suspension::Relays> {
+    let mut access = store.as_context_mut();
+    durable_worker_ctx::<Ctx, U>(access.data_mut())
+        .runtime_suspension
+        .as_ref()
+        .map(|runtime| runtime.relays())
+}
+
 #[derive(Default)]
 struct HttpBodyDemandSignal {
     observed: AtomicBool,
@@ -178,6 +190,8 @@ impl<U: Send + 'static, Ctx: WorkerCtx> types::HostResponseWithStore<U> for Dura
             "http::types::response",
             "new",
         );
+        // The pipes wired here resolve only at the guest's consume-body or drop of the response.
+        let _relays = relays::<Ctx, U>(&mut store);
         let (response, inner) = {
             let access =
                 Access::<U, WasiHttp>::new(store.as_context_mut(), wasi_http_view::<Ctx, U>);
@@ -205,6 +219,9 @@ impl<U: Send + 'static, Ctx: WorkerCtx> types::HostResponseWithStore<U> for Dura
         StreamReader<u8>,
         FutureReader<Result<Option<Resource<Trailers>>, ErrorCode>>,
     )> {
+        // The pipe of `fut` waits on its producer: a future the guest owns, or one whose I/O
+        // keeps its own work active.
+        let _relays = relays::<Ctx, U>(&mut store);
         let (fut, host_input) = transfer_transmission_to_host::<Ctx, U>(&mut store, fut)?;
         let pending = {
             let mut access = store.as_context_mut();

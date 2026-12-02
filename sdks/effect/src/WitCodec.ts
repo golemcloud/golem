@@ -79,6 +79,15 @@ import {
 import { PERMISSION_CARD_INTERNAL } from "./internal/schema-model/permissionCardInternal.js"
 import { SchemaRef, SchemaRenderError, type JsonValue } from "./SchemaRef.js"
 import { packJson, unpackJson } from "./internal/reflection/schemaRender.js"
+import { parseJsonValue, stringifyJsonValue } from "./internal/schema-model/json.js"
+import {
+  standardMultimodalFromValue,
+  standardMultimodalToValue,
+  standardMultimodalType,
+  taskUpdateFromValue,
+  taskUpdateToValue,
+  taskUpdateType,
+} from "./internal/schema-model/multimodalShape.js"
 import { schemaValueConforms } from "./internal/reflection/schemaValidation.js"
 
 // Branded so `Durability.wrap` (and any other downstream consumer that uses
@@ -480,6 +489,21 @@ const metadataOf = (a: SchemaAST.AST): MetadataEnvelope => {
   }
 }
 
+/**
+ * The metadata a field, case or branch declaration takes from its type. A
+ * shape role marks only the type, so the declaration does not repeat it.
+ */
+function declarationMetadata(metadata: MetadataEnvelope): MetadataEnvelope
+function declarationMetadata(metadata: MetadataEnvelope | undefined): MetadataEnvelope | undefined
+function declarationMetadata(metadata: MetadataEnvelope | undefined): MetadataEnvelope | undefined {
+  const tag = metadata?.role?.tag
+  if (metadata === undefined || (tag !== "standard-multimodal" && tag !== "task-update")) {
+    return metadata
+  }
+  const { role: _role, ...rest } = metadata
+  return rest
+}
+
 const numericKindOf = (a: SchemaAST.AST): WitNumericKind | undefined =>
   annotationOf<WitNumericKind>(a, witTypeAnnotationKey)
 
@@ -855,7 +879,9 @@ const walk = (
             fields.push({ name: ps.name, type: rawType, pair: rawPair, optional })
           }
         }
-        const type = t.record(fields.map((f) => field(f.name, f.type, f.type.metadata)))
+        const type = t.record(
+          fields.map((f) => field(f.name, f.type, declarationMetadata(f.type.metadata))),
+        )
         const pair: ValuePair = {
           toValue: (obj: Record<string, unknown>) =>
             v.record(fields.map((f) => f.pair.toValue(obj[f.name]))),
@@ -991,6 +1017,37 @@ const walk = (
               return { type: t.url(native.restrictions), pair: primPair(v.url) }
             case "uuid":
               return { type: t.uuid(), pair: primPair(v.uuid) }
+            case "json": {
+              return {
+                type: t.json(),
+                pair: {
+                  toValue: (value) => v.json(stringifyJsonValue(value)),
+                  fromValue: (value) => {
+                    if (value.tag !== "json") throw new TypeError("Expected a JSON schema value")
+                    return parseJsonValue(value.value)
+                  },
+                  wire: {
+                    write: (value, writer) =>
+                      writer.add({ tag: "json-value", val: stringifyJsonValue(value) }),
+                    read: (nodes, index) =>
+                      parseJsonValue(wireNode(nodes, index, "json-value").val),
+                  },
+                },
+              }
+            }
+            case "standard-multimodal":
+              return {
+                type: standardMultimodalType(),
+                pair: {
+                  toValue: standardMultimodalToValue,
+                  fromValue: standardMultimodalFromValue,
+                },
+              }
+            case "task-update":
+              return {
+                type: taskUpdateType(),
+                pair: { toValue: taskUpdateToValue, fromValue: taskUpdateFromValue },
+              }
             case "datetime":
               return { type: t.datetime(), pair: primPair(v.datetime) }
             case "duration":
@@ -1090,7 +1147,7 @@ const walk = (
                     tag: branch.tag,
                     body: compiled.type,
                     discriminator: branch.discriminator,
-                    metadata: compiled.type.metadata,
+                    metadata: declarationMetadata(compiled.type.metadata),
                   },
                   pair: compiled.pair,
                 })
@@ -1423,7 +1480,9 @@ const walk = (
         const built = yield* buildNode(a)
         entry.active = false
         entry.pair = built.pair
-        const type = { ...built.type, metadata: metadataOf(a) }
+        const explicit = metadataOf(a)
+        const role = explicit.role ?? built.type.metadata.role
+        const type = { ...built.type, metadata: role ? { ...explicit, role } : explicit }
         if (entry.recursive) {
           const title = (a.annotations as { title?: unknown } | undefined)?.title
           defs.set(entry.id, {
@@ -1527,7 +1586,7 @@ const walk = (
         }
         const tagToIdx = new Map(cases.map((c, i) => [c.tag, i] as const))
         const variantCases: Array<VariantCaseType> = cases.map((c) =>
-          variantCase(c.tag, c.payloadType, c.payloadType?.metadata),
+          variantCase(c.tag, c.payloadType, declarationMetadata(c.payloadType?.metadata)),
         )
         return {
           type: t.variant(variantCases),
@@ -1666,7 +1725,7 @@ const walk = (
         }
 
         const variantCases: Array<VariantCaseType> = cases.map((c) =>
-          variantCase(c.name, c.type, c.type?.metadata),
+          variantCase(c.name, c.type, declarationMetadata(c.type?.metadata)),
         )
         return {
           type: t.variant(variantCases),

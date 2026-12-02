@@ -14,6 +14,7 @@
 
 use crate::metrics::oplog::record_oplog_rate_limited;
 use crate::model::ExecutionStatus;
+use crate::services::oplog::retention::OplogRetention;
 use crate::services::oplog::{
     CommitLevel, DurableStreamBatchBuilder, IndexedReservedStartBuilder, Oplog, OplogAddReceipt,
     OplogCloseCompletion, OplogError, OplogLifecycleGuard, OplogService, OrderedOplogStart,
@@ -118,8 +119,12 @@ impl RateLimitedOplog {
         environment_id: &EnvironmentId,
     ) {
         if limiter.check().is_err() {
-            debug!("RateLimitedOplog: back-pressure applied (rate={rate} writes/sec)");
-            record_oplog_rate_limited(&account_id.to_string(), &environment_id.to_string());
+            debug!(
+                %account_id,
+                %environment_id,
+                "RateLimitedOplog: back-pressure applied (rate={rate} writes/sec)"
+            );
+            record_oplog_rate_limited();
         }
         limiter.until_ready().await;
     }
@@ -601,7 +606,7 @@ impl OplogService for RateLimitedOplogService {
         &self,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
-    ) -> Result<OplogIndex, String> {
+    ) -> Result<OplogIndex, UnreadableOplog> {
         self.inner
             .try_get_last_index(owned_agent_id, agent_mode)
             .await
@@ -616,6 +621,14 @@ impl OplogService for RateLimitedOplogService {
         self.inner
             .assert_owning_epoch(owned_agent_id, agent_mode, expected_epoch)
             .await
+    }
+
+    async fn retention(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        agent_mode: AgentMode,
+    ) -> Result<OplogRetention, UnreadableOplog> {
+        self.inner.retention(owned_agent_id, agent_mode).await
     }
 
     async fn delete(
@@ -734,7 +747,6 @@ mod tests {
     use golem_common::model::account::{AccountEmail, AccountId};
     use golem_common::model::agent::AgentMode;
     use golem_common::model::environment::EnvironmentId;
-    use golem_common::model::regions::OplogRegion;
     use golem_common::model::{
         AgentFingerprint, AgentId, AgentMetadata, AgentStatusRecord, OwnedAgentId, Timestamp,
     };
@@ -753,6 +765,7 @@ mod tests {
         environment_id: EnvironmentId,
     ) -> AgentMetadata {
         AgentMetadata {
+            standalone_tool: None,
             component_id: golem_common::model::component::ComponentId(uuid::Uuid::nil()),
             agent_type_name: None,
             canonical_key: None,
@@ -867,13 +880,7 @@ mod tests {
     }
 
     fn dummy_entry() -> OplogEntry {
-        OplogEntry::jump(
-            None,
-            OplogRegion {
-                start: OplogIndex::from_u64(1),
-                end: OplogIndex::from_u64(1),
-            },
-        )
+        OplogEntry::grow_memory(1)
     }
 
     // When writes exceed the configured rate, subsequent adds are delayed.
@@ -1029,7 +1036,6 @@ mod tests {
                 function_name,
                 invocation_id: None,
                 observational_owner: None,
-                driver: None,
                 request: Some(request_payload),
                 durable_function_type: DurableFunctionType::ReadRemote,
                 span_started: None,

@@ -71,7 +71,11 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             };
             let resolved = self.resolve_request_target(&lookup).await?;
             let (worker, _response_lease) = self
-                .get_or_create_pending_for_lookup(&lookup, &resolved, None)
+                .get_or_create_pending_for_lookup(
+                    &lookup,
+                    &resolved,
+                    Some(attempt.session_key.callee_fingerprint),
+                )
                 .await?
                 .ok_or_else(|| {
                     WorkerExecutorError::invalid_request(
@@ -169,7 +173,8 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                     .invocation
                     .target_component_revision;
                 let (input_schema, input_element_types) =
-                    resumed_input_schema(&acceptance.prepared)?;
+                    resumed_input_schema(&acceptance.prepared)
+                        .map_err(|error| error.at(acceptance.prepared_index))?;
                 acceptance.streams = acceptance.streams.clone().with_input_schema(
                     Arc::new(input_schema),
                     component_revision,
@@ -531,18 +536,12 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             }
         }
         if let Some(result) = already_finished {
-            send_resumed_finished(&responses, result).await;
+            send_resumed_finished::<Ctx, _>(self, &responses, &streams, result).await;
             drop(responses);
             let _ = forwarder.await;
             return;
         }
-        if let Err(error) = streams.complete().await {
-            send_protocol_failure(&responses, error).await;
-            drop(responses);
-            let _ = forwarder.await;
-            return;
-        }
-        if let Err(error) = streams.pump_input_cancellations(&responses, &high_waters).await {
+        if native_tool && let Err(error) = streams.complete().await {
             send_protocol_failure(&responses, error).await;
             drop(responses);
             let _ = forwarder.await;
@@ -570,8 +569,14 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                 },
             }
         };
+        if let Err(error) = streams.pump_input_cancellations(&responses, &high_waters).await {
+            send_protocol_failure(&responses, error).await;
+            drop(responses);
+            let _ = forwarder.await;
+            return;
+        }
         match result {
-            Ok(result) => send_resumed_finished(&responses, result).await,
+            Ok(result) => send_resumed_finished::<Ctx, _>(self, &responses, &streams, result).await,
             Err(error) => send_protocol_failure(&responses, error).await,
         }
         drop(responses);

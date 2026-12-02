@@ -47,6 +47,14 @@
 //!   Language tags are ASCII-lowercased; a MIME type has the part before its first
 //!   `;` ASCII-lowercased and its parameters kept as given. An empty tag is the
 //!   same as no tag.
+//! - JSON leaves use compact JSON with object members sorted by decoded key byte
+//!   order. Arrays retain their order, strings retain their Unicode code points,
+//!   and duplicate object members keep the last value, as in the native JSON parser.
+//!   Decimal numbers use an exact integer coefficient and an optional base-10
+//!   exponent. Trailing coefficient zeros are removed unless the native parser
+//!   needs them to accept a finite-boundary number. All zero spellings become `0`.
+//!   Numeric acceptance still uses the native JSON parser; canonicalization does
+//!   not round through f64.
 //!
 //! The text carries no version. Any change to the formatter or the parser changes
 //! the address of keyed agents, so it is a breaking change to every keyed agent.
@@ -68,6 +76,7 @@ use crate::schema::schema_value::{
     VariantValuePayload,
 };
 use base64::Engine;
+use bigdecimal::num_bigint::BigInt;
 use std::fmt::Write;
 use thiserror::Error;
 
@@ -290,6 +299,100 @@ fn format_tagged_string(buf: &mut String, tag: &str, value: &str) {
 
 fn canonical_err(e: impl std::fmt::Display) -> StructuralFormatError {
     StructuralFormatError::SchemaMismatch(e.to_string())
+}
+
+fn canonical_json(text: &str) -> Result<String, StructuralFormatError> {
+    // Keep native numeric and depth acceptance, but do not lose number spelling
+    // precision by serializing the parsed f64 values back to text.
+    golem_schema::schema::json::parse(text).map_err(canonical_err)?;
+    let raw = serde_json::from_str(text).map_err(canonical_err)?;
+    let mut buf = String::new();
+    write_canonical_json(&mut buf, raw)?;
+    Ok(buf)
+}
+
+fn write_canonical_json(
+    buf: &mut String,
+    raw: &serde_json::value::RawValue,
+) -> Result<(), StructuralFormatError> {
+    let text = raw.get();
+    match text.as_bytes()[0] {
+        b'{' => {
+            let members: std::collections::BTreeMap<String, &serde_json::value::RawValue> =
+                serde_json::from_str(text).map_err(canonical_err)?;
+            buf.push('{');
+            for (i, (key, value)) in members.into_iter().enumerate() {
+                if i > 0 {
+                    buf.push(',');
+                }
+                buf.push('"');
+                write_json_escaped(buf, &key);
+                buf.push_str("\":");
+                write_canonical_json(buf, value)?;
+            }
+            buf.push('}');
+        }
+        b'[' => {
+            let values: Vec<&serde_json::value::RawValue> =
+                serde_json::from_str(text).map_err(canonical_err)?;
+            buf.push('[');
+            for (i, value) in values.into_iter().enumerate() {
+                if i > 0 {
+                    buf.push(',');
+                }
+                write_canonical_json(buf, value)?;
+            }
+            buf.push(']');
+        }
+        b'"' => {
+            let value: String = serde_json::from_str(text).map_err(canonical_err)?;
+            buf.push('"');
+            write_json_escaped(buf, &value);
+            buf.push('"');
+        }
+        b't' | b'f' | b'n' => buf.push_str(text),
+        _ => {
+            let (mantissa, exponent) = text.split_once(['e', 'E']).unwrap_or((text, "0"));
+            let unsigned = mantissa.strip_prefix('-').unwrap_or(mantissa);
+            let fraction_len = unsigned.split_once('.').map_or(0, |(_, f)| f.len());
+            let digits = unsigned.replace('.', "");
+            let digits = digits.trim_start_matches('0');
+            let coefficient = digits.trim_end_matches('0');
+            if coefficient.is_empty() {
+                buf.push('0');
+            } else {
+                let mut exponent = exponent.parse::<BigInt>().map_err(canonical_err)?
+                    + BigInt::from(digits.len() - coefficient.len())
+                    - BigInt::from(fraction_len);
+                let mut coefficient = coefficient.to_string();
+                let sign = if mantissa.starts_with('-') { "-" } else { "" };
+                loop {
+                    let number = if exponent == BigInt::from(0) {
+                        format!("{sign}{coefficient}")
+                    } else {
+                        format!("{sign}{coefficient}e{exponent}")
+                    };
+                    match serde_json::from_str::<serde_json::Number>(&number) {
+                        Ok(_) => {
+                            buf.push_str(&number);
+                            break;
+                        }
+                        Err(error) => {
+                            // Native overflow rounding depends on the u64 significand.
+                            // Try equivalent zero-padded coefficients in a fixed order,
+                            // up to its width, so canonical text stays parseable.
+                            if coefficient.len() >= u64::MAX.to_string().len() {
+                                return Err(canonical_err(error));
+                            }
+                            coefficient.push('0');
+                            exponent -= 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn format_schema_value(
@@ -526,6 +629,9 @@ fn format_schema_value(
         (SchemaValue::Url { url }, SchemaType::Url { .. }) => format_tagged_string(buf, "u", url),
         (SchemaValue::Uuid(value), SchemaType::Uuid { .. }) => {
             format_tagged_string(buf, "uuid", &canonical_uuid::to_text(value))
+        }
+        (SchemaValue::Json(value), SchemaType::Json { .. }) => {
+            format_tagged_string(buf, "json", &canonical_json(value)?)
         }
         (SchemaValue::Datetime { value }, SchemaType::Datetime { .. }) => {
             format_tagged_string(buf, "dt", &datetime::to_text(value).map_err(canonical_err)?)
@@ -885,6 +991,12 @@ impl<'a> Parser<'a> {
                 canonical_uuid::from_text(&self.parse_tagged_string("uuid")?)
                     .map_err(|e| self.error(&format!("Invalid UUID: {e}")))?,
             )),
+            SchemaType::Json { .. } => {
+                let value = self.parse_tagged_string("json")?;
+                let value = canonical_json(&value)
+                    .map_err(|e| self.error(&format!("Invalid JSON: {e}")))?;
+                Ok(SchemaValue::Json(value))
+            }
             SchemaType::Datetime { .. } => Ok(SchemaValue::Datetime {
                 value: datetime::from_text(&self.parse_tagged_string("dt")?)
                     .map_err(|e| self.error(&format!("Invalid datetime: {e}")))?,

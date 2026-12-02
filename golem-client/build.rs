@@ -655,7 +655,13 @@ fn generate(yaml_path: PathBuf, out_dir: OsString) {
             ("Empty", "golem_schema::Empty"),
             ("ErrorBody", "golem_common::model::error::ErrorBody"),
             ("ErrorsBody", "golem_common::model::error::ErrorsBody"),
+            (
+                "ForbiddenErrorBody",
+                "golem_common::model::error::ForbiddenErrorBody",
+            ),
             ("ScanCursor", "golem_common::model::ScanCursor"),
+            ("PageScanRequest", "golem_common::model::PageScanRequest"),
+            ("PageScanGrant", "golem_common::model::PageScanGrant"),
             ("UntypedJsonBody", "golem_common::model::UntypedJsonBody"),
             ("VersionInfo", "golem_common::model::VersionInfo"),
             ("AgentFilter", "golem_common::model::AgentFilter"),

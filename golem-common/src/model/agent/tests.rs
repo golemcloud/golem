@@ -159,10 +159,16 @@ fn owner_context_distinguishes_guest_workers_from_host_only_owners() {
 }
 
 #[test]
-fn only_component_agents_have_a_type_tag() {
+fn component_agents_and_standalone_tools_have_a_type_tag() {
     let typed = AgentId::from_parts(7, 1);
     let reserved = AgentId::from_parts(RESERVED_TYPE_TAG, 1);
     assert!(OwnerKind::ComponentAgent.validate_agent_id(&typed).is_ok());
+    assert!(OwnerKind::StandaloneTool.validate_agent_id(&typed).is_ok());
+    assert!(
+        OwnerKind::StandaloneTool
+            .validate_agent_id(&reserved)
+            .is_err()
+    );
     assert!(
         OwnerKind::ComponentAgent
             .validate_agent_id(&reserved)
@@ -192,13 +198,14 @@ fn only_component_agents_have_a_type_tag() {
             "\"ephemeral-external-tool\"",
         ),
         (OwnerKind::OplogProcessor, 2, "\"oplog-processor\""),
+        (OwnerKind::StandaloneTool, 3, "\"standalone-tool\""),
     ] {
         assert_eq!(i32::from(kind), discriminant);
         assert_eq!(OwnerKind::try_from(discriminant).unwrap(), kind);
         assert_eq!(serde_json::to_string(&kind).unwrap(), json);
         assert_eq!(serde_json::from_str::<OwnerKind>(json).unwrap(), kind);
     }
-    for discriminant in [-1, 3, i32::MAX] {
+    for discriminant in [-1, 4, i32::MAX] {
         assert!(OwnerKind::try_from(discriminant).is_err());
     }
 }
@@ -309,6 +316,38 @@ fn constructor_roundtrip_has_no_key_length_limit() {
         logical_id,
         AgentId::ephemeral_proxy(env, type_id, &other).unwrap()
     );
+}
+
+#[test]
+fn json_constructor_keys_round_trip_at_the_numeric_boundary() {
+    let agent_type = make_agent_type("JsonAgent", vec![("payload", SchemaType::json())]);
+    for sign in ["", "-"] {
+        let mut keys = Vec::new();
+        for number in ["179769313486231580e291", "179769313486231580E+0291"] {
+            let parameters = TypedSchemaValue::new(
+                SchemaGraph::anonymous(SchemaType::record(vec![record_field(
+                    "payload",
+                    SchemaType::json(),
+                )])),
+                SchemaValue::Record {
+                    fields: vec![SchemaValue::Json(format!("{sign}{number}"))],
+                },
+            );
+            let constructor =
+                ParsedAgentKey::try_new(agent_type.type_name.clone(), parameters).unwrap();
+            let canonical = constructor.canonical_constructor(&agent_type).unwrap();
+            let key = constructor.canonical_key(&agent_type).unwrap();
+            assert_eq!(canonical.canonical_key(&agent_type).unwrap(), key);
+            assert_eq!(
+                super::AgentKey::parse(&key.to_string(), &agent_type)
+                    .unwrap()
+                    .0,
+                key
+            );
+            keys.push(key);
+        }
+        assert_eq!(keys[0], keys[1]);
+    }
 }
 
 #[test]
@@ -658,9 +697,11 @@ fn make_agent_type(name: &str, fields: Vec<(&str, SchemaType)>) -> AgentTypeSche
         methods: Vec::new(),
         dependencies: Vec::new(),
         mode: AgentMode::Durable,
+        serial: true,
         http_mount: None,
         snapshotting: Snapshotting::Disabled(Empty {}),
         config: Vec::new(),
+        a2a: None,
     }
 }
 
@@ -951,8 +992,9 @@ mod agent_error_tests {
                 }),
                 SchemaValue::Secret(SecretValuePayload {
                     secret_id: uuid::Uuid::nil(),
+                    environment_id: uuid::Uuid::nil().into(),
+                    owner: golem_schema::schema::schema_value::SecretOwner::Environment,
                     config_key: None,
-                    version: 0,
                     resolved_at: jiff::Timestamp::new(0, 0).unwrap(),
                     category: None,
                 }),
@@ -1002,6 +1044,7 @@ fn recorded_constructor_parameters_with_delimiters_round_trip() {
         canonical_key: Some(key.to_string()),
         constructor_parameters: Some(parameters.clone()),
         agent_id: AgentId::from_parts(7, 1),
+        standalone_tool: None,
         owner_kind: OwnerKind::ComponentAgent,
         env: vec![],
         environment_id: EnvironmentId(Uuid::from_u128(2)),

@@ -813,7 +813,11 @@ pub(super) fn render_type(
         }
 
         SchemaType::Option { inner, .. } => obj([(
-            "oneOf",
+            if matches!(graph.resolve_ref(inner), Ok(SchemaType::Json { .. })) {
+                "anyOf"
+            } else {
+                "oneOf"
+            },
             Value::Array(vec![
                 obj([("type", Value::String("null".to_string()))]),
                 render_type(graph, inner, false, table, config),
@@ -830,6 +834,7 @@ pub(super) fn render_type(
             ("type", Value::String("string".to_string())),
             ("format", Value::String("uuid".to_string())),
         ]),
+        SchemaType::Json { .. } => Value::Object(Map::new()),
         SchemaType::Datetime { .. } => obj([
             ("type", Value::String("string".to_string())),
             ("format", Value::String("date-time".to_string())),
@@ -1333,19 +1338,45 @@ fn secret_schema(_spec: &SecretSpec) -> Map<String, Value> {
             obj_inline([("type", Value::String("string".to_string()))]),
         ),
     ]);
-    let version = obj_inline([
-        ("type", Value::String("integer".to_string())),
-        ("minimum", Value::Number(0.into())),
-    ]);
+    let owner = serde_json::json!({
+        "oneOf": [
+            {
+                "type": "object",
+                "properties": { "kind": { "const": "environment" } },
+                "required": ["kind"],
+                "additionalProperties": false
+            },
+            {
+                "type": "object",
+                "properties": {
+                    "kind": { "const": "agent" },
+                    "agentId": { "type": "string", "format": "uuid" },
+                    "fingerprint": { "type": "string", "format": "uuid" }
+                },
+                "required": ["kind", "agentId", "fingerprint"],
+                "additionalProperties": false
+            },
+            {
+                "type": "object",
+                "properties": {
+                    "kind": { "const": "tool" },
+                    "toolName": { "type": "string" }
+                },
+                "required": ["kind", "toolName"],
+                "additionalProperties": false
+            }
+        ]
+    });
     let resolved_at = obj_inline([
         ("type", Value::String("string".to_string())),
         ("format", Value::String("date-time".to_string())),
     ]);
     let category = obj_inline([("type", Value::String("string".to_string()))]);
     let mut properties = Map::new();
+    properties.insert("environmentId".to_string(), secret_id.clone());
+    properties.insert("owner".to_string(), owner);
     properties.insert("secretId".to_string(), secret_id);
     properties.insert("configKey".to_string(), config_key);
-    properties.insert("version".to_string(), version);
     properties.insert("resolvedAt".to_string(), resolved_at);
     properties.insert("category".to_string(), category);
     let mut m = Map::new();
@@ -1355,7 +1386,8 @@ fn secret_schema(_spec: &SecretSpec) -> Map<String, Value> {
         "required".to_string(),
         Value::Array(vec![
             Value::String("secretId".to_string()),
-            Value::String("version".to_string()),
+            Value::String("environmentId".to_string()),
+            Value::String("owner".to_string()),
             Value::String("resolvedAt".to_string()),
         ]),
     );

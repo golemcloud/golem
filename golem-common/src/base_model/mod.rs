@@ -25,6 +25,7 @@ pub mod agent_secret;
 pub mod api;
 pub mod application;
 pub mod auth;
+pub mod authority;
 pub mod base64;
 pub mod caller;
 pub mod card;
@@ -44,6 +45,7 @@ pub mod environment_tool_middleware_grant;
 pub mod error;
 pub mod external_agent_secret;
 pub mod http_api_deployment;
+pub mod interrupt;
 pub mod invocation_context;
 pub mod invocation_id;
 pub mod json;
@@ -72,7 +74,11 @@ pub mod worker;
 pub mod worker_filter;
 
 pub use durable_stream::*;
-pub use invocation_id::{IdempotencyScope, InvocationRequestKey, OwnedInvocationId};
+pub use interrupt::InterruptKind;
+pub use invocation_id::{
+    IdempotencyScope, InvocationOwner, InvocationRequestKey, OwnedInvocationId,
+    StandaloneToolInvocation,
+};
 pub use worker_filter::*;
 
 use crate::{declare_structs, newtype_uuid};
@@ -111,6 +117,32 @@ impl FromStr for Timestamp {
             Some(ts) => Ok(Self(ts)),
             None => Err("Invalid timestamp".to_string()),
         }
+    }
+}
+
+impl golem_schema::schema::IntoSchema for Timestamp {
+    fn type_id() -> golem_schema::schema::TypeId {
+        golem_schema::schema::TypeId::new("golem_common.base_model.Timestamp")
+    }
+
+    fn register_in(
+        builder: &mut golem_schema::schema::SchemaBuilder,
+    ) -> golem_schema::schema::SchemaType {
+        <String as golem_schema::schema::IntoSchema>::register_in(builder)
+    }
+
+    fn to_value(&self) -> golem_schema::schema::SchemaValue {
+        golem_schema::schema::IntoSchema::to_value(&self.0.format_nanoseconds().to_string())
+    }
+}
+
+impl golem_schema::schema::FromSchema for Timestamp {
+    fn from_value(
+        value: &golem_schema::schema::SchemaValue,
+    ) -> Result<Self, golem_schema::schema::FromSchemaError> {
+        <String as golem_schema::schema::FromSchema>::from_value(value)?
+            .parse()
+            .map_err(golem_schema::schema::FromSchemaError::custom)
     }
 }
 
@@ -713,6 +745,39 @@ impl ScanCursor {
     pub fn into_option(self) -> Option<Self> {
         if self.is_finished() { None } else { Some(self) }
     }
+}
+
+/// The key share and the time that a call of an agent listing page asks for. The executor scans
+/// at most the smaller of these and of its own page share and scan time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "full", derive(poem_openapi::Object))]
+#[cfg_attr(feature = "full", oai(rename_all = "camelCase"))]
+#[serde(rename_all = "camelCase")]
+pub struct PageScanRequest {
+    pub keys: u64,
+    pub millis: u64,
+}
+
+impl PageScanRequest {
+    /// The request of the first call of a page, which takes the executor's own share and time.
+    pub const FIRST: Self = Self {
+        keys: u64::MAX,
+        millis: u64::MAX,
+    };
+}
+
+/// What the executor granted a call of an agent listing page: the most scanning calls of one
+/// page, the most keys that this call scans apart from its last storage batch, and the time that
+/// it may scan. It holds only configured values and the request clamped to them, never a
+/// measurement of the scan, so it says nothing about the agents that the scan examined.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "full", derive(poem_openapi::Object))]
+#[cfg_attr(feature = "full", oai(rename_all = "camelCase"))]
+#[serde(rename_all = "camelCase")]
+pub struct PageScanGrant {
+    pub calls: u64,
+    pub keys: u64,
+    pub millis: u64,
 }
 
 impl Display for ScanCursor {

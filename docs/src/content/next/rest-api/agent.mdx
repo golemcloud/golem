@@ -166,7 +166,12 @@ precise|boolean|No|If true, calculate the most up-to-date status for each agent,
       "fingerprint": "0cb6dabd-f8f1-4f78-8cce-283e96dd3637"
     }
   ],
-  "cursor": "string"
+  "cursor": "string",
+  "pageScan": {
+    "calls": 0,
+    "keys": 0,
+    "millis": 0
+  }
 }
 ```
 
@@ -289,7 +294,11 @@ component_name|string|No|Restrict results to agents whose recorded component has
   },
   "cursor": "string",
   "count": 0,
-  "precise": true
+  "precise": true,
+  "pageScan": {
+    "keys": 0,
+    "millis": 0
+  }
 }
 ```
 
@@ -425,7 +434,12 @@ component_name|string|No|Restrict results to agents whose recorded component has
       "fingerprint": "0cb6dabd-f8f1-4f78-8cce-283e96dd3637"
     }
   ],
-  "cursor": "string"
+  "cursor": "string",
+  "pageScan": {
+    "calls": 0,
+    "keys": 0,
+    "millis": 0
+  }
 }
 ```
 
@@ -524,7 +538,7 @@ anything runs. The idempotency key comes from the `Idempotency-Key` header.
 }
 ```
 
-## Invoke a tool on an existing agent or a fresh ephemeral component owner
+## Invoke a tool on an existing agent or a fresh component baseline owner
 
 Path|Method|Protected
 ---|---|---
@@ -603,6 +617,7 @@ require an attached invocation session rather than this scalar endpoint.
 
 ```json copy
 {
+  "invocationId": "string",
   "agentId": "bc309ecf-5f66-4057-93c5-6611cc9cb7b2",
   "idempotencyKey": "0c14c6a6-6f50-4d1e-b0c4-b46ff43ba6a1",
   "result": {
@@ -1220,10 +1235,11 @@ Status Code|Description|Body
 ---|---|---
 400||`{"code":"string","errors":["string"]}`
 401||`{"code":"string","error":"string"}`
-403||`{"code":"string","error":"string"}`
+403||`{"code":"string","error":"string","missingGrant":"string"}`
 404||`{"code":"string","error":"string"}`
 409||`{"code":"string","error":"string"}`
 413||`{"code":"string","error":"string"}`
 415||`{"code":"string","error":"string"}`
 422|A limit was exceeded, or the idempotency key was already used for a different request.|`{"code":"string","error":"string"}`
 500||`{"code":"string","error":"string","workerError":{"cause":"string","stderr":"string"}}`
+503|The audit record of the operation cannot be written; the operation did not run.|`{"code":"string","error":"string"}`

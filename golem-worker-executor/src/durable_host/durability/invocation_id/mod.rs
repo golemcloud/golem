@@ -15,7 +15,7 @@
 use golem_common::model::oplog::{DurableInvocationId, OplogIndex};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use wasmtime::component::RuntimeActivityId;
 
 /// Why a guest import call is not identified by a durable invocation id.
@@ -47,15 +47,55 @@ impl GuestImportIdentity {
     }
 }
 
+/// The ordinals of the guest import calls of one invocation: the next ordinal under each anchor
+/// of its root. The invocation's execution state owns them, so the imports of different
+/// invocations never take each other's ordinals.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ImportOrdinals(Arc<Mutex<Ordinals>>);
+
+#[derive(Debug, Default)]
+struct Ordinals {
+    /// The root anchor the ordinals belong to. A new root starts a new agent invocation or
+    /// entity body, and drops the ordinals of the previous one.
+    root: Option<OplogIndex>,
+    next: HashMap<OplogIndex, u64>,
+}
+
+impl ImportOrdinals {
+    /// A copy of the ordinals that no longer shares them with `self`: the next invocation
+    /// continues the numbering of the previous one until its own root starts.
+    pub(crate) fn detached(&self) -> Self {
+        let ordinals = self.0.lock().unwrap();
+        Self(Arc::new(Mutex::new(Ordinals {
+            root: ordinals.root,
+            next: ordinals.next.clone(),
+        })))
+    }
+
+    fn next_id(&self, root: OplogIndex, anchor: OplogIndex) -> DurableInvocationId {
+        let mut ordinals = self.0.lock().unwrap();
+        if ordinals.root != Some(root) {
+            ordinals.root = Some(root);
+            ordinals.next.clear();
+        }
+        let next = ordinals.next.entry(anchor).or_default();
+        let ordinal = *next;
+        *next += 1;
+        DurableInvocationId::new(anchor, ordinal)
+    }
+}
+
 /// How a guest import call is numbered when it reserves its invocation id.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub(crate) enum ImportNumbering {
-    /// Take the next ordinal under `anchor`: the `Start` of the custom durable invocation whose
-    /// body makes the call, or `root` for a call outside one. `root` is the invocation anchor
-    /// (see `DurableWorkerCtx::invocation_anchor`).
+    /// Take the next ordinal of `ordinals` under `anchor`: the `Start` of the custom durable
+    /// invocation whose body makes the call, or `root` for a call outside one. `root` is the
+    /// invocation anchor (see `DurableWorkerCtx::invocation_anchor`), and `ordinals` are the
+    /// ordinals of the invocation the call belongs to.
     Under {
         root: OplogIndex,
         anchor: OplogIndex,
+        ordinals: ImportOrdinals,
     },
     Unidentified(UnidentifiedReason),
 }
@@ -74,9 +114,9 @@ pub(crate) enum ImportNumbering {
 /// context exchanges). So an import takes its ordinal only when it reserves it
 /// ([`Self::reserve_import_identity`]): at its first durable call, or at entry for a host
 /// function that `await`s before its first durable call. The reservation must happen while the
-/// import is the guest's newest import; a later reservation is refused, because its place in the
-/// guest's call order is lost. The reserved ordinals then follow the guest's call order, which is
-/// the same in the live run and in every replay.
+/// import is the guest's newest import with no later identified built-in operation. A later
+/// reservation is refused, because its place in the guest's call order is lost. The reserved
+/// ordinals then follow the guest's call order, which is the same live and in every replay.
 ///
 /// Imports in the body of a custom durable invocation are numbered under that invocation's
 /// `Start`, because replay of a completed custom invocation does not run its body.
@@ -85,7 +125,7 @@ pub(crate) struct GuestImportNumbering {
     state: Mutex<NumberingState>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum ImportState {
     /// The import has not reserved an identity yet.
     Numbered(ImportNumbering),
@@ -96,12 +136,8 @@ enum ImportState {
 struct NumberingState {
     /// The numbering decided by the call hook for the import that starts next.
     next: Option<ImportNumbering>,
-    /// The guest's newest import: the only one that can still reserve in guest call order.
+    /// The newest import that can still reserve before any later identified built-in operation.
     latest: Option<RuntimeActivityId>,
-    /// The root anchor the ordinals belong to. A new root starts a new agent invocation or
-    /// entity body, and drops the ordinals of the previous one.
-    root: Option<OplogIndex>,
-    ordinals: HashMap<OplogIndex, u64>,
     imports: HashMap<RuntimeActivityId, ImportState>,
     /// The import whose host call is running inside the guest's call right now. A Store-holding
     /// host function runs to completion inside the guest's call, so this is its own import.
@@ -109,22 +145,11 @@ struct NumberingState {
 }
 
 impl NumberingState {
-    fn next_id(&mut self, root: OplogIndex, anchor: OplogIndex) -> DurableInvocationId {
-        if self.root != Some(root) {
-            self.root = Some(root);
-            self.ordinals.clear();
-        }
-        let next = self.ordinals.entry(anchor).or_default();
-        let ordinal = *next;
-        *next += 1;
-        DurableInvocationId::new(anchor, ordinal)
-    }
-
     fn reserve(
         &mut self,
         activity: RuntimeActivityId,
     ) -> Result<GuestImportIdentity, WorkerExecutorError> {
-        match self.imports.get(&activity).copied() {
+        match self.imports.get(&activity).cloned() {
             None => Err(WorkerExecutorError::runtime(
                 "a durable call was made from a runtime activity that is not a guest import; \
                  the task that makes it must be given the invocation id of the guest import \
@@ -137,15 +162,19 @@ impl NumberingState {
                     .insert(activity, ImportState::Identified(identity));
                 Ok(identity)
             }
-            Some(ImportState::Numbered(ImportNumbering::Under { root, anchor })) => {
+            Some(ImportState::Numbered(ImportNumbering::Under {
+                root,
+                anchor,
+                ordinals,
+            })) => {
                 if self.latest != Some(activity) {
                     return Err(WorkerExecutorError::runtime(
                         "a guest import reserved its durable invocation id after the guest made \
-                         another import call; a host function that awaits before its first \
+                         another guest call; a host function that awaits before its first \
                          durable call must reserve its invocation id at entry",
                     ));
                 }
-                let identity = GuestImportIdentity::Id(self.next_id(root, anchor));
+                let identity = GuestImportIdentity::Id(ordinals.next_id(root, anchor));
                 self.imports
                     .insert(activity, ImportState::Identified(identity));
                 Ok(identity)
@@ -202,7 +231,7 @@ impl GuestImportNumbering {
     ///
     /// Fails for an activity that is not a guest import, such as a task the import spawned (such
     /// a task must be given the identity of the import that spawned it), and for an import that
-    /// reserves after the guest made another import call.
+    /// reserves after the guest made another import call or identified built-in operation.
     pub(crate) fn reserve_import_identity(
         &self,
         activity: Option<RuntimeActivityId>,
@@ -216,19 +245,31 @@ impl GuestImportNumbering {
         }
     }
 
+    /// Numbers a built-in operation at its synchronous guest boundary, outside a custom
+    /// invocation body. Unlike an import, the operation has no runtime import activity.
+    pub(crate) fn reserve_builtin_identity(
+        &self,
+        root: OplogIndex,
+        ordinals: &ImportOrdinals,
+    ) -> DurableInvocationId {
+        self.state.lock().unwrap().latest = None;
+        ordinals.next_id(root, root)
+    }
+
     /// The identity of a durable call made by Store-holding host code.
     ///
     /// Inside a guest import call, this is the identity of that import. Host code that runs
-    /// outside any guest import call, between guest calls, takes the next ordinal under `root`:
-    /// it runs at the same point of the guest's call order in every run.
+    /// outside any guest import call, between guest calls, takes the next ordinal of `ordinals`
+    /// under `root`: it runs at the same point of the guest's call order in every run.
     pub(crate) fn store_holding_call_identity(
         &self,
         root: OplogIndex,
+        ordinals: &ImportOrdinals,
     ) -> Result<GuestImportIdentity, WorkerExecutorError> {
         let mut state = self.state.lock().unwrap();
         match state.in_host_call {
             Some(activity) if state.imports.contains_key(&activity) => state.reserve(activity),
-            _ => Ok(GuestImportIdentity::Id(state.next_id(root, root))),
+            _ => Ok(GuestImportIdentity::Id(ordinals.next_id(root, root))),
         }
     }
 }

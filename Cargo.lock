@@ -3,6 +3,41 @@
 version = 4
 
 [[package]]
+name = "a2a-lf"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f28300b03cd5de82c7d2547ea6afa43c59ad435ac91f69fbfffbe7442d52dab0"
+dependencies = [
+ "base64 0.23.1",
+ "chrono",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "uuid",
+]
+
+[[package]]
+name = "a2a-pb"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "331267ee0dafe9e24927cbeb8bea39f88d77ff80c8e17db8de382956be5344c7"
+dependencies = [
+ "a2a-lf",
+ "chrono",
+ "pbjson",
+ "pbjson-build",
+ "pbjson-types",
+ "prost",
+ "prost-types",
+ "protoc-bin-vendored",
+ "serde",
+ "serde_json",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
+]
+
+[[package]]
 name = "addr2line"
 version = "0.26.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -589,6 +624,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "048006790404103c488e6c5616b3e7e702a71292aadda08e8f7698a9e0d2eb53"
 dependencies = [
  "aws-lc-sys",
+ "untrusted 0.7.1",
  "zeroize",
 ]
 
@@ -2116,7 +2152,7 @@ dependencies = [
 [[package]]
 name = "cranelift-assembler-x64"
 version = "0.137.1"
-source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#f8398c358bc965e85476e1e2d5efa87dc9dfe56b"
+source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#84ef233ee3e69ff2ae00c9c81eab0c31d9262248"
 dependencies = [
  "cranelift-assembler-x64-meta",
 ]
@@ -2124,7 +2160,7 @@ dependencies = [
 [[package]]
 name = "cranelift-assembler-x64-meta"
 version = "0.137.1"
-source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#f8398c358bc965e85476e1e2d5efa87dc9dfe56b"
+source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#84ef233ee3e69ff2ae00c9c81eab0c31d9262248"
 dependencies = [
  "cranelift-srcgen",
 ]
@@ -2132,7 +2168,7 @@ dependencies = [
 [[package]]
 name = "cranelift-bforest"
 version = "0.137.1"
-source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#f8398c358bc965e85476e1e2d5efa87dc9dfe56b"
+source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#84ef233ee3e69ff2ae00c9c81eab0c31d9262248"
 dependencies = [
  "cranelift-entity",
  "wasmtime-internal-core",
@@ -2141,7 +2177,7 @@ dependencies = [
 [[package]]
 name = "cranelift-bitset"
 version = "0.137.1"
-source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#f8398c358bc965e85476e1e2d5efa87dc9dfe56b"
+source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#84ef233ee3e69ff2ae00c9c81eab0c31d9262248"
 dependencies = [
  "serde",
  "serde_derive",
@@ -2151,7 +2187,7 @@ dependencies = [
 [[package]]
 name = "cranelift-codegen"
 version = "0.137.1"
-source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#f8398c358bc965e85476e1e2d5efa87dc9dfe56b"
+source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#84ef233ee3e69ff2ae00c9c81eab0c31d9262248"
 dependencies = [
  "bumpalo",
  "cranelift-assembler-x64",
@@ -2181,7 +2217,7 @@ dependencies = [
 [[package]]
 name = "cranelift-codegen-meta"
 version = "0.137.1"
-source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#f8398c358bc965e85476e1e2d5efa87dc9dfe56b"
+source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#84ef233ee3e69ff2ae00c9c81eab0c31d9262248"
 dependencies = [
  "cranelift-assembler-x64-meta",
  "cranelift-codegen-shared",
@@ -2193,12 +2229,12 @@ dependencies = [
 [[package]]
 name = "cranelift-codegen-shared"
 version = "0.137.1"
-source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#f8398c358bc965e85476e1e2d5efa87dc9dfe56b"
+source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#84ef233ee3e69ff2ae00c9c81eab0c31d9262248"
 
 [[package]]
 name = "cranelift-control"
 version = "0.137.1"
-source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#f8398c358bc965e85476e1e2d5efa87dc9dfe56b"
+source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#84ef233ee3e69ff2ae00c9c81eab0c31d9262248"
 dependencies = [
  "arbitrary",
 ]
@@ -2206,7 +2242,7 @@ dependencies = [
 [[package]]
 name = "cranelift-entity"
 version = "0.137.1"
-source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#f8398c358bc965e85476e1e2d5efa87dc9dfe56b"
+source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#84ef233ee3e69ff2ae00c9c81eab0c31d9262248"
 dependencies = [
  "cranelift-bitset",
  "serde",
@@ -2217,7 +2253,7 @@ dependencies = [
 [[package]]
 name = "cranelift-frontend"
 version = "0.137.1"
-source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#f8398c358bc965e85476e1e2d5efa87dc9dfe56b"
+source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#84ef233ee3e69ff2ae00c9c81eab0c31d9262248"
 dependencies = [
  "cranelift-codegen",
  "hashbrown 0.17.2",
@@ -2229,12 +2265,12 @@ dependencies = [
 [[package]]
 name = "cranelift-isle"
 version = "0.137.1"
-source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#f8398c358bc965e85476e1e2d5efa87dc9dfe56b"
+source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#84ef233ee3e69ff2ae00c9c81eab0c31d9262248"
 
 [[package]]
 name = "cranelift-native"
 version = "0.137.1"
-source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#f8398c358bc965e85476e1e2d5efa87dc9dfe56b"
+source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#84ef233ee3e69ff2ae00c9c81eab0c31d9262248"
 dependencies = [
  "cranelift-codegen",
  "libc",
@@ -2245,7 +2281,7 @@ dependencies = [
 [[package]]
 name = "cranelift-srcgen"
 version = "0.137.1"
-source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#f8398c358bc965e85476e1e2d5efa87dc9dfe56b"
+source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#84ef233ee3e69ff2ae00c9c81eab0c31d9262248"
 
 [[package]]
 name = "crc"
@@ -2698,6 +2734,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e7c1832837b905bbfb5101e07cc24c8deddf52f93225eee6ead5f4d63d53ddcb"
 dependencies = [
  "const-oid 0.9.6",
+ "der_derive",
+ "flagset",
  "pem-rfc7468 0.7.0",
  "zeroize",
 ]
@@ -2725,6 +2763,17 @@ dependencies = [
  "num-bigint",
  "num-traits",
  "rusticata-macros",
+]
+
+[[package]]
+name = "der_derive"
+version = "0.7.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8034092389675178f570469e6c3b0465d3d30b4505c294a6550db47f3c17ad18"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -3428,6 +3477,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5905ec755cc8386d7928353e4d356d2be3e89e81e5ca01fe630a1ca4d08dc175"
 
 [[package]]
+name = "flagset"
+version = "0.4.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b7ac824320a75a52197e8f2d787f6a38b6718bb6897a35142d749af3c0e8f4fe"
+
+[[package]]
 name = "flate2"
 version = "1.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3940,7 +3995,6 @@ dependencies = [
  "golem-worker-service",
  "hex",
  "opentelemetry",
- "opentelemetry-prometheus-text-exporter",
  "opentelemetry_sdk",
  "poem",
  "prometheus",
@@ -3957,7 +4011,26 @@ dependencies = [
  "tokio-util",
  "toml 0.9.12+spec-1.1.0",
  "tracing",
+ "tracing-subscriber",
  "uuid",
+]
+
+[[package]]
+name = "golem-a2a"
+version = "0.0.0"
+dependencies = [
+ "a2a-lf",
+ "a2a-pb",
+ "bytes",
+ "futures",
+ "golem-schema",
+ "poem",
+ "serde",
+ "serde_json",
+ "sse-stream",
+ "test-r",
+ "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]
@@ -4033,6 +4106,7 @@ dependencies = [
  "dotenvy",
  "expectrl",
  "fd-lock",
+ "figment",
  "flate2",
  "fs_extra",
  "futures-util",
@@ -4046,6 +4120,7 @@ dependencies = [
  "golem-native-tool",
  "golem-package",
  "golem-schema",
+ "golem-size-analysis",
  "heck",
  "hmac 0.12.1",
  "http",
@@ -4091,6 +4166,8 @@ dependencies = [
  "sha2 0.10.9",
  "shadow-rs",
  "shlex",
+ "sigstore-crypto",
+ "sigstore-types",
  "sqlx",
  "stacker",
  "strip-ansi-escapes",
@@ -4188,6 +4265,7 @@ dependencies = [
  "combine",
  "console-subscriber",
  "criterion",
+ "data-encoding",
  "derive_more",
  "desert_rust",
  "figment",
@@ -4206,6 +4284,7 @@ dependencies = [
  "ident-mash",
  "im",
  "indoc",
+ "ipnet",
  "iso8601-timestamp",
  "itertools 0.14.0",
  "jiff 1.0.3",
@@ -4217,7 +4296,6 @@ dependencies = [
  "openidconnect",
  "opentelemetry",
  "opentelemetry-otlp",
- "opentelemetry-prometheus-text-exporter",
  "opentelemetry_sdk",
  "poem",
  "poem-openapi",
@@ -4260,6 +4338,7 @@ dependencies = [
  "url",
  "urlencoding",
  "uuid",
+ "walkdir",
  "wasm-metadata 0.251.0",
  "wasm-rquickjs",
  "wasm-wave 0.251.0",
@@ -4277,7 +4356,9 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "aws-sdk-s3",
  "blake3",
+ "figment",
  "futures",
  "golem-api-grpc",
  "golem-common",
@@ -4324,7 +4405,10 @@ dependencies = [
  "golem-common",
  "tempfile",
  "test-r",
+ "tokio",
+ "walkdir",
  "wasm-rquickjs",
+ "wasmtime",
 ]
 
 [[package]]
@@ -4432,11 +4516,13 @@ dependencies = [
  "assert2",
  "async-trait",
  "async_zip",
+ "aws-sdk-s3",
  "blake3",
  "bytes",
  "conditional-trait-gen",
  "desert_rust",
  "fd-lock",
+ "figment",
  "futures",
  "golem-api-grpc",
  "golem-async-trait",
@@ -4461,7 +4547,6 @@ dependencies = [
  "oauth2",
  "openidconnect",
  "opentelemetry",
- "opentelemetry-prometheus-text-exporter",
  "opentelemetry_sdk",
  "poem",
  "poem-openapi",
@@ -4585,9 +4670,11 @@ dependencies = [
  "async-fs",
  "async-trait",
  "aws-config",
+ "aws-credential-types",
  "aws-runtime",
  "aws-sdk-s3",
  "aws-smithy-runtime-api",
+ "aws-smithy-types",
  "axum",
  "base64 0.22.1",
  "bigdecimal",
@@ -4612,12 +4699,16 @@ dependencies = [
  "http-body-util",
  "humantime-serde",
  "hyper",
+ "hyper-rustls",
  "hyper-util",
+ "if-addrs",
  "include_dir",
  "indexmap 2.14.2",
+ "ipnet",
  "jiff 1.0.3",
  "lazy_static",
  "libsqlite3-sys",
+ "metrics",
  "metrics-prometheus",
  "openidconnect",
  "pin-project",
@@ -4674,6 +4765,7 @@ dependencies = [
  "arc-swap",
  "async-rwlock",
  "async-trait",
+ "axum",
  "base64 0.22.1",
  "conditional-trait-gen",
  "desert_rust",
@@ -4699,6 +4791,7 @@ dependencies = [
  "kube",
  "libc",
  "prometheus",
+ "prost",
  "prost-types",
  "rcgen",
  "rsa",
@@ -4733,6 +4826,7 @@ name = "golem-size-analysis"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "camino",
  "clap",
  "flate2",
  "hex",
@@ -4740,9 +4834,12 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "test-r",
  "twiggy-ir",
  "twiggy-parser",
+ "wasm-encoder 0.251.0",
+ "wasm-rquickjs",
  "wasmparser 0.251.0",
  "wasmprinter 0.251.0",
  "wat",
@@ -4764,6 +4861,7 @@ dependencies = [
  "clap",
  "colored",
  "comfy-table",
+ "figment",
  "futures",
  "golem-api-grpc",
  "golem-client",
@@ -4783,6 +4881,7 @@ dependencies = [
  "opentelemetry_sdk",
  "prometheus",
  "prost",
+ "rand 0.9.5",
  "redis",
  "reqwest 0.13.5",
  "reqwest-middleware",
@@ -4831,6 +4930,7 @@ dependencies = [
  "async-broadcast",
  "async-lock",
  "async-trait",
+ "aws-sdk-s3",
  "axum",
  "base64 0.22.1",
  "bigdecimal",
@@ -4917,6 +5017,7 @@ dependencies = [
  "tokio-stream",
  "tokio-tungstenite",
  "tokio-util",
+ "toml 0.9.12+spec-1.1.0",
  "tonic",
  "tonic-health",
  "tonic-reflection",
@@ -4994,6 +5095,7 @@ dependencies = [
  "bit-vec 0.10.2",
  "bytes",
  "desert_rust",
+ "fred",
  "futures",
  "goldenfile",
  "golem-api-grpc",
@@ -5005,6 +5107,7 @@ dependencies = [
  "golem-test-framework",
  "golem-worker-executor",
  "golem-worker-executor-test-utils",
+ "golem-worker-service",
  "golem-xfs-quotad",
  "half",
  "hex",
@@ -5016,7 +5119,9 @@ dependencies = [
  "libc",
  "log",
  "mac_address",
+ "openidconnect",
  "pgvector",
+ "poem",
  "pretty_assertions",
  "proptest",
  "prost",
@@ -5096,7 +5201,6 @@ dependencies = [
  "mime_guess",
  "openidconnect",
  "opentelemetry",
- "opentelemetry-prometheus-text-exporter",
  "opentelemetry_sdk",
  "poem",
  "poem-derive",
@@ -5873,6 +5977,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "if-addrs"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c0a05c691e1fae256cf7013d99dad472dc52d5543322761f83ec8d47eab40d2b"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "if_chain"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6057,6 +6171,7 @@ dependencies = [
  "anyhow",
  "assert2",
  "async-trait",
+ "aws-sdk-s3",
  "axum",
  "backtrace-on-stack-overflow",
  "base64 0.22.1",
@@ -6073,13 +6188,16 @@ dependencies = [
  "golem-common",
  "golem-schema",
  "golem-service-base",
+ "golem-shard-manager",
  "golem-test-framework",
+ "golem-worker-executor",
  "h2",
  "headers",
  "http",
  "hyper",
  "indoc",
  "jiff 1.0.3",
+ "libc",
  "opentelemetry",
  "opentelemetry_sdk",
  "pretty_assertions",
@@ -7718,17 +7836,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "opentelemetry-prometheus-text-exporter"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b4fe57ea90b12f643a366aa7c4fa5cfb54bd1cf252f55368337e40534b278a68"
-dependencies = [
- "opentelemetry",
- "opentelemetry_sdk",
- "smartstring",
-]
-
-[[package]]
 name = "opentelemetry-proto"
 version = "0.32.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7898,6 +8005,43 @@ name = "path-dedot"
 version = "4.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "03351d0f1c066c114015408dc6a3e101f080fc03ef9d8d799aa58ec760cac5a6"
+
+[[package]]
+name = "pbjson"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e8edd1efdd8ab23ba9cb9ace3d9987a72663d5d7c9f74fa00b51d6213645cf6c"
+dependencies = [
+ "base64 0.22.1",
+ "serde",
+]
+
+[[package]]
+name = "pbjson-build"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2ed4d5c6ae95e08ac768883c8401cf0e8deb4e6e1d6a4e1fd3d2ec4f0ec63200"
+dependencies = [
+ "heck",
+ "itertools 0.14.0",
+ "prost",
+ "prost-types",
+]
+
+[[package]]
+name = "pbjson-types"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a14e2757d877c0f607a82ce1b8560e224370f159d66c5d52eb55ea187ef0350e"
+dependencies = [
+ "bytes",
+ "chrono",
+ "pbjson",
+ "pbjson-build",
+ "prost",
+ "prost-build",
+ "serde",
+]
 
 [[package]]
 name = "pbkdf2"
@@ -8725,6 +8869,70 @@ dependencies = [
 ]
 
 [[package]]
+name = "protoc-bin-vendored"
+version = "3.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8760a25b6ff9c620324822737e468478fa092234190d2e449760344354896ed9"
+dependencies = [
+ "protoc-bin-vendored-linux-aarch_64",
+ "protoc-bin-vendored-linux-ppcle_64",
+ "protoc-bin-vendored-linux-s390_64",
+ "protoc-bin-vendored-linux-x86_32",
+ "protoc-bin-vendored-linux-x86_64",
+ "protoc-bin-vendored-macos-aarch_64",
+ "protoc-bin-vendored-macos-x86_64",
+ "protoc-bin-vendored-win32",
+]
+
+[[package]]
+name = "protoc-bin-vendored-linux-aarch_64"
+version = "3.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "73fa2624782ca04cd44f51554566717377acd240e4c0016d757dd74fccc9324f"
+
+[[package]]
+name = "protoc-bin-vendored-linux-ppcle_64"
+version = "3.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e2417e9817fa237dab803ad4dda7357a111656e242959cc6b8f9a1a583367d42"
+
+[[package]]
+name = "protoc-bin-vendored-linux-s390_64"
+version = "3.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4d189c34636356a46a7ed3188233dc8a88c431278cc54d4a19b096a2d270e985"
+
+[[package]]
+name = "protoc-bin-vendored-linux-x86_32"
+version = "3.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "171e39f1e846e5f322ced1ac3b8d4cd3a3833ca24b6e5d58b3632574fe6204fa"
+
+[[package]]
+name = "protoc-bin-vendored-linux-x86_64"
+version = "3.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "873cdcc097593432086661aa432b8078f1cd87bfb02847c332e98ae2c119e966"
+
+[[package]]
+name = "protoc-bin-vendored-macos-aarch_64"
+version = "3.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eeb72df001783b8297847fe8f5f874ee400fd742c843d60583e8c23d96977c7f"
+
+[[package]]
+name = "protoc-bin-vendored-macos-x86_64"
+version = "3.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b04652167eca899dda05f32f5481adeaf25c623a98ce2fc146a001cc59a2add7"
+
+[[package]]
+name = "protoc-bin-vendored-win32"
+version = "3.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "263a3f48f01e7309e857138bd47f785585b4a005e8e56c6d2824ce91195999c3"
+
+[[package]]
 name = "protox"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8793,7 +9001,7 @@ dependencies = [
 [[package]]
 name = "pulley-interpreter"
 version = "50.0.1"
-source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#f8398c358bc965e85476e1e2d5efa87dc9dfe56b"
+source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#84ef233ee3e69ff2ae00c9c81eab0c31d9262248"
 dependencies = [
  "cranelift-bitset",
  "log",
@@ -8804,7 +9012,7 @@ dependencies = [
 [[package]]
 name = "pulley-macros"
 version = "50.0.1"
-source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#f8398c358bc965e85476e1e2d5efa87dc9dfe56b"
+source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#84ef233ee3e69ff2ae00c9c81eab0c31d9262248"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -9481,7 +9689,7 @@ dependencies = [
  "cfg-if",
  "getrandom 0.2.17",
  "libc",
- "untrusted",
+ "untrusted 0.9.0",
  "windows-sys 0.52.0",
 ]
 
@@ -9811,7 +10019,7 @@ dependencies = [
  "aws-lc-rs",
  "ring",
  "rustls-pki-types",
- "untrusted",
+ "untrusted 0.9.0",
 ]
 
 [[package]]
@@ -10407,6 +10615,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "sigstore-crypto"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3b3876f3dcd98b7ce983e017e3c2dea6392fefdc2f076d61df4a045e38f53054"
+dependencies = [
+ "aws-lc-rs",
+ "const-oid 0.9.6",
+ "curve25519-dalek",
+ "der 0.7.10",
+ "futures-io",
+ "jiff 0.2.46",
+ "rustls-pki-types",
+ "sigstore-types",
+ "spki 0.7.3",
+ "thiserror 2.0.21",
+ "x509-cert",
+]
+
+[[package]]
+name = "sigstore-types"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4b7f9226a4d3c1c187ccdc874536a0e581e009427837659519148f57869bb9be"
+dependencies = [
+ "base64 0.23.1",
+ "hex",
+ "jiff 0.2.46",
+ "pem 4.0.0",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "simd-adler32"
 version = "0.3.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10495,17 +10737,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 dependencies = [
  "serde",
-]
-
-[[package]]
-name = "smartstring"
-version = "1.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3fb72c633efbaa2dd666986505016c32c3044395ceaf881518399d2f4127ee29"
-dependencies = [
- "autocfg",
- "static_assertions",
- "version_check",
 ]
 
 [[package]]
@@ -11400,6 +11631,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
+name = "tls_codec"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0de2e01245e2bb89d6f05801c564fa27624dbd7b1846859876c7dad82e90bf6b"
+dependencies = [
+ "tls_codec_derive",
+ "zeroize",
+]
+
+[[package]]
+name = "tls_codec_derive"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d2e76690929402faae40aebdda620a2c0e25dd6d3b9afe48867dfd95991f4bd"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "tokio"
 version = "1.54.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -12275,6 +12527,12 @@ checksum = "673aac59facbab8a9007c7f6108d11f63b603f7cabff99fabf650fea5c32b861"
 
 [[package]]
 name = "untrusted"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a156c684c91ea7d62626509bce3cb4e1d9ed5c4d978f7b4352658f96a4c26b4a"
+
+[[package]]
+name = "untrusted"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
@@ -12627,9 +12885,9 @@ dependencies = [
 
 [[package]]
 name = "wasm-rquickjs"
-version = "0.5.5"
+version = "0.5.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f9c7b004fe9dff02a9cf8d7f7893c9a778228e2e3a9951c980cc0c803487a9a8"
+checksum = "049d964ac8c3138995a2434be8eb69fc1d854491d421d48a4bebc9e514695d52"
 dependencies = [
  "anyhow",
  "bytes",
@@ -12785,7 +13043,7 @@ dependencies = [
 [[package]]
 name = "wasmtime"
 version = "50.0.1"
-source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#f8398c358bc965e85476e1e2d5efa87dc9dfe56b"
+source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#84ef233ee3e69ff2ae00c9c81eab0c31d9262248"
 dependencies = [
  "addr2line 0.26.1",
  "async-trait",
@@ -12838,7 +13096,7 @@ dependencies = [
 [[package]]
 name = "wasmtime-environ"
 version = "50.0.1"
-source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#f8398c358bc965e85476e1e2d5efa87dc9dfe56b"
+source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#84ef233ee3e69ff2ae00c9c81eab0c31d9262248"
 dependencies = [
  "anyhow",
  "cpp_demangle 0.5.1",
@@ -12867,7 +13125,7 @@ dependencies = [
 [[package]]
 name = "wasmtime-internal-cache"
 version = "50.0.1"
-source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#f8398c358bc965e85476e1e2d5efa87dc9dfe56b"
+source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#84ef233ee3e69ff2ae00c9c81eab0c31d9262248"
 dependencies = [
  "base64 0.22.1",
  "directories-next",
@@ -12886,7 +13144,7 @@ dependencies = [
 [[package]]
 name = "wasmtime-internal-component-macro"
 version = "50.0.1"
-source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#f8398c358bc965e85476e1e2d5efa87dc9dfe56b"
+source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#84ef233ee3e69ff2ae00c9c81eab0c31d9262248"
 dependencies = [
  "anyhow",
  "proc-macro2",
@@ -12900,12 +13158,12 @@ dependencies = [
 [[package]]
 name = "wasmtime-internal-component-util"
 version = "50.0.1"
-source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#f8398c358bc965e85476e1e2d5efa87dc9dfe56b"
+source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#84ef233ee3e69ff2ae00c9c81eab0c31d9262248"
 
 [[package]]
 name = "wasmtime-internal-core"
 version = "50.0.1"
-source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#f8398c358bc965e85476e1e2d5efa87dc9dfe56b"
+source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#84ef233ee3e69ff2ae00c9c81eab0c31d9262248"
 dependencies = [
  "anyhow",
  "hashbrown 0.17.2",
@@ -12916,7 +13174,7 @@ dependencies = [
 [[package]]
 name = "wasmtime-internal-cranelift"
 version = "50.0.1"
-source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#f8398c358bc965e85476e1e2d5efa87dc9dfe56b"
+source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#84ef233ee3e69ff2ae00c9c81eab0c31d9262248"
 dependencies = [
  "cranelift-codegen",
  "cranelift-control",
@@ -12941,7 +13199,7 @@ dependencies = [
 [[package]]
 name = "wasmtime-internal-fiber"
 version = "50.0.1"
-source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#f8398c358bc965e85476e1e2d5efa87dc9dfe56b"
+source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#84ef233ee3e69ff2ae00c9c81eab0c31d9262248"
 dependencies = [
  "cc",
  "libc",
@@ -12954,7 +13212,7 @@ dependencies = [
 [[package]]
 name = "wasmtime-internal-jit-debug"
 version = "50.0.1"
-source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#f8398c358bc965e85476e1e2d5efa87dc9dfe56b"
+source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#84ef233ee3e69ff2ae00c9c81eab0c31d9262248"
 dependencies = [
  "cc",
  "object 0.40.0",
@@ -12965,7 +13223,7 @@ dependencies = [
 [[package]]
 name = "wasmtime-internal-jit-icache-coherence"
 version = "50.0.1"
-source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#f8398c358bc965e85476e1e2d5efa87dc9dfe56b"
+source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#84ef233ee3e69ff2ae00c9c81eab0c31d9262248"
 dependencies = [
  "libc",
  "wasmtime-internal-core",
@@ -12975,7 +13233,7 @@ dependencies = [
 [[package]]
 name = "wasmtime-internal-unwinder"
 version = "50.0.1"
-source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#f8398c358bc965e85476e1e2d5efa87dc9dfe56b"
+source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#84ef233ee3e69ff2ae00c9c81eab0c31d9262248"
 dependencies = [
  "cranelift-codegen",
  "log",
@@ -12986,7 +13244,7 @@ dependencies = [
 [[package]]
 name = "wasmtime-internal-versioned-export-macros"
 version = "50.0.1"
-source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#f8398c358bc965e85476e1e2d5efa87dc9dfe56b"
+source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#84ef233ee3e69ff2ae00c9c81eab0c31d9262248"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -12996,7 +13254,7 @@ dependencies = [
 [[package]]
 name = "wasmtime-internal-wit-bindgen"
 version = "50.0.1"
-source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#f8398c358bc965e85476e1e2d5efa87dc9dfe56b"
+source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#84ef233ee3e69ff2ae00c9c81eab0c31d9262248"
 dependencies = [
  "anyhow",
  "bitflags 2.13.2",
@@ -13009,7 +13267,7 @@ dependencies = [
 [[package]]
 name = "wasmtime-wasi"
 version = "50.0.1"
-source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#f8398c358bc965e85476e1e2d5efa87dc9dfe56b"
+source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#84ef233ee3e69ff2ae00c9c81eab0c31d9262248"
 dependencies = [
  "async-trait",
  "bitflags 2.13.2",
@@ -13030,7 +13288,7 @@ dependencies = [
 [[package]]
 name = "wasmtime-wasi-http"
 version = "50.0.1"
-source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#f8398c358bc965e85476e1e2d5efa87dc9dfe56b"
+source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#84ef233ee3e69ff2ae00c9c81eab0c31d9262248"
 dependencies = [
  "async-trait",
  "bytes",
@@ -13057,7 +13315,7 @@ dependencies = [
 [[package]]
 name = "wasmtime-wasi-io"
 version = "50.0.1"
-source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#f8398c358bc965e85476e1e2d5efa87dc9dfe56b"
+source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#84ef233ee3e69ff2ae00c9c81eab0c31d9262248"
 dependencies = [
  "async-trait",
  "bytes",
@@ -13069,7 +13327,7 @@ dependencies = [
 [[package]]
 name = "wasmtime-wizer"
 version = "50.0.1"
-source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#f8398c358bc965e85476e1e2d5efa87dc9dfe56b"
+source = "git+https://github.com/golemcloud/wasmtime.git?branch=golem-wasmtime-v50.0.1-p3#84ef233ee3e69ff2ae00c9c81eab0c31d9262248"
 dependencies = [
  "log",
  "rayon",
@@ -13902,6 +14160,18 @@ name = "writeable"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
+
+[[package]]
+name = "x509-cert"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1301e935010a701ae5f8655edc0ad17c44bad3ac5ce8c39185f75453b720ae94"
+dependencies = [
+ "const-oid 0.9.6",
+ "der 0.7.10",
+ "spki 0.7.3",
+ "tls_codec",
+]
 
 [[package]]
 name = "x509-parser"
