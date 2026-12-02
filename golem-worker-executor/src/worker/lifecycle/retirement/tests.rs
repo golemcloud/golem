@@ -26,12 +26,12 @@ fn paused_runtime() -> tokio::runtime::Runtime {
 }
 
 #[test]
-fn a_failed_retirement_is_tried_again_until_it_succeeds() {
+fn the_retry_loop_runs_until_an_attempt_needs_no_retry() {
     paused_runtime().block_on(async {
         let attempts = Arc::new(AtomicUsize::new(0));
         let started = tokio::time::Instant::now();
 
-        retry_while_failing(CancellationToken::new(), {
+        retry_while(CancellationToken::new(), {
             let attempts = attempts.clone();
             move || {
                 let attempt = attempts.fetch_add(1, Ordering::SeqCst) + 1;
@@ -43,7 +43,7 @@ fn a_failed_retirement_is_tried_again_until_it_succeeds() {
         assert_eq!(
             attempts.load(Ordering::SeqCst),
             3,
-            "the retries end at the first success"
+            "the retry loop ends at the first attempt that needs no retry"
         );
         assert_eq!(
             started.elapsed(),
@@ -54,7 +54,7 @@ fn a_failed_retirement_is_tried_again_until_it_succeeds() {
 }
 
 #[test]
-fn the_retry_delay_stops_growing_at_30_seconds() {
+fn the_retry_loop_delay_stops_growing_at_30_seconds() {
     let delays: Vec<Duration> = deleted_environment_retry_delays().take(11).collect();
 
     assert_eq!(delays[0], Duration::from_millis(100));
@@ -64,11 +64,11 @@ fn the_retry_delay_stops_growing_at_30_seconds() {
 }
 
 #[test]
-fn the_retries_stop_when_the_executor_stops() {
+fn the_retry_loop_stops_when_the_executor_stops() {
     paused_runtime().block_on(async {
         let attempts = Arc::new(AtomicUsize::new(0));
         let shutdown = CancellationToken::new();
-        let retries = tokio::spawn(retry_while_failing(shutdown.clone(), {
+        let retries = tokio::spawn(retry_while(shutdown.clone(), {
             let attempts = attempts.clone();
             move || {
                 attempts.fetch_add(1, Ordering::SeqCst);

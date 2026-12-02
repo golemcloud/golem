@@ -222,7 +222,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         }
         let worker = self.clone();
         let shutdown = self.deps.shutdown_token().child_token();
-        tokio::spawn(retry_while_failing(shutdown, move || {
+        tokio::spawn(retry_while(shutdown, move || {
             let worker = worker.clone();
             async move {
                 let (interrupt, reason) = deleted_environment_retirement();
@@ -590,9 +590,9 @@ fn must_retry(failed: bool, lost: bool, cached: bool) -> bool {
     failed && !lost && cached
 }
 
-/// Runs `attempt` after each delay of [`deleted_environment_retry_delays`] until `attempt`
-/// returns `false`, or until `shutdown` is cancelled.
-async fn retry_while_failing<F, Fut>(shutdown: tokio_util::sync::CancellationToken, mut attempt: F)
+/// Runs `attempt` after each delay of [`deleted_environment_retry_delays`] while `attempt` returns
+/// `true` (retry), and until `shutdown` is cancelled.
+async fn retry_while<F, Fut>(shutdown: tokio_util::sync::CancellationToken, mut attempt: F)
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = bool>,
@@ -600,7 +600,7 @@ where
     let retries = futures::stream::iter(deleted_environment_retry_delays())
         .then(tokio::time::sleep)
         .then(|()| attempt())
-        .skip_while(|failed| std::future::ready(*failed));
+        .skip_while(|retry| std::future::ready(*retry));
     let mut retries = std::pin::pin!(retries);
     tokio::select! {
         _ = shutdown.cancelled() => {}
