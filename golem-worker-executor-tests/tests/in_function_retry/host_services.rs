@@ -12,11 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::InlineRetry;
 use crate::Tracing;
-use golem_common::model::RetryConfig;
 use golem_common::model::account::AccountId;
 use golem_common::model::oplog::{OplogIndex, PublicOplogEntry};
-use golem_common::schema::SchemaValue;
 use golem_common::{agent_key, data_value};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_test_framework::dsl::TestDsl;
@@ -62,16 +61,6 @@ fn blob_mutation_overrides(
     delete_objects_failures: u32,
 ) -> TestExecutorOverrides {
     TestExecutorOverrides {
-        configure: Some(Arc::new(|config| {
-            config.retry = RetryConfig {
-                max_attempts: 5,
-                min_delay: Duration::from_millis(1),
-                max_delay: Duration::from_millis(1),
-                multiplier: 1.0,
-                max_jitter_factor: None,
-            };
-            config.max_in_function_retry_delay = Duration::from_secs(1);
-        })),
         wrap_blob_store_service: Some(Arc::new(move |inner| {
             Arc::new(FailingBlobStoreService::with_mutation_failures(
                 inner,
@@ -80,7 +69,14 @@ fn blob_mutation_overrides(
                 recorder.clone(),
             ))
         })),
-        ..Default::default()
+        ..InlineRetry {
+            max_attempts: 5,
+            min_delay: Duration::from_millis(1),
+            max_delay: Duration::from_millis(1),
+            multiplier: 1.0,
+            max_in_function_delay: Duration::from_secs(1),
+        }
+        .overrides()
     }
 }
 
@@ -95,20 +91,17 @@ async fn keyvalue_get_retries_inline_on_transient_failure(
     let context = TestContext::new(last_unique_id);
 
     let overrides = TestExecutorOverrides {
-        configure: Some(Arc::new(|config| {
-            config.retry = RetryConfig {
-                max_attempts: 5,
-                min_delay: Duration::from_millis(1),
-                max_delay: Duration::from_millis(1),
-                multiplier: 1.0,
-                max_jitter_factor: None,
-            };
-            config.max_in_function_retry_delay = Duration::from_secs(1);
-        })),
         wrap_key_value_service: Some(Arc::new(|inner| {
             Arc::new(FailingKeyValueService::new(inner, 2))
         })),
-        ..Default::default()
+        ..InlineRetry {
+            max_attempts: 5,
+            min_delay: Duration::from_millis(1),
+            max_delay: Duration::from_millis(1),
+            multiplier: 1.0,
+            max_in_function_delay: Duration::from_secs(1),
+        }
+        .overrides()
     };
 
     let executor = start_with_overrides(deps, &context, overrides).await?;
@@ -148,17 +141,9 @@ async fn keyvalue_get_retries_inline_on_transient_failure(
             ),
         )
         .await?
-        .into_return_value()
-        .expect("Expected a return value");
+        .into_typed::<Option<Vec<u8>>>()?;
 
-    assert_eq!(
-        result,
-        SchemaValue::Option {
-            inner: Some(Box::new(SchemaValue::List {
-                elements: vec![SchemaValue::U8(1), SchemaValue::U8(2), SchemaValue::U8(3),]
-            }))
-        }
-    );
+    assert_eq!(result, Some(vec![1, 2, 3]));
 
     // Verify oplog contains 2 in-function retry error entries
     let retry_count =
@@ -182,20 +167,17 @@ async fn keyvalue_set_retries_inline_when_idempotent(
     let context = TestContext::new(last_unique_id);
 
     let overrides = TestExecutorOverrides {
-        configure: Some(Arc::new(|config| {
-            config.retry = RetryConfig {
-                max_attempts: 5,
-                min_delay: Duration::from_millis(1),
-                max_delay: Duration::from_millis(1),
-                multiplier: 1.0,
-                max_jitter_factor: None,
-            };
-            config.max_in_function_retry_delay = Duration::from_secs(1);
-        })),
         wrap_key_value_service: Some(Arc::new(|inner| {
             Arc::new(FailingKeyValueService::with_set_failures(inner, 2))
         })),
-        ..Default::default()
+        ..InlineRetry {
+            max_attempts: 5,
+            min_delay: Duration::from_millis(1),
+            max_delay: Duration::from_millis(1),
+            multiplier: 1.0,
+            max_in_function_delay: Duration::from_secs(1),
+        }
+        .overrides()
     };
 
     let executor = start_with_overrides(deps, &context, overrides).await?;
@@ -235,21 +217,9 @@ async fn keyvalue_set_retries_inline_when_idempotent(
             ),
         )
         .await?
-        .into_return_value()
-        .expect("Expected a return value");
+        .into_typed::<Option<Vec<u8>>>()?;
 
-    assert_eq!(
-        result,
-        SchemaValue::Option {
-            inner: Some(Box::new(SchemaValue::List {
-                elements: vec![
-                    SchemaValue::U8(10),
-                    SchemaValue::U8(20),
-                    SchemaValue::U8(30),
-                ]
-            }))
-        }
-    );
+    assert_eq!(result, Some(vec![10, 20, 30]));
 
     // Verify oplog contains 2 in-function retry error entries from the set call
     let retry_count =
@@ -273,20 +243,17 @@ async fn blobstore_get_data_retries_inline_on_transient_failure(
     let context = TestContext::new(last_unique_id);
 
     let overrides = TestExecutorOverrides {
-        configure: Some(Arc::new(|config| {
-            config.retry = RetryConfig {
-                max_attempts: 5,
-                min_delay: Duration::from_millis(1),
-                max_delay: Duration::from_millis(1),
-                multiplier: 1.0,
-                max_jitter_factor: None,
-            };
-            config.max_in_function_retry_delay = Duration::from_secs(1);
-        })),
         wrap_blob_store_service: Some(Arc::new(|inner| {
             Arc::new(FailingBlobStoreService::new(inner, 2))
         })),
-        ..Default::default()
+        ..InlineRetry {
+            max_attempts: 5,
+            min_delay: Duration::from_millis(1),
+            max_delay: Duration::from_millis(1),
+            multiplier: 1.0,
+            max_in_function_delay: Duration::from_secs(1),
+        }
+        .overrides()
     };
 
     let executor = start_with_overrides(deps, &context, overrides).await?;
@@ -335,19 +302,9 @@ async fn blobstore_get_data_retries_inline_on_transient_failure(
             data_value!(container_name.clone(), "test-object"),
         )
         .await?
-        .into_return_value()
-        .expect("Expected a return value");
+        .into_typed::<Vec<u8>>()?;
 
-    assert_eq!(
-        result,
-        SchemaValue::List {
-            elements: vec![
-                SchemaValue::U8(10),
-                SchemaValue::U8(20),
-                SchemaValue::U8(30)
-            ]
-        }
-    );
+    assert_eq!(result, vec![10, 20, 30]);
 
     // Verify oplog contains 2 in-function retry error entries
     let retry_count =
@@ -641,16 +598,6 @@ async fn blobstore_accepted_write_counts_once_across_retry_and_replay(
         deps,
         &context,
         TestExecutorOverrides {
-            configure: Some(Arc::new(|config| {
-                config.retry = RetryConfig {
-                    max_attempts: 5,
-                    min_delay: Duration::from_millis(1),
-                    max_delay: Duration::from_millis(1),
-                    multiplier: 1.0,
-                    max_jitter_factor: None,
-                };
-                config.max_in_function_retry_delay = Duration::from_secs(1);
-            })),
             resource_limits: Some(Arc::new(FixedResourceLimits(limits))),
             wrap_blob_store_service: Some(Arc::new({
                 let recorder = recorder.clone();
@@ -663,7 +610,14 @@ async fn blobstore_accepted_write_counts_once_across_retry_and_replay(
                     ))
                 }
             })),
-            ..Default::default()
+            ..InlineRetry {
+                max_attempts: 5,
+                min_delay: Duration::from_millis(1),
+                max_delay: Duration::from_millis(1),
+                multiplier: 1.0,
+                max_in_function_delay: Duration::from_secs(1),
+            }
+            .overrides()
         },
     )
     .await?;
@@ -751,16 +705,6 @@ async fn blobstore_incomplete_write_replay_resumes_with_original_input(
         deps,
         &context,
         TestExecutorOverrides {
-            configure: Some(Arc::new(|config| {
-                config.retry = RetryConfig {
-                    max_attempts: 5,
-                    min_delay: Duration::from_millis(1),
-                    max_delay: Duration::from_millis(1),
-                    multiplier: 1.0,
-                    max_jitter_factor: None,
-                };
-                config.max_in_function_retry_delay = Duration::ZERO;
-            })),
             wrap_blob_store_service: Some(Arc::new({
                 let recorder = recorder.clone();
                 move |inner| {
@@ -772,7 +716,14 @@ async fn blobstore_incomplete_write_replay_resumes_with_original_input(
                     ))
                 }
             })),
-            ..Default::default()
+            ..InlineRetry {
+                max_attempts: 5,
+                min_delay: Duration::from_millis(1),
+                max_delay: Duration::from_millis(1),
+                multiplier: 1.0,
+                max_in_function_delay: Duration::ZERO,
+            }
+            .overrides()
         },
     )
     .await?;
@@ -866,20 +817,17 @@ async fn in_function_retry_falls_back_to_trap_when_delay_exceeds_threshold(
     let context = TestContext::new(last_unique_id);
 
     let overrides = TestExecutorOverrides {
-        configure: Some(Arc::new(|config| {
-            config.retry = RetryConfig {
-                max_attempts: 5,
-                min_delay: Duration::from_millis(100),
-                max_delay: Duration::from_millis(100),
-                multiplier: 1.0,
-                max_jitter_factor: None,
-            };
-            config.max_in_function_retry_delay = Duration::from_millis(1);
-        })),
         wrap_key_value_service: Some(Arc::new(|inner| {
             Arc::new(FailingKeyValueService::new(inner, 1))
         })),
-        ..Default::default()
+        ..InlineRetry {
+            max_attempts: 5,
+            min_delay: Duration::from_millis(100),
+            max_delay: Duration::from_millis(100),
+            multiplier: 1.0,
+            max_in_function_delay: Duration::from_millis(1),
+        }
+        .overrides()
     };
 
     let executor = start_with_overrides(deps, &context, overrides).await?;
@@ -919,17 +867,9 @@ async fn in_function_retry_falls_back_to_trap_when_delay_exceeds_threshold(
             ),
         )
         .await?
-        .into_return_value()
-        .expect("Expected a return value");
+        .into_typed::<Option<Vec<u8>>>()?;
 
-    assert_eq!(
-        result,
-        SchemaValue::Option {
-            inner: Some(Box::new(SchemaValue::List {
-                elements: vec![SchemaValue::U8(7), SchemaValue::U8(8), SchemaValue::U8(9),]
-            }))
-        }
-    );
+    assert_eq!(result, Some(vec![7, 8, 9]));
 
     // Verify NO in-function retry error entries in oplog
     // (because the retry fell back to trap+replay, not inline retry)
@@ -970,20 +910,17 @@ async fn in_function_retry_transitions_from_inline_to_trap_based(
     //
     // Result: 1 "in-function retry" oplog error entry (only the first retry was inline).
     let overrides = TestExecutorOverrides {
-        configure: Some(Arc::new(|config| {
-            config.retry = RetryConfig {
-                max_attempts: 10,
-                min_delay: Duration::from_millis(5),
-                max_delay: Duration::from_millis(500),
-                multiplier: 10.0,
-                max_jitter_factor: None,
-            };
-            config.max_in_function_retry_delay = Duration::from_millis(20);
-        })),
         wrap_key_value_service: Some(Arc::new(|inner| {
             Arc::new(FailingKeyValueService::new(inner, 3))
         })),
-        ..Default::default()
+        ..InlineRetry {
+            max_attempts: 10,
+            min_delay: Duration::from_millis(5),
+            max_delay: Duration::from_millis(500),
+            multiplier: 10.0,
+            max_in_function_delay: Duration::from_millis(20),
+        }
+        .overrides()
     };
 
     let executor = start_with_overrides(deps, &context, overrides).await?;
@@ -1023,17 +960,9 @@ async fn in_function_retry_transitions_from_inline_to_trap_based(
             ),
         )
         .await?
-        .into_return_value()
-        .expect("Expected a return value");
+        .into_typed::<Option<Vec<u8>>>()?;
 
-    assert_eq!(
-        result,
-        SchemaValue::Option {
-            inner: Some(Box::new(SchemaValue::List {
-                elements: vec![SchemaValue::U8(4), SchemaValue::U8(5), SchemaValue::U8(6),]
-            }))
-        }
-    );
+    assert_eq!(result, Some(vec![4, 5, 6]));
 
     // Verify oplog has exactly 1 in-function retry error entry (the first inline retry).
     // The subsequent retries all exceeded the delay threshold so they went through trap+replay,
@@ -1061,18 +990,8 @@ async fn async_rpc_inline_retry_on_transient_remote_error(
     let context = TestContext::new(last_unique_id);
 
     let overrides = TestExecutorOverrides {
-        configure: Some(Arc::new(|config| {
-            config.retry = RetryConfig {
-                max_attempts: 5,
-                min_delay: Duration::from_millis(1),
-                max_delay: Duration::from_millis(5),
-                multiplier: 1.0,
-                max_jitter_factor: None,
-            };
-            config.max_in_function_retry_delay = Duration::from_secs(1);
-        })),
         wrap_rpc: Some(Arc::new(FailingRpc::new(2)).wrap_rpc()),
-        ..Default::default()
+        ..InlineRetry::FAST.overrides()
     };
 
     let executor = start_with_overrides(deps, &context, overrides).await?;
@@ -1094,15 +1013,13 @@ async fn async_rpc_inline_retry_on_transient_remote_error(
         .invoke_and_await_agent(&component, &agent_id, "test1", data_value!())
         .await?;
 
-    let result_value = result
-        .into_return_value()
-        .expect("Expected a single return value");
+    let result_value = result.into_typed::<Vec<(String, u64)>>()?;
 
     // test1 returns [(name3, 3), (name2, 3), (name1, 3)] — counter values
     // The exact values depend on how many RPC calls succeed. The important
     // thing is the call completed successfully despite transient failures.
     assert!(
-        matches!(result_value, SchemaValue::List { ref elements } if !elements.is_empty()),
+        !result_value.is_empty(),
         "Expected a non-empty list result from test1, got: {result_value:?}"
     );
 

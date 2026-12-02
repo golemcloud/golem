@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::InlineRetry;
 use super::count_oplog_errors_containing;
 use super::http_servers::{
     decode_chunked_body, start_body_dropping_http_server,
@@ -22,14 +23,14 @@ use super::http_servers::{
     start_write_zeroes_validation_server,
 };
 use crate::Tracing;
+use golem_test_framework::dsl::{SETTLE_TIMEOUT, poll_until};
 
 // P3-specific retry and streaming regression coverage retained from the
 // pre-split integration test module.
 use golem_common::model::oplog::{OplogIndex, PublicOplogEntry};
 use golem_common::model::{
-    IdempotencyKey, NamedRetryPolicy, Predicate, PredicateValue, RetryConfig, RetryPolicy,
+    IdempotencyKey, NamedRetryPolicy, Predicate, PredicateValue, RetryPolicy,
 };
-use golem_common::schema::SchemaValue;
 use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::TestDsl;
 use golem_worker_executor_test_utils::{
@@ -216,19 +217,7 @@ async fn http_zone1_inline_retry_on_transient_connection_failure(
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
 
-    let overrides = TestExecutorOverrides {
-        configure: Some(Arc::new(|config| {
-            config.retry = RetryConfig {
-                max_attempts: 5,
-                min_delay: Duration::from_millis(1),
-                max_delay: Duration::from_millis(5),
-                multiplier: 1.0,
-                max_jitter_factor: None,
-            };
-            config.max_in_function_retry_delay = Duration::from_secs(1);
-        })),
-        ..Default::default()
-    };
+    let overrides = InlineRetry::FAST.overrides();
 
     let executor = start_with_overrides(deps, &context, overrides).await?;
 
@@ -301,19 +290,14 @@ async fn http_zone1_waits_out_backoff_above_threshold(
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
 
-    let overrides = TestExecutorOverrides {
-        configure: Some(Arc::new(|config| {
-            config.retry = RetryConfig {
-                max_attempts: 5,
-                min_delay: Duration::from_millis(100),
-                max_delay: Duration::from_millis(100),
-                multiplier: 1.0,
-                max_jitter_factor: None,
-            };
-            config.max_in_function_retry_delay = Duration::from_millis(1);
-        })),
-        ..Default::default()
-    };
+    let overrides = InlineRetry {
+        max_attempts: 5,
+        min_delay: Duration::from_millis(100),
+        max_delay: Duration::from_millis(100),
+        multiplier: 1.0,
+        max_in_function_delay: Duration::from_millis(1),
+    }
+    .overrides();
 
     let executor = start_with_overrides(deps, &context, overrides).await?;
 
@@ -377,19 +361,14 @@ async fn http_long_backoff_survives_restart_and_waits_only_until_its_deadline(
     let context = TestContext::new(last_unique_id);
 
     let backoff = Duration::from_secs(6);
-    let overrides = TestExecutorOverrides {
-        configure: Some(Arc::new(move |config| {
-            config.retry = RetryConfig {
-                max_attempts: 5,
-                min_delay: backoff,
-                max_delay: backoff,
-                multiplier: 1.0,
-                max_jitter_factor: None,
-            };
-            config.max_in_function_retry_delay = Duration::from_millis(1);
-        })),
-        ..Default::default()
-    };
+    let overrides = InlineRetry {
+        max_attempts: 5,
+        min_delay: backoff,
+        max_delay: backoff,
+        multiplier: 1.0,
+        max_in_function_delay: Duration::from_millis(1),
+    }
+    .overrides();
 
     let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
 
@@ -413,19 +392,22 @@ async fn http_long_backoff_survives_restart_and_waits_only_until_its_deadline(
         .await?;
 
     // The send failed once and now waits out its backoff in-function, with the deadline recorded.
-    let retry_at = tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
+    let retry_at = poll_until(
+        SETTLE_TIMEOUT,
+        Duration::from_millis(50),
+        "the recorded retry deadline",
+        || async {
             let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-            if let Some(retry_at) = oplog.iter().find_map(|e| match &e.entry {
-                PublicOplogEntry::Error(params) => params.retry_at,
-                _ => None,
-            }) {
-                return anyhow::Ok(retry_at);
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await??;
+            Ok(oplog
+                .iter()
+                .find_map(|e| match &e.entry {
+                    PublicOplogEntry::Error(params) => params.retry_at,
+                    _ => None,
+                })
+                .ok_or_else(|| "no Error entry with a retry deadline".to_string()))
+        },
+    )
+    .await?;
     assert_eq!(connection_counter.load(Ordering::SeqCst), 1);
 
     // A real restart in the middle of the wait.
@@ -535,28 +517,11 @@ async fn async_rpc_waits_out_backoff_above_threshold(
     let result = executor
         .invoke_and_await_agent(&component, &agent_id, "test1", data_value!())
         .await?
-        .into_return_value()
-        .expect("Expected a return value");
+        .into_typed::<Vec<(String, u64)>>()?;
 
     // Every target counter saw each increment exactly once.
-    let SchemaValue::List { elements } = result else {
-        panic!("Expected a list result, got {result:?}");
-    };
-    let values = elements
-        .iter()
-        .map(|element| match element {
-            SchemaValue::Tuple { elements } => elements[1].clone(),
-            other => panic!("Expected a tuple, got {other:?}"),
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(
-        values,
-        vec![
-            SchemaValue::U64(3),
-            SchemaValue::U64(3),
-            SchemaValue::U64(3)
-        ]
-    );
+    let values = result.iter().map(|(_, value)| *value).collect::<Vec<_>>();
+    assert_eq!(values, vec![3, 3, 3]);
 
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
     let retries = oplog
@@ -594,14 +559,14 @@ async fn async_rpc_long_backoff_suspends_the_idle_agent_and_wakes_at_its_deadlin
     let backoff = Duration::from_secs(5);
     let overrides = TestExecutorOverrides {
         configure: Some(Arc::new(move |config| {
-            config.retry = RetryConfig {
+            InlineRetry {
                 max_attempts: 5,
                 min_delay: backoff,
                 max_delay: backoff,
                 multiplier: 1.0,
-                max_jitter_factor: None,
-            };
-            config.max_in_function_retry_delay = Duration::from_millis(1);
+                max_in_function_delay: Duration::from_millis(1),
+            }
+            .configure(config);
             config.suspend.suspend_after = Duration::from_secs(1);
             config.suspend.wait_suspend_check_interval = Duration::from_millis(100);
         })),
@@ -624,17 +589,10 @@ async fn async_rpc_long_backoff_suspends_the_idle_agent_and_wakes_at_its_deadlin
     let result = executor
         .invoke_and_await_agent(&component, &agent_id, "test1", data_value!())
         .await?
-        .into_return_value()
-        .expect("Expected a return value");
-    let SchemaValue::List { elements } = result else {
-        panic!("Expected a list result, got {result:?}");
-    };
+        .into_typed::<Vec<(String, u64)>>()?;
     assert!(
-        elements.iter().all(|element| matches!(
-            element,
-            SchemaValue::Tuple { elements } if elements[1] == SchemaValue::U64(3)
-        )),
-        "every target counter saw each increment exactly once: {elements:?}"
+        result.iter().all(|(_, value)| *value == 3),
+        "every target counter saw each increment exactly once: {result:?}"
     );
 
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
@@ -687,19 +645,7 @@ async fn http_output_stream_inline_retry_on_body_write_failure(
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
 
-    let overrides = TestExecutorOverrides {
-        configure: Some(Arc::new(|config| {
-            config.retry = RetryConfig {
-                max_attempts: 5,
-                min_delay: Duration::from_millis(1),
-                max_delay: Duration::from_millis(5),
-                multiplier: 1.0,
-                max_jitter_factor: None,
-            };
-            config.max_in_function_retry_delay = Duration::from_secs(1);
-        })),
-        ..Default::default()
-    };
+    let overrides = InlineRetry::FAST.overrides();
 
     let executor = start_with_overrides(deps, &context, overrides).await?;
 
@@ -762,19 +708,7 @@ async fn http_awaiting_response_retry_resends_full_body_after_output_stream_retr
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
 
-    let overrides = TestExecutorOverrides {
-        configure: Some(Arc::new(|config| {
-            config.retry = RetryConfig {
-                max_attempts: 5,
-                min_delay: Duration::from_millis(1),
-                max_delay: Duration::from_millis(5),
-                multiplier: 1.0,
-                max_jitter_factor: None,
-            };
-            config.max_in_function_retry_delay = Duration::from_secs(1);
-        })),
-        ..Default::default()
-    };
+    let overrides = InlineRetry::FAST.overrides();
 
     let executor = start_with_overrides(deps, &context, overrides).await?;
     let (port, body_lengths) = start_body_retry_then_response_retry_http_server().await;
@@ -842,19 +776,7 @@ async fn http_get_retried_inline(
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
 
-    let overrides = TestExecutorOverrides {
-        configure: Some(Arc::new(|config| {
-            config.retry = RetryConfig {
-                max_attempts: 5,
-                min_delay: Duration::from_millis(1),
-                max_delay: Duration::from_millis(5),
-                multiplier: 1.0,
-                max_jitter_factor: None,
-            };
-            config.max_in_function_retry_delay = Duration::from_secs(1);
-        })),
-        ..Default::default()
-    };
+    let overrides = InlineRetry::FAST.overrides();
 
     let executor = start_with_overrides(deps, &context, overrides).await?;
 
@@ -913,19 +835,7 @@ async fn http_resuming_response_body_inline_retry_on_body_read_failure(
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
 
-    let overrides = TestExecutorOverrides {
-        configure: Some(Arc::new(|config| {
-            config.retry = RetryConfig {
-                max_attempts: 5,
-                min_delay: Duration::from_millis(1),
-                max_delay: Duration::from_millis(5),
-                multiplier: 1.0,
-                max_jitter_factor: None,
-            };
-            config.max_in_function_retry_delay = Duration::from_secs(1);
-        })),
-        ..Default::default()
-    };
+    let overrides = InlineRetry::FAST.overrides();
 
     let executor = start_with_overrides(deps, &context, overrides).await?;
 
@@ -1000,19 +910,7 @@ async fn http_resuming_response_body_inline_retry_accepts_matching_non_partial_s
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
 
-    let overrides = TestExecutorOverrides {
-        configure: Some(Arc::new(|config| {
-            config.retry = RetryConfig {
-                max_attempts: 5,
-                min_delay: Duration::from_millis(1),
-                max_delay: Duration::from_millis(5),
-                multiplier: 1.0,
-                max_jitter_factor: None,
-            };
-            config.max_in_function_retry_delay = Duration::from_secs(1);
-        })),
-        ..Default::default()
-    };
+    let overrides = InlineRetry::FAST.overrides();
 
     let executor = start_with_overrides(deps, &context, overrides).await?;
 
@@ -1081,19 +979,7 @@ async fn http_write_zeroes_body_reconstruction(
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
 
-    let overrides = TestExecutorOverrides {
-        configure: Some(Arc::new(|config| {
-            config.retry = RetryConfig {
-                max_attempts: 5,
-                min_delay: Duration::from_millis(1),
-                max_delay: Duration::from_millis(5),
-                multiplier: 1.0,
-                max_jitter_factor: None,
-            };
-            config.max_in_function_retry_delay = Duration::from_secs(1);
-        })),
-        ..Default::default()
-    };
+    let overrides = InlineRetry::FAST.overrides();
 
     let executor = start_with_overrides(deps, &context, overrides).await?;
 
@@ -1325,19 +1211,7 @@ async fn http_no_resume_when_request_had_range_header(
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
 
-    let overrides = TestExecutorOverrides {
-        configure: Some(Arc::new(|config| {
-            config.retry = RetryConfig {
-                max_attempts: 5,
-                min_delay: Duration::from_millis(1),
-                max_delay: Duration::from_millis(5),
-                multiplier: 1.0,
-                max_jitter_factor: None,
-            };
-            config.max_in_function_retry_delay = Duration::from_secs(1);
-        })),
-        ..Default::default()
-    };
+    let overrides = InlineRetry::FAST.overrides();
 
     let executor = start_with_overrides(deps, &context, overrides).await?;
 
@@ -1481,19 +1355,7 @@ async fn http_streamed_upload_inline_retry(
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
 
-    let overrides = TestExecutorOverrides {
-        configure: Some(Arc::new(|config| {
-            config.retry = RetryConfig {
-                max_attempts: 5,
-                min_delay: Duration::from_millis(1),
-                max_delay: Duration::from_millis(5),
-                multiplier: 1.0,
-                max_jitter_factor: None,
-            };
-            config.max_in_function_retry_delay = Duration::from_secs(1);
-        })),
-        ..Default::default()
-    };
+    let overrides = InlineRetry::FAST.overrides();
 
     let executor = start_with_overrides(deps, &context, overrides).await?;
 
@@ -1571,14 +1433,7 @@ async fn http_large_streamed_upload_inline_retry(
 
     let overrides = TestExecutorOverrides {
         configure: Some(Arc::new(|config| {
-            config.retry = RetryConfig {
-                max_attempts: 5,
-                min_delay: Duration::from_millis(1),
-                max_delay: Duration::from_millis(5),
-                multiplier: 1.0,
-                max_jitter_factor: None,
-            };
-            config.max_in_function_retry_delay = Duration::from_secs(1);
+            InlineRetry::FAST.configure(config);
             // Force recorded request-body frames out of the inline oplog
             // representation so the resend proves oplog-payload (blob storage)
             // backed, bounded-memory replay.
@@ -1672,19 +1527,7 @@ async fn http_retry_resends_trailers(
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
 
-    let overrides = TestExecutorOverrides {
-        configure: Some(Arc::new(|config| {
-            config.retry = RetryConfig {
-                max_attempts: 5,
-                min_delay: Duration::from_millis(1),
-                max_delay: Duration::from_millis(5),
-                multiplier: 1.0,
-                max_jitter_factor: None,
-            };
-            config.max_in_function_retry_delay = Duration::from_secs(1);
-        })),
-        ..Default::default()
-    };
+    let overrides = InlineRetry::FAST.overrides();
 
     let executor = start_with_overrides(deps, &context, overrides).await?;
 
