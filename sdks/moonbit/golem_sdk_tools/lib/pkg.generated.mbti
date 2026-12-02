@@ -158,6 +158,21 @@ pub suberror ToolParseError {
 } derive(@debug.Debug)
 
 // Types and methods
+pub(all) struct A2aInfo {
+  handler : String
+  accepts : Array[String]
+  produces : Array[String]
+  skills : Array[A2aSkillInfo]
+} derive(Eq, @debug.Debug)
+
+pub(all) struct A2aSkillInfo {
+  id : String
+  name : String
+  description : String?
+  tags : Array[String]
+  examples : Array[String]
+} derive(Eq, @debug.Debug)
+
 pub(all) enum AgentIdBindingInfo {
   Path(String)
   Query(String)
@@ -179,6 +194,7 @@ pub(all) struct AgentInfo {
   fields : Array[(String, Bool)]
   http_mount : HttpMountInfo?
   config_type : String?
+  a2a : A2aInfo?
 } derive(@debug.Debug)
 pub fn AgentInfo::is_http_router(Self) -> Bool
 

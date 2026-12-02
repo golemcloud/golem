@@ -4,8 +4,8 @@ use crate::services::oplog::{
 };
 use crate::services::{HasComponentService, HasConfig, HasOplogService, HasWorkerService};
 use golem_common::base_model::OplogIndex;
+use golem_common::base_model::component::PluginInstallationId;
 use golem_common::base_model::durable_stream::StreamSessionRecord;
-use golem_common::base_model::environment_plugin_grant::EnvironmentPluginGrantId;
 use golem_common::model::agent::AgentMode;
 use golem_common::model::component::ComponentRevision;
 use golem_common::model::oplog::{
@@ -39,13 +39,12 @@ pub(crate) use update_queue::request_operation;
 #[cfg(test)]
 pub(crate) use entity_replay::calculate_entity_replay_progress;
 use execution::calculate_latest_worker_status;
-use fields::calculate_active_plugins;
 use fields::calculate_durable_stream_sessions;
 use fields::calculate_export_fork_admissions;
 use fields::calculate_invocation_results;
-use fields::calculate_oplog_processor_checkpoints;
 pub(crate) use fields::calculate_pending_card_events;
 use fields::calculate_pending_invocations;
+use fields::calculate_plugin_status;
 use fields::calculate_received_card_transfers;
 use fields::calculate_revoked_cards;
 use fields::calculate_source_card_transfers;
@@ -144,7 +143,6 @@ pub fn update_status_with_new_entries(
         new_entries,
         default_retry_policy,
         true,
-        true,
     )
 }
 
@@ -154,7 +152,6 @@ fn update_status_with_new_entries_internal(
     new_entries: BTreeMap<OplogIndex, OplogEntry>,
     default_retry_policy: &RetryConfig,
     validate_baseline: bool,
-    finalize_oplog_processor_checkpoints: bool,
 ) -> Result<Option<AgentStatusRecord>, String> {
     let pending_updates = std::mem::take(&mut last_known.pending_updates);
     let RegionFold {
@@ -165,11 +162,7 @@ fn update_status_with_new_entries_internal(
         unreplayed,
     } = fold_regions_from(&last_known, pending_updates, &new_entries);
 
-    // If the last known status is from a deleted region based on the latest deleted region status,
-    // we cannot fold the new status from the new entries only, and need to recalculate the whole status
-    // (Note that this is a rare case - for Jumps, this is not happening if the executor successfully writes out
-    // the new status before performing the jump; for Reverts, the status is recalculated anyway, but only once, when
-    // the revert is applied)
+    // A baseline inside a newly dropped or skipped region cannot be folded forward.
     if validate_baseline && baseline_is_invalidated(&last_known, &deleted, &skipped) {
         return Ok(None);
     }
@@ -187,7 +180,6 @@ fn update_status_with_new_entries_internal(
             steps: &steps,
         },
         pending_updates,
-        finalize_oplog_processor_checkpoints,
     )?))
 }
 
@@ -255,7 +247,6 @@ fn update_status_with_precomputed_regions(
     default_retry_policy: &RetryConfig,
     regions: FoldedRegions<'_>,
     pending_updates: VecDeque<PendingUpdateRef>,
-    finalize_oplog_processor_checkpoints: bool,
 ) -> Result<AgentStatusRecord, String> {
     let FoldedRegions {
         deleted,
@@ -265,7 +256,6 @@ fn update_status_with_precomputed_regions(
     } = regions;
     let deleted_regions = &deleted;
     let skipped_regions = &skipped;
-    let active_plugins = last_known.active_plugins.clone();
     let requests = InvocationRequests::of_status(&last_known);
     let mut terminal_failure_at = last_known.terminal_failure_at;
     let mut terminal_failure_index = last_known.terminal_failure_index;
@@ -417,16 +407,13 @@ fn update_status_with_precomputed_regions(
     let owned_resources =
         collect_resources(last_known.owned_resources, skipped_regions, &new_entries);
 
-    let active_plugins = calculate_active_plugins(active_plugins, deleted_regions, &new_entries);
-
     let revoked_cards = calculate_revoked_cards(last_known.revoked_cards, &new_entries);
 
-    let oplog_processor_checkpoints = calculate_oplog_processor_checkpoints(
+    let (active_plugins, oplog_processor_checkpoints) = calculate_plugin_status(
+        last_known.active_plugins,
         last_known.oplog_processor_checkpoints,
-        &active_plugins,
         deleted_regions,
         &new_entries,
-        finalize_oplog_processor_checkpoints,
     );
 
     Ok(AgentStatusRecord {

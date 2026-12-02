@@ -372,7 +372,7 @@ async fn same_cached_worker_reconstructs_and_enforces_current_quota(
     assert!(
         !stopped
             .values()
-            .any(|entry| matches!(entry, OplogEntry::Jump { .. }))
+            .any(|entry| matches!(entry, OplogEntry::Revert { .. }))
     );
     assert_eq!(
         stopped

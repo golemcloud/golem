@@ -22,6 +22,8 @@ mod residency;
 mod runtime;
 mod startup;
 mod streaming;
+#[cfg(test)]
+pub(crate) use streaming::sessions::fold_stream_session_suffix;
 
 use acquisition::ConstructionError;
 #[cfg(test)]
@@ -183,6 +185,7 @@ use futures::{
     future::{BoxFuture, Shared},
 };
 use golem_common::base_model::agent::CachePolicy;
+use golem_common::base_model::component::PluginInstallationId;
 use golem_common::base_model::durable_stream::{
     AttachedStreamSegmentRequest, AttemptId, DURABLE_STREAM_FORMAT_VERSION, LocalStreamReaderId,
     PersistedStreamInvocationDescriptor, ResumeAttemptDescriptor, SessionStreamRole,
@@ -193,7 +196,6 @@ use golem_common::base_model::durable_stream::{
     StreamSessionMappingRecord, StreamSessionPreparedRecord, StreamSessionRecord,
     StreamSessionResumeAttemptRecord,
 };
-use golem_common::base_model::environment_plugin_grant::EnvironmentPluginGrantId;
 use golem_common::base_model::oplog::QueuedCardEvent;
 use golem_common::cache::PendingOrFinal;
 use golem_common::model::AgentStatus;

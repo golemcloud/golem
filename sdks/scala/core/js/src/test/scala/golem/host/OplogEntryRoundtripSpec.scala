@@ -347,22 +347,6 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
     },
     // --- Complex entries ---
 
-    test("Jump from dynamic") {
-      val raw = wrapEntry(
-        "jump",
-        js.Dynamic.literal(
-          timestamp = ts(),
-          jump = js.Dynamic.literal(start = js.BigInt("0"), end = js.BigInt("10"))
-        )
-      )
-      val parsed = OplogEntry.fromJs(raw)
-      val j      = parsed.asInstanceOf[OplogEntry.Jump]
-      assertTrue(
-        parsed.isInstanceOf[OplogEntry.Jump],
-        j.params.jump.start == BigInt(0),
-        j.params.jump.end == BigInt(10)
-      )
-    },
     test("AgentInvocationStarted preserves the required wallet pin") {
       val raw = wrapEntry(
         "agent-invocation-started",
@@ -757,7 +741,9 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
         js.Dynamic.literal(
           timestamp = ts(),
           plugin = js.Dynamic.literal(
-            environmentPluginGrantId = js.Dynamic.literal(uuid = "00000000-0000-0000-0000-000000000001"),
+            installationId =
+              js.Dynamic.literal(uuid = js.Dynamic.literal(highBits = js.BigInt("0"), lowBits = js.BigInt("1"))),
+            installationName = "first",
             pluginPriority = 10,
             pluginName = "my-plugin",
             pluginVersion = "1.0",
@@ -769,6 +755,8 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
       val p      = parsed.asInstanceOf[OplogEntry.ActivatePlugin].params.plugin
       assertTrue(
         parsed.isInstanceOf[OplogEntry.ActivatePlugin],
+        p.installationId == new java.util.UUID(0L, 1L),
+        p.installationName == "first",
         p.name == "my-plugin",
         p.parameters == Map("key" -> "val")
       )
@@ -779,7 +767,9 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
         js.Dynamic.literal(
           timestamp = ts(),
           plugin = js.Dynamic.literal(
-            environmentPluginGrantId = js.Dynamic.literal(uuid = "00000000-0000-0000-0000-000000000002"),
+            installationId =
+              js.Dynamic.literal(uuid = js.Dynamic.literal(highBits = js.BigInt("0"), lowBits = js.BigInt("2"))),
+            installationName = "second",
             pluginPriority = 20,
             pluginName = "my-plugin",
             pluginVersion = "2.0",
@@ -982,7 +972,9 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
           newComponentSize = js.BigInt("2048"),
           newActivePlugins = js.Array(
             js.Dynamic.literal(
-              environmentPluginGrantId = js.Dynamic.literal(uuid = "00000000-0000-0000-0000-000000000003"),
+              installationId =
+                js.Dynamic.literal(uuid = js.Dynamic.literal(highBits = js.BigInt("0"), lowBits = js.BigInt("3"))),
+              installationName = "third",
               pluginPriority = 30,
               pluginName = "p1",
               pluginVersion = "1.0",
@@ -1215,6 +1207,9 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
         js.Dynamic.literal(
           timestamp = ts(),
           plugin = js.Dynamic.literal(
+            installationId =
+              js.Dynamic.literal(uuid = js.Dynamic.literal(highBits = js.BigInt("0"), lowBits = js.BigInt("5"))),
+            installationName = "checkpoint-installation",
             pluginName = "processor",
             pluginVersion = "1.0",
             parameters = js.Array[js.Tuple2[String, String]]()
@@ -1229,6 +1224,8 @@ object OplogEntryRoundtripSpec extends ZIOSpecDefault {
       )
       val parsed = OplogEntry.fromJs(raw).asInstanceOf[OplogEntry.OplogProcessorCheckpoint].params
       assertTrue(
+        parsed.plugin.installationId == new java.util.UUID(0L, 5L),
+        parsed.plugin.installationName == "checkpoint-installation",
         parsed.sourceComponentRevision == BigInt("9007199254740993"),
         parsed.targetAgentId == golem.AgentId(new java.util.UUID(3L, 4L)),
         parsed.confirmedUpTo == BigInt(11),

@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::agent_secret::read_secret_value;
 use golem_client::api::{
     RegistryServiceClient, RegistryServiceDeployEnvironmentError,
     RegistryServiceGetToolReleaseError, RegistryServiceRollbackEnvironmentError,
@@ -25,8 +26,8 @@ use golem_common::model::agent_secret::{AgentSecretPath, CanonicalAgentSecretPat
 use golem_common::model::card::recipient::RecipientPattern;
 use golem_common::model::component::{
     AgentTypeInitialPermissions, AgentTypeProvisionConfigUpdate, ComponentCreation, ComponentName,
-    ComponentUpdate, ToolDeploymentConfigCreation, ToolDeploymentConfigUpdate,
-    ToolProvisionConfigCreation,
+    ComponentUpdate, InstalledPlugin, PluginInstallationId, PluginPriority,
+    ToolDeploymentConfigCreation, ToolDeploymentConfigUpdate, ToolProvisionConfigCreation,
 };
 use golem_common::model::deployment::{
     DeploymentAgentSecretDefault, DeploymentPlan, DeploymentRollback, DeploymentVersion,
@@ -55,6 +56,10 @@ use golem_common::model::oplog::{
     PublicOplogEntryWithIndex,
 };
 use golem_common::model::optional_field_update::OptionalFieldUpdate;
+use golem_common::model::permission_share::{
+    PermissionShareCreation, PermissionShareData, PermissionShareName,
+};
+use golem_common::model::plugin_registration::PluginSpecDto;
 use golem_common::model::tool::{
     RemoteToolDeployment, SecretKeyScope, ToolBindingInput, ToolFilesystemAccess, ToolName,
     ToolProvisionConfig,
@@ -74,6 +79,10 @@ use golem_common::schema::tool::{
 use golem_common::schema::validation::is_equivalent_cross_graph;
 use golem_common::schema::{ExternalSchemaValue, FromSchema, SchemaGraph, SchemaType, SchemaValue};
 use golem_common::{agent_key, data_value};
+use golem_service_base::clients::registry::{
+    GrpcRegistryService, GrpcRegistryServiceConfig, RegistryService as _,
+};
+use golem_service_base::grpc::client::GrpcClientConfig;
 use golem_service_base::storage::blob::fs::FileSystemBlobStorage;
 use golem_service_base::storage::blob::{BlobStorageLabelledApi, BlobStorageNamespace};
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
@@ -1261,12 +1270,10 @@ async fn deploy_creates_missing_secret_from_default(
 
     assert_eq!(secret.path.0, secret_path);
     assert_secret_type_is_string(&secret.secret_type);
+    assert!(secret.has_value);
     assert_eq!(
-        secret
-            .secret_value
-            .as_ref()
-            .map(ExternalSchemaValue::as_inner),
-        Some(&SchemaValue::String("foo".to_string()))
+        read_secret_value(deps, secret).await?,
+        Some(SchemaValue::String("foo".to_string()))
     );
 
     Ok(())
@@ -1287,6 +1294,7 @@ async fn deploy_ignores_default_if_secret_already_exists(
         .create_agent_secret(
             &env.id.0,
             &AgentSecretCreation {
+                destinations: Vec::new(),
                 path: AgentSecretPath(secret_path.clone()),
                 secret_type: SchemaGraph::anonymous(SchemaType::string()),
                 secret_value: Some(external(SchemaValue::String("bar".to_string()))),
@@ -1340,12 +1348,10 @@ async fn deploy_ignores_default_if_secret_already_exists(
     assert_secret_type_is_string(&secret.secret_type);
 
     // Existing value must be preserved
+    assert!(secret.has_value);
     assert_eq!(
-        secret
-            .secret_value
-            .as_ref()
-            .map(ExternalSchemaValue::as_inner),
-        Some(&SchemaValue::String("bar".to_string()))
+        read_secret_value(deps, secret).await?,
+        Some(SchemaValue::String("bar".to_string()))
     );
 
     Ok(())
@@ -1366,6 +1372,7 @@ async fn deploy_uses_default_if_secret_already_exists_with_no_value(
         .create_agent_secret(
             &env.id.0,
             &AgentSecretCreation {
+                destinations: Vec::new(),
                 path: AgentSecretPath(secret_path.clone()),
                 secret_type: SchemaGraph::anonymous(SchemaType::string()),
                 secret_value: None,
@@ -1418,12 +1425,10 @@ async fn deploy_uses_default_if_secret_already_exists_with_no_value(
     assert_eq!(secret.path.0, secret_path);
     assert_secret_type_is_string(&secret.secret_type);
 
+    assert!(secret.has_value);
     assert_eq!(
-        secret
-            .secret_value
-            .as_ref()
-            .map(ExternalSchemaValue::as_inner),
-        Some(&SchemaValue::String("foo".to_string()))
+        read_secret_value(deps, secret).await?,
+        Some(SchemaValue::String("foo".to_string()))
     );
 
     Ok(())
@@ -1444,6 +1449,7 @@ async fn deploy_fails_if_existing_secret_type_mismatches_default(
         .create_agent_secret(
             &env.id.0,
             &AgentSecretCreation {
+                destinations: Vec::new(),
                 path: AgentSecretPath(secret_path.clone()),
                 secret_type: SchemaGraph::anonymous(SchemaType::bool()),
                 secret_value: Some(external(SchemaValue::Bool(false))),
@@ -1974,6 +1980,153 @@ async fn cross_account_tool_release_lifecycle_reaches_snapshot_activation(
         "restoring a release must make its preserved grants active again"
     );
 
+    Ok(())
+}
+
+#[test]
+#[timeout("3m")]
+#[tracing::instrument]
+async fn remote_tool_processor_keeps_installer_across_two_account_deployments(
+    deps: &EnvBasedTestDependencies,
+) -> anyhow::Result<()> {
+    let owner = deps.user().await?;
+    let redeployer = deps.user().await?;
+    let (_, env) = owner.app_and_env().await?;
+    let client = owner.registry_service_client().await;
+    let redeployer_client = redeployer.registry_service_client().await;
+    let environment = format!(
+        "{}/{}/{}",
+        owner.account_email.as_str(),
+        env.application_name.0,
+        env.name.0
+    );
+    let grantee = redeployer.account_email.as_str();
+    client
+        .create_permission_share(
+            &owner.account_id.0,
+            &PermissionShareCreation {
+                target_account_email: redeployer.account_email.clone(),
+                name: PermissionShareName("remote-processor-redeploy".into()),
+                data: PermissionShareData {
+                    lower_positive: vec![
+                        format!("environment({environment}) @ {grantee} : view :"),
+                        format!("environment({environment}) @ {grantee} : view-deployment-plan :"),
+                        format!("environment({environment}) @ {grantee} : deploy :"),
+                        format!("environment.tool-grant({environment}) @ {grantee} : view : *"),
+                    ],
+                    lower_negative: vec![],
+                    upper_positive: vec![],
+                    upper_negative: vec![],
+                },
+            },
+        )
+        .await?;
+    let tool = client
+        .create_environment_tool_grant(
+            &env.id.0,
+            &EnvironmentToolGrantCreation {
+                release: ToolReleaseReference::ByCoordinates(ToolReleaseByCoordinates {
+                    account: AccountEmail::new("builtin-tool-owner@golem.cloud"),
+                    name: "read-file".try_into().unwrap(),
+                    version: "0.4.2".into(),
+                }),
+                automatic: false,
+            },
+        )
+        .await?;
+    let grant = client
+        .list_environment_environment_plugin_grants(&env.id.0)
+        .await?
+        .values
+        .into_iter()
+        .find(|grant| grant.plugin.name == "golem-otlp-exporter")
+        .expect("built-in OTLP processor grant");
+    let PluginSpecDto::OplogProcessor(processor) = grant.plugin.spec;
+    let (mut request, mut remote_hash) = filesystem_remote_tool(&tool);
+    request.agent_bindings.clear();
+    remote_hash.bindings.clear();
+    remote_hash.agent_middleware_bindings.clear();
+    let mut initial = None;
+    let registry = deps.registry_service();
+    let grpc = GrpcRegistryService::new(&GrpcRegistryServiceConfig {
+        host: registry.grpc_host(),
+        port: registry.grpc_port(),
+        client_config: GrpcClientConfig::default(),
+        invalidation_event_subscriber: Default::default(),
+    });
+
+    for (deployer_client, deployer, version) in [
+        (&client, owner.account_id, "first"),
+        (&redeployer_client, redeployer.account_id, "second"),
+        (&redeployer_client, redeployer.account_id, "after-rollback"),
+    ] {
+        let request_id = PluginInstallationId::new();
+        let parameters = BTreeMap::from([("service-name".into(), version.into())]);
+        request.provision.plugins = vec![InstalledPlugin {
+            installation_id: request_id,
+            installation_name: "audit".into(),
+            environment_plugin_grant_id: grant.id,
+            priority: PluginPriority(0),
+            parameters: parameters.clone(),
+            plugin_registration_id: grant.plugin.id,
+            plugin_name: grant.plugin.name.clone(),
+            plugin_version: grant.plugin.version.clone(),
+            oplog_processor_component_id: Some(processor.component_id),
+            oplog_processor_component_revision: Some(processor.component_revision),
+            installed_by: deployer,
+        }];
+        remote_hash.provision = (&request.provision).into();
+        let plan = deployer_client
+            .get_environment_deployment_plan(&env.id.0)
+            .await?;
+        let mut expected = plan.to_diffable();
+        add_remote_tool_hash_input(&mut expected, &request, remote_hash.clone());
+        let deployment = deployer_client
+            .deploy_environment(
+                &env.id.0,
+                &deployment_creation(
+                    &plan,
+                    version,
+                    expected.hash()?,
+                    Vec::new(),
+                    vec![request.clone()],
+                ),
+            )
+            .await?;
+        let state = grpc
+            .get_tool_deployment_state_at_revision(env.id, deployment.revision)
+            .await?
+            .expect("deployed tool state");
+        let [installed] = state.registered_tools[&request.name]
+            .registration
+            .provision
+            .plugins
+            .as_slice()
+        else {
+            panic!("expected exactly one processor installation");
+        };
+        assert_ne!(installed.installation_id, request_id);
+        assert_eq!(installed.installed_by, owner.account_id);
+        assert_eq!(installed.parameters, parameters);
+        if let Some((initial_id, initial_revision)) = initial {
+            assert_eq!(installed.installation_id, initial_id);
+            if version == "second" {
+                let rollback = client
+                    .rollback_environment(
+                        &env.id.0,
+                        &DeploymentRollback {
+                            current_revision: deployment.current_revision,
+                            deployment_revision: initial_revision,
+                        },
+                    )
+                    .await?;
+                assert_eq!(rollback.revision, initial_revision);
+                assert_ne!(rollback.current_revision, deployment.current_revision);
+            }
+        } else {
+            initial = Some((installed.installation_id, deployment.revision));
+        }
+    }
     Ok(())
 }
 
