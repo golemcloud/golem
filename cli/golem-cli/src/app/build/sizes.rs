@@ -12,12 +12,23 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::log::log_warn_action;
 use crate::model::app::{Application, BuildComponentSize, BuildPreset, BuildResult};
 use anyhow::Context;
 use golem_common::model::component::ComponentName;
 use golem_size_analysis::gzip::gzip_size;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::io::{ErrorKind, Write};
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredSize {
+    environment: String,
+    component_name: ComponentName,
+    preset: Vec<BuildPreset>,
+    raw_bytes: u64,
+}
 
 /// Records only the artifacts of a fully successful explicit build command.
 pub async fn record(
@@ -46,6 +57,7 @@ pub async fn record(
         .app_root_dir()
         .join(application.temp_dir())
         .join("build-sizes.json");
+    let environment = application.environment_name().to_string();
 
     tokio::task::spawn_blocking(move || {
         if inputs.is_empty() {
@@ -54,10 +66,14 @@ pub async fn record(
                 components: Vec::new(),
             });
         }
-        let mut previous: Vec<BuildComponentSize> = match std::fs::read(&baseline) {
-            Ok(bytes) => serde_json::from_slice(&bytes).with_context(|| {
-                format!("Failed to read build sizes from {}", baseline.display())
-            })?,
+        let mut previous: Vec<StoredSize> = match std::fs::read(&baseline) {
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(history) => history,
+                Err(error) => {
+                    log_warn_action("Ignoring", format!("Invalid build size history at {}: {error}. Sizes will be reported as new.", baseline.display()));
+                    Vec::new()
+                }
+            },
             Err(error) if error.kind() == ErrorKind::NotFound => Vec::new(),
             Err(error) => {
                 return Err(error)
@@ -70,9 +86,11 @@ pub async fn record(
                 format!("Failed to measure {component_name} at {}", path.display())
             })?;
             let raw_bytes = bytes.len() as u64;
-            let position = previous
-                .iter()
-                .position(|entry| entry.component_name == component_name && entry.preset == preset);
+            let position = previous.iter().position(|entry| {
+                entry.environment == environment
+                    && entry.component_name == component_name
+                    && entry.preset == preset
+            });
             let delta_bytes = position
                 .map(|position| {
                     i64::try_from(i128::from(raw_bytes) - i128::from(previous[position].raw_bytes))
@@ -88,10 +106,16 @@ pub async fn record(
                 gzip_bytes: gzip_size(&bytes),
                 delta_bytes,
             };
+            let stored = StoredSize {
+                environment: environment.clone(),
+                component_name: row.component_name.clone(),
+                preset: row.preset.clone(),
+                raw_bytes,
+            };
             if let Some(position) = position {
-                previous[position] = row.clone();
+                previous[position] = stored;
             } else {
-                previous.push(row.clone());
+                previous.push(stored);
             }
             components.push(row);
         }
@@ -124,6 +148,10 @@ mod tests {
     use test_r::test;
 
     fn application(root: &Path, presets: &[&str]) -> Application {
+        application_in_environment(root, presets, "local")
+    }
+
+    fn application_in_environment(root: &Path, presets: &[&str], environment: &str) -> Application {
         let manifest = root.join("golem.yaml");
         let raw = vec![app_raw::ApplicationWithSource::from_yaml_file(&manifest).unwrap()];
         let (preload, _, errors) = Application::preload_from_raw_apps(&raw).into_product();
@@ -140,7 +168,7 @@ mod tests {
             environments,
             local_server,
             ComponentPresetSelector {
-                environment: "local".parse().unwrap(),
+                environment: environment.parse().unwrap(),
                 presets: presets.iter().map(|p| p.parse().unwrap()).collect(),
             },
             raw,
@@ -310,14 +338,80 @@ components:
         assert!(record(app, &completed).await.unwrap().render().is_empty());
         assert_eq!(std::fs::read(&baseline).unwrap(), original);
         std::fs::write(&baseline, b"corrupt history").unwrap();
-        assert!(
-            record(app, &all)
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("build-sizes.json")
-        );
+        assert!(record(app, &all).await.is_err());
         assert_eq!(std::fs::read(&baseline).unwrap(), b"corrupt history");
+    }
+
+    #[test]
+    async fn build_sizes_recover_invalid_history() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        manifest(root);
+        std::fs::write(root.join("final-optimized.wasm"), [1, 2, 3]).unwrap();
+        let app = application(root, &[]);
+        let alpha = names(&["app:alpha"]);
+        record(&app, &alpha).await.unwrap();
+        let baseline = root.join(app.temp_dir()).join("build-sizes.json");
+        for invalid in ["invalid JSON", r#"[{"componentName":"app:alpha"}]"#] {
+            std::fs::write(&baseline, invalid).unwrap();
+            assert_eq!(
+                record(&app, &alpha).await.unwrap().components[0].delta_bytes,
+                None
+            );
+            assert_eq!(
+                record(&app, &alpha).await.unwrap().components[0].delta_bytes,
+                Some(0)
+            );
+        }
+        std::fs::remove_file(&baseline).unwrap();
+        std::fs::create_dir(&baseline).unwrap();
+        assert!(record(&app, &alpha).await.is_err());
+    }
+
+    #[test]
+    async fn build_sizes_isolate_environments() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::write(
+            root.join("golem.yaml"),
+            r#"
+app: sizes
+environments:
+  local:
+    server: local
+  prod:
+    server: local
+components:
+  app:alpha:
+    componentWasm: local.wasm
+    presets:
+      app-env:prod:
+        componentWasm: prod.wasm
+"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("local.wasm"), vec![1; 5000]).unwrap();
+        std::fs::write(root.join("prod.wasm"), vec![2; 1000]).unwrap();
+        let local = application_in_environment(root, &[], "local");
+        let prod = application_in_environment(root, &[], "prod");
+        let alpha = names(&["app:alpha"]);
+        assert_eq!(
+            record(&local, &alpha).await.unwrap().components[0].delta_bytes,
+            None
+        );
+        let first_prod = record(&prod, &alpha).await.unwrap();
+        assert_eq!(first_prod.components[0].raw_bytes, 1000);
+        assert_eq!(first_prod.components[0].delta_bytes, None);
+        assert!(first_prod.components[0].preset.is_empty());
+        std::fs::write(root.join("local.wasm"), vec![1; 6000]).unwrap();
+        assert_eq!(
+            record(&local, &alpha).await.unwrap().components[0].delta_bytes,
+            Some(1000)
+        );
+        assert_eq!(
+            record(&prod, &alpha).await.unwrap().components[0].delta_bytes,
+            Some(0)
+        );
     }
 
     #[test]
@@ -357,7 +451,7 @@ components:
         assert!(
             plain
                 .render()
-                .starts_with("Built 1 components (preset: none)")
+                .starts_with("Built 1 component (preset: none)")
         );
     }
 

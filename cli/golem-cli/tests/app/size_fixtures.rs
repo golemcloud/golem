@@ -1658,7 +1658,8 @@ async fn sdk_fixtures(sdk: Sdk) {
                     let returned = build_sizes(&ctx, preset, sdk == Sdk::Go).await?;
                     ensure!(returned.components.iter().all(|row| row.delta_bytes == Some(0)), "returning to preset lost its baseline");
                     let text = command(&ctx, vec![flag::YES.into(), "-P".into(), preset.into(), cmd::BUILD.into(), flag::FORMAT.into(), "text".into()]).await?;
-                    ensure!(text.stdout_contains(format!("Built {} components (preset: {preset})", returned.components.len())), "missing build header");
+                    let noun = if returned.components.len() == 1 { "component" } else { "components" };
+                    ensure!(text.stdout_contains(format!("Built {} {noun} (preset: {preset})", returned.components.len())), "missing build header");
                     ensure!(text.stdout_contains("unchanged"), "missing unchanged text");
                     for row in returned.components {
                         ensure!(text.stdout_contains(row.component_name.as_str()), "missing text build row");

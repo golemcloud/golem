@@ -6547,8 +6547,13 @@ impl BuildResult {
             .iter()
             .any(|row| row.preset_label() != label);
         let preset = if mixed { "mixed".to_string() } else { label };
+        let noun = if self.components.len() == 1 {
+            "component"
+        } else {
+            "components"
+        };
         let mut text = format!(
-            "Built {} components (preset: {preset})\n",
+            "Built {} {noun} (preset: {preset})\n",
             self.components.len()
         );
         for row in &self.components {
