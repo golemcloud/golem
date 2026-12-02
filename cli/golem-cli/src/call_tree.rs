@@ -1,0 +1,540 @@
+// Copyright 2024-2026 Golem Cloud
+//
+// Licensed under the Golem Source License v1.1 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://license.golem.cloud/LICENSE
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! `golem invocation trace`: the call tree below an invocation.
+//!
+//! The walk follows the links that the oplogs record, one target at a time, and keeps no index.
+//! One step reads one node in the oplog of its agent: the `Create` entry, which gives the agent's
+//! fingerprint; one search for the `AgentInvocationStarted` entry of the invocation; and one range
+//! read from that entry within one scan allowance of the server, which collects the calls that the
+//! invocation made (the `Start` entries numbered under its index, see `DurableInvocationId`).
+//!
+//! An awaited call gives its callee's invocation ID from the call's request key and the callee's
+//! fingerprint; a `trigger` and a `schedule` record the callee's invocation ID in their `End`
+//! (`AgentCall`). A tool that agent code calls runs as an entity in the same oplog, so its node
+//! is the entity's `Start` and its calls are numbered under that index.
+//!
+//! Each step needs `oplog : read` on its agent. A read that the server refuses or does not find
+//! makes the node opaque: the walk shows how the parent called it and nothing below it.
+
+use crate::error::service::MapServiceError;
+use golem_client::api::{WorkerClient, WorkerError};
+use golem_common::model::oplog::call_link::{AgentCall, AgentCallKind};
+use golem_common::model::oplog::host_functions::GolemEntityInvoke;
+use golem_common::model::oplog::{
+    HostPayloadPair, OplogCursor, OplogScanAllowance, PublicAgentEntityKind, PublicAgentInvocation,
+    PublicEntityInvocationOperation, PublicOplogEntry, PublicOplogEntryAttribution,
+    PublicOplogEntryWithIndex, PublicOplogPageEntry,
+};
+use golem_common::model::{AgentFingerprint, AgentId, InvocationOperation, OwnedInvocationId};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, VecDeque};
+use uuid::Uuid;
+
+/// The call tree below one invocation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CallTree {
+    pub root: CallTreeNode,
+    /// `false` when the walk reached its node limit: the nodes in state `not-read` were not read.
+    pub complete: bool,
+}
+
+/// One invocation, or one tool invocation, in a call tree.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CallTreeNode {
+    /// How the parent called the node; absent for the root.
+    pub call: Option<CallTreeCall>,
+    /// The agent that runs the invocation, or that hosts the tool invocation.
+    pub agent_id: AgentId,
+    /// `<agent ID>.<UUID>`; absent for a tool invocation, and when the walk does not know it.
+    pub invocation_id: Option<String>,
+    /// The method name, or `tool:<tool>/<command path>`.
+    pub operation: Option<String>,
+    /// The oplog index of the invocation's `AgentInvocationStarted` entry, or of the tool
+    /// invocation's `Start` entry.
+    pub start_index: Option<u64>,
+    pub state: CallTreeNodeState,
+    pub children: Vec<CallTreeNode>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CallTreeCall {
+    Await,
+    Trigger,
+    Schedule,
+    Tool,
+    ToolMiddleware,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CallTreeNodeState {
+    /// The walk read the node and every call it made.
+    Read,
+    /// The scan budget of the server ran out before the walk found the invocation or read all
+    /// of its calls.
+    Partial,
+    /// The reader may not read the oplog of the node's agent, or the agent does not exist.
+    Opaque,
+    /// The oplog of the agent has no start of the invocation: it is pending or scheduled, or the
+    /// call that should start it was not accepted.
+    NotStarted,
+    /// The walk reached its node limit before it read the node.
+    NotRead,
+}
+
+/// The oplog reads of a walk in one environment. `reads` may retry; `range_reads` must not,
+/// because a failed range read can have spent scan allowance on the server.
+pub struct CallTreeWalk<'a, C: WorkerClient> {
+    pub reads: &'a C,
+    pub range_reads: &'a C,
+    pub environment_id: Uuid,
+    /// The largest number of nodes that the walk reads.
+    pub max_nodes: usize,
+    /// The number of oplog entries per page of a range read.
+    pub page_size: u64,
+}
+
+/// What a step needs to read a node.
+enum Target {
+    Invocation(OwnedInvocationId),
+    Awaited(AgentCall),
+    /// A trigger or a schedule whose `End` the walk has not read, or whose call failed.
+    Unaccepted,
+    /// A tool invocation, read in the step of the invocation that called it.
+    Tool,
+}
+
+struct Slot {
+    node: CallTreeNode,
+    target: Target,
+    children: Vec<usize>,
+}
+
+/// A read that the server refused or did not find.
+struct Denied;
+
+impl<C: WorkerClient> CallTreeWalk<'_, C> {
+    pub async fn walk(&self, root: &OwnedInvocationId) -> anyhow::Result<CallTree> {
+        let Some(agent_id) = root.agent_id() else {
+            anyhow::bail!(
+                "a standalone tool invocation has no agent oplog to walk; trace an invocation of an agent"
+            );
+        };
+        let mut root_node = node(None, *agent_id, None);
+        root_node.invocation_id = Some(root.to_string());
+        let mut slots = vec![Slot {
+            node: root_node,
+            target: Target::Invocation(root.clone()),
+            children: vec![],
+        }];
+        let mut queue = VecDeque::from([0]);
+        let mut read = 0;
+        let mut complete = true;
+        while let Some(index) = queue.pop_front() {
+            if matches!(slots[index].target, Target::Tool) {
+                // The step of the invocation that called the tool read the tool's calls.
+                queue.extend(slots[index].children.iter().copied());
+                continue;
+            }
+            if matches!(slots[index].target, Target::Unaccepted) {
+                slots[index].node.state = CallTreeNodeState::NotStarted;
+                continue;
+            }
+            if read == self.max_nodes {
+                complete = false;
+                continue;
+            }
+            read += 1;
+            self.read_node(&mut slots, index).await?;
+            queue.extend(slots[index].children.iter().copied());
+        }
+        Ok(CallTree {
+            root: assemble(&mut slots, 0),
+            complete,
+        })
+    }
+
+    async fn read_node(&self, slots: &mut Vec<Slot>, index: usize) -> anyhow::Result<()> {
+        let agent_id = slots[index].node.agent_id;
+        let Ok(fingerprint) = self.fingerprint(&agent_id).await? else {
+            slots[index].node.state = CallTreeNodeState::Opaque;
+            return Ok(());
+        };
+        let invocation_id = match &slots[index].target {
+            Target::Invocation(invocation_id) => invocation_id.clone(),
+            Target::Awaited(call) => call.awaited_invocation_id(fingerprint),
+            Target::Unaccepted | Target::Tool => unreachable!("not read in a step"),
+        };
+        slots[index].node.invocation_id = Some(invocation_id.to_string());
+        let Ok(search) = self
+            .reads
+            .get_oplog(
+                &self.environment_id,
+                &agent_id.0,
+                None,
+                1,
+                None,
+                Some(&format!(
+                    "agent-invocation-started AND \"{}\"",
+                    invocation_id.uuid()
+                )),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .map(Ok)
+            .or_else(denied)?
+        else {
+            slots[index].node.state = CallTreeNodeState::Opaque;
+            return Ok(());
+        };
+        let Some(started) = search.entries.first() else {
+            slots[index].node.state = if search.next.is_some() {
+                CallTreeNodeState::Partial
+            } else {
+                CallTreeNodeState::NotStarted
+            };
+            return Ok(());
+        };
+        let Ok(started) = self.full_entry(&agent_id, started).await? else {
+            slots[index].node.state = CallTreeNodeState::Opaque;
+            return Ok(());
+        };
+        let start_index = started.oplog_index.as_u64();
+        slots[index].node.start_index = Some(start_index);
+        if let PublicOplogEntry::AgentInvocationStarted(params) = &started.entry {
+            match &params.invocation {
+                PublicAgentInvocation::AgentMethodInvocation(method) => {
+                    slots[index].node.operation = Some(method.method_name.clone());
+                }
+                PublicAgentInvocation::ExternalTool(tool) => {
+                    slots[index].node.operation = Some(InvocationOperation::tool_operation(
+                        &tool.tool_name,
+                        &tool.command_path,
+                    ));
+                }
+                _ => {}
+            }
+        }
+        let state = if search.last_index > start_index {
+            self.read_calls(
+                slots,
+                index,
+                &agent_id,
+                &invocation_id,
+                start_index,
+                search.last_index,
+            )
+            .await?
+        } else {
+            Ok(CallTreeNodeState::Read)
+        };
+        let state = match state {
+            Ok(state) => state,
+            Err(Denied) => {
+                // An opaque node shows nothing below it, also the calls read before the refusal.
+                slots[index].children.clear();
+                CallTreeNodeState::Opaque
+            }
+        };
+        slots[index].node.state = state;
+        set_tool_states(slots, index, state);
+        Ok(())
+    }
+
+    /// Collects the calls of the invocation that started at `start_index`, from the entries after
+    /// it up to `last_index`, within one scan allowance of the server.
+    async fn read_calls(
+        &self,
+        slots: &mut Vec<Slot>,
+        index: usize,
+        agent_id: &AgentId,
+        invocation_id: &OwnedInvocationId,
+        start_index: u64,
+        last_index: u64,
+    ) -> anyhow::Result<Result<CallTreeNodeState, Denied>> {
+        // The node that each `Start` index numbers calls for: the invocation, its tool
+        // invocations, and the custom durable invocations of both.
+        let mut anchors = HashMap::from([(start_index, index)]);
+        // The trigger and schedule calls whose `End` the walk has not read yet.
+        let mut unaccepted = HashMap::<u64, (usize, AgentCall)>::new();
+        let mut allowance: Option<OplogScanAllowance> = None;
+        let mut cursor: Option<OplogCursor> = None;
+        loop {
+            let Ok(page) = self
+                .range_reads
+                .get_oplog(
+                    &self.environment_id,
+                    &agent_id.0,
+                    Some(start_index + 1),
+                    self.page_size,
+                    cursor.as_ref(),
+                    None,
+                    None,
+                    None,
+                    Some(last_index),
+                    allowance.map(|allowance| allowance.entries),
+                    allowance.map(|allowance| allowance.millis),
+                )
+                .await
+                .map(Ok)
+                .or_else(denied)?
+            else {
+                return Ok(Err(Denied));
+            };
+            let Some(scan) = page.scan else {
+                anyhow::bail!("the server returned an oplog range page without its scan");
+            };
+            for page_entry in &page.entries {
+                let needed = match page_entry {
+                    PublicOplogPageEntry::Included(_) => true,
+                    PublicOplogPageEntry::Omitted(omitted) => {
+                        omitted.entry_type == "Start"
+                            || (omitted.entry_type == "End" && !unaccepted.is_empty())
+                    }
+                };
+                if !needed {
+                    continue;
+                }
+                let Ok(entry) = self.full_entry(agent_id, page_entry).await? else {
+                    return Ok(Err(Denied));
+                };
+                let entry_index = entry.oplog_index.as_u64();
+                match &entry.entry {
+                    PublicOplogEntry::Start(start) => {
+                        let Some(parent) = start
+                            .invocation_id
+                            .and_then(|id| anchors.get(&id.anchor.as_u64()).copied())
+                        else {
+                            continue;
+                        };
+                        if let Some(call) = AgentCall::from_start(start).map_err(|error| {
+                            anyhow::anyhow!("oplog entry {entry_index}: {error}")
+                        })? {
+                            let child = push_child(
+                                slots,
+                                parent,
+                                node(
+                                    Some(match call.kind {
+                                        AgentCallKind::Await => CallTreeCall::Await,
+                                        AgentCallKind::Trigger => CallTreeCall::Trigger,
+                                        AgentCallKind::Schedule => CallTreeCall::Schedule,
+                                    }),
+                                    call.agent_id,
+                                    Some(call.method_name.clone()),
+                                ),
+                                Target::Unaccepted,
+                            );
+                            if call.kind == AgentCallKind::Await {
+                                slots[child].target = Target::Awaited(call);
+                            } else {
+                                unaccepted.insert(entry_index, (child, call));
+                            }
+                        } else if start.function_name == GolemEntityInvoke::FQFN {
+                            let (call, operation) = entity_operation(&entry.attribution);
+                            let mut tool = node(Some(call), *agent_id, operation);
+                            tool.start_index = Some(entry_index);
+                            let child = push_child(slots, parent, tool, Target::Tool);
+                            anchors.insert(entry_index, child);
+                        } else {
+                            anchors.insert(entry_index, parent);
+                        }
+                    }
+                    PublicOplogEntry::End(end) => {
+                        if let Some((child, call)) = unaccepted.remove(&end.start_index.as_u64())
+                            && let Some(accepted) =
+                                call.accepted_invocation_id(end).map_err(|error| {
+                                    anyhow::anyhow!("oplog entry {entry_index}: {error}")
+                                })?
+                        {
+                            slots[child].node.invocation_id = Some(accepted.to_string());
+                            slots[child].target = Target::Invocation(accepted);
+                        }
+                    }
+                    PublicOplogEntry::AgentInvocationSettled(settled)
+                        if settled.invocation_id == invocation_id.id() =>
+                    {
+                        return Ok(Ok(CallTreeNodeState::Read));
+                    }
+                    _ => {}
+                }
+            }
+            let granted = match allowance {
+                Some(allowance) => OplogScanAllowance {
+                    entries: allowance.entries.min(scan.limit.entries),
+                    millis: allowance.millis.min(scan.limit.millis),
+                },
+                None => scan.limit,
+            };
+            let remaining = granted.after(&scan);
+            match page.next {
+                None if scan.exhausted => return Ok(Ok(CallTreeNodeState::Partial)),
+                None => return Ok(Ok(CallTreeNodeState::Read)),
+                Some(_) if scan.exhausted || remaining.is_spent() => {
+                    return Ok(Ok(CallTreeNodeState::Partial));
+                }
+                Some(next) => {
+                    allowance = Some(remaining);
+                    cursor = Some(next);
+                }
+            }
+        }
+    }
+
+    /// The fingerprint of the agent, from the `instance_id` of its `Create` entry.
+    async fn fingerprint(
+        &self,
+        agent_id: &AgentId,
+    ) -> anyhow::Result<Result<AgentFingerprint, Denied>> {
+        let Ok(page) = self
+            .reads
+            .get_oplog(
+                &self.environment_id,
+                &agent_id.0,
+                Some(1),
+                1,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .map(Ok)
+            .or_else(denied)?
+        else {
+            return Ok(Err(Denied));
+        };
+        let Some(first) = page.entries.first() else {
+            return Ok(Err(Denied));
+        };
+        let Ok(first) = self.full_entry(agent_id, first).await? else {
+            return Ok(Err(Denied));
+        };
+        match first.entry {
+            PublicOplogEntry::Create(create) => Ok(Ok(AgentFingerprint(create.instance_id))),
+            _ => anyhow::bail!("the oplog of agent {agent_id} has no Create entry at index 1"),
+        }
+    }
+
+    /// The full form of an entry that a page includes or omits.
+    async fn full_entry(
+        &self,
+        agent_id: &AgentId,
+        entry: &PublicOplogPageEntry,
+    ) -> anyhow::Result<Result<PublicOplogEntryWithIndex, Denied>> {
+        match entry {
+            PublicOplogPageEntry::Included(entry) => Ok(Ok(entry.clone())),
+            PublicOplogPageEntry::Omitted(omitted) => self
+                .reads
+                .get_oplog_entry(
+                    &self.environment_id,
+                    &agent_id.0,
+                    omitted.oplog_index.as_u64(),
+                    Some(omitted.component_revision.into()),
+                    None,
+                    None,
+                )
+                .await
+                .map(Ok)
+                .or_else(denied),
+        }
+    }
+}
+
+/// Turns a refused or missing read into [`Denied`]: the server answers both with the same
+/// status, so that a reader without the grant cannot tell whether the agent exists.
+fn denied<T>(error: golem_client::Error<WorkerError>) -> anyhow::Result<Result<T, Denied>> {
+    match error {
+        golem_client::Error::Item(WorkerError::Error403(_) | WorkerError::Error404(_)) => {
+            Ok(Err(Denied))
+        }
+        error => Err(Err::<(), _>(error).map_service_error().unwrap_err().into()),
+    }
+}
+
+fn node(call: Option<CallTreeCall>, agent_id: AgentId, operation: Option<String>) -> CallTreeNode {
+    CallTreeNode {
+        call,
+        agent_id,
+        invocation_id: None,
+        operation,
+        start_index: None,
+        state: CallTreeNodeState::NotRead,
+        children: vec![],
+    }
+}
+
+/// Gives the tool invocations below `index`, which its step read, the state of that step.
+fn set_tool_states(slots: &mut [Slot], index: usize, state: CallTreeNodeState) {
+    for child in slots[index].children.clone() {
+        if matches!(slots[child].target, Target::Tool) {
+            slots[child].node.state = state;
+            set_tool_states(slots, child, state);
+        }
+    }
+}
+
+fn push_child(slots: &mut Vec<Slot>, parent: usize, node: CallTreeNode, target: Target) -> usize {
+    slots.push(Slot {
+        node,
+        target,
+        children: vec![],
+    });
+    let child = slots.len() - 1;
+    slots[parent].children.push(child);
+    child
+}
+
+/// The kind and the operation of the entity whose `Start` has `attribution`.
+fn entity_operation(attribution: &PublicOplogEntryAttribution) -> (CallTreeCall, Option<String>) {
+    let PublicOplogEntryAttribution::Entity(context) = attribution else {
+        return (CallTreeCall::Tool, None);
+    };
+    let entity = &context.invocation.entity;
+    let call = match entity.kind {
+        PublicAgentEntityKind::Tool => CallTreeCall::Tool,
+        PublicAgentEntityKind::ToolMiddleware => CallTreeCall::ToolMiddleware,
+    };
+    let command_path = match &context.invocation.operation {
+        Some(PublicEntityInvocationOperation::Tool(operation)) => operation.command_path.as_slice(),
+        None => &[],
+    };
+    (
+        call,
+        Some(InvocationOperation::tool_operation(
+            &entity.name,
+            command_path,
+        )),
+    )
+}
+
+fn assemble(slots: &mut [Slot], index: usize) -> CallTreeNode {
+    let children = std::mem::take(&mut slots[index].children);
+    let mut node = slots[index].node.clone();
+    node.children = children
+        .into_iter()
+        .map(|child| assemble(slots, child))
+        .collect();
+    node
+}

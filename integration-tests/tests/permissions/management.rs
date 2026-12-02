@@ -521,6 +521,13 @@ const CASES: &[Case] = &[
             &[INVOCATION_CANCEL],
         ),
     ),
+    case(
+        &["invocation", "trace"],
+        "read",
+        ManagementRead,
+        "read-agent-oplog @agent",
+        &[OPLOG_READ],
+    ),
     case(&["ssh"], "session", ExecClass, HOSTED_START, SESSION_EXEC),
     selected(
         "agent",

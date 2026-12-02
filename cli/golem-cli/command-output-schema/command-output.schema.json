@@ -67,6 +67,9 @@
       "$ref": "#/definitions/invocation.list"
     },
     {
+      "$ref": "#/definitions/invocation.trace"
+    },
+    {
       "$ref": "#/definitions/agent.create"
     },
     {
@@ -1911,6 +1914,19 @@
         "$type": { "const": "invocation.list" },
         "invocations": { "type": "array", "items": { "$ref": "#/definitions/InvocationSummary" } },
         "nextCursor": { "type": ["string", "null"] }
+      },
+      "additionalProperties": false
+    },
+    "invocation.trace": {
+      "type": "object",
+      "description": "The call tree below an invocation, which `golem invocation trace` builds from the oplogs of the agents. A node that the reader may not read is `opaque`. `complete` is false when the walk reached `--max-nodes`.",
+      "x-golem-output-mode": "single",
+      "x-golem-command": "invocation trace",
+      "required": ["$type", "root", "complete"],
+      "properties": {
+        "$type": { "const": "invocation.trace" },
+        "root": { "$ref": "#/definitions/CallTreeNode" },
+        "complete": { "type": "boolean" }
       },
       "additionalProperties": false
     },
@@ -10148,6 +10164,26 @@
       },
       "additionalProperties": false
     },
+    "CallTreeNode": {
+      "type": "object",
+      "required": ["call", "agentId", "invocationId", "operation", "startIndex", "state", "children"],
+      "properties": {
+        "call": { "oneOf": [{ "$ref": "#/definitions/CallTreeCall" }, { "type": "null" }] },
+        "agentId": { "$ref": "#/definitions/AgentId" },
+        "invocationId": { "type": ["string", "null"] },
+        "operation": { "type": ["string", "null"] },
+        "startIndex": { "type": ["integer", "null"], "minimum": 0 },
+        "state": { "$ref": "#/definitions/CallTreeNodeState" },
+        "children": { "type": "array", "items": { "$ref": "#/definitions/CallTreeNode" } }
+      },
+      "additionalProperties": false
+    },
+    "CallTreeCall": {
+      "enum": ["await", "trigger", "schedule", "tool", "tool-middleware"]
+    },
+    "CallTreeNodeState": {
+      "enum": ["read", "partial", "opaque", "not-started", "not-read"]
+    },
     "InvocationState": {
       "enum": ["scheduled", "pending", "running", "waiting", "retrying", "interrupted", "completed", "background-failed", "failed", "cancelled"]
     },
@@ -12376,6 +12412,10 @@
     {
       "type": "invocation.list",
       "rustType": "InvocationListView"
+    },
+    {
+      "type": "invocation.trace",
+      "rustType": "InvocationTraceView"
     },
     {
       "type": "agent.create",
