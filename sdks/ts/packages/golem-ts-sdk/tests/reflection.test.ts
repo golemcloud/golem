@@ -185,7 +185,9 @@ describe('agent reflection', () => {
   it('reports the serial flag of the registered type', () => {
     const nonSerial = registeredType();
     nonSerial.agentType.serial = false;
-    vi.mocked(hostGetAgentType).mockReturnValueOnce(registeredType()).mockReturnValueOnce(nonSerial);
+    vi.mocked(hostGetAgentType)
+      .mockReturnValueOnce(registeredType())
+      .mockReturnValueOnce(nonSerial);
     expect(getAgentType('ReflectedEcho')!.serial).toBe(true);
     expect(getAgentType('ReflectedEcho')!.serial).toBe(false);
   });
