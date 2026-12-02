@@ -1502,6 +1502,7 @@ enum StopResult {
 mod resource_release_tests;
 
 pub use acquisition::merge_agent_env_with_default_env;
+pub use ingress::OwnerSend;
 pub(crate) use ingress::{
     await_scalar_invocation, require_canonical_command_path,
     require_expected_tool_deployment_revision,
@@ -1513,6 +1514,7 @@ pub(crate) use lifecycle::retirement::retired_by_assignment;
 use lifecycle::stop::{invocation_keys_failed_on_giving_up, invocation_keys_to_fail};
 use read_only_cache::{build_read_only_cache_entry, is_no_cache, populate_read_only_cache};
 use runtime::shared_linear_memory_error;
+pub use state_actor::{SendOutcome, SendRefusal};
 use streaming::sessions::{
     durable_stream_attempt_error_outcome, persisted_stream_descriptor_matches,
     stream_attempt_matches, stream_slot_session_matches, validate_stream_session_record,

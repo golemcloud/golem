@@ -21,7 +21,11 @@ use crate::worker::*;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::{IdempotencyKey, ScheduleId, ScheduledAction};
 
-use super::state_actor::{InvocationAppendOutcome, StoredAppend};
+use super::state_actor::{
+    InvocationAppendOutcome, SendOutcome, SendRefusal, SendTarget, StoredAppend, send_decision,
+};
+use golem_common::model::webhook::WebhookRequest;
+use golem_common::schema::{SchemaValue, TypedSchemaValue};
 
 fn invocation_wake_time(deadline: Timestamp) -> Result<jiff::Timestamp, WorkerExecutorError> {
     i64::try_from(deadline.to_millis())
@@ -53,6 +57,20 @@ pub(super) enum EnqueueInvocationOutcome {
         stored: StoredAppend,
         read_only_epoch: Option<u64>,
     },
+}
+
+/// A send to a webhook or a promise of the owner.
+pub enum OwnerSend {
+    /// A request accepted for the webhook `webhook_number`. The owner stores it as the pending
+    /// delivery invocation `invocation_id`; `caller` is the provenance of the sender.
+    WebhookDelivery {
+        invocation_id: InvocationId,
+        webhook_number: u64,
+        request: WebhookRequest,
+        caller: Caller,
+    },
+    /// A value for the promise `number`, checked against the schema of the promise.
+    PromiseValue { number: u64, value: SchemaValue },
 }
 
 impl<Ctx: WorkerCtx> Worker<Ctx> {
@@ -1654,6 +1672,122 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             self.register_invocation_wake(key, deadline).await?;
         }
         Ok(schedule_id)
+    }
+
+    /// Appends `send` to the existing owner `owned_agent_id` of the pinned fingerprint, and
+    /// answers only after a commit stored it. The owner is neither created nor started to accept
+    /// the send. A running owner is signalled in the same serialized job; the start of a
+    /// sleeping one is requested after the commit and is not awaited. A failed owner keeps the
+    /// send and stays failed, so the send waits for its recovery.
+    pub async fn send_to_owner<T>(
+        deps: &T,
+        owned_agent_id: &OwnedAgentId,
+        expected_fingerprint: Option<AgentFingerprint>,
+        send: OwnerSend,
+    ) -> Result<SendOutcome, WorkerExecutorError>
+    where
+        T: HasAll<Ctx> + Clone + Send + Sync + 'static,
+    {
+        let (worker, _response_lease) = Self::get_exact_existing_suspended_for_response(
+            deps,
+            owned_agent_id,
+            expected_fingerprint,
+        )
+        .await?;
+        let outcome = worker.append_send(send).await?;
+        if outcome == SendOutcome::Accepted {
+            let failed = matches!(
+                worker.last_known_status.load().status,
+                AgentStatus::Failed | AgentStatus::Exited
+            ) || worker.instance.lock().await.startup_failure().is_some();
+            if !failed && let Err(error) = Self::start_if_needed(worker.clone()).await {
+                warn!(
+                    agent_id = %worker.owned_agent_id,
+                    error = %error,
+                    "Failed to start the owner after a stored send"
+                );
+            }
+        }
+        Ok(outcome)
+    }
+
+    async fn append_send(&self, send: OwnerSend) -> Result<SendOutcome, WorkerExecutorError> {
+        let (entry, target) = match send {
+            OwnerSend::WebhookDelivery {
+                invocation_id,
+                webhook_number,
+                request,
+                caller,
+            } => {
+                let invocation = AgentInvocation::WebhookDelivery {
+                    idempotency_key: invocation_id,
+                    webhook_number,
+                    accepted_at: Timestamp::now_utc(),
+                    request: Box::new(request),
+                    caller,
+                };
+                self.ensure_invocation_owner(&invocation)?;
+                let (_, entry) = self
+                    .pending_invocation_entry(&self.oplog, invocation, None)
+                    .await?;
+                let target = SendTarget::Webhook {
+                    number: webhook_number,
+                    invocation_id,
+                };
+                (entry, target)
+            }
+            OwnerSend::PromiseValue { number, value } => {
+                let target = SendTarget::Promise { number };
+                let status = self.try_get_repaired_status().await?;
+                if let Some(outcome) = send_decision(&status, &target) {
+                    return Ok(outcome);
+                }
+                let schema_entry = status.promises[&number].schema_entry;
+                drop(status);
+                let OplogEntry::PromiseCreated { schema, .. } =
+                    self.oplog.read(schema_entry).await?
+                else {
+                    return Err(WorkerExecutorError::runtime(format!(
+                        "the schema entry {schema_entry} of promise {number} is not a PromiseCreated entry"
+                    )));
+                };
+                let schema = self
+                    .oplog
+                    .download_payload(schema)
+                    .await
+                    .map_err(WorkerExecutorError::runtime)?;
+                if let Err(errors) =
+                    golem_common::schema::validation::validate_value(&schema, &schema.root, &value)
+                {
+                    let errors = errors
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    return Ok(SendOutcome::Refused(SendRefusal::ValueDoesNotMatchSchema(
+                        errors,
+                    )));
+                }
+                let value = self
+                    .oplog
+                    .upload_payload_owned(TypedSchemaValue::new(schema, value))
+                    .await
+                    .map_err(WorkerExecutorError::runtime)?;
+                (OplogEntry::promise_completed(number, value), target)
+            }
+        };
+        let instance_guard = self.lock_non_stopping_worker_owned().await;
+        if instance_guard.ensure_not_deleting().is_err() {
+            return Err(WorkerExecutorError::invalid_request(
+                "Cannot send to a deleting worker",
+            ));
+        }
+        if self.owner_retirement_requested.is_cancelled() {
+            return Err(self.retirement_error());
+        }
+        self.state_actor
+            .append_send(entry, target, instance_guard)
+            .await
     }
 
     /// Registers the wakes of every committed future invocation. Scheduler storage keeps an

@@ -889,3 +889,311 @@ async fn old_invocation_result_index_preserves_authoritative_read_errors() {
         .cancel_and_wait_for_tracked(Duration::from_secs(5))
         .await;
 }
+
+#[test]
+#[timeout("60s")]
+async fn a_send_is_stored_before_it_is_accepted_and_the_first_promise_send_wins() {
+    use golem_common::model::oplog::{AgentError, OplogErrorKind};
+    use golem_common::model::webhook::{WebhookKind, WebhookOptions, WebhookRequest};
+    use golem_common::model::{AgentStatus, RetryPolicyState};
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let indexed = Arc::new(ReadCountingIndexedStorage::new());
+    let service = Arc::new(
+        PrimaryOplogService::new(
+            indexed.clone(),
+            Arc::new(InMemoryBlobStorage::new()),
+            0,
+            0,
+            1024,
+            0,
+            RetryConfig::default(),
+        )
+        .await,
+    );
+    let mut config = GolemConfig {
+        key_value_storage: KeyValueStorageConfig::InMemory(KeyValueStorageInMemoryConfig {}),
+        indexed_storage: IndexedStorageConfig::InMemory(IndexedStorageInMemoryConfig {}),
+        scheduler_storage: SchedulerStorageConfig::InMemory(SchedulerStorageInMemoryConfig {}),
+        blob_storage: BlobStorageConfig::InMemory(InMemoryBlobStorageConfig {}),
+        resource_limits: ResourceLimitsConfig::Disabled(ResourceLimitsDisabledConfig {}),
+        ..Default::default()
+    };
+    config.filesystem_storage.mode = FilesystemStorageMode::Temporary;
+    config.engine.enable_fs_cache = false;
+    config.oplog.sweep.enabled = false;
+    config.agent_status_flush.enabled = false;
+    config.agent_status_checkpoint.enabled = false;
+    config.set_golem_issuer(TEST_ISSUER.parse().unwrap());
+    let shutdown = crate::services::shutdown::Shutdown::new();
+    let mut tasks = tokio::task::JoinSet::new();
+    let (deps, _epoch, _) = crate::create_worker_executor_impl::<Context, _>(
+        config,
+        &ReportBootstrap(service.clone(), Default::default()),
+        tokio::runtime::Handle::current(),
+        &Arc::new(crate::services::worker_activator::LazyWorkerActivator::new()),
+        shutdown.clone(),
+        &mut tasks,
+        golem_service_base::storage::blob::s3::ConfiguredS3BlobStorageFactory::default(),
+    )
+    .await
+    .unwrap();
+    deps.shard_service().install_unexpiring(
+        1,
+        &HashMap::from([(
+            golem_common::model::ShardId::new(0),
+            golem_common::model::ShardEpoch(0),
+        )]),
+    );
+
+    let id = OwnedAgentId::new(EnvironmentId::new(), &AgentId::from_parts(7, 43));
+    let account = AccountId::new();
+    let metadata = make_agent_metadata(id.agent_id, account, id.environment_id);
+    let fingerprint = metadata.fingerprint;
+    let oplog = service
+        .create_fresh(
+            &mut service.lock_lifecycle(&id.agent_id).await,
+            &id,
+            AgentMode::Durable,
+            create_test_entry(
+                id.agent_id,
+                AgentMode::Durable,
+                ComponentRevision::INITIAL,
+                id.environment_id,
+                account,
+                fingerprint.0,
+            ),
+            metadata,
+            default_last_known_status(),
+            default_execution_status(AgentMode::Durable),
+            None,
+        )
+        .await
+        .unwrap();
+    let initial =
+        calculate_last_known_status_for_existing_worker(&deps, &id, AgentMode::Durable, None)
+            .await
+            .unwrap();
+    let current = Arc::new(ArcSwap::from_pointee(initial.clone()));
+    let detached = Arc::new(AtomicBool::new(false));
+    let lifecycle = Arc::new(Mutex::new(WorkerLifecycle::unresolved()));
+    let flusher = AgentStatusFlusher::new(
+        id.clone(),
+        fingerprint,
+        false,
+        true,
+        deps.worker_service(),
+        deps.active_agents().status_flush_queue(),
+        Some(initial),
+        current.clone(),
+        detached.clone(),
+        tokio::sync::watch::channel(None).1,
+    );
+    let actor = WorkerStateActor::new(
+        deps.clone(),
+        id.clone(),
+        fingerprint,
+        AgentMode::Durable,
+        account,
+        None,
+        oplog.clone(),
+        current,
+        detached,
+        Arc::new(WorkerStatusMetric::new(AgentStatus::Idle)),
+        flusher,
+        Arc::new(AtomicU64::new(0)),
+        lifecycle.clone(),
+    );
+
+    let creator = InvocationId(uuid::Uuid::new_v4());
+    let schema = SchemaGraph::anonymous(SchemaType::u64());
+    for entry in [
+        OplogEntry::webhook_created(
+            0,
+            WebhookKind::OneShot,
+            Box::new(WebhookOptions {
+                methods: vec!["POST".into()],
+                max_body_bytes: 1024,
+                buffered_count: 1,
+            }),
+            None,
+        ),
+        OplogEntry::promise_created(
+            1,
+            OplogPayload::Inline(Box::new(schema.clone())),
+            creator,
+            None,
+        ),
+        OplogEntry::promise_created(
+            2,
+            OplogPayload::Inline(Box::new(schema.clone())),
+            creator,
+            None,
+        ),
+    ] {
+        oplog.add(entry).await.unwrap();
+    }
+    actor
+        .commit_and_update_state(CommitLevel::Always)
+        .await
+        .unwrap();
+
+    // The committed entries, read from the storage below the oplog.
+    let stored = || async {
+        indexed
+            .with_entity("test", "send", "entry")
+            .read::<OplogEntry>(
+                IndexedStorageNamespace::OpLog {
+                    owned_agent_id: id.clone(),
+                    agent_mode: AgentMode::Durable,
+                },
+                &id.storage_key(),
+                1,
+                100,
+            )
+            .await
+            .unwrap()
+    };
+    let send = |number: u64, value: u64| {
+        let actor = &actor;
+        let lifecycle = lifecycle.clone();
+        let schema = schema.clone();
+        async move {
+            let value = TypedSchemaValue::new(schema, SchemaValue::U64(value));
+            actor
+                .append_send(
+                    OplogEntry::promise_completed(number, OplogPayload::Inline(Box::new(value))),
+                    SendTarget::Promise { number },
+                    lifecycle.lock_owned().await,
+                )
+                .await
+                .unwrap()
+        }
+    };
+
+    let (first, second) = tokio::join!(send(1, 17), send(1, 29));
+    let (winner, loser) = match (&first, &second) {
+        (SendOutcome::Accepted, _) => (17, second),
+        (_, SendOutcome::Accepted) => (29, first),
+        _ => panic!("neither send was accepted: {first:?}, {second:?}"),
+    };
+    assert_eq!(loser, SendOutcome::Refused(SendRefusal::PromiseAlreadySent));
+    let completions = stored()
+        .await
+        .into_iter()
+        .filter_map(|(index, entry)| match entry {
+            OplogEntry::PromiseCompleted {
+                number: 1, value, ..
+            } => Some((index, value)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let [(completion_index, value)] = completions.as_slice() else {
+        panic!("expected one stored send, found {completions:?}");
+    };
+    assert_eq!(
+        oplog.download_payload(value.clone()).await.unwrap().value(),
+        &SchemaValue::U64(winner)
+    );
+    let promise = actor.status().await.promises[&1].clone();
+    assert_eq!(
+        promise.value_entry,
+        Some(OplogIndex::from_u64(*completion_index))
+    );
+    assert_eq!(
+        send(1, 5).await,
+        SendOutcome::Refused(SendRefusal::PromiseAlreadySent),
+        "a later send does not replace the first value"
+    );
+
+    let delivery = |invocation_id: InvocationId| {
+        let oplog = oplog.clone();
+        async move {
+            let (operation, payload) = oplog
+                .upload_request(AgentInvocationPayload::WebhookDelivery {
+                    webhook_number: 0,
+                    accepted_at: Timestamp::now_utc(),
+                    request: Box::new(WebhookRequest {
+                        method: "POST".into(),
+                        headers: Vec::new(),
+                        body: vec![0, 255, 7],
+                    }),
+                    caller: golem_common::model::caller::Caller::anonymous(),
+                })
+                .await
+                .unwrap();
+            let context = InvocationContextStack::fresh_rounded();
+            OplogEntry::pending_agent_invocation(
+                None,
+                invocation_id,
+                Box::new(operation),
+                payload,
+                context.trace_id.clone(),
+                context.trace_states.clone(),
+                context.to_oplog_data(),
+            )
+        }
+    };
+    let deliver = async |invocation_id: InvocationId| {
+        actor
+            .append_send(
+                delivery(invocation_id).await,
+                SendTarget::Webhook {
+                    number: 0,
+                    invocation_id,
+                },
+                lifecycle.clone().lock_owned().await,
+            )
+            .await
+            .unwrap()
+    };
+    let stored_deliveries = async || {
+        stored()
+            .await
+            .into_iter()
+            .filter(|(_, entry)| matches!(entry, OplogEntry::PendingAgentInvocation { .. }))
+            .count()
+    };
+    let accepted = InvocationId(uuid::Uuid::new_v4());
+    assert_eq!(deliver(accepted).await, SendOutcome::Accepted);
+    assert_eq!(
+        stored_deliveries().await,
+        1,
+        "the delivery is in storage when it is accepted"
+    );
+    assert_eq!(deliver(accepted).await, SendOutcome::AlreadyAccepted);
+    assert_eq!(
+        deliver(InvocationId(uuid::Uuid::new_v4())).await,
+        SendOutcome::Refused(SendRefusal::WebhookNotOpen(
+            golem_common::model::agent::WebhookState::Used
+        ))
+    );
+    assert_eq!(stored_deliveries().await, 1);
+
+    oplog
+        .add(OplogEntry::error(
+            None,
+            OplogErrorKind::Invocation,
+            None,
+            AgentError::TransientError("gave up".into()),
+            OplogIndex::INITIAL,
+            Some(RetryPolicyState::Terminal),
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    actor
+        .commit_and_update_state(CommitLevel::Always)
+        .await
+        .unwrap();
+    assert_eq!(actor.status().await.status, AgentStatus::Failed);
+    assert_eq!(send(2, 3).await, SendOutcome::Accepted);
+    let status = actor.status().await;
+    assert_eq!(status.status, AgentStatus::Failed, "the owner stays failed");
+    assert_eq!(
+        status.promises[&2].state,
+        golem_common::model::agent::PromiseState::Sent,
+        "a failed owner keeps the send"
+    );
+}

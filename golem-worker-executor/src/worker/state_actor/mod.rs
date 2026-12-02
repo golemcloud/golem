@@ -74,7 +74,7 @@ use futures::future::{BoxFuture, Shared};
 use golem_common::model::InterruptKind;
 use golem_common::model::InvocationId;
 use golem_common::model::account::AccountId;
-use golem_common::model::agent::AgentMode;
+use golem_common::model::agent::{AgentMode, PromiseState, WebhookState};
 use golem_common::model::oplog::{
     DurableStreamEventSummary, FilesystemSnapshotName, OplogEntry, OplogIndex,
 };
@@ -235,6 +235,80 @@ pub(super) enum InvocationAppendOutcome {
     Appended(StoredAppend),
 }
 
+/// The webhook or the promise of the owner that a send goes to.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SendTarget {
+    /// A delivery to the webhook `number`, as the pending invocation `invocation_id`.
+    Webhook {
+        number: u64,
+        invocation_id: InvocationId,
+    },
+    Promise {
+        number: u64,
+    },
+}
+
+/// Why the owner did not accept a send.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SendRefusal {
+    UnknownWebhook,
+    /// The webhook is closed, or it is a one-shot webhook that accepted its request.
+    WebhookNotOpen(WebhookState),
+    UnknownPromise,
+    /// The promise holds the value of an earlier send.
+    PromiseAlreadySent,
+    /// The value does not match the schema of the promise.
+    ValueDoesNotMatchSchema(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SendOutcome {
+    /// A commit stored the send in the owner's oplog.
+    Accepted,
+    /// The owner already holds this webhook delivery; nothing was appended.
+    AlreadyAccepted,
+    Refused(SendRefusal),
+}
+
+/// The outcome of a send to `target` that the owner's `status` decides without an append, or
+/// `None` when the send is appended. A webhook delivery is checked for its invocation first, so
+/// the repeated delivery of a one-shot webhook's request is not refused as a second request.
+pub(super) fn send_decision(
+    status: &AgentStatusRecord,
+    target: &SendTarget,
+) -> Option<SendOutcome> {
+    match target {
+        SendTarget::Webhook {
+            number,
+            invocation_id,
+        } => {
+            if status.invocation_results.contains_key(invocation_id)
+                || status.is_executing(invocation_id)
+                || status
+                    .pending_invocations
+                    .iter()
+                    .any(|invocation| invocation.has_idempotency_key(invocation_id))
+            {
+                return Some(SendOutcome::AlreadyAccepted);
+            }
+            match status.webhooks.get(number) {
+                None => Some(SendOutcome::Refused(SendRefusal::UnknownWebhook)),
+                Some(webhook) if webhook.state != WebhookState::Open => Some(SendOutcome::Refused(
+                    SendRefusal::WebhookNotOpen(webhook.state),
+                )),
+                Some(_) => None,
+            }
+        }
+        SendTarget::Promise { number } => match status.promises.get(number) {
+            None => Some(SendOutcome::Refused(SendRefusal::UnknownPromise)),
+            Some(promise) if promise.state == PromiseState::Sent => {
+                Some(SendOutcome::Refused(SendRefusal::PromiseAlreadySent))
+            }
+            Some(_) => None,
+        },
+    }
+}
+
 /// A request processed by the status task, which exclusively owns the commit + status-fold
 /// transaction. Jobs are processed strictly in enqueue order, giving the same serialization the
 /// former `update_state_lock` mutex provided — without lock-ownership handoff to potentially
@@ -272,6 +346,15 @@ enum StatusJob {
         expected_revert_generation: u64,
         instance_guard: OwnedMutexGuard<WorkerLifecycle>,
         done: oneshot::Sender<Result<InvocationAppendOutcome, WorkerExecutorError>>,
+    },
+    /// Appends a send to a webhook or a promise and commits it, after `send_decision` admits it.
+    /// The check and the append run in this one job, so of two sends to one promise only the
+    /// first is appended. A failed owner keeps the send; it is not started for it.
+    AppendSend {
+        entry: Box<OplogEntry>,
+        target: SendTarget,
+        instance_guard: OwnedMutexGuard<WorkerLifecycle>,
+        done: oneshot::Sender<Result<SendOutcome, WorkerExecutorError>>,
     },
     /// Folds the entries that the oplog committed by itself, on its commit threshold, into the
     /// published status. Commits nothing. The oplog queues it through its auto-commit listener.
@@ -626,6 +709,45 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                         )
                         .await;
                     }
+                    StatusJob::AppendSend {
+                        entry,
+                        target,
+                        instance_guard,
+                        done,
+                    } => {
+                        complete_status_job(
+                            async {
+                                if state.detached.load(Ordering::Acquire) {
+                                    state
+                                        .commit_and_update_state(CommitLevel::Always, None)
+                                        .await?;
+                                }
+                                if let Some(outcome) =
+                                    send_decision(&state.last_known_status.load(), &target)
+                                {
+                                    return Ok(outcome);
+                                }
+                                let index = state.oplog.add(*entry).await.inspect_err(|error| {
+                                    if let OplogError::Fenced(fence) = error {
+                                        state.retire_fenced_agent(fence.clone());
+                                    }
+                                })?;
+                                // An unreported commit stored the send, so it is accepted.
+                                StoredAppend::of_commit(
+                                    index,
+                                    state
+                                        .commit_and_update_state(CommitLevel::Always, None)
+                                        .await,
+                                )?;
+                                if let WorkerInstance::Running(running) = instance_guard.state() {
+                                    running.sender.send(WorkerCommand::WorkAvailable).unwrap();
+                                }
+                                Ok(SendOutcome::Accepted)
+                            },
+                            done,
+                        )
+                        .await;
+                    }
                     StatusJob::FoldAutoCommits => {
                         auto_commit_queued.store(false, Ordering::Release);
                         let notify = match state
@@ -964,6 +1086,24 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                 idempotency_key,
                 expected_result_generation,
                 expected_revert_generation,
+                instance_guard,
+                done,
+            })
+            .await
+    }
+
+    /// Appends and commits `entry`, a send to `target`, unless the owner's status decides it
+    /// first (`send_decision`).
+    pub(super) async fn append_send(
+        &self,
+        entry: OplogEntry,
+        target: SendTarget,
+        instance_guard: OwnedMutexGuard<WorkerLifecycle>,
+    ) -> Result<SendOutcome, WorkerExecutorError> {
+        self.commit
+            .run_status_job(|done| StatusJob::AppendSend {
+                entry: Box::new(entry),
+                target,
                 instance_guard,
                 done,
             })

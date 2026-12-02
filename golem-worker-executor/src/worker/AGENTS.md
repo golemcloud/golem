@@ -17,6 +17,11 @@ rewinding a cursor.
 - An invocation is accepted only after its `PendingAgentInvocation` entry is committed
   (`enqueue_worker_invocation_with_effect`). Never report acceptance to a caller — local or
   remote — before that commit.
+- A webhook delivery or a promise send goes through `Worker::send_to_owner` only: it acquires the
+  existing owner without starting it, and one status job (`StatusJob::AppendSend`) checks the
+  webhook or promise record (`send_decision`), appends and commits with `CommitLevel::Always`
+  before it answers. The first send to a promise wins. Unlike other admission, it does not refuse
+  a failed owner: the send is kept, the owner is not started for it and stays failed.
 - Dedupe by invocation ID before appending (`lookup_invocation_result` ≠ `LookupResult::New`
   returns the existing invocation). Same invocation ID = same invocation, never new work. The
   same raw idempotency key from another caller scope or for another operation is a different

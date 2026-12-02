@@ -23,6 +23,7 @@ use crate::services::oplog::UnreadableOplog;
 use crate::services::oplog::{Oplog, OplogService, ScanPage};
 use crate::services::{HasComponentService, HasConfig, HasOplogService};
 use crate::worker::snapshot_selection::names_in_use;
+use crate::worker::state_actor::{SendOutcome, SendRefusal, SendTarget, send_decision};
 use crate::worker::status::fields::RunningAfter;
 use crate::worker::status::{
     InvocationRequests, StatusOplogReader, calculate_last_known_status,
@@ -328,6 +329,15 @@ fn webhook_and_promise_records_survive_a_serialized_checkpoint() {
         Some(OplogIndex::from_u64(5))
     );
     assert_eq!(whole.next_webhook_or_promise_number, Some(5));
+    assert_eq!(
+        send_decision(&whole, &SendTarget::Promise { number: 4 }),
+        Some(SendOutcome::Refused(SendRefusal::PromiseAlreadySent))
+    );
+    assert_eq!(
+        send_decision(&whole, &SendTarget::Promise { number: 3 }),
+        Some(SendOutcome::Refused(SendRefusal::UnknownPromise)),
+        "a webhook number names no promise"
+    );
 
     for at in 1..=7 {
         let (prefix, tail) = entries
@@ -338,6 +348,11 @@ fn webhook_and_promise_records_survive_a_serialized_checkpoint() {
         if at >= 3 && at < 5 {
             assert_eq!(baseline.promises[&4].state, PromiseState::Open);
             assert_eq!(baseline.promises[&4].creating_invocation_id, creator);
+            assert_eq!(
+                send_decision(&baseline, &SendTarget::Promise { number: 4 }),
+                None,
+                "the promise accepts a send after its creating invocation settled"
+            );
         }
         let baseline: AgentStatusRecord = golem_common::serialization::decode(
             &golem_common::serialization::serialize(&baseline).unwrap(),
@@ -397,10 +412,7 @@ fn webhook_records_count_pending_deliveries_and_removals_per_webhook() {
         OplogEntry::cancel_pending_invocation(key(2), None),
         OplogEntry::cancel_pending_invocation(key(3), Some(PendingInvocationRemovalReason::Age)),
         OplogEntry::cancel_pending_invocation(key(3), Some(PendingInvocationRemovalReason::Age)),
-        OplogEntry::cancel_pending_invocation(
-            key(4),
-            Some(PendingInvocationRemovalReason::Failed),
-        ),
+        OplogEntry::cancel_pending_invocation(key(4), Some(PendingInvocationRemovalReason::Failed)),
         OplogEntry::webhook_closed(1),
     ]
     .into_iter()
@@ -420,21 +432,65 @@ fn webhook_records_count_pending_deliveries_and_removals_per_webhook() {
     assert_eq!(one_shot.state, WebhookState::Used);
     assert_eq!(one_shot.pending_count, 1);
     assert_eq!(
-        one_shot.pending_bytes,
-        7,
+        one_shot.pending_bytes, 7,
         "the one-shot webhook keeps its accepted request"
     );
     let multishot = &status.webhooks[&1];
     assert_eq!(multishot.state, WebhookState::Closed);
     assert_eq!(multishot.pending_count, 1, "only the last delivery is left");
     assert_eq!(multishot.pending_bytes, 29);
-    assert_eq!(multishot.removed_by_age, 1, "a repeated removal counts once");
+    assert_eq!(
+        multishot.removed_by_age, 1,
+        "a repeated removal counts once"
+    );
     assert_eq!(multishot.removed_after_failure, 1);
     assert_eq!(
-        status.webhook_deliveries.keys().copied().collect::<Vec<_>>(),
+        status
+            .webhook_deliveries
+            .keys()
+            .copied()
+            .collect::<Vec<_>>(),
         vec![key(1), key(5)]
     );
     assert_eq!(status.next_webhook_or_promise_number, Some(2));
+
+    let webhook = |number, invocation_id| SendTarget::Webhook {
+        number,
+        invocation_id,
+    };
+    assert_eq!(
+        send_decision(&status, &webhook(0, key(6))),
+        Some(SendOutcome::Refused(SendRefusal::WebhookNotOpen(
+            WebhookState::Used
+        ))),
+        "a used one-shot webhook refuses a second request"
+    );
+    assert_eq!(
+        send_decision(&status, &webhook(1, key(6))),
+        Some(SendOutcome::Refused(SendRefusal::WebhookNotOpen(
+            WebhookState::Closed
+        )))
+    );
+    assert_eq!(
+        send_decision(&status, &webhook(2, key(6))),
+        Some(SendOutcome::Refused(SendRefusal::UnknownWebhook))
+    );
+    assert_eq!(
+        send_decision(&status, &webhook(0, key(1))),
+        Some(SendOutcome::AlreadyAccepted),
+        "the repeated delivery of the accepted request is not a second request"
+    );
+    let open = update_status_with_new_entries(
+        AgentMode::Durable,
+        status,
+        BTreeMap::from([(
+            OplogIndex::from_u64(13),
+            OplogEntry::webhook_created(2, WebhookKind::Multishot, options(), None),
+        )]),
+        &RetryConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(send_decision(&open, &webhook(2, key(6))), None);
 }
 
 /// The region fold of `entries` from `baseline` and its pending updates.
@@ -12121,6 +12177,9 @@ mod status_baseline {
         HostRequest, HostRequestSocketsResolveName, HostResponse, HostResponseSocketsResolveName,
     };
     use golem_common::model::retry_policy::RetryPolicyState;
+    use golem_common::model::webhook::{
+        PendingInvocationRemovalReason, WebhookKind, WebhookOptions,
+    };
     use proptest::prelude::*;
     use test_r::test;
 
@@ -12177,6 +12236,17 @@ mod status_baseline {
         NameLookupStart(u8),
         NameLookupEnd(u8),
         ExportForkAdmitted(u8),
+        /// A webhook with the next number, one-shot when `true`.
+        WebhookCreated(bool),
+        PromiseCreated,
+        WebhookClosed(u8),
+        WebhookGate(u8, bool),
+        /// A delivery of the picked webhook, with a body of the given size.
+        WebhookDelivery(u8, u8),
+        /// The removal of the picked pending invocation: ordinary when the reason is `0`,
+        /// by age when `1`, after failed reruns otherwise.
+        DeliveryRemoved(u8, u8),
+        PromiseCompleted(u8),
     }
 
     fn generated() -> impl Strategy<Value = Generated> {
@@ -12233,6 +12303,16 @@ mod status_baseline {
             any::<u8>().prop_map(Generated::NameLookupStart),
             any::<u8>().prop_map(Generated::NameLookupEnd),
             any::<u8>().prop_map(Generated::ExportForkAdmitted),
+            any::<bool>().prop_map(Generated::WebhookCreated),
+            Just(Generated::PromiseCreated),
+            any::<u8>().prop_map(Generated::WebhookClosed),
+            (any::<u8>(), any::<bool>())
+                .prop_map(|(pick, open)| Generated::WebhookGate(pick, open)),
+            (any::<u8>(), any::<u8>())
+                .prop_map(|(pick, size)| Generated::WebhookDelivery(pick, size)),
+            (any::<u8>(), any::<u8>())
+                .prop_map(|(pick, reason)| Generated::DeliveryRemoved(pick, reason)),
+            any::<u8>().prop_map(Generated::PromiseCompleted),
         ]
     }
 
@@ -12277,6 +12357,9 @@ mod status_baseline {
         installed: Vec<CardId>,
         transfers: Vec<Transfer>,
         starts: Vec<OplogIndex>,
+        next_number: u64,
+        webhooks: Vec<u64>,
+        promises: Vec<u64>,
         entries: BTreeMap<OplogIndex, OplogEntry>,
     }
 
@@ -12754,6 +12837,77 @@ mod status_baseline {
                 &format!("session-{}", choice % 3),
                 u64::from(*choice),
             ),
+            Generated::WebhookCreated(one_shot) => {
+                let number = state.next_number;
+                state.next_number += 1;
+                state.webhooks.push(number);
+                OplogEntry::webhook_created(
+                    number,
+                    if *one_shot {
+                        WebhookKind::OneShot
+                    } else {
+                        WebhookKind::Multishot
+                    },
+                    Box::new(WebhookOptions {
+                        methods: vec!["POST".into()],
+                        max_body_bytes: 1024,
+                        buffered_count: 4,
+                    }),
+                    None,
+                )
+            }
+            Generated::PromiseCreated => {
+                let number = state.next_number;
+                state.next_number += 1;
+                state.promises.push(number);
+                OplogEntry::promise_created(
+                    number,
+                    OplogPayload::Inline(Box::new(golem_common::schema::SchemaGraph::anonymous(
+                        golem_common::schema::SchemaType::u64(),
+                    ))),
+                    state
+                        .current
+                        .unwrap_or_else(|| InvocationId(Uuid::from_u128(u128::from(index)))),
+                    None,
+                )
+            }
+            Generated::WebhookClosed(choice) => match select(&state.webhooks, *choice) {
+                Some(number) => OplogEntry::webhook_closed(number),
+                None => OplogEntry::Interrupted { timestamp },
+            },
+            Generated::WebhookGate(choice, open) => match select(&state.webhooks, *choice) {
+                Some(number) => OplogEntry::webhook_gate(number, *open),
+                None => OplogEntry::Interrupted { timestamp },
+            },
+            Generated::WebhookDelivery(choice, size) => match select(&state.webhooks, *choice) {
+                Some(number) => {
+                    let key = InvocationId(Uuid::new_v4());
+                    state.keys.push(key);
+                    webhook_delivery_entry(key, number, &vec![7; usize::from(*size)])
+                }
+                None => OplogEntry::Interrupted { timestamp },
+            },
+            Generated::DeliveryRemoved(choice, reason) => match select(&state.keys, *choice) {
+                Some(key) => {
+                    state.keys.retain(|pending| *pending != key);
+                    OplogEntry::cancel_pending_invocation(
+                        key,
+                        match reason % 3 {
+                            0 => None,
+                            1 => Some(PendingInvocationRemovalReason::Age),
+                            _ => Some(PendingInvocationRemovalReason::Failed),
+                        },
+                    )
+                }
+                None => OplogEntry::Interrupted { timestamp },
+            },
+            Generated::PromiseCompleted(choice) => match select(&state.promises, *choice) {
+                Some(number) => OplogEntry::promise_completed(
+                    number,
+                    OplogPayload::Inline(Box::new(promise_value(u64::from(*choice)))),
+                ),
+                None => OplogEntry::Interrupted { timestamp },
+            },
         };
         (state, entry.rounded())
     }
