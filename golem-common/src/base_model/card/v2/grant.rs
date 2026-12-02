@@ -182,9 +182,9 @@ fn is_domain(text: &str) -> bool {
 #[derive(Serialize, Deserialize)]
 #[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
 #[cfg_attr(feature = "full", desert(evolution()))]
-pub(super) struct GrantRecord {
-    pub(super) text: String,
-    pub(super) agent_fingerprints: BTreeMap<AgentId, AgentFingerprint>,
+struct GrantRecord {
+    text: String,
+    agent_fingerprints: BTreeMap<AgentId, AgentFingerprint>,
 }
 
 impl TryFrom<GrantRecord> for Grant {
@@ -355,5 +355,66 @@ impl Display for Grant {
             write!(f, " {}", self.resource)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use test_r::test;
+
+    fn record(text: &str) -> GrantRecord {
+        GrantRecord {
+            text: text.into(),
+            agent_fingerprints: BTreeMap::new(),
+        }
+    }
+
+    fn decodes(record: &GrantRecord) -> (Result<Grant, String>, Result<Grant, String>) {
+        (
+            serde_json::from_str::<Grant>(&serde_json::to_string(record).unwrap())
+                .map_err(|error| error.to_string()),
+            desert_rust::deserialize::<Grant>(&desert_rust::serialize_to_byte_vec(record).unwrap())
+                .map_err(|error| error.to_string()),
+        )
+    }
+
+    #[test]
+    fn decoders_refuse_grants_that_the_parser_refuses() {
+        for text in [
+            "secret(?agent) @ ?agent : hold : tokens.*",
+            "principal-secret(?agent) @ [] : hold : tokens.*",
+        ] {
+            let (json, binary) = decodes(&record(text));
+            assert!(json.is_err() && binary.is_err(), "{text}");
+        }
+        let empty = Recipient::Set(vec![]);
+        assert!(
+            serde_json::from_str::<Recipient>(&serde_json::to_string(&empty).unwrap()).is_err()
+        );
+        assert!(
+            desert_rust::deserialize::<Recipient>(
+                &desert_rust::serialize_to_byte_vec(&empty).unwrap()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn decoders_enforce_the_catalog() {
+        let text = "tool(?env) @ * : invoke : *";
+        let expected: Grant = text.parse().unwrap();
+        let (json, binary) = decodes(&record(text));
+        assert_eq!(json.unwrap(), expected);
+        assert_eq!(binary.unwrap(), expected);
+        for text in [
+            "agent(?env) @ * : delete : render",
+            "kv({ field: \"orders\" }) @ * : * : *",
+            "kv(?env) @ * : * : card_s_aeaaaaaaaaaaaaaaaaaaaaaaaaabo",
+            "card(?env) @ * : * :",
+        ] {
+            let (json, binary) = decodes(&record(text));
+            assert!(json.is_err() && binary.is_err(), "{text}");
+        }
     }
 }

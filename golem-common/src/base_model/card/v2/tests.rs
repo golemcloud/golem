@@ -204,37 +204,6 @@ fn malformed_and_removed_forms_have_named_errors() {
 }
 
 #[test]
-fn decoders_refuse_grants_that_the_parser_refuses() {
-    use super::grant::GrantRecord;
-    for text in [
-        "secret(?agent) @ ?agent : hold : tokens.*",
-        "principal-secret(?agent) @ [] : hold : tokens.*",
-    ] {
-        let record = GrantRecord {
-            text: text.into(),
-            agent_fingerprints: Default::default(),
-        };
-        assert!(
-            serde_json::from_str::<Grant>(&serde_json::to_string(&record).unwrap()).is_err(),
-            "{text}"
-        );
-        assert!(
-            desert_rust::deserialize::<Grant>(
-                &desert_rust::serialize_to_byte_vec(&record).unwrap()
-            )
-            .is_err(),
-            "{text}"
-        );
-    }
-    let empty = Recipient::Set(vec![]);
-    assert!(serde_json::from_str::<Recipient>(&serde_json::to_string(&empty).unwrap()).is_err());
-    assert!(
-        desert_rust::deserialize::<Recipient>(&desert_rust::serialize_to_byte_vec(&empty).unwrap())
-            .is_err()
-    );
-}
-
-#[test]
 fn secret_owner_classes_stay_separate() {
     let agent = AgentId::from_parts(7, 19).to_string();
     for owner in [
@@ -930,37 +899,6 @@ fn card_and_domain_resources_have_one_form_per_verb() {
     ] {
         let text = format!("account.domain-registration(/acme) @ * : create : {resource}");
         assert_eq!(text.trim_end().parse::<Grant>().is_ok(), ok, "{text}");
-    }
-}
-
-#[test]
-fn decoders_enforce_the_catalog() {
-    use super::grant::GrantRecord;
-    let record = |text: &str| GrantRecord {
-        text: text.into(),
-        agent_fingerprints: Default::default(),
-    };
-    let decoded: Grant = serde_json::from_str(
-        &serde_json::to_string(&record("tool(?env) @ * : invoke : *")).unwrap(),
-    )
-    .unwrap();
-    assert_json_and_binary_round_trip(&decoded);
-    for text in [
-        "agent(?env) @ * : delete : render",
-        "kv({ field: \"orders\" }) @ * : * : *",
-        "kv(?env) @ * : * : card_s_aeaaaaaaaaaaaaaaaaaaaaaaaaabo",
-        "card(?env) @ * : * :",
-    ] {
-        let bad = record(text);
-        assert!(
-            serde_json::from_str::<Grant>(&serde_json::to_string(&bad).unwrap()).is_err(),
-            "{text}"
-        );
-        assert!(
-            desert_rust::deserialize::<Grant>(&desert_rust::serialize_to_byte_vec(&bad).unwrap())
-                .is_err(),
-            "{text}"
-        );
     }
 }
 
