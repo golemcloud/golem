@@ -717,10 +717,6 @@ pub(super) async fn invoke_tool_sidecar<Ctx: WorkerCtx>(
             Err(error) => result = Err(error),
         }
     }
-    store
-        .data_mut()
-        .durable_ctx_mut()
-        .set_invocation_caller(None);
     if !matches!(&result, Ok(Ok(_))) {
         durability::abort_producer_disposals(store.data_mut().durable_ctx_mut()).await;
     }

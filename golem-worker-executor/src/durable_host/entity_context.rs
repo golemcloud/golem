@@ -28,8 +28,9 @@ impl PrimaryInvocationBody {
 
 impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     /// Installs the entity invocation that this Store runs, with the caller of its call, or
-    /// removes the invocation. The caller enters with its invocation, before the Store starts the
-    /// component, so that code which runs while the component starts reads it too.
+    /// removes the invocation with its caller. The caller enters with its invocation, before the
+    /// Store starts the component, so that code which runs while the component starts reads it
+    /// too, and it leaves with the invocation, so that the code of the call never runs without it.
     pub fn set_entity_invocation_scope(
         &mut self,
         scope: Option<(EntityInvocationScope, Caller)>,
@@ -80,6 +81,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                     self.state.entity_logical_key_position =
                         scope.logical_key_positions().then_some(OplogIndex::INITIAL);
                 } else {
+                    self.set_invocation_caller(None);
                     self.state.clear_current_idempotency_key();
                     self.state.entity_logical_key_position = None;
                 }

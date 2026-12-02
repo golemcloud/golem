@@ -577,7 +577,6 @@ impl<Ctx: WorkerCtx> RetainedEntityStore for RetainedDisposedContext<Ctx> {
                     .drain_interruptibly(interrupt)
                     .await?;
             }
-            self.context.durable_ctx_mut().set_invocation_caller(None);
             self.context.set_entity_invocation_scope(None)?;
             self.prepared = true;
             Ok(())
@@ -650,10 +649,9 @@ impl<Ctx: WorkerCtx> RetainedNativeContext<Ctx> {
             .with_ctx(|ctx| *ctx.table() = wasmtime::component::ResourceTable::new());
         crate::durable_host::tool::durability::finish_producer_disposals(&mut self.context.shared)
             .await?;
-        self.context.shared.with_worker_ctx(|ctx| {
-            ctx.durable_ctx_mut().set_invocation_caller(None);
-            ctx.set_entity_invocation_scope(None)
-        })?;
+        self.context
+            .shared
+            .with_worker_ctx(|ctx| ctx.set_entity_invocation_scope(None))?;
         self.parent_end_prepared = true;
         Ok(())
     }
