@@ -157,7 +157,9 @@ impl<Ctx: WorkerCtx> OwnerStartAccess for GuestOwnerStarts<'_, Ctx> {
 /// Reads the expected requests of the replay divergences in a guest batch of `count` indexes
 /// from `start` that lie outside the batch, which the grant check of the batch does not cover.
 /// Like `enrich-oplog-entries`, it checks the grant for each of these indexes first, and returns
-/// `true` without reading them when the grant denies one.
+/// `true` without reading them when the grant denies one. A divergence below the retained start
+/// keeps an unknown expected request, without a grant check and without a read, as an owning
+/// `Start` below the retained start does.
 async fn guest_divergences_denied<Ctx: WorkerCtx>(
     ctx: &mut DurableWorkerCtx<Ctx>,
     owned_agent_id: &OwnedAgentId,
@@ -165,12 +167,12 @@ async fn guest_divergences_denied<Ctx: WorkerCtx>(
     start: OplogIndex,
     count: usize,
 ) -> Result<bool, WorkerExecutorError> {
-    let indexes = unread_expected_requests(entries, start, count);
-    if indexes.is_empty() {
+    let has_divergence = entries.iter().any(|entry| match &entry.entry {
+        PublicOplogEntry::FailedUpdate(params) => params.divergence.is_some(),
+        _ => false,
+    });
+    if !has_divergence {
         return Ok(false);
-    }
-    if oplog_entries_denied(ctx, owned_agent_id, &indexes).await? {
-        return Ok(true);
     }
     let agent_mode = ctx
         .state
@@ -181,10 +183,19 @@ async fn guest_divergences_denied<Ctx: WorkerCtx>(
             WorkerExecutorError::unknown(format!("agent {owned_agent_id} does not exist"))
         })?
         .agent_mode;
+    let oplog_service = ctx.state.oplog_service();
+    let retention = oplog_service.retention(owned_agent_id, agent_mode).await?;
+    let indexes = unread_expected_requests(entries, start, count, retention);
+    if indexes.is_empty() {
+        return Ok(false);
+    }
+    if oplog_entries_denied(ctx, owned_agent_id, &indexes).await? {
+        return Ok(true);
+    }
     read_expected_requests(
         entries,
         &indexes,
-        &ctx.state.oplog_service(),
+        &oplog_service,
         owned_agent_id,
         agent_mode,
     )

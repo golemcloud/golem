@@ -119,11 +119,14 @@ impl<A: OwnerStartAccess> ChunkBuilder for GuestChunk<'_, A> {
 }
 
 /// The indexes of the replay divergences in `entries`, a guest batch of `count` indexes from
-/// `start`, that lie outside the batch. The batch did not read their expected requests.
+/// `start`, that lie outside the batch and that `retention` keeps. The batch did not read their
+/// expected requests. A divergence below the retained start is not named: its expected request
+/// stays unknown, and the caller neither checks the grant for its index nor reads it.
 pub fn unread_expected_requests(
     entries: &[PublicOplogEntryWithIndex],
     start: OplogIndex,
     count: usize,
+    retention: OplogRetention,
 ) -> Vec<OplogIndex> {
     let window = guest_window(start, count);
     let mut indexes = entries
@@ -133,7 +136,7 @@ pub fn unread_expected_requests(
             _ => None,
         })
         .map(|divergence| divergence.oplog_index)
-        .filter(|index| !window.contains(index))
+        .filter(|index| !window.contains(index) && retention.retains(*index))
         .collect::<Vec<_>>();
     indexes.sort();
     indexes.dedup();

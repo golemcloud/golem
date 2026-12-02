@@ -6752,7 +6752,8 @@ async fn a_guest_search_that_ends_before_its_start_reads_nothing() {
 /// The public form of a `FailedUpdate` reads the recorded `Start` at the index of its divergence
 /// for the expected request. A guest batch reads that request itself only when the batch covers
 /// the index of the divergence. It names a divergence outside it, so that the caller can check
-/// the grant for the index before it reads the request. A remote reader always holds it.
+/// the grant for the index before it reads the request, unless the index is below the retained
+/// start. A remote reader always holds it.
 #[test]
 async fn a_guest_batch_names_the_divergences_outside_it_and_reads_their_requests_on_demand() {
     let (oplog_service, owned_agent_id, oplog) = open_test_oplog("divergence-window").await;
@@ -6847,8 +6848,19 @@ async fn a_guest_batch_names_the_divergences_outside_it_and_reads_their_requests
 
     let mut outside = guest_chunk(after_start, 2).await.unwrap();
     assert!(!has_expected_request(&failed_update_of(&outside.entries)));
-    let unread = unread_expected_requests(&outside.entries, after_start, 2);
+    let unread = unread_expected_requests(&outside.entries, after_start, 2, OplogRetention::FULL);
     assert_eq!(unread, vec![divergence_start]);
+    // A divergence below the retained start is not named, so the caller neither checks the
+    // grant for it nor reads it.
+    assert!(
+        unread_expected_requests(
+            &outside.entries,
+            after_start,
+            2,
+            OplogRetention::at_boundary(after_start, ComponentRevision::INITIAL),
+        )
+        .is_empty()
+    );
     read_expected_requests(
         &mut outside.entries,
         &unread,
@@ -6860,7 +6872,10 @@ async fn a_guest_batch_names_the_divergences_outside_it_and_reads_their_requests
     assert!(has_expected_request(&failed_update_of(&outside.entries)));
     let inside = guest_chunk(divergence_start, 3).await.unwrap();
     assert!(has_expected_request(&failed_update_of(&inside.entries)));
-    assert!(unread_expected_requests(&inside.entries, divergence_start, 3).is_empty());
+    assert!(
+        unread_expected_requests(&inside.entries, divergence_start, 3, OplogRetention::FULL)
+            .is_empty()
+    );
 
     let search = async |from: OplogIndex, count: usize| {
         search_guest_oplog(
@@ -6885,7 +6900,7 @@ async fn a_guest_batch_names_the_divergences_outside_it_and_reads_their_requests
     };
     let mut outside = search(after_start, 2).await.unwrap();
     assert!(!has_expected_request(&failed_update_of(&outside.entries)));
-    let unread = unread_expected_requests(&outside.entries, after_start, 2);
+    let unread = unread_expected_requests(&outside.entries, after_start, 2, OplogRetention::FULL);
     assert_eq!(unread, vec![divergence_start]);
     read_expected_requests(
         &mut outside.entries,
@@ -6898,7 +6913,10 @@ async fn a_guest_batch_names_the_divergences_outside_it_and_reads_their_requests
     assert!(has_expected_request(&failed_update_of(&outside.entries)));
     let inside = search(divergence_start, 3).await.unwrap();
     assert!(has_expected_request(&failed_update_of(&inside.entries)));
-    assert!(unread_expected_requests(&inside.entries, divergence_start, 3).is_empty());
+    assert!(
+        unread_expected_requests(&inside.entries, divergence_start, 3, OplogRetention::FULL)
+            .is_empty()
+    );
 
     let remote = get_public_oplog_chunk(
         Arc::new(PanicComponentService),
