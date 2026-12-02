@@ -221,7 +221,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             return;
         }
         let worker = self.clone();
-        let shutdown = self.active_agents().invocation_loops().shutdown_token();
+        let shutdown = self.deps.shutdown_token().child_token();
         tokio::spawn(retry_while_failing(shutdown, move || {
             let worker = worker.clone();
             async move {
