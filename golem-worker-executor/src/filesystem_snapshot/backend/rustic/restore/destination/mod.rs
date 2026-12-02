@@ -38,8 +38,8 @@
 //! Before enumeration, the opened root must resolve to a canonical local drive path. Network
 //! paths and other root forms are unsupported.
 //! Unknown reparse points are refused. Each opened directory must be on the root volume, with
-//! the same depth limit. It closes a child directory only when its contents have been removed,
-//! before removing that directory from its pinned parent.
+//! the same depth limit. It deletes an empty child directory through its pinned handle,
+//! ignoring the read-only attribute, before closing it.
 
 /// The deepest level of directories that the clear enters. The clear holds one descriptor for
 /// each level.
@@ -126,6 +126,7 @@ impl Hooks<'_> {
 }
 
 /// Tells whether `into` has no entry.
+#[cfg(test)]
 pub(super) fn is_empty(into: &std::path::Path) -> std::io::Result<bool> {
     Ok(std::fs::read_dir(into)?.next().transpose()?.is_none())
 }
@@ -406,14 +407,31 @@ pub(in crate::filesystem_snapshot::backend::rustic) fn destination_is_valid(
             "does not have a UTF-8 path",
         ));
     }
-    let metadata = std::fs::metadata(into)?;
-    if !metadata.is_dir() {
-        return Err(refused(
-            std::io::ErrorKind::NotADirectory,
-            "is not a directory",
-        ));
-    }
-    let first = std::fs::read_dir(into)?.next().transpose()?;
+    #[cfg(windows)]
+    let first = {
+        let root = cap_std::fs::Dir::open_ambient_dir(into, cap_std::ambient_authority()).map_err(
+            |error| {
+                if error.kind() == std::io::ErrorKind::NotADirectory {
+                    refused(std::io::ErrorKind::NotADirectory, "is not a directory")
+                } else {
+                    error
+                }
+            },
+        )?;
+        windows::require_local_root(&root, into)?;
+        root.entries()?.next().transpose()?
+    };
+    #[cfg(not(windows))]
+    let first = {
+        let metadata = std::fs::metadata(into)?;
+        if !metadata.is_dir() {
+            return Err(refused(
+                std::io::ErrorKind::NotADirectory,
+                "is not a directory",
+            ));
+        }
+        std::fs::read_dir(into)?.next().transpose()?
+    };
     match first {
         Some(_) => Err(refused(
             std::io::ErrorKind::DirectoryNotEmpty,

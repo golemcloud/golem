@@ -3677,6 +3677,8 @@ owner (`InvocationLoop::confirm_filesystem_snapshot_before_an_update`). The loop
 commands that arrive during the wait for the next generation. The unload deadline of the restart
 moves by the time of the wait, so the wait does not use it up.
 
+Each filesystem restore run clears its destination first, even when the root is empty. Windows validates the opened root's canonical local-drive path before enumeration through that same retained handle; UNC and mapped network roots are unsupported. The walker pins ancestor directories against renames and deletes files, links and emptied directories by handle without clearing shared read-only attributes. It checks opened reparse tags and accepts only symbolic links and mount points. An unsupported root or unknown tag is a permanent restore failure. Windows snapshot restore sets times before read-only permissions. Capture does this for directories; regular files set times through their open handles. The initial-file loader persists its cache file before setting it read-only and syncing it, while the cache entry remains locked, so the first lease is read-only too.
+
 `create_instance` restores the tree of the selected baseline. `StartFilesystem::load_and_plan`
 plans the baseline with `plan_start` and makes its restore, and `StartFilesystem::materialize`
 applies it to the new filesystem through `materialize_baseline`: the filesystem snapshot of a

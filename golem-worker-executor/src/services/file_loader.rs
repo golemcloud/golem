@@ -313,12 +313,17 @@ impl FileLoader {
             tempfile::NamedTempFile::new_in(self.cache_dir.path().as_path()).map_err(failed)?;
         self.download_file(environment_id, &temporary, key, expected_size)
             .await?;
-        set_initial_file_read_only(temporary.as_file()).map_err(failed)?;
-        temporary.as_file().sync_all().map_err(failed)?;
-        temporary
+        // Windows persistence clears attributes. The cache entry stays locked until protection
+        // and sync finish, so no lease can observe the writable persisted file.
+        let file = temporary
             .persist_noclobber(path)
             .map_err(|error| failed(error.error))?;
-        Ok(())
+        let protected = set_initial_file_read_only(&file).and_then(|()| file.sync_all());
+        drop(file);
+        if protected.is_err() {
+            platform::remove_initial_file(path).expect("Failed to remove cached component file — executor filesystem is in an inconsistent state");
+        }
+        protected.map_err(failed)
     }
 
     async fn download_file(

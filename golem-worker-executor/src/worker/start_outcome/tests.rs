@@ -1430,8 +1430,12 @@ fn a_restore_into_a_full_disk_fails_a_pending_update_and_says_that_the_disk_is_f
     use crate::services::agent_filesystem_snapshots::restore_class;
     let manual = manual_head();
     let assisted = assisted_head();
-    let failures = [libc::ENOSPC, libc::EDQUOT].map(|code| {
-        let failure = RestoreFailure::Destination(std::io::Error::from_raw_os_error(code));
+    let failures = [
+        std::io::ErrorKind::StorageFull,
+        std::io::ErrorKind::QuotaExceeded,
+    ]
+    .map(|kind| {
+        let failure = RestoreFailure::Destination(kind.into());
         FilesystemError::Baseline(Box::new(RestoreError {
             class: restore_class(&failure),
             source: anyhow::Error::new(failure),
