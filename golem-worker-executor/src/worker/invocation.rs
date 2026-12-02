@@ -727,8 +727,7 @@ impl InvocationCall {
     ) -> Result<InvokeResult, WorkerExecutorError> {
         let durable_ctx = store.data_mut().durable_ctx_mut();
         durable_ctx.focus_invocation(self.key);
-        durable_ctx.set_invocation_caller(None);
-        let cleared_identity = durable_ctx.set_invocation_id(false);
+        durable_ctx.end_call_identity(self.key);
         durable_ctx.set_invocation_in_flight(self.key, false);
 
         if self.read_only {
@@ -740,7 +739,6 @@ impl InvocationCall {
                 .durable_ctx_mut()
                 .authorize_loop_invocation_by_operator(false);
         }
-        cleared_identity?;
 
         let mut call_result = match call_outcome {
             Ok(result) => result,

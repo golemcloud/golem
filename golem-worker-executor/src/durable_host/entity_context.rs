@@ -173,6 +173,16 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             .middleware_wrapped_tool = binding.map(Box::new);
     }
 
+    /// Removes the caller, the call-tree ancestry and the invocation ID of the export call of
+    /// `key` at its end, from the entry that holds them. The entry of an invocation that began
+    /// after the call's own entry closed keeps its own.
+    pub(crate) fn end_call_identity(&mut self, key: attribution::InvocationKey) {
+        if let Some(entry) = self.state.invocations.call_entry_mut(key) {
+            entry.set_caller(None);
+            entry.invocation_id = None;
+        }
+    }
+
     /// Installs the ID of the invocation the loop runs, or removes it when `running` is false.
     pub(crate) fn set_invocation_id(&mut self, running: bool) -> Result<(), WorkerExecutorError> {
         let invocation_id = running

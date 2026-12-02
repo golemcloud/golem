@@ -688,6 +688,29 @@ impl Invocations {
         }
     }
 
+    /// The entry that holds the state of the export call of `key`: its open entry, or, after it
+    /// closed, the agent-level entry while the loop still acts on `key` or that entry still
+    /// holds the state of `key`'s call. `None` once the loop began another invocation and that
+    /// invocation's state replaced it. The end of the call clears its identity here, so it
+    /// never clears the identity of an invocation that began after it.
+    pub fn call_entry_mut(&mut self, key: InvocationKey) -> Option<&mut InvocationExecutionState> {
+        if self.is_open(key) {
+            return self.entries.get_mut(&key);
+        }
+        if key == self.loop_key {
+            return self.entries.get_mut(&InvocationKey::AgentLevel);
+        }
+        let agent_level = self
+            .entries
+            .get_mut(&InvocationKey::AgentLevel)
+            .expect("the agent-level entry always exists");
+        let holds_key = agent_level
+            .invocation_id
+            .as_ref()
+            .is_some_and(|id| InvocationKey::Invocation(id.id()) == key);
+        holds_key.then_some(agent_level)
+    }
+
     /// Makes the agent-level entry the one the loop acts on. Replay focuses it before it
     /// installs the scope card and opens the replay anchor of an invocation that begins while
     /// other invocations are in flight, so that their entries keep their own scope card and
@@ -1046,6 +1069,58 @@ mod tests {
         invocations.begin(third);
         assert!(!invocations.is_open(second));
         assert_eq!(invocations.get(None).retry_point, OplogIndex::from_u64(7));
+    }
+
+    #[test]
+    fn the_end_of_a_closed_invocation_leaves_the_running_one_alone() {
+        use golem_common::base_model::{AncestorInvocation, InvocationAncestors};
+
+        let mut invocations = Invocations::default();
+        let (first_id, second_id) = (
+            InvocationId(uuid::Uuid::new_v4()),
+            InvocationId(uuid::Uuid::new_v4()),
+        );
+        let (first, second) = (
+            InvocationKey::Invocation(first_id),
+            InvocationKey::Invocation(second_id),
+        );
+        let agent = golem_common::model::AgentId::from_parts(1, 2);
+        let ancestors: InvocationAncestors = [(
+            agent,
+            AncestorInvocation::Invocation(InvocationId(uuid::Uuid::from_u128(3))),
+        )]
+        .into_iter()
+        .collect();
+        let start = |invocations: &mut Invocations, key, id| {
+            invocations.begin(key);
+            let entry = invocations.loop_entry_mut();
+            entry.set_caller(Some(Caller::anonymous()));
+            entry.ancestors = ancestors.clone();
+            entry.invocation_id = Some(golem_common::model::OwnedInvocationId::new(agent, id));
+            invocations.set_in_flight(key, true);
+        };
+
+        start(&mut invocations, first, first_id);
+        invocations.close(first);
+        // The agent-level entry holds the closed call's state until the next one begins.
+        assert!(invocations.call_entry_mut(first).is_some());
+        start(&mut invocations, second, second_id);
+
+        // The call of the first invocation ends after its entry closed and the second began.
+        invocations.focus(first);
+        if let Some(entry) = invocations.call_entry_mut(first) {
+            entry.set_caller(None);
+            entry.invocation_id = None;
+        }
+
+        let entry = invocations.call_entry_mut(second).unwrap();
+        assert_eq!(
+            entry.invocation_id.as_ref().map(|id| id.id()),
+            Some(second_id)
+        );
+        assert_eq!(entry.ancestors, ancestors);
+        assert!(entry.caller.is_some());
+        assert_eq!(invocations.get(None).ancestors, ancestors);
     }
 
     fn scope_card(root_card_ids: Vec<CardId>) -> ScopeCard {
