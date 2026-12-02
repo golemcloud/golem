@@ -34,6 +34,7 @@ full = [
     "golem-schema/serde_json_types",
     "golem-schema/url",
     "serde_json/unbounded_depth",
+    "dep:aes-gcm-siv",
     "dep:golem-api-grpc",
     "dep:applying",
     "dep:console-subscriber",
@@ -83,6 +84,7 @@ golem-schema = { workspace = true, features = ["rich-validation"] }
 golem-schema-derive = { workspace = true }
 proptest = { workspace = true, optional = true }
 
+aes-gcm-siv = { workspace = true, optional = true }
 anyhow = { workspace = true }
 applying = { workspace = true, optional = true }
 arc-swap = { workspace = true }
