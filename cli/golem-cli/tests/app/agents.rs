@@ -7320,14 +7320,19 @@ async fn agent_delete_asks_before_it_deletes() {
     );
 }
 
-/// `agent simulate-crash` asks before the crash request. A shell that cannot answer refuses
-/// and reports no crash; `--yes` answers the question, and the command reports the crash.
+/// `agent simulate-crash` asks before the crash request. A shell that cannot answer refuses,
+/// reports no crash and sends no interrupt request; `--yes` answers the question, and the
+/// command sends one interrupt request with immediate recovery and reports the crash. The
+/// proxy records the requests, because an idle or durable agent shows no trace of a crash.
 #[test]
 #[timeout("10 minutes")]
 async fn agent_simulate_crash_asks_before_it_crashes() {
-    let ctx = super::mcp_serve::counters_context(&["local"]).await;
+    let mut ctx = super::mcp_serve::counters_context(&["local"]).await;
     let agent = r#"Counter("crash-asks")"#;
     super::mcp_serve::invoke(&ctx, "local", agent).await;
+    let router = ctx.env_mut()["GOLEM_BUILTIN_LOCAL_URL"].clone();
+    let proxy = super::oplog_export::RecordingProxy::start(router).await;
+    ctx.add_env_var("GOLEM_BUILTIN_LOCAL_URL", proxy.url.clone());
     let crash = async |yes: bool| {
         let mut args = vec![
             "-E",
@@ -7341,6 +7346,7 @@ async fn agent_simulate_crash_asks_before_it_crashes() {
         if yes {
             args.insert(0, flag::YES);
         }
+        proxy.take();
         let outputs = ctx.cli(args).await;
         let reported = outputs
             .stdout_text()
@@ -7348,10 +7354,18 @@ async fn agent_simulate_crash_asks_before_it_crashes() {
             .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
             .filter(|document| document["$type"] == "agent.simulate-crash")
             .count();
-        (outputs, reported)
+        let interrupts = proxy
+            .take()
+            .into_iter()
+            .filter(|request| {
+                request.starts_with("POST ")
+                    && request.split('?').next().unwrap().ends_with("/interrupt")
+            })
+            .collect::<Vec<_>>();
+        (outputs, reported, interrupts)
     };
 
-    let (refused, reported) = crash(false).await;
+    let (refused, reported, interrupts) = crash(false).await;
     assert!(!refused.success(), "an unanswered crash succeeded");
     assert!(
         refused.stdout_contains("--yes") || refused.stderr_contains("--yes"),
@@ -7360,8 +7374,17 @@ async fn agent_simulate_crash_asks_before_it_crashes() {
         refused.stderr_text()
     );
     assert_eq!(reported, 0, "an unanswered crash reported a crash");
+    assert!(
+        interrupts.is_empty(),
+        "an unanswered crash sent an interrupt request: {interrupts:?}"
+    );
 
-    let (crashed, reported) = crash(true).await;
+    let (crashed, reported, interrupts) = crash(true).await;
     assert!(crashed.success_or_dump(), "the answered crash failed");
     assert_eq!(reported, 1);
+    assert_eq!(interrupts.len(), 1, "{interrupts:?}");
+    assert!(
+        interrupts[0].contains("recovery-immediately=true"),
+        "{interrupts:?}"
+    );
 }
