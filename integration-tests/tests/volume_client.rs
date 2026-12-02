@@ -31,7 +31,19 @@ use test_r::{test, timeout};
 
 test_r::enable!();
 
-async fn store(versioned: bool) -> (DockerRustFs, aws_sdk_s3::Client, Box<str>) {
+/// How long the RustFS container and its bucket may take to start.
+const SETUP_TIMEOUT: Duration = Duration::from_secs(600);
+/// How long a behaviour, and the cleanup of the container after it, may take.
+const BEHAVIOUR_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// A RustFS server, a setup client with its credentials, and a new bucket in it.
+struct RustFsBucket {
+    server: DockerRustFs,
+    setup: aws_sdk_s3::Client,
+    bucket: Box<str>,
+}
+
+async fn store(versioned: bool) -> RustFsBucket {
     let server = DockerRustFs::new().await;
     let setup = aws_sdk_s3::Client::from_conf(
         aws_sdk_s3::Config::builder()
@@ -68,7 +80,11 @@ async fn store(versioned: bool) -> (DockerRustFs, aws_sdk_s3::Client, Box<str>) 
             .await
             .unwrap();
     }
-    (server, setup, bucket)
+    RustFsBucket {
+        server,
+        setup,
+        bucket,
+    }
 }
 
 async fn rustfs_case<F>(versioned: bool, behavior: F)
@@ -76,29 +92,32 @@ where
     F: for<'a> AsyncFnOnce(&'a DockerRustFs, &'a aws_sdk_s3::Client, &'a str),
 {
     // These async deadlines do not bound synchronous Testcontainers destruction.
-    let (server, setup, bucket) = match AssertUnwindSafe(async {
-        tokio::time::timeout(Duration::from_secs(600), store(versioned)).await
+    let RustFsBucket {
+        server,
+        setup,
+        bucket,
+    } = match AssertUnwindSafe(async {
+        tokio::time::timeout(SETUP_TIMEOUT, store(versioned)).await
     })
     .catch_unwind()
     .await
     {
         Ok(Ok(store)) => store,
-        Ok(Err(_)) => panic!("RustFS setup timed out after 600 seconds"),
+        Ok(Err(_)) => panic!("RustFS setup timed out after {SETUP_TIMEOUT:?}"),
         Err(panic) => {
             eprintln!("RustFS setup panicked");
             resume_unwind(panic);
         }
     };
     let behavior = AssertUnwindSafe(async {
-        tokio::time::timeout(Duration::from_secs(180), behavior(&server, &setup, &bucket)).await
+        tokio::time::timeout(BEHAVIOUR_TIMEOUT, behavior(&server, &setup, &bucket)).await
     })
     .catch_unwind()
     .await;
-    let cleanup = AssertUnwindSafe(async {
-        tokio::time::timeout(Duration::from_secs(180), server.kill()).await
-    })
-    .catch_unwind()
-    .await;
+    let cleanup =
+        AssertUnwindSafe(async { tokio::time::timeout(BEHAVIOUR_TIMEOUT, server.kill()).await })
+            .catch_unwind()
+            .await;
     let cleanup_failure = match &cleanup {
         Ok(Ok(())) => None,
         Ok(Err(_)) => Some("RustFS cleanup timed out after 180 seconds"),
@@ -114,13 +133,13 @@ where
         }
         Ok(Err(_)) => match cleanup_failure {
             Some(failure) => {
-                panic!("RustFS behavior timed out after 180 seconds; {failure}");
+                panic!("RustFS behavior timed out after {BEHAVIOUR_TIMEOUT:?}; {failure}");
             }
-            None => panic!("RustFS behavior timed out after 180 seconds"),
+            None => panic!("RustFS behavior timed out after {BEHAVIOUR_TIMEOUT:?}"),
         },
         Ok(Ok(())) => match cleanup {
             Ok(Ok(())) => {}
-            Ok(Err(_)) => panic!("RustFS cleanup timed out after 180 seconds"),
+            Ok(Err(_)) => panic!("RustFS cleanup timed out after {BEHAVIOUR_TIMEOUT:?}"),
             Err(panic) => {
                 eprintln!("RustFS cleanup panicked");
                 resume_unwind(panic);

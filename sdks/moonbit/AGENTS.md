@@ -174,7 +174,7 @@ emission changes, 64 KiB component byte-stream batching, and shared export ABI l
 for types used across exported interfaces.
 The SDK requires these Golem-specific generator changes, not the stock release.
 The installer pins a Git revision of that branch, including MoonBit-specific generator fixes.
-Use MoonBit 0.10.18 or newer. Current-task cancellation is a signal that bypasses
+Use MoonBit 1.0.0-rc1 or newer. Current-task cancellation is a signal that bypasses
 ordinary `catch` clauses; put resource cleanup in `defer` or `errdefer`. A waiter
 observes another task's cancellation as the ordinary `TaskCancelled` error.
 `protect_from_cancel` shields cleanup but does not deliver pending cancellation
@@ -512,11 +512,12 @@ Custom data types used in method parameters/return types need `#derive.golem_sch
 
 ```moonbit
 #derive.golem_schema
+#derive(Eq)
 pub(all) enum Priority {
   Low
   Medium
   High
-} derive(Eq)
+}
 
 #derive.golem_schema
 pub(all) struct TaskInfo {
@@ -744,6 +745,6 @@ package imports in `moon.pkg`. Golem prepares sources with `moon tree --package 
 - **wasm-tools** — `component embed` (adds WIT type info) and `component new` (creates the Component
   Model WASM).
 - **moon** — MoonBit build tool.
-- **moonbitlang/parser** (0.4.6) — source parsing, AST construction, and formatting for `golem_sdk_tools`.
-- **moonbitlang/lexer** (0.4.4) — lexer primitives used by the parser integration.
+- **moonbitlang/parser** (0.4.9) — source parsing, AST construction, and formatting for `golem_sdk_tools`.
+- **moonbitlang/lexer** (0.4.5) — lexer primitives used by the parser integration.
 - **moonbitlang/x** (0.5.1) — filesystem + env args for `golem_sdk_tools`.

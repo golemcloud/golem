@@ -29,6 +29,7 @@
 /// ported subset of the Rust `SchemaError` (it intentionally omits
 /// `QuantityMinGreaterThanMax`, `QuantityComparisonOverflow`, and
 /// `InvalidTextRegex` — see the file header for the rationale).
+#derive(Debug, Eq)
 pub suberror SchemaError {
   DuplicateTypeId(String)
   DanglingRef(String)
@@ -53,7 +54,7 @@ pub suberror SchemaError {
   UnionAmbiguousDiscriminators(
     tag_a~ : String,
     tag_b~ : String,
-    reason~ : String
+    reason~ : String,
   )
   InvalidRegex(tag~ : String, regex~ : String, message~ : String)
   /// A type with the `standard-multimodal` or `task-update` role does not
@@ -67,7 +68,7 @@ pub suberror SchemaError {
   /// JSON wire (option-of-option, option-of-union-with-nullable-branch,
   /// option-of-ref-resolving-to-nullable). `inner` is a short description.
   NullableNesting(inner~ : String)
-} derive(Debug, Eq)
+}
 
 ///|
 pub extend SchemaError with Debug::{to_repr}

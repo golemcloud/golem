@@ -1,8 +1,9 @@
 ///|
 /// Error type for reading the principal of a 1.6 snapshot envelope.
+#derive(Debug)
 pub suberror JsonCodecError {
   JsonCodecError(String)
-} derive(Debug)
+}
 
 ///|
 pub extend JsonCodecError with Debug::{to_repr}

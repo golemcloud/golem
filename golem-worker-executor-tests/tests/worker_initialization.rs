@@ -13,33 +13,40 @@
 // limitations under the License.
 
 use crate::Tracing;
+use crate::active_agents::{ComponentLoadGate, GatedComponentService};
 use futures::poll;
+use golem_api_grpc::proto::golem::worker::{InvocationStart, LogEvent};
+use golem_api_grpc::proto::golem::workerexecutor::v1::{
+    CreateWorkerRequest, CreateWorkerSuccessResponse, InvocationLifecycleState,
+};
 use golem_common::model::InvocationRequestOperation;
 use golem_common::model::StoredAgentInvocationPayload;
 use golem_common::model::agent::{AgentMode, InvocationFreshnessDisposition, ParsedAgentKey};
+use golem_common::model::caller::Caller;
 use golem_common::model::card::{InvocationWalletPin, WalletVersionToken};
-use golem_common::model::component::ComponentDto;
+use golem_common::model::component::{ComponentDto, ComponentId};
 use golem_common::model::durable_stream::*;
 use golem_common::model::invocation_context::InvocationContextStack;
 use golem_common::model::oplog::{
     CreateRequestKind, OplogEntry, OplogIndex, OplogPayload, SpanData,
 };
 use golem_common::model::{
-    AgentId, AgentInvocationPayload, AgentInvocationResult, IdempotencyKey, OwnedAgentId, Timestamp,
+    AgentEvent, AgentId, AgentInvocationPayload, AgentInvocationResult, IdempotencyKey,
+    InvocationId, OwnedAgentId, PromiseId, Timestamp,
 };
 use golem_common::{agent_key, data_value};
 use golem_schema::schema::SchemaFingerprintV1;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::auth::AuthCtx;
 use golem_service_base::storage::blob::agent_path_segment;
-use golem_test_framework::dsl::TestDsl;
+use golem_test_framework::dsl::{CALL_TIMEOUT, GATE_TIMEOUT, SETTLE_TIMEOUT, TestDsl, within};
 use golem_worker_executor::model::LookupResult;
 use golem_worker_executor::services::agent_types::local_type_id;
 use golem_worker_executor::services::oplog::OplogOps;
 use golem_worker_executor::services::rpc::Rpc;
 use golem_worker_executor::services::{
-    HasActiveAgents, HasOplog, HasOplogService, HasRpc, HasShardService, HasWorkerProxy,
-    HasWorkerService, UsesAllDeps,
+    HasActiveAgents, HasOplog, HasOplogService, HasRpc, HasShardService, HasWorkerService,
+    UsesAllDeps,
 };
 use golem_worker_executor::storage::keyvalue::KeyValueStorageError;
 use golem_worker_executor::storage::keyvalue::fault_injecting::{
@@ -49,12 +56,14 @@ use golem_worker_executor::worker::target::{ResolvedTarget, ephemeral_invocation
 use golem_worker_executor::worker::{CreateIntent, NewOwner, Worker};
 use golem_worker_executor_test_utils::callers;
 use golem_worker_executor_test_utils::{
-    LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides, TestWorkerCtx,
-    TestWorkerExecutor, WorkerExecutorTestDependencies, start_with_overrides,
+    EmulatedWorkerService, ExecutorTest, InvocationCounts, LastUniqueId, PrecompiledComponent,
+    StoredOplogView, Teardown, TestContext, TestExecutorOverrides, TestWorkerCtx,
+    TestWorkerExecutor, WorkerExecutorTestDependencies, WorkerServiceOptions, start_with_overrides,
 };
 use std::sync::Arc;
 use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};
+use tokio::sync::mpsc::UnboundedReceiver;
 
 inherit_test_dep!(Tracing);
 inherit_test_dep!(LastUniqueId);
@@ -65,6 +74,19 @@ inherit_test_dep!(
 );
 
 const CACHE_TTL: Duration = Duration::from_millis(50);
+/// The default reconciliation interval of durable streams in `InitializationTest`.
+const RETRY_INTERVAL: Duration = Duration::from_millis(50);
+/// A warm `prepare_worker` must answer well within this, even while oplog maintenance runs.
+const WARM_CREATE_TIMEOUT: Duration = Duration::from_secs(5);
+/// A reconciliation interval that no test outlives, so that only reads repair a session.
+const NO_RETRY_TIMER: Duration = Duration::from_secs(3600);
+/// A completion receipt or a published result must not wait for the status fold; this is far
+/// shorter than the gated fold.
+const RECEIPT_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long a test watches a waiter that must stay blocked.
+const NOT_YET_WINDOW: Duration = Duration::from_millis(100);
+/// How long a test watches for an event that must not come.
+const NO_EVENT_WINDOW: Duration = Duration::from_millis(50);
 
 fn assert_constructor_identity(history: &[OplogEntry]) -> golem_common::model::InvocationId {
     let fingerprint = history
@@ -99,14 +121,105 @@ fn assert_constructor_identity(history: &[OplogEntry]) -> golem_common::model::I
     expected
 }
 
-fn increment_invocation() -> golem_api_grpc::proto::golem::worker::InvocationStart {
-    golem_api_grpc::proto::golem::worker::InvocationStart {
+/// A minimal `increment` start, with only the method and its empty input, as a create
+/// carries it.
+fn increment_invocation() -> InvocationStart {
+    InvocationStart {
         method_name: Some("increment".into()),
-        input: Some(
-            golem_schema::SchemaValue::Record { fields: vec![] }
-                .try_into()
-                .unwrap(),
-        ),
+        input: Some(data_value!().value().clone().try_into().unwrap()),
+        ..Default::default()
+    }
+}
+
+/// The create request that the tests send: the keyed agent of `key` as `AuthCtx::System`, with
+/// a fresh idempotency key. A test changes other fields with struct update.
+fn system_create_request(
+    executor: &TestWorkerExecutor,
+    component_id: &ComponentId,
+    key: &ParsedAgentKey,
+) -> anyhow::Result<CreateWorkerRequest> {
+    Ok(CreateWorkerRequest {
+        auth_ctx: Some(AuthCtx::System.into()),
+        idempotency_key: Some(IdempotencyKey::fresh().into()),
+        ..executor.create_keyed_worker_request(component_id, key)?
+    })
+}
+
+/// The promise a constructor printed as `{prefix}{oplog index}` before it awaits it.
+struct ConstructorGate {
+    promise_index: u64,
+    /// The invocation whose stdout carried the line.
+    invocation_id: Option<InvocationId>,
+}
+
+impl ConstructorGate {
+    /// Reads the agent's stdout from `events` until a line `{prefix}{index}`. Fails when
+    /// `pending`, the call that waits for the constructor, finishes first.
+    async fn wait<F>(
+        events: &mut UnboundedReceiver<LogEvent>,
+        pending: &mut F,
+        prefix: &str,
+    ) -> anyhow::Result<Self>
+    where
+        F: Future + Unpin,
+        F::Output: std::fmt::Debug,
+    {
+        let mut stdout = String::new();
+        loop {
+            tokio::select! {
+                biased;
+                response = &mut *pending => {
+                    anyhow::bail!("the call returned before the constructor printed {prefix:?}: {response:?}")
+                }
+                event = events.recv() => {
+                    let event = event.ok_or_else(|| anyhow::anyhow!("the agent output closed"))?;
+                    if let AgentEvent::StdOut { bytes, invocation_id, .. } =
+                        AgentEvent::try_from(event).map_err(anyhow::Error::msg)?
+                    {
+                        stdout.push_str(&String::from_utf8(bytes)?);
+                        if let Some(promise_index) = stdout.lines().find_map(|line| {
+                            line.strip_prefix(prefix).and_then(|index| index.parse::<u64>().ok())
+                        }) {
+                            return Ok(Self { promise_index, invocation_id });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Completes the promise of `agent`, with the agent's current fingerprint.
+    async fn complete(
+        &self,
+        executor: &TestWorkerExecutor,
+        agent: &OwnedAgentId,
+    ) -> anyhow::Result<()> {
+        executor
+            .complete_promise(
+                &agent.environment_id,
+                &PromiseId {
+                    agent_id: agent.agent_id,
+                    fingerprint: executor.get_worker_metadata(agent).await?.fingerprint,
+                    oplog_idx: OplogIndex::from_u64(self.promise_index),
+                },
+                vec![],
+            )
+            .await
+    }
+}
+
+/// Wraps the component service so that `load` can hold or fail the next component load.
+fn gated_component_service(load: &Arc<ComponentLoadGate>) -> TestExecutorOverrides {
+    TestExecutorOverrides {
+        wrap_component_service: Some(Arc::new({
+            let load = load.clone();
+            move |inner| {
+                Arc::new(GatedComponentService {
+                    inner,
+                    gate: load.clone(),
+                })
+            }
+        })),
         ..Default::default()
     }
 }
@@ -117,232 +230,183 @@ mod create_config_admission;
 #[path = "invocation_receipts.rs"]
 mod invocation_receipts;
 
+/// A constructor that calls its own agent through RPC is rejected, and it records no method
+/// invocation.
 #[test]
 #[timeout("3m")]
-async fn constructor_self_schedule_survives_restart_but_self_call_is_rejected(
+async fn constructor_self_call_is_rejected(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_counters")] component: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use golem_api_grpc::proto::golem::workerexecutor::v1::{
-        CreateWorkerRequest, InvocationLifecycleState, create_worker_response,
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start_with_overrides(
+        deps,
+        last_unique_id,
+        component,
+        TestExecutorOverrides::default(),
+    )
+    .await?;
+    let key = agent_key!("ConstructorCalls", "constructor-calls-true", true);
+    let id = crate::agent::keyed_agent_id(component.environment_id, &key);
+    let request = CreateWorkerRequest {
+        idempotency_key: None,
+        ..system_create_request(&executor, &component.id, &key)?
     };
-    use golem_common::model::{AgentEvent, PromiseId};
+    let prepared = executor.send_prepare_worker(request.clone()).await?;
+    assert!(prepared.is_ok(), "{prepared:?}");
 
-    let context = TestContext::new(last_unique_id);
-    let mut executor =
-        start_with_overrides(deps, &context, TestExecutorOverrides::default()).await?;
-    let stored = executor
-        .component_dep(&context.default_environment_id, component)
-        .store()
-        .await?;
-    for self_call in [false, true] {
-        let name = format!("constructor-calls-{self_call}");
-        let key = agent_key!("ConstructorCalls", name.clone(), self_call);
-        let id = crate::agent::keyed_agent_id(stored.environment_id, &key);
-        let request = CreateWorkerRequest {
-            constructor: Some(crate::agent::proto_agent_key(&key)?),
-            component_id: Some(stored.id.into()),
-            component_owner_account_id: Some(context.account_id.into()),
-            environment_id: Some(stored.environment_id.into()),
-            ignore_already_existing: true,
-            auth_ctx: Some(AuthCtx::System.into()),
-            caller: Some(callers::anonymous().into()),
-            ..Default::default()
-        };
-        let prepared = executor
-            .client
-            .clone()
-            .prepare_worker(request.clone())
-            .await?
-            .into_inner();
-        assert!(matches!(
-            prepared.result,
-            Some(create_worker_response::Result::Success(_))
-        ));
-        let mut events = executor.capture_output(&id).await?;
-        let mut client = executor.client.clone();
-        let mut create = Box::pin(client.create_worker(request.clone()));
-        if self_call {
-            let response = tokio::time::timeout(Duration::from_secs(20), create)
-                .await??
-                .into_inner();
-            let error = match response.result {
-                Some(create_worker_response::Result::Failure(error)) => {
-                    WorkerExecutorError::try_from(error).map_err(anyhow::Error::msg)?
-                }
-                other => anyhow::bail!("self call returned {other:?}"),
-            };
-            assert!(
-                error
-                    .to_string()
-                    .contains("RPC calls to the same agent are not supported"),
-                "{error}"
-            );
-            let history = executor.stored_oplog(&id.agent_id).await;
-            assert_constructor_identity(&history);
-            assert!(!history.iter().any(|entry| matches!(entry,
-                OplogEntry::AgentInvocationStarted { operation, .. }
-                if matches!(operation.as_ref(), InvocationRequestOperation::AgentMethod { .. })
-            )));
-            continue;
-        }
-        let mut stdout = String::new();
-        let (promise_index, output_invocation_id) = loop {
-            tokio::select! {
-                biased;
-                response = &mut create => anyhow::bail!("constructor returned before gate: {response:?}"),
-                event = events.recv() => {
-                    let event = event.ok_or_else(|| anyhow::anyhow!("constructor output closed"))?;
-                    if let AgentEvent::StdOut { bytes, invocation_id, .. } = AgentEvent::try_from(event).map_err(anyhow::Error::msg)? {
-                        stdout.push_str(&String::from_utf8(bytes)?);
-                        if let Some(index) = stdout.lines().find_map(|line| line.strip_prefix("constructor-calls:promise:").and_then(|s| s.parse::<u64>().ok())) {
-                            break (index, invocation_id);
-                        }
-                    }
-                }
+    let error = within(
+        CALL_TIMEOUT,
+        "the self-calling create",
+        executor.send_create_worker(request),
+    )
+    .await??
+    .expect_err("a constructor that calls its own agent must fail the create");
+    assert!(
+        error
+            .to_string()
+            .contains("RPC calls to the same agent are not supported"),
+        "{error}"
+    );
+
+    let history = executor.stored_oplog(&id.agent_id).await;
+    assert_constructor_identity(&history);
+    assert!(!history.iter().any(|entry| matches!(entry,
+        OplogEntry::AgentInvocationStarted { operation, .. }
+        if matches!(operation.as_ref(), InvocationRequestOperation::AgentMethod { .. })
+    )));
+    Ok(())
+}
+
+/// A constructor schedules a method on its own agent, then waits on a promise. The schedule is
+/// durable before the gate, survives a restart, and the scheduled method starts only after the
+/// constructor's result and settlement.
+#[test]
+#[timeout("3m")]
+async fn constructor_self_schedule_survives_restart(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_counters")] component: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start_with_overrides(
+        deps,
+        last_unique_id,
+        component,
+        TestExecutorOverrides::default(),
+    )
+    .await?;
+    let name = "constructor-calls-false";
+    let key = agent_key!("ConstructorCalls", name, false);
+    let id = crate::agent::keyed_agent_id(component.environment_id, &key);
+    let request = CreateWorkerRequest {
+        idempotency_key: None,
+        ..system_create_request(&executor, &component.id, &key)?
+    };
+    let prepared = executor.send_prepare_worker(request.clone()).await?;
+    assert!(prepared.is_ok(), "{prepared:?}");
+
+    // The constructor schedules its method, then blocks on its promise.
+    let mut events = executor.capture_output(&id).await?;
+    let mut create = Box::pin(executor.send_create_worker(request.clone()));
+    let gate =
+        ConstructorGate::wait(&mut events, &mut create, "constructor-calls:promise:").await?;
+    let history = executor.stored_oplog(&id.agent_id).await;
+    let constructor_id = assert_constructor_identity(&history);
+    assert_eq!(
+        gate.invocation_id,
+        Some(constructor_id),
+        "constructor stdout carries its invocation ID"
+    );
+    let scheduled = history
+        .iter()
+        .filter_map(|entry| match entry {
+            OplogEntry::PendingAgentInvocation {
+                invocation_id,
+                operation,
+                not_before: Some(_),
+                ..
+            } if matches!(
+                operation.as_ref(),
+                InvocationRequestOperation::AgentMethod { .. }
+            ) =>
+            {
+                Some(*invocation_id)
             }
-        };
-        let history = executor.stored_oplog(&id.agent_id).await;
-        let constructor_id = assert_constructor_identity(&history);
-        assert_eq!(
-            output_invocation_id,
-            Some(constructor_id),
-            "constructor stdout carries its invocation ID"
-        );
-        let scheduled = history
-            .iter()
-            .filter_map(|entry| match entry {
-                OplogEntry::PendingAgentInvocation {
-                    invocation_id,
-                    operation,
-                    not_before: Some(_),
-                    ..
-                } if matches!(
-                    operation.as_ref(),
-                    InvocationRequestOperation::AgentMethod { .. }
-                ) =>
-                {
-                    Some(*invocation_id)
-                }
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(
-            scheduled.len(),
-            1,
-            "schedule accepted durably before the gate"
-        );
-        assert!(!history.iter().any(|entry| matches!(entry,
-            OplogEntry::AgentInvocationStarted { invocation_id, .. } if *invocation_id == scheduled[0]
-        )));
-        let fingerprint = executor.get_worker_metadata(&id).await?.fingerprint;
-        let constructor = executor
-            .get_invocation(&id.agent_id, id.environment_id, constructor_id)
-            .await?
-            .map_err(|error| anyhow::anyhow!("{error:?}"))?
-            .expect("blocked constructor is readable");
-        assert!(
-            matches!(
-                InvocationLifecycleState::try_from(constructor.state),
-                Ok(InvocationLifecycleState::Running | InvocationLifecycleState::Waiting)
-            ),
-            "{constructor:?}"
-        );
-        drop(create);
-        drop(events);
-        drop(client);
-        drop(executor);
-        executor = start_with_overrides(deps, &context, TestExecutorOverrides::default()).await?;
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        scheduled.len(),
+        1,
+        "schedule accepted durably before the gate"
+    );
+    assert!(history.invocation(&scheduled[0]).started.is_empty());
+    let constructor = executor
+        .get_invocation(&id.agent_id, id.environment_id, constructor_id)
+        .await?
+        .map_err(|error| anyhow::anyhow!("{error:?}"))?
+        .expect("blocked constructor is readable");
+    assert!(
+        matches!(
+            InvocationLifecycleState::try_from(constructor.state),
+            Ok(InvocationLifecycleState::Running | InvocationLifecycleState::Waiting)
+        ),
+        "{constructor:?}"
+    );
+
+    // After a restart the promise completes, and the create joins the recorded constructor.
+    drop(create);
+    drop(events);
+    let executor = executor.restart(Teardown::Drop).await?;
+    gate.complete(&executor, &id).await?;
+    let created = executor.send_create_worker(request).await?;
+    assert!(created.is_ok(), "{created:?}");
+
+    // The constructor ran its downstream effect once, and the scheduled method ran after it.
+    assert_eq!(
         executor
-            .complete_promise(
-                &id.environment_id,
-                &PromiseId {
-                    agent_id: id.agent_id,
-                    fingerprint,
-                    oplog_idx: OplogIndex::from_u64(promise_index),
-                },
-                vec![],
-            )
-            .await?;
-        let created = executor
-            .client
-            .clone()
-            .create_worker(request)
-            .await?
-            .into_inner();
-        assert!(matches!(
-            created.result,
-            Some(create_worker_response::Result::Success(_))
-        ));
-        assert_eq!(
-            executor
-                .invoke_and_await_agent(&stored, &key, "increment", data_value!())
-                .await?
-                .into_typed::<u32>()?,
-            2
-        );
-        let effect = agent_key!("Counter", format!("{name}-constructor-effect"));
-        assert_eq!(
-            executor
-                .invoke_and_await_agent(&stored, &effect, "count", data_value!())
-                .await?
-                .into_typed::<u32>()?,
-            1
-        );
-        assert_eq!(
-            executor
-                .invoke_and_await_agent(&stored, &effect, "increment", data_value!())
-                .await?
-                .into_typed::<u32>()?,
-            2
-        );
-        let history = executor.stored_oplog(&id.agent_id).await;
-        assert_eq!(assert_constructor_identity(&history), constructor_id);
-        let terminals = history
-            .iter()
-            .enumerate()
-            .filter_map(|(index, entry)| match entry {
-                OplogEntry::AgentInvocationFinished { invocation_id, .. }
-                    if *invocation_id == constructor_id =>
-                {
-                    Some(index)
-                }
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        let settlements = history
-            .iter()
-            .enumerate()
-            .filter_map(|(index, entry)| match entry {
-                OplogEntry::AgentInvocationSettled { invocation_id, .. }
-                    if *invocation_id == constructor_id =>
-                {
-                    Some(index)
-                }
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        let starts = history
-            .iter()
-            .enumerate()
-            .filter_map(|(index, entry)| match entry {
-                OplogEntry::AgentInvocationStarted { invocation_id, .. }
-                    if *invocation_id == scheduled[0] =>
-                {
-                    Some(index)
-                }
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(terminals.len(), 1);
-        assert_eq!(settlements.len(), 1);
-        assert_eq!(starts.len(), 1);
-        assert!(
-            terminals[0] < settlements[0] && settlements[0] < starts[0],
-            "scheduled method starts after constructor result and settlement"
-        );
-    }
+            .invoke_and_await_typed::<u32>(&component, &key, "increment", data_value!())
+            .await?,
+        2
+    );
+    let effect = agent_key!("Counter", format!("{name}-constructor-effect"));
+    assert_eq!(
+        executor
+            .invoke_and_await_typed::<u32>(&component, &effect, "count", data_value!())
+            .await?,
+        1
+    );
+    assert_eq!(
+        executor
+            .invoke_and_await_typed::<u32>(&component, &effect, "increment", data_value!())
+            .await?,
+        2
+    );
+    let history = executor.stored_oplog(&id.agent_id).await;
+    assert_eq!(assert_constructor_identity(&history), constructor_id);
+    let constructor = history.invocation(&constructor_id);
+    let scheduled = history.invocation(&scheduled[0]);
+    assert_eq!(
+        (
+            constructor.finished.len(),
+            constructor.settled.len(),
+            scheduled.started.len()
+        ),
+        (1, 1, 1)
+    );
+    assert!(
+        constructor.finished[0] < constructor.settled[0]
+            && constructor.settled[0] < scheduled.started[0],
+        "scheduled method starts after constructor result and settlement"
+    );
     Ok(())
 }
 
@@ -353,12 +417,17 @@ async fn recreated_constructor_performs_its_own_downstream_effect(
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_counters")] component: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start_with_overrides(deps, &context, TestExecutorOverrides::default()).await?;
-    let stored = executor
-        .component_dep(&context.default_environment_id, component)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component: stored,
+        ..
+    } = ExecutorTest::start_with_overrides(
+        deps,
+        last_unique_id,
+        component,
+        TestExecutorOverrides::default(),
+    )
+    .await?;
     let name = "constructor-recreation".to_string();
     let key = agent_key!("ConstructorEffect", name.clone());
     let id = crate::agent::keyed_agent_id(stored.environment_id, &key);
@@ -367,16 +436,14 @@ async fn recreated_constructor_performs_its_own_downstream_effect(
     for expected in 1..=2 {
         assert_eq!(
             executor
-                .invoke_and_await_agent(&stored, &key, "observed", data_value!())
-                .await?
-                .into_typed::<u32>()?,
+                .invoke_and_await_typed::<u32>(&stored, &key, "observed", data_value!())
+                .await?,
             expected
         );
         assert_eq!(
             executor
-                .invoke_and_await_agent(&stored, &effect, "count", data_value!())
-                .await?
-                .into_typed::<u32>()?,
+                .invoke_and_await_typed::<u32>(&stored, &effect, "count", data_value!())
+                .await?,
             expected,
             "each constructor incarnation performs its own downstream increment"
         );
@@ -394,35 +461,23 @@ async fn warm_get_or_create_does_not_wait_for_oplog_maintenance(
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_counters")] component: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use golem_api_grpc::proto::golem::workerexecutor::v1::{
-        CreateWorkerRequest, create_worker_response,
-    };
-
-    let (executor, seed, _) = setup(last_unique_id, deps, component).await?;
+    let InitializationTest { executor, seed, .. } =
+        InitializationTest::start(last_unique_id, deps, component).await?;
     let metadata = seed.get_initial_worker_metadata();
     let oplog_service = seed.all().oplog_service();
     let _maintenance = oplog_service.lock_lifecycle(&seed.agent_id()).await;
-    let response = tokio::time::timeout(
-        Duration::from_secs(5),
-        executor.client.clone().prepare_worker(CreateWorkerRequest {
-            constructor: Some(crate::agent::proto_agent_key(&seed_key())?),
-            component_id: Some(metadata.component_id.into()),
-            component_owner_account_id: Some(metadata.created_by.into()),
-            environment_id: Some(metadata.environment_id.into()),
-            ignore_already_existing: true,
-            auth_ctx: Some(AuthCtx::System.into()),
-            caller: Some(callers::anonymous().into()),
-            ..Default::default()
-        }),
+    let request = CreateWorkerRequest {
+        idempotency_key: None,
+        ..system_create_request(&executor, &metadata.component_id, &seed_key())?
+    };
+    let success = within(
+        WARM_CREATE_TIMEOUT,
+        "the warm prepare_worker",
+        executor.send_prepare_worker(request),
     )
     .await??
-    .into_inner();
-    match response.result {
-        Some(create_worker_response::Result::Success(success)) => {
-            assert_eq!(success.instance_id.unwrap(), metadata.fingerprint.0.into());
-        }
-        other => anyhow::bail!("warm acquisition failed: {other:?}"),
-    }
+    .map_err(|error| anyhow::anyhow!("warm acquisition failed: {error:?}"))?;
+    assert_eq!(success.instance_id.unwrap(), metadata.fingerprint.0.into());
     Ok(())
 }
 
@@ -433,7 +488,8 @@ async fn fresh_ephemeral_streaming_preparation_skips_the_existence_lookup(
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_counters")] component: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    let (executor, seed, _) = setup(last_unique_id, deps, component).await?;
+    let InitializationTest { executor, seed, .. } =
+        InitializationTest::start(last_unique_id, deps, component).await?;
     let key = IdempotencyKey::fresh();
     let resolved = ephemeral_target(
         &seed,
@@ -550,41 +606,31 @@ async fn grpc_ephemeral_streaming_preparation_validates_freshness_and_reuses_the
     #[tagged_as("agent_counters")] component: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
     use golem_api_grpc::proto::golem::worker::InvocationFreshnessDisposition as ProtoFreshness;
-    use golem_api_grpc::proto::golem::workerexecutor::v1::{
-        CreateWorkerRequest, create_worker_response,
-    };
 
-    let (executor, seed, _) = setup(last_unique_id, deps, component).await?;
+    let InitializationTest {
+        executor,
+        seed,
+        worker_service,
+        ..
+    } = InitializationTest::start_with_worker_service(last_unique_id, deps, component).await?;
+    let worker_service = worker_service.expect("started with a worker service");
     let key = IdempotencyKey::fresh();
     let resolved = ephemeral_target(&seed, "fresh-grpc-streaming-preparation", &key);
     let target = resolved.owned_agent_id.agent_id;
     let mut request = CreateWorkerRequest {
-        constructor: Some(crate::agent::proto_agent_key(&agent_key!(
-            "EphemeralCounter",
-            "fresh-grpc-streaming-preparation"
-        ))?),
         unkeyed_id: Some(target.into()),
-        component_id: Some(seed.get_initial_worker_metadata().component_id.into()),
-        component_owner_account_id: Some(seed.get_initial_worker_metadata().created_by.into()),
-        environment_id: Some(seed.get_initial_worker_metadata().environment_id.into()),
-        ignore_already_existing: true,
-        auth_ctx: Some(AuthCtx::System.into()),
-        idempotency_key: Some(IdempotencyKey::fresh().into()),
         freshness_disposition: ProtoFreshness::KnownFresh as i32,
-        caller: Some(callers::anonymous().into()),
         invocation: Some(increment_invocation()),
-        ..Default::default()
+        ..system_create_request(
+            &executor,
+            &seed.get_initial_worker_metadata().component_id,
+            &agent_key!("EphemeralCounter", "fresh-grpc-streaming-preparation"),
+        )?
     };
-    let invalid = executor
-        .client
-        .clone()
-        .prepare_worker(request.clone())
-        .await?
-        .into_inner();
-    assert!(matches!(
-        invalid.result,
-        Some(create_worker_response::Result::Failure(_))
-    ));
+
+    // A KnownFresh preparation under another key, or with another method, records nothing.
+    let invalid = executor.send_prepare_worker(request.clone()).await?;
+    assert!(invalid.is_err(), "{invalid:?}");
     assert_eq!(
         executor.oplog_service_call_count(&target, "create_fresh"),
         0
@@ -592,16 +638,8 @@ async fn grpc_ephemeral_streaming_preparation_validates_freshness_and_reuses_the
 
     request.idempotency_key = Some(key.clone().into());
     request.invocation.as_mut().unwrap().method_name = Some("WRONG".into());
-    let rejected = executor
-        .client
-        .clone()
-        .create_worker(request.clone())
-        .await?
-        .into_inner();
-    assert!(matches!(
-        rejected.result,
-        Some(create_worker_response::Result::Failure(_))
-    ));
+    let rejected = executor.send_create_worker(request.clone()).await?;
+    assert!(rejected.is_err(), "{rejected:?}");
     assert!(executor.stored_oplog(&target).await.is_empty());
     assert_eq!(executor.instance_load_count(&target), 0);
     assert!(
@@ -612,17 +650,15 @@ async fn grpc_ephemeral_streaming_preparation_validates_freshness_and_reuses_the
         .await?
         .is_none()
     );
+
+    // The valid preparation creates the agent fresh, without an existence lookup.
     request.invocation = Some(increment_invocation());
-    let first = executor
-        .client
-        .clone()
-        .prepare_worker(request.clone())
+    let fingerprint = executor
+        .send_prepare_worker(request.clone())
         .await?
-        .into_inner();
-    let fingerprint = match first.result {
-        Some(create_worker_response::Result::Success(success)) => success.instance_id.unwrap(),
-        other => anyhow::bail!("prepare_worker failed: {other:?}"),
-    };
+        .map_err(|error| anyhow::anyhow!("prepare_worker failed: {error:?}"))?
+        .instance_id
+        .unwrap();
     assert_eq!(
         executor.oplog_service_call_count(&target, "create_fresh"),
         1
@@ -639,17 +675,14 @@ async fn grpc_ephemeral_streaming_preparation_validates_freshness_and_reuses_the
     assert_eq!(recorded.kind, CreateRequestKind::Unkeyed);
     assert_eq!(recorded.idempotency_key, Some(key));
 
+    // A MayExist retry reuses the fingerprint and creates nothing.
     request.freshness_disposition = ProtoFreshness::MayExist as i32;
-    let retry = executor
-        .client
-        .clone()
-        .prepare_worker(request)
+    let retry_fingerprint = executor
+        .send_prepare_worker(request)
         .await?
-        .into_inner();
-    let retry_fingerprint = match retry.result {
-        Some(create_worker_response::Result::Success(success)) => success.instance_id.unwrap(),
-        other => anyhow::bail!("prepare_worker retry failed: {other:?}"),
-    };
+        .map_err(|error| anyhow::anyhow!("prepare_worker retry failed: {error:?}"))?
+        .instance_id
+        .unwrap();
     assert_eq!(retry_fingerprint, fingerprint);
     assert_eq!(
         executor.oplog_service_call_count(&target, "create_fresh"),
@@ -668,12 +701,7 @@ async fn grpc_ephemeral_streaming_preparation_validates_freshness_and_reuses_the
     );
     let rpc_target = rpc_resolved.owned_agent_id.agent_id;
     let metadata = seed.get_initial_worker_metadata();
-    let remote = crate::fork::remote_rpc_preparing_on(
-        &executor,
-        metadata.created_by,
-        seed.all().worker_proxy(),
-        seed.all().shard_service(),
-    );
+    let remote = worker_service.remote_rpc(seed.all().shard_service());
     remote
         .create_demand(
             rpc_resolved,
@@ -711,10 +739,8 @@ async fn grpc_create_records_its_kind_key_and_caller(
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_counters")] component: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use golem_api_grpc::proto::golem::workerexecutor::v1::{
-        CreateWorkerRequest, create_worker_response,
-    };
-    let (executor, seed, _) = setup(last_unique_id, deps, component).await?;
+    let InitializationTest { executor, seed, .. } =
+        InitializationTest::start(last_unique_id, deps, component).await?;
     let metadata = seed.get_initial_worker_metadata();
     let caller = callers::agent(seed.agent_id(), metadata.agent_type_name.clone().unwrap());
     for (name, ignore_already_existing, kind) in [
@@ -724,37 +750,16 @@ async fn grpc_create_records_its_kind_key_and_caller(
         let id = target(&seed, name);
         let key = IdempotencyKey::fresh();
         let response = executor
-            .client
-            .clone()
-            .create_worker(CreateWorkerRequest {
-                constructor: Some(crate::agent::proto_agent_key(&id.key)?),
-                component_id: Some(metadata.component_id.into()),
-                component_owner_account_id: Some(metadata.created_by.into()),
-                environment_id: Some(metadata.environment_id.into()),
+            .send_create_worker(CreateWorkerRequest {
                 ignore_already_existing,
-                auth_ctx: Some(AuthCtx::System.into()),
                 caller: Some(caller.clone().into()),
                 idempotency_key: Some(key.clone().into()),
-                ..Default::default()
+                ..system_create_request(&executor, &metadata.component_id, &id.key)?
             })
-            .await?
-            .into_inner();
-        assert!(
-            matches!(
-                response.result,
-                Some(create_worker_response::Result::Success(_))
-            ),
-            "{name}: {response:?}"
-        );
-        let requests = executor
-            .stored_oplog(&id.agent_id)
-            .await
-            .into_iter()
-            .filter_map(|entry| match entry {
-                OplogEntry::Create { parameters, .. } => Some(parameters.create_request),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
+            .await?;
+        assert!(response.is_ok(), "{name}: {response:?}");
+        let history = executor.stored_oplog(&id.agent_id).await;
+        let requests = history.create_requests();
         assert_eq!(requests.len(), 1, "{name}");
         assert_eq!(requests[0].kind, kind, "{name}");
         assert_eq!(requests[0].idempotency_key, Some(key), "{name}");
@@ -770,184 +775,110 @@ async fn grpc_create_waits_for_prepared_constructor(
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_counters")] component: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use golem_api_grpc::proto::golem::workerexecutor::v1::{
-        CreateWorkerRequest, create_worker_response,
-    };
-    use golem_common::model::{AgentEvent, PromiseId};
-
-    let context = TestContext::new(last_unique_id);
-    let executor = start_with_overrides(deps, &context, TestExecutorOverrides::default()).await?;
-    let stored = executor
-        .component_dep(&context.default_environment_id, component)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component: stored,
+        ..
+    } = ExecutorTest::start_with_overrides(
+        deps,
+        last_unique_id,
+        component,
+        TestExecutorOverrides::default(),
+    )
+    .await?;
     let seed = seed_worker(&executor, &stored).await?;
     let name = agent_key!("ConstructorProbe", "grpc-constructor-gate", false, true);
     let metadata = seed.get_initial_worker_metadata();
     let id = crate::agent::keyed_agent_id(metadata.environment_id, &name);
-    let request = CreateWorkerRequest {
-        constructor: Some(crate::agent::proto_agent_key(&name)?),
-        component_id: Some(metadata.component_id.into()),
-        component_owner_account_id: Some(metadata.created_by.into()),
-        environment_id: Some(metadata.environment_id.into()),
-        ignore_already_existing: true,
-        auth_ctx: Some(AuthCtx::System.into()),
-        idempotency_key: Some(IdempotencyKey::fresh().into()),
-        caller: Some(callers::anonymous().into()),
-        ..Default::default()
-    };
-    let prepared = executor
-        .client
-        .clone()
-        .prepare_worker(request.clone())
-        .await?
-        .into_inner();
-    assert!(matches!(
-        prepared.result,
-        Some(create_worker_response::Result::Success(_))
-    ));
-    let mut events = executor.capture_output(&id).await?;
-    let mut client = executor.client.clone();
-    let create = client.create_worker(request.clone());
-    tokio::pin!(create);
-    let mut stdout = String::new();
-    let promise_index = loop {
-        tokio::select! {
-            biased;
-            response = &mut create => anyhow::bail!("create returned before its constructor gate: {:?}", response?),
-            event = events.recv() => {
-                let event = event.ok_or_else(|| anyhow::anyhow!("constructor output closed"))?;
-                if let AgentEvent::StdOut { bytes, .. } = AgentEvent::try_from(event).map_err(anyhow::Error::msg)? {
-                    stdout.push_str(&String::from_utf8(bytes)?);
-                    if let Some(index) = stdout.lines().find_map(|line| line.strip_prefix("constructor-probe:promise:").and_then(|s| s.parse::<u64>().ok())) {
-                        break index;
-                    }
-                }
-            }
-        }
-    };
+    let request = system_create_request(&executor, &metadata.component_id, &name)?;
+    let fingerprint = create_waits_for_constructor_gate(&executor, &id, request.clone()).await?;
+    drop(seed);
+
+    // After a restart, a create observes the durable constructor result while the component
+    // that the reconstruction needs is still withheld.
+    let load = Arc::new(ComponentLoadGate::new());
+    load.arm();
+    let executor = executor
+        .restart_with(Teardown::Drop, gated_component_service(&load))
+        .await?;
+    executor.resume(&id, false).await?;
+    within(CALL_TIMEOUT, "the withheld component load", load.entered()).await?;
+    let before_create = executor.stored_oplog(&id.agent_id).await;
+    let retried = within(
+        CALL_TIMEOUT,
+        "the create during reconstruction",
+        executor.send_create_worker(request),
+    )
+    .await??;
+    assert!(
+        matches!(&retried, Ok(success) if success.instance_id == fingerprint),
+        "{retried:?}"
+    );
+    assert_eq!(executor.stored_oplog(&id.agent_id).await, before_create);
+
+    // Once the component loads, the agent runs a method; the constructor stays the one that
+    // ran before the restart.
+    load.release();
+    let result = executor
+        .invoke_and_await_typed::<u32>(&stored, &name, "increment", data_value!())
+        .await?;
+    assert_eq!(result, 1);
+    let settled = executor.stored_oplog(&id.agent_id).await;
+    assert_eq!(
+        settled.invocation_counts(),
+        InvocationCounts {
+            pending: 2,
+            started: 2,
+            finished: 2
+        },
+        "the constructor and one method"
+    );
+    Ok(())
+}
+
+/// The first phase of `grpc_create_waits_for_prepared_constructor`: a prepared constructor
+/// blocks on its promise, and the create returns only after the promise completes. Returns the
+/// constructed agent's fingerprint.
+async fn create_waits_for_constructor_gate(
+    executor: &TestWorkerExecutor,
+    id: &OwnedAgentId,
+    request: CreateWorkerRequest,
+) -> anyhow::Result<Option<golem_schema::proto::golem::common::Uuid>> {
+    let prepared = executor.send_prepare_worker(request.clone()).await?;
+    assert!(prepared.is_ok(), "{prepared:?}");
+    let mut events = executor.capture_output(id).await?;
+    let mut create = Box::pin(executor.send_create_worker(request.clone()));
+    let gate =
+        ConstructorGate::wait(&mut events, &mut create, "constructor-probe:promise:").await?;
     assert!(
         poll!(create.as_mut()).is_pending(),
         "create returned before promise completion"
     );
-    executor
-        .complete_promise(
-            &id.environment_id,
-            &PromiseId {
-                agent_id: id.agent_id,
-                fingerprint: executor.get_worker_metadata(&id).await?.fingerprint,
-                oplog_idx: OplogIndex::from_u64(promise_index),
-            },
-            vec![],
-        )
-        .await?;
-    let created = create.await?.into_inner();
-    let fingerprint = match created.result {
-        Some(create_worker_response::Result::Success(success)) => success.instance_id,
-        other => anyhow::bail!("constructor completion failed: {other:?}"),
-    };
-    let retried = executor
-        .client
-        .clone()
-        .create_worker(request.clone())
+    gate.complete(executor, id).await?;
+    let fingerprint = create
         .await?
-        .into_inner();
+        .map_err(|error| anyhow::anyhow!("constructor completion failed: {error:?}"))?
+        .instance_id;
+
+    // A repeated create joins the same incarnation, and the constructor ran once.
+    let retried = executor.send_create_worker(request).await?;
     assert!(
-        matches!(retried.result, Some(create_worker_response::Result::Success(success)) if success.instance_id == fingerprint)
+        matches!(&retried, Ok(success) if success.instance_id == fingerprint),
+        "{retried:?}"
     );
     let history = executor.stored_oplog(&id.agent_id).await;
     let constructor_id = assert_constructor_identity(&history);
-    assert_eq!(history.iter().filter(|entry| matches!(entry,
-        OplogEntry::AgentInvocationFinished { invocation_id, .. } if *invocation_id == constructor_id
-    )).count(), 1);
+    assert_eq!(history.invocation(&constructor_id).finished.len(), 1);
     assert_eq!(
-        history
-            .iter()
-            .filter(|entry| matches!(entry, OplogEntry::AgentInvocationStarted { .. }))
-            .count(),
-        1
-    );
-    assert_eq!(
-        history
-            .iter()
-            .filter(|entry| matches!(entry, OplogEntry::PendingAgentInvocation { .. }))
-            .count(),
-        1
-    );
-    assert_eq!(
-        history
-            .iter()
-            .filter(|entry| matches!(entry, OplogEntry::AgentInvocationFinished { .. }))
-            .count(),
-        1
-    );
-    let context = executor.context.clone();
-    drop(events);
-    drop(seed);
-    drop(executor);
-
-    let load = Arc::new(crate::active_agents::ComponentLoadGate::new());
-    load.arm();
-    let executor = start_with_overrides(
-        deps,
-        &context,
-        TestExecutorOverrides {
-            wrap_component_service: Some(Arc::new({
-                let load = load.clone();
-                move |inner| {
-                    Arc::new(crate::active_agents::GatedComponentService {
-                        inner,
-                        gate: load.clone(),
-                    })
-                }
-            })),
-            ..Default::default()
+        history.invocation_counts(),
+        InvocationCounts {
+            pending: 1,
+            started: 1,
+            finished: 1
         },
-    )
-    .await?;
-    // Start a real reconstruction, but withhold the component needed to build its Store.
-    // Create observes the durable constructor result, not the runtime's readiness.
-    executor.resume(&id, false).await?;
-    tokio::time::timeout(Duration::from_secs(20), load.entered()).await?;
-    let before_create = executor.stored_oplog(&id.agent_id).await;
-    let retried = tokio::time::timeout(
-        Duration::from_secs(20),
-        executor.client.clone().create_worker(request),
-    )
-    .await??
-    .into_inner();
-    assert!(
-        matches!(retried.result, Some(create_worker_response::Result::Success(success)) if success.instance_id == fingerprint)
+        "one constructor: reserved, started and finished once"
     );
-    assert_eq!(executor.stored_oplog(&id.agent_id).await, before_create);
-    load.release();
-    let result = executor
-        .invoke_and_await_agent(&stored, &name, "increment", data_value!())
-        .await?;
-    assert_eq!(result.into_typed::<u32>()?, 1);
-    let settled = executor.stored_oplog(&id.agent_id).await;
-    assert_eq!(
-        settled
-            .iter()
-            .filter(|entry| matches!(entry, OplogEntry::PendingAgentInvocation { .. }))
-            .count(),
-        2
-    );
-    assert_eq!(
-        settled
-            .iter()
-            .filter(|entry| matches!(entry, OplogEntry::AgentInvocationStarted { .. }))
-            .count(),
-        2
-    );
-    assert_eq!(
-        settled
-            .iter()
-            .filter(|entry| matches!(entry, OplogEntry::AgentInvocationFinished { .. }))
-            .count(),
-        2
-    );
-    Ok(())
+    Ok(fingerprint)
 }
 
 #[test]
@@ -957,59 +888,27 @@ async fn grpc_create_keeps_startup_failure_out_of_constructor_results(
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_counters")] component: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use golem_api_grpc::proto::golem::workerexecutor::v1::{
-        CreateWorkerRequest, create_worker_response,
-    };
     use golem_common::model::oplog::OplogErrorKind;
 
-    let context = TestContext::new(last_unique_id);
-    let load = Arc::new(crate::active_agents::ComponentLoadGate::new());
-    let executor = start_with_overrides(
+    let load = Arc::new(ComponentLoadGate::new());
+    let ExecutorTest {
+        executor,
+        component: stored,
+        ..
+    } = ExecutorTest::start_with_overrides(
         deps,
-        &context,
-        TestExecutorOverrides {
-            wrap_component_service: Some(Arc::new({
-                let load = load.clone();
-                move |inner| {
-                    Arc::new(crate::active_agents::GatedComponentService {
-                        inner,
-                        gate: load.clone(),
-                    })
-                }
-            })),
-            ..Default::default()
-        },
+        last_unique_id,
+        component,
+        gated_component_service(&load),
     )
     .await?;
-    let stored = executor
-        .component_dep(&context.default_environment_id, component)
-        .store()
-        .await?;
     let name = agent_key!("Counter", "grpc-startup-failure");
     let owned = crate::agent::keyed_agent_id(stored.environment_id, &name);
     let id = owned.agent_id;
-    let request = CreateWorkerRequest {
-        constructor: Some(crate::agent::proto_agent_key(&name)?),
-        component_id: Some(stored.id.into()),
-        component_owner_account_id: Some(context.account_id.into()),
-        environment_id: Some(context.default_environment_id.into()),
-        ignore_already_existing: true,
-        auth_ctx: Some(AuthCtx::System.into()),
-        idempotency_key: Some(IdempotencyKey::fresh().into()),
-        caller: Some(callers::anonymous().into()),
-        ..Default::default()
-    };
+    let request = system_create_request(&executor, &stored.id, &name)?;
     // Acquisition and constructor reservation succeed before the runtime's component get fails.
-    let prepared = executor
-        .client
-        .clone()
-        .prepare_worker(request.clone())
-        .await?
-        .into_inner();
-    assert!(matches!(
-        prepared.result,
-        Some(create_worker_response::Result::Success(_))
-    ));
+    let prepared = executor.send_prepare_worker(request.clone()).await?;
+    assert!(prepared.is_ok(), "{prepared:?}");
     let worker = executor
         .active_agent(&owned)
         .await
@@ -1040,12 +939,12 @@ async fn grpc_create_keeps_startup_failure_out_of_constructor_results(
     };
     load.fail_next(injected.clone());
     Worker::start_if_needed(worker.clone()).await?;
-    tokio::time::timeout(Duration::from_secs(20), load.entered()).await?;
+    within(CALL_TIMEOUT, "the failing component load", load.entered()).await?;
     load.release();
 
     // Stop cleanup caches an operational error under the pending constructor's key. It is not
     // a durable constructor result, even though the warm lookup reports a complete failure.
-    let cached = tokio::time::timeout(Duration::from_secs(20), async {
+    let cached = within(CALL_TIMEOUT, "the cached startup failure", async {
         loop {
             if let LookupResult::Complete(Err(error)) =
                 worker.lookup_invocation_result(&keys[0]).await?
@@ -1074,18 +973,13 @@ async fn grpc_create_keeps_startup_failure_out_of_constructor_results(
             .is_none(),
         "the synthetic warm failure must not have a durable constructor result"
     );
-    let response = tokio::time::timeout(
-        Duration::from_secs(20),
-        executor.client.clone().create_worker(request),
+    let error = within(
+        CALL_TIMEOUT,
+        "the create after the startup failure",
+        executor.send_create_worker(request),
     )
     .await??
-    .into_inner();
-    let error = match response.result {
-        Some(create_worker_response::Result::Failure(error)) => {
-            WorkerExecutorError::try_from(error).map_err(anyhow::Error::msg)?
-        }
-        other => anyhow::bail!("startup failure returned success: {other:?}"),
-    };
+    .expect_err("a startup failure must fail the create");
     assert!(
         matches!(
             error,
@@ -1118,48 +1012,30 @@ async fn grpc_create_reports_recorded_constructor_failure(
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_counters")] component: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use golem_api_grpc::proto::golem::workerexecutor::v1::{
-        CreateWorkerRequest, create_worker_response,
-    };
     use golem_common::model::AgentStatus;
 
-    let (mut executor, seed, _) = setup(last_unique_id, deps, component).await?;
+    let InitializationTest {
+        mut executor, seed, ..
+    } = InitializationTest::start(last_unique_id, deps, component).await?;
     let name = agent_key!("ConstructorProbe", "grpc-constructor-failure", true, false);
     let metadata = seed.get_initial_worker_metadata();
     let id = crate::agent::keyed_agent_id(metadata.environment_id, &name);
-    let request = CreateWorkerRequest {
-        constructor: Some(crate::agent::proto_agent_key(&name)?),
-        component_id: Some(metadata.component_id.into()),
-        component_owner_account_id: Some(metadata.created_by.into()),
-        environment_id: Some(metadata.environment_id.into()),
-        ignore_already_existing: true,
-        auth_ctx: Some(AuthCtx::System.into()),
-        idempotency_key: Some(IdempotencyKey::fresh().into()),
-        caller: Some(callers::anonymous().into()),
-        ..Default::default()
-    };
-    let context = executor.context.clone();
+    let request = system_create_request(&executor, &metadata.component_id, &name)?;
     drop(seed);
+
+    // Two warm attempts and one after a restart report the same failure and change nothing.
     let mut first_error = None;
     let mut recorded_history = None;
     for attempt in 0..3 {
         if attempt == 2 {
-            drop(executor);
-            executor =
-                start_with_overrides(deps, &context, TestExecutorOverrides::default()).await?;
+            executor = executor
+                .restart_with(Teardown::Drop, TestExecutorOverrides::default())
+                .await?;
         }
-        let result = executor
-            .client
-            .clone()
-            .create_worker(request.clone())
+        let error = executor
+            .send_create_worker(request.clone())
             .await?
-            .into_inner();
-        let error = match result.result {
-            Some(create_worker_response::Result::Failure(error)) => {
-                WorkerExecutorError::try_from(error).map_err(anyhow::Error::msg)?
-            }
-            other => anyhow::bail!("failed constructor returned success: {other:?}"),
-        };
+            .expect_err("a failed constructor must fail the create");
         match &error {
             WorkerExecutorError::AgentCreationFailed { agent_id, details } => {
                 assert_eq!(agent_id, &id.agent_id);
@@ -1176,7 +1052,7 @@ async fn grpc_create_reports_recorded_constructor_failure(
             first_error = Some(error);
         }
         executor
-            .wait_for_status(&id, AgentStatus::Failed, Duration::from_secs(20))
+            .wait_for_status(&id, AgentStatus::Failed, CALL_TIMEOUT)
             .await?;
         let history = executor.stored_oplog(&id.agent_id).await;
         assert_constructor_identity(&history);
@@ -1190,22 +1066,16 @@ async fn grpc_create_reports_recorded_constructor_failure(
         }
     }
     executor
-        .wait_for_status(&id, AgentStatus::Failed, Duration::from_secs(20))
+        .wait_for_status(&id, AgentStatus::Failed, CALL_TIMEOUT)
         .await?;
-    let history = executor.stored_oplog(&id.agent_id).await;
+    let counts = executor
+        .stored_oplog(&id.agent_id)
+        .await
+        .invocation_counts();
     assert_eq!(
-        history
-            .iter()
-            .filter(|entry| matches!(entry, OplogEntry::AgentInvocationStarted { .. }))
-            .count(),
-        1
-    );
-    assert_eq!(
-        history
-            .iter()
-            .filter(|entry| matches!(entry, OplogEntry::PendingAgentInvocation { .. }))
-            .count(),
-        1
+        (counts.pending, counts.started),
+        (1, 1),
+        "the constructor was reserved and started once"
     );
     Ok(())
 }
@@ -1217,66 +1087,47 @@ async fn grpc_create_keeps_constructor_success_after_a_later_method_failure(
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_counters")] fixture: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use golem_api_grpc::proto::golem::workerexecutor::v1::{
-        CreateWorkerRequest, create_worker_response,
-    };
     use golem_common::model::AgentStatus;
 
-    let context = TestContext::new(last_unique_id);
-    let mut executor =
-        start_with_overrides(deps, &context, TestExecutorOverrides::default()).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, fixture)
-        .store()
-        .await?;
+    let ExecutorTest {
+        mut executor,
+        component,
+        ..
+    } = ExecutorTest::start_with_overrides(
+        deps,
+        last_unique_id,
+        fixture,
+        TestExecutorOverrides::default(),
+    )
+    .await?;
     let name = agent_key!("FailingCounter", "constructor-outcome-after-method-failure");
     let id = crate::agent::keyed_agent_id(component.environment_id, &name);
-    let request = CreateWorkerRequest {
-        constructor: Some(crate::agent::proto_agent_key(&name)?),
-        component_id: Some(component.id.into()),
-        component_owner_account_id: Some(context.account_id.into()),
-        environment_id: Some(context.default_environment_id.into()),
-        ignore_already_existing: true,
-        auth_ctx: Some(AuthCtx::System.into()),
-        idempotency_key: Some(IdempotencyKey::fresh().into()),
-        caller: Some(callers::anonymous().into()),
-        ..Default::default()
-    };
-    let response = executor
-        .client
-        .clone()
-        .create_worker(request.clone())
+    let request = system_create_request(&executor, &component.id, &name)?;
+    let fingerprint = executor
+        .send_create_worker(request.clone())
         .await?
-        .into_inner();
-    let fingerprint = match response.result {
-        Some(create_worker_response::Result::Success(success)) => success.instance_id,
-        other => anyhow::bail!("initial construction did not succeed: {other:?}"),
-    };
+        .map_err(|error| anyhow::anyhow!("initial construction did not succeed: {error:?}"))?
+        .instance_id;
+
+    // A later method fails the agent.
     let failure = executor
         .invoke_and_await_agent(&component, &name, "add", data_value!(99_u64))
         .await;
     assert!(failure.is_err(), "the control method must fail");
     executor
-        .wait_for_status(&id, AgentStatus::Failed, Duration::from_secs(20))
+        .wait_for_status(&id, AgentStatus::Failed, CALL_TIMEOUT)
         .await?;
     let settled = executor.stored_oplog(&id.agent_id).await;
+
+    // A warm and a cold create still report the constructor's success and change nothing.
     for cold in [false, true] {
         if cold {
-            executor.shutdown_and_wait_for_invocation_loops().await?;
-            drop(executor);
-            executor =
-                start_with_overrides(deps, &context, TestExecutorOverrides::default()).await?;
+            executor = executor.restart(Teardown::Shutdown).await?;
         }
-        let response = executor
-            .client
-            .clone()
-            .create_worker(request.clone())
-            .await?
-            .into_inner();
+        let response = executor.send_create_worker(request.clone()).await?;
         assert!(
-            matches!(response.result, Some(create_worker_response::Result::Success(success))
-            if success.instance_id == fingerprint),
-            "a later method failure replaced constructor success (cold={cold})"
+            matches!(&response, Ok(success) if success.instance_id == fingerprint),
+            "a later method failure replaced constructor success (cold={cold}): {response:?}"
         );
         assert_eq!(executor.stored_oplog(&id.agent_id).await, settled);
     }
@@ -1290,50 +1141,31 @@ async fn grpc_create_reports_constructor_exit_without_restarting_it(
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_counters")] fixture: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use golem_api_grpc::proto::golem::workerexecutor::v1::{
-        CreateWorkerRequest, create_worker_response,
-    };
-
-    let context = TestContext::new(last_unique_id);
-    let mut executor =
-        start_with_overrides(deps, &context, TestExecutorOverrides::default()).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, fixture)
-        .store()
-        .await?;
+    let ExecutorTest {
+        mut executor,
+        component,
+        ..
+    } = ExecutorTest::start_with_overrides(
+        deps,
+        last_unique_id,
+        fixture,
+        TestExecutorOverrides::default(),
+    )
+    .await?;
     let name = agent_key!("ConstructorExitProbe", "constructor-exit");
     let id = crate::agent::keyed_agent_id(component.environment_id, &name);
-    let request = CreateWorkerRequest {
-        constructor: Some(crate::agent::proto_agent_key(&name)?),
-        component_id: Some(component.id.into()),
-        component_owner_account_id: Some(context.account_id.into()),
-        environment_id: Some(context.default_environment_id.into()),
-        ignore_already_existing: true,
-        auth_ctx: Some(AuthCtx::System.into()),
-        idempotency_key: Some(IdempotencyKey::fresh().into()),
-        caller: Some(callers::anonymous().into()),
-        ..Default::default()
-    };
+    let request = system_create_request(&executor, &component.id, &name)?;
+
+    // A warm and a cold create report the exit, and neither restarts the constructor.
     let mut history = None;
     for cold in [false, true] {
         if cold {
-            executor.shutdown_and_wait_for_invocation_loops().await?;
-            drop(executor);
-            executor =
-                start_with_overrides(deps, &context, TestExecutorOverrides::default()).await?;
+            executor = executor.restart(Teardown::Shutdown).await?;
         }
-        let response = executor
-            .client
-            .clone()
-            .create_worker(request.clone())
+        let error = executor
+            .send_create_worker(request.clone())
             .await?
-            .into_inner();
-        let error = match response.result {
-            Some(create_worker_response::Result::Failure(error)) => {
-                WorkerExecutorError::try_from(error).map_err(anyhow::Error::msg)?
-            }
-            other => anyhow::bail!("constructor exit returned success: {other:?}"),
-        };
+            .expect_err("a constructor that exits must fail the create");
         assert!(
             matches!(&error, WorkerExecutorError::AgentCreationFailed { agent_id, details }
             if agent_id == &id.agent_id && details.contains("Constructor exited")),
@@ -1343,13 +1175,7 @@ async fn grpc_create_reports_constructor_exit_without_restarting_it(
         if let Some(history) = &history {
             assert_eq!(&recorded, history);
         } else {
-            assert_eq!(
-                recorded
-                    .iter()
-                    .filter(|entry| matches!(entry, OplogEntry::AgentInvocationStarted { .. }))
-                    .count(),
-                1
-            );
+            assert_eq!(recorded.invocation_counts().started, 1);
             history = Some(recorded);
         }
     }
@@ -1363,16 +1189,12 @@ async fn grpc_create_preserves_interrupted_constructor_retry_across_restart(
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_counters")] component: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use golem_api_grpc::proto::golem::workerexecutor::v1::{
-        CreateWorkerRequest, CreateWorkerResponse, create_worker_response,
-    };
     use golem_common::model::AgentStatus;
     use golem_common::model::InterruptKind;
     use golem_common::model::oplog::{AgentError, OplogErrorKind};
 
-    let context = TestContext::new(last_unique_id);
     let faults = KeyValueStorageFaults::default();
-    let mut options = overrides(&faults, Duration::from_millis(50));
+    let mut options = overrides(&faults, RETRY_INTERVAL);
     options.configure = Some(Arc::new(|config| {
         config.max_in_function_retry_delay = Duration::ZERO;
         config.retry.max_attempts = 5;
@@ -1381,11 +1203,11 @@ async fn grpc_create_preserves_interrupted_constructor_retry_across_restart(
         config.retry.max_jitter_factor = None;
         config.agent_status_flush.enabled = false;
     }));
-    let executor = start_with_overrides(deps, &context, options.clone()).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, component)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start_with_overrides(deps, last_unique_id, component, options).await?;
     let name = agent_key!(
         "ConstructorProbe",
         "grpc-constructor-interrupted-retry",
@@ -1394,27 +1216,9 @@ async fn grpc_create_preserves_interrupted_constructor_retry_across_restart(
     );
     let id = crate::agent::keyed_agent_id(component.environment_id, &name);
     let owned = id.clone();
-    let request = CreateWorkerRequest {
-        constructor: Some(crate::agent::proto_agent_key(&name)?),
-        component_id: Some(component.id.into()),
-        component_owner_account_id: Some(context.account_id.into()),
-        environment_id: Some(context.default_environment_id.into()),
-        ignore_already_existing: true,
-        auth_ctx: Some(AuthCtx::System.into()),
-        idempotency_key: Some(IdempotencyKey::fresh().into()),
-        caller: Some(callers::anonymous().into()),
-        ..Default::default()
-    };
-    let prepared = executor
-        .client
-        .clone()
-        .prepare_worker(request.clone())
-        .await?
-        .into_inner();
-    assert!(matches!(
-        prepared.result,
-        Some(create_worker_response::Result::Success(_))
-    ));
+    let request = system_create_request(&executor, &component.id, &name)?;
+    let prepared = executor.send_prepare_worker(request.clone()).await?;
+    assert!(prepared.is_ok(), "{prepared:?}");
 
     // Only the constructor's promise creation reaches this label after preparation.
     let promise = faults.gate_next(
@@ -1422,15 +1226,15 @@ async fn grpc_create_preserves_interrupted_constructor_retry_across_restart(
         KeyValueStorageError::Other("constructor promise storage outage".into()),
     );
     let creating = tokio::spawn({
-        let mut client = executor.client.clone();
+        let executor = executor.clone();
         let request = request.clone();
-        async move { client.create_worker(request).await }
+        async move { executor.send_create_worker(request).await }
     });
-    tokio::time::timeout(Duration::from_secs(20), promise.entered()).await?;
+    within(CALL_TIMEOUT, "the promise creation", promise.entered()).await?;
     assert!(!creating.is_finished());
     promise.release();
     executor
-        .wait_for_status(&id, AgentStatus::Retrying, Duration::from_secs(20))
+        .wait_for_status(&id, AgentStatus::Retrying, CALL_TIMEOUT)
         .await?;
     let worker = executor
         .active_agent(&owned)
@@ -1463,31 +1267,25 @@ async fn grpc_create_preserves_interrupted_constructor_retry_across_restart(
         !creating.is_finished(),
         "a retryable error must not settle create"
     );
+
+    // The interrupt settles the create with the interruption.
     executor.interrupt(&id).await?;
-    let response = tokio::time::timeout(Duration::from_secs(20), creating)
-        .await???
-        .into_inner();
-    let assert_interrupted = |response: CreateWorkerResponse| -> anyhow::Result<()> {
-        let error = match response.result {
-            Some(create_worker_response::Result::Failure(error)) => {
-                WorkerExecutorError::try_from(error).map_err(anyhow::Error::msg)?
-            }
-            other => anyhow::bail!("interrupted constructor returned {other:?}"),
+    let response = within(CALL_TIMEOUT, "the interrupted create", creating).await???;
+    let assert_interrupted =
+        |response: Result<CreateWorkerSuccessResponse, WorkerExecutorError>| {
+            assert!(
+                matches!(
+                    &response,
+                    Err(WorkerExecutorError::Interrupted {
+                        kind: InterruptKind::Interrupt(_)
+                    })
+                ),
+                "create lost the explicit interruption: {response:?}"
+            );
         };
-        assert!(
-            matches!(
-                error,
-                WorkerExecutorError::Interrupted {
-                    kind: InterruptKind::Interrupt(_)
-                }
-            ),
-            "create lost the explicit interruption: {error:?}"
-        );
-        Ok(())
-    };
-    assert_interrupted(response)?;
+    assert_interrupted(response);
     executor
-        .wait_for_status(&id, AgentStatus::Interrupted, Duration::from_secs(20))
+        .wait_for_status(&id, AgentStatus::Interrupted, CALL_TIMEOUT)
         .await?;
     let status = worker.get_last_known_status().await;
     assert_eq!(status.status, AgentStatus::Interrupted);
@@ -1499,32 +1297,20 @@ async fn grpc_create_preserves_interrupted_constructor_retry_across_restart(
             .iter()
             .any(|entry| matches!(entry, OplogEntry::Resumed { .. }))
     );
-    assert_eq!(
-        interrupted
-            .iter()
-            .filter(|entry| matches!(entry, OplogEntry::AgentInvocationStarted { .. }))
-            .count(),
-        1
-    );
-    assert_eq!(
-        interrupted
-            .iter()
-            .filter(|entry| matches!(entry, OplogEntry::PendingAgentInvocation { .. }))
-            .count(),
-        1
-    );
+    let counts = interrupted.invocation_counts();
+    assert_eq!((counts.pending, counts.started), (1, 1));
     drop(status);
     drop(worker);
-    drop(executor);
 
-    let executor = start_with_overrides(deps, &context, options).await?;
-    let response = tokio::time::timeout(
-        Duration::from_secs(20),
-        executor.client.clone().create_worker(request),
+    // After a restart, the create still reports the interruption and changes nothing.
+    let executor = executor.restart(Teardown::Drop).await?;
+    let response = within(
+        CALL_TIMEOUT,
+        "the create after the restart",
+        executor.send_create_worker(request),
     )
-    .await??
-    .into_inner();
-    assert_interrupted(response)?;
+    .await??;
+    assert_interrupted(response);
     assert_eq!(executor.stored_oplog(&id.agent_id).await, interrupted);
     Ok(())
 }
@@ -1536,10 +1322,6 @@ async fn grpc_create_joins_an_initialized_fork_with_the_source_constructor_key(
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_counters")] component: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use golem_api_grpc::proto::golem::workerexecutor::v1::{
-        CreateWorkerRequest, create_worker_response,
-    };
-
     let context = TestContext::new(last_unique_id);
     let executor = crate::fork::start_with_local_resume(deps, &context, false).await?;
     let component = executor
@@ -1556,27 +1338,13 @@ async fn grpc_create_joins_an_initialized_fork_with_the_source_constructor_key(
         .expect("the source constructor completed");
     let fork_id = executor.fork_worker(&source_id, cut).await?;
     let result = executor
-        .client
-        .clone()
-        .create_worker(CreateWorkerRequest {
-            constructor: Some(crate::agent::proto_agent_key(&source)?),
+        .send_create_worker(CreateWorkerRequest {
             unkeyed_id: Some(fork_id.agent_id.into()),
-            component_id: Some(component.id.into()),
-            component_owner_account_id: Some(context.account_id.into()),
-            environment_id: Some(context.default_environment_id.into()),
-            ignore_already_existing: true,
-            auth_ctx: Some(AuthCtx::System.into()),
-            idempotency_key: Some(IdempotencyKey::fresh().into()),
-            caller: Some(callers::anonymous().into()),
-            ..Default::default()
+            ..system_create_request(&executor, &component.id, &source)?
         })
-        .await?
-        .into_inner();
+        .await?;
     assert!(
-        matches!(
-            result.result,
-            Some(create_worker_response::Result::Success(_))
-        ),
+        result.is_ok(),
         "create must observe the fork's retained initialization: {result:?}"
     );
     let fork_history = executor.stored_oplog(&fork_id.agent_id).await;
@@ -1604,13 +1372,7 @@ async fn grpc_create_joins_an_initialized_fork_with_the_source_constructor_key(
             .collect::<Vec<_>>();
         assert_eq!(pending, vec![source_initialization]);
         assert_eq!(started, pending);
-        assert_eq!(
-            history
-                .iter()
-                .filter(|entry| matches!(entry, OplogEntry::AgentInvocationFinished { .. }))
-                .count(),
-            1
-        );
+        assert_eq!(history.invocation_counts().finished, 1);
     }
     let result = crate::agent::invoke_and_await_agent_by_id(
         &executor,
@@ -1632,14 +1394,17 @@ async fn rpc_create_waits_for_constructor_before_returning_the_child(
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_counters")] component: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use golem_common::model::{AgentEvent, PromiseId};
-
-    let context = TestContext::new(last_unique_id);
-    let executor = start_with_overrides(deps, &context, TestExecutorOverrides::default()).await?;
-    let stored = executor
-        .component_dep(&context.default_environment_id, component)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component: stored,
+        ..
+    } = ExecutorTest::start_with_overrides(
+        deps,
+        last_unique_id,
+        component,
+        TestExecutorOverrides::default(),
+    )
+    .await?;
     let parent = agent_key!("ConstructorProbeParent", "rpc-constructor-gate-parent");
     executor.start_agent(&stored.id, parent.clone()).await?;
     let child = crate::agent::keyed_agent_id(
@@ -1670,47 +1435,20 @@ async fn rpc_create_waits_for_constructor_before_returning_the_child(
         response = &mut create => anyhow::bail!("parent returned before its child constructor gate: {response:?}"),
         output = executor.capture_output(&child) => output?,
     };
-    let mut stdout = String::new();
-    let promise_index = loop {
-        tokio::select! {
-            biased;
-            response = &mut create => anyhow::bail!("parent returned before child promise completion: {response:?}"),
-            event = output.recv() => {
-                let event = event.ok_or_else(|| anyhow::anyhow!("child output closed"))?;
-                if let AgentEvent::StdOut { bytes, .. } = AgentEvent::try_from(event).map_err(anyhow::Error::msg)? {
-                    stdout.push_str(&String::from_utf8(bytes)?);
-                    if let Some(index) = stdout.lines().find_map(|line| {
-                        line.strip_prefix("constructor-probe:promise:")
-                            .and_then(|index| index.parse::<u64>().ok())
-                    }) {
-                        break index;
-                    }
-                }
-            }
-        }
-    };
+    let gate =
+        ConstructorGate::wait(&mut output, &mut create, "constructor-probe:promise:").await?;
     assert!(poll!(create.as_mut()).is_pending());
-    executor
-        .complete_promise(
-            &child.environment_id,
-            &PromiseId {
-                agent_id: child.agent_id,
-                fingerprint: executor.get_worker_metadata(&child).await?.fingerprint,
-                oplog_idx: OplogIndex::from_u64(promise_index),
-            },
-            vec![],
-        )
-        .await?;
+    gate.complete(&executor, &child).await?;
     assert_eq!(
         create.await?.into_typed::<String>()?,
         child.agent_id.to_string()
     );
-    let history = executor.stored_oplog(&child.agent_id).await;
     assert_eq!(
-        history
-            .iter()
-            .filter(|entry| matches!(entry, OplogEntry::AgentInvocationStarted { .. }))
-            .count(),
+        executor
+            .stored_oplog(&child.agent_id)
+            .await
+            .invocation_counts()
+            .started,
         1,
         "client creation must execute only the constructor"
     );
@@ -1724,12 +1462,17 @@ async fn rpc_create_reports_constructor_failure_before_a_child_method(
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_counters")] component: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start_with_overrides(deps, &context, TestExecutorOverrides::default()).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, component)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start_with_overrides(
+        deps,
+        last_unique_id,
+        component,
+        TestExecutorOverrides::default(),
+    )
+    .await?;
     let parent = agent_key!("ConstructorProbeParent", "rpc-constructor-failure-parent");
     executor.start_agent(&component.id, parent.clone()).await?;
     let result = executor
@@ -1756,15 +1499,15 @@ async fn rpc_create_reports_constructor_failure_before_a_child_method(
         .wait_for_status(
             &child,
             golem_common::model::AgentStatus::Failed,
-            Duration::from_secs(20),
+            CALL_TIMEOUT,
         )
         .await?;
-    let history = executor.stored_oplog(&child.agent_id).await;
     assert_eq!(
-        history
-            .iter()
-            .filter(|entry| matches!(entry, OplogEntry::AgentInvocationStarted { .. }))
-            .count(),
+        executor
+            .stored_oplog(&child.agent_id)
+            .await
+            .invocation_counts()
+            .started,
         1
     );
     Ok(())
@@ -1777,19 +1520,22 @@ async fn rpc_create_replays_completed_success_and_failure_without_contacting_the
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_counters")] component: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use golem_common::model::{AgentEvent, PromiseId};
-    use golem_worker_executor_test_utils::RecordingRpc;
+    use golem_worker_executor_test_utils::{DecoratedRpc, RecordingRpc};
     use std::sync::OnceLock;
     use std::sync::atomic::Ordering;
 
     for fail in [false, true] {
-        let context = TestContext::new(last_unique_id);
-        let executor =
-            start_with_overrides(deps, &context, TestExecutorOverrides::default()).await?;
-        let stored = executor
-            .component_dep(&context.default_environment_id, component)
-            .store()
-            .await?;
+        let ExecutorTest {
+            executor,
+            component: stored,
+            ..
+        } = ExecutorTest::start_with_overrides(
+            deps,
+            last_unique_id,
+            component,
+            TestExecutorOverrides::default(),
+        )
+        .await?;
         let parent_name = agent_key!("ConstructorProbeParent", format!("recorded-create-{fail}"));
         let parent = executor
             .start_agent(&stored.id, parent_name.clone())
@@ -1810,78 +1556,51 @@ async fn rpc_create_replays_completed_success_and_failure_without_contacting_the
                 data_value!(child_name.clone(), fail),
             )
             .await?;
-        let mut stdout = String::new();
-        let promise_index = tokio::time::timeout(Duration::from_secs(30), async {
-            loop {
-                let event = events
-                    .recv()
-                    .await
-                    .ok_or_else(|| anyhow::anyhow!("parent output closed"))?;
-                if let AgentEvent::StdOut { bytes, .. } =
-                    AgentEvent::try_from(event).map_err(anyhow::Error::msg)?
-                {
-                    stdout.push_str(&String::from_utf8(bytes)?);
-                    if let Some(index) = stdout.lines().find_map(|line| {
-                        line.strip_prefix("constructor-parent:promise:")
-                            .and_then(|s| s.parse::<u64>().ok())
-                    }) {
-                        break Ok::<_, anyhow::Error>(index);
-                    }
-                }
-            }
-        })
+        let gate = within(
+            SETTLE_TIMEOUT,
+            "the parent's promise",
+            ConstructorGate::wait(
+                &mut events,
+                &mut std::future::pending::<()>(),
+                "constructor-parent:promise:",
+            ),
+        )
         .await??;
         // Suspension commits the promise before the process is stopped, so its identity survives.
         executor
             .wait_for_status(
                 &parent,
                 golem_common::model::AgentStatus::Suspended,
-                Duration::from_secs(30),
+                SETTLE_TIMEOUT,
             )
             .await?;
         let child_history = executor.stored_oplog(&child.agent_id).await;
-        assert_eq!(
-            child_history
-                .iter()
-                .filter(|entry| matches!(entry, OplogEntry::AgentInvocationStarted { .. }))
-                .count(),
-            1
-        );
-        executor.shutdown_and_wait_for_invocation_loops().await?;
+        assert_eq!(child_history.invocation_counts().started, 1);
         drop(events);
-        drop(executor);
 
+        // After a restart that records every RPC call, the parent replays the recorded create.
         let replay_call_count = Arc::new(OnceLock::new());
-        let executor = start_with_overrides(
-            deps,
-            &context,
-            TestExecutorOverrides {
-                wrap_rpc: Some(Arc::new({
-                    let replay_call_count = replay_call_count.clone();
-                    move |rpc| {
-                        let rpc = RecordingRpc::new(rpc, "", Arc::default());
-                        replay_call_count.set(rpc.call_count()).unwrap();
-                        Arc::new(rpc)
-                    }
-                })),
-                ..Default::default()
-            },
-        )
-        .await?;
-        executor
-            .complete_promise(
-                &parent.environment_id,
-                &PromiseId {
-                    agent_id: parent.agent_id,
-                    fingerprint: executor.get_worker_metadata(&parent).await?.fingerprint,
-                    oplog_idx: OplogIndex::from_u64(promise_index),
+        let executor = executor
+            .restart_with(
+                Teardown::Shutdown,
+                TestExecutorOverrides {
+                    wrap_rpc: Some(Arc::new({
+                        let replay_call_count = replay_call_count.clone();
+                        move |rpc| {
+                            let recording = Arc::new(RecordingRpc::new("", Arc::default()));
+                            replay_call_count.set(recording.call_count()).unwrap();
+                            Arc::new(DecoratedRpc::new(recording, rpc))
+                        }
+                    })),
+                    ..Default::default()
                 },
-                vec![],
             )
             .await?;
-        let result = tokio::time::timeout(
-            Duration::from_secs(30),
-            executor.invoke_and_await_agent_with_key(
+        gate.complete(&executor, &parent).await?;
+        let result = within(
+            SETTLE_TIMEOUT,
+            "the replayed create",
+            executor.invoke_and_await_typed_with_key::<Result<String, String>>(
                 &stored,
                 &parent_name,
                 &key,
@@ -1889,8 +1608,7 @@ async fn rpc_create_replays_completed_success_and_failure_without_contacting_the
                 data_value!(child_name.clone(), fail),
             ),
         )
-        .await??
-        .into_typed::<Result<String, String>>()?;
+        .await??;
         if fail {
             let error = result.expect_err("the recorded constructor rejection must survive replay");
             assert!(
@@ -1922,7 +1640,12 @@ async fn pre_create_single_flight_admits_each_caller_against_the_winner(
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_counters")] component: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    let (executor, seed, faults) = setup(last_unique_id, deps, component).await?;
+    let InitializationTest {
+        executor,
+        seed,
+        faults,
+        ..
+    } = InitializationTest::start(last_unique_id, deps, component).await?;
     for (scenario, first_exclusive, second_exclusive, keyed, identical) in [
         ("exclusive-exclusive", true, true, false, false),
         ("keyed-retry", true, true, true, true),
@@ -1952,28 +1675,11 @@ async fn pre_create_single_flight_admits_each_caller_against_the_winner(
                 )
             };
             let key = keyed.then(IdempotencyKey::fresh);
-            let create = |value: &'static str,
-                          exclusive: bool,
-                          caller: golem_common::model::caller::Caller| {
-                let seed = seed.clone();
-                let id = id.clone();
-                let key = key.clone();
-                async move {
-                    Worker::get_or_create_suspended_with_freshness(
-                        seed.all(),
-                        &id,
-                        Some(vec![("OWNER".into(), value.into())]),
-                        vec![],
-                        None,
-                        None,
-                        &InvocationContextStack::fresh(),
-                        caller,
-                        InvocationFreshnessDisposition::MayExist,
-                        id.create(exclusive, key),
-                    )
-                    .await
-                }
+            let create = |value: &'static str, exclusive: bool, caller: Caller| {
+                create_with_owner(&seed, &id, value, id.create(exclusive, key.clone()), caller)
             };
+
+            // Both creates wait at the first storage read, before anything is recorded.
             let gate = faults.pause_next("read_cached_agent_mode");
             let mut first = Box::pin(create(first_value, first_exclusive, first_caller.clone()));
             assert!(poll!(&mut first).is_pending());
@@ -1996,6 +1702,7 @@ async fn pre_create_single_flight_admits_each_caller_against_the_winner(
             assert!(poll!(&mut second).is_pending());
             assert!(executor.stored_oplog(&id.agent_id).await.is_empty());
             gate.release();
+
             // Observe the follower before the construction leader's response.
             let second = second.await;
             let first = first.await?;
@@ -2050,6 +1757,8 @@ async fn pre_create_single_flight_admits_each_caller_against_the_winner(
                     CreateRequestKind::GetOrCreate
                 }
             );
+
+            // A later acquisition joins the winner.
             let joined = acquire(&seed, &id).await?;
             assert_eq!(
                 joined.get_initial_worker_metadata().fingerprint,
@@ -2072,34 +1781,22 @@ async fn grpc_create_reports_typed_conflicts_and_keeps_the_winner(
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_counters")] component: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    use golem_api_grpc::proto::golem::workerexecutor::v1::{
-        CreateWorkerRequest, create_worker_response,
-    };
-
-    let (executor, seed, faults) = setup(last_unique_id, deps, component).await?;
+    let InitializationTest { executor, seed, .. } =
+        InitializationTest::start(last_unique_id, deps, component).await?;
     let metadata = seed.get_initial_worker_metadata();
     let id = target(&seed, "grpc-create-conflicts");
     let request = CreateWorkerRequest {
-        constructor: Some(crate::agent::proto_agent_key(&id.key)?),
-        component_id: Some(metadata.component_id.into()),
-        component_owner_account_id: Some(metadata.created_by.into()),
-        environment_id: Some(metadata.environment_id.into()),
-        auth_ctx: Some(AuthCtx::System.into()),
-        idempotency_key: Some(IdempotencyKey::fresh().into()),
+        ignore_already_existing: false,
         env: [("OWNER".into(), "winner".into())].into(),
-        caller: Some(callers::anonymous().into()),
-        ..Default::default()
+        ..system_create_request(&executor, &metadata.component_id, &id.key)?
     };
-    let first = executor
-        .client
-        .clone()
-        .prepare_worker(request.clone())
+    let fingerprint = executor
+        .send_prepare_worker(request.clone())
         .await?
-        .into_inner();
-    let fingerprint = match first.result {
-        Some(create_worker_response::Result::Success(success)) => success.instance_id,
-        other => anyhow::bail!("initial create failed: {other:?}"),
-    };
+        .map_err(|error| anyhow::anyhow!("initial create failed: {error:?}"))?
+        .instance_id;
+
+    // Each retry, warm and cold, either joins the winner or gets a typed conflict.
     for cold in [false, true] {
         for case in ["same", "unkeyed", "other-key", "changed", "join"] {
             if cold {
@@ -2115,19 +1812,12 @@ async fn grpc_create_reports_typed_conflicts_and_keeps_the_winner(
                 }
                 _ => {}
             }
-            let response = executor
-                .client
-                .clone()
-                .prepare_worker(retry)
-                .await?
-                .into_inner();
-            match response.result {
-                Some(create_worker_response::Result::Success(success)) => {
+            match executor.send_prepare_worker(retry).await? {
+                Ok(success) => {
                     assert!(case == "same" || case == "join", "{case}, cold={cold}");
                     assert_eq!(success.instance_id, fingerprint);
                 }
-                Some(create_worker_response::Result::Failure(error)) => {
-                    let error = WorkerExecutorError::try_from(error).map_err(anyhow::Error::msg)?;
+                Err(error) => {
                     assert!(
                         match error {
                             WorkerExecutorError::AgentAlreadyExists { .. } =>
@@ -2139,7 +1829,6 @@ async fn grpc_create_reports_typed_conflicts_and_keeps_the_winner(
                         "{case}, cold={cold}"
                     );
                 }
-                None => anyhow::bail!("missing create result"),
             }
         }
     }
@@ -2157,50 +1846,33 @@ async fn grpc_create_reports_typed_conflicts_and_keeps_the_winner(
         creates[0].env,
         vec![("OWNER".to_string(), "winner".to_string())]
     );
-    let context = executor.context.clone();
     drop(seed);
-    drop(executor);
-    let executor = start_with_overrides(
-        deps,
-        &context,
-        overrides(&faults, Duration::from_millis(50)),
-    )
-    .await?;
+
+    // After a restart, the same request joins and a changed one conflicts.
+    let executor = executor.restart(Teardown::Drop).await?;
     let retry = executor
-        .client
-        .clone()
-        .prepare_worker(request.clone())
+        .send_prepare_worker(request.clone())
         .await?
-        .into_inner();
-    match retry.result {
-        Some(create_worker_response::Result::Success(success)) => {
-            assert_eq!(success.instance_id, fingerprint)
-        }
-        other => anyhow::bail!("retry after restart failed: {other:?}"),
-    }
+        .map_err(|error| anyhow::anyhow!("retry after restart failed: {error:?}"))?;
+    assert_eq!(retry.instance_id, fingerprint);
     let mut changed = request;
     changed
         .env
         .insert("OWNER".into(), "after-restart-loser".into());
-    let rejected = executor
-        .client
-        .clone()
-        .prepare_worker(changed)
-        .await?
-        .into_inner();
-    let Some(create_worker_response::Result::Failure(error)) = rejected.result else {
-        anyhow::bail!("changed retry after restart succeeded");
-    };
-    assert!(matches!(
-        WorkerExecutorError::try_from(error),
-        Ok(WorkerExecutorError::CreateIdempotencyKeyConflict { .. })
-    ));
-    let after = executor.stored_oplog(&id.agent_id).await;
+    let rejected = executor.send_prepare_worker(changed).await?;
+    assert!(
+        matches!(
+            rejected,
+            Err(WorkerExecutorError::CreateIdempotencyKeyConflict { .. })
+        ),
+        "{rejected:?}"
+    );
     assert_eq!(
-        after
-            .iter()
-            .filter(|entry| matches!(entry, OplogEntry::Create { .. }))
-            .count(),
+        executor
+            .stored_oplog(&id.agent_id)
+            .await
+            .create_requests()
+            .len(),
         1
     );
     Ok(())
@@ -2213,7 +1885,11 @@ async fn exclusive_create_admission_checks_warm_and_cold_stored_identity(
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_counters")] component: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    let (_executor, seed, _) = setup(last_unique_id, deps, component).await?;
+    let InitializationTest {
+        executor: _executor,
+        seed,
+        ..
+    } = InitializationTest::start(last_unique_id, deps, component).await?;
     for keyed in [false, true] {
         let id = target(
             &seed,
@@ -2225,23 +1901,13 @@ async fn exclusive_create_admission_checks_warm_and_cold_stored_identity(
         );
         let key = keyed.then(IdempotencyKey::fresh);
         let create = |value: &'static str, exclusive: bool, key: Option<IdempotencyKey>| {
-            let seed = seed.clone();
-            let id = id.clone();
-            async move {
-                Worker::get_or_create_suspended_with_freshness(
-                    seed.all(),
-                    &id,
-                    Some(vec![("OWNER".into(), value.into())]),
-                    vec![],
-                    None,
-                    None,
-                    &InvocationContextStack::fresh(),
-                    callers::anonymous(),
-                    InvocationFreshnessDisposition::MayExist,
-                    id.create(exclusive, key),
-                )
-                .await
-            }
+            create_with_owner(
+                &seed,
+                &id,
+                value,
+                id.create(exclusive, key),
+                callers::anonymous(),
+            )
         };
         let original = create("original", true, key.clone()).await?;
         let metadata = original.get_initial_worker_metadata();
@@ -2297,37 +1963,85 @@ async fn exclusive_create_admission_checks_warm_and_cold_stored_identity(
     Ok(())
 }
 
-async fn setup(
-    last_unique_id: &LastUniqueId,
-    deps: &WorkerExecutorTestDependencies,
-    component: &PrecompiledComponent,
-) -> anyhow::Result<(
-    TestWorkerExecutor,
-    Arc<Worker<TestWorkerCtx>>,
-    KeyValueStorageFaults,
-)> {
-    setup_with_retry_interval(last_unique_id, deps, component, Duration::from_millis(50)).await
+/// An executor with fault-injecting storage, the stored `agent_counters` component and an
+/// unloaded seed agent, whose dependencies give a test the executor's acquisition API.
+struct InitializationTest {
+    executor: TestWorkerExecutor,
+    component: ComponentDto,
+    seed: Arc<Worker<TestWorkerCtx>>,
+    faults: KeyValueStorageFaults,
+    /// Set by [`InitializationTest::start_with_worker_service`].
+    worker_service: Option<EmulatedWorkerService>,
 }
 
-async fn setup_with_retry_interval(
-    last_unique_id: &LastUniqueId,
-    deps: &WorkerExecutorTestDependencies,
-    component: &PrecompiledComponent,
-    retry_interval: Duration,
-) -> anyhow::Result<(
-    TestWorkerExecutor,
-    Arc<Worker<TestWorkerCtx>>,
-    KeyValueStorageFaults,
-)> {
-    let context = TestContext::new(last_unique_id);
-    let faults = KeyValueStorageFaults::default();
-    let executor = start_with_overrides(deps, &context, overrides(&faults, retry_interval)).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, component)
-        .store()
+impl InitializationTest {
+    async fn start(
+        last_unique_id: &LastUniqueId,
+        deps: &WorkerExecutorTestDependencies,
+        component: &PrecompiledComponent,
+    ) -> anyhow::Result<Self> {
+        Self::start_with_retry_interval(last_unique_id, deps, component, RETRY_INTERVAL).await
+    }
+
+    /// As [`InitializationTest::start`], with `retry_interval` as the reconciliation interval of
+    /// durable streams.
+    async fn start_with_retry_interval(
+        last_unique_id: &LastUniqueId,
+        deps: &WorkerExecutorTestDependencies,
+        component: &PrecompiledComponent,
+        retry_interval: Duration,
+    ) -> anyhow::Result<Self> {
+        let faults = KeyValueStorageFaults::default();
+        let ExecutorTest {
+            executor,
+            component,
+            ..
+        } = ExecutorTest::start_with_overrides(
+            deps,
+            last_unique_id,
+            component,
+            overrides(&faults, retry_interval),
+        )
         .await?;
-    let seed = seed_worker(&executor, &component).await?;
-    Ok((executor, seed, faults))
+        let seed = seed_worker(&executor, &component).await?;
+        Ok(Self {
+            executor,
+            component,
+            seed,
+            faults,
+            worker_service: None,
+        })
+    }
+
+    /// As [`InitializationTest::start`], with an emulated worker service that forwards
+    /// preparations to the executor, as the worker service does when the target lives on another
+    /// executor.
+    async fn start_with_worker_service(
+        last_unique_id: &LastUniqueId,
+        deps: &WorkerExecutorTestDependencies,
+        component: &PrecompiledComponent,
+    ) -> anyhow::Result<Self> {
+        let context = TestContext::new(last_unique_id);
+        let faults = KeyValueStorageFaults::default();
+        let worker_service = EmulatedWorkerService::start(
+            WorkerServiceOptions::default().component_owner(context.account_id),
+        )
+        .await?;
+        let overrides = overrides(&faults, RETRY_INTERVAL).with_worker_service(&worker_service);
+        let executor = start_with_overrides(deps, &context, overrides).await?;
+        let component = executor
+            .component_dep(&context.default_environment_id, component)
+            .store()
+            .await?;
+        let seed = seed_worker(&executor, &component).await?;
+        Ok(Self {
+            executor,
+            component,
+            seed,
+            faults,
+            worker_service: Some(worker_service),
+        })
+    }
 }
 
 fn overrides(faults: &KeyValueStorageFaults, retry_interval: Duration) -> TestExecutorOverrides {
@@ -2358,7 +2072,7 @@ async fn seed_worker(
         .invoke_and_await_agent(component, &name, "increment", data_value!())
         .await?;
     let seed = executor.active_agent(&id).await.unwrap().primary();
-    tokio::time::timeout(Duration::from_secs(20), async {
+    within(CALL_TIMEOUT, "the seed agent to unload", async {
         while executor.worker_is_loaded(&id).await {
             seed.stop_if_idle().await;
             tokio::task::yield_now().await;
@@ -2453,17 +2167,36 @@ async fn acquire(
     seed: &Arc<Worker<TestWorkerCtx>>,
     target: &Target,
 ) -> Result<Arc<Worker<TestWorkerCtx>>, WorkerExecutorError> {
+    create_with_owner(
+        seed,
+        target,
+        "original",
+        target.invocation(),
+        callers::anonymous(),
+    )
+    .await
+}
+
+/// Gets or creates `target` through the executor's acquisition API, as `intent` says, with
+/// `OWNER={owner}` as its only environment override.
+async fn create_with_owner(
+    seed: &Arc<Worker<TestWorkerCtx>>,
+    target: &Target,
+    owner: &str,
+    intent: CreateIntent,
+    caller: Caller,
+) -> Result<Arc<Worker<TestWorkerCtx>>, WorkerExecutorError> {
     Worker::get_or_create_suspended_with_freshness(
         seed.all(),
         target,
-        Some(vec![("OWNER".into(), "original".into())]),
+        Some(vec![("OWNER".into(), owner.into())]),
         vec![],
         None,
         None,
         &InvocationContextStack::fresh(),
-        callers::anonymous(),
+        caller,
         InvocationFreshnessDisposition::MayExist,
-        target.invocation(),
+        intent,
     )
     .await
 }
@@ -2475,7 +2208,12 @@ async fn rejected_fresh_initializer_does_not_reject_its_valid_follower(
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_counters")] component: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    let (executor, seed, faults) = setup(last_unique_id, deps, component).await?;
+    let InitializationTest {
+        executor,
+        seed,
+        faults,
+        ..
+    } = InitializationTest::start(last_unique_id, deps, component).await?;
     for (invalid_first, cancel_first) in [(true, false), (false, false), (true, true)] {
         let id = target(
             &seed,
@@ -2609,7 +2347,12 @@ async fn late_initialization_storage_failure_is_shared_then_retried(
     #[tagged_as("agent_counters")] component: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let (executor, seed, faults) = setup(last_unique_id, deps, component).await?;
+    let InitializationTest {
+        executor,
+        seed,
+        faults,
+        ..
+    } = InitializationTest::start(last_unique_id, deps, component).await?;
     let id = target(&seed, "late-storage-failure");
     let original = acquire(&seed, &id).await?;
     seed.active_agents().remove(&id).await;
@@ -2649,7 +2392,7 @@ async fn late_initialization_storage_failure_is_shared_then_retried(
     // Cancellation of the writer's caller must not let construction finish cleanup before
     // the old generation's actual status job completes.
     assert!(
-        tokio::time::timeout(Duration::from_millis(100), &mut waiters[0])
+        within(NOT_YET_WINDOW, "the first waiter", &mut waiters[0])
             .await
             .is_err()
     );
@@ -2702,7 +2445,12 @@ async fn exclusive_retry_after_partial_construction_uses_the_persisted_identity(
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_counters")] component: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    let (executor, seed, faults) = setup(last_unique_id, deps, component).await?;
+    let InitializationTest {
+        executor,
+        seed,
+        faults,
+        ..
+    } = InitializationTest::start(last_unique_id, deps, component).await?;
     for keyed in [false, true] {
         let id = target(
             &seed,
@@ -2789,7 +2537,12 @@ async fn partial_creation_reloads_identity_and_original_initialization(
     #[tagged_as("agent_counters")] component: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let (executor, seed, faults) = setup(last_unique_id, deps, component).await?;
+    let InitializationTest {
+        executor,
+        seed,
+        faults,
+        ..
+    } = InitializationTest::start(last_unique_id, deps, component).await?;
     let all = seed.all().clone();
     for agent_type in ["Counter", "EphemeralCounter"] {
         let id = if agent_type == "Counter" {
@@ -2860,7 +2613,7 @@ async fn partial_creation_reloads_identity_and_original_initialization(
         let sentinel = acquire(&seed, &sentinel_id).await?;
         let sentinel_weak = Arc::downgrade(&sentinel);
         drop(sentinel);
-        tokio::time::timeout(Duration::from_secs(20), async {
+        within(CALL_TIMEOUT, "the sentinel to leave the cache", async {
             while sentinel_weak.upgrade().is_some() {
                 tokio::time::sleep(CACHE_TTL).await;
             }
@@ -2936,19 +2689,13 @@ async fn restart_initializes_a_partially_created_agent_as_its_recorded_creator(
     #[tagged_as("agent_counters")] component: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let faults = KeyValueStorageFaults::default();
-    let executor = start_with_overrides(
-        deps,
-        &context,
-        overrides(&faults, Duration::from_millis(50)),
-    )
-    .await?;
-    let stored = executor
-        .component_dep(&context.default_environment_id, component)
-        .store()
-        .await?;
-    let seed = seed_worker(&executor, &stored).await?;
+    let InitializationTest {
+        executor,
+        component: stored,
+        seed,
+        faults,
+        ..
+    } = InitializationTest::start(last_unique_id, deps, component).await?;
     let creator_context = InvocationContextStack::fresh();
     let creator = callers::agent(
         seed.agent_id(),
@@ -2957,6 +2704,8 @@ async fn restart_initializes_a_partially_created_agent_as_its_recorded_creator(
             .clone()
             .unwrap(),
     );
+
+    // An agent creator fails the first status write, which leaves each agent partly created.
     let loaders = ["get-or-create", "existing-only"];
     for loader in loaders {
         let id = target(&seed, &format!("restart-creator-{loader}"));
@@ -2995,16 +2744,10 @@ async fn restart_initializes_a_partially_created_agent_as_its_recorded_creator(
         );
     }
     drop(seed);
-    drop(executor);
 
     // The new executor has no resident state for these agents; only their Create entries record
     // the creating request. Each agent is loaded first by a different anonymous request.
-    let executor = start_with_overrides(
-        deps,
-        &context,
-        overrides(&faults, Duration::from_millis(50)),
-    )
-    .await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     let seed = seed_worker(&executor, &stored).await?;
     for loader in loaders {
         let id = target(&seed, &format!("restart-creator-{loader}"));
@@ -3020,15 +2763,10 @@ async fn restart_initializes_a_partially_created_agent_as_its_recorded_creator(
             )
             .await
             .unwrap();
-        let creates = entries
-            .values()
-            .filter_map(|entry| match entry {
-                OplogEntry::Create { parameters, .. } => Some(parameters.create_request.clone()),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
+        let history = entries.values().cloned().collect::<Vec<_>>();
+        let creates = history.create_requests();
         assert_eq!(creates.len(), 1, "{loader}");
-        let create = &creates[0];
+        let create = creates[0];
         assert_eq!(create.kind, CreateRequestKind::GetOrCreate, "{loader}");
         assert_eq!(create.idempotency_key, None, "{loader}");
         assert_eq!(create.caller, creator, "{loader}");
@@ -3096,7 +2834,7 @@ async fn restart_initializes_a_partially_created_agent_as_its_recorded_creator(
         else {
             panic!("expected initialization payload")
         };
-        assert_constructor_identity(&entries.values().cloned().collect::<Vec<_>>());
+        assert_constructor_identity(&history);
         assert_eq!(recorded, creator, "{loader}");
         assert_eq!(trace_id, &create.trace_id, "{loader}");
         assert_eq!(trace_states, &create.trace_states, "{loader}");
@@ -3114,7 +2852,8 @@ async fn cancelled_creator_keeps_original_context_and_serializes_existing_only(
     #[tagged_as("agent_counters")] component: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let (executor, seed, _) = setup(last_unique_id, deps, component).await?;
+    let InitializationTest { executor, seed, .. } =
+        InitializationTest::start(last_unique_id, deps, component).await?;
     let id = target(&seed, "cancelled-creator");
     let all = seed.all().clone();
     Worker::interrupt(&all, &id, false, None).await?;
@@ -3158,9 +2897,13 @@ async fn cancelled_creator_keeps_original_context_and_serializes_existing_only(
             .await
         }
     });
-    tokio::time::timeout(Duration::from_secs(20), enqueue.entered())
-        .await
-        .expect("creator must reach the initialization enqueue");
+    within(
+        CALL_TIMEOUT,
+        "the creator to reach the initialization enqueue",
+        enqueue.entered(),
+    )
+    .await
+    .expect("creator must reach the initialization enqueue");
     creating.abort();
     assert!(creating.await.err().unwrap().is_cancelled());
     let mut existing = Box::pin(Worker::interrupt(&all, &id, false, None));
@@ -3169,9 +2912,11 @@ async fn cancelled_creator_keeps_original_context_and_serializes_existing_only(
     assert!(poll!(&mut competing).is_pending());
     assert!(!executor.worker_is_cached(&id).await);
     drop(enqueue);
-    let (existing, worker) = tokio::time::timeout(Duration::from_secs(20), async {
-        tokio::join!(existing, competing)
-    })
+    let (existing, worker) = within(
+        CALL_TIMEOUT,
+        "the acquisitions after the enqueue resumes",
+        async { tokio::join!(existing, competing) },
+    )
     .await
     .expect("acquisitions must finish after initialization enqueue resumes");
     existing?;
@@ -3299,9 +3044,18 @@ async fn active_consumer_read_repairs_lost_producer_activation_without_a_timer(
     #[tagged_as("agent_counters")] component: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let (_executor, seed, _faults) =
-        setup_with_retry_interval(last_unique_id, deps, component, Duration::from_secs(3600))
-            .await?;
+    let InitializationTest {
+        executor: _executor,
+        seed,
+        faults: _faults,
+        ..
+    } = InitializationTest::start_with_retry_interval(
+        last_unique_id,
+        deps,
+        component,
+        NO_RETRY_TIMER,
+    )
+    .await?;
     async {
         let producer = acquire(&seed, &target(&seed, "read-repair-source")).await?;
         let consumer_id = target(&seed, "read-repair-consumer");
@@ -3368,8 +3122,9 @@ async fn active_consumer_read_repairs_lost_producer_activation_without_a_timer(
             ))
             .await?;
         for _ in 0..2 {
-            tokio::time::timeout(
-                Duration::from_secs(10),
+            within(
+                GATE_TIMEOUT,
+                "the durable stream segment read",
                 seed.rpc()
                     .read_durable_stream_segment(request.clone(), &AuthCtx::System),
             )
@@ -3533,7 +3288,12 @@ async fn completion_receipt_precedes_fifo_status_fold(
     #[tagged_as("agent_counters")] component: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let (_executor, worker, faults) = setup(last_unique_id, deps, component).await?;
+    let InitializationTest {
+        executor: _executor,
+        seed: worker,
+        faults,
+        ..
+    } = InitializationTest::start(last_unique_id, deps, component).await?;
     let metadata = worker.get_initial_worker_metadata();
     let idempotency_key = golem_common::model::InvocationId(uuid::Uuid::new_v4());
     let operation = InvocationRequestOperation::AgentMethod {
@@ -3612,8 +3372,8 @@ async fn completion_receipt_precedes_fifo_status_fold(
                 .unwrap()
         }
     });
-    tokio::time::timeout(Duration::from_secs(20), fold.entered()).await?;
-    tokio::time::timeout(Duration::from_secs(1), completion)
+    within(CALL_TIMEOUT, "the status fold gate", fold.entered()).await?;
+    within(RECEIPT_TIMEOUT, "the completion receipt", completion)
         .await
         .expect("completion receipt must not wait for status folding")?;
     let persisted = worker
@@ -3658,13 +3418,13 @@ async fn completion_receipt_precedes_fifo_status_fold(
     );
 
     fold.release();
-    let status = tokio::time::timeout(Duration::from_secs(20), status).await??;
+    let status = within(CALL_TIMEOUT, "the folded status", status).await??;
     assert_eq!(status.status, golem_common::model::AgentStatus::Idle);
     assert_eq!(status.oplog_idx, finished_index);
-    let metadata = tokio::time::timeout(Duration::from_secs(20), metadata_read).await???;
+    let metadata = within(CALL_TIMEOUT, "the metadata read", metadata_read).await???;
     assert_eq!(metadata.unwrap().last_known_status, *status);
     let LookupResult::Complete(Ok(output)) =
-        tokio::time::timeout(Duration::from_secs(20), result).await???
+        within(CALL_TIMEOUT, "the invocation result", result).await???
     else {
         panic!("expected the completed invocation result");
     };
@@ -3692,7 +3452,12 @@ async fn pending_failure_waits_for_completion_projection_without_blocking_succes
     use golem_worker_executor::services::events::Event;
     use golem_worker_executor::services::oplog::CommitLevel;
 
-    let (executor, worker, faults) = setup(last_unique_id, deps, component).await?;
+    let InitializationTest {
+        executor,
+        seed: worker,
+        faults,
+        ..
+    } = InitializationTest::start(last_unique_id, deps, component).await?;
     let key = golem_common::model::InvocationId(uuid::Uuid::new_v4());
     let context = InvocationContextStack::fresh();
     // Drop the prefix at the cached status index to force checkpoint fallback. Keep the
@@ -3761,14 +3526,15 @@ async fn pending_failure_waits_for_completion_projection_without_blocking_succes
                 .await
         }
     });
-    tokio::time::timeout(Duration::from_secs(20), fold.entered()).await?;
-    tokio::time::timeout(Duration::from_secs(1), receipt).await???;
+    within(CALL_TIMEOUT, "the status fold gate", fold.entered()).await?;
+    within(RECEIPT_TIMEOUT, "the completion receipt", receipt).await???;
     let mut events = worker.events().subscribe();
     let mut cleanup = Box::pin(worker.test_fail_pending_invocations());
     assert!(poll!(cleanup.as_mut()).is_pending());
     // No hydrated success existed when cleanup began. Publishing it must not await the fold.
-    tokio::time::timeout(
-        Duration::from_secs(1),
+    within(
+        RECEIPT_TIMEOUT,
+        "the published success",
         worker.store_invocation_success(
             &key,
             AgentInvocationOutput {
@@ -3786,7 +3552,7 @@ async fn pending_failure_waits_for_completion_projection_without_blocking_succes
     )
     .await?;
     fold.release();
-    tokio::time::timeout(Duration::from_secs(20), cleanup).await?;
+    within(CALL_TIMEOUT, "the pending-invocation cleanup", cleanup).await?;
     let completion = |event: &Event| match event {
         Event::InvocationCompleted {
             idempotency_key,
@@ -3795,8 +3561,12 @@ async fn pending_failure_waits_for_completion_projection_without_blocking_succes
         } if idempotency_key == &key => Some(result.as_ref().clone()),
         _ => None,
     };
-    let observed =
-        tokio::time::timeout(Duration::from_secs(1), events.wait_for(&completion)).await???;
+    let observed = within(
+        RECEIPT_TIMEOUT,
+        "the completion event",
+        events.wait_for(&completion),
+    )
+    .await???;
     assert_eq!(observed.result, result);
     assert!(matches!(
         worker.lookup_invocation_result(&key).await?,
@@ -3810,15 +3580,20 @@ async fn pending_failure_waits_for_completion_projection_without_blocking_succes
             &worker.agent_id(),
         ))
         .await?;
-    tokio::time::timeout(
-        Duration::from_secs(1),
+    within(
+        RECEIPT_TIMEOUT,
+        "the repeated cleanup",
         worker.test_fail_pending_invocations(),
     )
     .await?;
     assert!(
-        tokio::time::timeout(Duration::from_millis(50), events.wait_for(&completion))
-            .await
-            .is_err()
+        within(
+            NO_EVENT_WINDOW,
+            "a second completion event",
+            events.wait_for(&completion)
+        )
+        .await
+        .is_err()
     );
     Ok(())
 }
@@ -3835,7 +3610,12 @@ async fn revert_projection_finishes_without_its_producer(
     use golem_common::model::regions::OplogRegion;
     use golem_worker_executor::services::oplog::CommitLevel;
 
-    let (_executor, worker, faults) = setup(last_unique_id, deps, component).await?;
+    let InitializationTest {
+        executor: _executor,
+        seed: worker,
+        faults,
+        ..
+    } = InitializationTest::start(last_unique_id, deps, component).await?;
     let metadata = worker.get_initial_worker_metadata();
     let owned = OwnedAgentId::new(metadata.environment_id, &metadata.agent_id);
     let initial = worker.get_last_known_status().await;
@@ -3912,13 +3692,13 @@ async fn revert_projection_finishes_without_its_producer(
                 }
             }
         });
-        tokio::time::timeout(Duration::from_secs(20), repair.entered()).await?;
+        within(CALL_TIMEOUT, "the repair gate", repair.entered()).await?;
         if cancel_full_waiter {
             assert!(!producer.is_finished());
             producer.abort();
             assert!(producer.await.unwrap_err().is_cancelled());
         } else {
-            tokio::time::timeout(Duration::from_secs(1), producer).await???;
+            within(RECEIPT_TIMEOUT, "the producer", producer).await???;
         }
         let sentinel = worker.add_to_oplog(OplogEntry::grow_memory(101)).await?;
         let status = tokio::spawn({
@@ -3928,7 +3708,7 @@ async fn revert_projection_finishes_without_its_producer(
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(!status.is_finished(), "status read bypassed reconstruction");
         repair.release();
-        let status = tokio::time::timeout(Duration::from_secs(20), status).await??;
+        let status = within(CALL_TIMEOUT, "the repaired status", status).await??;
         assert_eq!(status.oplog_idx, revert_index);
         assert_eq!(
             status.total_linear_memory_size,
@@ -3981,11 +3761,15 @@ async fn failure_handler_status_read_follows_concurrent_revert(
     use golem_common::model::regions::OplogRegion;
     use golem_worker_executor::services::oplog::CommitLevel;
 
-    let context = TestContext::new(last_unique_id);
     let faults = KeyValueStorageFaults::default();
-    let executor = start_with_overrides(
+    let ExecutorTest {
+        executor,
+        component,
+        context,
+    } = ExecutorTest::start_with_overrides(
         deps,
-        &context,
+        last_unique_id,
+        component,
         TestExecutorOverrides {
             configure: Some(Arc::new(|config| config.retry.max_attempts = 0)),
             wrap_key_value_storage: Some(Arc::new({
@@ -3996,10 +3780,6 @@ async fn failure_handler_status_read_follows_concurrent_revert(
         },
     )
     .await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, component)
-        .store()
-        .await?;
     let name = agent_key!("FailingCounter", "failure-status-revert");
     let id = executor.start_agent(&component.id, name.clone()).await?;
     executor
@@ -4016,7 +3796,12 @@ async fn failure_handler_status_read_follows_concurrent_revert(
     let (invocation, coordination) = tokio::join!(
         executor.invoke_and_await_agent(&component, &name, "add", data_value!(50u64)),
         async {
-            tokio::time::timeout(Duration::from_secs(20), failure_fold.entered()).await?;
+            within(
+                CALL_TIMEOUT,
+                "the failure fold gate",
+                failure_fold.entered(),
+            )
+            .await?;
             let error_index = worker.oplog().current_oplog_index().await;
             assert!(matches!(
                 worker.oplog().read(error_index).await.unwrap(),
@@ -4056,7 +3841,12 @@ async fn reciprocal_cold_topologies_recover_without_initialization_cycle(
     #[tagged_as("agent_counters")] component: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let (executor, seed, faults) = setup(last_unique_id, deps, component).await?;
+    let InitializationTest {
+        executor,
+        seed,
+        faults,
+        ..
+    } = InitializationTest::start(last_unique_id, deps, component).await?;
     let a_id = target(&seed, "reciprocal-a");
     let b_id = target(&seed, "reciprocal-b");
     let a = acquire(&seed, &a_id).await?;
@@ -4093,10 +3883,10 @@ async fn reciprocal_cold_topologies_recover_without_initialization_cycle(
         "read_recovery",
         KeyValueStorageError::Other("recovery storage outage".into()),
     );
-    let a = tokio::time::timeout(Duration::from_secs(20), acquire(&seed, &a_id)).await??;
+    let a = within(CALL_TIMEOUT, "the acquisition of A", acquire(&seed, &a_id)).await??;
     recovery.entered().await;
     assert!(executor.worker_is_cached(&a_id).await);
-    let b = tokio::time::timeout(Duration::from_secs(20), acquire(&seed, &b_id)).await??;
+    let b = within(CALL_TIMEOUT, "the acquisition of B", acquire(&seed, &b_id)).await??;
     let read = seed
         .rpc()
         .read_durable_stream_segment(
@@ -4122,7 +3912,7 @@ async fn reciprocal_cold_topologies_recover_without_initialization_cycle(
     )));
     recovery.release();
 
-    tokio::time::timeout(Duration::from_secs(20), async {
+    within(CALL_TIMEOUT, "both topologies to activate", async {
         loop {
             let a_records = session_records(&a).await?;
             let b_records = session_records(&b).await?;
@@ -4150,7 +3940,7 @@ async fn reciprocal_cold_topologies_recover_without_initialization_cycle(
     // Shutdown must wake and stop both reconcilers even when healthy attachments leave them
     // parked without a retry timer.
     drop(executor);
-    tokio::time::timeout(Duration::from_secs(10), async {
+    within(GATE_TIMEOUT, "the attachment reconcilers", async {
         tokio::join!(
             a.wait_for_durable_stream_attachment_reconciler(),
             b.wait_for_durable_stream_attachment_reconciler()
