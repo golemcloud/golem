@@ -298,6 +298,22 @@ impl ConcurrentNapFetchOwner for ConcurrentNapFetchOwnerImpl {
     }
 }
 
+/// The caller that this component's start-up code read, in a Store that runs under Golem.
+static START_UP_CALLER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Start-up code that reads the caller while the component starts. Rust 1.100 runs every
+/// constructor in the reactor `_initialize`, which the component's start function calls. It reads
+/// the caller only under Golem: metadata discovery starts the component without
+/// `GOLEM_AGENT_ID`, and every Golem host function traps there.
+#[ctor::ctor]
+fn read_the_caller_at_start_up() {
+    if std::env::var_os("GOLEM_AGENT_ID").is_some() {
+        let caller: golem_rust::agentic::Caller =
+            golem_rust::golem_agentic::golem::agent::invocation_context::caller().into();
+        let _ = START_UP_CALLER.set(caller_text(&caller));
+    }
+}
+
 /// Both roles of a caller: `<original>|<immediate>`, each as `<kind> <pair text>` or `anonymous`.
 fn caller_text(caller: &golem_rust::agentic::Caller) -> String {
     format!("{}|{}", caller.original(), caller.immediate())
@@ -2383,6 +2399,29 @@ impl Streaming for StreamingImpl {
         }
         if mode == "caller" {
             return write_text(stdout, caller_text(context.caller())).await;
+        }
+        if mode == "start-up-caller" {
+            let start_up = START_UP_CALLER.get().map_or("not set", String::as_str);
+            return write_text(
+                stdout,
+                format!("{start_up}\n{}", caller_text(context.caller())),
+            )
+            .await;
+        }
+        if let Some(name) = mode.strip_prefix("late-call-agent-bump:") {
+            // A task of the body calls another agent once the body has returned its result.
+            let returned = Rc::new(Cell::new(false));
+            let after_return = returned.clone();
+            let name = name.to_string();
+            spawn_local(async move {
+                while !after_return.get() {
+                    golem_rust::wasip3::wit_bindgen::yield_async().await;
+                }
+                CallerReportClient::upsert(name).report_and_bump().await;
+            });
+            let summary = write_text(stdout, "started".to_string()).await;
+            returned.set(true);
+            return summary;
         }
         if mode == "nested-caller" {
             let nested = run_nested_caller().await;

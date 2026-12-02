@@ -514,6 +514,76 @@ async fn a_chain_keeps_the_original_caller(
     Ok(())
 }
 
+/// A tool's start-up code runs while the tool's Store starts the component, under the tool's
+/// invocation. It reads the tool call's caller, the same caller that the tool's body reads: the
+/// user as the original caller and the calling agent as the immediate caller. The provider is
+/// built with Rust 1.100 or newer, which runs its constructors while the component starts.
+#[test]
+#[timeout("3m")]
+async fn a_tools_start_up_code_reads_the_tool_calls_caller(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] streaming: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    #[tagged_as("bash")] bash: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let harness = ChainHarness::start(last_unique_id, deps, streaming, caller, bash).await?;
+    let user = callers::account(AccountId::new());
+    let a = harness.agent("start-up-a");
+
+    let view = harness
+        .run_mode("start-up-a", &user, "start-up-caller")
+        .await?;
+    let a_principal = harness.agent_principal(&a).await?;
+    let tool_caller = callers::caller_text(&with_immediate(&user, a_principal));
+    assert_eq!(view, format!("{tool_caller}\n{tool_caller}"));
+    Ok(())
+}
+
+/// A task of a tool's body calls another agent after the body returned its result. The call
+/// keeps the tool call's caller: the user as the original caller and the tool as the immediate
+/// caller.
+#[test]
+#[timeout("3m")]
+async fn a_tools_task_after_the_result_calls_out_with_the_tool_calls_caller(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] streaming: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    #[tagged_as("bash")] bash: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let harness = ChainHarness::start(last_unique_id, deps, streaming, caller, bash).await?;
+    let user = callers::account(AccountId::new());
+
+    let view = harness
+        .run_mode("late-a", &user, "late-call-agent-bump:late-b")
+        .await?;
+    assert_eq!(view, "started");
+
+    let b = harness.report_agent("late-b");
+    let recorded = poll_until(
+        SETTLE_TIMEOUT,
+        SCHEDULED_CALL_POLL_INTERVAL,
+        "the late call to reach its agent",
+        || async {
+            let recorded = harness.executor.recorded_callers(&b.agent_id).await;
+            if recorded.iter().any(|(name, _)| name == "report_and_bump") {
+                Ok(Ok(recorded))
+            } else {
+                Ok(Err(format!("{recorded:?}")))
+            }
+        },
+    )
+    .await?;
+    let expected = with_immediate(&user, harness.streaming_tool());
+    for (name, recorded) in recorded {
+        assert_eq!(recorded, expected, "{name}");
+    }
+    Ok(())
+}
+
 /// Agent A runs `bash`, and `bash` runs tool T: T sees A as the immediate caller, never the
 /// shell.
 #[test]
