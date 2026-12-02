@@ -15,6 +15,7 @@
 use super::*;
 use crate::durable_host::attribution::InvocationAttribution;
 use futures::FutureExt;
+use golem_service_base::error::worker_executor::OplogFailure;
 use test_r::test;
 
 #[test]
@@ -1096,8 +1097,7 @@ async fn an_undecodable_recorded_request_is_unreadable_at_its_start() {
 
     let WorkerExecutorError::OplogFailed {
         agent_id: failed,
-        details,
-        ..
+        failure: OplogFailure::Failed { details },
     } = &error
     else {
         panic!("expected an unreadable oplog, got {error:?}");

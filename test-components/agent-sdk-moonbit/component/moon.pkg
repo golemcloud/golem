@@ -4,6 +4,7 @@ import {
   "golemcloud/golem_sdk/gen",
   "golemcloud/golem_sdk/minimal-exports" @minimalExports,
   "golemcloud/golem_sdk/interface/wasi/cli/environment",
+  "golemcloud/golem_sdk/multimodal",
   "golemcloud/golem_sdk/interface/wasi/http/client" @httpClient,
   "golemcloud/golem_sdk/interface/wasi/http/types" @httpTypes,
   "golemcloud/golem_sdk/interface/wasi/clocks/monotonic-clock" @monotonicClock,

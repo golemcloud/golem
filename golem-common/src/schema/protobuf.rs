@@ -14,7 +14,9 @@
 
 //! Conversions between common agent schema types and their protobuf mirror.
 
-use crate::base_model::agent::{AgentConfigSource, AgentTypeName, Snapshotting};
+use crate::base_model::agent::{
+    A2aDetails, A2aSkill, AgentConfigSource, AgentTypeName, Snapshotting,
+};
 use crate::schema::agent::{
     AgentConfigDeclarationSchema, AgentConstructorSchema, AgentDependencySchema, AgentMethodSchema,
     AgentTypeKind, AgentTypeSchema, ComponentConfigSchema, FieldSource, InputSchema, NamedField,
@@ -272,6 +274,22 @@ impl From<AgentTypeSchema> for proto::AgentTypeSchema {
             http_mount: value.http_mount.map(Into::into),
             snapshotting: Some(value.snapshotting.into()),
             config: value.config.into_iter().map(Into::into).collect(),
+            a2a: value.a2a.map(|a2a| proto::A2aDetails {
+                handler: a2a.handler,
+                accepts: a2a.accepts,
+                produces: a2a.produces,
+                skills: a2a
+                    .skills
+                    .into_iter()
+                    .map(|skill| proto::A2aSkill {
+                        id: skill.id,
+                        name: skill.name,
+                        description: skill.description,
+                        tags: skill.tags,
+                        examples: skill.examples,
+                    })
+                    .collect(),
+            }),
         }
     }
 }
@@ -323,6 +341,22 @@ impl TryFrom<proto::AgentTypeSchema> for AgentTypeSchema {
                 .into_iter()
                 .map(TryInto::try_into)
                 .collect::<Result<_, _>>()?,
+            a2a: value.a2a.map(|a2a| A2aDetails {
+                handler: a2a.handler,
+                accepts: a2a.accepts,
+                produces: a2a.produces,
+                skills: a2a
+                    .skills
+                    .into_iter()
+                    .map(|skill| A2aSkill {
+                        id: skill.id,
+                        name: skill.name,
+                        description: skill.description,
+                        tags: skill.tags,
+                        examples: skill.examples,
+                    })
+                    .collect(),
+            }),
         })
     }
 }

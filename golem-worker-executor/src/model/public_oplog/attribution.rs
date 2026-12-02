@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::conversion::PublicEntryError;
 use super::*;
+use crate::services::oplog::retention::OplogRetention;
 use crate::services::oplog::{OplogReadError, OplogReadSource, UnreadableOplog};
 
 #[derive(Clone)]
@@ -54,10 +54,22 @@ enum AttributionPathNode {
     Agent(OplogIndex),
 }
 
+/// Resolves the attribution of oplog entries from their `Start` entries. It reads only the
+/// `Start` entries that the oplog keeps ([`OplogRetention::retains`]):
+///
+/// - An entry whose entity parent `Start` is below the retained start has the agent attribution,
+///   because the oplog does not keep the context of that entity.
+/// - A chain of `Start` entries that reaches below the retained start ends there, as a chain ends
+///   at a `Start` without a parent. An entity `Start` at or after the start whose ancestor is
+///   below it keeps its entity attribution, without the ancestors below the start.
+///
+/// The agent attribution keeps such a page readable: an expired error makes the page fail, and a
+/// separate public attribution for an entity that the oplog does not keep changes the public API.
 pub(super) struct PublicOplogAttributionResolver<'a> {
     oplog_service: Arc<dyn OplogService>,
     owned_agent_id: &'a OwnedAgentId,
     agent_mode: AgentMode,
+    retention: OplogRetention,
     starts: HashMap<OplogIndex, Option<OplogStartAttributionSource>>,
     resolved: HashMap<OplogIndex, Option<PublicEntityInvocationContext>>,
 }
@@ -67,11 +79,13 @@ impl<'a> PublicOplogAttributionResolver<'a> {
         oplog_service: Arc<dyn OplogService>,
         owned_agent_id: &'a OwnedAgentId,
         agent_mode: AgentMode,
+        retention: OplogRetention,
     ) -> Self {
         Self {
             oplog_service,
             owned_agent_id,
             agent_mode,
+            retention,
             starts: HashMap::new(),
             resolved: HashMap::new(),
         }
@@ -86,34 +100,34 @@ impl<'a> PublicOplogAttributionResolver<'a> {
         &mut self,
         index: OplogIndex,
         entry: &OplogEntry,
-    ) -> Result<PublicOplogEntryAttribution, PublicEntryError> {
+    ) -> Result<PublicOplogEntryAttribution, WorkerExecutorError> {
         if let Some(start_index) = entry.entity_parent_start_index() {
             if start_index >= index {
-                return Err(format!(
+                return Err(WorkerExecutorError::unknown(format!(
                     "oplog entry {index} has non-causal entity parent Start index {start_index}"
-                )
-                .into());
+                )));
+            }
+            if !self.retention.retains(start_index) {
+                return Ok(PublicOplogEntryAttribution::agent());
             }
             let source = self.load_start(start_index).await?.ok_or_else(|| {
-                format!(
+                WorkerExecutorError::unknown(format!(
                     "oplog entry {index} entity parent index {start_index} does not reference a Start"
-                )
+                ))
             })?;
             if source.function_name != HostFunctionName::GolemEntityInvoke {
-                return Err(format!(
+                return Err(WorkerExecutorError::unknown(format!(
                     "oplog entry {index} entity parent Start {start_index} is not an entity invocation"
-                )
-                .into());
+                )));
             }
             return self
                 .entity_context_for_start(start_index)
                 .await?
                 .map(PublicOplogEntryAttribution::entity)
                 .ok_or_else(|| {
-                    format!(
+                    WorkerExecutorError::unknown(format!(
                         "oplog entry {index} entity parent Start {start_index} has no entity attribution"
-                    )
-                    .into()
+                    ))
                 });
         }
 
@@ -285,7 +299,7 @@ impl<'a> PublicOplogAttributionResolver<'a> {
     async fn entity_context_for_start(
         &mut self,
         start_index: OplogIndex,
-    ) -> Result<Option<PublicEntityInvocationContext>, PublicEntryError> {
+    ) -> Result<Option<PublicEntityInvocationContext>, WorkerExecutorError> {
         let mut path = Vec::new();
         let mut visited = HashSet::new();
         let mut current = start_index;
@@ -294,7 +308,9 @@ impl<'a> PublicOplogAttributionResolver<'a> {
                 break resolved.clone();
             }
             if !visited.insert(current) {
-                return Err(format!("cyclic oplog Start attribution at index {current}").into());
+                return Err(WorkerExecutorError::unknown(format!(
+                    "cyclic oplog Start attribution at index {current}"
+                )));
             }
 
             let Some(source) = self.load_start(current).await? else {
@@ -354,9 +370,12 @@ impl<'a> PublicOplogAttributionResolver<'a> {
     async fn load_start(
         &mut self,
         index: OplogIndex,
-    ) -> Result<Option<OplogStartAttributionSource>, PublicEntryError> {
+    ) -> Result<Option<OplogStartAttributionSource>, WorkerExecutorError> {
         if let Some(start) = self.starts.get(&index) {
             return Ok(start.clone());
+        }
+        if !self.retention.retains(index) {
+            return Ok(None);
         }
 
         let entry = self
@@ -507,8 +526,7 @@ mod tests {
 
         let WorkerExecutorError::OplogFailed {
             agent_id: failed,
-            details,
-            ..
+            failure: golem_service_base::error::worker_executor::OplogFailure::Failed { details },
         } = &error
         else {
             panic!("expected an unreadable oplog, got {error:?}");

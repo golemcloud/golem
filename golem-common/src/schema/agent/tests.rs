@@ -209,6 +209,7 @@ fn sample_agent_type() -> AgentTypeSchema {
         http_mount: None,
         snapshotting: Snapshotting::Disabled(Empty {}),
         config: vec![],
+        a2a: None,
     }
 }
 

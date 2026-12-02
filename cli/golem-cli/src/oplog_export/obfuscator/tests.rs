@@ -2830,6 +2830,7 @@ fn registered_agent_type() -> golem_common::schema::RegisteredAgentTypeSchema {
             http_mount: None,
             snapshotting: Snapshotting::Disabled(Empty {}),
             config: vec![],
+            a2a: None,
         },
         implemented_by: RegisteredAgentTypeImplementer {
             component_id: component_id(),

@@ -355,6 +355,7 @@ mod tests {
                     category: None,
                 }),
             }],
+            a2a: None,
         };
 
         let metadata = ComponentMetadata::from_parts(
@@ -438,6 +439,7 @@ mod tests {
                     category: None,
                 }),
             }],
+            a2a: None,
         };
 
         let metadata = ComponentMetadata::from_parts(
@@ -537,6 +539,7 @@ mod tests {
                     category: None,
                 }),
             }],
+            a2a: None,
         };
 
         let metadata = ComponentMetadata::from_parts(

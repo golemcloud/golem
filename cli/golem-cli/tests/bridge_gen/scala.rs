@@ -359,6 +359,15 @@ class StreamRuntimeTest extends munit.FunSuite {
     compile_guest_if_enabled(guest.package_dir().as_path());
 }
 
+#[test]
+fn a2a_handler_clients_compile_in_both_modes() {
+    let agent = crate::bridge_gen::fixtures::a2a_handler_agent("scala");
+    let external = GeneratedPackage::new(agent.clone());
+    compile(external.package_dir().as_path());
+    let guest = GeneratedPackage::new_with_mode(agent, ScalaBridgeMode::GuestWasmRpc);
+    compile_guest_if_enabled(guest.package_dir().as_path());
+}
+
 fn native_uuid_agent() -> AgentTypeSchema {
     agent(
         "UuidAgent",

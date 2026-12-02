@@ -27,6 +27,7 @@ use golem_common::schema::tool::Tool;
 use golem_common::schema::{ExternalSchemaValue, ExternalTypedSchemaValue};
 use golem_service_base::api_tags::ApiTags;
 use golem_service_base::model::WorkersMetadataRequest;
+use golem_service_base::model::auth::surface::Surface;
 use golem_service_base::model::auth::{AuthCtx, GolemSecurityScheme};
 use poem::web::websocket::{BoxWebSocketUpgraded, WebSocket};
 use poem::{Request, RequestBody};
@@ -138,6 +139,7 @@ impl AgentsApi {
                 request.0,
                 idempotency_key.0,
                 auth,
+                Surface::Rest,
             )
             .instrument(record.span.clone())
             .await
@@ -172,7 +174,13 @@ impl AgentsApi {
 
         let response = self
             .worker_service
-            .upsert_agent_rest(environment_id.0, &agent_type_name.0, request.0, auth)
+            .upsert_agent_rest(
+                environment_id.0,
+                &agent_type_name.0,
+                request.0,
+                auth,
+                Surface::Rest,
+            )
             .instrument(record.span.clone())
             .await
             .map_err(Into::into);
@@ -205,7 +213,13 @@ impl AgentsApi {
 
         let response = self
             .worker_service
-            .lookup_agent_rest(environment_id.0, &agent_type_name.0, request.0, auth)
+            .lookup_agent_rest(
+                environment_id.0,
+                &agent_type_name.0,
+                request.0,
+                auth,
+                Surface::Rest,
+            )
             .instrument(record.span.clone())
             .await
             .map_err(Into::into);
@@ -399,6 +413,7 @@ impl AgentsApi {
                 request.0,
                 idempotency_key.0,
                 auth,
+                Surface::Rest,
             )
             .instrument(record.span.clone())
             .await
@@ -435,7 +450,13 @@ impl AgentsApi {
         );
         let response = self
             .worker_service
-            .invoke_tool_rest(environment_id.0, request.0, idempotency_key.0, auth)
+            .invoke_tool_rest(
+                environment_id.0,
+                request.0,
+                idempotency_key.0,
+                auth,
+                Surface::Rest,
+            )
             .instrument(record.span.clone())
             .await
             .map_err(Into::into);
@@ -462,7 +483,7 @@ impl AgentsApi {
     ) -> Result<Json<NativeToolDefinition>> {
         let auth = self.auth_service.authenticate_token(token.secret()).await?;
         self.worker_service
-            .describe_tool_rest(environment_id.0, request.0, auth)
+            .describe_tool_rest(environment_id.0, request.0, auth, Surface::Rest)
             .await
             .map(Json)
             .map_err(Into::into)
@@ -549,6 +570,7 @@ impl AgentsApi {
                 precise.unwrap_or(false),
                 page_scan,
                 auth,
+                Surface::Rest,
             )
             .await?;
         let mut workers = found.agents;
