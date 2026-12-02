@@ -428,8 +428,9 @@ impl InvocationAuthority {
 pub struct InvocationExecutionState {
     /// The `AgentInvocationStarted` index of a primary-Store invocation, once it is recorded.
     pub start_index: Option<OplogIndex>,
-    /// The caller of the running export call. The executor reads it through
-    /// `invocation_caller`, which falls back to the agent itself in both roles.
+    /// The caller of the invocation's call, from the start of the call until the invocation
+    /// finishes. The executor reads it through `invocation_caller`, which keeps it for the
+    /// invocation's tasks that outlive the invocation.
     pub caller: Option<Caller>,
     /// The tool that the running middleware layer wraps: the last layer of its call's plan.
     /// The layer's own calls carry its identity. It goes with the caller.

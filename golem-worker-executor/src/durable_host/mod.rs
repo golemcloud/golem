@@ -1146,6 +1146,9 @@ struct PrivateDurableWorkerState {
     attribution: attribution::InvocationAttribution,
     /// The execution state of each invocation of this Store; see [`execution_state`].
     invocations: execution_state::Invocations,
+    /// The callers of this Store's invocations, kept for their tasks that outlive them; see
+    /// [`outgoing_caller::InvocationCallers`].
+    invocation_callers: outgoing_caller::InvocationCallers,
     /// Store-local child positions under an entity seed.
     entity_logical_key_position: Option<OplogIndex>,
     rpc: Arc<dyn Rpc>,

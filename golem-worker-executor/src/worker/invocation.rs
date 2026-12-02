@@ -696,7 +696,6 @@ impl InvocationCall {
     ) -> Result<InvokeResult, WorkerExecutorError> {
         let durable_ctx = store.data_mut().durable_ctx_mut();
         durable_ctx.focus_invocation(self.key);
-        durable_ctx.set_invocation_caller(None);
         let cleared_identity = durable_ctx.set_invocation_id(false);
         durable_ctx.set_invocation_in_flight(self.key, false);
 
@@ -860,6 +859,11 @@ impl InvocationCall {
             }
         }
 
+        // The producers of the call's streams run until here, and they are background work of
+        // the invocation, so the call keeps its caller until its invocation finishes.
+        let durable_ctx = store.data_mut().durable_ctx_mut();
+        durable_ctx.focus_invocation(self.key);
+        durable_ctx.set_invocation_caller(None);
         store.data_mut().on_agent_invocation_finished().await;
 
         apply_invocation_deadline(store, self.deadline, call_result).await
