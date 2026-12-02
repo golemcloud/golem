@@ -19,9 +19,9 @@ use crate::Tracing;
 use golem_common::model::agent::ParsedAgentKey;
 use golem_common::model::card::parse_polymorphic_permission;
 use golem_common::model::component::ComponentDto;
-use golem_common::schema::FromSchema;
+use golem_common::schema::{FromSchema, TypedSchemaValue};
 use golem_common::{agent_key, data_value};
-use golem_test_framework::dsl::TestDsl;
+use golem_test_framework::dsl::{AgentResult, TestDsl};
 use golem_worker_executor_test_utils::{
     EmulatedRegistryService, EmulatedWorkerService, LastUniqueId, PrecompiledComponent,
     TestContext, TestExecutorOverrides, TestWorkerExecutor, WorkerExecutorTestDependencies,
@@ -46,6 +46,15 @@ struct Scenario {
     executor: TestWorkerExecutor,
     component: ComponentDto,
     caller: ParsedAgentKey,
+}
+
+impl Scenario {
+    /// Invokes `method` of the caller agent.
+    async fn call(&self, method: &str, input: TypedSchemaValue) -> anyhow::Result<AgentResult> {
+        self.executor
+            .invoke_and_await_agent(&self.component, &self.caller, method, input)
+            .await
+    }
 }
 
 async fn start_scenario(
@@ -173,13 +182,7 @@ async fn ts_permissions_derive_and_inspect_wallet_cards(
     let scenario = start_scenario(deps, &context, agent_sdk_ts, "derivation").await?;
 
     let derivation = scenario
-        .executor
-        .invoke_and_await_agent(
-            &scenario.component,
-            &scenario.caller,
-            "walletDerivation",
-            data_value!(),
-        )
+        .call("walletDerivation", data_value!())
         .await?
         .into_typed::<WalletDerivation>()?;
 
@@ -218,13 +221,7 @@ async fn ts_permissions_scope_card_extends_callee_authority_for_one_await_call(
     let scenario = start_scenario(deps, &context, agent_sdk_ts, "scope").await?;
 
     let observed = scenario
-        .executor
-        .invoke_and_await_agent(
-            &scenario.component,
-            &scenario.caller,
-            "scopeRpc",
-            data_value!("scope-callee"),
-        )
+        .call("scopeRpc", data_value!("scope-callee"))
         .await?
         .into_typed::<ScopeRpc>()?;
 
@@ -241,23 +238,9 @@ async fn ts_permissions_scope_card_extends_callee_authority_for_one_await_call(
     );
 
     // A scope card is valid only in the invocation that derived it.
-    scenario
-        .executor
-        .invoke_and_await_agent(
-            &scenario.component,
-            &scenario.caller,
-            "keepScopeCard",
-            data_value!(),
-        )
-        .await?;
+    scenario.call("keepScopeCard", data_value!()).await?;
     let stale = scenario
-        .executor
-        .invoke_and_await_agent(
-            &scenario.component,
-            &scenario.caller,
-            "useKeptScopeCard",
-            data_value!("scope-callee"),
-        )
+        .call("useKeptScopeCard", data_value!("scope-callee"))
         .await?
         .into_typed::<String>()?;
     assert_eq!(stale, "denied");
@@ -277,13 +260,7 @@ async fn ts_permissions_install_and_revoke_move_authority_between_agents(
     let scenario = start_scenario(deps, &context, agent_sdk_ts, "install").await?;
 
     let observed = scenario
-        .executor
-        .invoke_and_await_agent(
-            &scenario.component,
-            &scenario.caller,
-            "installAndRevoke",
-            data_value!("install-callee"),
-        )
+        .call("installAndRevoke", data_value!("install-callee"))
         .await?
         .into_typed::<InstallAndRevoke>()?;
 
@@ -323,13 +300,7 @@ async fn ts_permissions_reject_mismatched_recipients_and_missing_authority(
     let scenario = start_scenario(deps, &context, agent_sdk_ts, "negative").await?;
 
     let mismatch = scenario
-        .executor
-        .invoke_and_await_agent(
-            &scenario.component,
-            &scenario.caller,
-            "recipientMismatch",
-            data_value!("mismatch-callee"),
-        )
+        .call("recipientMismatch", data_value!("mismatch-callee"))
         .await?
         .into_typed::<RecipientMismatch>()?;
     assert_eq!(
@@ -372,13 +343,7 @@ async fn ts_permissions_cards_move_through_rpc_arguments_and_results(
     let scenario = start_scenario(deps, &context, agent_sdk_ts, "round-trip").await?;
 
     let observed = scenario
-        .executor
-        .invoke_and_await_agent(
-            &scenario.component,
-            &scenario.caller,
-            "cardRoundTrip",
-            data_value!("round-trip-callee"),
-        )
+        .call("cardRoundTrip", data_value!("round-trip-callee"))
         .await?
         .into_typed::<CardRoundTrip>()?;
 
@@ -410,13 +375,7 @@ async fn ts_permissions_wallet_labels_card_kinds_and_scope_expiry(
 
     let started = jiff::Timestamp::now().as_second() as f64;
     let observed = scenario
-        .executor
-        .invoke_and_await_agent(
-            &scenario.component,
-            &scenario.caller,
-            "walletCardKinds",
-            data_value!("kinds-callee"),
-        )
+        .call("walletCardKinds", data_value!("kinds-callee"))
         .await?
         .into_typed::<WalletCardKinds>()?;
 

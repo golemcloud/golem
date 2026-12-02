@@ -23,6 +23,7 @@ use crate::Tracing;
 
 use futures::{StreamExt, TryStreamExt};
 
+use anyhow::Context;
 use golem_common::model::agent::AgentMode;
 use golem_common::model::card::parse_polymorphic_permission;
 use golem_common::model::oplog::{
@@ -30,7 +31,8 @@ use golem_common::model::oplog::{
 };
 use golem_common::model::{AgentId, AgentStatus, IdempotencyKey, OwnedAgentId};
 use golem_common::{agent_key, data_value};
-use golem_test_framework::dsl::TestDsl;
+use golem_test_framework::dsl::{SETTLE_TIMEOUT, TestDsl, within};
+use golem_test_framework::oplog::OplogView;
 use golem_worker_executor::services::golem_config::OplogConfig;
 use golem_worker_executor::storage::indexed::sqlite::SqliteIndexedStorage;
 use golem_worker_executor::storage::indexed::{IndexedStorageLabelledApi, IndexedStorageNamespace};
@@ -59,6 +61,10 @@ inherit_test_dep!(Tracing);
 const ENTRY_VERSION: u8 = 3;
 /// A codec version that no reader knows.
 const UNKNOWN_VERSION: u8 = 255;
+/// The oplog index of the entry that the tests make unreadable.
+const UNREADABLE_ENTRY: u64 = 2;
+/// How long a test waits for the calls that read the unreadable entry.
+const READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The stored oplog rows of one agent, in the SQLite indexed storage of executors started with
 /// the SQLite storage config.
@@ -186,21 +192,12 @@ fn host_calls(
     after: OplogIndex,
 ) -> Vec<(OplogIndex, bool)> {
     oplog
-        .iter()
-        .filter(|entry| entry.oplog_index > after)
-        .filter_map(|entry| match &entry.entry {
-            PublicOplogEntry::Start(start) if start.function_name == function_name => {
-                Some(entry.oplog_index)
-            }
-            _ => None,
-        })
+        .starts_of(function_name)
+        .into_iter()
+        .filter(|start| start.oplog_index > after)
         .map(|start| {
-            let terminated = oplog.iter().any(|entry| match &entry.entry {
-                PublicOplogEntry::End(end) => end.start_index == start,
-                PublicOplogEntry::Cancelled(cancelled) => cancelled.start_index == start,
-                _ => false,
-            });
-            (start, terminated)
+            let terminated = oplog.call(start.oplog_index).terminal_count() > 0;
+            (start.oplog_index, terminated)
         })
         .collect()
 }
@@ -288,16 +285,16 @@ async fn a_guest_read_of_an_unreadable_foreign_oplog_is_the_error_of_the_call(
             .is_ok()
     );
     futures::try_join!(
-        executor.wait_for_status(&getter_id, AgentStatus::Idle, Duration::from_secs(30)),
-        executor.wait_for_status(&searcher_id, AgentStatus::Idle, Duration::from_secs(30)),
-        executor.wait_for_status(&target_id, AgentStatus::Idle, Duration::from_secs(30)),
+        executor.wait_for_status(&getter_id, AgentStatus::Idle, SETTLE_TIMEOUT),
+        executor.wait_for_status(&searcher_id, AgentStatus::Idle, SETTLE_TIMEOUT),
+        executor.wait_for_status(&target_id, AgentStatus::Idle, SETTLE_TIMEOUT),
     )?;
     let getter_end = OplogIndex::from_u64(executor.get_oplog_last_index(&getter_id).await?);
     let searcher_end = OplogIndex::from_u64(executor.get_oplog_last_index(&searcher_id).await?);
     executor.release().await?;
 
     let target_rows = StoredOplogRows::open(deps, &context, &target_id).await?;
-    target_rows.make_unreadable(2).await?;
+    target_rows.make_unreadable(UNREADABLE_ENTRY).await?;
     let corrupt_rows = target_rows.rows().await?;
 
     let executor = start_with_overrides(deps, &context, overrides()).await?;
@@ -306,13 +303,13 @@ async fn a_guest_read_of_an_unreadable_foreign_oplog_is_the_error_of_the_call(
         assert!(
             error.contains(&target_text)
                 && error.contains(&format!(
-                    "oplog entry 2: unknown serialization version: {UNKNOWN_VERSION}"
+                    "oplog entry {UNREADABLE_ENTRY}: unknown serialization version: {UNKNOWN_VERSION}"
                 )),
-            "the call error must name {target_text}, entry 2 and version {UNKNOWN_VERSION}: {error}"
+            "the call error must name {target_text}, entry {UNREADABLE_ENTRY} and version {UNKNOWN_VERSION}: {error}"
         );
     };
     // A reader that recovers and reads again never completes the invocation.
-    let (got, searched) = tokio::time::timeout(Duration::from_secs(60), async {
+    let (got, searched) = within(READ_TIMEOUT, "the readers to complete their calls", async {
         futures::try_join!(
             executor.invoke_and_await_agent(
                 &component,
@@ -329,9 +326,9 @@ async fn a_guest_read_of_an_unreadable_foreign_oplog_is_the_error_of_the_call(
         )
     })
     .await
-    .map_err(|_| {
-        anyhow::anyhow!(
-            "the readers did not complete their calls: loads {} and {}",
+    .with_context(|| {
+        format!(
+            "instance loads of the readers: {} and {}",
             executor.instance_load_count(&getter_id.agent_id),
             executor.instance_load_count(&searcher_id.agent_id)
         )
@@ -445,32 +442,38 @@ async fn a_start_that_cannot_decode_its_oplog_fails_the_agent_and_leaves_a_keyed
         1
     );
     executor
-        .wait_for_status(&agent_id, AgentStatus::Idle, Duration::from_secs(30))
+        .wait_for_status(&agent_id, AgentStatus::Idle, SETTLE_TIMEOUT)
         .await?;
     executor.release().await?;
 
     let stored = StoredOplogRows::open(deps, &context, &agent_id).await?;
     let healthy_rows = stored.rows().await?;
     let head = healthy_rows.last().expect("the agent has an oplog").0;
-    assert!(head > 2, "the unreadable entry must be before the head");
-    let original = stored.make_unreadable(2).await?;
+    assert!(
+        head > UNREADABLE_ENTRY,
+        "the unreadable entry must be before the head"
+    );
+    let original = stored.make_unreadable(UNREADABLE_ENTRY).await?;
     let corrupt_rows = stored.rows().await?;
 
     let executor = start_with_overrides(deps, &context, overrides()).await?;
     let key = IdempotencyKey::fresh();
+    let unreadable_entry = format!("entry {UNREADABLE_ENTRY}");
+    let unknown_version = format!("unknown serialization version: {UNKNOWN_VERSION}");
     let assert_read_error = |result: anyhow::Result<_>| {
         let error = result.expect_err("an agent whose oplog does not read must not run");
         let message = format!("{error:#}");
         assert!(
-            message.contains("unknown serialization version: 255")
-                && message.contains("entry 2")
+            message.contains(&unknown_version)
+                && message.contains(&unreadable_entry)
                 && message.contains(&agent_id.agent_id.to_string()),
             "the waiter must learn the read error of the entry: {message}"
         );
     };
     assert_read_error(
-        tokio::time::timeout(
-            Duration::from_secs(60),
+        within(
+            READ_TIMEOUT,
+            "the waiter of the keyed invocation",
             executor.invoke_and_await_agent_with_key(
                 &component,
                 &agent,
@@ -501,7 +504,7 @@ async fn a_start_that_cannot_decode_its_oplog_fails_the_agent_and_leaves_a_keyed
                 if is_own_read_failure(
                     failure,
                     &agent_id.agent_id,
-                    &["entry 2", "unknown serialization version: 255"],
+                    &[unreadable_entry.as_str(), unknown_version.as_str()],
                 )
         ),
         "the failed start must add the pending invocation and one Recovery error, and no other outcome: {added:?}"
@@ -509,8 +512,9 @@ async fn a_start_that_cannot_decode_its_oplog_fails_the_agent_and_leaves_a_keyed
 
     // A second waiter for the same key finds no completed result: it learns the read error again.
     assert_read_error(
-        tokio::time::timeout(
-            Duration::from_secs(60),
+        within(
+            READ_TIMEOUT,
+            "the waiter of the keyed invocation",
             executor.invoke_and_await_agent_with_key(
                 &component,
                 &agent,
@@ -527,7 +531,7 @@ async fn a_start_that_cannot_decode_its_oplog_fails_the_agent_and_leaves_a_keyed
 
     // The recorded failure stays until the next start. After the entry reads again, that start
     // recovers the agent, and the pending invocation runs once.
-    stored.replace(2, &original).await?;
+    stored.replace(UNREADABLE_ENTRY, &original).await?;
     let executor = start_with_overrides(deps, &context, overrides()).await?;
     assert_eq!(
         executor.get_worker_metadata(&agent_id).await?.status,
@@ -559,7 +563,7 @@ async fn a_start_that_cannot_decode_its_oplog_fails_the_agent_and_leaves_a_keyed
                 if is_own_read_failure(
                     failure,
                     &agent_id.agent_id,
-                    &["entry 2", "unknown serialization version: 255"],
+                    &[unreadable_entry.as_str(), unknown_version.as_str()],
                 )
         ),
         "the oplog must hold only the Recovery error of the failed start: {errors:?}"

@@ -17,18 +17,25 @@ use crate::instance_layer::{
     ToolActivation, owner_component_metadata, run_synchronous_entity_invocation,
 };
 use golem_common::model::OwnedAgentId;
-use golem_common::model::entity::{AgentEntity, ExecutableTarget, FilesystemCapability};
+use golem_common::model::account::AccountId;
+use golem_common::model::agent::ParsedAgentKey;
+use golem_common::model::caller::Caller;
+use golem_common::model::component::ComponentDto;
+use golem_common::model::entity::{
+    AgentEntity, EntityActivation, ExecutableTarget, FilesystemCapability,
+};
 use golem_common::model::tool::ToolName;
 use golem_common::{agent_key, data_value};
-use golem_test_framework::dsl::TestDsl;
+use golem_test_framework::dsl::{GATE_TIMEOUT, TestDsl};
 use golem_worker_executor::durable_host::DurableWorkerCtxView;
 use golem_worker_executor_test_utils::callers;
 use golem_worker_executor_test_utils::{
-    LastUniqueId, PrecompiledComponent, TestContext, WorkerExecutorTestDependencies, start,
+    LastUniqueId, PrecompiledComponent, TestContext, TestWorkerCtx, TestWorkerExecutor,
+    WorkerExecutorTestDependencies, start,
 };
 use std::sync::Arc;
-use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};
+use wasmtime::Store;
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
 inherit_test_dep!(LastUniqueId);
@@ -41,8 +48,79 @@ inherit_test_dep!(Tracing);
 #[derive(Debug)]
 struct StoreObservation {
     owner: OwnedAgentId,
-    caller: golem_common::model::caller::Caller,
+    caller: Caller,
     store_address: usize,
+}
+
+/// The owner, the caller and the address of the Store that a tool call runs in.
+fn observe(store: &mut Store<TestWorkerCtx>, caller: Caller) -> StoreObservation {
+    let owner = store.data().durable_ctx().owned_agent_id().clone();
+    let store_address = store as *mut _ as usize;
+    StoreObservation {
+        owner,
+        caller,
+        store_address,
+    }
+}
+
+/// Starts `owner` and calls it, unloads and retires it, and calls it again, so that the agent
+/// that answers is reconstructed from its oplog.
+async fn reconstruct_owner(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    owner: &ParsedAgentKey,
+) -> anyhow::Result<OwnedAgentId> {
+    let owner_id = executor.start_agent(&component.id, owner.clone()).await?;
+    executor
+        .invoke_and_await_agent(component, owner, "healthcheck", data_value!())
+        .await?;
+    let active = executor
+        .active_agent(&owner_id)
+        .await
+        .expect("owner is active before reconstruction");
+    assert_eq!(active.owner_id(), &owner_id);
+    let oplog_before_reconstruction = active.execution().oplog().current_oplog_index().await;
+    executor.stop_when_idle(&owner_id, GATE_TIMEOUT).await?;
+    executor.retire_unloaded_worker(&owner_id).await?;
+    assert!(executor.active_agent(&owner_id).await.is_none());
+
+    executor
+        .invoke_and_await_agent(component, owner, "healthcheck", data_value!())
+        .await?;
+    let reconstructed = executor
+        .active_agent(&owner_id)
+        .await
+        .expect("owner is reconstructed");
+    assert_eq!(reconstructed.owner_id(), &owner_id);
+    assert!(
+        reconstructed
+            .execution()
+            .oplog()
+            .current_oplog_index()
+            .await
+            > oplog_before_reconstruction
+    );
+    Ok(owner_id)
+}
+
+/// The activation of the probe tool `tool_name` of `owner`'s agent type.
+fn probe_activation(
+    component: &ComponentDto,
+    owner: &ParsedAgentKey,
+    tool_name: &ToolName,
+    account_id: AccountId,
+) -> Arc<EntityActivation> {
+    Arc::new(
+        ToolActivation::new(
+            ExecutableTarget::new(component.id, component.revision),
+            "test:owner-isolation-probe",
+            owner.agent_type.clone(),
+            tool_name.clone(),
+            account_id,
+        )
+        .filesystem(FilesystemCapability::Incapable)
+        .build(),
+    )
 }
 
 #[test]
@@ -65,43 +143,8 @@ async fn same_tool_has_fresh_stores_and_owner_isolated_durable_state_after_recon
         agent_key!("Clock", "tool-owner-b"),
     ];
     let mut owner_ids = Vec::new();
-    let mut oplog_before_reconstruction = Vec::new();
-
     for owner in &owners {
-        let worker_id = executor.start_agent(&component.id, owner.clone()).await?;
-        executor
-            .invoke_and_await_agent(&component, owner, "healthcheck", data_value!())
-            .await?;
-        let owner_id = worker_id.clone();
-        let active = executor
-            .active_agent(&owner_id)
-            .await
-            .expect("owner is active before reconstruction");
-        assert_eq!(active.owner_id(), &owner_id);
-        oplog_before_reconstruction.push(active.execution().oplog().current_oplog_index().await);
-        executor
-            .stop_when_idle(&owner_id, Duration::from_secs(10))
-            .await?;
-        executor.retire_unloaded_worker(&owner_id).await?;
-        assert!(executor.active_agent(&owner_id).await.is_none());
-
-        executor
-            .invoke_and_await_agent(&component, owner, "healthcheck", data_value!())
-            .await?;
-        let reconstructed = executor
-            .active_agent(&owner_id)
-            .await
-            .expect("owner is reconstructed");
-        assert_eq!(reconstructed.owner_id(), &owner_id);
-        assert!(
-            reconstructed
-                .execution()
-                .oplog()
-                .current_oplog_index()
-                .await
-                > *oplog_before_reconstruction.last().unwrap()
-        );
-        owner_ids.push(owner_id);
+        owner_ids.push(reconstruct_owner(&executor, &component, owner).await?);
     }
 
     let tool_name = ToolName::try_from("owner-isolation-probe").map_err(anyhow::Error::msg)?;
@@ -115,17 +158,7 @@ async fn same_tool_has_fresh_stores_and_owner_isolated_durable_state_after_recon
             .await
             .expect("owner is active");
         let metadata = owner_component_metadata(&active, component.id, component.revision).await?;
-        let activation = Arc::new(
-            ToolActivation::new(
-                ExecutableTarget::new(component.id, component.revision),
-                "test:owner-isolation-probe",
-                owner.agent_type.clone(),
-                tool_name.clone(),
-                context.account_id,
-            )
-            .filesystem(FilesystemCapability::Incapable)
-            .build(),
-        );
+        let activation = probe_activation(&component, owner, &tool_name, context.account_id);
         let barrier = barrier.clone();
         let active = active.clone();
         let owner_id = owner_id.clone();
@@ -140,13 +173,7 @@ async fn same_tool_has_fresh_stores_and_owner_isolated_durable_state_after_recon
                 move |_, store, caller| {
                     Box::pin(async move {
                         barrier.wait().await;
-                        let observed_owner = store.data().durable_ctx().owned_agent_id().clone();
-                        let store_address = store as *mut _ as usize;
-                        Ok(StoreObservation {
-                            owner: observed_owner,
-                            caller,
-                            store_address,
-                        })
+                        Ok(observe(store, caller))
                     })
                 },
             )
@@ -181,34 +208,14 @@ async fn same_tool_has_fresh_stores_and_owner_isolated_durable_state_after_recon
             .await
             .expect("reconstructed owner remains active");
         let metadata = owner_component_metadata(&active, component.id, component.revision).await?;
-        let activation = Arc::new(
-            ToolActivation::new(
-                ExecutableTarget::new(component.id, component.revision),
-                "test:owner-isolation-probe",
-                owner.agent_type.clone(),
-                tool_name.clone(),
-                context.account_id,
-            )
-            .filesystem(FilesystemCapability::Incapable)
-            .build(),
-        );
+        let activation = probe_activation(&component, owner, &tool_name, context.account_id);
         let second = run_synchronous_entity_invocation(
             &active,
             metadata,
             owner_id,
             &entity,
             activation,
-            |_, store, caller| {
-                Box::pin(async move {
-                    let observed_owner = store.data().durable_ctx().owned_agent_id().clone();
-                    let store_address = store as *mut _ as usize;
-                    Ok(StoreObservation {
-                        owner: observed_owner,
-                        caller,
-                        store_address,
-                    })
-                })
-            },
+            |_, store, caller| Box::pin(async move { Ok(observe(store, caller)) }),
         )
         .await?;
 

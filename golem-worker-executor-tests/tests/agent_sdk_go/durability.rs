@@ -26,7 +26,8 @@ use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::TestDsl;
 use golem_test_framework::local_http::LocalHttpServer;
 use golem_worker_executor_test_utils::{
-    LastUniqueId, PrecompiledComponent, TestContext, WorkerExecutorTestDependencies, start,
+    LastUniqueId, PrecompiledComponent, Teardown, TestContext, WorkerExecutorTestDependencies,
+    start,
 };
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -42,6 +43,34 @@ inherit_test_dep!(
     #[tagged_as("agent_sdk_go")]
     PrecompiledComponent
 );
+
+/// How long the panic test waits for the agent to reach `Failed`.
+const FAILED_STATUS_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Deserialize)]
+struct QueryParams {
+    payload: String,
+}
+
+/// Answers `/callback?payload=x` with `<n>-x`, where `n` counts the requests it served, so a
+/// repeated live call shows as a higher `n`.
+async fn counting_callback_server() -> anyhow::Result<LocalHttpServer> {
+    let counter = Arc::new(AtomicU32::new(0));
+    let route = Router::new().route(
+        "/callback",
+        get(move |query: Query<QueryParams>| {
+            let counter = counter.clone();
+            async move {
+                format!(
+                    "{}-{}",
+                    counter.fetch_add(1, Ordering::AcqRel),
+                    query.payload
+                )
+            }
+        }),
+    );
+    LocalHttpServer::serve(route).await
+}
 
 /// Pure-state replay: a durable counter's state is rebuilt by replaying its
 /// prior invocations after an executor restart — no external I/O, isolating
@@ -75,8 +104,7 @@ async fn go_counter_survives_restart(
         .await?;
     executor.check_oplog_is_queryable(&worker_id).await?;
 
-    drop(executor);
-    let executor = start(deps, &context).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
 
     let value = executor
         .invoke_and_await_agent(&component, &agent_id, "value", data_value!())
@@ -122,8 +150,7 @@ async fn go_wall_clock_replayed_after_restart(
 
     // Restart: reading first-time replays the record-time invocation, whose
     // time.Now() must reproduce the recorded value from the oplog.
-    drop(executor);
-    let executor = start(deps, &context).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
 
     let first = executor
         .invoke_and_await_agent(&component, &agent_id, "first-time", data_value!())
@@ -155,36 +182,20 @@ async fn go_outgoing_http_replayed_without_network(
     let context = TestContext::new(last_unique_id);
     let executor = start(deps, &context).await?;
 
-    let response = Arc::new(AtomicU32::new(0));
-    let response_clone = response.clone();
-
-    #[derive(Deserialize)]
-    struct QueryParams {
-        payload: String,
-    }
-
-    let route = Router::new().route(
-        "/callback",
-        get(move |query: Query<QueryParams>| async move {
-            format!(
-                "{}-{}",
-                response_clone.fetch_add(1, Ordering::AcqRel),
-                query.payload
-            )
-        }),
-    );
-    let http_server = LocalHttpServer::serve(route).await?;
-    let host_http_port = http_server.port();
+    let http_server = counting_callback_server().await?;
 
     let component = executor
         .component_dep(&context.default_environment_id, agent_sdk_go)
         .store()
         .await?;
     let agent_id = agent_key!("HttpAgent", "go-durability-1");
-    let mut env = HashMap::new();
-    env.insert("PORT".to_string(), host_http_port.to_string());
     let worker_id = executor
-        .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
+        .start_agent_with(
+            &component.id,
+            agent_id.clone(),
+            http_server.env(),
+            Vec::new(),
+        )
         .await?;
 
     let result1 = executor
@@ -193,8 +204,7 @@ async fn go_outgoing_http_replayed_without_network(
     executor.check_oplog_is_queryable(&worker_id).await?;
 
     // Restart the executor: the first invocation must replay from the oplog.
-    drop(executor);
-    let executor = start(deps, &context).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
 
     let result2 = executor
         .invoke_and_await_agent(&component, &agent_id, "callback", data_value!("b"))
@@ -227,36 +237,20 @@ async fn go_custom_durable_op_replayed_after_restart(
     let context = TestContext::new(last_unique_id);
     let executor = start(deps, &context).await?;
 
-    let response = Arc::new(AtomicU32::new(0));
-    let response_clone = response.clone();
-
-    #[derive(Deserialize)]
-    struct QueryParams {
-        payload: String,
-    }
-
-    let route = Router::new().route(
-        "/callback",
-        get(move |query: Query<QueryParams>| async move {
-            format!(
-                "{}-{}",
-                response_clone.fetch_add(1, Ordering::AcqRel),
-                query.payload
-            )
-        }),
-    );
-    let http_server = LocalHttpServer::serve(route).await?;
-    let host_http_port = http_server.port();
+    let http_server = counting_callback_server().await?;
 
     let component = executor
         .component_dep(&context.default_environment_id, agent_sdk_go)
         .store()
         .await?;
     let agent_id = agent_key!("CustomDurAgent", "go-customdur-1");
-    let mut env = HashMap::new();
-    env.insert("PORT".to_string(), host_http_port.to_string());
     let worker_id = executor
-        .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
+        .start_agent_with(
+            &component.id,
+            agent_id.clone(),
+            http_server.env(),
+            Vec::new(),
+        )
         .await?;
 
     let result1 = executor
@@ -266,8 +260,7 @@ async fn go_custom_durable_op_replayed_after_restart(
 
     // Restart: the first invocation's DurableOp must replay its recorded result
     // instead of re-running the body (no second hit to the external counter).
-    drop(executor);
-    let executor = start(deps, &context).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
 
     let result2 = executor
         .invoke_and_await_agent(&component, &agent_id, "callback", data_value!("b"))
@@ -315,7 +308,7 @@ async fn go_custom_durable_op_panic_traps_despite_recover(
     );
 
     executor
-        .wait_for_status(&worker_id, AgentStatus::Failed, Duration::from_secs(10))
+        .wait_for_status(&worker_id, AgentStatus::Failed, FAILED_STATUS_TIMEOUT)
         .await?;
 
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;

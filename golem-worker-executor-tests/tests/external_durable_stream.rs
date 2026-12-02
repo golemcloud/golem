@@ -19,28 +19,32 @@ use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::routing::get;
-use golem_common::model::IdempotencyKey;
+use golem_common::model::agent::ParsedAgentKey;
 use golem_common::model::agent_secret::{
-    AgentSecretId, AgentSecretRevision, CanonicalAgentSecretPath,
+    AgentSecretId, AgentSecretOwner, AgentSecretRevision, CanonicalAgentSecretPath,
 };
+use golem_common::model::component::ComponentDto;
 use golem_common::model::oplog::host_functions::host_request_from_typed_schema_value;
 use golem_common::model::oplog::payload::{
     HostRequestDurableStreamAppend, HostRequestDurableStreamWriterNew,
 };
 use golem_common::model::oplog::{OplogIndex, PublicOplogEntry};
-use golem_common::schema::{SchemaGraph, SchemaType, SchemaValue};
+use golem_common::model::{IdempotencyKey, OwnedAgentId};
+use golem_common::schema::IntoTypedSchemaValue;
 use golem_common::{agent_key, data_value};
 use golem_service_base::model::agent_secret::AgentSecret;
-use golem_test_framework::dsl::TestDsl;
+use golem_test_framework::dsl::{AgentResult, TestDsl, poll_until};
 use golem_test_framework::local_http::LocalHttpServer;
+use golem_test_framework::oplog::OplogView;
 use golem_worker_executor_test_utils::agent_deployments_service::TestEnvironmentStateService;
 use golem_worker_executor_test_utils::{
-    LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides,
-    WorkerExecutorTestDependencies, start, start_with_overrides,
+    LastUniqueId, PrecompiledComponent, Teardown, TestContext, TestExecutorOverrides,
+    TestWorkerExecutor, WorkerExecutorTestDependencies, start, start_with_overrides,
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};
 use tokio::sync::Notify;
 
@@ -51,6 +55,18 @@ inherit_test_dep!(
     #[tagged_as("external_durable_streams")]
     PrecompiledComponent
 );
+
+const READER_NEW: &str = "golem::agent::durable-streams::durable-stream-reader::new";
+const READER_READ: &str = "golem::agent::durable-streams::durable-stream-reader::read";
+const WRITER_NEW: &str = "golem::agent::durable-streams::durable-stream-writer::new";
+const WRITER_APPEND: &str = "golem::agent::durable-streams::durable-stream-writer::append";
+/// A fragment of the name of the durable timer host function.
+const TIMER_WAIT: &str = "wait-for";
+
+/// How often a test reads the oplog again while it waits for a delivered completion.
+const DELIVERY_POLL_INTERVAL: Duration = Duration::from_millis(10);
+/// The delivery waits have no bound of their own; the test's `#[timeout]` bounds them.
+const DELIVERY_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct AppendAttempt {
@@ -225,6 +241,129 @@ async fn append(
     response.body(Body::empty()).unwrap()
 }
 
+/// The JSON items that the server answers to a read from offset `-1`, with their lexemes kept.
+fn json_lexemes() -> Vec<String> {
+    vec![
+        "[7,3]".to_string(),
+        "9007199254740993".to_string(),
+        r#"{"a":false}"#.to_string(),
+    ]
+}
+
+/// A started agent of the `external_durable_streams` component, and the server it reads and
+/// appends to.
+struct StreamFixture {
+    server: Server,
+    executor: TestWorkerExecutor,
+    component: ComponentDto,
+    agent: ParsedAgentKey,
+    id: OwnedAgentId,
+}
+
+impl StreamFixture {
+    /// Starts the server, then an executor with [`start`], and starts the
+    /// `ExternalDurableStreams` agent `name`.
+    async fn start(
+        deps: &WorkerExecutorTestDependencies,
+        last_unique_id: &LastUniqueId,
+        fixture: &PrecompiledComponent,
+        hold_first_append: bool,
+        name: &str,
+    ) -> anyhow::Result<Self> {
+        let server = Server::start(hold_first_append).await?;
+        let context = TestContext::new(last_unique_id);
+        let executor = start(deps, &context).await?;
+        Self::with_executor(
+            server,
+            &context,
+            executor,
+            fixture,
+            agent_key!("ExternalDurableStreams", name),
+        )
+        .await
+    }
+
+    /// Stores `fixture` on `executor` and starts `agent`.
+    async fn with_executor(
+        server: Server,
+        context: &TestContext,
+        executor: TestWorkerExecutor,
+        fixture: &PrecompiledComponent,
+        agent: ParsedAgentKey,
+    ) -> anyhow::Result<Self> {
+        let component = executor
+            .component_dep(&context.default_environment_id, fixture)
+            .store()
+            .await?;
+        let id = executor.start_agent(&component.id, agent.clone()).await?;
+        Ok(Self {
+            server,
+            executor,
+            component,
+            agent,
+            id,
+        })
+    }
+}
+
+/// Reads `url` from the offset `now` with `consume_json`. The read makes one fresh HTTP request
+/// and forces the reconstruction of `agent`.
+async fn read_now(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    agent: &ParsedAgentKey,
+    url: &str,
+) -> anyhow::Result<AgentResult> {
+    executor
+        .invoke_and_await_agent(
+            component,
+            agent,
+            "consume_json",
+            data_value!(url.to_string(), "now", "catch-up", 1u32),
+        )
+        .await
+}
+
+/// Waits until a completion of a `function` call was delivered to the guest.
+async fn wait_for_delivered(
+    executor: &TestWorkerExecutor,
+    id: &OwnedAgentId,
+    function: &str,
+) -> anyhow::Result<()> {
+    poll_until(
+        DELIVERY_TIMEOUT,
+        DELIVERY_POLL_INTERVAL,
+        format!("a delivered completion of {function}"),
+        || async {
+            executor.commit_oplog(&id.agent_id).await?;
+            let history = executor.get_oplog(id, OplogIndex::INITIAL).await?;
+            let starts: Vec<_> = history
+                .starts_of(function)
+                .iter()
+                .map(|entry| entry.oplog_index)
+                .collect();
+            let delivered = history.iter().any(|entry| match &entry.entry {
+                PublicOplogEntry::CompletionDelivered(delivery) => {
+                    starts.contains(&delivery.start_index)
+                }
+                _ => false,
+            });
+            Ok(if delivered {
+                Ok(())
+            } else {
+                Err(format!("no delivered completion; starts: {starts:?}"))
+            })
+        },
+    )
+    .await
+}
+
+/// A fork point of the reader agent, and the HTTP reads that the forked invocation makes.
+struct ForkCut {
+    at: OplogIndex,
+    additional_reads: usize,
+}
+
 #[test]
 #[timeout("120s")]
 async fn completed_read_replays_without_http_and_preserves_json_lexemes(
@@ -233,42 +372,33 @@ async fn completed_read_replays_without_http_and_preserves_json_lexemes(
     _tracing: &Tracing,
     #[tagged_as("external_durable_streams")] fixture: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    let server = Server::start(false).await?;
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, fixture)
-        .store()
-        .await?;
-    let agent = agent_key!("ExternalDurableStreams", "read-replay");
-    executor.start_agent(&component.id, agent.clone()).await?;
-    let expected = vec![
-        "[7,3]".to_string(),
-        "9007199254740993".to_string(),
-        r#"{"a":false}"#.to_string(),
-    ];
+    let StreamFixture {
+        server,
+        executor,
+        component,
+        agent,
+        ..
+    } = StreamFixture::start(deps, last_unique_id, fixture, false, "read-replay").await?;
+    let expected = json_lexemes();
     let result = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Result<Vec<String>, String>>(
             &component,
             &agent,
             "consume_json",
             data_value!(server.url.clone(), "-1", "catch-up", 10u32),
         )
-        .await?
-        .into_typed::<Result<Vec<String>, String>>()?;
+        .await?;
     assert_eq!(result, Ok(expected.clone()));
     assert_eq!(server.peer.reads.load(Ordering::SeqCst), 1);
-    drop(executor);
-    let executor = start(deps, &context).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     let result = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Result<Vec<String>, String>>(
             &component,
             &agent,
             "consume_json",
             data_value!(server.url.clone(), "-1", "catch-up", 10u32),
         )
-        .await?
-        .into_typed::<Result<Vec<String>, String>>()?;
+        .await?;
     assert_eq!(result, Ok(expected));
     assert_eq!(
         server.peer.reads.load(Ordering::SeqCst),
@@ -286,52 +416,41 @@ async fn external_streams_forward_through_native_agent_rpc_and_replay(
     _tracing: &Tracing,
     #[tagged_as("external_durable_streams")] fixture: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    let server = Server::start(false).await?;
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, fixture)
-        .store()
-        .await?;
-    let caller = agent_key!("ExternalDurableStreams", "forward-caller");
+    let StreamFixture {
+        server,
+        executor,
+        component,
+        agent: caller,
+        ..
+    } = StreamFixture::start(deps, last_unique_id, fixture, false, "forward-caller").await?;
     let source = agent_key!("ExternalDurableStreams", "forward-source");
-    executor.start_agent(&component.id, caller.clone()).await?;
     executor.start_agent(&component.id, source.clone()).await?;
     let json = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Result<Vec<String>, String>>(
             &component,
             &caller,
             "consume_forwarded_json",
             data_value!("forward-source", format!("{}?strings=true", server.url)),
         )
-        .await?
-        .into_typed::<Result<Vec<String>, String>>()?;
+        .await?;
     assert_eq!(
         json,
         Ok(vec!["alpha".into(), "βeta".into(), "gamma".into()])
     );
     let bytes = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Result<Vec<u8>, String>>(
             &component,
             &caller,
             "consume_forwarded_bytes",
             data_value!("forward-source", format!("{}?bytes=true", server.url)),
         )
-        .await?
-        .into_typed::<Result<Vec<u8>, String>>()?;
+        .await?;
     assert_eq!(bytes, Ok(vec![0, 255, 17, 128, 3]));
     assert_eq!(server.peer.reads.load(Ordering::SeqCst), 2);
-    drop(executor);
-    let executor = start(deps, &context).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     // Reconstruct both sides independently; only these two fresh reads may hit HTTP.
     for agent in [&caller, &source] {
-        let result = executor
-            .invoke_and_await_agent(
-                &component,
-                agent,
-                "consume_json",
-                data_value!(server.url.clone(), "now", "catch-up", 1u32),
-            )
+        let result = read_now(&executor, &component, agent, &server.url)
             .await?
             .into_typed::<Result<Vec<String>, String>>()?;
         assert_eq!(result, Ok(vec![]));
@@ -348,36 +467,25 @@ async fn append_crash_after_remote_commit_reuses_tuple_and_body(
     _tracing: &Tracing,
     #[tagged_as("external_durable_streams")] fixture: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    let server = Server::start(true).await?;
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, fixture)
-        .store()
-        .await?;
-    let agent = agent_key!("ExternalDurableStreams", "append-crash");
-    let id = executor.start_agent(&component.id, agent.clone()).await?;
-    let pending = {
-        let executor = executor.clone();
-        let component = component.clone();
-        let agent = agent.clone();
-        let url = server.url.clone();
-        tokio::spawn(async move {
-            executor
-                .invoke_and_await_agent(
-                    &component,
-                    &agent,
-                    "append_json",
-                    data_value!(
-                        url,
-                        "stable-writer",
-                        vec!["[7,3]".to_string(), "9007199254740993".to_string()],
-                        true
-                    ),
-                )
-                .await
-        })
-    };
+    let StreamFixture {
+        server,
+        executor,
+        component,
+        agent,
+        id,
+        ..
+    } = StreamFixture::start(deps, last_unique_id, fixture, true, "append-crash").await?;
+    let pending = executor.spawn_invoke_and_await(
+        &component,
+        &agent,
+        "append_json",
+        data_value!(
+            server.url.clone(),
+            "stable-writer",
+            vec!["[7,3]".to_string(), "9007199254740993".to_string()],
+            true
+        ),
+    );
     server.peer.accepted.notified().await;
     executor.commit_oplog(&id.agent_id).await?;
     executor.simulated_crash(&id).await?;
@@ -408,35 +516,31 @@ async fn append_crash_after_remote_commit_reuses_tuple_and_body(
     }
     let history = executor.get_oplog(&id, OplogIndex::INITIAL).await?;
     let mut constructors = Vec::new();
+    for entry in history.starts_of(WRITER_NEW) {
+        let PublicOplogEntry::Start(start) = &entry.entry else {
+            unreachable!("starts_of selects Start entries")
+        };
+        let request = host_request_from_typed_schema_value(
+            &start.function_name,
+            start.request.clone().expect("constructor descriptor"),
+        )
+        .map_err(anyhow::Error::msg)?;
+        constructors.push(
+            HostRequestDurableStreamWriterNew::try_from(request).map_err(anyhow::Error::msg)?,
+        );
+    }
     let mut appends = Vec::new();
-    for entry in &history {
-        if let PublicOplogEntry::Start(start) = &entry.entry {
-            match start.function_name.as_str() {
-                "golem::agent::durable-streams::durable-stream-writer::new" => {
-                    let request = host_request_from_typed_schema_value(
-                        &start.function_name,
-                        start.request.clone().expect("constructor descriptor"),
-                    )
-                    .map_err(anyhow::Error::msg)?;
-                    constructors.push(
-                        HostRequestDurableStreamWriterNew::try_from(request)
-                            .map_err(anyhow::Error::msg)?,
-                    );
-                }
-                "golem::agent::durable-streams::durable-stream-writer::append" => {
-                    let request = host_request_from_typed_schema_value(
-                        &start.function_name,
-                        start.request.clone().expect("compact append request"),
-                    )
-                    .map_err(anyhow::Error::msg)?;
-                    appends.push(
-                        HostRequestDurableStreamAppend::try_from(request)
-                            .map_err(anyhow::Error::msg)?,
-                    );
-                }
-                _ => {}
-            }
-        }
+    for entry in history.starts_of(WRITER_APPEND) {
+        let PublicOplogEntry::Start(start) = &entry.entry else {
+            unreachable!("starts_of selects Start entries")
+        };
+        let request = host_request_from_typed_schema_value(
+            &start.function_name,
+            start.request.clone().expect("compact append request"),
+        )
+        .map_err(anyhow::Error::msg)?;
+        appends
+            .push(HostRequestDurableStreamAppend::try_from(request).map_err(anyhow::Error::msg)?);
     }
     assert_eq!(
         constructors.len(),
@@ -457,17 +561,9 @@ async fn append_crash_after_remote_commit_reuses_tuple_and_body(
     assert_eq!(appends[0].resource_id, resource_id);
     assert_eq!(appends[1].resource_id, resource_id);
     assert_eq!((appends[0].sequence, appends[1].sequence), (0, 1));
-    drop(executor);
-    let executor = start(deps, &context).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     // Force reconstruction with a read; no POST from either completed append may repeat.
-    executor
-        .invoke_and_await_agent(
-            &component,
-            &agent,
-            "consume_json",
-            data_value!(server.url.clone(), "now", "catch-up", 1u32),
-        )
-        .await?;
+    read_now(&executor, &component, &agent, &server.url).await?;
     assert_eq!(server.peer.attempts.lock().unwrap().len(), 3);
     Ok(())
 }
@@ -484,93 +580,97 @@ async fn ordinary_forks_recover_exact_read_prefix_and_pending_batch(
     let server = Server::start(false).await?;
     let context = TestContext::new(last_unique_id);
     let executor = crate::fork::start_with_local_resume(deps, &context, false).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, fixture)
-        .store()
-        .await?;
-    let agent = agent_key!("ExternalDurableStreams", "fork-reader");
-    let id = executor.start_agent(&component.id, agent.clone()).await?;
+    let StreamFixture {
+        server,
+        executor,
+        component,
+        agent,
+        id,
+        ..
+    } = StreamFixture::with_executor(
+        server,
+        &context,
+        executor,
+        fixture,
+        agent_key!("ExternalDurableStreams", "fork-reader"),
+    )
+    .await?;
     let key = IdempotencyKey::fresh();
     let parameters = data_value!(server.url.clone(), "-1", "catch-up", 10u32, 25u64);
-    let expected = vec![
-        "[7,3]".to_string(),
-        "9007199254740993".to_string(),
-        r#"{"a":false}"#.to_string(),
-    ];
+    let expected = json_lexemes();
     assert_eq!(
         executor
-            .invoke_and_await_agent_with_key(
+            .invoke_and_await_typed_with_key::<Result<Vec<String>, String>>(
                 &component,
                 &agent,
                 &key,
                 "consume_json_delayed",
                 parameters.clone()
             )
-            .await?
-            .into_typed::<Result<Vec<String>, String>>()?,
+            .await?,
         Ok(expected.clone())
     );
     let history = executor.get_oplog(&id, OplogIndex::INITIAL).await?;
     let constructor_start = history
-        .iter()
-        .find_map(|entry| match &entry.entry {
-            PublicOplogEntry::Start(start)
-                if start.function_name
-                    == "golem::agent::durable-streams::durable-stream-reader::new" =>
-            {
-                Some(entry.oplog_index)
-            }
-            _ => None,
-        })
+        .starts_of(READER_NEW)
+        .first()
+        .map(|entry| entry.oplog_index)
         .expect("reader constructor Start");
     let constructor_end = history
-        .iter()
-        .find_map(|entry| match &entry.entry {
-            PublicOplogEntry::End(end) if end.start_index == constructor_start => {
-                Some(entry.oplog_index)
-            }
-            _ => None,
-        })
+        .call(constructor_start)
+        .ends
+        .first()
+        .map(|entry| entry.oplog_index)
         .expect("reader constructor End");
     let start_index = history
-        .iter()
-        .find_map(|entry| match &entry.entry {
-            PublicOplogEntry::Start(start)
-                if start.function_name
-                    == "golem::agent::durable-streams::durable-stream-reader::read" =>
-            {
-                Some(entry.oplog_index)
-            }
-            _ => None,
-        })
+        .starts_of(READER_READ)
+        .first()
+        .map(|entry| entry.oplog_index)
         .expect("external read Start");
     let end_index = history
-        .iter()
-        .find_map(|entry| match &entry.entry {
-            PublicOplogEntry::End(end) if end.start_index == start_index => Some(entry.oplog_index),
-            _ => None,
-        })
+        .call(start_index)
+        .ends
+        .first()
+        .map(|entry| entry.oplog_index)
         .expect("external read End");
     let buffered_cut = history
         .iter()
         .find_map(|entry| match &entry.entry {
             PublicOplogEntry::Start(start)
-                if entry.oplog_index > end_index && start.function_name.contains("wait-for") =>
+                if entry.oplog_index > end_index && start.function_name.contains(TIMER_WAIT) =>
             {
                 Some(entry.oplog_index)
             }
             _ => None,
         })
         .expect("durable timer after first buffered item");
-    for (cut, additional_reads) in [
-        (constructor_start, 1),
-        (constructor_end, 1),
-        (start_index, 1),
-        (end_index, 0),
-        (buffered_cut, 0),
+    for ForkCut {
+        at,
+        additional_reads,
+    } in [
+        ForkCut {
+            at: constructor_start,
+            additional_reads: 1,
+        },
+        ForkCut {
+            at: constructor_end,
+            additional_reads: 1,
+        },
+        ForkCut {
+            at: start_index,
+            additional_reads: 1,
+        },
+        ForkCut {
+            at: end_index,
+            additional_reads: 0,
+        },
+        ForkCut {
+            at: buffered_cut,
+            additional_reads: 0,
+        },
     ] {
         let before = server.peer.reads.load(Ordering::SeqCst);
-        let fork = executor.fork_worker(&id, cut).await?;
+        let fork = executor.fork_worker(&id, at).await?;
         let result = executor
             .invoke_and_await_agent_by_id(
                 &component,
@@ -594,6 +694,54 @@ async fn ordinary_forks_recover_exact_read_prefix_and_pending_batch(
     Ok(())
 }
 
+/// Reads two labelled streams concurrently, holding the response of `a` when `hold_a`, else the
+/// response of `b`, until the other completion was delivered to the guest.
+async fn concurrent_reads_case(
+    deps: &WorkerExecutorTestDependencies,
+    last_unique_id: &LastUniqueId,
+    fixture: &PrecompiledComponent,
+    hold_a: bool,
+) -> anyhow::Result<()> {
+    let StreamFixture {
+        server,
+        executor,
+        component,
+        agent,
+        id,
+        ..
+    } = StreamFixture::start(deps, last_unique_id, fixture, false, "concurrent-reads").await?;
+    let url_a = format!("{}?label=a&hold={hold_a}", server.url);
+    let url_b = format!("{}?label=b&hold={}", server.url, !hold_a);
+    let pending = executor.spawn_invoke_and_await(
+        &component,
+        &agent,
+        "concurrent_reads",
+        data_value!(url_a, url_b),
+    );
+    server.peer.accepted.notified().await;
+    // Release the slower response only after the other completion reached the guest.
+    wait_for_delivered(&executor, &id, READER_READ).await?;
+    server.peer.release.notify_one();
+    assert_eq!(
+        pending
+            .await??
+            .into_typed::<Result<Vec<Vec<String>>, String>>()?,
+        Ok(vec![
+            vec!["\"branch-a\"".to_string()],
+            vec!["\"branch-b\"".to_string()]
+        ])
+    );
+    assert_eq!(server.peer.reads.load(Ordering::SeqCst), 2);
+    let executor = executor.restart(Teardown::Drop).await?;
+    read_now(&executor, &component, &agent, &server.url).await?;
+    assert_eq!(
+        server.peer.reads.load(Ordering::SeqCst),
+        3,
+        "completed concurrent replay must not reconnect either reader"
+    );
+    Ok(())
+}
+
 #[test]
 #[timeout("120s")]
 async fn concurrent_reads_keep_request_identity_in_both_completion_orders(
@@ -602,87 +750,8 @@ async fn concurrent_reads_keep_request_identity_in_both_completion_orders(
     _tracing: &Tracing,
     #[tagged_as("external_durable_streams")] fixture: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    for hold_a in [true, false] {
-        let server = Server::start(false).await?;
-        let context = TestContext::new(last_unique_id);
-        let executor = start(deps, &context).await?;
-        let component = executor
-            .component_dep(&context.default_environment_id, fixture)
-            .store()
-            .await?;
-        let agent = agent_key!("ExternalDurableStreams", "concurrent-reads");
-        let id = executor.start_agent(&component.id, agent.clone()).await?;
-        let pending = {
-            let executor = executor.clone();
-            let component = component.clone();
-            let agent = agent.clone();
-            let url_a = format!("{}?label=a&hold={hold_a}", server.url);
-            let url_b = format!("{}?label=b&hold={}", server.url, !hold_a);
-            tokio::spawn(async move {
-                executor
-                    .invoke_and_await_agent(
-                        &component,
-                        &agent,
-                        "concurrent_reads",
-                        data_value!(url_a, url_b),
-                    )
-                    .await
-            })
-        };
-        server.peer.accepted.notified().await;
-        // Release the slower response only after the other completion reached the guest.
-        loop {
-            executor.commit_oplog(&id.agent_id).await?;
-            let history = executor.get_oplog(&id, OplogIndex::INITIAL).await?;
-            let read_starts: Vec<_> = history
-                .iter()
-                .filter_map(|entry| match &entry.entry {
-                    PublicOplogEntry::Start(start)
-                        if start.function_name
-                            == "golem::agent::durable-streams::durable-stream-reader::read" =>
-                    {
-                        Some(entry.oplog_index)
-                    }
-                    _ => None,
-                })
-                .collect();
-            if history.iter().any(|entry| match &entry.entry {
-                PublicOplogEntry::CompletionDelivered(delivery) => {
-                    read_starts.contains(&delivery.start_index)
-                }
-                _ => false,
-            }) {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        server.peer.release.notify_one();
-        assert_eq!(
-            pending
-                .await??
-                .into_typed::<Result<Vec<Vec<String>>, String>>()?,
-            Ok(vec![
-                vec!["\"branch-a\"".to_string()],
-                vec!["\"branch-b\"".to_string()]
-            ])
-        );
-        assert_eq!(server.peer.reads.load(Ordering::SeqCst), 2);
-        drop(executor);
-        let executor = start(deps, &context).await?;
-        executor
-            .invoke_and_await_agent(
-                &component,
-                &agent,
-                "consume_json",
-                data_value!(server.url.clone(), "now", "catch-up", 1u32),
-            )
-            .await?;
-        assert_eq!(
-            server.peer.reads.load(Ordering::SeqCst),
-            3,
-            "completed concurrent replay must not reconnect either reader"
-        );
-    }
+    concurrent_reads_case(deps, last_unique_id, fixture, true).await?;
+    concurrent_reads_case(deps, last_unique_id, fixture, false).await?;
     Ok(())
 }
 
@@ -694,24 +763,21 @@ async fn cancelled_append_retains_exact_pending_body(
     _tracing: &Tracing,
     #[tagged_as("external_durable_streams")] fixture: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    let server = Server::start(true).await?;
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, fixture)
-        .store()
-        .await?;
-    let agent = agent_key!("ExternalDurableStreams", "cancel-append");
-    executor.start_agent(&component.id, agent.clone()).await?;
+    let StreamFixture {
+        server,
+        executor,
+        component,
+        agent,
+        ..
+    } = StreamFixture::start(deps, last_unique_id, fixture, true, "cancel-append").await?;
     let result = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Result<Vec<Option<String>>, String>>(
             &component,
             &agent,
             "cancelled_append",
             data_value!(server.url.clone(), "cancel-writer", 500u64),
         )
-        .await?
-        .into_typed::<Result<Vec<Option<String>>, String>>()?;
+        .await?;
     assert_eq!(
         result,
         Ok(vec![
@@ -742,27 +808,40 @@ async fn authentication_stays_on_wire_and_completed_replay_skips_secret_fetch(
     let server = Server::start(false).await?;
     let context = TestContext::new(last_unique_id);
     let secrets = Arc::new(TestEnvironmentStateService::default());
+    let (secret_type, secret_value) = "test-ds-secret"
+        .to_string()
+        .into_typed_schema_value()?
+        .into_parts();
     secrets.set_agent_secret(AgentSecret {
         id: AgentSecretId::new(),
-        owner: golem_common::model::agent_secret::AgentSecretOwner::Environment,
+        owner: AgentSecretOwner::Environment,
         destinations: vec![],
         environment_id: context.default_environment_id,
         path: CanonicalAgentSecretPath(vec!["bearer".into()]),
         revision: AgentSecretRevision::INITIAL,
-        secret_type: SchemaGraph::anonymous(SchemaType::string()),
-        secret_value: Some(SchemaValue::String("test-ds-secret".into())),
+        secret_type,
+        secret_value: Some(secret_value),
     });
     let overrides = TestExecutorOverrides {
         environment_state_service: Some(secrets.clone()),
         ..Default::default()
     };
-    let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, fixture)
-        .store()
-        .await?;
-    let agent = agent_key!("AuthenticatedDurableStreams", "auth");
-    let id = executor.start_agent(&component.id, agent.clone()).await?;
+    let executor = start_with_overrides(deps, &context, overrides).await?;
+    let StreamFixture {
+        server,
+        executor,
+        component,
+        agent,
+        id,
+        ..
+    } = StreamFixture::with_executor(
+        server,
+        &context,
+        executor,
+        fixture,
+        agent_key!("AuthenticatedDurableStreams", "auth"),
+    )
+    .await?;
     for method in ["read", "append"] {
         let result = executor
             .invoke_and_await_agent(&component, &agent, method, data_value!(server.url.clone()))
@@ -770,11 +849,7 @@ async fn authentication_stays_on_wire_and_completed_replay_skips_secret_fetch(
         if method == "read" {
             assert_eq!(
                 result.into_typed::<Result<Vec<String>, String>>()?,
-                Ok(vec![
-                    "[7,3]".into(),
-                    "9007199254740993".into(),
-                    r#"{"a":false}"#.into()
-                ])
+                Ok(json_lexemes())
             );
         } else {
             assert_eq!(
@@ -787,8 +862,7 @@ async fn authentication_stays_on_wire_and_completed_replay_skips_secret_fetch(
     assert_eq!(server.peer.authenticated_requests.load(Ordering::SeqCst), 2);
     let history = executor.get_oplog(&id, OplogIndex::INITIAL).await?;
     assert!(!serde_json::to_string(&history)?.contains("test-ds-secret"));
-    drop(executor);
-    let executor = start_with_overrides(deps, &context, overrides).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     executor
         .invoke_and_await_agent(&component, &agent, "read", data_value!(server.url.clone()))
         .await?;
@@ -802,6 +876,73 @@ async fn authentication_stays_on_wire_and_completed_replay_skips_secret_fetch(
     Ok(())
 }
 
+/// Appends with two writers concurrently, holding the append of `writer-a` when `hold_a`, else
+/// the append of `writer-b`, until the other completion was delivered to the guest.
+async fn concurrent_appends_case(
+    deps: &WorkerExecutorTestDependencies,
+    last_unique_id: &LastUniqueId,
+    fixture: &PrecompiledComponent,
+    hold_a: bool,
+) -> anyhow::Result<()> {
+    let StreamFixture {
+        server,
+        executor,
+        component,
+        agent,
+        id,
+        ..
+    } = StreamFixture::start(deps, last_unique_id, fixture, false, "concurrent-appends").await?;
+    let url_a = format!("{}?hold={hold_a}", server.url);
+    let url_b = format!("{}?hold={}", server.url, !hold_a);
+    let pending = executor.spawn_invoke_and_await(
+        &component,
+        &agent,
+        "concurrent_appends",
+        data_value!(url_a, url_b, "writer-a", "writer-b"),
+    );
+    server.peer.accepted.notified().await;
+    wait_for_delivered(&executor, &id, WRITER_APPEND).await?;
+    server.peer.release.notify_one();
+    let result = pending
+        .await??
+        .into_typed::<Result<Vec<Option<String>>, String>>()?
+        .map_err(anyhow::Error::msg)?;
+    let expected: Vec<_> = {
+        let effects = server.peer.effects.lock().unwrap();
+        assert_eq!(effects.len(), 2);
+        ["writer-a", "writer-b"]
+            .iter()
+            .map(|producer| {
+                let index = effects
+                    .iter()
+                    .position(|effect| &effect.producer == producer)
+                    .unwrap();
+                let effect = &effects[index];
+                assert_eq!(effect.sequence, "0");
+                assert!(effect.close);
+                assert_eq!(
+                    effect.body,
+                    if *producer == "writer-a" {
+                        br#"["left"]"#.as_slice()
+                    } else {
+                        br#"["right"]"#.as_slice()
+                    }
+                );
+                Some(format!("receipt-{}", index + 1))
+            })
+            .collect()
+    };
+    assert_eq!(result, expected);
+    let executor = executor.restart(Teardown::Drop).await?;
+    read_now(&executor, &component, &agent, &server.url).await?;
+    assert_eq!(
+        server.peer.attempts.lock().unwrap().len(),
+        2,
+        "completed append replay must not POST"
+    );
+    Ok(())
+}
+
 #[test]
 #[timeout("120s")]
 async fn concurrent_appends_keep_identity_in_both_completion_orders(
@@ -810,105 +951,7 @@ async fn concurrent_appends_keep_identity_in_both_completion_orders(
     _tracing: &Tracing,
     #[tagged_as("external_durable_streams")] fixture: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    for hold_a in [true, false] {
-        let server = Server::start(false).await?;
-        let context = TestContext::new(last_unique_id);
-        let executor = start(deps, &context).await?;
-        let component = executor
-            .component_dep(&context.default_environment_id, fixture)
-            .store()
-            .await?;
-        let agent = agent_key!("ExternalDurableStreams", "concurrent-appends");
-        let id = executor.start_agent(&component.id, agent.clone()).await?;
-        let pending = {
-            let executor = executor.clone();
-            let component = component.clone();
-            let agent = agent.clone();
-            let url_a = format!("{}?hold={hold_a}", server.url);
-            let url_b = format!("{}?hold={}", server.url, !hold_a);
-            tokio::spawn(async move {
-                executor
-                    .invoke_and_await_agent(
-                        &component,
-                        &agent,
-                        "concurrent_appends",
-                        data_value!(url_a, url_b, "writer-a", "writer-b"),
-                    )
-                    .await
-            })
-        };
-        server.peer.accepted.notified().await;
-        loop {
-            executor.commit_oplog(&id.agent_id).await?;
-            let history = executor.get_oplog(&id, OplogIndex::INITIAL).await?;
-            let starts: Vec<_> = history
-                .iter()
-                .filter_map(|entry| match &entry.entry {
-                    PublicOplogEntry::Start(start)
-                        if start.function_name
-                            == "golem::agent::durable-streams::durable-stream-writer::append" =>
-                    {
-                        Some(entry.oplog_index)
-                    }
-                    _ => None,
-                })
-                .collect();
-            if history.iter().any(|entry| match &entry.entry {
-                PublicOplogEntry::CompletionDelivered(delivery) => {
-                    starts.contains(&delivery.start_index)
-                }
-                _ => false,
-            }) {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        server.peer.release.notify_one();
-        let result = pending
-            .await??
-            .into_typed::<Result<Vec<Option<String>>, String>>()?
-            .map_err(anyhow::Error::msg)?;
-        let expected: Vec<_> = {
-            let effects = server.peer.effects.lock().unwrap();
-            assert_eq!(effects.len(), 2);
-            ["writer-a", "writer-b"]
-                .iter()
-                .map(|producer| {
-                    let index = effects
-                        .iter()
-                        .position(|effect| &effect.producer == producer)
-                        .unwrap();
-                    let effect = &effects[index];
-                    assert_eq!(effect.sequence, "0");
-                    assert!(effect.close);
-                    assert_eq!(
-                        effect.body,
-                        if *producer == "writer-a" {
-                            br#"["left"]"#.as_slice()
-                        } else {
-                            br#"["right"]"#.as_slice()
-                        }
-                    );
-                    Some(format!("receipt-{}", index + 1))
-                })
-                .collect()
-        };
-        assert_eq!(result, expected);
-        drop(executor);
-        let executor = start(deps, &context).await?;
-        executor
-            .invoke_and_await_agent(
-                &component,
-                &agent,
-                "consume_json",
-                data_value!(server.url.clone(), "now", "catch-up", 1u32),
-            )
-            .await?;
-        assert_eq!(
-            server.peer.attempts.lock().unwrap().len(),
-            2,
-            "completed append replay must not POST"
-        );
-    }
+    concurrent_appends_case(deps, last_unique_id, fixture, true).await?;
+    concurrent_appends_case(deps, last_unique_id, fixture, false).await?;
     Ok(())
 }

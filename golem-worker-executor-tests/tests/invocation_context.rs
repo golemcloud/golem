@@ -16,25 +16,36 @@
 //! Exercises the `InvocationContextProbe` agent of the shared `agent_sdk_rust` component.
 
 use crate::Tracing;
+use crate::fork::fresh_fork_target;
+use golem_api_grpc::proto::golem::workerexecutor::v1::{
+    ForkStreamSlotRequest, InvocationKind, InvocationLifecycleState, fork_stream_slot_response,
+};
 use golem_common::model::account::AccountId;
-use golem_common::model::agent::AgentUpdateMode;
-use golem_common::model::caller::{ClaimVisibility, PublicCaller};
+use golem_common::model::agent::{AgentUpdateMode, ParsedAgentKey};
+use golem_common::model::caller::{Caller, ClaimVisibility, PublicCaller, agent_subject_uuid};
+use golem_common::model::component::ComponentDto;
 use golem_common::model::oplog::{
     OplogIndex, PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
 };
-use golem_common::model::{AgentId, AgentStatus, InvocationId, OwnedAgentId, PromiseId};
-use golem_common::schema::FromSchema;
+use golem_common::model::{
+    AgentId, AgentStatus, InvocationId, InvocationRequestKey, OwnedAgentId, OwnedInvocationId,
+    PromiseId,
+};
 use golem_common::{agent_key, data_value};
-use golem_test_framework::dsl::TestDsl;
+use golem_schema::proto::golem::schema::SchemaValue as ProtoSchemaValue;
+use golem_service_base::error::worker_executor::WorkerExecutorError;
+use golem_service_base::model::auth::AuthCtx;
+use golem_test_framework::assert_worker_error;
+use golem_test_framework::dsl::{AgentResult, GATE_TIMEOUT, SETTLE_TIMEOUT, TestDsl, poll_until};
+use golem_test_framework::oplog::OplogView;
 use golem_worker_executor::services::golem_config::SnapshotPolicy;
-use golem_worker_executor_test_utils::assert_snapshot_recovery_loaded;
-use golem_worker_executor_test_utils::callers;
 use golem_worker_executor_test_utils::{
-    LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides,
-    WorkerExecutorTestDependencies, start, start_with_overrides, start_with_snapshot_policy,
+    ExecutorTest, LastUniqueId, PrecompiledComponent, Teardown, TestExecutorOverrides,
+    TestWorkerExecutor, WorkerExecutorTestDependencies, assert_snapshot_recovery_loaded, callers,
 };
 use pretty_assertions::assert_eq;
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use std::sync::Arc;
 use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};
@@ -75,16 +86,51 @@ struct PeerReport {
     triggered: String,
 }
 
-fn golem_user() -> (golem_common::model::caller::Caller, String) {
+/// How often [`await_report_invocation_ids`] reads the oplog again.
+const REPORT_POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// How often the test checks whether the executor unloaded the suspended agent.
+const UNLOAD_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+/// A Golem account as a caller, and the text the probe prints for its principal.
+struct GolemUser {
+    caller: Caller,
+    text: String,
+}
+
+fn golem_user() -> GolemUser {
     let account_id = AccountId::new();
-    (
-        callers::account(account_id),
-        format!(
+    GolemUser {
+        caller: callers::account(account_id),
+        text: format!(
             "account (\"{}\",\"account:{}\")",
             callers::GOLEM_ISSUER,
             account_id.0.hyphenated()
         ),
-    )
+    }
+}
+
+/// The JSON report that an invocation returned as a string, parsed.
+fn report_as<T: DeserializeOwned>(result: AgentResult) -> anyhow::Result<T> {
+    Ok(serde_json::from_str(&result.into_typed::<String>()?)?)
+}
+
+/// Asserts that the snapshot save and load of `report` ran outside any invocation, with the
+/// agent whose principal text starts with `itself` in both caller roles.
+fn assert_runs_as_itself(report: &Report, itself: &str, expect: &str) {
+    for observed in [&report.saved, &report.loaded] {
+        let observed = observed.as_ref().expect(expect);
+        assert_eq!(observed.invocation_id, None);
+        assert!(
+            observed.original.starts_with(itself),
+            "{}",
+            observed.original
+        );
+        assert!(
+            observed.immediate.starts_with(itself),
+            "{}",
+            observed.immediate
+        );
+    }
 }
 
 /// What the probe prints for a caller: both roles and the number of tokens.
@@ -97,7 +143,7 @@ fn agent_text_prefix(agent_id: &AgentId) -> String {
     format!(
         "agent (\"{}\",\"agent:{}/",
         callers::GOLEM_ISSUER,
-        golem_common::model::caller::agent_subject_uuid(agent_id).hyphenated()
+        agent_subject_uuid(agent_id).hyphenated()
     )
 }
 
@@ -121,27 +167,30 @@ async fn constructor_invocation_id(
     ))
 }
 
-/// The start index and the text form of every `method` invocation recorded in the probe's
-/// oplog, in order.
+/// A method invocation recorded in the probe's oplog.
+struct MethodInvocation {
+    /// The index of its `AgentInvocationStarted`.
+    start: OplogIndex,
+    /// The text form of its invocation ID.
+    id: String,
+}
+
+/// Every `method` invocation recorded in the probe's oplog, in order.
 async fn method_invocations(
     executor: &impl TestDsl,
     agent_id: &OwnedAgentId,
     method: &str,
-) -> anyhow::Result<Vec<(OplogIndex, String)>> {
-    Ok(executor
-        .get_oplog(agent_id, OplogIndex::INITIAL)
-        .await?
+) -> anyhow::Result<Vec<MethodInvocation>> {
+    let oplog = executor.get_oplog(agent_id, OplogIndex::INITIAL).await?;
+    Ok(oplog
+        .method_starts(method)
         .into_iter()
-        .filter_map(|entry| match entry.entry {
-            PublicOplogEntry::AgentInvocationStarted(params) => match params.invocation {
-                PublicAgentInvocation::AgentMethodInvocation(call)
-                    if call.method_name == method =>
-                {
-                    Some((
-                        entry.oplog_index,
-                        format!("{}.{}", agent_id.agent_id, call.invocation_id),
-                    ))
-                }
+        .filter_map(|entry| match &entry.entry {
+            PublicOplogEntry::AgentInvocationStarted(params) => match &params.invocation {
+                PublicAgentInvocation::AgentMethodInvocation(call) => Some(MethodInvocation {
+                    start: entry.oplog_index,
+                    id: format!("{}.{}", agent_id.agent_id, call.invocation_id),
+                }),
                 _ => None,
             },
             _ => None,
@@ -157,7 +206,7 @@ async fn report_invocation_ids(
     Ok(method_invocations(executor, agent_id, "report")
         .await?
         .into_iter()
-        .map(|(_, id)| id)
+        .map(|invocation| invocation.id)
         .collect())
 }
 
@@ -167,18 +216,20 @@ async fn await_report_invocation_ids(
     agent_id: &OwnedAgentId,
     count: usize,
 ) -> anyhow::Result<Vec<String>> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    loop {
-        let ids = report_invocation_ids(executor, agent_id).await?;
-        if ids.len() >= count {
-            return Ok(ids);
-        }
-        anyhow::ensure!(
-            tokio::time::Instant::now() < deadline,
-            "expected {count} report invocations, found {ids:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    poll_until(
+        SETTLE_TIMEOUT,
+        REPORT_POLL_INTERVAL,
+        format!("{count} report invocations"),
+        || async {
+            let ids = report_invocation_ids(executor, agent_id).await?;
+            Ok(if ids.len() >= count {
+                Ok(ids)
+            } else {
+                Err(format!("found {ids:?}"))
+            })
+        },
+    )
+    .await
 }
 
 #[test]
@@ -190,86 +241,146 @@ async fn invocation_context_answers_with_the_running_invocation_and_its_caller(
     #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_rust)
-        .store()
-        .await?;
-    let (creator, creator_text) = golem_user();
-    let (user, user_text) = golem_user();
-
-    let caller_name = format!("caller-{}", context.redis_prefix());
+    let ExecutorTest {
+        context,
+        executor,
+        component,
+    } = ExecutorTest::start(deps, last_unique_id, agent_sdk_rust).await?;
+    let creator = golem_user();
+    let user = golem_user();
     let callee_name = format!("callee-{}", context.redis_prefix());
-    let caller = agent_key!(PROBE, caller_name.clone());
     let callee = agent_key!(PROBE, callee_name.clone());
-    let callee_id = executor.keyed_agent_id(component.environment_id, &callee)?;
+    let probes = ProbePair {
+        caller: agent_key!(PROBE, format!("caller-{}", context.redis_prefix())),
+        callee_id: executor.keyed_agent_id(component.environment_id, &callee)?,
+        callee_name,
+    };
 
+    let first = each_invocation_reads_its_own_id_and_caller(
+        &executor, &component, &probes, &creator, &user,
+    )
+    .await?;
+    a_peer_sees_the_user_and_the_calling_agent(&executor, &component, &probes, &first, &user)
+        .await?;
+    let successor =
+        a_recreated_agent_has_a_new_constructor(&executor, &component, &probes, &first).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
+    cold_invocation_reads_see_only_the_successor(&executor, &first, &successor).await
+}
+
+/// The calling probe and the probe it calls over RPC.
+struct ProbePair {
+    caller: ParsedAgentKey,
+    callee_name: String,
+    callee_id: OwnedAgentId,
+}
+
+/// The calling probe as its first two invocations found it.
+struct FirstIncarnation {
+    caller_id: OwnedAgentId,
+    constructor_id: String,
+}
+
+/// The constructor invocation of the calling probe after it was deleted and created again.
+struct Successor {
+    constructor_id: String,
+}
+
+/// The creator and then the user invoke `report`: each invocation reads its own ID and its own
+/// caller, and the constructor observation keeps the creator.
+async fn each_invocation_reads_its_own_id_and_caller(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    probes: &ProbePair,
+    creator: &GolemUser,
+    user: &GolemUser,
+) -> anyhow::Result<FirstIncarnation> {
     let first = executor
-        .invoke_and_await_agent_as_caller(&component, &caller, creator, "report", data_value!())
+        .invoke_and_await_agent_as_caller(
+            component,
+            &probes.caller,
+            creator.caller.clone(),
+            "report",
+            data_value!(),
+        )
         .await?;
     let caller_id = first.agent_id().clone();
-    let report: Report = serde_json::from_str(&first.into_typed::<String>()?)?;
-    let caller_reports = report_invocation_ids(&executor, &caller_id).await?;
+    let report: Report = report_as(first)?;
+    let caller_reports = report_invocation_ids(executor, &caller_id).await?;
     assert_eq!(caller_reports.len(), 1);
-    let constructor_id = constructor_invocation_id(&executor, &caller_id).await?;
+    let constructor_id = constructor_invocation_id(executor, &caller_id).await?;
     assert_eq!(
         report.constructor,
-        observation(Some(constructor_id.clone()), &creator_text),
+        observation(Some(constructor_id.clone()), &creator.text),
         "the constructor sees its incarnation-bound invocation ID and its creator"
     );
     assert_eq!(
         report.method,
-        observation(Some(caller_reports[0].clone()), &creator_text)
+        observation(Some(caller_reports[0].clone()), &creator.text)
     );
     assert_eq!(report.saved, None);
     assert_eq!(report.loaded, None);
 
-    let second: Report = serde_json::from_str(
-        &executor
+    let second: Report = report_as(
+        executor
             .invoke_and_await_agent_as_caller(
-                &component,
-                &caller,
-                user.clone(),
+                component,
+                &probes.caller,
+                user.caller.clone(),
                 "report",
                 data_value!(),
             )
-            .await?
-            .into_typed::<String>()?,
+            .await?,
     )?;
-    let caller_reports = report_invocation_ids(&executor, &caller_id).await?;
+    let caller_reports = report_invocation_ids(executor, &caller_id).await?;
     assert_eq!(caller_reports.len(), 2);
     assert_ne!(caller_reports[0], caller_reports[1]);
     assert_eq!(
         second.method,
-        observation(Some(caller_reports[1].clone()), &user_text),
+        observation(Some(caller_reports[1].clone()), &user.text),
         "each invocation reads its own ID and its own caller"
     );
     assert_eq!(
         second.constructor,
-        observation(Some(constructor_id.clone()), &creator_text),
+        observation(Some(constructor_id.clone()), &creator.text),
         "the constructor observation keeps the creator"
     );
-    assert_eq!(second.method_caller, caller_text(&user_text, &user_text));
+    assert_eq!(second.method_caller, caller_text(&user.text, &user.text));
     assert_eq!(
         second.constructor_caller,
-        caller_text(&creator_text, &creator_text)
+        caller_text(&creator.text, &creator.text)
     );
+    Ok(FirstIncarnation {
+        caller_id,
+        constructor_id,
+    })
+}
 
-    let peer: PeerReport = serde_json::from_str(
-        &executor
+/// The caller asks the callee for its report: the callee keeps the user as the original caller
+/// and sees the calling agent as the immediate caller, and records that caller for its creation,
+/// the awaited call and the triggered call.
+async fn a_peer_sees_the_user_and_the_calling_agent(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    probes: &ProbePair,
+    first: &FirstIncarnation,
+    user: &GolemUser,
+) -> anyhow::Result<()> {
+    let caller_id = &first.caller_id;
+    let callee_id = &probes.callee_id;
+    let peer: PeerReport = report_as(
+        executor
             .invoke_and_await_agent_as_caller(
-                &component,
-                &caller,
-                user.clone(),
+                component,
+                &probes.caller,
+                user.caller.clone(),
                 "report_of_peer",
-                data_value!(callee_name),
+                data_value!(probes.callee_name.clone()),
             )
-            .await?
-            .into_typed::<String>()?,
+            .await?,
     )?;
     let peer_report = peer.report;
-    let callee_reports = await_report_invocation_ids(&executor, &callee_id, 2).await?;
+    let callee_reports = await_report_invocation_ids(executor, callee_id, 2).await?;
     assert_eq!(callee_reports.len(), 2);
     assert_eq!(
         peer.triggered, callee_reports[1],
@@ -279,7 +390,7 @@ async fn invocation_context_answers_with_the_running_invocation_and_its_caller(
     // caller, in its constructor (create on demand) and in its method.
     let agent_prefix = agent_text_prefix(&caller_id.agent_id);
     for observed in [&peer_report.constructor, &peer_report.method] {
-        assert_eq!(observed.original, user_text);
+        assert_eq!(observed.original, user.text);
         assert!(
             observed.immediate.starts_with(&agent_prefix),
             "{} is not {agent_prefix}",
@@ -288,7 +399,7 @@ async fn invocation_context_answers_with_the_running_invocation_and_its_caller(
     }
     assert_eq!(
         peer_report.constructor.invocation_id,
-        Some(constructor_invocation_id(&executor, &callee_id).await?)
+        Some(constructor_invocation_id(executor, callee_id).await?)
     );
     assert_eq!(
         peer_report.method.invocation_id,
@@ -297,7 +408,7 @@ async fn invocation_context_answers_with_the_running_invocation_and_its_caller(
     assert!(
         peer_report
             .method_caller
-            .starts_with(&format!("original={user_text} immediate={agent_prefix}"))
+            .starts_with(&format!("original={} immediate={agent_prefix}", user.text))
             && peer_report.method_caller.ends_with(" tokens=0"),
         "{}",
         peer_report.method_caller
@@ -307,14 +418,14 @@ async fn invocation_context_answers_with_the_running_invocation_and_its_caller(
     // call: the user, and the calling agent as it is.
     let calling_agent = callers::agent_in(
         caller_id.agent_id,
-        caller.agent_type.clone(),
-        executor.get_worker_metadata(&caller_id).await?.fingerprint,
+        probes.caller.agent_type.clone(),
+        executor.get_worker_metadata(caller_id).await?.fingerprint,
         component.environment_id,
     )
     .immediate;
-    let expected = golem_common::model::caller::Caller {
+    let expected = Caller {
         immediate: calling_agent,
-        ..user
+        ..user.caller.clone()
     };
     let recorded = executor.recorded_callers(&callee_id.agent_id).await;
     let count = |wanted: &str| recorded.iter().filter(|(name, _)| name == wanted).count();
@@ -323,22 +434,40 @@ async fn invocation_context_answers_with_the_running_invocation_and_its_caller(
     for (name, recorded) in recorded {
         assert_eq!(recorded, expected, "{name}");
     }
+    Ok(())
+}
 
-    let old_id = constructor_id
-        .parse::<golem_common::model::OwnedInvocationId>()
+/// Deletes the calling probe and creates it again as a new creator: the successor has a new
+/// constructor invocation, and the deleted incarnation's constructor does not resolve on it.
+async fn a_recreated_agent_has_a_new_constructor(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    probes: &ProbePair,
+    first: &FirstIncarnation,
+) -> anyhow::Result<Successor> {
+    let caller_id = &first.caller_id;
+    let old_id = first
+        .constructor_id
+        .parse::<OwnedInvocationId>()
         .map_err(anyhow::Error::msg)?;
-    executor.delete_worker(&caller_id).await?;
-    let (new_creator, new_creator_text) = golem_user();
+    executor.delete_worker(caller_id).await?;
+    let new_creator = golem_user();
     let recreated = executor
-        .invoke_and_await_agent_as_caller(&component, &caller, new_creator, "report", data_value!())
+        .invoke_and_await_agent_as_caller(
+            component,
+            &probes.caller,
+            new_creator.caller,
+            "report",
+            data_value!(),
+        )
         .await?;
-    assert_eq!(recreated.agent_id(), &caller_id);
-    let recreated: Report = serde_json::from_str(&recreated.into_typed::<String>()?)?;
-    let new_constructor_id = constructor_invocation_id(&executor, &caller_id).await?;
-    assert_ne!(constructor_id, new_constructor_id);
+    assert_eq!(recreated.agent_id(), caller_id);
+    let recreated: Report = report_as(recreated)?;
+    let new_constructor_id = constructor_invocation_id(executor, caller_id).await?;
+    assert_ne!(first.constructor_id, new_constructor_id);
     assert_eq!(
         recreated.constructor,
-        observation(Some(new_constructor_id.clone()), &new_creator_text)
+        observation(Some(new_constructor_id.clone()), &new_creator.text)
     );
     assert!(
         executor
@@ -348,26 +477,37 @@ async fn invocation_context_answers_with_the_running_invocation_and_its_caller(
             .is_none(),
         "the deleted incarnation's constructor must not resolve on its successor"
     );
+    Ok(Successor {
+        constructor_id: new_constructor_id,
+    })
+}
 
-    drop(executor);
-    let executor = start(deps, &context).await?;
-    assert!(!executor.worker_is_cached(&caller_id).await);
-    let new_id = new_constructor_id
-        .parse::<golem_common::model::OwnedInvocationId>()
+/// After a restart, the successor's constructor is readable cold as a completed constructor,
+/// the deleted incarnation's is not, and the reads do not activate the guest.
+async fn cold_invocation_reads_see_only_the_successor(
+    executor: &TestWorkerExecutor,
+    first: &FirstIncarnation,
+    successor: &Successor,
+) -> anyhow::Result<()> {
+    let caller_id = &first.caller_id;
+    let old_id = first
+        .constructor_id
+        .parse::<OwnedInvocationId>()
+        .map_err(anyhow::Error::msg)?;
+    assert!(!executor.worker_is_cached(caller_id).await);
+    let new_id = successor
+        .constructor_id
+        .parse::<OwnedInvocationId>()
         .map_err(anyhow::Error::msg)?;
     let new_constructor = executor
         .get_invocation(&caller_id.agent_id, caller_id.environment_id, new_id.id())
         .await?
         .map_err(|error| anyhow::anyhow!("{error:?}"))?
         .expect("the successor constructor is readable cold");
-    assert_eq!(
-        new_constructor.kind,
-        golem_api_grpc::proto::golem::workerexecutor::v1::InvocationKind::Constructor as i32
-    );
+    assert_eq!(new_constructor.kind, InvocationKind::Constructor as i32);
     assert_eq!(
         new_constructor.state,
-        golem_api_grpc::proto::golem::workerexecutor::v1::InvocationLifecycleState::Completed
-            as i32
+        InvocationLifecycleState::Completed as i32
     );
     assert!(
         executor
@@ -377,7 +517,7 @@ async fn invocation_context_answers_with_the_running_invocation_and_its_caller(
             .is_none()
     );
     assert!(
-        !executor.worker_is_loaded(&caller_id).await,
+        !executor.worker_is_loaded(caller_id).await,
         "cold invocation reads do not activate the guest"
     );
     Ok(())
@@ -392,15 +532,19 @@ async fn snapshot_save_and_load_see_no_invocation_and_the_agent_itself(
     #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let policy = SnapshotPolicy::EveryNInvocation { count: 2 };
-    let executor = start_with_snapshot_policy(deps, &context, policy.clone()).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_rust)
-        .store()
-        .await?;
-    let (creator, creator_text) = golem_user();
-    let (user, user_text) = golem_user();
+    let ExecutorTest {
+        context,
+        executor,
+        component,
+    } = ExecutorTest::start_with_snapshot_policy(
+        deps,
+        last_unique_id,
+        agent_sdk_rust,
+        SnapshotPolicy::EveryNInvocation { count: 2 },
+    )
+    .await?;
+    let creator = golem_user();
+    let user = golem_user();
     let probe = agent_key!(PROBE, format!("snapshot-{}", context.redis_prefix()));
     let mut probe_id = None;
     for round in 0..3 {
@@ -409,9 +553,9 @@ async fn snapshot_save_and_load_see_no_invocation_and_the_agent_itself(
                 &component,
                 &probe,
                 if round == 0 {
-                    creator.clone()
+                    creator.caller.clone()
                 } else {
-                    user.clone()
+                    user.caller.clone()
                 },
                 "report",
                 data_value!(),
@@ -422,25 +566,27 @@ async fn snapshot_save_and_load_see_no_invocation_and_the_agent_itself(
     let probe_id = probe_id.expect("the probe was invoked");
     let oplog = executor.get_oplog(&probe_id, OplogIndex::INITIAL).await?;
     assert!(
-        oplog
-            .iter()
-            .any(|entry| matches!(entry.entry, PublicOplogEntry::Snapshot(_))),
+        !oplog.snapshot_indexes().is_empty(),
         "the snapshot policy should have saved a snapshot"
     );
 
-    drop(executor);
-    let executor = start_with_snapshot_policy(deps, &context, policy).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     let mut events = executor.capture_output(&probe_id).await?;
     executor.resume(&probe_id, false).await?;
     executor
-        .wait_for_status(&probe_id, AgentStatus::Idle, Duration::from_secs(10))
+        .wait_for_status(&probe_id, AgentStatus::Idle, GATE_TIMEOUT)
         .await?;
 
-    let report: Report = serde_json::from_str(
-        &executor
-            .invoke_and_await_agent_as_caller(&component, &probe, user, "report", data_value!())
-            .await?
-            .into_typed::<String>()?,
+    let report: Report = report_as(
+        executor
+            .invoke_and_await_agent_as_caller(
+                &component,
+                &probe,
+                user.caller,
+                "report",
+                data_value!(),
+            )
+            .await?,
     )?;
     assert_snapshot_recovery_loaded(&mut events).await;
 
@@ -449,34 +595,19 @@ async fn snapshot_save_and_load_see_no_invocation_and_the_agent_itself(
         report.constructor,
         observation(
             Some(constructor_invocation_id(&executor, &probe_id).await?),
-            &creator_text
+            &creator.text
         )
     );
     assert_eq!(
         report.constructor_caller,
-        caller_text(&creator_text, &creator_text)
+        caller_text(&creator.text, &creator.text)
     );
-    assert_eq!(report.method_caller, caller_text(&user_text, &user_text));
-    for observed in [&report.saved, &report.loaded] {
-        let observed = observed
-            .as_ref()
-            .expect("the snapshot callbacks are observed");
-        assert_eq!(observed.invocation_id, None);
-        assert!(
-            observed.original.starts_with(&itself),
-            "{}",
-            observed.original
-        );
-        assert!(
-            observed.immediate.starts_with(&itself),
-            "{}",
-            observed.immediate
-        );
-    }
+    assert_eq!(report.method_caller, caller_text(&user.text, &user.text));
+    assert_runs_as_itself(&report, &itself, "the snapshot callbacks are observed");
     let reports = report_invocation_ids(&executor, &probe_id).await?;
     assert_eq!(
         report.method,
-        observation(reports.last().cloned(), &user_text)
+        observation(reports.last().cloned(), &user.text)
     );
 
     drop(executor);
@@ -494,13 +625,12 @@ async fn manual_update_save_and_load_see_no_invocation_and_the_agent_itself(
     #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_rust)
-        .store()
-        .await?;
-    let (user, user_text) = golem_user();
+    let ExecutorTest {
+        context,
+        executor,
+        component,
+    } = ExecutorTest::start(deps, last_unique_id, agent_sdk_rust).await?;
+    let user = golem_user();
     let probe = agent_key!(PROBE, format!("manual-update-{}", context.redis_prefix()));
     let probe_id = executor.start_agent(&component.id, probe.clone()).await?;
 
@@ -511,34 +641,24 @@ async fn manual_update_save_and_load_see_no_invocation_and_the_agent_itself(
         .manual_update_worker(&probe_id, updated.revision, false)
         .await?;
     executor
-        .wait_for_component_revision(&probe_id, updated.revision, Duration::from_secs(30))
+        .wait_for_component_revision(&probe_id, updated.revision, SETTLE_TIMEOUT)
         .await?;
 
-    let report: Report = serde_json::from_str(
-        &executor
-            .invoke_and_await_agent_as_caller(&component, &probe, user, "report", data_value!())
-            .await?
-            .into_typed::<String>()?,
+    let report: Report = report_as(
+        executor
+            .invoke_and_await_agent_as_caller(
+                &component,
+                &probe,
+                user.caller,
+                "report",
+                data_value!(),
+            )
+            .await?,
     )?;
 
     let itself = agent_text_prefix(&probe_id.agent_id);
-    for observed in [&report.saved, &report.loaded] {
-        let observed = observed
-            .as_ref()
-            .expect("the update runs both snapshot callbacks");
-        assert_eq!(observed.invocation_id, None);
-        assert!(
-            observed.original.starts_with(&itself),
-            "{}",
-            observed.original
-        );
-        assert!(
-            observed.immediate.starts_with(&itself),
-            "{}",
-            observed.immediate
-        );
-    }
-    assert_eq!(report.method_caller, caller_text(&user_text, &user_text));
+    assert_runs_as_itself(&report, &itself, "the update runs both snapshot callbacks");
+    assert_eq!(report.method_caller, caller_text(&user.text, &user.text));
 
     drop(executor);
     Ok(())
@@ -556,14 +676,13 @@ async fn manual_update_snapshots_run_as_the_agent_and_record_the_requester(
     #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_rust)
-        .store()
-        .await?;
-    let (user, _) = golem_user();
-    let (requester, requester_text) = golem_user();
+    let ExecutorTest {
+        context,
+        executor,
+        component,
+    } = ExecutorTest::start(deps, last_unique_id, agent_sdk_rust).await?;
+    let user = golem_user().caller;
+    let requester = golem_user();
     let probe = agent_key!(PROBE, format!("update-{}", context.redis_prefix()));
     let probe_id = executor
         .invoke_and_await_agent_as_caller(&component, &probe, user.clone(), "report", data_value!())
@@ -580,18 +699,17 @@ async fn manual_update_snapshots_run_as_the_agent_and_record_the_requester(
             AgentUpdateMode::Manual,
             target.revision,
             false,
-            requester.clone(),
+            requester.caller.clone(),
         )
         .await?;
     executor
-        .wait_for_component_revision(&probe_id, target.revision, Duration::from_secs(30))
+        .wait_for_component_revision(&probe_id, target.revision, SETTLE_TIMEOUT)
         .await?;
 
-    let report: Report = serde_json::from_str(
-        &executor
+    let report: Report = report_as(
+        executor
             .invoke_and_await_agent_as_caller(&component, &probe, user, "report", data_value!())
-            .await?
-            .into_typed::<String>()?,
+            .await?,
     )?;
     let itself = agent_text_prefix(&probe_id.agent_id);
     for observed in [&report.saved, &report.loaded] {
@@ -601,11 +719,11 @@ async fn manual_update_snapshots_run_as_the_agent_and_record_the_requester(
         assert_eq!(observed.invocation_id, None);
         for role in [&observed.original, &observed.immediate] {
             assert!(role.starts_with(&itself), "{role}");
-            assert_ne!(role, &requester_text);
+            assert_ne!(role, &requester.text);
         }
     }
 
-    let expected = PublicCaller::new(&requester, ClaimVisibility::Hidden);
+    let expected = PublicCaller::new(&requester.caller, ClaimVisibility::Hidden);
     let requesters = executor
         .get_oplog(&probe_id, OplogIndex::INITIAL)
         .await?
@@ -641,22 +759,20 @@ async fn executor_refuses_an_invocation_with_no_caller(
     #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use golem_common::model::InvocationRequestKey;
-
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_rust)
-        .store()
-        .await?;
+    let ExecutorTest {
+        context,
+        executor,
+        component,
+    } = ExecutorTest::start(deps, last_unique_id, agent_sdk_rust).await?;
     let probe = agent_key!(PROBE, format!("no-caller-{}", context.redis_prefix()));
     let probe_id = executor.start_agent(&component.id, probe.clone()).await?;
     let oplog_before = executor.oplog_max_index(&probe_id).await?;
 
-    let method_parameters: golem_schema::proto::golem::schema::SchemaValue =
-        golem_common::schema::SchemaValue::Record { fields: vec![] }
-            .try_into()
-            .map_err(anyhow::Error::msg)?;
+    let method_parameters: ProtoSchemaValue = data_value!()
+        .into_parts()
+        .1
+        .try_into()
+        .map_err(anyhow::Error::msg)?;
     let error = executor
         .invoke_agent_session({
             let mut start = executor
@@ -671,9 +787,10 @@ async fn executor_refuses_an_invocation_with_no_caller(
         })
         .await
         .expect_err("an invocation without a caller must be refused");
-    assert!(
-        error.to_string().contains("caller is missing"),
-        "unexpected refusal: {error}"
+    assert_worker_error!(
+        error,
+        WorkerExecutorError::InvalidRequest { details } if details == "caller is missing",
+        "unexpected refusal"
     );
 
     let oplog = executor.get_oplog(&probe_id, oplog_before).await?;
@@ -698,19 +815,14 @@ async fn slot_fork_refuses_a_missing_caller(
     #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use golem_api_grpc::proto::golem::workerexecutor::v1::{
-        ForkStreamSlotRequest, fork_stream_slot_response,
-    };
-
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_rust)
-        .store()
-        .await?;
+    let ExecutorTest {
+        context,
+        executor,
+        component,
+    } = ExecutorTest::start(deps, last_unique_id, agent_sdk_rust).await?;
     let source = agent_key!(PROBE, format!("fork-source-{}", context.redis_prefix()));
     let source_id = executor.start_agent(&component.id, source).await?;
-    let target_id = crate::fork::fresh_fork_target(&source_id);
+    let target_id = fresh_fork_target(&source_id);
 
     let response = executor
         .client
@@ -719,7 +831,7 @@ async fn slot_fork_refuses_a_missing_caller(
             source_agent_id: Some(source_id.agent_id.into()),
             target_agent_id: Some(target_id.agent_id.into()),
             environment_id: Some(component.environment_id.into()),
-            auth_ctx: Some(golem_service_base::model::auth::AuthCtx::System.into()),
+            auth_ctx: Some(AuthCtx::System.into()),
             caller: None,
             ..Default::default()
         })
@@ -728,9 +840,10 @@ async fn slot_fork_refuses_a_missing_caller(
     let Some(fork_stream_slot_response::Result::Failure(failure)) = response.result else {
         panic!("a slot fork without a caller must fail, got {response:?}");
     };
+    let error = WorkerExecutorError::try_from(failure).map_err(anyhow::Error::msg)?;
     assert!(
-        format!("{failure:?}").contains("caller is missing"),
-        "unexpected failure: {failure:?}"
+        matches!(&error, WorkerExecutorError::InvalidRequest { details } if details == "caller is missing"),
+        "unexpected failure: {error:?}"
     );
 
     drop(executor);
@@ -742,11 +855,10 @@ fn idempotency_key_starts(
     oplog: &[PublicOplogEntryWithIndex],
 ) -> Vec<(OplogIndex, Option<OplogIndex>)> {
     oplog
-        .iter()
+        .starts_of("golem::api::generate_idempotency-key")
+        .into_iter()
         .filter_map(|entry| match &entry.entry {
-            PublicOplogEntry::Start(params)
-                if params.function_name == "golem::api::generate_idempotency-key" =>
-            {
+            PublicOplogEntry::Start(params) => {
                 Some((entry.oplog_index, params.invocation_id.map(|id| id.anchor)))
             }
             _ => None,
@@ -818,33 +930,29 @@ async fn check_spawned_futures_read_their_method_invocation(
     reports: &str,
     returns_observation: bool,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_rust)
-        .store()
-        .await?;
-    let (creator, creator_text) = golem_user();
-    let (user, user_text) = golem_user();
+    let ExecutorTest {
+        context,
+        executor,
+        component,
+    } = ExecutorTest::start(deps, last_unique_id, agent_sdk_rust).await?;
+    let creator = golem_user();
+    let user = golem_user();
     let probe = agent_key!(PROBE, format!("{method}-{}", context.redis_prefix()));
     let probe_id = executor.start_agent(&component.id, probe.clone()).await?;
 
     let mut returned = Vec::new();
-    for caller in [creator, user] {
+    for caller in [creator.caller.clone(), user.caller.clone()] {
         let result = executor
             .invoke_and_await_agent_as_caller(&component, &probe, caller, method, data_value!())
             .await?;
         if returns_observation {
-            returned.push(serde_json::from_str::<Observation>(
-                &result.into_typed::<String>()?,
-            )?);
+            returned.push(report_as::<Observation>(result)?);
         }
     }
-    let live: Vec<Observation> = serde_json::from_str(
-        &executor
+    let live: Vec<Observation> = report_as(
+        executor
             .invoke_and_await_agent(&component, &probe, reports, data_value!())
-            .await?
-            .into_typed::<String>()?,
+            .await?,
     )?;
     if returns_observation {
         assert_eq!(
@@ -857,8 +965,8 @@ async fn check_spawned_futures_read_their_method_invocation(
     assert_eq!(
         live,
         vec![
-            observation(Some(invocations[0].1.clone()), &creator_text),
-            observation(Some(invocations[1].1.clone()), &user_text),
+            observation(Some(invocations[0].id.clone()), &creator.text),
+            observation(Some(invocations[1].id.clone()), &user.text),
         ],
         "a spawned future reads the ID and the caller of the method it ran in"
     );
@@ -866,18 +974,18 @@ async fn check_spawned_futures_read_their_method_invocation(
     let starts = idempotency_key_starts(&oplog);
     assert_eq!(
         starts.iter().map(|(_, anchor)| *anchor).collect::<Vec<_>>(),
-        vec![Some(invocations[0].0), Some(invocations[1].0)],
+        vec![Some(invocations[0].start), Some(invocations[1].start)],
         "the durable calls of a spawned future are numbered under the method's invocation"
     );
-    for ((start, _), (invocation, _)) in starts.iter().zip(&invocations) {
-        let settled = settled_of(&oplog, *invocation)
+    for ((start, _), invocation) in starts.iter().zip(&invocations) {
+        let settled = settled_of(&oplog, invocation.start)
             .expect("the background work of each invocation of the method should settle");
         assert!(
             start < &settled,
             "the durable call at {start} should be recorded before its invocation settles at {settled}"
         );
         if !returns_observation {
-            let finished = finished_of(&oplog, *invocation)
+            let finished = finished_of(&oplog, invocation.start)
                 .expect("each invocation of the method should record its result");
             assert!(
                 start > &finished,
@@ -886,19 +994,15 @@ async fn check_spawned_futures_read_their_method_invocation(
         }
     }
     assert!(
-        !oplog
-            .iter()
-            .any(|entry| matches!(entry.entry, PublicOplogEntry::Snapshot(_))),
+        oplog.snapshot_indexes().is_empty(),
         "recovery must replay the invocations, not load a snapshot"
     );
 
-    drop(executor);
-    let executor = start(deps, &context).await?;
-    let replayed: Vec<Observation> = serde_json::from_str(
-        &executor
+    let executor = executor.restart(Teardown::Drop).await?;
+    let replayed: Vec<Observation> = report_as(
+        executor
             .invoke_and_await_agent(&component, &probe, reports, data_value!())
-            .await?
-            .into_typed::<String>()?,
+            .await?,
     )?;
     assert_eq!(
         replayed, live,
@@ -967,12 +1071,16 @@ async fn a_promise_wake_up_keeps_the_caller_of_the_waiting_invocation(
     #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
     // The executor checks a blocked guest for suspension at this interval. The default interval
     // equals the wait for the suspended status below.
-    let executor = start_with_overrides(
+    let ExecutorTest {
+        context,
+        executor,
+        component,
+    } = ExecutorTest::start_with_overrides(
         deps,
-        &context,
+        last_unique_id,
+        agent_sdk_rust,
         TestExecutorOverrides {
             configure: Some(Arc::new(|config| {
                 config.suspend.wait_suspend_check_interval = Duration::from_millis(100);
@@ -981,22 +1089,18 @@ async fn a_promise_wake_up_keeps_the_caller_of_the_waiting_invocation(
         },
     )
     .await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_rust)
-        .store()
-        .await?;
-    let (waiter, waiter_text) = golem_user();
+    let waiter = golem_user();
     let probe = agent_key!(PROBE, format!("promise-{}", context.redis_prefix()));
     let agent_id = executor.start_agent(&component.id, probe.clone()).await?;
 
     let promise = executor
         .invoke_and_await_agent(&component, &probe, "create_promise", data_value!())
         .await?
-        .into_return_value()
-        .expect("create_promise returns a promise ID");
+        .into_typed::<PromiseId>()?;
     let waiting = tokio::spawn({
         let (executor, component, probe) = (executor.clone(), component.clone(), probe.clone());
-        let params = crate::raw_params(vec![promise.clone()]);
+        let params = data_value!(promise.clone());
+        let waiter = waiter.caller;
         async move {
             executor
                 .invoke_and_await_agent_as_caller(
@@ -1011,25 +1115,28 @@ async fn a_promise_wake_up_keeps_the_caller_of_the_waiting_invocation(
         .in_current_span()
     });
     executor
-        .wait_for_status(&agent_id, AgentStatus::Suspended, Duration::from_secs(10))
+        .wait_for_status(&agent_id, AgentStatus::Suspended, GATE_TIMEOUT)
         .await?;
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while executor.worker_is_loaded(&agent_id).await {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
+    poll_until(
+        GATE_TIMEOUT,
+        UNLOAD_POLL_INTERVAL,
+        "the suspended agent to unload",
+        || async {
+            Ok(if executor.worker_is_loaded(&agent_id).await {
+                Err("the agent is loaded".to_string())
+            } else {
+                Ok(())
+            })
+        },
+    )
     .await?;
 
     executor
-        .complete_promise(
-            &context.default_environment_id,
-            &PromiseId::from_value(&promise).expect("the guest returned a promise ID"),
-            vec![1],
-        )
+        .complete_promise(&context.default_environment_id, &promise, vec![1])
         .await?;
 
     let observed: Vec<String> = waiting.await??.into_typed()?;
-    let expected = caller_text(&waiter_text, &waiter_text);
+    let expected = caller_text(&waiter.text, &waiter.text);
     assert_eq!(
         observed,
         vec![expected.clone(), expected],

@@ -14,14 +14,18 @@
 
 //! HTTP calls made by Go transaction steps.
 
+use super::{GoAgent, go_agent};
 use crate::Tracing;
 use crate::transactions::SagaPeer;
+use golem_common::data_value;
 use golem_common::model::IdempotencyKey;
+use golem_common::model::component::ComponentDto;
 use golem_common::model::oplog::{OplogIndex, PublicOplogEntry};
-use golem_common::{agent_key, data_value};
-use golem_test_framework::dsl::TestDsl;
+use golem_test_framework::dsl::{SETTLE_TIMEOUT, TestDsl};
+use golem_test_framework::oplog::OplogView;
 use golem_worker_executor_test_utils::{
-    LastUniqueId, PrecompiledComponent, TestContext, WorkerExecutorTestDependencies, start,
+    ExecutorTest, LastUniqueId, PrecompiledComponent, TestWorkerExecutor,
+    WorkerExecutorTestDependencies, start,
 };
 use std::collections::HashMap;
 use test_r::{inherit_test_dep, test, timeout};
@@ -34,6 +38,15 @@ inherit_test_dep!(
     PrecompiledComponent
 );
 
+/// The host function of an outbound HTTP call.
+const HTTP_SEND: &str = "http::client::send";
+/// The peer events of a saga whose second step fails, in order.
+const ROLLED_BACK_EFFECTS: [&str; 4] = ["step-1", "step-2", "undo-step-2", "undo-step-1"];
+/// The HTTP sends that complete before the peer holds `undo-step-1`.
+const COMPLETED_AT_HOLD: usize = 3;
+/// The HTTP sends of the whole saga: the repair reuses the `Start` of the held one.
+const SAGA_SENDS: usize = 4;
+
 /// A fallible transaction whose two steps each make an outbound HTTP call.
 #[test]
 #[tracing::instrument]
@@ -44,33 +57,33 @@ async fn go_transaction_with_outgoing_http(
     _tracing: &Tracing,
     #[tagged_as("agent_sdk_go")] agent_sdk_go: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
+    let test = ExecutorTest::start(deps, last_unique_id, agent_sdk_go).await?;
 
     let peer = SagaPeer::start("").await;
 
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_go)
-        .store()
-        .await?;
-    let agent_id = agent_key!("HttpAgent", "go-transaction-http-1");
-    let mut env = HashMap::new();
-    env.insert("PORT".to_string(), peer.port.to_string());
-    let worker_id = executor
-        .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
-        .await?;
+    let http = go_agent(
+        &test,
+        "HttpAgent",
+        "go-transaction-http-1",
+        HashMap::from([("PORT".to_string(), peer.port.to_string())]),
+    )
+    .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = test;
 
     let body = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<String>(
             &component,
-            &agent_id,
+            &http.key,
             "transaction-callback",
             data_value!("step"),
         )
-        .await?
-        .into_typed::<String>()?;
+        .await?;
 
-    executor.check_oplog_is_queryable(&worker_id).await?;
+    executor.check_oplog_is_queryable(&http.id).await?;
     drop(executor);
 
     assert_eq!(body, "step-1,step-2");
@@ -93,47 +106,52 @@ async fn go_http_compensation_survives_executor_restart(
     _tracing: &Tracing,
     #[tagged_as("agent_sdk_go")] agent_sdk_go: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
     let peer = SagaPeer::start("undo-step-1").await;
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_go)
-        .store()
-        .await?;
-    let agent_id = agent_key!("HttpAgent", "go-http-compensation-owner-loss");
-    let worker_id = executor
-        .start_agent_with(
-            &component.id,
-            agent_id.clone(),
-            HashMap::from([
-                ("PORT".to_string(), peer.port.to_string()),
-                ("SAGA_FAIL".to_string(), "true".to_string()),
-            ]),
-            Vec::new(),
-        )
-        .await?;
+    let test = ExecutorTest::start(deps, last_unique_id, agent_sdk_go).await?;
+    let http = go_agent(
+        &test,
+        "HttpAgent",
+        "go-http-compensation-owner-loss",
+        HashMap::from([
+            ("PORT".to_string(), peer.port.to_string()),
+            ("SAGA_FAIL".to_string(), "true".to_string()),
+        ]),
+    )
+    .await?;
+    let ExecutorTest {
+        context,
+        executor,
+        component,
+    } = test;
     let key = IdempotencyKey::fresh();
-    let mut invocation = {
-        let executor = executor.clone();
-        let component = component.clone();
-        let agent_id = agent_id.clone();
-        let key = key.clone();
-        tokio::spawn(async move {
-            executor
-                .invoke_and_await_agent_with_key(
-                    &component,
-                    &agent_id,
-                    &key,
-                    "transaction-callback",
-                    data_value!("step"),
-                )
-                .await
-        })
-    };
+
+    hold_at_compensation(executor, &component, &http, &key, &peer).await?;
+
+    let executor = start(deps, &context).await?;
+    recover_after_restart(&executor, &component, &http, &key, &peer).await
+}
+
+/// Runs the saga until the peer holds `undo-step-1`, checks the effects and the HTTP
+/// checkpoint at the hold, then aborts the invocation, releases the executor and lets the
+/// peer answer.
+async fn hold_at_compensation(
+    executor: TestWorkerExecutor,
+    component: &ComponentDto,
+    http: &GoAgent,
+    key: &IdempotencyKey,
+    peer: &SagaPeer,
+) -> anyhow::Result<()> {
+    let mut invocation = executor.spawn_invoke_and_await_with_key(
+        component,
+        &http.key,
+        key,
+        "transaction-callback",
+        data_value!("step"),
+    );
     tokio::select! {
         _ = peer.held.notified() => {}
         result = &mut invocation => panic!("saga finished before the compensation hold: {result:?}; attempts: {:?}", peer.attempts.lock().unwrap()),
-        _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => panic!("saga did not reach the compensation hold within 30s; attempts: {:?}", peer.attempts.lock().unwrap()),
+        _ = tokio::time::sleep(SETTLE_TIMEOUT) => panic!("saga did not reach the compensation hold within 30s; attempts: {:?}", peer.attempts.lock().unwrap()),
     }
     assert_eq!(
         peer.effects
@@ -142,41 +160,44 @@ async fn go_http_compensation_survives_executor_restart(
             .iter()
             .map(|(e, _)| e.clone())
             .collect::<Vec<_>>(),
-        ["step-1", "step-2", "undo-step-2", "undo-step-1"]
+        ROLLED_BACK_EFFECTS
     );
     SagaPeer::assert_checkpoint(
-        &executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?,
-        3,
+        &executor.get_oplog(&http.id, OplogIndex::INITIAL).await?,
+        COMPLETED_AT_HOLD,
     );
     invocation.abort();
     let _ = invocation.await;
     executor.release().await?;
     peer.release.notify_one();
+    Ok(())
+}
 
-    let executor = start(deps, &context).await?;
+/// Repeats the invocation under the same key on the restarted executor: the saga finishes
+/// its rollback, the peer sees each effect once, and every `Start` has a terminal before the
+/// invocation finishes.
+async fn recover_after_restart(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    http: &GoAgent,
+    key: &IdempotencyKey,
+    peer: &SagaPeer,
+) -> anyhow::Result<()> {
     let result = executor
-        .invoke_and_await_agent_with_key(
-            &component,
-            &agent_id,
-            &key,
+        .invoke_and_await_typed_with_key::<String>(
+            component,
+            &http.key,
+            key,
             "transaction-callback",
             data_value!("step"),
         )
-        .await?
-        .into_typed::<String>()?;
+        .await?;
     assert_eq!(result, "rolled-back");
-    peer.assert_recovered(
-        &["step-1", "step-2", "undo-step-2", "undo-step-1"],
-        "undo-step-1",
-    );
-    let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    peer.assert_recovered(&ROLLED_BACK_EFFECTS, "undo-step-1");
+    let oplog = executor.get_oplog(&http.id, OplogIndex::INITIAL).await?;
     assert_eq!(
-        oplog
-            .iter()
-            .filter(|entry| matches!(&entry.entry,
-        PublicOplogEntry::Start(start) if start.function_name == "http::client::send"))
-            .count(),
-        4,
+        oplog.starts_of(HTTP_SEND).len(),
+        SAGA_SENDS,
         "repair must reuse the interrupted HTTP Start"
     );
     let finished = oplog
@@ -201,6 +222,6 @@ async fn go_http_compensation_survives_executor_restart(
             );
         }
     }
-    executor.check_oplog_is_queryable(&worker_id).await?;
+    executor.check_oplog_is_queryable(&http.id).await?;
     Ok(())
 }

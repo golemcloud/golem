@@ -14,26 +14,45 @@
 
 use crate::Tracing;
 use crate::execution_observations::WorkerObservations;
-use golem_api_grpc::proto::golem::workerexecutor::v1::get_file_contents_response;
-use golem_common::model::agent::ParsedAgentKey;
-use golem_common::model::component::CanonicalFilePath;
-use golem_common::model::component::ComponentId;
-use golem_common::model::filesystem::{FileByteSelection, FileReadExtent, FileReadHead};
+use anyhow::Context as _;
+use golem_api_grpc::proto::golem::worker::AgentTarget;
+use golem_api_grpc::proto::golem::workerexecutor::v1::{
+    GetFileContentsRequest, create_worker_response, get_file_contents_response,
+};
+use golem_common::model::account::AccountId;
+use golem_common::model::agent::{AgentFileSystemNodeKind, ParsedAgentKey};
+use golem_common::model::component::{
+    AgentFilePermissions, CanonicalFilePath, ComponentDto, ComponentId,
+};
+use golem_common::model::environment::EnvironmentId;
+use golem_common::model::filesystem::{
+    FileByteSelection, FileReadError, FileReadExtent, FileReadHead,
+};
 use golem_common::model::oplog::{PublicAgentInvocation, PublicOplogEntry};
-use golem_common::model::{OplogIndex, OwnedAgentId};
+use golem_common::model::{AgentStatus, InterruptKind, OplogIndex, OwnedAgentId, Timestamp};
 use golem_common::{agent_key, data_value};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::FileReadResponse;
-use golem_test_framework::dsl::{TestDsl, count_agent_invocation_pair_since};
-use golem_worker_executor_test_utils::callers;
-use golem_worker_executor_test_utils::{
-    LastUniqueId, PrecompiledComponent, TestContext, TestWorkerExecutor,
-    WorkerExecutorTestDependencies, start, start_with_concurrent_agent_limit,
+use golem_test_framework::dsl::{
+    AgentResult, CALL_TIMEOUT, GATE_TIMEOUT, SETTLE_TIMEOUT, TestDsl,
+    count_agent_invocation_pair_since, poll_until, spin_until, within,
 };
-use golem_worker_executor_test_utils::{id_target, key_target};
+use golem_test_framework::model::IFSEntry;
+use golem_test_framework::oplog::OplogView;
+use golem_worker_executor::services::active_agents::ConcurrentAgentPermit;
+use golem_worker_executor::worker::Worker;
+use golem_worker_executor::workerctx::default::Context;
+use golem_worker_executor_test_utils::{
+    ExecutorTest, LastUniqueId, PrecompiledComponent, TestContext, TestWorkerExecutor,
+    WorkerExecutorTestDependencies, agent_oplog_length, callers, copy_create_entry_to, id_target,
+    key_target, start, start_with_concurrent_agent_limit,
+};
 use serde_json::Value;
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};
+use tokio::task::JoinHandle;
 use tokio_stream::StreamExt;
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
@@ -84,7 +103,6 @@ async fn prepare(
     component_id: &ComponentId,
     key: &ParsedAgentKey,
 ) -> anyhow::Result<()> {
-    use golem_api_grpc::proto::golem::workerexecutor::v1::create_worker_response;
     let response = executor
         .client
         .clone()
@@ -97,26 +115,44 @@ async fn prepare(
     }
 }
 
+/// A request for the full contents of `path`, read anonymously with the executor's auth context.
+fn file_contents_request(
+    executor: &TestWorkerExecutor,
+    target: AgentTarget,
+    component_id: Option<ComponentId>,
+    component_owner_account_id: AccountId,
+    environment_id: EnvironmentId,
+    path: &str,
+) -> GetFileContentsRequest {
+    GetFileContentsRequest {
+        target: Some(target),
+        component_id: component_id.map(Into::into),
+        component_owner_account_id: Some(component_owner_account_id.into()),
+        environment_id: Some(environment_id.into()),
+        file_path: path.into(),
+        auth_ctx: Some(executor.auth_ctx().into()),
+        caller: Some(callers::anonymous().into()),
+        selection: Some(FileByteSelection::Full.into()),
+    }
+}
+
 /// The first frame of an exact file read, and whether more frames follow it.
 pub(crate) async fn first_read_frame(
     executor: &TestWorkerExecutor,
     agent: &OwnedAgentId,
     path: &str,
 ) -> anyhow::Result<(Option<get_file_contents_response::Result>, bool)> {
-    use golem_api_grpc::proto::golem::workerexecutor::v1::GetFileContentsRequest;
     let mut stream = executor
         .client
         .clone()
-        .get_file_contents(GetFileContentsRequest {
-            target: Some(id_target(agent)),
-            component_id: None,
-            component_owner_account_id: Some(executor.context.account_id.into()),
-            environment_id: Some(agent.environment_id.into()),
-            file_path: path.into(),
-            auth_ctx: Some(executor.auth_ctx().into()),
-            caller: Some(callers::anonymous().into()),
-            selection: Some(FileByteSelection::Full.into()),
-        })
+        .get_file_contents(file_contents_request(
+            executor,
+            id_target(agent),
+            None,
+            executor.context.account_id,
+            agent.environment_id,
+            path,
+        ))
         .await?
         .into_inner();
     let first = stream.message().await?.and_then(|frame| frame.result);
@@ -165,15 +201,11 @@ async fn a_key_bound_file_read_rejects_another_keys_agent(
     #[tagged_as("initial_file_system")] fixture: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use golem_api_grpc::proto::golem::workerexecutor::v1::GetFileContentsRequest;
-    use golem_service_base::error::worker_executor::WorkerExecutorError;
-
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, fixture)
-        .store()
-        .await?;
+    let ExecutorTest {
+        context,
+        executor,
+        component,
+    } = ExecutorTest::start(deps, last_unique_id, fixture).await?;
     let owner = agent_key!(
         "Inspection",
         "file-owner",
@@ -199,23 +231,20 @@ async fn a_key_bound_file_read_rejects_another_keys_agent(
     let collided = executor.keyed_agent_id(context.default_environment_id, &requested)?;
     executor.shutdown_and_wait_for_invocation_loops().await?;
     drop(executor);
-    golem_worker_executor_test_utils::copy_create_entry_to(deps, &context, &owner_id, &collided)
-        .await?;
+    copy_create_entry_to(deps, &context, &owner_id, &collided).await?;
 
     let executor = start(deps, &context).await?;
     let mut stream = executor
         .client
         .clone()
-        .get_file_contents(GetFileContentsRequest {
-            target: Some(key_target(&requested)?),
-            component_id: Some(component.id.into()),
-            component_owner_account_id: Some(component.account_id.into()),
-            environment_id: Some(context.default_environment_id.into()),
-            file_path: "/a.txt".into(),
-            auth_ctx: Some(executor.auth_ctx().into()),
-            caller: Some(callers::anonymous().into()),
-            selection: Some(FileByteSelection::Full.into()),
-        })
+        .get_file_contents(file_contents_request(
+            &executor,
+            key_target(&requested)?,
+            Some(component.id),
+            component.account_id,
+            context.default_environment_id,
+            "/a.txt",
+        ))
         .await?
         .into_inner();
     let first = stream
@@ -230,10 +259,7 @@ async fn a_key_bound_file_read_rejects_another_keys_agent(
         WorkerExecutorError::AgentKeyCollision { .. }
     ));
     assert!(stream.message().await?.is_none());
-    assert_eq!(
-        golem_worker_executor_test_utils::agent_oplog_length(deps, &context, &collided,).await?,
-        1
-    );
+    assert_eq!(agent_oplog_length(deps, &context, &collided).await?, 1);
     executor.shutdown_and_wait_for_invocation_loops().await?;
     Ok(())
 }
@@ -246,116 +272,138 @@ async fn live_file_inspection_initializes_once_and_restores_without_exports(
     #[tagged_as("initial_file_system")] fixture: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, fixture)
-        .store()
-        .await?;
+    let ExecutorTest {
+        context,
+        executor,
+        component,
+    } = ExecutorTest::start(deps, last_unique_id, fixture).await?;
     for id in [
         "file-live-initializer-created",
         "lifecycle-live-concurrent-first-access",
     ] {
-        let vector = case(id);
-        let contents = if id == "file-live-initializer-created" {
-            bytes(
-                vector["input"]["initializer_files"]["/a.txt"]
-                    .as_str()
-                    .unwrap(),
-            )
-        } else {
-            let event = vector["input"]["events"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find_map(|event| {
-                    event
-                        .as_str()
-                        .unwrap()
-                        .strip_prefix("initializer-creates-file:")
-                })
-                .unwrap();
-            bytes(event)
-        };
-        let parsed = agent_key!("Inspection", id, "/a.txt", contents, false);
-        let agent = executor.keyed_agent_id(context.default_environment_id, &parsed)?;
-        assert!(
-            executor.get_worker_metadata_opt(&agent).await?.is_none(),
-            "{id}"
-        );
-        // A missing agent is an error, not an absent file, and a read never creates it.
-        assert_read_agent_not_found(&executor, &agent, "/a.txt").await?;
-        assert!(
-            executor.get_worker_metadata_opt(&agent).await?.is_none(),
-            "{id}"
-        );
-        prepare(&executor, &component.id, &parsed).await?;
-        let (first, second) = tokio::join!(
-            executor.get_file_contents(&agent, "/a.txt"),
-            executor.get_file_contents(&agent, "/a.txt")
-        );
-        let expected: &[u8] = if id == "file-live-initializer-created" {
-            b"abc"
-        } else {
-            b"a"
-        };
-        assert_eq!(first?.as_ref(), expected, "{id}");
-        assert_eq!(second?.as_ref(), expected, "{id}");
-        let oplog = executor.get_oplog(&agent, OplogIndex::INITIAL).await?;
-        let mut initializations = 0;
-        for entry in &oplog {
-            if let PublicOplogEntry::AgentInvocationStarted(parameters) = &entry.entry {
-                assert!(
-                    matches!(
-                        parameters.invocation,
-                        PublicAgentInvocation::AgentInitialization(_)
-                    ),
-                    "{id}: inspection invoked an export"
-                );
-                initializations += 1;
-            }
-        }
-        assert_eq!(initializations, 1, "{id}");
+        check_first_read_initializes_and_restores_without_exports(
+            &executor, &context, &component, id,
+        )
+        .await?;
+    }
+    Ok(())
+}
 
-        let restore = case("file-live-restore");
-        let restored = bytes(
-            restore["input"]["restored_files"]["/a.txt"]
+/// The initializer file bytes of the corpus case `id`.
+fn initializer_contents(id: &str) -> Vec<u8> {
+    let vector = case(id);
+    if id == "file-live-initializer-created" {
+        bytes(
+            vector["input"]["initializer_files"]["/a.txt"]
                 .as_str()
                 .unwrap(),
-        );
-        executor
-            .invoke_and_await_agent(
-                &component,
-                &parsed,
-                "replace",
-                data_value!("/a.txt", restored, 0u64),
-            )
-            .await?;
-        let before = executor.oplog_max_index(&agent).await?;
-        let owned = agent.clone();
-        let worker = executor.active_agent(&owned).await.unwrap().primary();
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while !worker.stop_if_idle().await {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await?;
+        )
+    } else {
+        let event = vector["input"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|event| {
+                event
+                    .as_str()
+                    .unwrap()
+                    .strip_prefix("initializer-creates-file:")
+            })
+            .unwrap();
+        bytes(event)
+    }
+}
+
+/// For the corpus case `id`: a read of a missing agent creates nothing; two reads of a prepared
+/// agent initialize it once and invoke no export; after a restore and an unload, a read sees the
+/// restored file and starts no invocation.
+async fn check_first_read_initializes_and_restores_without_exports(
+    executor: &TestWorkerExecutor,
+    context: &TestContext,
+    component: &ComponentDto,
+    id: &str,
+) -> anyhow::Result<()> {
+    let contents = initializer_contents(id);
+    let parsed = agent_key!("Inspection", id, "/a.txt", contents, false);
+    let agent = executor.keyed_agent_id(context.default_environment_id, &parsed)?;
+    assert!(
+        executor.get_worker_metadata_opt(&agent).await?.is_none(),
+        "{id}"
+    );
+    // A missing agent is an error, not an absent file, and a read never creates it.
+    assert_read_agent_not_found(executor, &agent, "/a.txt").await?;
+    assert!(
+        executor.get_worker_metadata_opt(&agent).await?.is_none(),
+        "{id}"
+    );
+    prepare(executor, &component.id, &parsed).await?;
+    let (first, second) = tokio::join!(
+        executor.get_file_contents(&agent, "/a.txt"),
+        executor.get_file_contents(&agent, "/a.txt")
+    );
+    let expected: &[u8] = if id == "file-live-initializer-created" {
+        b"abc"
+    } else {
+        b"a"
+    };
+    assert_eq!(first?.as_ref(), expected, "{id}");
+    assert_eq!(second?.as_ref(), expected, "{id}");
+    let oplog = executor.get_oplog(&agent, OplogIndex::INITIAL).await?;
+    let starts = oplog.invocation_starts();
+    for entry in &starts {
         assert!(
-            !executor.worker_is_loaded(&owned).await,
-            "file-live-restore"
-        );
-        assert_eq!(
-            executor.get_file_contents(&agent, "/a.txt").await?.as_ref(),
-            b"bcd",
-            "file-live-restore"
-        );
-        let oplog = executor.get_oplog(&agent, OplogIndex::INITIAL).await?;
-        assert_eq!(
-            count_agent_invocation_pair_since(&oplog, before),
-            (0, 0),
-            "file-live-restore"
+            matches!(
+                &entry.entry,
+                PublicOplogEntry::AgentInvocationStarted(parameters)
+                    if matches!(
+                        parameters.invocation,
+                        PublicAgentInvocation::AgentInitialization(_)
+                    )
+            ),
+            "{id}: inspection invoked an export"
         );
     }
+    assert_eq!(starts.len(), 1, "{id}");
+
+    let restore = case("file-live-restore");
+    let restored = bytes(
+        restore["input"]["restored_files"]["/a.txt"]
+            .as_str()
+            .unwrap(),
+    );
+    executor
+        .invoke_and_await_agent(
+            component,
+            &parsed,
+            "replace",
+            data_value!("/a.txt", restored, 0u64),
+        )
+        .await?;
+    let before = executor.oplog_max_index(&agent).await?;
+    let worker = executor.active_agent(&agent).await.unwrap().primary();
+    spin_until(GATE_TIMEOUT, "the agent to stop when idle", || async {
+        Ok(if worker.stop_if_idle().await {
+            Ok(())
+        } else {
+            Err("the agent is not idle".to_string())
+        })
+    })
+    .await?;
+    assert!(
+        !executor.worker_is_loaded(&agent).await,
+        "file-live-restore"
+    );
+    assert_eq!(
+        executor.get_file_contents(&agent, "/a.txt").await?.as_ref(),
+        b"bcd",
+        "file-live-restore"
+    );
+    let oplog = executor.get_oplog(&agent, OplogIndex::INITIAL).await?;
+    assert_eq!(
+        count_agent_invocation_pair_since(&oplog, before),
+        (0, 0),
+        "file-live-restore"
+    );
     Ok(())
 }
 
@@ -370,17 +418,17 @@ async fn live_file_inspection_initializer_failure_is_not_a_miss(
     let id = "file-live-initializer-failure";
     let vector = case(id);
     assert_eq!(vector["input"]["initializer_error"], "trap");
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, fixture)
-        .store()
-        .await?;
+    let ExecutorTest {
+        context,
+        executor,
+        component,
+    } = ExecutorTest::start(deps, last_unique_id, fixture).await?;
     let parsed = agent_key!("Inspection", id, "/a.txt", Vec::<u8>::new(), true);
     let agent = executor.keyed_agent_id(context.default_environment_id, &parsed)?;
     prepare(&executor, &component.id, &parsed).await?;
-    let error = tokio::time::timeout(
-        Duration::from_secs(30),
+    let error = within(
+        SETTLE_TIMEOUT,
+        "the first read to drive the failing initialization",
         executor.get_file_contents(&agent, "/a.txt"),
     )
     .await?
@@ -391,7 +439,7 @@ async fn live_file_inspection_initializer_failure_is_not_a_miss(
     );
     assert_eq!(
         executor.get_worker_metadata(&agent).await?.status,
-        golem_common::model::AgentStatus::Failed,
+        AgentStatus::Failed,
         "{id}"
     );
     let before_rejected_read = executor.oplog_max_index(&agent).await?;
@@ -410,24 +458,31 @@ async fn live_file_inspection_initializer_failure_is_not_a_miss(
         (0, 0),
         "{id}: failed status admitted another filesystem operation"
     );
-    assert!(
-        oplog
-            .iter()
-            .any(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationStarted(_))),
-        "{id}"
-    );
-    for entry in oplog {
-        if let PublicOplogEntry::AgentInvocationStarted(parameters) = entry.entry {
-            assert!(
-                matches!(
-                    parameters.invocation,
-                    PublicAgentInvocation::AgentInitialization(_)
-                ),
-                "{id}"
-            );
-        }
+    let starts = oplog.invocation_starts();
+    assert!(!starts.is_empty(), "{id}");
+    for entry in starts {
+        assert!(
+            matches!(
+                &entry.entry,
+                PublicOplogEntry::AgentInvocationStarted(parameters)
+                    if matches!(
+                        parameters.invocation,
+                        PublicAgentInvocation::AgentInitialization(_)
+                    )
+            ),
+            "{id}"
+        );
     }
     Ok(())
+}
+
+/// A byte selection of the corpus case `id`, the extent the read reports for it and the bytes
+/// it returns.
+struct SelectionCase {
+    id: &'static str,
+    selection: FileByteSelection,
+    extent: FileReadExtent,
+    expected: &'static [u8],
 }
 
 #[test]
@@ -440,96 +495,102 @@ async fn live_file_inspection_corpus_byte_selections(
 ) -> anyhow::Result<()> {
     use FileByteSelection::*;
     use FileReadExtent::{Selected, Unsatisfiable};
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, fixture)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, fixture).await?;
     // These are generic byte-selection expectations, not an HTTP Range parser or header test.
-    for (id, selection, extent, expected) in [
-        (
-            "file-range-bounded",
-            Bounded {
+    let cases = [
+        SelectionCase {
+            id: "file-range-bounded",
+            selection: Bounded {
                 start: 2,
                 end_inclusive: 5,
             },
-            Selected {
+            extent: Selected {
                 offset: 2,
                 length: 4,
             },
-            b"2345".as_slice(),
-        ),
-        (
-            "file-range-open-ended",
-            OpenEnded { start: 7 },
-            Selected {
+            expected: b"2345",
+        },
+        SelectionCase {
+            id: "file-range-open-ended",
+            selection: OpenEnded { start: 7 },
+            extent: Selected {
                 offset: 7,
                 length: 3,
             },
-            b"789",
-        ),
-        (
-            "file-range-suffix",
-            Suffix { length: 4 },
-            Selected {
+            expected: b"789",
+        },
+        SelectionCase {
+            id: "file-range-suffix",
+            selection: Suffix { length: 4 },
+            extent: Selected {
                 offset: 6,
                 length: 4,
             },
-            b"6789",
-        ),
-        (
-            "file-range-clipped",
-            Bounded {
+            expected: b"6789",
+        },
+        SelectionCase {
+            id: "file-range-clipped",
+            selection: Bounded {
                 start: 1,
                 end_inclusive: 99,
             },
-            Selected {
+            extent: Selected {
                 offset: 1,
                 length: 2,
             },
-            b"bc",
-        ),
-        (
-            "file-range-at-length",
-            OpenEnded { start: 3 },
-            Unsatisfiable,
-            b"",
-        ),
-        (
-            "file-range-empty-file",
-            Bounded {
+            expected: b"bc",
+        },
+        SelectionCase {
+            id: "file-range-at-length",
+            selection: OpenEnded { start: 3 },
+            extent: Unsatisfiable,
+            expected: b"",
+        },
+        SelectionCase {
+            id: "file-range-empty-file",
+            selection: Bounded {
                 start: 0,
                 end_inclusive: 0,
             },
-            Unsatisfiable,
-            b"",
-        ),
-        (
-            "file-range-zero-suffix",
-            Suffix { length: 0 },
-            Unsatisfiable,
-            b"",
-        ),
-        (
-            "file-head-ignores-range",
-            MetadataOnly,
-            Selected {
+            extent: Unsatisfiable,
+            expected: b"",
+        },
+        SelectionCase {
+            id: "file-range-zero-suffix",
+            selection: Suffix { length: 0 },
+            extent: Unsatisfiable,
+            expected: b"",
+        },
+        SelectionCase {
+            id: "file-head-ignores-range",
+            selection: MetadataOnly,
+            extent: Selected {
                 offset: 0,
                 length: 0,
             },
-            b"",
-        ),
-        (
-            "file-live-no-validators",
-            Full,
-            Selected {
+            expected: b"",
+        },
+        SelectionCase {
+            id: "file-live-no-validators",
+            selection: Full,
+            extent: Selected {
                 offset: 0,
                 length: 4,
             },
-            b"a\0b\xff",
-        ),
-    ] {
+            expected: b"a\0b\xff",
+        },
+    ];
+    for SelectionCase {
+        id,
+        selection,
+        extent,
+        expected,
+    } in cases
+    {
         let vector = case(id);
         let contents = bytes(vector["input"]["body_hex"].as_str().unwrap());
         let total_size = contents.len() as u64;
@@ -552,6 +613,9 @@ async fn live_file_inspection_corpus_byte_selections(
     }
     Ok(())
 }
+
+/// How long the test watches an update that a backpressured file read holds back.
+const UPDATE_HELD_WINDOW: Duration = Duration::from_millis(200);
 
 #[test]
 #[timeout("2m")]
@@ -577,12 +641,11 @@ async fn live_file_read_does_not_hold_back_a_write(
             .find_map(|event| event.as_str().unwrap().strip_prefix("enqueue-write:"))
             .unwrap(),
     );
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, fixture)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, fixture).await?;
     let parsed = agent_key!("Inspection", id, "/a.txt", initial, false);
     let agent = executor.start_agent(&component.id, parsed.clone()).await?;
     let owned = agent.clone();
@@ -607,10 +670,10 @@ async fn live_file_read_does_not_hold_back_a_write(
         "replace",
         data_value!("/a.txt", replacement, 0u64),
     ));
-    tokio::time::timeout(Duration::from_secs(10), &mut write).await??;
+    within(GATE_TIMEOUT, "the write beside the open read", &mut write).await??;
     let queued_read = worker.read_file(target.clone(), FileByteSelection::Full);
     assert!(response.body.next().await.is_none(), "{id}");
-    let queued_response = tokio::time::timeout(Duration::from_secs(10), queued_read).await??;
+    let queued_response = within(GATE_TIMEOUT, "the read after the write", queued_read).await??;
     assert_eq!(
         body(queued_response).await?,
         bytes(vector["expect"]["response_bodies_hex"][1].as_str().unwrap()),
@@ -633,10 +696,6 @@ async fn live_file_inspection_drop_releases_update_without_changing_selected_roo
     #[tagged_as("initial_file_system")] fixture: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use golem_common::model::component::AgentFilePermissions;
-    use golem_test_framework::model::IFSEntry;
-    use std::path::PathBuf;
-
     let id = "lifecycle-live-drop-releases-update";
     let vector = case(id);
     assert_eq!(vector["input"]["events"][3], "consumer-drop");
@@ -687,10 +746,10 @@ async fn live_file_inspection_drop_releases_update_without_changing_selected_roo
                 .await
         })
     };
-    tokio::time::timeout(Duration::from_secs(10), update).await???;
+    within(GATE_TIMEOUT, "the update request", update).await???;
     assert!(
         executor
-            .wait_for_component_revision(&agent, updated.revision, Duration::from_millis(200))
+            .wait_for_component_revision(&agent, updated.revision, UPDATE_HELD_WINDOW)
             .await
             .is_err(),
         "{id}: update passed a backpressured file producer"
@@ -698,7 +757,7 @@ async fn live_file_inspection_drop_releases_update_without_changing_selected_roo
     drop(response);
     assert_eq!(
         executor
-            .wait_for_component_revision(&agent, updated.revision, Duration::from_secs(10))
+            .wait_for_component_revision(&agent, updated.revision, GATE_TIMEOUT)
             .await?
             .component_revision,
         updated.revision,
@@ -750,9 +809,37 @@ async fn live_file_reads_run_beside_writes_and_wait_across_suspend(
     #[tagged_as("initial_file_system")] fixture: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use anyhow::Context as _;
-    use golem_common::model::InterruptKind;
-    use golem_common::model::Timestamp;
+    let test = start_active_and_queued_writes(deps, last_unique_id, fixture).await?;
+    assert_read_runs_beside_the_writes(&test).await?;
+    let (held_permit, read) = suspend_behind_a_held_permit(&test).await?;
+    suspend_while_the_startup_waits_for_the_permit(&test, held_permit, &read).await?;
+    assert_retained_read_and_writes_complete(test, read).await
+}
+
+/// How long a read beside the active write may take.
+const READ_BESIDE_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// An agent on an executor that runs one agent at a time, with one write running and one queued
+/// behind it.
+struct SuspendFixture {
+    id: &'static str,
+    vector: Value,
+    context: TestContext,
+    executor: TestWorkerExecutor,
+    agent: OwnedAgentId,
+    worker: Arc<Worker<Context>>,
+    target: CanonicalFilePath,
+    before: OplogIndex,
+    write: JoinHandle<anyhow::Result<AgentResult>>,
+    final_write: JoinHandle<anyhow::Result<AgentResult>>,
+}
+
+/// Starts the agent, then a slow write that is running and a final write that is queued.
+async fn start_active_and_queued_writes(
+    deps: &WorkerExecutorTestDependencies,
+    last_unique_id: &LastUniqueId,
+    fixture: &PrecompiledComponent,
+) -> anyhow::Result<SuspendFixture> {
     let id = "lifecycle-reads-run-beside-invocations";
     let vector = case(id);
     let context = TestContext::new(last_unique_id);
@@ -767,84 +854,110 @@ async fn live_file_reads_run_beside_writes_and_wait_across_suspend(
         executor.get_file_contents(&agent, "/a.txt").await?.as_ref(),
         b"before"
     );
-    let owned = agent.clone();
     let worker = executor
-        .production_active_agent(&owned)
+        .production_active_agent(&agent)
         .await
         .unwrap()
         .primary();
     let before = executor.oplog_max_index(&agent).await?;
-    let write = {
-        let executor = executor.clone();
-        let component = component.clone();
-        let parsed = parsed.clone();
-        tokio::spawn(async move {
-            executor
-                .invoke_and_await_agent(
-                    &component,
-                    &parsed,
-                    "replace",
-                    data_value!("/a.txt", b"after".to_vec(), 5000u64),
-                )
-                .await
-        })
-    };
+    let write = executor.spawn_invoke_and_await(
+        &component,
+        &parsed,
+        "replace",
+        data_value!("/a.txt", b"after".to_vec(), 5000u64),
+    );
     // Wait for active execution, not just a queued invocation.
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
+    spin_until(
+        GATE_TIMEOUT,
+        "file inspection active first write invocation",
+        || async {
             let oplog = executor.get_oplog(&agent, before.next()).await.unwrap();
-            if oplog.iter().any(|entry| {
-                matches!(&entry.entry,
-                PublicOplogEntry::AgentInvocationStarted(parameters)
-                if matches!(parameters.invocation, PublicAgentInvocation::AgentMethodInvocation(_)))
-            }) {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .context("file inspection active first write invocation")?;
-
-    let final_write = {
-        let executor = executor.clone();
-        let component = component.clone();
-        let parsed = parsed.clone();
-        tokio::spawn(async move {
-            executor
-                .invoke_and_await_agent(
-                    &component,
-                    &parsed,
-                    "replace",
-                    data_value!("/a.txt", b"final".to_vec(), 0u64),
-                )
-                .await
-        })
-    };
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while worker
-            .get_last_known_status()
-            .await
-            .pending_invocations
-            .is_empty()
-        {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .context("file inspection queued final write")?;
-
-    // The read runs beside the active write and the queued one, and sees the current state.
-    let target = CanonicalFilePath::from_abs_str("/a.txt").unwrap();
-    let beside = tokio::time::timeout(
-        Duration::from_secs(5),
-        worker.read_file(target.clone(), FileByteSelection::Full),
+            Ok(
+                if oplog.iter().any(|entry| {
+                    matches!(&entry.entry,
+                    PublicOplogEntry::AgentInvocationStarted(parameters)
+                    if matches!(parameters.invocation, PublicAgentInvocation::AgentMethodInvocation(_)))
+                }) {
+                    Ok(())
+                } else {
+                    Err("no method invocation started".to_string())
+                },
+            )
+        },
     )
-    .await
-    .context("file inspection read beside the active write")??;
-    assert_eq!(body(beside).await?, b"before");
-    assert!(!write.is_finished() && !final_write.is_finished());
+    .await?;
 
+    let final_write = executor.spawn_invoke_and_await(
+        &component,
+        &parsed,
+        "replace",
+        data_value!("/a.txt", b"final".to_vec(), 0u64),
+    );
+    spin_until(
+        GATE_TIMEOUT,
+        "file inspection queued final write",
+        || async {
+            Ok(
+                if worker
+                    .get_last_known_status()
+                    .await
+                    .pending_invocations
+                    .is_empty()
+                {
+                    Err("no pending invocation".to_string())
+                } else {
+                    Ok(())
+                },
+            )
+        },
+    )
+    .await?;
+
+    Ok(SuspendFixture {
+        id,
+        vector,
+        context,
+        executor,
+        agent,
+        worker,
+        target: CanonicalFilePath::from_abs_str("/a.txt").unwrap(),
+        before,
+        write,
+        final_write,
+    })
+}
+
+/// The read runs beside the active write and the queued one, and sees the current state.
+async fn assert_read_runs_beside_the_writes(test: &SuspendFixture) -> anyhow::Result<()> {
+    let beside = within(
+        READ_BESIDE_WRITE_TIMEOUT,
+        "file inspection read beside the active write",
+        test.worker
+            .read_file(test.target.clone(), FileByteSelection::Full),
+    )
+    .await??;
+    assert_eq!(body(beside).await?, b"before");
+    assert!(!test.write.is_finished() && !test.final_write.is_finished());
+    Ok(())
+}
+
+/// Suspends the agent while another agent waits for the only permit, resumes it, and starts a
+/// read that waits for the agent's next residency. Returns the permit that the other agent holds
+/// and the read.
+async fn suspend_behind_a_held_permit(
+    test: &SuspendFixture,
+) -> anyhow::Result<(
+    ConcurrentAgentPermit,
+    JoinHandle<Result<FileReadResponse, FileReadError>>,
+)> {
+    let SuspendFixture {
+        context,
+        executor,
+        agent,
+        worker,
+        target,
+        ..
+    } = test;
     let permit_agent = executor.keyed_agent_id(
         context.default_environment_id,
         &agent_key!("Inspection", "inspection-permit-holder"),
@@ -861,24 +974,33 @@ async fn live_file_reads_run_beside_writes_and_wait_across_suspend(
     worker
         .set_interrupting(InterruptKind::Suspend(Timestamp::now_utc()))
         .await?;
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while executor.worker_is_loaded(&owned).await {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .context("file inspection physical unload after first Suspend")?;
-    let held_permit = tokio::time::timeout(Duration::from_secs(10), &mut permit_waiter)
-        .await
-        .context("file inspection queued permit holder acquires after first Suspend")?;
+    spin_until(
+        GATE_TIMEOUT,
+        "file inspection physical unload after first Suspend",
+        || async {
+            Ok(if executor.worker_is_loaded(agent).await {
+                Err("the agent is loaded".to_string())
+            } else {
+                Ok(())
+            })
+        },
+    )
+    .await?;
+    let held_permit = within(
+        GATE_TIMEOUT,
+        "file inspection queued permit holder acquires after first Suspend",
+        &mut permit_waiter,
+    )
+    .await?;
     // Resume is normally driven by a scheduled wakeup; inspection cannot bypass that policy.
     executor
-        .resume(&agent, false)
+        .resume(agent, false)
         .await
         .context("file inspection first resume")?;
     // Without a resident agent the read waits for its next residency.
     let read = tokio::spawn({
         let worker = worker.clone();
+        let target = target.clone();
         async move { worker.read_file(target, FileByteSelection::Full).await }
     });
     tokio::task::yield_now().await;
@@ -886,22 +1008,41 @@ async fn live_file_reads_run_beside_writes_and_wait_across_suspend(
         !read.is_finished(),
         "read bypassed the concurrent-agent permit"
     );
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !executor.worker_has_pending_startup(&owned).await
-            || executor.worker_is_loaded(&owned).await
-        {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .context(
+    spin_until(
+        GATE_TIMEOUT,
         "file inspection reconstruction waits for the held permit without a resident instance",
-    )?;
+        || async {
+            let pending = executor.worker_has_pending_startup(agent).await;
+            let loaded = executor.worker_is_loaded(agent).await;
+            Ok(if !pending || loaded {
+                Err(format!("pending startup: {pending}, loaded: {loaded}"))
+            } else {
+                Ok(())
+            })
+        },
+    )
+    .await?;
+    Ok((held_permit, read))
+}
+
+/// Suspends the agent while its startup waits for the held permit, releases the permit, and
+/// resumes the agent again; the read stays pending through all of it.
+async fn suspend_while_the_startup_waits_for_the_permit(
+    test: &SuspendFixture,
+    held_permit: ConcurrentAgentPermit,
+    read: &JoinHandle<Result<FileReadResponse, FileReadError>>,
+) -> anyhow::Result<()> {
+    let SuspendFixture {
+        executor,
+        agent,
+        worker,
+        ..
+    } = test;
     worker
         .set_interrupting(InterruptKind::Suspend(Timestamp::now_utc()))
         .await?;
     assert!(
-        executor.worker_has_pending_startup(&owned).await,
+        executor.worker_has_pending_startup(agent).await,
         "Suspend waits for normal permit wakeup before startup can process it"
     );
     tokio::task::yield_now().await;
@@ -910,22 +1051,27 @@ async fn live_file_reads_run_beside_writes_and_wait_across_suspend(
         "permit-wait Suspend discarded the read"
     );
     drop(held_permit);
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while executor.worker_has_pending_startup(&owned).await
-            || executor.worker_is_loaded(&owned).await
-        {
-            tokio::task::yield_now().await;
-        }
-        worker.join_accepted_stops_for_test().await
+    let what = "file inspection pending startup and resident unload after second Suspend";
+    within(GATE_TIMEOUT, what, async {
+        spin_until(GATE_TIMEOUT, what, || async {
+            let pending = executor.worker_has_pending_startup(agent).await;
+            let loaded = executor.worker_is_loaded(agent).await;
+            Ok(if pending || loaded {
+                Err(format!("pending startup: {pending}, loaded: {loaded}"))
+            } else {
+                Ok(())
+            })
+        })
+        .await?;
+        anyhow::Ok(worker.join_accepted_stops_for_test().await?)
     })
-    .await
-    .context("file inspection pending startup and resident unload after second Suspend")??;
-    let released_permit = tokio::time::timeout(
-        Duration::from_secs(10),
+    .await??;
+    let released_permit = within(
+        GATE_TIMEOUT,
+        "file inspection account permit released after second Suspend",
         executor.acquire_account_concurrent_agent_permit(agent.agent_id),
     )
-    .await
-    .context("file inspection account permit released after second Suspend")?;
+    .await?;
     drop(released_permit);
     tokio::task::yield_now().await;
     assert!(
@@ -933,12 +1079,34 @@ async fn live_file_reads_run_beside_writes_and_wait_across_suspend(
         "permit-wait Suspend discarded the read"
     );
     executor
-        .resume(&agent, false)
+        .resume(agent, false)
         .await
         .context("file inspection second resume")?;
-    let response = tokio::time::timeout(Duration::from_secs(20), read)
-        .await
-        .context("file inspection retained read after second resume")???;
+    Ok(())
+}
+
+/// The retained read completes once the agent is resident again, both writes complete, and the
+/// oplog shows the real Suspend and the two invocations.
+async fn assert_retained_read_and_writes_complete(
+    test: SuspendFixture,
+    read: JoinHandle<Result<FileReadResponse, FileReadError>>,
+) -> anyhow::Result<()> {
+    let SuspendFixture {
+        id,
+        vector,
+        executor,
+        agent,
+        before,
+        write,
+        final_write,
+        ..
+    } = test;
+    let response = within(
+        CALL_TIMEOUT,
+        "file inspection retained read after second resume",
+        read,
+    )
+    .await???;
     // The read runs once the agent is resident again, beside the write that the Suspend
     // interrupted, so it sees the file before or after that write.
     let retained = body(response)
@@ -973,6 +1141,11 @@ async fn live_file_reads_run_beside_writes_and_wait_across_suspend(
     Ok(())
 }
 
+/// How long a read or a listing beside an invocation may take.
+const BESIDE_INVOCATION_TIMEOUT: Duration = Duration::from_secs(5);
+/// How often the test reads the file until it shows the partial write.
+const PARTIAL_WRITE_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
 /// Reads and listings run beside the invocations of the agent: they return while an invocation
 /// holds a write open and show its partial write, a read whose consumer stalls delays neither the
 /// running invocation nor a new one, and two reads overlap.
@@ -984,17 +1157,14 @@ async fn external_reads_run_beside_an_invocation_that_holds_a_write_open(
     #[tagged_as("initial_file_system")] fixture: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use golem_common::model::agent::AgentFileSystemNodeKind;
-
     let id = "lifecycle-read-beside-invocation";
     let vector = case(id);
     assert_eq!(vector["expect"]["pending_before_release"], false, "{id}");
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, fixture)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start(deps, last_unique_id, fixture).await?;
     let parsed = agent_key!("Inspection", id, "/a.txt", b"before".to_vec(), false);
     let agent = executor.start_agent(&component.id, parsed.clone()).await?;
     // Larger than the bounded body, so a read whose consumer stalls keeps its producer waiting.
@@ -1009,32 +1179,33 @@ async fn external_reads_run_beside_an_invocation_that_holds_a_write_open(
         .await?;
     let worker = executor.active_agent(&agent).await.unwrap().primary();
 
-    let write = {
-        let executor = executor.clone();
-        let component = component.clone();
-        let parsed = parsed.clone();
-        tokio::spawn(async move {
-            executor
-                .invoke_and_await_agent(
-                    &component,
-                    &parsed,
-                    "write_in_parts",
-                    data_value!("/a.txt", b"first".to_vec(), b"second".to_vec(), 8_000u64),
-                )
-                .await
-        })
-    };
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            if executor.get_file_contents(&agent, "/a.txt").await?.as_ref() == b"first" {
-                return anyhow::Ok(());
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
+    let write = executor.spawn_invoke_and_await(
+        &component,
+        &parsed,
+        "write_in_parts",
+        data_value!("/a.txt", b"first".to_vec(), b"second".to_vec(), 8_000u64),
+    );
+    within(
+        GATE_TIMEOUT,
+        "the partial write",
+        poll_until(
+            GATE_TIMEOUT,
+            PARTIAL_WRITE_POLL_INTERVAL,
+            "the partial write",
+            || async {
+                let contents = executor.get_file_contents(&agent, "/a.txt").await?;
+                Ok(if contents.as_ref() == b"first" {
+                    Ok(())
+                } else {
+                    Err(format!("{contents:?}"))
+                })
+            },
+        ),
+    )
     .await??;
-    let listing = tokio::time::timeout(
-        Duration::from_secs(5),
+    let listing = within(
+        BESIDE_INVOCATION_TIMEOUT,
+        "the listing beside the write",
         executor.get_file_system_node(&agent, "/"),
     )
     .await??;
@@ -1055,16 +1226,18 @@ async fn external_reads_run_beside_an_invocation_that_holds_a_write_open(
         .read_file(target.clone(), FileByteSelection::Full)
         .await?;
     assert_eq!(stalled.body.next().await.unwrap()?.len(), 64 * 1024);
-    let overlapping = tokio::time::timeout(
-        Duration::from_secs(5),
+    let overlapping = within(
+        BESIDE_INVOCATION_TIMEOUT,
+        "the read beside the stalled read",
         worker.read_file(target.clone(), FileByteSelection::Full),
     )
     .await??;
     assert_eq!(body(overlapping).await?, large);
 
-    tokio::time::timeout(Duration::from_secs(20), write).await???;
-    tokio::time::timeout(
-        Duration::from_secs(10),
+    within(CALL_TIMEOUT, "the write in parts", write).await???;
+    within(
+        GATE_TIMEOUT,
+        "the next write beside the stalled read",
         executor.invoke_and_await_agent(
             &component,
             &parsed,
@@ -1093,17 +1266,11 @@ async fn exact_file_read_grpc_rejects_unsafe_paths_before_activation(
     #[tagged_as("initial_file_system")] fixture: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use golem_api_grpc::proto::golem::workerexecutor::v1::{
-        GetFileContentsRequest, get_file_contents_response,
-    };
-    use golem_common::model::filesystem::FileReadError;
-
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, fixture)
-        .store()
-        .await?;
+    let ExecutorTest {
+        context,
+        executor,
+        component,
+    } = ExecutorTest::start(deps, last_unique_id, fixture).await?;
     let parsed = agent_key!(
         "Inspection",
         "exact-path",
@@ -1116,16 +1283,14 @@ async fn exact_file_read_grpc_rejects_unsafe_paths_before_activation(
         let mut stream = executor
             .client
             .clone()
-            .get_file_contents(GetFileContentsRequest {
-                target: Some(id_target(&agent)),
-                component_id: None,
-                component_owner_account_id: Some(component.account_id.into()),
-                environment_id: Some(context.default_environment_id.into()),
-                file_path: path.into(),
-                auth_ctx: Some(executor.auth_ctx().into()),
-                caller: Some(callers::anonymous().into()),
-                selection: Some(FileByteSelection::Full.into()),
-            })
+            .get_file_contents(file_contents_request(
+                &executor,
+                id_target(&agent),
+                None,
+                component.account_id,
+                context.default_environment_id,
+                path,
+            ))
             .await?
             .into_inner();
         let first = stream.message().await?.unwrap();
@@ -1193,12 +1358,11 @@ async fn file_reads_and_listings_of_a_missing_or_deleted_agent_are_not_found_and
     assert_eq!(vector["input"]["agent_state"], "absent", "{id}");
     assert_eq!(vector["expect"]["lookup"], "absent", "{id}");
     assert_eq!(vector["expect"]["initializations"], 0, "{id}");
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, fixture)
-        .store()
-        .await?;
+    let ExecutorTest {
+        context,
+        executor,
+        component,
+    } = ExecutorTest::start(deps, last_unique_id, fixture).await?;
     let missing = executor.keyed_agent_id(
         context.default_environment_id,
         &agent_key!("Inspection", "missing", "/a.txt", b"abc".to_vec(), false),

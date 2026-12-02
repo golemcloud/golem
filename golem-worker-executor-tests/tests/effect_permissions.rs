@@ -40,6 +40,146 @@ fn probe(wallet_kinds: &[&str], inspect_allowed: bool) -> Value {
     json!({ "walletKinds": wallet_kinds, "inspectAllowed": inspect_allowed, "scopeExpiresAt": null })
 }
 
+/// A derived card has the derived grant and its own expiry, and a template card derives.
+fn assert_derivation(result: &Value) {
+    let inspect_grant = json!({
+        "class": "card", "owner": "*", "recipient": "*", "verb": "inspect", "resourceId": "*"
+    });
+    assert_eq!(
+        result["derivedView"],
+        json!({
+            "lowerPositive": [inspect_grant],
+            "lowerNegative": [],
+            "upperPositive": [inspect_grant],
+            "upperNegative": [],
+        }),
+        "{result:#}"
+    );
+    assert_eq!(result["childParentMatches"], json!(true), "{result:#}");
+    assert_eq!(result["childExpires"], json!(true), "{result:#}");
+    assert_eq!(result["isoChildExpires"], json!(true), "{result:#}");
+    assert_eq!(result["cardExpires"], json!(false), "{result:#}");
+    assert_eq!(result["templateDerive"], json!("ok"), "{result:#}");
+    assert_eq!(result["walletKinds"], json!(["Template"]), "{result:#}");
+}
+
+/// A scope card reaches the callee per call and as the default scope, the callee holds no scope
+/// after the scope ends, and the scope card stays usable.
+fn assert_scope(result: &Value) {
+    assert_eq!(
+        result["calleeBefore"],
+        probe(&["Template"], false),
+        "{result:#}"
+    );
+    assert_eq!(
+        result["calleePerCallScope"],
+        probe(&["Scope", "Template"], true),
+        "{result:#}"
+    );
+    assert_eq!(
+        result["calleeDefaultScope"],
+        probe(&["Scope", "Template"], true),
+        "{result:#}"
+    );
+    assert_eq!(
+        result["calleeAfterScope"],
+        probe(&["Template"], false),
+        "{result:#}"
+    );
+    assert_eq!(result["scopeCardStillUsable"], json!(true), "{result:#}");
+
+    assert_eq!(result["scopeExpiresAt"], Value::Null, "{result:#}");
+}
+
+/// An expiring card keeps its expiry when it is installed on the caller and when it scopes a call.
+fn assert_expiry(result: &Value) {
+    let expiring = result["expiringExpiresAt"].clone();
+    assert!(expiring.is_string(), "{result:#}");
+    let expires_in = result["expiringExpiresInSeconds"]
+        .as_f64()
+        .expect("expiry in seconds");
+    assert!((3500.0..=3700.0).contains(&expires_in), "{result:#}");
+    assert_eq!(
+        result["walletKindsAfterSelfInstall"],
+        json!(["Concrete", "Template"]),
+        "{result:#}"
+    );
+    assert_eq!(result["installedOnSelfExpiresAt"], expiring, "{result:#}");
+    assert_eq!(result["expiringScopeExpiresAt"], expiring, "{result:#}");
+    assert_eq!(
+        result["calleeExpiringScope"],
+        json!({
+            "walletKinds": ["Scope", "Template"],
+            "inspectAllowed": true,
+            "scopeExpiresAt": expiring,
+        }),
+        "{result:#}"
+    );
+}
+
+/// An installed card reaches the callee and cannot move again.
+fn assert_install(result: &Value) {
+    assert_eq!(
+        result["calleeAfterInstall"],
+        probe(&["Concrete", "Template"], true),
+        "{result:#}"
+    );
+    assert_eq!(
+        result["installedCardMoved"],
+        json!("PermissionsHostError"),
+        "{result:#}"
+    );
+}
+
+/// The callee receives a template card but cannot send it on.
+fn assert_template_transfer(result: &Value) {
+    assert_eq!(
+        result["calleeReceivedTemplate"],
+        json!({ "template": true, "concrete": false }),
+        "{result:#}"
+    );
+    assert_eq!(
+        result["templateSent"],
+        json!("PermissionsHostError"),
+        "{result:#}"
+    );
+}
+
+/// Revoking the cards removes them from the callee, and a revoked card cannot be used.
+fn assert_revoke(result: &Value) {
+    assert_eq!(result["revokedCount"], json!(4), "{result:#}");
+    assert_eq!(
+        result["revokedCardReuse"],
+        json!("PermissionsHostError"),
+        "{result:#}"
+    );
+    assert_eq!(
+        result["calleeAfterRevoke"],
+        probe(&["Template"], false),
+        "{result:#}"
+    );
+}
+
+/// A call with a released scope card, an install for another recipient and an account-holder
+/// operation are refused.
+fn assert_refusals(result: &Value) {
+    assert_eq!(
+        result["releasedScopeCall"],
+        json!("ScopeCardUnavailableError"),
+        "{result:#}"
+    );
+    assert_eq!(
+        result["recipientMismatch"],
+        json!("install-recipient-mismatch"),
+        "{result:#}"
+    );
+    assert_eq!(
+        result["accountHolder"],
+        json!("not-permitted"),
+        "{result:#}"
+    );
+}
+
 #[test]
 #[timeout("4m")]
 #[tracing::instrument]
@@ -91,111 +231,12 @@ async fn effect_sdk_manages_permission_cards_end_to_end(
         .into_typed::<String>()?;
     let result: Value = serde_json::from_str(&result)?;
 
-    let inspect_grant = json!({
-        "class": "card", "owner": "*", "recipient": "*", "verb": "inspect", "resourceId": "*"
-    });
-    assert_eq!(
-        result["derivedView"],
-        json!({
-            "lowerPositive": [inspect_grant],
-            "lowerNegative": [],
-            "upperPositive": [inspect_grant],
-            "upperNegative": [],
-        }),
-        "{result:#}"
-    );
-    assert_eq!(result["childParentMatches"], json!(true), "{result:#}");
-    assert_eq!(result["childExpires"], json!(true), "{result:#}");
-    assert_eq!(result["isoChildExpires"], json!(true), "{result:#}");
-    assert_eq!(result["cardExpires"], json!(false), "{result:#}");
-    assert_eq!(result["templateDerive"], json!("ok"), "{result:#}");
-    assert_eq!(result["walletKinds"], json!(["Template"]), "{result:#}");
-
-    assert_eq!(
-        result["calleeBefore"],
-        probe(&["Template"], false),
-        "{result:#}"
-    );
-    assert_eq!(
-        result["calleePerCallScope"],
-        probe(&["Scope", "Template"], true),
-        "{result:#}"
-    );
-    assert_eq!(
-        result["calleeDefaultScope"],
-        probe(&["Scope", "Template"], true),
-        "{result:#}"
-    );
-    assert_eq!(
-        result["calleeAfterScope"],
-        probe(&["Template"], false),
-        "{result:#}"
-    );
-    assert_eq!(result["scopeCardStillUsable"], json!(true), "{result:#}");
-
-    assert_eq!(result["scopeExpiresAt"], Value::Null, "{result:#}");
-
-    let expiring = result["expiringExpiresAt"].clone();
-    assert!(expiring.is_string(), "{result:#}");
-    let expires_in = result["expiringExpiresInSeconds"]
-        .as_f64()
-        .expect("expiry in seconds");
-    assert!((3500.0..=3700.0).contains(&expires_in), "{result:#}");
-    assert_eq!(
-        result["walletKindsAfterSelfInstall"],
-        json!(["Concrete", "Template"]),
-        "{result:#}"
-    );
-    assert_eq!(result["installedOnSelfExpiresAt"], expiring, "{result:#}");
-    assert_eq!(result["expiringScopeExpiresAt"], expiring, "{result:#}");
-    assert_eq!(
-        result["calleeExpiringScope"],
-        json!({
-            "walletKinds": ["Scope", "Template"],
-            "inspectAllowed": true,
-            "scopeExpiresAt": expiring,
-        }),
-        "{result:#}"
-    );
-
-    assert_eq!(
-        result["calleeAfterInstall"],
-        probe(&["Concrete", "Template"], true),
-        "{result:#}"
-    );
-    assert_eq!(
-        result["installedCardMoved"],
-        json!("PermissionsHostError"),
-        "{result:#}"
-    );
-
-    assert_eq!(result["revokedCount"], json!(4), "{result:#}");
-    assert_eq!(
-        result["revokedCardReuse"],
-        json!("PermissionsHostError"),
-        "{result:#}"
-    );
-    assert_eq!(
-        result["calleeAfterRevoke"],
-        probe(&["Template"], false),
-        "{result:#}"
-    );
-
-    assert_eq!(
-        result["releasedScopeCall"],
-        json!("ScopeCardUnavailableError"),
-        "{result:#}"
-    );
-    assert_eq!(
-        result["recipientMismatch"],
-        json!("install-recipient-mismatch"),
-        "{result:#}"
-    );
-    assert_eq!(
-        result["accountHolder"],
-        json!("not-permitted"),
-        "{result:#}"
-    );
+    assert_derivation(&result);
+    assert_scope(&result);
+    assert_expiry(&result);
+    assert_install(&result);
+    assert_revoke(&result);
+    assert_refusals(&result);
 
     let stale = executor
         .invoke_and_await_agent(
@@ -208,16 +249,7 @@ async fn effect_sdk_manages_permission_cards_end_to_end(
         .into_typed::<String>()?;
     assert_eq!(stale, "RpcCallError:denied");
 
-    assert_eq!(
-        result["calleeReceivedTemplate"],
-        json!({ "template": true, "concrete": false }),
-        "{result:#}"
-    );
-    assert_eq!(
-        result["templateSent"],
-        json!("PermissionsHostError"),
-        "{result:#}"
-    );
+    assert_template_transfer(&result);
 
     let targets: Vec<_> = worker_service
         .card_transfers()
