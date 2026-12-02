@@ -1210,6 +1210,7 @@ impl TestDsl for TestWorkerExecutor {
                 auth_ctx: Some(self.auth_ctx().into()),
                 caller: Some(Caller::anonymous().into()),
                 expected_fingerprint: None,
+                wake: false,
             })
             .await?
             .into_inner();

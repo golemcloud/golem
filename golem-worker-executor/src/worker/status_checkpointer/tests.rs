@@ -98,6 +98,35 @@ impl WorkerService for RecordingWorkerService {
         operation.await
     }
 
+    async fn register_rpc_waiter(
+        &self,
+        _owned_agent_id: &OwnedAgentId,
+        _fingerprint: AgentFingerprint,
+        _invocation: &golem_common::model::InvocationId,
+        _waiter: crate::services::rpc_waiters::RpcWaiter,
+    ) -> Result<bool, WorkerExecutorError> {
+        Ok(true)
+    }
+
+    async fn unregister_rpc_waiter(
+        &self,
+        _owned_agent_id: &OwnedAgentId,
+        _fingerprint: AgentFingerprint,
+        _invocation: &golem_common::model::InvocationId,
+        _waiter: &crate::services::rpc_waiters::RpcWaiter,
+    ) -> Result<(), WorkerExecutorError> {
+        Ok(())
+    }
+
+    async fn take_rpc_waiters(
+        &self,
+        _owned_agent_id: &OwnedAgentId,
+        _fingerprint: AgentFingerprint,
+        _invocation: &golem_common::model::InvocationId,
+    ) -> Result<Vec<crate::services::rpc_waiters::RpcWaiter>, WorkerExecutorError> {
+        Ok(Vec::new())
+    }
+
     async fn remove_cached_status(
         &self,
         _owned_agent_id: &OwnedAgentId,

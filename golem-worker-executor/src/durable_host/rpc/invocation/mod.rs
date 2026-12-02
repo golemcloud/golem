@@ -22,7 +22,7 @@
 
 use super::values::{deliver_rpc_result, invoke_and_await_response_to_wire};
 use super::{
-    CallResolution, InvocationEntry, admit_rpc_result_secret_holds, replay_call,
+    AwaitedRpc, CallResolution, InvocationEntry, admit_rpc_result_secret_holds, replay_call,
     replay_call_deferred, suspendable,
 };
 use crate::durable_host::DurabilityHost;
@@ -286,6 +286,7 @@ fn operation_verb(operation: InvocationHandleOperation) -> &'static str {
         InvocationHandleOperation::Status => "invocation-status",
         InvocationHandleOperation::Await => "invocation-await",
         InvocationHandleOperation::Cancel => "invocation-cancel",
+        InvocationHandleOperation::RegisterWaiter => "invocation-register-waiter",
         InvocationHandleOperation::Unspecified => "invocation-handle",
     }
 }
@@ -325,7 +326,12 @@ async fn observe<U: Send + 'static, Ctx: WorkerCtx>(
         let ctx = access.get();
         (ctx.rpc(), ctx.outgoing_caller())
     });
-    suspendable(accessor, async move {
+    // Only an `await` lasts until the invocation's result, which its owner wakes the agent for.
+    let awaited = AwaitedRpc::Step(
+        (operation == InvocationHandleOperation::Await)
+            .then(|| Box::new((id.clone(), auth.clone()))),
+    );
+    suspendable(accessor, awaited, async move {
         rpc.invocation_handle(id, &caller, operation, &auth).await
     })
     .await

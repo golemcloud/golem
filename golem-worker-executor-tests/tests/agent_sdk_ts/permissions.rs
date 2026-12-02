@@ -187,6 +187,16 @@ struct LocalCardTransferProxy {
 
 #[async_trait]
 impl WorkerProxy for LocalCardTransferProxy {
+    async fn wake_rpc_waiter(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        fingerprint: golem_common::model::AgentFingerprint,
+    ) -> Result<(), WorkerProxyError> {
+        self.inner
+            .wake_rpc_waiter(owned_agent_id, fingerprint)
+            .await
+    }
+
     async fn invocation_handle(
         &self,
         request: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleRequest,

@@ -146,7 +146,7 @@ async fn rpc_caller_resumes_after_suspending_mid_call(
         TestExecutorOverrides {
             configure: Some(Arc::new(|config| {
                 config.suspend.rpc_suspend_after = Duration::from_secs(2);
-                config.suspend.rpc_resume_after = Duration::from_secs(1);
+                config.suspend.rpc_poll_after = Duration::from_secs(1);
             })),
             ..TestExecutorOverrides::default()
         },
@@ -207,7 +207,7 @@ async fn rpc_caller_resumes_after_suspending_mid_call(
         )
         .await?;
 
-    // Resumption is scheduled rpc_resume_after later; a caller that is never
+    // Resumption is scheduled rpc_poll_after later; a caller that is never
     // resumed fails here rather than hanging the suite.
     let returned = tokio::time::timeout(Duration::from_secs(45), call)
         .await

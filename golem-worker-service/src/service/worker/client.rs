@@ -716,10 +716,13 @@ pub trait WorkerClient: Send + Sync {
         auth_ctx: AuthCtx,
     ) -> WorkerResult<FoundAgents<ExistingAgent>>;
 
+    /// With `wake`, a wake of an RPC waiter: the executor activates the agent only when it is
+    /// suspended or on its way to a suspension.
     async fn resume(
         &self,
         agent_id: &AgentId,
         force: bool,
+        wake: bool,
         environment_id: EnvironmentId,
         expected_fingerprint: AgentFingerprint,
         auth_ctx: AuthCtx,
@@ -1686,6 +1689,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
         &self,
         agent_id: &AgentId,
         force: bool,
+        wake: bool,
         environment_id: EnvironmentId,
         expected_fingerprint: AgentFingerprint,
         auth_ctx: AuthCtx,
@@ -1703,6 +1707,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                     expected_fingerprint: Some(expected_fingerprint.0.into()),
                     auth_ctx: Some(auth_ctx.clone().into()),
                     caller: Some(Caller::anonymous().into()),
+                    wake,
                 }))
             },
             |response| match response.into_inner() {

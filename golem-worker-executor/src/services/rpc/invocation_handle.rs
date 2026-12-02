@@ -16,6 +16,9 @@
 //! established before anything about its owner or the invocation is answered.
 
 use super::*;
+use crate::model::LookupResult;
+use crate::services::rpc_waiters::RpcWaiter;
+use crate::services::worker::WorkerService;
 use crate::worker::CancelInvocationOutcome;
 use crate::worker::invocations::{InvocationState, ObservedInvocationResult};
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
@@ -58,7 +61,16 @@ impl<Ctx: WorkerCtx> DirectWorkerInvocationRpc<Ctx> {
             .await?
         {
             HandleAccess::Owner(worker) => {
-                let result = answer(&worker, target, key, operation).await;
+                let worker_service = self.worker_service();
+                let result = answer(
+                    &worker,
+                    worker_service.as_ref(),
+                    target,
+                    key,
+                    caller,
+                    operation,
+                )
+                .await;
                 answer_after_deletion(&worker, result).await
             }
             HandleAccess::NotFound => Ok(not_found()),
@@ -167,8 +179,10 @@ fn not_found_result() -> invocation_handle_success::Result {
 /// Answers the operation for an authorized caller.
 async fn answer<Ctx: WorkerCtx>(
     worker: &Arc<Worker<Ctx>>,
+    worker_service: &dyn WorkerService,
     target: &OwnedAgentId,
     key: InvocationId,
+    caller: &Caller,
     operation: InvocationHandleOperation,
 ) -> Result<InvocationHandleSuccess, WorkerExecutorError> {
     let result = match worker.get_invocation(&key).await? {
@@ -179,6 +193,9 @@ async fn answer<Ctx: WorkerCtx>(
             ),
             InvocationHandleOperation::Await => awaited(worker, target, key).await?,
             InvocationHandleOperation::Cancel => cancelled(worker, key, entry.state).await?,
+            InvocationHandleOperation::RegisterWaiter => {
+                registered_waiter(worker, worker_service, target, key, caller).await?
+            }
             InvocationHandleOperation::Unspecified => unreachable!(),
         },
     };
@@ -269,6 +286,52 @@ async fn cancelled<Ctx: WorkerCtx>(
         },
     };
     cancelled.map(invocation_handle_success::Result::Cancelled)
+}
+
+/// Registers the calling agent to be woken when the invocation's completion is published, unless
+/// the invocation already has a result. The registration is written before the result is looked
+/// up, and the owner publishes only after the result is committed and folded into the status
+/// that the lookup reads: so either this lookup sees the result, or that publish finds the
+/// registration and wakes the caller.
+async fn registered_waiter<Ctx: WorkerCtx>(
+    worker: &Arc<Worker<Ctx>>,
+    worker_service: &dyn WorkerService,
+    target: &OwnedAgentId,
+    key: InvocationId,
+    caller: &Caller,
+) -> Result<invocation_handle_success::Result, WorkerExecutorError> {
+    let Principal::Agent(agent) = &caller.immediate else {
+        return Err(WorkerExecutorError::invalid_request(
+            "only an agent waits on an invocation",
+        ));
+    };
+    if !worker.wakes_rpc_waiters() {
+        return Err(WorkerExecutorError::invalid_request(
+            "the invocation's owner does not wake waiters",
+        ));
+    }
+    let waiter = RpcWaiter {
+        owned_agent_id: OwnedAgentId::new(agent.environment_id, &agent.address),
+        fingerprint: agent.fingerprint,
+    };
+    let fingerprint = worker.get_initial_worker_metadata().fingerprint;
+    if !worker_service
+        .register_rpc_waiter(target, fingerprint, &key, waiter.clone())
+        .await?
+    {
+        return Ok(not_found_result());
+    }
+    match worker.try_lookup_invocation_result(&key).await? {
+        LookupResult::Complete(_) => {
+            worker_service
+                .unregister_rpc_waiter(target, fingerprint, &key, &waiter)
+                .await?;
+            Ok(invocation_handle_success::Result::WaiterRegistered(false))
+        }
+        LookupResult::New | LookupResult::Pending | LookupResult::Interrupted => {
+            Ok(invocation_handle_success::Result::WaiterRegistered(true))
+        }
+    }
 }
 
 /// The answer once the owner's deletion is accounted for. The authorized caller's invocation
