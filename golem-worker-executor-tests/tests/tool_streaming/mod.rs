@@ -167,7 +167,7 @@ mod sdk_child_process_tools;
 mod single_store_probe;
 mod snapshot_attachments;
 mod standalone_and_ephemeral_owners;
-mod standalone_fixture;
+pub(crate) mod standalone_fixture;
 mod standalone_middleware;
 pub(crate) mod support;
 mod tool_result_delivery;
