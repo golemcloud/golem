@@ -13,56 +13,195 @@
 // limitations under the License.
 
 use golem_client::api::{
-    RegistryServiceClient, RegistryServiceCreateHttpApiDeploymentError,
-    RegistryServiceCreateMcpDeploymentError, RegistryServiceDeleteHttpApiDeploymentError,
-    RegistryServiceGetEnvironmentHttpApiDeploymentError, RegistryServiceGetHttpApiDeploymentError,
-    RegistryServiceUpdateHttpApiDeploymentError,
+    RegistryServiceClient, RegistryServiceClientLive, RegistryServiceCreateHttpApiDeploymentError,
+    RegistryServiceCreateMcpDeploymentError, RegistryServiceUpdateComponentError,
 };
 use golem_common::model::agent::AgentTypeName;
+use golem_common::model::api::error_code;
+use golem_common::model::component::ComponentUpdate;
 use golem_common::model::domain_registration::{Domain, DomainRegistrationCreation};
+use golem_common::model::environment::Environment;
 use golem_common::model::http_api_deployment::{
-    HttpApiDeploymentAgentOptions, HttpApiDeploymentCreation, HttpApiDeploymentUpdate,
+    HttpApiDeployment, HttpApiDeploymentAgentOptions, HttpApiDeploymentCreation,
+    HttpApiDeploymentRevision, HttpApiDeploymentUpdate,
 };
 use golem_common::model::mcp_deployment::{McpDeploymentAgentOptions, McpDeploymentCreation};
+use golem_common::schema::{AgentTypeSchema, InputSchema, NamedField, SchemaType};
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
-use golem_test_framework::dsl::{TestDsl, TestDslExtended};
+use golem_test_framework::dsl::{TestDsl, TestDslExtended, component_update};
+use integration_tests::api_error::assert_api_status;
+use integration_tests::registry::{ManualDeployEnv, RegistryEnv, http_api_deployment_creation};
 use pretty_assertions::assert_eq;
 use std::collections::BTreeMap;
 use test_r::{inherit_test_dep, test};
 
 inherit_test_dep!(EnvBasedTestDependencies);
 
-#[test]
-#[test_r::timeout("180s")]
-async fn registry_rejects_raw_id_mount_metadata_and_implicit_query_collision(
-    deps: &EnvBasedTestDependencies,
-) -> anyhow::Result<()> {
-    use golem_client::api::RegistryServiceUpdateComponentError;
-    use golem_common::model::component::ComponentUpdate;
-    use golem_common::schema::{InputSchema, NamedField, SchemaType};
+/// A [`RegistryEnv`] with a domain registered in its environment.
+struct DomainEnv {
+    test: RegistryEnv,
+    domain: Domain,
+}
 
-    let user = deps.user().await?.with_auto_deploy(false);
-    let (_, env) = user.app_and_env().await?;
-    let component = user
-        .component(&env.id, "golem_it_agent_sdk_rust_release")
+impl DomainEnv {
+    async fn new(deps: &EnvBasedTestDependencies) -> anyhow::Result<Self> {
+        let test = RegistryEnv::new(deps).await?;
+        let domain = test.user.register_domain(&test.env.id).await?;
+        Ok(Self { test, domain })
+    }
+
+    /// An HTTP API deployment of the agent type `test-api` on the registered domain.
+    fn creation(&self) -> HttpApiDeploymentCreation {
+        http_api_deployment_creation(self.domain.clone(), &["test-api"])
+    }
+}
+
+/// An update of an HTTP API deployment at `current_revision` that changes nothing; a base for
+/// struct-update syntax.
+fn deployment_update(current_revision: HttpApiDeploymentRevision) -> HttpApiDeploymentUpdate {
+    HttpApiDeploymentUpdate {
+        scheme: None,
+        current_revision,
+        agents: None,
+        webhook_prefix: None,
+        openapi_endpoint_prefix: None,
+    }
+}
+
+/// The agents `test-api` and `test-api-2`, with the default options.
+fn two_agents() -> BTreeMap<AgentTypeName, HttpApiDeploymentAgentOptions> {
+    BTreeMap::from_iter([
+        (
+            AgentTypeName("test-api".to_string()),
+            HttpApiDeploymentAgentOptions::default(),
+        ),
+        (
+            AgentTypeName("test-api-2".to_string()),
+            HttpApiDeploymentAgentOptions::default(),
+        ),
+    ])
+}
+
+/// An MCP deployment of the agent type `test-mcp` on `domain`.
+fn mcp_deployment_creation(domain: Domain) -> McpDeploymentCreation {
+    McpDeploymentCreation {
+        domain,
+        agents: BTreeMap::from_iter([(
+            AgentTypeName("test-mcp".to_string()),
+            McpDeploymentAgentOptions::default(),
+        )]),
+        tools: BTreeMap::new(),
+    }
+}
+
+/// Asserts that the read by ID, the read by domain and the environment listing all return
+/// `expected`.
+async fn assert_deployment_reads(
+    client: &RegistryServiceClientLive,
+    env: &Environment,
+    expected: &HttpApiDeployment,
+) -> anyhow::Result<()> {
+    assert_eq!(
+        &client.get_http_api_deployment(&expected.id.0).await?,
+        expected
+    );
+    assert_eq!(
+        &client
+            .get_environment_http_api_deployment(&env.id.0, &expected.domain.0)
+            .await?,
+        expected
+    );
+    assert_eq!(
+        client
+            .list_environment_http_api_deployments(&env.id.0)
+            .await?
+            .values,
+        vec![expected.clone()]
+    );
+    Ok(())
+}
+
+/// The agent types of the Rust SDK test component, with the `SelectedQueryAgent` changed by
+/// `change`.
+fn with_selected_query_agent_changed(
+    agent_types: Vec<AgentTypeSchema>,
+    change: impl FnOnce(&mut AgentTypeSchema),
+) -> Vec<AgentTypeSchema> {
+    let mut agents = agent_types;
+    let agent = agents
+        .iter_mut()
+        .find(|agent| agent.type_name.0 == "SelectedQueryAgent")
+        .unwrap();
+    change(agent);
+    agents
+}
+
+/// Updates the Rust SDK test component with its `SelectedQueryAgent` changed by `change`, and
+/// asserts that the registry rejects it with a 400 whose diagnostic contains `message`.
+async fn assert_selected_query_agent_change_rejected(
+    deps: &EnvBasedTestDependencies,
+    change: impl FnOnce(&mut AgentTypeSchema),
+    message: &str,
+) -> anyhow::Result<()> {
+    let test = ManualDeployEnv::new(deps).await?;
+    let component = test
+        .user
+        .component(&test.env.id, "golem_it_agent_sdk_rust_release")
         .name("golem-it:agent-sdk-rust")
         .store()
         .await?;
-    let client = deps.registry_service().client(&user.token).await;
-    for invalid in ["phantom", "implicit-query"] {
-        let mut agents = component
+    let agents = with_selected_query_agent_changed(
+        component
             .metadata
             .agent_types
             .iter()
             .map(|registered| registered.declaration.clone())
-            .collect::<Vec<_>>();
-        let agent = agents
-            .iter_mut()
-            .find(|agent| agent.type_name.0 == "SelectedQueryAgent")
-            .unwrap();
-        if invalid == "phantom" {
-            agent.http_mount.as_mut().unwrap().phantom_agent = true;
-        } else {
+            .collect(),
+        change,
+    );
+    let error = test
+        .client
+        .update_component(
+            &component.id.0,
+            &ComponentUpdate {
+                agent_types: Some(agents),
+                ..component_update(component.revision)
+            },
+            None::<Vec<u8>>,
+            None::<Vec<u8>>,
+        )
+        .await
+        .unwrap_err();
+    let golem_client::Error::Item(RegistryServiceUpdateComponentError::Error400(body)) = &error
+    else {
+        panic!("expected a 400 error item, got {error:?}")
+    };
+    let diagnostic = format!("{body:?}");
+    assert!(diagnostic.contains(message), "{diagnostic}");
+    Ok(())
+}
+
+#[test]
+#[test_r::timeout("180s")]
+async fn registry_rejects_a_raw_id_mount_with_a_phantom_agent(
+    deps: &EnvBasedTestDependencies,
+) -> anyhow::Result<()> {
+    assert_selected_query_agent_change_rejected(
+        deps,
+        |agent| agent.http_mount.as_mut().unwrap().phantom_agent = true,
+        "ID binding cannot be combined with phantomAgent",
+    )
+    .await
+}
+
+#[test]
+#[test_r::timeout("180s")]
+async fn registry_rejects_an_implicit_query_collision(
+    deps: &EnvBasedTestDependencies,
+) -> anyhow::Result<()> {
+    assert_selected_query_agent_change_rejected(
+        deps,
+        |agent| {
             let state = agent
                 .methods
                 .iter_mut()
@@ -72,46 +211,10 @@ async fn registry_rejects_raw_id_mount_metadata_and_implicit_query_collision(
                 "instance",
                 SchemaType::string(),
             )]);
-        }
-        let error = client
-            .update_component(
-                &component.id.0,
-                &ComponentUpdate {
-                    current_revision: component.revision,
-                    package_metadata: None,
-                    config_schema: None,
-                    component_provision_config: None,
-                    agent_types: Some(agents),
-                    agent_type_provision_config_updates: None,
-                    tools: None,
-                    tool_middlewares: None,
-                    tool_middleware_provision_config_updates: None,
-                    tool_deployment_config_updates: None,
-                    allow_incompatible_config: false,
-                },
-                None::<Vec<u8>>,
-                None::<Vec<u8>>,
-            )
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(
-                &error,
-                golem_client::Error::Item(RegistryServiceUpdateComponentError::Error400(_))
-            ),
-            "{invalid}: {error:?}"
-        );
-        let diagnostic = format!("{error:?}");
-        assert!(
-            diagnostic.contains(if invalid == "phantom" {
-                "ID binding cannot be combined with phantomAgent"
-            } else {
-                "query selector conflicts with an application query parameter"
-            }),
-            "{diagnostic}"
-        );
-    }
-    Ok(())
+        },
+        "query selector conflicts with an application query parameter",
+    )
+    .await
 }
 
 #[test]
@@ -119,32 +222,17 @@ async fn registry_rejects_raw_id_mount_metadata_and_implicit_query_collision(
 async fn create_http_api_deployment_for_nonexitant_domain(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
+    let test = RegistryEnv::new(deps).await?;
 
-    let client = deps.registry_service().client(&user.token).await;
-
-    let http_api_deployment_creation = HttpApiDeploymentCreation {
-        scheme: Default::default(),
-        domain: Domain("testdomain.com".to_string()),
-        agents: BTreeMap::from_iter([(
-            AgentTypeName("test-api".to_string()),
-            HttpApiDeploymentAgentOptions::default(),
-        )]),
-        webhooks_prefix: HttpApiDeploymentCreation::default_webhooks_prefix(),
-        openapi_endpoint_prefix: HttpApiDeploymentCreation::default_openapi_endpoint_prefix(),
-    };
-
-    let result = client
-        .create_http_api_deployment(&env.id.0, &http_api_deployment_creation)
+    let result = test
+        .client
+        .create_http_api_deployment(
+            &test.env.id.0,
+            &http_api_deployment_creation(Domain("testdomain.com".to_string()), &["test-api"]),
+        )
         .await;
 
-    assert!(matches!(
-        result,
-        Err(golem_client::Error::Item(
-            RegistryServiceCreateHttpApiDeploymentError::Error409(_)
-        ))
-    ));
+    assert_api_status(&result, 409);
 
     Ok(())
 }
@@ -152,52 +240,19 @@ async fn create_http_api_deployment_for_nonexitant_domain(
 #[test]
 #[tracing::instrument]
 async fn create_http_api_deployment(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
-    let domain = user.register_domain(&env.id).await?;
-
-    let client = deps.registry_service().client(&user.token).await;
-
-    let http_api_deployment_creation = HttpApiDeploymentCreation {
-        scheme: Default::default(),
-        domain,
-        agents: BTreeMap::from_iter([(
-            AgentTypeName("test-api".to_string()),
-            HttpApiDeploymentAgentOptions::default(),
-        )]),
-        webhooks_prefix: HttpApiDeploymentCreation::default_webhooks_prefix(),
-        openapi_endpoint_prefix: HttpApiDeploymentCreation::default_openapi_endpoint_prefix(),
-    };
+    let DomainEnv { test, domain } = DomainEnv::new(deps).await?;
+    let client = &test.client;
 
     let http_api_deployment = client
-        .create_http_api_deployment(&env.id.0, &http_api_deployment_creation)
+        .create_http_api_deployment(
+            &test.env.id.0,
+            &http_api_deployment_creation(domain.clone(), &["test-api"]),
+        )
         .await?;
 
-    assert_eq!(
-        http_api_deployment.domain,
-        http_api_deployment_creation.domain
-    );
+    assert_eq!(http_api_deployment.domain, domain);
 
-    {
-        let fetched_http_api_deployment = client
-            .get_http_api_deployment(&http_api_deployment.id.0)
-            .await?;
-        assert_eq!(fetched_http_api_deployment, http_api_deployment);
-    }
-
-    {
-        let fetched_http_api_deployment = client
-            .get_environment_http_api_deployment(&env.id.0, &http_api_deployment.domain.0)
-            .await?;
-        assert_eq!(fetched_http_api_deployment, http_api_deployment);
-    }
-
-    {
-        let result = client
-            .list_environment_http_api_deployments(&env.id.0)
-            .await?;
-        assert_eq!(result.values, vec![http_api_deployment]);
-    }
+    assert_deployment_reads(client, &test.env, &http_api_deployment).await?;
 
     Ok(())
 }
@@ -207,25 +262,16 @@ async fn create_http_api_deployment(deps: &EnvBasedTestDependencies) -> anyhow::
 async fn create_http_api_deployment_normalizes_webhooks_url(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
-    let domain = user.register_domain(&env.id).await?;
+    let domain_env = DomainEnv::new(deps).await?;
+    let test = &domain_env.test;
 
-    let client = deps.registry_service().client(&user.token).await;
-
-    let http_api_deployment = client
+    let http_api_deployment = test
+        .client
         .create_http_api_deployment(
-            &env.id.0,
+            &test.env.id.0,
             &HttpApiDeploymentCreation {
-                scheme: Default::default(),
-                domain,
-                agents: BTreeMap::from_iter([(
-                    AgentTypeName("test-api".to_string()),
-                    HttpApiDeploymentAgentOptions::default(),
-                )]),
                 webhooks_prefix: "webhooks".to_string(),
-                openapi_endpoint_prefix: HttpApiDeploymentCreation::default_openapi_endpoint_prefix(
-                ),
+                ..domain_env.creation()
             },
         )
         .await?;
@@ -241,42 +287,18 @@ async fn create_http_api_deployment_normalizes_webhooks_url(
 #[test]
 #[tracing::instrument]
 async fn update_http_api_deployment(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
-    let domain = user.register_domain(&env.id).await?;
-
-    let client = deps.registry_service().client(&user.token).await;
-
-    let http_api_deployment_creation = HttpApiDeploymentCreation {
-        scheme: Default::default(),
-        domain,
-        agents: BTreeMap::from_iter([(
-            AgentTypeName("test-api".to_string()),
-            HttpApiDeploymentAgentOptions::default(),
-        )]),
-        webhooks_prefix: HttpApiDeploymentCreation::default_webhooks_prefix(),
-        openapi_endpoint_prefix: HttpApiDeploymentCreation::default_openapi_endpoint_prefix(),
-    };
+    let domain_env = DomainEnv::new(deps).await?;
+    let test = &domain_env.test;
+    let client = &test.client;
 
     let http_api_deployment = client
-        .create_http_api_deployment(&env.id.0, &http_api_deployment_creation)
+        .create_http_api_deployment(&test.env.id.0, &domain_env.creation())
         .await?;
 
     let http_api_deployment_update = HttpApiDeploymentUpdate {
-        scheme: None,
-        current_revision: http_api_deployment.revision,
-        agents: Some(BTreeMap::from_iter([
-            (
-                AgentTypeName("test-api".to_string()),
-                HttpApiDeploymentAgentOptions::default(),
-            ),
-            (
-                AgentTypeName("test-api-2".to_string()),
-                HttpApiDeploymentAgentOptions::default(),
-            ),
-        ])),
+        agents: Some(two_agents()),
         webhook_prefix: Some("/webhooks2/".to_string()),
-        openapi_endpoint_prefix: None,
+        ..deployment_update(http_api_deployment.revision)
     };
 
     let updated_http_api_deployment = client
@@ -317,26 +339,7 @@ async fn update_http_api_deployment(deps: &EnvBasedTestDependencies) -> anyhow::
         assert_eq!(fetched_http_api_deployment, updated_http_api_deployment);
     }
 
-    {
-        let fetched_http_api_deployment = client
-            .get_http_api_deployment(&http_api_deployment.id.0)
-            .await?;
-        assert_eq!(fetched_http_api_deployment, updated_http_api_deployment);
-    }
-
-    {
-        let fetched_http_api_deployment = client
-            .get_environment_http_api_deployment(&env.id.0, &http_api_deployment.domain.0)
-            .await?;
-        assert_eq!(fetched_http_api_deployment, updated_http_api_deployment);
-    }
-
-    {
-        let result = client
-            .list_environment_http_api_deployments(&env.id.0)
-            .await?;
-        assert_eq!(result.values, vec![updated_http_api_deployment]);
-    }
+    assert_deployment_reads(client, &test.env, &updated_http_api_deployment).await?;
 
     Ok(())
 }
@@ -346,38 +349,20 @@ async fn update_http_api_deployment(deps: &EnvBasedTestDependencies) -> anyhow::
 async fn update_http_api_deployment_normalizes_webhooks_url(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
-    let domain = user.register_domain(&env.id).await?;
-
-    let client = deps.registry_service().client(&user.token).await;
+    let domain_env = DomainEnv::new(deps).await?;
+    let test = &domain_env.test;
+    let client = &test.client;
 
     let http_api_deployment = client
-        .create_http_api_deployment(
-            &env.id.0,
-            &HttpApiDeploymentCreation {
-                scheme: Default::default(),
-                domain,
-                agents: BTreeMap::from_iter([(
-                    AgentTypeName("test-api".to_string()),
-                    HttpApiDeploymentAgentOptions::default(),
-                )]),
-                webhooks_prefix: HttpApiDeploymentCreation::default_webhooks_prefix(),
-                openapi_endpoint_prefix: HttpApiDeploymentCreation::default_openapi_endpoint_prefix(
-                ),
-            },
-        )
+        .create_http_api_deployment(&test.env.id.0, &domain_env.creation())
         .await?;
 
     let updated_http_api_deployment = client
         .update_http_api_deployment(
             &http_api_deployment.id.0,
             &HttpApiDeploymentUpdate {
-                scheme: None,
-                current_revision: http_api_deployment.revision,
-                agents: None,
                 webhook_prefix: Some("webhooks2".to_string()),
-                openapi_endpoint_prefix: None,
+                ..deployment_update(http_api_deployment.revision)
             },
         )
         .await?;
@@ -395,38 +380,20 @@ async fn update_http_api_deployment_normalizes_webhooks_url(
 async fn update_http_api_deployment_openapi_endpoint_can_be_set_and_cleared(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
-    let domain = user.register_domain(&env.id).await?;
-
-    let client = deps.registry_service().client(&user.token).await;
+    let domain_env = DomainEnv::new(deps).await?;
+    let test = &domain_env.test;
+    let client = &test.client;
 
     let http_api_deployment = client
-        .create_http_api_deployment(
-            &env.id.0,
-            &HttpApiDeploymentCreation {
-                scheme: Default::default(),
-                domain,
-                agents: BTreeMap::from_iter([(
-                    AgentTypeName("test-api".to_string()),
-                    HttpApiDeploymentAgentOptions::default(),
-                )]),
-                webhooks_prefix: HttpApiDeploymentCreation::default_webhooks_prefix(),
-                openapi_endpoint_prefix: HttpApiDeploymentCreation::default_openapi_endpoint_prefix(
-                ),
-            },
-        )
+        .create_http_api_deployment(&test.env.id.0, &domain_env.creation())
         .await?;
 
     let updated_http_api_deployment = client
         .update_http_api_deployment(
             &http_api_deployment.id.0,
             &HttpApiDeploymentUpdate {
-                scheme: None,
-                current_revision: http_api_deployment.revision,
-                webhook_prefix: None,
                 openapi_endpoint_prefix: Some("/docs/".to_string()),
-                agents: None,
+                ..deployment_update(http_api_deployment.revision)
             },
         )
         .await?;
@@ -442,25 +409,12 @@ async fn update_http_api_deployment_openapi_endpoint_can_be_set_and_cleared(
 #[test]
 #[tracing::instrument]
 async fn delete_http_api_deployment(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
-    let domain = user.register_domain(&env.id).await?;
-
-    let client = deps.registry_service().client(&user.token).await;
-
-    let http_api_deployment_creation = HttpApiDeploymentCreation {
-        scheme: Default::default(),
-        domain,
-        agents: BTreeMap::from_iter([(
-            AgentTypeName("test-api".to_string()),
-            HttpApiDeploymentAgentOptions::default(),
-        )]),
-        webhooks_prefix: HttpApiDeploymentCreation::default_webhooks_prefix(),
-        openapi_endpoint_prefix: HttpApiDeploymentCreation::default_openapi_endpoint_prefix(),
-    };
+    let domain_env = DomainEnv::new(deps).await?;
+    let test = &domain_env.test;
+    let client = &test.client;
 
     let http_api_deployment = client
-        .create_http_api_deployment(&env.id.0, &http_api_deployment_creation)
+        .create_http_api_deployment(&test.env.id.0, &domain_env.creation())
         .await?;
 
     client
@@ -474,29 +428,19 @@ async fn delete_http_api_deployment(deps: &EnvBasedTestDependencies) -> anyhow::
         let result = client
             .get_http_api_deployment(&http_api_deployment.id.0)
             .await;
-        assert!(matches!(
-            result,
-            Err(golem_client::Error::Item(
-                RegistryServiceGetHttpApiDeploymentError::Error404(_)
-            ))
-        ));
+        assert_api_status(&result, 404);
     }
 
     {
         let result = client
-            .get_environment_http_api_deployment(&env.id.0, &http_api_deployment.domain.0)
+            .get_environment_http_api_deployment(&test.env.id.0, &http_api_deployment.domain.0)
             .await;
-        assert!(matches!(
-            result,
-            Err(golem_client::Error::Item(
-                RegistryServiceGetEnvironmentHttpApiDeploymentError::Error404(_)
-            ))
-        ));
+        assert_api_status(&result, 404);
     }
 
     {
         let result = client
-            .list_environment_http_api_deployments(&env.id.0)
+            .list_environment_http_api_deployments(&test.env.id.0)
             .await?;
         assert_eq!(result.values, vec![]);
     }
@@ -509,37 +453,20 @@ async fn delete_http_api_deployment(deps: &EnvBasedTestDependencies) -> anyhow::
 async fn cannot_create_two_http_api_deployments_for_same_domain(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
-    let domain = user.register_domain(&env.id).await?;
+    let domain_env = DomainEnv::new(deps).await?;
+    let test = &domain_env.test;
+    let http_api_deployment_creation = domain_env.creation();
 
-    let client = deps.registry_service().client(&user.token).await;
-
-    let http_api_deployment_creation = HttpApiDeploymentCreation {
-        scheme: Default::default(),
-        domain,
-        agents: BTreeMap::from_iter([(
-            AgentTypeName("test-api".to_string()),
-            HttpApiDeploymentAgentOptions::default(),
-        )]),
-        webhooks_prefix: HttpApiDeploymentCreation::default_webhooks_prefix(),
-        openapi_endpoint_prefix: HttpApiDeploymentCreation::default_openapi_endpoint_prefix(),
-    };
-
-    client
-        .create_http_api_deployment(&env.id.0, &http_api_deployment_creation)
+    test.client
+        .create_http_api_deployment(&test.env.id.0, &http_api_deployment_creation)
         .await?;
 
-    let result = client
-        .create_http_api_deployment(&env.id.0, &http_api_deployment_creation)
+    let result = test
+        .client
+        .create_http_api_deployment(&test.env.id.0, &http_api_deployment_creation)
         .await;
 
-    assert!(matches!(
-        result,
-        Err(golem_client::Error::Item(
-            RegistryServiceCreateHttpApiDeploymentError::Error409(_)
-        ))
-    ));
+    assert_api_status(&result, 409);
 
     Ok(())
 }
@@ -549,54 +476,24 @@ async fn cannot_create_two_http_api_deployments_for_same_domain(
 async fn updates_with_wrong_revision_number_are_rejected(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
-    let domain = user.register_domain(&env.id).await?;
-
-    let client = deps.registry_service().client(&user.token).await;
-
-    let http_api_deployment_creation = HttpApiDeploymentCreation {
-        scheme: Default::default(),
-        domain,
-        agents: BTreeMap::from_iter([(
-            AgentTypeName("test-api".to_string()),
-            HttpApiDeploymentAgentOptions::default(),
-        )]),
-        webhooks_prefix: HttpApiDeploymentCreation::default_webhooks_prefix(),
-        openapi_endpoint_prefix: HttpApiDeploymentCreation::default_openapi_endpoint_prefix(),
-    };
+    let domain_env = DomainEnv::new(deps).await?;
+    let test = &domain_env.test;
+    let client = &test.client;
 
     let http_api_deployment = client
-        .create_http_api_deployment(&env.id.0, &http_api_deployment_creation)
+        .create_http_api_deployment(&test.env.id.0, &domain_env.creation())
         .await?;
 
     let http_api_deployment_update = HttpApiDeploymentUpdate {
-        scheme: None,
-        current_revision: http_api_deployment.revision.next()?,
-        webhook_prefix: None,
-        openapi_endpoint_prefix: None,
-        agents: Some(BTreeMap::from_iter([
-            (
-                AgentTypeName("test-api".to_string()),
-                HttpApiDeploymentAgentOptions::default(),
-            ),
-            (
-                AgentTypeName("test-api-2".to_string()),
-                HttpApiDeploymentAgentOptions::default(),
-            ),
-        ])),
+        agents: Some(two_agents()),
+        ..deployment_update(http_api_deployment.revision.next()?)
     };
 
     let result = client
         .update_http_api_deployment(&http_api_deployment.id.0, &http_api_deployment_update)
         .await;
 
-    assert!(matches!(
-        result,
-        Err(golem_client::Error::Item(
-            RegistryServiceUpdateHttpApiDeploymentError::Error409(_)
-        ))
-    ));
+    assert_api_status(&result, 409);
 
     Ok(())
 }
@@ -604,25 +501,13 @@ async fn updates_with_wrong_revision_number_are_rejected(
 #[test]
 #[tracing::instrument]
 async fn http_api_deployment_recreation(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
-    let domain = user.register_domain(&env.id).await?;
-
-    let client = deps.registry_service().client(&user.token).await;
-
-    let http_api_deployment_creation = HttpApiDeploymentCreation {
-        scheme: Default::default(),
-        domain,
-        agents: BTreeMap::from_iter([(
-            AgentTypeName("test-api".to_string()),
-            HttpApiDeploymentAgentOptions::default(),
-        )]),
-        webhooks_prefix: HttpApiDeploymentCreation::default_webhooks_prefix(),
-        openapi_endpoint_prefix: HttpApiDeploymentCreation::default_openapi_endpoint_prefix(),
-    };
+    let domain_env = DomainEnv::new(deps).await?;
+    let test = &domain_env.test;
+    let client = &test.client;
+    let http_api_deployment_creation = domain_env.creation();
 
     let http_api_deployment_1 = client
-        .create_http_api_deployment(&env.id.0, &http_api_deployment_creation)
+        .create_http_api_deployment(&test.env.id.0, &http_api_deployment_creation)
         .await?;
 
     client
@@ -633,7 +518,7 @@ async fn http_api_deployment_recreation(deps: &EnvBasedTestDependencies) -> anyh
         .await?;
 
     let http_api_deployment_2 = client
-        .create_http_api_deployment(&env.id.0, &http_api_deployment_creation)
+        .create_http_api_deployment(&test.env.id.0, &http_api_deployment_creation)
         .await?;
 
     assert_eq!(http_api_deployment_2.id, http_api_deployment_1.id);
@@ -655,44 +540,39 @@ async fn http_api_deployment_recreation(deps: &EnvBasedTestDependencies) -> anyh
 #[test]
 #[tracing::instrument]
 async fn fetch_in_deployment(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
-    let user = deps.user().await?.with_auto_deploy(false);
-    let (_, env) = user.app_and_env().await?;
-    let domain = user.register_domain(&env.id).await?;
+    let test = ManualDeployEnv::new(deps).await?;
+    let domain = test.user.register_domain(&test.env.id).await?;
+    let client = &test.client;
 
-    let client = deps.registry_service().client(&user.token).await;
-
-    user.component(&env.id, "golem_it_agent_sdk_ts")
+    test.user
+        .component(&test.env.id, "golem_it_agent_sdk_ts")
         .name("golem-it:agent-sdk-ts")
         .store()
         .await?;
 
-    let http_api_deployment_creation = HttpApiDeploymentCreation {
-        scheme: Default::default(),
-        domain: domain.clone(),
-        agents: BTreeMap::from_iter([(
-            AgentTypeName("HttpAgent".to_string()),
-            HttpApiDeploymentAgentOptions::default(),
-        )]),
-        webhooks_prefix: HttpApiDeploymentCreation::default_webhooks_prefix(),
-        openapi_endpoint_prefix: HttpApiDeploymentCreation::default_openapi_endpoint_prefix(),
-    };
-
     let http_api_deployment = client
-        .create_http_api_deployment(&env.id.0, &http_api_deployment_creation)
+        .create_http_api_deployment(
+            &test.env.id.0,
+            &http_api_deployment_creation(domain.clone(), &["HttpAgent"]),
+        )
         .await?;
 
-    let deployment = user.deploy_environment(env.id).await?;
+    let deployment = test.user.deploy_environment(test.env.id).await?;
 
     {
         let fetched_http_api_deployment = client
-            .get_deployment_http_api_deployment(&env.id.0, deployment.revision.into(), &domain.0)
+            .get_deployment_http_api_deployment(
+                &test.env.id.0,
+                deployment.revision.into(),
+                &domain.0,
+            )
             .await?;
         assert_eq!(fetched_http_api_deployment, http_api_deployment);
     }
 
     {
         let fetched_http_api_deployments = client
-            .list_deployment_http_api_deployments(&env.id.0, deployment.revision.into())
+            .list_deployment_http_api_deployments(&test.env.id.0, deployment.revision.into())
             .await?;
         assert_eq!(
             fetched_http_api_deployments.values,
@@ -708,39 +588,20 @@ async fn fetch_in_deployment(deps: &EnvBasedTestDependencies) -> anyhow::Result<
 async fn cannot_access_http_api_deployment_from_another_user(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user_a = deps.user().await?;
-    let (_, env_a) = user_a.app_and_env().await?;
-    let domain = user_a.register_domain(&env_a.id).await?;
+    let owner = DomainEnv::new(deps).await?;
 
-    let client_a = deps.registry_service().client(&user_a.token).await;
-
-    let creation = HttpApiDeploymentCreation {
-        scheme: Default::default(),
-        domain: domain.clone(),
-        agents: BTreeMap::from_iter([(
-            AgentTypeName("test-api".to_string()),
-            HttpApiDeploymentAgentOptions::default(),
-        )]),
-        webhooks_prefix: HttpApiDeploymentCreation::default_webhooks_prefix(),
-        openapi_endpoint_prefix: HttpApiDeploymentCreation::default_openapi_endpoint_prefix(),
-    };
-
-    let deployment = client_a
-        .create_http_api_deployment(&env_a.id.0, &creation)
+    let deployment = owner
+        .test
+        .client
+        .create_http_api_deployment(&owner.test.env.id.0, &owner.creation())
         .await?;
 
-    // separate user
-    let user_b = deps.user().await?;
-    let client_b = deps.registry_service().client(&user_b.token).await;
+    let other_user = deps.user().await?;
+    let other_client = other_user.registry_service_client().await;
 
-    let result = client_b.get_http_api_deployment(&deployment.id.0).await;
+    let result = other_client.get_http_api_deployment(&deployment.id.0).await;
 
-    assert!(matches!(
-        result,
-        Err(golem_client::Error::Item(
-            RegistryServiceGetHttpApiDeploymentError::Error404(_)
-        ))
-    ));
+    assert_api_status(&result, 404);
 
     Ok(())
 }
@@ -750,35 +611,22 @@ async fn cannot_access_http_api_deployment_from_another_user(
 async fn cannot_delete_http_api_deployment_from_another_user(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user_a = deps.user().await?;
-    let (_, env_a) = user_a.app_and_env().await?;
-    let domain = user_a.register_domain(&env_a.id).await?;
+    let owner = DomainEnv::new(deps).await?;
 
-    let client_a = deps.registry_service().client(&user_a.token).await;
-
-    let creation = HttpApiDeploymentCreation {
-        scheme: Default::default(),
-        domain,
-        agents: BTreeMap::from_iter([(
-            AgentTypeName("test-api".to_string()),
-            HttpApiDeploymentAgentOptions::default(),
-        )]),
-        webhooks_prefix: HttpApiDeploymentCreation::default_webhooks_prefix(),
-        openapi_endpoint_prefix: HttpApiDeploymentCreation::default_openapi_endpoint_prefix(),
-    };
-
-    let deployment = client_a
-        .create_http_api_deployment(&env_a.id.0, &creation)
+    let deployment = owner
+        .test
+        .client
+        .create_http_api_deployment(&owner.test.env.id.0, &owner.creation())
         .await?;
 
-    let user_b = deps.user().await?;
-    let client_b = deps.registry_service().client(&user_b.token).await;
+    let other_user = deps.user().await?;
+    let other_client = other_user.registry_service_client().await;
 
-    let result = client_b
+    let result = other_client
         .delete_http_api_deployment(&deployment.id.0, deployment.revision.into())
         .await;
 
-    assert!(result.is_err());
+    assert_api_status(&result, 404);
 
     Ok(())
 }
@@ -788,39 +636,22 @@ async fn cannot_delete_http_api_deployment_from_another_user(
 async fn delete_with_wrong_revision_is_rejected(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
-    let domain = user.register_domain(&env.id).await?;
+    let domain_env = DomainEnv::new(deps).await?;
+    let test = &domain_env.test;
 
-    let client = deps.registry_service().client(&user.token).await;
-
-    let creation = HttpApiDeploymentCreation {
-        scheme: Default::default(),
-        domain,
-        agents: BTreeMap::from_iter([(
-            AgentTypeName("test-api".to_string()),
-            HttpApiDeploymentAgentOptions::default(),
-        )]),
-        webhooks_prefix: HttpApiDeploymentCreation::default_webhooks_prefix(),
-        openapi_endpoint_prefix: HttpApiDeploymentCreation::default_openapi_endpoint_prefix(),
-    };
-
-    let deployment = client
-        .create_http_api_deployment(&env.id.0, &creation)
+    let deployment = test
+        .client
+        .create_http_api_deployment(&test.env.id.0, &domain_env.creation())
         .await?;
 
     let wrong_revision = deployment.revision.next()?;
 
-    let result = client
+    let result = test
+        .client
         .delete_http_api_deployment(&deployment.id.0, wrong_revision.into())
         .await;
 
-    assert!(matches!(
-        result,
-        Err(golem_client::Error::Item(
-            RegistryServiceDeleteHttpApiDeploymentError::Error409(_)
-        ))
-    ));
+    assert_api_status(&result, 409);
 
     Ok(())
 }
@@ -828,41 +659,24 @@ async fn delete_with_wrong_revision_is_rejected(
 #[test]
 #[tracing::instrument]
 async fn deleting_twice_returns_404(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
-    let domain = user.register_domain(&env.id).await?;
+    let domain_env = DomainEnv::new(deps).await?;
+    let test = &domain_env.test;
 
-    let client = deps.registry_service().client(&user.token).await;
-
-    let creation = HttpApiDeploymentCreation {
-        scheme: Default::default(),
-        domain,
-        agents: BTreeMap::from_iter([(
-            AgentTypeName("test-api".to_string()),
-            HttpApiDeploymentAgentOptions::default(),
-        )]),
-        webhooks_prefix: HttpApiDeploymentCreation::default_webhooks_prefix(),
-        openapi_endpoint_prefix: HttpApiDeploymentCreation::default_openapi_endpoint_prefix(),
-    };
-
-    let deployment = client
-        .create_http_api_deployment(&env.id.0, &creation)
+    let deployment = test
+        .client
+        .create_http_api_deployment(&test.env.id.0, &domain_env.creation())
         .await?;
 
-    client
+    test.client
         .delete_http_api_deployment(&deployment.id.0, deployment.revision.into())
         .await?;
 
-    let result = client
+    let result = test
+        .client
         .delete_http_api_deployment(&deployment.id.0, deployment.revision.into())
         .await;
 
-    assert!(matches!(
-        result,
-        Err(golem_client::Error::Item(
-            RegistryServiceDeleteHttpApiDeploymentError::Error404(_)
-        ))
-    ));
+    assert_api_status(&result, 404);
 
     Ok(())
 }
@@ -872,44 +686,25 @@ async fn deleting_twice_returns_404(deps: &EnvBasedTestDependencies) -> anyhow::
 async fn a_domain_holds_an_http_api_deployment_or_an_mcp_deployment_not_both(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
-    let domain = user.register_domain(&env.id).await?;
+    let DomainEnv { test, domain } = DomainEnv::new(deps).await?;
+    let client = &test.client;
 
-    let client = deps.registry_service().client(&user.token).await;
-
-    let http_api_deployment_creation = HttpApiDeploymentCreation {
-        scheme: Default::default(),
-        domain: domain.clone(),
-        agents: BTreeMap::from_iter([(
-            AgentTypeName("test-api".to_string()),
-            HttpApiDeploymentAgentOptions::default(),
-        )]),
-        webhooks_prefix: HttpApiDeploymentCreation::default_webhooks_prefix(),
-        openapi_endpoint_prefix: HttpApiDeploymentCreation::default_openapi_endpoint_prefix(),
-    };
-    let mcp_deployment_creation = McpDeploymentCreation {
-        domain: domain.clone(),
-        agents: BTreeMap::from_iter([(
-            AgentTypeName("test-mcp".to_string()),
-            McpDeploymentAgentOptions::default(),
-        )]),
-        tools: BTreeMap::new(),
-    };
+    let http_api_deployment_creation = http_api_deployment_creation(domain.clone(), &["test-api"]);
+    let mcp_deployment_creation = mcp_deployment_creation(domain.clone());
 
     let http_api_deployment = client
-        .create_http_api_deployment(&env.id.0, &http_api_deployment_creation)
+        .create_http_api_deployment(&test.env.id.0, &http_api_deployment_creation)
         .await?;
 
     let error = client
-        .create_mcp_deployment(&env.id.0, &mcp_deployment_creation)
+        .create_mcp_deployment(&test.env.id.0, &mcp_deployment_creation)
         .await
         .unwrap_err();
     let golem_client::Error::Item(RegistryServiceCreateMcpDeploymentError::Error409(body)) = error
     else {
         panic!("expected a domain kind conflict, got {error:?}")
     };
-    assert_eq!(body.code, "DOMAIN_HAS_HTTP_API_DEPLOYMENT");
+    assert_eq!(body.code, error_code::DOMAIN_HAS_HTTP_API_DEPLOYMENT);
 
     client
         .delete_http_api_deployment(
@@ -919,11 +714,11 @@ async fn a_domain_holds_an_http_api_deployment_or_an_mcp_deployment_not_both(
         .await?;
 
     client
-        .create_mcp_deployment(&env.id.0, &mcp_deployment_creation)
+        .create_mcp_deployment(&test.env.id.0, &mcp_deployment_creation)
         .await?;
 
     let error = client
-        .create_http_api_deployment(&env.id.0, &http_api_deployment_creation)
+        .create_http_api_deployment(&test.env.id.0, &http_api_deployment_creation)
         .await
         .unwrap_err();
     let golem_client::Error::Item(RegistryServiceCreateHttpApiDeploymentError::Error409(body)) =
@@ -931,7 +726,7 @@ async fn a_domain_holds_an_http_api_deployment_or_an_mcp_deployment_not_both(
     else {
         panic!("expected a domain kind conflict, got {error:?}")
     };
-    assert_eq!(body.code, "DOMAIN_HAS_MCP_DEPLOYMENT");
+    assert_eq!(body.code, error_code::DOMAIN_HAS_MCP_DEPLOYMENT);
 
     Ok(())
 }
@@ -941,54 +736,31 @@ async fn a_domain_holds_an_http_api_deployment_or_an_mcp_deployment_not_both(
 async fn equivalent_domain_spellings_cannot_hold_another_deployment_kind(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let (_, env) = user.app_and_env().await?;
-    let domain = user.register_domain(&env.id).await?;
-
-    let client = deps.registry_service().client(&user.token).await;
+    let DomainEnv { test, domain } = DomainEnv::new(deps).await?;
+    let client = &test.client;
 
     client
         .create_http_api_deployment(
-            &env.id.0,
-            &HttpApiDeploymentCreation {
-                scheme: Default::default(),
-                domain: domain.clone(),
-                agents: BTreeMap::from_iter([(
-                    AgentTypeName("test-api".to_string()),
-                    HttpApiDeploymentAgentOptions::default(),
-                )]),
-                webhooks_prefix: HttpApiDeploymentCreation::default_webhooks_prefix(),
-                openapi_endpoint_prefix: HttpApiDeploymentCreation::default_openapi_endpoint_prefix(
-                ),
-            },
+            &test.env.id.0,
+            &http_api_deployment_creation(domain.clone(), &["test-api"]),
         )
         .await?;
 
     for spelling in [domain.0.to_uppercase(), format!("{}.", domain.0)] {
         // The equivalent spelling cannot be registered, so it cannot hold an MCP deployment.
-        assert!(
-            client
-                .create_domain_registration(
-                    &env.id.0,
-                    &DomainRegistrationCreation {
-                        domain: Domain(spelling.clone()),
-                    },
-                )
-                .await
-                .is_err(),
-            "{spelling}"
-        );
+        let result = client
+            .create_domain_registration(
+                &test.env.id.0,
+                &DomainRegistrationCreation {
+                    domain: Domain(spelling.clone()),
+                },
+            )
+            .await;
+        assert_api_status(&result, 400);
         let error = client
             .create_mcp_deployment(
-                &env.id.0,
-                &McpDeploymentCreation {
-                    domain: Domain(spelling.clone()),
-                    agents: BTreeMap::from_iter([(
-                        AgentTypeName("test-mcp".to_string()),
-                        McpDeploymentAgentOptions::default(),
-                    )]),
-                    tools: BTreeMap::new(),
-                },
+                &test.env.id.0,
+                &mcp_deployment_creation(Domain(spelling.clone())),
             )
             .await
             .unwrap_err();
@@ -997,7 +769,7 @@ async fn equivalent_domain_spellings_cannot_hold_another_deployment_kind(
         else {
             panic!("expected the domain to be unregistered for {spelling}, got {error:?}")
         };
-        assert_eq!(body.code, "DOMAIN_NOT_REGISTERED", "{spelling}");
+        assert_eq!(body.code, error_code::DOMAIN_NOT_REGISTERED, "{spelling}");
     }
 
     Ok(())
