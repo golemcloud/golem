@@ -407,6 +407,10 @@ pub enum RpcError {
     CannotCancelRunning {
         details: String,
     },
+    /// The call would wait for an invocation of its target that it descends from.
+    ReentrantCall {
+        details: String,
+    },
 }
 
 impl From<SerializableRpcError> for RpcError {
@@ -424,6 +428,7 @@ impl From<SerializableRpcError> for RpcError {
             SerializableRpcError::CannotCancelRunning { details } => {
                 Self::CannotCancelRunning { details }
             }
+            SerializableRpcError::ReentrantCall { details } => Self::ReentrantCall { details },
         }
     }
 }
@@ -445,6 +450,7 @@ impl From<RpcError> for SerializableRpcError {
             RpcError::CannotCancelRunning { details } => {
                 SerializableRpcError::CannotCancelRunning { details }
             }
+            RpcError::ReentrantCall { details } => SerializableRpcError::ReentrantCall { details },
         }
     }
 }
@@ -464,6 +470,7 @@ impl Display for RpcError {
             RpcError::CannotCancelRunning { details } => {
                 write!(f, "Cannot cancel a running invocation: {details}")
             }
+            RpcError::ReentrantCall { details } => write!(f, "Reentrant call: {details}"),
         }
     }
 }
@@ -520,6 +527,9 @@ impl From<WorkerExecutorError> for RpcError {
                     details: error.to_string(),
                 }
             }
+            WorkerExecutorError::ReentrantCall { details } => RpcError::ReentrantCall { details },
+            // `PendingBoundFull` falls to `RemoteInternalError` below: it is transient, so the
+            // caller traps and repairs with the same idempotency key once the target drains.
             WorkerExecutorError::InvalidRequest { details } => RpcError::RemoteAgentError {
                 error: Box::new(ModelAgentError::InvalidInput(details)),
             },
@@ -556,6 +566,7 @@ impl From<crate::preview2::golem::agent::host::RpcError> for RpcError {
             WitRpcError::Conflict(details) => Self::Conflict { details },
             WitRpcError::Cancelled(details) => Self::Cancelled { details },
             WitRpcError::CannotCancelRunning(details) => Self::CannotCancelRunning { details },
+            WitRpcError::ReentrantCall(details) => Self::ReentrantCall { details },
             WitRpcError::RemoteAgentError(err) => {
                 match golem_common::schema::agent::wit::decode_agent_error(err) {
                     Ok(error) => Self::RemoteAgentError {
@@ -580,6 +591,7 @@ impl From<RpcError> for crate::preview2::golem::agent::host::RpcError {
             RpcError::Conflict { details } => Self::Conflict(details),
             RpcError::Cancelled { details } => Self::Cancelled(details),
             RpcError::CannotCancelRunning { details } => Self::CannotCancelRunning(details),
+            RpcError::ReentrantCall { details } => Self::ReentrantCall(details),
             RpcError::RemoteAgentError { error } => {
                 match golem_common::schema::agent::wit::encode_agent_error(&error) {
                     Ok(error) => Self::RemoteAgentError(error),

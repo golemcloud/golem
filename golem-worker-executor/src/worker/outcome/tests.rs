@@ -342,6 +342,12 @@ fn invocation_rejection_lookup_preserves_the_typed_error() {
             AgentError::PermissionDenied("not authorized".to_string()),
             WorkerExecutorError::permission_denied("not authorized"),
         ),
+        (
+            AgentError::ReentrantCall("calls its own caller".to_string()),
+            WorkerExecutorError::ReentrantCall {
+                details: "calls its own caller".to_string(),
+            },
+        ),
     ] {
         let actual = lookup_result_from_cached_result(
             &status,

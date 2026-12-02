@@ -391,6 +391,9 @@ impl RustRuntimeConfig {
                         /// The invocation is already running, and running invocations cannot be
                         /// cancelled.
                         CannotCancelRunning { message: String },
+                        /// The call would wait for an invocation of its target that the call
+                        /// itself descends from, so it would never run.
+                        ReentrantCall { message: String },
                     }
 
                     impl From<golem_rust::golem_agentic::golem::agent::host::RpcError> for ClientError {
@@ -407,6 +410,7 @@ impl RustRuntimeConfig {
                                 golem_rust::GolemReflectError::Denied(message) => ClientError::PermissionDenied { message },
                                 golem_rust::GolemReflectError::Cancelled(message) => ClientError::Cancelled { message },
                                 golem_rust::GolemReflectError::CannotCancelRunning(message) => ClientError::CannotCancelRunning { message },
+                                golem_rust::GolemReflectError::ReentrantCall(message) => ClientError::ReentrantCall { message },
                                 golem_rust::GolemReflectError::SchemaEncode(message) => ClientError::SchemaEncodeFailed { message },
                                 golem_rust::GolemReflectError::SchemaDecode(message) => ClientError::SchemaDecodeFailed { message },
                                 error => ClientError::RpcFailed { message: error.to_string() },

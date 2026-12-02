@@ -1047,6 +1047,9 @@ pub(in crate::worker) fn recovery_agent_error(error: &WorkerExecutorError) -> Ag
         WorkerExecutorError::PermissionDenied { details } => {
             AgentError::PermissionDenied(details.clone())
         }
+        WorkerExecutorError::ReentrantCall { details } => {
+            AgentError::ReentrantCall(details.clone())
+        }
         WorkerExecutorError::ReadOnlyViolation {
             method,
             host_function,
@@ -1168,6 +1171,18 @@ pub(in crate::worker) fn lookup_result_from_cached_result(
                 }),
             ..
         } => LookupResult::Complete(Err(WorkerExecutorError::permission_denied(details))),
+        InvocationResult::Cached {
+            result:
+                Err(FailedInvocationResult::Trap {
+                    trap_type:
+                        TrapType::Error {
+                            error: AgentError::ReentrantCall(details),
+                            ..
+                        },
+                    ..
+                }),
+            ..
+        } => LookupResult::Complete(Err(WorkerExecutorError::ReentrantCall { details })),
         InvocationResult::Cached {
             result:
                 Err(FailedInvocationResult::Trap {

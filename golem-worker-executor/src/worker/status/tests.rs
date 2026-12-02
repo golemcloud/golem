@@ -3122,6 +3122,7 @@ fn rejection_error_is_attributed_to_the_cancelled_invocation_while_another_runs(
     for error in [
         AgentError::PermissionDenied("permission denied".to_string()),
         AgentError::InvalidRequest("method not found".to_string()),
+        AgentError::ReentrantCall("calls its own caller".to_string()),
     ] {
         let (results, current) = fold_results(vec![
             pending_invocation_entry(&denied),

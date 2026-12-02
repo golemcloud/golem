@@ -606,10 +606,14 @@ fn session_transport_failure(status: tonic::Status) -> RpcError {
 
 pub(super) fn rpc_error_from_rejection(rejected: InvocationRejected) -> RpcError {
     // A reused key of a cancelled invocation is rejected before acceptance; it keeps the
-    // permanent `cancelled` error of a finished one.
+    // permanent `cancelled` error of a finished one. A reentrant call is permanent too, and a
+    // full pending bound is transient, so the caller repairs it with the same key.
     if let Some(worker_error) = &rejected.worker_error
-        && let Ok(error @ WorkerExecutorError::InvocationCancelled) =
-            WorkerExecutorError::try_from(worker_error.clone())
+        && let Ok(
+            error @ (WorkerExecutorError::InvocationCancelled
+            | WorkerExecutorError::ReentrantCall { .. }
+            | WorkerExecutorError::PendingBoundFull { .. }),
+        ) = WorkerExecutorError::try_from(worker_error.clone())
     {
         return error.into();
     }

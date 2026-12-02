@@ -855,3 +855,28 @@ fn deferred_ephemeral_target_never_requests_replay_activation() {
         vec![("KEY".to_string(), "value".to_string())]
     );
 }
+
+/// A reentrant call never runs however often it is sent, so it is the call's permanent result; a
+/// full pending bound drains, so the caller retries it with the same key.
+#[test]
+fn reentrant_call_is_permanent_and_a_full_pending_bound_is_transient() {
+    use super::execution::classify_rpc_error;
+    use crate::durable_host::durability::HostFailureKind;
+    use crate::services::rpc::RpcError;
+    use golem_service_base::error::worker_executor::WorkerExecutorError;
+
+    let agent_id = AgentId::from_parts(7, 3);
+    assert_eq!(
+        classify_rpc_error(&RpcError::from(WorkerExecutorError::reentrant_call(
+            &agent_id
+        ))),
+        HostFailureKind::Permanent
+    );
+    assert_eq!(
+        classify_rpc_error(&RpcError::from(WorkerExecutorError::PendingBoundFull {
+            agent_id,
+            retry_after_seconds: 1,
+        })),
+        HostFailureKind::Transient
+    );
+}

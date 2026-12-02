@@ -130,6 +130,22 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: |-
+            The target agent has too many pending invocations. The request was not accepted; retry
+            it after the number of seconds in `Retry-After`.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
         '500':
           description: ''
           content:
@@ -236,6 +252,22 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '422':
           description: A limit was exceeded, or the idempotency key was already used for a different request.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: |-
+            The target agent has too many pending invocations. The request was not accepted; retry
+            it after the number of seconds in `Retry-After`.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
           content:
             application/json; charset=utf-8:
               schema:
@@ -348,6 +380,22 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '422':
           description: A limit was exceeded, or the idempotency key was already used for a different request.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: |-
+            The target agent has too many pending invocations. The request was not accepted; retry
+            it after the number of seconds in `Retry-After`.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
           content:
             application/json; charset=utf-8:
               schema:
@@ -475,6 +523,22 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: |-
+            The target agent has too many pending invocations. The request was not accepted; retry
+            it after the number of seconds in `Retry-After`.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
         '500':
           description: ''
           content:
@@ -581,6 +645,22 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '422':
           description: A limit was exceeded, or the idempotency key was already used for a different request.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: |-
+            The target agent has too many pending invocations. The request was not accepted; retry
+            it after the number of seconds in `Retry-After`.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
           content:
             application/json; charset=utf-8:
               schema:
@@ -697,6 +777,22 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '422':
           description: A limit was exceeded, or the idempotency key was already used for a different request.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: |-
+            The target agent has too many pending invocations. The request was not accepted; retry
+            it after the number of seconds in `Retry-After`.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
           content:
             application/json; charset=utf-8:
               schema:
@@ -880,6 +976,22 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: |-
+            The target agent has too many pending invocations. The request was not accepted; retry
+            it after the number of seconds in `Retry-After`.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
         '500':
           description: ''
           content:
@@ -1020,6 +1132,22 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: |-
+            The target agent has too many pending invocations. The request was not accepted; retry
+            it after the number of seconds in `Retry-After`.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
         '500':
           description: ''
           content:
@@ -1138,6 +1266,22 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: |-
+            The target agent has too many pending invocations. The request was not accepted; retry
+            it after the number of seconds in `Retry-After`.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
         '500':
           description: ''
           content:
@@ -1247,6 +1391,22 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '422':
           description: A limit was exceeded, or the idempotency key was already used for a different request.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: |-
+            The target agent has too many pending invocations. The request was not accepted; retry
+            it after the number of seconds in `Retry-After`.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
           content:
             application/json; charset=utf-8:
               schema:
@@ -1366,6 +1526,22 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '422':
           description: A limit was exceeded, or the idempotency key was already used for a different request.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: |-
+            The target agent has too many pending invocations. The request was not accepted; retry
+            it after the number of seconds in `Retry-After`.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
           content:
             application/json; charset=utf-8:
               schema:
@@ -1493,6 +1669,22 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: |-
+            The target agent has too many pending invocations. The request was not accepted; retry
+            it after the number of seconds in `Retry-After`.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
         '500':
           description: ''
           content:
@@ -1616,6 +1808,22 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: |-
+            The target agent has too many pending invocations. The request was not accepted; retry
+            it after the number of seconds in `Retry-After`.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
         '500':
           description: ''
           content:
@@ -1729,6 +1937,22 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '422':
           description: A limit was exceeded, or the idempotency key was already used for a different request.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: |-
+            The target agent has too many pending invocations. The request was not accepted; retry
+            it after the number of seconds in `Retry-After`.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
           content:
             application/json; charset=utf-8:
               schema:
@@ -1852,6 +2076,22 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: |-
+            The target agent has too many pending invocations. The request was not accepted; retry
+            it after the number of seconds in `Retry-After`.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
         '500':
           description: ''
           content:
@@ -1954,6 +2194,22 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '422':
           description: A limit was exceeded, or the idempotency key was already used for a different request.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: |-
+            The target agent has too many pending invocations. The request was not accepted; retry
+            it after the number of seconds in `Retry-After`.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
           content:
             application/json; charset=utf-8:
               schema:
@@ -2117,6 +2373,22 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: |-
+            The target agent has too many pending invocations. The request was not accepted; retry
+            it after the number of seconds in `Retry-After`.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
         '500':
           description: ''
           content:
@@ -2236,6 +2508,22 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: |-
+            The target agent has too many pending invocations. The request was not accepted; retry
+            it after the number of seconds in `Retry-After`.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
         '500':
           description: ''
           content:
@@ -2340,6 +2628,22 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '422':
           description: A limit was exceeded, or the idempotency key was already used for a different request.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: |-
+            The target agent has too many pending invocations. The request was not accepted; retry
+            it after the number of seconds in `Retry-After`.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
           content:
             application/json; charset=utf-8:
               schema:
@@ -2450,6 +2754,22 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '422':
           description: A limit was exceeded, or the idempotency key was already used for a different request.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: |-
+            The target agent has too many pending invocations. The request was not accepted; retry
+            it after the number of seconds in `Retry-After`.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
           content:
             application/json; charset=utf-8:
               schema:
@@ -2582,6 +2902,22 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '422':
           description: A limit was exceeded, or the idempotency key was already used for a different request.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: |-
+            The target agent has too many pending invocations. The request was not accepted; retry
+            it after the number of seconds in `Retry-After`.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
           content:
             application/json; charset=utf-8:
               schema:
@@ -2722,6 +3058,22 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: |-
+            The target agent has too many pending invocations. The request was not accepted; retry
+            it after the number of seconds in `Retry-After`.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
         '500':
           description: ''
           content:
@@ -2846,6 +3198,22 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: |-
+            The target agent has too many pending invocations. The request was not accepted; retry
+            it after the number of seconds in `Retry-After`.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
         '500':
           description: ''
           content:
@@ -2941,6 +3309,22 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '422':
           description: A limit was exceeded, or the idempotency key was already used for a different request.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: |-
+            The target agent has too many pending invocations. The request was not accepted; retry
+            it after the number of seconds in `Retry-After`.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
           content:
             application/json; charset=utf-8:
               schema:
@@ -3043,6 +3427,22 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '422':
           description: A limit was exceeded, or the idempotency key was already used for a different request.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: |-
+            The target agent has too many pending invocations. The request was not accepted; retry
+            it after the number of seconds in `Retry-After`.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
           content:
             application/json; charset=utf-8:
               schema:
@@ -3212,6 +3612,22 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: |-
+            The target agent has too many pending invocations. The request was not accepted; retry
+            it after the number of seconds in `Retry-After`.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
         '500':
           description: ''
           content:
@@ -3354,6 +3770,22 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: |-
+            The target agent has too many pending invocations. The request was not accepted; retry
+            it after the number of seconds in `Retry-After`.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
         '500':
           description: ''
           content:
@@ -3463,6 +3895,22 @@ paths:
             application/json; charset=utf-8:
               schema:
                 $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: |-
+            The target agent has too many pending invocations. The request was not accepted; retry
+            it after the number of seconds in `Retry-After`.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
         '500':
           description: ''
           content:
@@ -3565,6 +4013,22 @@ paths:
                 $ref: '#/components/schemas/ErrorBody'
         '422':
           description: A limit was exceeded, or the idempotency key was already used for a different request.
+          content:
+            application/json; charset=utf-8:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '429':
+          description: |-
+            The target agent has too many pending invocations. The request was not accepted; retry
+            it after the number of seconds in `Retry-After`.
+          headers:
+            RETRY-AFTER:
+              style: simple
+              required: true
+              deprecated: false
+              schema:
+                type: integer
+                format: uint64
           content:
             application/json; charset=utf-8:
               schema:

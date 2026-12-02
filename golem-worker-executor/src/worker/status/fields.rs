@@ -753,8 +753,8 @@ impl InvocationRequests {
 ///
 /// `AgentInvocationFinished` entries name their invocation, so they are attributed by that name
 /// and not by their position. An invocation `Error` is attributed to the invocation it names only
-/// while that invocation executes, or when it is the agent's `InvalidRequest` or
-/// `PermissionDenied` rejection of a cancelled pending invocation. A retry error of a background
+/// while that invocation executes, or when it is the agent's `InvalidRequest`, `PermissionDenied`
+/// or `ReentrantCall` rejection of a cancelled pending invocation. A retry error of a background
 /// task that outlives its invocation, or of an entity body, therefore never replaces a finished
 /// result. `Exited` names no invocation and is attributed to every executing one.
 ///
@@ -878,7 +878,10 @@ pub(crate) fn fold_invocation_result_entries(
                 kind: OplogErrorKind::Invocation,
                 invocation_id: Some(invocation_id),
                 entity_parent_start_index: None,
-                error: AgentError::InvalidRequest(_) | AgentError::PermissionDenied(_),
+                error:
+                    AgentError::InvalidRequest(_)
+                    | AgentError::PermissionDenied(_)
+                    | AgentError::ReentrantCall(_),
                 ..
             } => {
                 if requests.running.is_executing(invocation_id)

@@ -465,11 +465,12 @@ describe("Client 1.6 durable lifecycle", () => {
     }),
   )
 
-  it.effect("maps cancelled and cannot-cancel-running to tagged failures", () =>
+  it.effect("maps cancelled, cannot-cancel-running and reentrant-call to tagged failures", () =>
     Effect.gen(function* () {
       for (const [error, tag] of [
         [{ tag: "cancelled", val: "withdrawn" }, "RpcCancelled"],
         [{ tag: "cannot-cancel-running", val: "running" }, "RpcCannotCancelRunning"],
+        [{ tag: "reentrant-call", val: "self" }, "RpcReentrantCall"],
       ] as const) {
         const runtime = makeRuntime({ error })
         const failure = yield* Counter.client.upsert({ initial: 0 }).pipe(

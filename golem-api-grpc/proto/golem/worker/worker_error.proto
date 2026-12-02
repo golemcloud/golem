@@ -27,7 +27,14 @@ message AgentError {
     EphemeralCannotSuspend ephemeral_cannot_suspend = 18;
     ReadOnlyViolation read_only_violation = 19;
     PermissionDenied permission_denied = 20;
+    ReentrantCall reentrant_call = 21;
   }
+}
+
+// An accepted invocation that was ended before it started, because it would wait for an
+// invocation of its agent that it descends from.
+message ReentrantCall {
+  string details = 1;
 }
 
 message StackOverflow { }

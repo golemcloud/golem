@@ -142,13 +142,7 @@ pub async fn invoke_resource(
             .await
     }
     .await
-    .map_err(|e| {
-        tracing::error!("Failed to invoke worker for resource: {:?}", e);
-        ErrorData::internal_error(
-            format!("Failed to invoke worker for resource: {:?}", e),
-            None,
-        )
-    })?;
+    .map_err(|e| super::invocation_error("Failed to invoke worker for resource", e))?;
 
     let agent_result = match agent_output.result {
         golem_common::model::AgentInvocationResult::AgentMethod { output } => Some(output),

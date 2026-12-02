@@ -242,6 +242,8 @@ pub enum GolemReflectError {
     Cancelled(String),
     /// A cancellation found the invocation already running.
     CannotCancelRunning(String),
+    /// The call would wait for an invocation of its target that the call itself descends from.
+    ReentrantCall(String),
 }
 
 #[derive(Debug)]
@@ -291,6 +293,7 @@ impl Display for GolemReflectError {
             Self::CannotCancelRunning(message) => {
                 write!(f, "cannot cancel a running invocation: {message}")
             }
+            Self::ReentrantCall(message) => write!(f, "reentrant call: {message}"),
         }
     }
 }
@@ -1563,6 +1566,7 @@ pub fn rpc_error_to_reflect(error: host::RpcError) -> GolemReflectError {
         host::RpcError::CannotCancelRunning(message) => {
             GolemReflectError::CannotCancelRunning(message)
         }
+        host::RpcError::ReentrantCall(message) => GolemReflectError::ReentrantCall(message),
     }
 }
 
@@ -1582,6 +1586,7 @@ pub fn agentic_rpc_error_to_reflect(
         RpcError::Conflict(message) => GolemReflectError::Conflict(message),
         RpcError::Cancelled(message) => GolemReflectError::Cancelled(message),
         RpcError::CannotCancelRunning(message) => GolemReflectError::CannotCancelRunning(message),
+        RpcError::ReentrantCall(message) => GolemReflectError::ReentrantCall(message),
     }
 }
 
