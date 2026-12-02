@@ -3347,6 +3347,14 @@ paths:
         required: true
         deprecated: false
         explode: true
+      - name: include
+        schema:
+          $ref: '#/components/schemas/OplogInclude'
+        in: query
+        description: Include verified claims after authorization to read the invocation's request entry.
+        required: false
+        deprecated: false
+        explode: true
       responses:
         '200':
           description: ''
@@ -6784,6 +6792,8 @@ components:
       description: |-
         An invocation with its result. `result` is present once the invocation is `completed`,
         `background-failed` or `failed`; a completed constructor run has no result.
+        `caller` is absent when the accepted request is unknown. Claims stay hidden unless requested
+        by a reader with oplog read permission for that request entry.
       required:
       - summary
       properties:
@@ -6791,6 +6801,8 @@ components:
           $ref: '#/components/schemas/InvocationSummary'
         result:
           $ref: '#/components/schemas/InvocationOutcome'
+        caller:
+          $ref: '#/components/schemas/PublicCaller'
     InvocationBackgroundFailure:
       type: object
       title: InvocationBackgroundFailure
