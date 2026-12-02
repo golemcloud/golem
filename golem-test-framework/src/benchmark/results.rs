@@ -358,6 +358,25 @@ impl Ord for RunConfigView {
     }
 }
 
+impl Display for RunConfigView {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        let mut scope = Vec::new();
+        if let Some(cluster_size) = self.cluster_size {
+            scope.push(format!("cluster size {cluster_size}"));
+        }
+        if let Some(length) = self.length {
+            scope.push(format!("length {length}"));
+        }
+        if let Some(size) = self.size {
+            scope.push(format!("size {size}"));
+        }
+        if !scope.is_empty() {
+            write!(f, " ({})", scope.join(", "))?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct DurationResultView {
     pub avg: Duration,
@@ -422,12 +441,19 @@ pub struct FailureView {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct InvalidRunView {
+    config: RunConfigView,
+    reasons: Vec<InvalidReason>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BenchmarkResultView {
     name: String,
     description: String,
     results: HashMap<ResultKey, Vec<BenchmarkResultItemView>>,
     failures: Vec<FailureView>,
-    invalid_reasons: Vec<crate::benchmark::InvalidReason>,
+    invalid_runs: Vec<InvalidRunView>,
 }
 
 impl BenchmarkResultView {
@@ -438,8 +464,10 @@ impl BenchmarkResultView {
 
 impl Display for BenchmarkResultView {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        for reason in &self.invalid_reasons {
-            writeln!(f, "INVALID: {reason}")?;
+        for run in &self.invalid_runs {
+            for reason in &run.reasons {
+                writeln!(f, "INVALID{}: {reason}", run.config)?;
+            }
         }
         if !self.failures.is_empty() {
             writeln!(
@@ -455,27 +483,12 @@ impl Display for BenchmarkResultView {
             )?;
             for failure in &self.failures {
                 let config = &failure.config;
-                let mut scope = Vec::new();
-                if let Some(cluster_size) = config.cluster_size {
-                    scope.push(format!("cluster size {cluster_size}"));
-                }
-                if let Some(length) = config.length {
-                    scope.push(format!("length {length}"));
-                }
-                if let Some(size) = config.size {
-                    scope.push(format!("size {size}"));
-                }
-                let scope = if scope.is_empty() {
-                    String::new()
-                } else {
-                    format!(" ({})", scope.join(", "))
-                };
                 writeln!(
                     f,
                     "{}",
                     format!(
-                        "  {} failed attempts for '{}'{scope}",
-                        failure.count, failure.key
+                        "  {} failed attempts for '{}'{}",
+                        failure.count, failure.key, config
                     )
                     .red()
                 )?;
@@ -1588,7 +1601,11 @@ impl BenchmarkResult {
         let mut results: HashMap<ResultKey, Vec<BenchmarkResultItemView>> = HashMap::new();
 
         for key in all_keys {
-            for result in &self.results {
+            for result in self
+                .results
+                .iter()
+                .filter(|result| result.invalid_reasons.is_empty())
+            {
                 let config = RunConfigView {
                     cluster_size: if show_cluster_size {
                         Some(result.run_config.cluster_size)
@@ -1621,6 +1638,7 @@ impl BenchmarkResult {
         }
 
         let mut failures = Vec::new();
+        let mut invalid_runs = Vec::new();
         for result in &self.results {
             let config = RunConfigView {
                 cluster_size: if show_cluster_size {
@@ -1639,6 +1657,12 @@ impl BenchmarkResult {
                     None
                 },
             };
+            if !result.invalid_reasons.is_empty() {
+                invalid_runs.push(InvalidRunView {
+                    config: config.clone(),
+                    reasons: result.invalid_reasons.clone(),
+                });
+            }
             for (key, failure) in result.failures.iter().sorted_by_key(|(k, _)| (*k).clone()) {
                 failures.push(FailureView {
                     config: config.clone(),
@@ -1654,11 +1678,7 @@ impl BenchmarkResult {
             description: self.description.clone(),
             results,
             failures,
-            invalid_reasons: self
-                .results
-                .iter()
-                .flat_map(|run| run.invalid_reasons.clone())
-                .collect(),
+            invalid_runs,
         }
     }
 }
@@ -2105,6 +2125,91 @@ mod tests {
         let mut result = serde_json::to_value(suite_result()).unwrap();
         result.as_object_mut().unwrap().remove("harness_version");
         assert!(serde_json::from_value::<BenchmarkSuiteResult>(result).is_err());
+    }
+
+    #[test]
+    fn console_scopes_invalid_runs_and_keeps_only_valid_performance_rows() {
+        let runs: Vec<_> = [7, 13, 19]
+            .into_iter()
+            .map(|size| RunConfig {
+                size,
+                ..run_config()
+            })
+            .collect();
+        let results = runs
+            .iter()
+            .map(|config| {
+                let recorder = BenchmarkRecorder::new();
+                recorder.duration(
+                    &"invocation".into(),
+                    Duration::from_millis(config.size as u64),
+                );
+                recorder.count(&"items".into(), config.size as u64);
+                if config.size != 7 {
+                    recorder.invalidate(InvalidReason::Authentication {
+                        route: "/anonymous".into(),
+                        status: 403,
+                    });
+                }
+                let mut run = BenchmarkRunResult::new(config.clone());
+                run.add_iteration(0, recorder);
+                run
+            })
+            .collect();
+        let mut result = BenchmarkResult {
+            name: "latency".into(),
+            description: String::new(),
+            entry_version: 1,
+            iterations: 1,
+            series_key: "key".into(),
+            measurement_environment: measurement_environment(),
+            ceiling: None,
+            runs,
+            results,
+            run_id: None,
+        };
+        let shown = result.view().to_string();
+        let invalid: Vec<_> = shown
+            .lines()
+            .filter(|line| line.contains("INVALID"))
+            .collect();
+        assert_eq!(invalid.len(), 2);
+        for size in [13, 19] {
+            assert!(
+                invalid
+                    .iter()
+                    .any(|line| line.contains(&format!("size {size}"))
+                        && line.contains("/anonymous")
+                        && line.contains("403")),
+                "{shown}"
+            );
+        }
+        let (_, tables) = shown.split_once("Results for").unwrap();
+        assert!(tables.contains("7.00ms"), "{shown}");
+        assert!(!tables.contains("13"), "{shown}");
+        assert!(!tables.contains("19"), "{shown}");
+        let saved: BenchmarkResult =
+            serde_json::from_str(&serde_json::to_string(&result).unwrap()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&saved).unwrap(),
+            serde_json::to_value(&result).unwrap()
+        );
+        for run in &saved.results {
+            assert_eq!(
+                run.iteration_results[0].duration_samples[&ResultKey::primary("invocation")],
+                vec![run.run_config.size as f64]
+            );
+        }
+        result.results.remove(0);
+        let shown = result.view().to_string();
+        assert_eq!(
+            shown
+                .lines()
+                .filter(|line| line.contains("INVALID"))
+                .count(),
+            2
+        );
+        assert!(!shown.contains("Results for"), "{shown}");
     }
 
     fn measurement_environment() -> MeasurementEnvironment {

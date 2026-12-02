@@ -1,9 +1,7 @@
 // Copyright 2024-2026 Golem Cloud
 // Licensed under the Golem Source License v1.1
 
-use golem_common::model::invocation_session_public::{
-    PublicErrorCode, PublicStreamError, PublicStreamOutcome,
-};
+use golem_common::model::invocation_session_public::PublicErrorCode;
 use serde::{Deserialize, Serialize};
 
 /// A condition that makes performance samples from a benchmark run unusable.
@@ -50,14 +48,10 @@ pub fn classify_client_error(error: &anyhow::Error, route: &str) -> InvocationEr
             }
             _ => {}
         }
-        return classify_invocation_error(error.status_code(), None, route);
+        return classify_invocation_error(error.status_code(), route);
     }
     if let Some(error) = error.downcast_ref::<reqwest::Error>() {
-        return classify_invocation_error(
-            error.status().map(|status| status.as_u16()),
-            None,
-            route,
-        );
+        return classify_invocation_error(error.status().map(|status| status.as_u16()), route);
     }
     if let Some(error) = error.downcast_ref::<golem_client::Error<golem_client::api::WorkerError>>()
     {
@@ -68,7 +62,7 @@ pub fn classify_client_error(error: &anyhow::Error, route: &str) -> InvocationEr
                 cap: body.error.chars().take(256).collect(),
             });
         }
-        return classify_invocation_error(error.status_code(), None, route);
+        return classify_invocation_error(error.status_code(), route);
     }
     if let Some(error) =
         error.downcast_ref::<golem_client::invocation_session::SessionTransportError>()
@@ -79,68 +73,31 @@ pub fn classify_client_error(error: &anyhow::Error, route: &str) -> InvocationEr
             error = last_cause;
         }
         match error {
-            SessionTransportError::Rejected { code, message } => {
-                return classify_public_error(*code, message, route);
+            SessionTransportError::Rejected { code, .. } => {
+                return classify_public_error(*code, route);
             }
             SessionTransportError::Connect(tokio_tungstenite::tungstenite::Error::Http(
                 response,
             )) => {
-                return classify_invocation_error(Some(response.status().as_u16()), None, route);
-            }
-            SessionTransportError::StreamTerminal { outcome, .. } => {
-                if let PublicStreamOutcome::Failed {
-                    error: PublicStreamError::ResourceExhausted { message },
-                } = outcome.as_ref()
-                {
-                    return classify_invocation_error(None, Some(message), route);
-                }
-            }
-            SessionTransportError::InputStreamFailed { error, .. } => {
-                if let PublicStreamError::ResourceExhausted { message } = error.as_ref() {
-                    return classify_invocation_error(None, Some(message), route);
-                }
+                return classify_invocation_error(Some(response.status().as_u16()), route);
             }
             _ => {}
         }
     }
-    classify_invocation_error(None, None, route)
+    classify_invocation_error(None, route)
 }
 
-pub fn classify_public_error(
-    code: PublicErrorCode,
-    message: &str,
-    route: &str,
-) -> InvocationErrorClass {
+pub fn classify_public_error(code: PublicErrorCode, route: &str) -> InvocationErrorClass {
     let status = match code {
         PublicErrorCode::AuthenticationFailed | PublicErrorCode::TokenInvalid => Some(401),
         PublicErrorCode::Unauthorized => Some(403),
         _ => None,
     };
-    classify_invocation_error(
-        status,
-        (code == PublicErrorCode::ResourceExhausted).then_some(message),
-        route,
-    )
+    classify_invocation_error(status, route)
 }
 
 /// Classify protocol evidence, not formatted errors or guest-provided text.
-/// `resource_reason` must come from a structured resource-exhaustion error.
-pub fn classify_invocation_error(
-    status: Option<u16>,
-    resource_reason: Option<&str>,
-    route: &str,
-) -> InvocationErrorClass {
-    if let Some(cap) = resource_reason.and_then(|reason| match reason {
-        "monthly compute exhausted" => Some("compute"),
-        "monthly memory exhausted" => Some("memory"),
-        "monthly durable storage exhausted" => Some("durable storage"),
-        "monthly ephemeral storage exhausted" => Some("ephemeral storage"),
-        _ => None,
-    }) {
-        return InvocationErrorClass::Invalid(InvalidReason::Cap {
-            cap: format!("monthly {cap}"),
-        });
-    }
+pub fn classify_invocation_error(status: Option<u16>, route: &str) -> InvocationErrorClass {
     match status {
         Some(status @ (401 | 403)) => {
             InvocationErrorClass::Invalid(InvalidReason::Authentication {
@@ -166,7 +123,11 @@ mod tests {
 
     #[test]
     fn generated_client_and_session_errors_keep_structured_evidence() {
+        use golem_client::invocation_session::SessionTransportError;
         use golem_client::{Error, api::AgentError};
+        use golem_common::model::invocation_session_public::{
+            PublicStreamError, PublicStreamOutcome,
+        };
         let limit = |code: &str| {
             anyhow::Error::new(Error::Item(AgentError::Error422(
             serde_json::from_value(serde_json::json!({"code": code, "error": "Limit exceeded: monthly compute exhausted"})).unwrap(),
@@ -194,13 +155,33 @@ mod tests {
             })
         );
         assert_eq!(
-            classify_public_error(
-                PublicErrorCode::InvocationFailed,
-                "monthly compute exhausted",
-                "/session"
-            ),
+            classify_public_error(PublicErrorCode::InvocationFailed, "/session"),
             InvocationErrorClass::Failure
         );
+        let message = "monthly compute exhausted".to_string();
+        for error in [
+            SessionTransportError::Rejected {
+                code: PublicErrorCode::ResourceExhausted,
+                message: message.clone(),
+            },
+            SessionTransportError::StreamTerminal {
+                role: "stdout",
+                outcome: Box::new(PublicStreamOutcome::Failed {
+                    error: PublicStreamError::ResourceExhausted {
+                        message: message.clone(),
+                    },
+                }),
+            },
+            SessionTransportError::InputStreamFailed {
+                sequence: 1,
+                error: Box::new(PublicStreamError::ResourceExhausted { message }),
+            },
+        ] {
+            assert_eq!(
+                classify_client_error(&anyhow::Error::new(error), "/session"),
+                InvocationErrorClass::Failure
+            );
+        }
         assert_eq!(
             classify_client_error(
                 &anyhow::anyhow!("HTTP 401 monthly compute exhausted"),
@@ -213,16 +194,30 @@ mod tests {
     #[test]
     fn invocation_errors_require_protocol_evidence() {
         for cap in ["compute", "memory", "durable storage", "ephemeral storage"] {
-            assert_eq!(
-                classify_invocation_error(None, Some(&format!("monthly {cap} exhausted")), "/call"),
-                InvocationErrorClass::Invalid(InvalidReason::Cap {
-                    cap: format!("monthly {cap}")
-                })
-            );
+            let message = format!("Limit exceeded: monthly {cap} exhausted");
+            let body = serde_json::json!({"code": "LIMIT_EXCEEDED", "error": message});
+            let errors = [
+                anyhow::Error::new(golem_client::Error::Item(
+                    golem_client::api::AgentError::Error422(
+                        serde_json::from_value(body.clone()).unwrap(),
+                    ),
+                )),
+                anyhow::Error::new(golem_client::Error::Item(
+                    golem_client::api::WorkerError::Error422(serde_json::from_value(body).unwrap()),
+                )),
+            ];
+            for error in errors {
+                assert_eq!(
+                    classify_client_error(&error, "/call"),
+                    InvocationErrorClass::Invalid(InvalidReason::Cap {
+                        cap: message.clone()
+                    })
+                );
+            }
         }
         for status in [401, 403] {
             assert_eq!(
-                classify_invocation_error(Some(status), None, "/anonymous"),
+                classify_invocation_error(Some(status), "/anonymous"),
                 InvocationErrorClass::Invalid(InvalidReason::Authentication {
                     route: "/anonymous".into(),
                     status,
@@ -230,23 +225,26 @@ mod tests {
             );
         }
         assert_eq!(
-            classify_invocation_error(Some(503), None, "/call"),
+            classify_invocation_error(Some(503), "/call"),
             InvocationErrorClass::Overloaded
         );
         for reason in [
-            None,
-            Some("suspended"),
-            Some("timed out"),
-            Some("guest error 401"),
-            Some("monthly enforcement unavailable"),
+            "suspended",
+            "timed out",
+            "guest error 401",
+            "monthly compute exhausted",
         ] {
             assert_eq!(
-                classify_invocation_error(None, reason, "/call"),
+                classify_client_error(&anyhow::anyhow!(reason), "/call"),
                 InvocationErrorClass::Failure
             );
         }
         assert_eq!(
-            classify_invocation_error(Some(429), None, "/call"),
+            classify_public_error(PublicErrorCode::ResourceExhausted, "/session"),
+            InvocationErrorClass::Failure
+        );
+        assert_eq!(
+            classify_invocation_error(Some(429), "/call"),
             InvocationErrorClass::Failure
         );
     }

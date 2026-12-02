@@ -351,7 +351,7 @@ pub async fn invoke_and_await_http(
                         let status = r.status();
 
                         if let InvocationErrorClass::Invalid(reason) =
-                            classify_invocation_error(Some(status.as_u16()), None, url.path())
+                            classify_invocation_error(Some(status.as_u16()), url.path())
                         {
                             recorder.invalidate(reason.clone());
                             return Err(BenchmarkError::invalid("invocation", reason));

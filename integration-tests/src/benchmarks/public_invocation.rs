@@ -122,23 +122,13 @@ impl SessionCheckpoint {
     }
 
     fn record(&mut self, message: &PublicServerMessage) -> anyhow::Result<()> {
-        use golem_common::model::invocation_session_public::PublicStreamError;
-        use golem_test_framework::benchmark::{
-            InvocationErrorClass, classify_invocation_error, classify_public_error,
-        };
+        use golem_test_framework::benchmark::{InvocationErrorClass, classify_public_error};
         let class = match message {
-            PublicServerMessage::InvocationRejected { code, message, .. }
+            PublicServerMessage::InvocationRejected { code, .. }
             | PublicServerMessage::InvocationFinished {
-                outcome: PublicInvocationOutcome::Failure { code, message, .. },
+                outcome: PublicInvocationOutcome::Failure { code, .. },
                 ..
-            } => classify_public_error(*code, message, "invoke-agent-session"),
-            PublicServerMessage::StreamEnd {
-                outcome:
-                    PublicStreamOutcome::Failed {
-                        error: PublicStreamError::ResourceExhausted { message },
-                    },
-                ..
-            } => classify_invocation_error(None, Some(message), "invoke-agent-session"),
+            } => classify_public_error(*code, "invoke-agent-session"),
             _ => InvocationErrorClass::Failure,
         };
         if let InvocationErrorClass::Invalid(reason) = class {

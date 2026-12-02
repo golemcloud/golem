@@ -539,6 +539,12 @@ struct AttemptOutcome {
     overloaded: bool,
 }
 
+#[derive(Clone, Copy)]
+enum AttemptPurpose {
+    Measurement,
+    Readiness,
+}
+
 /// Per-attempt client timeout. Starts above the 30s hard-ceiling threshold so a
 /// client-side timeout is unambiguously a failed round-trip, not just a sample
 /// equal to the hard-ceiling boundary. Escalated to 5 minutes once the hard
@@ -585,21 +591,15 @@ fn is_connection_error(err: &anyhow::Error) -> bool {
 /// Invokes one agent method, measuring wall-clock latency and classifying the
 /// outcome. Unlike the cloud-perf `invoke_and_await_agent` helper this does not
 /// retry — the ceiling detector, not a retry loop, decides when a cell is done.
-async fn timed_invoke(
+async fn timed_invoke<T>(
     recorder: &BenchmarkRecorder,
-    user: &TestUserContext<BenchmarkTestDependencies>,
-    component: &ComponentDto,
-    agent_id: &ParsedAgentKey,
-    method: &str,
-    params: TypedSchemaValue,
+    route: &str,
     timeout: Duration,
+    purpose: AttemptPurpose,
+    invocation: impl std::future::Future<Output = anyhow::Result<T>>,
 ) -> anyhow::Result<AttemptOutcome> {
     let start = Instant::now();
-    let result = tokio::time::timeout(
-        timeout,
-        user.invoke_and_await_agent(component, agent_id, method, params),
-    )
-    .await;
+    let result = tokio::time::timeout(timeout, invocation).await;
     let latency = start.elapsed();
 
     let attempt = match result {
@@ -610,10 +610,7 @@ async fn timed_invoke(
             overloaded: false,
         },
         Ok(Err(e)) => {
-            let class = golem_test_framework::benchmark::classify_client_error(
-                &e,
-                &format!("{}/{method}", agent_id.agent_type),
-            );
+            let class = golem_test_framework::benchmark::classify_client_error(&e, route);
             if let golem_test_framework::benchmark::InvocationErrorClass::Invalid(reason) = class {
                 recorder.invalidate(reason.clone());
                 return Err(reason.into());
@@ -643,14 +640,17 @@ async fn timed_invoke(
             }
         }
     };
-    attempt.record(recorder);
+    attempt.record(recorder, purpose);
     Ok(attempt)
 }
 
 impl AttemptOutcome {
-    fn record(&self, recorder: &BenchmarkRecorder) {
+    fn record(&self, recorder: &BenchmarkRecorder, purpose: AttemptPurpose) {
+        if matches!(purpose, AttemptPurpose::Readiness) {
+            return;
+        }
         if let Some(failure) = &self.failure {
-            if !self.overloaded {
+            if !self.overloaded && !self.connection_lost {
                 recorder.failure(&ResultKey::primary("invocation"), failure.clone());
             }
         } else {
@@ -1221,9 +1221,14 @@ async fn invoke_agent_indices(
             let component = component.clone();
             let params = params.clone();
             async move {
-                let outcome =
-                    timed_invoke(recorder, user, &component, &agent, method, params, timeout)
-                        .await?;
+                let outcome = timed_invoke(
+                    recorder,
+                    &format!("{}/{method}", agent.agent_type),
+                    timeout,
+                    AttemptPurpose::Measurement,
+                    user.invoke_and_await_agent(&component, &agent, method, params),
+                )
+                .await?;
                 Ok((index, outcome))
             }
         })
@@ -1310,20 +1315,15 @@ async fn warm_resume_canary_agent(
     timeout: Duration,
 ) -> anyhow::Result<()> {
     let canary_index = RESUME_CANARY_INDEX_OFFSET + target;
-    let attempts = invoke_agent_indices(
+    let (component, agent) = agent_for_index(config, canary_index, components)?;
+    let attempt = timed_invoke(
         recorder,
-        config,
-        user,
-        components,
-        vec![canary_index],
-        "increment",
-        data_value!(),
+        &format!("{}/increment", agent.agent_type),
         timeout,
+        AttemptPurpose::Readiness,
+        user.invoke_and_await_agent(component, &agent, "increment", data_value!()),
     )
     .await?;
-    let Some((_, attempt)) = attempts.into_iter().next() else {
-        anyhow::bail!("resume canary warmup produced no attempt");
-    };
     if attempt.failure.is_some() {
         anyhow::bail!("resume canary warmup failed before restart");
     }
@@ -1338,43 +1338,58 @@ async fn wait_for_resume_canary_agent(
     target: u32,
 ) -> anyhow::Result<()> {
     let canary_index = RESUME_CANARY_INDEX_OFFSET + target;
-    let deadline = Instant::now() + INVOCATION_PATH_CANARY_BUDGET;
+    let (component, agent) = agent_for_index(config, canary_index, components)?;
+    let route = format!("{}/increment", agent.agent_type);
+    wait_for_resume_canary(
+        &config.cell_name(),
+        target,
+        INVOCATION_PATH_CANARY_BUDGET,
+        || {
+            timed_invoke(
+                recorder,
+                &route,
+                INVOCATION_PATH_CANARY_ATTEMPT_TIMEOUT,
+                AttemptPurpose::Readiness,
+                user.invoke_and_await_agent(component, &agent, "increment", data_value!()),
+            )
+        },
+    )
+    .await
+}
+
+async fn wait_for_resume_canary<F, Fut>(
+    cell_name: &str,
+    target: u32,
+    budget: Duration,
+    mut invoke: F,
+) -> anyhow::Result<()>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<AttemptOutcome>>,
+{
+    let deadline = Instant::now() + budget;
     let mut attempt_no = 0u32;
 
     loop {
         attempt_no += 1;
-        let attempts = invoke_agent_indices(
-            recorder,
-            config,
-            user,
-            components,
-            vec![canary_index],
-            "increment",
-            data_value!(),
-            INVOCATION_PATH_CANARY_ATTEMPT_TIMEOUT,
-        )
-        .await?;
-        let Some((_, attempt)) = attempts.into_iter().next() else {
-            anyhow::bail!("resume canary produced no attempt");
-        };
+        let attempt = invoke().await?;
 
         if attempt.failure.is_none() {
             info!(
                 "Density-agent[{}]: durable resume canary ready for target {target} after {attempt_no} attempt(s)",
-                config.cell_name()
+                cell_name
             );
             return Ok(());
         }
 
         warn!(
             "Density-agent[{}]: durable resume canary for target {target} attempt {attempt_no} failed after {:?}",
-            config.cell_name(),
-            attempt.latency
+            cell_name, attempt.latency
         );
         if Instant::now() >= deadline {
             anyhow::bail!(
                 "durable resume canary for target {target} did not become ready within {:?}",
-                INVOCATION_PATH_CANARY_BUDGET
+                budget
             );
         }
         tokio::time::sleep(INVOCATION_PATH_CANARY_RETRY_DELAY).await;
@@ -1832,12 +1847,15 @@ async fn run_resume_cell(
                         attempts.push(
                             timed_invoke(
                                 recorder,
-                                user,
-                                &component,
-                                &agent,
-                                "oplog_heavy",
-                                data_value!(chunk),
+                                &format!("{}/oplog_heavy", agent.agent_type),
                                 timeout_current,
+                                AttemptPurpose::Measurement,
+                                user.invoke_and_await_agent(
+                                    &component,
+                                    &agent,
+                                    "oplog_heavy",
+                                    data_value!(chunk),
+                                ),
                             )
                             .await?,
                         );
@@ -2256,6 +2274,142 @@ mod tests {
     use test_r::test;
 
     #[test]
+    async fn ceiling_timeouts_and_recovered_canary_do_not_fail_the_cell() {
+        let mut outcome = CellOutcome::default();
+        let mut responses = [Err(anyhow::anyhow!("not ready")), Ok(())].into_iter();
+        wait_for_resume_canary("fixture", 7, Duration::from_secs(10), || {
+            let response = responses.next().unwrap();
+            timed_invoke(
+                &outcome.recorder,
+                "Counter/increment",
+                Duration::from_secs(1),
+                AttemptPurpose::Readiness,
+                async { response },
+            )
+        })
+        .await
+        .unwrap();
+        assert!(outcome.recorder.durations().is_empty());
+        assert!(outcome.recorder.failures().is_empty());
+
+        let mut attempts = Vec::new();
+        attempts.push(
+            timed_invoke(
+                &outcome.recorder,
+                "Counter/increment",
+                Duration::from_millis(1),
+                AttemptPurpose::Measurement,
+                std::future::pending::<anyhow::Result<()>>(),
+            )
+            .await
+            .unwrap(),
+        );
+        attempts.push(
+            timed_invoke(
+                &outcome.recorder,
+                "Counter/increment",
+                Duration::from_secs(1),
+                AttemptPurpose::Measurement,
+                async { Err::<(), _>(anyhow::anyhow!("connection reset")) },
+            )
+            .await
+            .unwrap(),
+        );
+        let mut detector = CeilingDetector::new();
+        let mut timeout = AdaptiveTimeout::new();
+        let connection_alive = batch_connection_alive(&attempts.iter().collect::<Vec<_>>());
+        assert!(!connection_alive);
+        assert!(record_attempts(
+            &mut outcome,
+            &mut detector,
+            &mut timeout,
+            LatencyPhase::Invoke,
+            7,
+            0,
+            connection_alive,
+            &attempts
+        ));
+        let config = CellConfig {
+            scenario: Scenario::CreateOnly,
+            mode: AgentMode::Durable,
+            sharing: ComponentSharing::Shared,
+            snapshotting: false,
+            active_fraction: None,
+            prefill_n: None,
+            ramp: vec![7],
+        };
+        let record = outcome.into_benchmark_result(
+            &config,
+            golem_test_framework::benchmark::MeasurementEnvironment {
+                runner_id: "fixture".into(),
+                hardware_fingerprint: "fixture".into(),
+                storage_profile: "fixture".into(),
+                sockets_enabled: false,
+            },
+        );
+        assert_eq!(
+            record.results[0].count_results[&ResultKey::primary(keys::CATASTROPHIC_CEILING_AGENTS)]
+                .max,
+            7
+        );
+        assert_eq!(record.failure_count(), 0);
+        assert_eq!(record.invalid_count(), 0);
+        assert!(record.results[0].duration_results.is_empty());
+    }
+
+    #[test]
+    async fn readiness_budget_failure_and_invalidity_still_reach_the_cell() {
+        use golem_test_framework::benchmark::InvalidReason;
+        let recorder = BenchmarkRecorder::new();
+        super::super::finish_cell(
+            &recorder,
+            "resume",
+            async {
+                wait_for_resume_canary("fixture", 13, Duration::ZERO, || {
+                    timed_invoke(
+                        &recorder,
+                        "Counter/increment",
+                        Duration::from_secs(1),
+                        AttemptPurpose::Readiness,
+                        async { Err::<(), _>(anyhow::anyhow!("not ready")) },
+                    )
+                })
+                .await
+            },
+            async { Ok(()) },
+        )
+        .await;
+        assert_eq!(recorder.failures()[&ResultKey::primary("resume")].len(), 1);
+
+        for reason in [
+            InvalidReason::Authentication {
+                route: "Counter/increment".into(),
+                status: 403,
+            },
+            InvalidReason::Cap {
+                cap: "monthly compute".into(),
+            },
+        ] {
+            let recorder = BenchmarkRecorder::new();
+            let failure = reason.clone();
+            let result = wait_for_resume_canary("fixture", 13, Duration::from_secs(10), || {
+                timed_invoke(
+                    &recorder,
+                    "Counter/increment",
+                    Duration::from_secs(1),
+                    AttemptPurpose::Readiness,
+                    std::future::ready(Err::<(), _>(failure.clone().into())),
+                )
+            })
+            .await;
+            assert!(result.is_err());
+            assert_eq!(recorder.invalid_reasons(), vec![reason]);
+            assert!(recorder.failures().is_empty());
+            assert!(recorder.durations().is_empty());
+        }
+    }
+
+    #[test]
     fn failed_attempt_is_not_a_fast_successful_latency_sample() {
         let mut outcome = CellOutcome::default();
         let mut detector = CeilingDetector::new();
@@ -2281,7 +2435,7 @@ mod tests {
             },
         ];
         for attempt in &attempts {
-            attempt.record(&outcome.recorder);
+            attempt.record(&outcome.recorder, AttemptPurpose::Measurement);
         }
         record_attempts(
             &mut outcome,
