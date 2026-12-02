@@ -2906,7 +2906,7 @@ Fork input:   [A, B] ── cut ── [X, Y]
 
 <p id="recovery-drain">An agent whose recorded invocation is still draining its background work is <code>Running</code> (<a href="#status-settling">§6</a>), so an interrupt, a simulated crash and automatic assignment recovery reach it like any running agent. When it comes back, reconstruction replays the invocation to its return, consumes the recorded terminal and continues the background work live; the method does not run again. An interrupt during the drain, on the running drain or while it waits to retry, fails the queued invocations and keeps the recorded result (<a href="#settlement">§7</a>).</p>
 
-<p>Environment and application deletion invalidate component metadata, environment state and agent type caches before awaiting owner retirement. New metadata lookups see deletion rather than admitting requests against a retiring cached owner.</p>
+<p>Environment and application deletion invalidate component metadata, environment state and agent type caches before awaiting owner retirement. New metadata lookups see deletion rather than admitting requests against a retiring cached owner. A revision lookup that was in flight during the invalidation does not keep its answer in the cache. Construction can publish an agent after the deletion. It then looks up the revision of the agent, and on <code>ComponentNotFound</code> it retires that generation before a start runs. When the retirement of an agent of a deleted environment fails, the executor tries it again.</p>
 
 <div class="table-wrap">
 <table>
