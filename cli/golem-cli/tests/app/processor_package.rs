@@ -427,3 +427,81 @@ async fn processor_installed_from_a_file_package_is_toggled_per_agent_and_stays_
     callbacks.wait_for_method(&late_id, "increment").await;
     Ok(())
 }
+
+#[test]
+#[timeout("20 minutes")]
+async fn processor_component_that_changes_only_its_environment_re_pins_its_consumers()
+-> anyhow::Result<()> {
+    let processor = fixture("oplog_processor_release.wasm");
+    let counters = fixture("it_agent_counters_release.wasm");
+
+    let mut ctx = TestContext::new();
+    ctx.start_server().await;
+    let callbacks = Callbacks::start().await;
+
+    std::fs::copy(&processor, ctx.cwd_path_join("processor.wasm"))?;
+    std::fs::copy(&counters, ctx.cwd_path_join("component.wasm"))?;
+    let write_manifest = |ctx: &TestContext, marker: &str| {
+        fs::write_str(
+            ctx.cwd_path_join("golem.yaml"),
+            formatdoc! {r#"
+                {environment}app: installer
+                components:
+                  {PROCESSOR_COMPONENT}:
+                    componentWasm: processor.wasm
+                    env:
+                      AUDIT_MARKER: {marker}
+                  it:agent-counters:
+                    componentWasm: component.wasm
+                agents:
+                  Counter:
+                    plugins:
+                      - installationName: {INSTALLATION}
+                        component: {PROCESSOR_COMPONENT}
+                        parameters:
+                          callback-url: {callback_url}
+            "#, environment = environment(versions::sdk::MANIFEST), callback_url = callbacks.url},
+        )
+    };
+
+    write_manifest(&ctx, "first")?;
+    assert!(ctx.cli([cmd::BUILD, flag::YES]).await.success_or_dump());
+    assert!(ctx.cli([cmd::DEPLOY, flag::YES]).await.success_or_dump());
+    let processor_before = deployed_installation(&ctx).await;
+    let installation_before = counter_installation(&ctx).await;
+    assert_eq!(processor_before["componentRevision"], 0);
+    assert_eq!(installation_before["oplogProcessorComponentRevision"], 0);
+
+    // The control: a redeploy of the same manifest changes neither the processor component nor
+    // the installation.
+    assert!(ctx.cli([cmd::BUILD, flag::YES]).await.success_or_dump());
+    assert!(ctx.cli([cmd::DEPLOY, flag::YES]).await.success_or_dump());
+    assert_eq!(deployed_installation(&ctx).await, processor_before);
+    assert_eq!(counter_installation(&ctx).await, installation_before);
+
+    // Only the environment of the processor component changes. Its Wasm is the same file.
+    write_manifest(&ctx, "second")?;
+    assert!(ctx.cli([cmd::BUILD, flag::YES]).await.success_or_dump());
+    assert!(ctx.cli([cmd::DEPLOY, flag::YES]).await.success_or_dump());
+    let processor_after = deployed_installation(&ctx).await;
+    assert_eq!(processor_after["wasmHash"], processor_before["wasmHash"]);
+    assert_eq!(processor_after["componentRevision"], 1);
+
+    let installation_after = counter_installation(&ctx).await;
+    assert_eq!(installation_after["oplogProcessorComponentRevision"], 1);
+    assert_ne!(
+        installation_after["installationId"], installation_before["installationId"],
+        "the new revision of the processor gets a new installation"
+    );
+    assert_ne!(
+        installation_after["pluginVersion"],
+        installation_before["pluginVersion"]
+    );
+
+    // A redeploy of the changed manifest is the control again.
+    assert!(ctx.cli([cmd::BUILD, flag::YES]).await.success_or_dump());
+    assert!(ctx.cli([cmd::DEPLOY, flag::YES]).await.success_or_dump());
+    assert_eq!(deployed_installation(&ctx).await, processor_after);
+    assert_eq!(counter_installation(&ctx).await, installation_after);
+    Ok(())
+}

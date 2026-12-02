@@ -1849,34 +1849,6 @@ mod tests {
     }
 
     #[test]
-    fn a_processor_component_that_changes_only_its_configuration_changes_the_installation() {
-        let installation = app_raw::PluginInstallation {
-            installation_name: "audit".to_string(),
-            account: None,
-            name: None,
-            version: None,
-            component: Some(ComponentName("pkg:processor".to_string())),
-            parameters: Default::default(),
-        };
-        let version = |hash: Hash| {
-            let versions = BTreeMap::from([(ComponentName("pkg:processor".to_string()), hash)]);
-            plugin_installation_diff(&HashMap::new(), &versions, 0, &installation)
-                .unwrap()
-                .1
-        };
-        // The same Wasm, with another environment or other files, is another deployment hash.
-        let before = version(Hash::new(blake3::hash(b"processor with env one")));
-        let after = version(Hash::new(blake3::hash(b"processor with env two")));
-
-        let change = <diff::PluginInstallation as diff::Diffable>::diff(&after, &before)
-            .unwrap()
-            .expect("the installation differs");
-
-        assert!(change.version_changed);
-        assert!(!change.source_changed);
-    }
-
-    #[test]
     fn unchanged_wasm_omits_tool_replacement_and_config_updates() {
         let diff = ComponentDiff::new(Some(&diff::DiffForHashOf::ValueDiff {
             diff: diff::ComponentDiff {
