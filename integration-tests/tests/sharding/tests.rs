@@ -927,16 +927,46 @@ impl DepsOps for EnvBasedTestDependencies {
     }
 
     async fn clean_shard_manager_state(&self) {
-        // Test dependencies keep the shard manager's state in its own SQLite database, whatever
-        // database the other services use.
-        let sqlite_files = [
-            "shard_manager.db",
-            "shard_manager.db-shm",
-            "shard_manager.db-wal",
-        ];
+        match self.rdb().info() {
+            DbInfo::Sqlite(_) => {
+                let sqlite_files = [
+                    "shard_manager.db",
+                    "shard_manager.db-shm",
+                    "shard_manager.db-wal",
+                ];
 
-        for file in sqlite_files {
-            let _ = tokio::fs::remove_file(self.temp_directory().join("sqlite").join(file)).await;
+                for file in sqlite_files {
+                    let _ = tokio::fs::remove_file(self.temp_directory().join("sqlite").join(file))
+                        .await;
+                }
+            }
+            DbInfo::Postgres(pg) => {
+                let pool = sqlx::PgPool::connect(&pg.public_connection_string())
+                    .await
+                    .expect("Failed to connect to Postgres");
+                sqlx::query("DELETE FROM golem_shard_manager.shard_manager_state")
+                    .execute(&pool)
+                    .await
+                    .expect("Failed to clean shard_manager_state");
+                let _ = sqlx::query("DELETE FROM golem_shard_manager.quota_leases")
+                    .execute(&pool)
+                    .await;
+                let _ = sqlx::query("DELETE FROM golem_shard_manager.quota_resources")
+                    .execute(&pool)
+                    .await;
+                // The local-mode mirror of the shard state; assignments first, because of
+                // the foreign key.
+                let _ = sqlx::query("DELETE FROM golem_shard_manager.shard_assignments")
+                    .execute(&pool)
+                    .await;
+                let _ = sqlx::query("DELETE FROM golem_shard_manager.executor_leases")
+                    .execute(&pool)
+                    .await;
+                pool.close().await;
+            }
+            DbInfo::Mysql(_) => {
+                panic!("Mysql is not supported in sharding tests");
+            }
         }
     }
 }
@@ -1457,6 +1487,7 @@ async fn standalone_tool_oplog_processors_survive_executor_reconstruction(
             )
             .await?;
         installations.push(PluginInstallation {
+            installation_name: name.to_string(),
             environment_plugin_grant_id: grant.id,
             priority: PluginPriority(0),
             parameters: BTreeMap::from([("callback-url".into(), url)]),
@@ -1627,11 +1658,11 @@ async fn standalone_tool_oplog_processors_survive_executor_reconstruction(
         create
             .initial_active_plugins
             .iter()
-            .map(|plugin| plugin.environment_plugin_grant_id)
+            .map(|plugin| plugin.installation_name.as_str())
             .collect::<HashSet<_>>(),
         HashSet::from([
-            installations[0].environment_plugin_grant_id,
-            installations[1].environment_plugin_grant_id,
+            installations[0].installation_name.as_str(),
+            installations[1].installation_name.as_str(),
         ])
     );
     assert_eq!(invocation_count(&tool_batches.lock().unwrap()), 0);
@@ -1641,7 +1672,7 @@ async fn standalone_tool_oplog_processors_survive_executor_reconstruction(
     // Its remaining batches must still use the descriptors pinned at acceptance.
     let uninstall = |installation: &PluginInstallation| {
         PluginInstallationAction::Uninstall(PluginUninstallation {
-            environment_plugin_grant_id: installation.environment_plugin_grant_id,
+            installation_name: installation.installation_name.clone(),
         })
     };
     let mut update = empty_update(provider.revision);

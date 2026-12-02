@@ -19,7 +19,7 @@ use super::{
 use golem_common::model::{
     AgentStatus, AgentStatusRecord, InvocationEnd, InvocationId, InvocationOperation,
     InvocationRequestRef, InvocationResultPosition, OplogIndex, PendingInvocationRef,
-    RunningInvocation, Timestamp,
+    RunningInvocations, Timestamp,
 };
 use std::collections::HashMap;
 use test_r::test;
@@ -48,18 +48,19 @@ fn result(terminal: u64, end: InvocationEnd) -> InvocationResultPosition {
     }
 }
 
-fn running(key: InvocationId, started: u64, last_change: u64) -> RunningInvocation {
-    RunningInvocation {
+fn running(key: InvocationId, started: u64, last_change: u64) -> RunningInvocations {
+    let mut running = RunningInvocations::default();
+    running.start(
         key,
-        request: InvocationRequestRef {
+        InvocationRequestRef {
             index: index(started),
             accepted_at: Timestamp::from(1),
             operation: method("m"),
         },
-        returned: None,
-        last_change: index(last_change),
-        last_change_at: Timestamp::from(last_change * 10),
-    }
+        Timestamp::from(1),
+    );
+    running.record_change(&key, index(last_change), Timestamp::from(last_change * 10));
+    running
 }
 
 fn pending(key: InvocationId, at: u64, not_before: Option<u64>) -> PendingInvocationRef {
@@ -169,7 +170,7 @@ fn a_terminal_standalone_startup_failure_ends_only_its_unanswered_invocation() {
             pending_state
         );
         status.status = AgentStatus::Failed;
-        status.running = Some(running(invocation, 4, 5));
+        status.running = running(invocation, 4, 5);
         for (owner, expected) in [
             (None, InvocationState::Running),
             (Some(invocation), InvocationState::Failed),
@@ -192,7 +193,7 @@ fn the_running_invocation_after_a_retry_marker_is_retrying_and_listed_once() {
     let retried = key(1);
     let status = AgentStatusRecord {
         status: AgentStatus::Retrying,
-        running: Some(running(retried, 2, 3)),
+        running: running(retried, 2, 3),
         ..AgentStatusRecord::default()
     };
 
@@ -211,7 +212,7 @@ fn a_running_invocation_that_recovered_from_a_retry_is_running_again() {
     let recovered = key(1);
     let status = AgentStatusRecord {
         status: AgentStatus::Running,
-        running: Some(running(recovered, 2, 3)),
+        running: running(recovered, 2, 3),
         ..AgentStatusRecord::default()
     };
 
@@ -268,7 +269,7 @@ fn a_rejection_of_the_running_invocation_ends_it() {
     let rejected = key(1);
     let status = AgentStatusRecord {
         status: AgentStatus::Idle,
-        running: Some(running(rejected, 2, 2)),
+        running: running(rejected, 2, 2),
         ..AgentStatusRecord::default()
     };
 
@@ -349,7 +350,7 @@ fn invocations_are_ordered_by_their_last_change_then_by_id() {
     let status = AgentStatusRecord {
         status: AgentStatus::Suspended,
         // Started before `cancelled` was withdrawn, but suspended after it.
-        running: Some(running(waiting, 2, 9)),
+        running: running(waiting, 2, 9),
         pending_invocations: vec![pending(low, 7, None)],
         ..AgentStatusRecord::default()
     };

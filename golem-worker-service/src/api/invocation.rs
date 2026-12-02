@@ -27,6 +27,7 @@ use golem_common::recorded_http_api_request;
 use golem_common::schema::ExternalTypedSchemaValue;
 use golem_service_base::api_tags::ApiTags;
 use golem_service_base::model::auth::GolemSecurityScheme;
+use golem_service_base::model::auth::surface::Surface;
 use poem_openapi::param::{Header, Path, Query};
 use poem_openapi::payload::Json;
 use poem_openapi_derive::{Enum, Object, OpenApi, Union};
@@ -105,7 +106,7 @@ impl InvocationApi {
         };
         let response = self
             .worker_service
-            .list_invocations(environment_id.0, &agent_id, query, auth)
+            .list_invocations(environment_id.0, &agent_id, query, auth, Surface::Rest)
             .instrument(record.span.clone())
             .await
             .map(Json)
@@ -158,6 +159,7 @@ impl InvocationApi {
                 tool.0.as_ref(),
                 command.0.as_deref(),
                 auth,
+                Surface::Rest,
             )
             .instrument(record.span.clone())
             .await
@@ -194,6 +196,7 @@ impl InvocationApi {
                 &invocation_id,
                 ClaimVisibility::from_include(include.0),
                 auth,
+                Surface::Rest,
             )
             .instrument(record.span.clone())
             .await
@@ -228,7 +231,7 @@ impl InvocationApi {
         );
         let response = self
             .worker_service
-            .cancel_invocation_by_id(environment_id.0, &invocation_id, auth)
+            .cancel_invocation_by_id(environment_id.0, &invocation_id, auth, Surface::Rest)
             .instrument(record.span.clone())
             .await
             .map(Json)

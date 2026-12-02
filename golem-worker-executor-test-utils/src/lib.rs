@@ -36,7 +36,6 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::worker_executor_client::Wo
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     GetRunningWorkersMetadataRequest, get_running_workers_metadata_response,
 };
-use golem_common::base_model::environment_plugin_grant::EnvironmentPluginGrantId;
 use golem_common::config::{DbSqliteConfig, RedisConfig};
 use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::agent::{AgentMode, AgentTypeName, ParsedAgentKey, ResolvedOwnerContext};
@@ -47,8 +46,7 @@ use golem_common::model::card::recipient::RecipientPattern;
 use golem_common::model::card::{
     Card, CardId, CardManagedByRuntimeDerived, StoredCard, parse_permission_fields,
 };
-use golem_common::model::component::ComponentRevision;
-use golem_common::model::component::{CanonicalFilePath, ComponentId};
+use golem_common::model::component::{ComponentId, ComponentRevision, PluginInstallationId};
 use golem_common::model::durable_stream::{StreamExportForkAdmittedRecord, StreamSessionRecord};
 use golem_common::model::entity::{
     EntityInvocationScope, FilesystemCapability, InvocationExecutionMode, OwnerRuntime,
@@ -81,7 +79,6 @@ use golem_service_base::clients::registry::RegistryService;
 use golem_service_base::config::{BlobStorageConfig, LocalFileSystemBlobStorageConfig};
 use golem_service_base::error::worker_executor::{GolemSpecificWasmTrap, WorkerExecutorError};
 use golem_service_base::grpc::server::GrpcServerTlsConfig;
-use golem_service_base::model::GetFileSystemNodeResult;
 use golem_service_base::model::auth::{AuthCtx, UserAuthCtx};
 use golem_service_base::model::component::Component;
 use golem_service_base::service::compiled_component::{
@@ -108,9 +105,7 @@ use golem_worker_executor::native_tool::{
     NativeToolAdapter, NativeToolCatalog, NativeToolRegistration,
 };
 use golem_worker_executor::preview2::golem::agent::host::{
-    AsyncInvocationWithMetadata, CancelableScheduledInvocationReceipt, FutureInvokeResult,
-    HostFutureInvokeResult, HostWasmRpc, InvocationMetadata, InvocationResultWithMetadata,
-    RpcError, ScheduledInvocationReceipt, WasmRpc,
+    HostInvocation, HostWasmRpc, Invocation, RpcError, WasmRpc,
 };
 use golem_worker_executor::services::HasWorker;
 use golem_worker_executor::services::active_agents::memory_probe::FixedProbe;
@@ -180,8 +175,8 @@ use golem_worker_executor::worker::{
 pub use golem_worker_executor::workerctx::ReplayAdmissionStage;
 use golem_worker_executor::workerctx::{
     CallCountManagement, EntityInvocationBodyHook, EntityInvocationManagement, ExternalOperations,
-    FileSystemReading, FuelManagement, InvocationContextManagement, InvocationHooks,
-    InvocationManagement, LogEventEmitBehaviour, P3HttpBodyProducerHook, ResultRecordedAt,
+    FuelManagement, InvocationContextManagement, InvocationHooks, InvocationManagement,
+    LogEventEmitBehaviour, P3HttpBodyProducerHook, PreparedInstance, ResultRecordedAt,
     StatusManagement, UpdateManagement, WorkerCtx, WorkerFilesystemContext,
 };
 use golem_worker_executor::{
@@ -1140,7 +1135,19 @@ impl TestWorkerExecutor {
                 upper: Vec::new(),
             },
             delegation_surface: None,
+            authenticated_by: None,
         })
+    }
+
+    /// The caller scope of the idempotency keys of this executor's DSL requests: the scope that
+    /// the worker service gives a REST request with this authority, which is the scope of the
+    /// account's pair. A system request has no scope.
+    pub fn idempotency_scope(&self) -> Option<golem_common::model::IdempotencyScope> {
+        let auth = self.auth_ctx();
+        match &auth {
+            AuthCtx::System => None,
+            _ => auth.idempotency_scope(&callers::account(auth.account_id())),
+        }
     }
 
     /// The ID of the keyed agent of `key` in `environment_id`, as the executor issues it. Worker
@@ -1177,7 +1184,7 @@ impl TestWorkerExecutor {
         operation: &str,
     ) -> OwnedAgentId {
         let request_key = golem_common::model::InvocationRequestKey::external(
-            self.auth_ctx().idempotency_scope(),
+            self.idempotency_scope(),
             Some(idempotency_key),
         );
         let agent_id = AgentId::ephemeral_invocation(
@@ -1197,7 +1204,7 @@ impl TestWorkerExecutor {
         operation: &str,
     ) -> anyhow::Result<golem_common::model::InvocationId> {
         let request_key = golem_common::model::InvocationRequestKey::external(
-            self.auth_ctx().idempotency_scope(),
+            self.idempotency_scope(),
             Some(key),
         );
         self.finalized_invocation_key(agent_id, &request_key, operation)
@@ -2490,7 +2497,7 @@ impl TestWorkerExecutor {
     }
 
     /// Pauses after committing the selected checkpoint of the next RPC for
-    /// `agent_id`.
+    /// `agent_id`: a trigger, a schedule, an awaited call or an invocation handle's await.
     pub async fn gate_next_rpc_commit(
         &self,
         agent_id: &AgentId,
@@ -3237,6 +3244,84 @@ pub async fn take_agent_oplog_over_at_epoch(
     Ok(())
 }
 
+/// Moves the retained start of the agent's oplog forward to `index`, in the persistent key-value
+/// storage that executors started with either storage config read it from. Call it while no
+/// executor runs; the next executor opens the oplog with the new start.
+pub async fn force_oplog_retained_start(
+    deps: &WorkerExecutorTestDependencies,
+    context: &TestContext,
+    owned_agent_id: &OwnedAgentId,
+    index: OplogIndex,
+) -> anyhow::Result<()> {
+    use golem_worker_executor::services::oplog::retention::OplogRetention;
+    use golem_worker_executor::storage::keyvalue::KeyValueStorageNamespace;
+
+    let storage =
+        golem_worker_executor::storage::keyvalue::sqlite::SqliteKeyValueStorage::configured(
+            &sqlite_storage_config(deps, context),
+        )
+        .await
+        .map_err(|err| anyhow!(err))?;
+    let retention = OplogRetention::at_boundary(index, ComponentRevision::INITIAL);
+    let encoded = golem_common::serialization::serialize(&retention).map_err(|err| anyhow!(err))?;
+    storage
+        .set(
+            "oplog",
+            "force_retained_start",
+            "oplog_retention",
+            KeyValueStorageNamespace::AgentOplogRetention {
+                owned_agent_id: owned_agent_id.clone(),
+            },
+            "Durable",
+            &encoded,
+        )
+        .await?;
+    Ok(())
+}
+
+/// Removes the cached status and the invocation result index of the agent incarnation
+/// `fingerprint` from the key-value storage of executors started with the SQLite storage config.
+/// The clean status checkpoint stays. Call it while no executor runs; the next executor then
+/// answers the status and the results by key from the checkpoint and the oplog. Gives the number
+/// of status keys and the number of result index keys that it removed.
+pub async fn remove_cached_status_and_result_index(
+    deps: &WorkerExecutorTestDependencies,
+    context: &TestContext,
+    owned_agent_id: &OwnedAgentId,
+    fingerprint: AgentFingerprint,
+) -> anyhow::Result<(usize, usize)> {
+    use golem_worker_executor::storage::keyvalue::KeyValueStorageNamespace;
+
+    let storage =
+        golem_worker_executor::storage::keyvalue::sqlite::SqliteKeyValueStorage::configured(
+            &sqlite_storage_config(deps, context),
+        )
+        .await
+        .map_err(|err| anyhow!(err))?;
+    let storage = &storage;
+    let namespaces = [
+        KeyValueStorageNamespace::AgentStatus {
+            owned_agent_id: owned_agent_id.clone(),
+            fingerprint,
+        },
+        KeyValueStorageNamespace::AgentInvocationResultIndex {
+            owned_agent_id: owned_agent_id.clone(),
+            fingerprint,
+        },
+    ];
+    let [status, result_index] = namespaces.map(|namespace| async move {
+        let keys = storage
+            .keys("test", "remove_cached_status", namespace.clone())
+            .await?;
+        let count = keys.len();
+        storage
+            .del_many("test", "remove_cached_status", namespace, keys.into())
+            .await
+            .map(|_| count)
+    });
+    Ok(futures::future::try_join(status, result_index).await?)
+}
+
 /// The indexed storage of executors started with the SQLite storage config (`start`,
 /// `start_with_overrides`, `start_customized`, `start_with_oplog_config`).
 async fn sqlite_indexed_storage(
@@ -3448,6 +3533,40 @@ pub async fn copy_agent_oplog_to(
             .await?;
     }
     Ok(())
+}
+
+/// The entries from `first` to `last`, both included, that the primary oplog of the durable agent
+/// holds in storage. The read goes through no executor and no retention layer, so it also reads
+/// the entries below the retained start.
+pub async fn stored_primary_oplog_entries(
+    deps: &WorkerExecutorTestDependencies,
+    context: &TestContext,
+    owned_agent_id: &OwnedAgentId,
+    first: OplogIndex,
+    last: OplogIndex,
+) -> anyhow::Result<Box<[(OplogIndex, OplogEntry)]>> {
+    let storage = sqlite_indexed_storage(deps, context).await?;
+    storage
+        .read(
+            "oplog",
+            "test_read",
+            "entry",
+            IndexedStorageNamespace::OpLog {
+                owned_agent_id: owned_agent_id.clone(),
+                agent_mode: AgentMode::Durable,
+            },
+            &owned_agent_id.storage_key(),
+            first.as_u64(),
+            last.as_u64(),
+        )
+        .await?
+        .into_iter()
+        .map(|(index, bytes)| {
+            golem_common::serialization::deserialize(&bytes)
+                .map(|entry| (OplogIndex::from_u64(index), entry))
+                .map_err(|err| anyhow!(err))
+        })
+        .collect()
 }
 
 /// How many entries the agent's durable oplog holds in storage, read without going through any
@@ -4014,7 +4133,7 @@ impl ExternalOperations<TestWorkerCtx> for TestWorkerCtx {
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
         latest_worker_status: &AgentStatusRecord,
-    ) -> Option<LastError> {
+    ) -> Result<Option<LastError>, golem_worker_executor::services::oplog::UnreadableOplog> {
         DurableWorkerCtx::<TestWorkerCtx>::get_last_error_and_retry_count(
             this,
             owned_agent_id,
@@ -4028,7 +4147,7 @@ impl ExternalOperations<TestWorkerCtx> for TestWorkerCtx {
         agent_id: &AgentId,
         instance: &Instance,
         store: &mut Store<TestWorkerCtx>,
-    ) -> Result<Option<RetryDecision>, WorkerExecutorError> {
+    ) -> Result<PreparedInstance, WorkerExecutorError> {
         let probes = store
             .data()
             .additional_test_deps
@@ -4044,7 +4163,7 @@ impl ExternalOperations<TestWorkerCtx> for TestWorkerCtx {
         };
         let result =
             DurableWorkerCtx::<TestWorkerCtx>::prepare_instance(agent_id, instance, store).await;
-        if matches!(result, Ok(None))
+        if matches!(result, Ok(PreparedInstance::Ready(_)))
             && let Some(after) = after
         {
             after(store).await?;
@@ -4265,7 +4384,7 @@ impl UpdateManagement for TestWorkerCtx {
         &self,
         target_revision: ComponentRevision,
         new_component_size: u64,
-        new_active_plugins: HashSet<EnvironmentPluginGrantId>,
+        new_active_plugins: HashSet<PluginInstallationId>,
         snapshot_assisted_details: Option<SnapshotAssistedUpdateDetails>,
         bootstrap: Option<OplogRegion>,
     ) -> Result<(), WorkerExecutorError> {
@@ -4660,15 +4779,6 @@ impl ResourceLimiterAsync for TestWorkerCtx {
     }
 }
 
-impl FileSystemReading for TestWorkerCtx {
-    async fn get_file_system_node(
-        &self,
-        path: &CanonicalFilePath,
-    ) -> Result<GetFileSystemNodeResult, WorkerExecutorError> {
-        self.durable_ctx.get_file_system_node(path).await
-    }
-}
-
 impl HostWasmRpc for TestWorkerCtx {
     async fn upsert(
         &mut self,
@@ -4694,76 +4804,28 @@ impl HostWasmRpc for TestWorkerCtx {
         self.durable_ctx.bind_self().await
     }
 
-    async fn invoke_and_await(
-        &mut self,
-        self_: Resource<WasmRpc>,
-        method_name: String,
-        input: golem_schema::schema::wit::wire::SchemaValueTree,
-        scope_card: Option<Resource<golem_schema::schema::wit::PermissionCardHandleRep>>,
-    ) -> anyhow::Result<Result<InvocationResultWithMetadata, RpcError>> {
-        self.durable_ctx
-            .invoke_and_await(self_, method_name, input, scope_card)
-            .await
-    }
-
-    async fn invoke(
-        &mut self,
-        self_: Resource<WasmRpc>,
-        method_name: String,
-        input: golem_schema::schema::wit::wire::SchemaValueTree,
-        scope_card: Option<Resource<golem_schema::schema::wit::PermissionCardHandleRep>>,
-    ) -> anyhow::Result<Result<InvocationMetadata, RpcError>> {
-        self.durable_ctx
-            .invoke(self_, method_name, input, scope_card)
-            .await
-    }
-
-    async fn async_invoke_and_await(
-        &mut self,
-        self_: Resource<WasmRpc>,
-        method_name: String,
-        input: golem_schema::schema::wit::wire::SchemaValueTree,
-        scope_card: Option<Resource<golem_schema::schema::wit::PermissionCardHandleRep>>,
-    ) -> anyhow::Result<AsyncInvocationWithMetadata> {
-        self.durable_ctx
-            .async_invoke_and_await(self_, method_name, input, scope_card)
-            .await
-    }
-
-    async fn schedule_invocation(
-        &mut self,
-        self_: Resource<WasmRpc>,
-        scheduled_time: wasmtime_wasi::p3::bindings::clocks::system_clock::Instant,
-        method_name: String,
-        input: golem_schema::schema::wit::wire::SchemaValueTree,
-        scope_card: Option<Resource<golem_schema::schema::wit::PermissionCardHandleRep>>,
-    ) -> anyhow::Result<Result<ScheduledInvocationReceipt, RpcError>> {
-        self.durable_ctx
-            .schedule_invocation(self_, scheduled_time, method_name, input, scope_card)
-            .await
-    }
-
-    async fn schedule_cancelable_invocation(
-        &mut self,
-        self_: Resource<WasmRpc>,
-        scheduled_time: wasmtime_wasi::p3::bindings::clocks::system_clock::Instant,
-        method_name: String,
-        input: golem_schema::schema::wit::wire::SchemaValueTree,
-        scope_card: Option<Resource<golem_schema::schema::wit::PermissionCardHandleRep>>,
-    ) -> anyhow::Result<Result<CancelableScheduledInvocationReceipt, RpcError>> {
-        self.durable_ctx
-            .schedule_cancelable_invocation(self_, scheduled_time, method_name, input, scope_card)
-            .await
-    }
-
     async fn drop(&mut self, rep: Resource<WasmRpc>) -> anyhow::Result<()> {
         HostWasmRpc::drop(&mut self.durable_ctx, rep).await
     }
 }
 
-impl HostFutureInvokeResult for TestWorkerCtx {
-    async fn cancel(&mut self, self_: Resource<FutureInvokeResult>) -> anyhow::Result<()> {
-        HostFutureInvokeResult::cancel(&mut self.durable_ctx, self_).await
+impl HostInvocation for TestWorkerCtx {
+    async fn get(
+        &mut self,
+        id: golem_schema::schema::wit::wire::InvocationId,
+    ) -> anyhow::Result<Resource<Invocation>> {
+        HostInvocation::get(&mut self.durable_ctx, id).await
+    }
+
+    async fn id(
+        &mut self,
+        self_: Resource<Invocation>,
+    ) -> anyhow::Result<golem_schema::schema::wit::wire::InvocationId> {
+        HostInvocation::id(&mut self.durable_ctx, self_).await
+    }
+
+    async fn drop(&mut self, rep: Resource<Invocation>) -> anyhow::Result<()> {
+        HostInvocation::drop(&mut self.durable_ctx, rep).await
     }
 }
 
@@ -5843,6 +5905,9 @@ impl TestOplog {
         }
     }
 
+    /// Commits an RPC checkpoint entry and holds it at the armed gate. A gate that simulates
+    /// process loss refuses the append once the executor shutdown fenced the oplog, so the
+    /// call writes nothing after the committed prefix and its task still ends.
     async fn pause_after_rpc_checkpoint(
         &self,
         index: OplogIndex,
@@ -5851,8 +5916,10 @@ impl TestOplog {
         let checkpoint = match entry {
             OplogEntry::Start {
                 function_name:
-                    HostFunctionName::GolemRpcWasmRpcInvoke
-                    | HostFunctionName::GolemRpcWasmRpcInvokeAndAwaitResult,
+                    HostFunctionName::GolemRpcWasmRpcTrigger
+                    | HostFunctionName::GolemRpcWasmRpcSchedule
+                    | HostFunctionName::GolemRpcWasmRpcInvokeAndAwaitResult
+                    | HostFunctionName::GolemRpcInvocationAwait,
                 ..
             } => {
                 self.rpc_starts.lock().unwrap().insert(index);
@@ -5897,7 +5964,7 @@ impl TestOplog {
             self.oplog
                 .commit(CommitLevel::Always)
                 .await
-                .expect("oplog commit failed at the RPC result checkpoint");
+                .expect("oplog commit failed at the RPC checkpoint");
             self.additional_test_deps
                 .pause_after_rpc_commit(&self.owned_agent_id.agent_id, checkpoint)
                 .await?;
@@ -6467,6 +6534,9 @@ impl Oplog for TestOplog {
             OplogEntry::Start { function_name, .. } => Some(function_name.clone()),
             _ => None,
         };
+        let rpc_checkpoint_entry =
+            matches!(&entry, OplogEntry::Start { .. } | OplogEntry::End { .. })
+                .then(|| entry.clone());
         let pending = self.oplog.enqueue_add(entry);
         // Delivery hands its receipt to the drain queue and resumes the guest immediately.
         // Arm at enqueue time so the guest's next memory growth cannot race receipt polling.
@@ -6482,6 +6552,9 @@ impl Oplog for TestOplog {
             }
             if let Some(start_index) = ended_start {
                 this.observe_rpc_memory_end(start_index);
+            }
+            if let Some(entry) = rpc_checkpoint_entry {
+                this.pause_after_rpc_checkpoint(index, &entry).await?;
             }
             if gated {
                 this.pause_at_consume_body_chunk_end_gate().await;
@@ -7800,6 +7873,8 @@ impl AdditionalTestDeps {
         RpcCommitGateHandle { committed_rx, gate }
     }
 
+    /// An error means that the gate simulated process loss: it waited for the executor shutdown
+    /// fence, and the append must not return its entry.
     async fn pause_after_rpc_commit(
         &self,
         agent_id: &AgentId,
@@ -7827,7 +7902,7 @@ impl AdditionalTestDeps {
         if gate.abort_return.load(Ordering::SeqCst) {
             gate.shutdown.cancelled().await;
             return Err(golem_worker_executor::services::oplog::OplogError::Payload(
-                "RPC receipt abandoned by its test gate".into(),
+                "RPC checkpoint append abandoned by its test gate".into(),
             ));
         }
         Ok(())
@@ -8801,6 +8876,7 @@ pub enum RpcCheckpoint {
 struct RpcCommitGate {
     armed: AtomicBool,
     abort_return: AtomicBool,
+    /// Cancelled by the executor shutdown fence of the gated agent's oplog.
     shutdown: tokio_util::sync::CancellationToken,
     checkpoint: RpcCheckpoint,
     committed_tx: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
@@ -8819,6 +8895,8 @@ impl RpcCommitGateHandle {
             .expect("the RPC commit gate was dropped without firing");
     }
 
+    /// Simulates process loss after the committed checkpoint: the held append fails once the
+    /// executor shutdown fenced the oplog, so nothing after the checkpoint reaches the oplog.
     pub fn abort_return(&self) {
         self.gate.abort_return.store(true, Ordering::SeqCst);
         self.gate.release.add_permits(1);
@@ -9694,6 +9772,21 @@ impl FailingRpc {
 
 #[async_trait]
 impl Rpc for RecordingRpc {
+    async fn invocation_handle(
+        &self,
+        invocation_id: &golem_common::model::OwnedInvocationId,
+        caller: &golem_common::model::caller::Caller,
+        operation: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation,
+        auth: &AuthCtx,
+    ) -> Result<
+        golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleSuccess,
+        WorkerExecutorError,
+    > {
+        self.inner
+            .invocation_handle(invocation_id, caller, operation, auth)
+            .await
+    }
+
     async fn create_and_initialize(
         &self,
         target: ResolvedTarget,
@@ -9724,20 +9817,6 @@ impl Rpc for RecordingRpc {
             .await
     }
 
-    async fn cancel_scheduled_invocation(
-        &self,
-        target: &OwnedAgentId,
-        key: golem_common::model::InvocationId,
-        receipt: golem_common::model::ScheduleId,
-        canceller: &golem_common::model::caller::Principal,
-        auth: &AuthCtx,
-    ) -> Result<bool, ServiceRpcError> {
-        self.call_count.fetch_add(1, Ordering::Relaxed);
-        self.inner
-            .cancel_scheduled_invocation(target, key, receipt, canceller, auth)
-            .await
-    }
-
     async fn schedule_invocation(
         &self,
         owned_agent_id: &OwnedAgentId,
@@ -9747,7 +9826,7 @@ impl Rpc for RecordingRpc {
         scheduled_at: jiff::Timestamp,
         self_agent_id: &golem_common::model::AgentId,
         auth_ctx: &AuthCtx,
-    ) -> Result<golem_common::model::ScheduleId, ServiceRpcError> {
+    ) -> Result<(), ServiceRpcError> {
         self.call_count.fetch_add(1, Ordering::Relaxed);
         self.inner
             .schedule_invocation(
@@ -9876,6 +9955,21 @@ impl Rpc for RecordingRpc {
 
 #[async_trait]
 impl Rpc for FailingRpc {
+    async fn invocation_handle(
+        &self,
+        invocation_id: &golem_common::model::OwnedInvocationId,
+        caller: &golem_common::model::caller::Caller,
+        operation: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation,
+        auth: &AuthCtx,
+    ) -> Result<
+        golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleSuccess,
+        WorkerExecutorError,
+    > {
+        self.inner
+            .invocation_handle(invocation_id, caller, operation, auth)
+            .await
+    }
+
     async fn create_and_initialize(
         &self,
         target: ResolvedTarget,
@@ -9905,19 +9999,6 @@ impl Rpc for FailingRpc {
             .await
     }
 
-    async fn cancel_scheduled_invocation(
-        &self,
-        target: &OwnedAgentId,
-        key: golem_common::model::InvocationId,
-        receipt: golem_common::model::ScheduleId,
-        canceller: &golem_common::model::caller::Principal,
-        auth: &AuthCtx,
-    ) -> Result<bool, ServiceRpcError> {
-        self.inner
-            .cancel_scheduled_invocation(target, key, receipt, canceller, auth)
-            .await
-    }
-
     async fn schedule_invocation(
         &self,
         owned_agent_id: &OwnedAgentId,
@@ -9927,7 +10008,7 @@ impl Rpc for FailingRpc {
         scheduled_at: jiff::Timestamp,
         self_agent_id: &golem_common::model::AgentId,
         auth_ctx: &AuthCtx,
-    ) -> Result<golem_common::model::ScheduleId, ServiceRpcError> {
+    ) -> Result<(), ServiceRpcError> {
         self.inner
             .schedule_invocation(
                 owned_agent_id,

@@ -283,7 +283,7 @@ async fn pending_managed_xfs_storage(
     assert!(
         !stopped_raw
             .values()
-            .any(|entry| matches!(entry, OplogEntry::Jump { .. }))
+            .any(|entry| matches!(entry, OplogEntry::Revert { .. }))
     );
     let errors: Vec<_> = entries
         .values()

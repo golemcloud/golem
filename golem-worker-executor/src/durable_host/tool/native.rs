@@ -21,15 +21,14 @@ use super::{
     IntoTypedSchemaValue, LiveStreamEndpoint, NativeToolInvocation, NativeToolKey, NativeToolTask,
     Resource, RetainedEntityStore, RetainedNativeContext, SchemaGraph, SchemaType,
     SchemaValueStream, SerializableEntityBodyExecution, SerializableToolOperationTerminal,
-    SerializableToolRpcError, SessionError, SessionStreamRole, StreamSession,
-    ToolAttachmentCounterparty, ToolBodyStdin, ToolCallDispatch, ToolCallStdin, ToolCallTarget,
-    ToolInvocationAttempt, ToolInvocationInput, ToolInvocationOutput, ToolOutputWriterEntry,
-    ToolSidecarInvocation, Weak, WorkerCtx, WorkerCtxExecutable, WorkerExecutorError,
-    admit_tool_response_secret_holds, anyhow, cleanup_failed_tool_dispatch, close_stdin,
-    create_native_underlying_stdin, create_output_attachment, dispatch_tool_attempt, durability,
-    encode_tool_operation_terminal, encode_tool_terminal, first_output_limit_error, mcp,
-    native_output_handles, operation, reject_output, spawn_tool_execution,
-    tool_rpc_for_current_owner, validate_native_tool_output,
+    SerializableToolRpcError, SessionError, SessionStreamRole, StreamSession, ToolBodyStdin,
+    ToolCallDispatch, ToolCallStdin, ToolCallTarget, ToolInvocationAttempt, ToolInvocationInput,
+    ToolInvocationOutput, ToolOutputWriterEntry, ToolSidecarInvocation, Weak, WorkerCtx,
+    WorkerCtxExecutable, WorkerExecutorError, admit_tool_response_secret_holds, anyhow,
+    cleanup_failed_tool_dispatch, close_stdin, create_native_underlying_stdin,
+    create_output_attachment, dispatch_tool_attempt, durability, encode_tool_operation_terminal,
+    encode_tool_terminal, first_output_limit_error, mcp, native_output_handles, operation,
+    reject_output, spawn_tool_execution, tool_rpc_for_current_owner, validate_native_tool_output,
 };
 use crate::durable_host::stream_bus::{LiveStreamPublishError, LiveStreamPublisher};
 use crate::durable_host::stream_transport::{
@@ -677,7 +676,6 @@ impl NativeToolTask {
                 EntityCallMode::Synchronous,
                 Some(activation),
                 caller,
-                ToolAttachmentCounterparty::SessionJournal,
             )
             .await
             .map_err(|error| {

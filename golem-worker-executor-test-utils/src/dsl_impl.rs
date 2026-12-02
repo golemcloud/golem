@@ -310,6 +310,7 @@ impl TestWorkerExecutor {
                 auth_ctx: Some(self.auth_ctx().into()),
                 idempotency_key: Some(idempotency_key.clone().into()),
                 operation: operation.map(str::to_string),
+                scope: self.idempotency_scope().map(Into::into),
             })
             .await?
             .into_inner();
@@ -482,8 +483,7 @@ impl TestWorkerExecutor {
         method_name: &str,
         params: TypedSchemaValue,
     ) -> anyhow::Result<AgentResult> {
-        let request_key =
-            InvocationRequestKey::external(self.auth_ctx().idempotency_scope(), idempotency_key);
+        let request_key = InvocationRequestKey::external(self.idempotency_scope(), idempotency_key);
         self.invoke_and_await_target(
             component,
             ProtoAgentTarget {
@@ -517,6 +517,7 @@ impl TestWorkerExecutor {
 
         let result = self
             .invoke_agent_session(InvocationStart {
+                requires_own_record: false,
                 target: Some(target),
                 constructor,
                 component_id: Some(component.id.into()),
@@ -939,10 +940,8 @@ impl TestDsl for TestWorkerExecutor {
         method_name: &str,
         params: TypedSchemaValue,
     ) -> anyhow::Result<()> {
-        let request_key = InvocationRequestKey::external(
-            self.auth_ctx().idempotency_scope(),
-            Some(idempotency_key),
-        );
+        let request_key =
+            InvocationRequestKey::external(self.idempotency_scope(), Some(idempotency_key));
         let (target, constructor) =
             invocation_target(component, agent_id, &request_key.owner_key(method_name))?;
 
@@ -951,6 +950,7 @@ impl TestDsl for TestWorkerExecutor {
             value.try_into().map_err(anyhow::Error::msg)?;
 
         self.invoke_agent_session(InvocationStart {
+            requires_own_record: false,
             target: Some(target),
             constructor,
             component_id: Some(component.id.into()),
@@ -992,8 +992,7 @@ impl TestDsl for TestWorkerExecutor {
         method_name: &str,
         params: TypedSchemaValue,
     ) -> anyhow::Result<AgentResult> {
-        let request_key =
-            InvocationRequestKey::external(self.auth_ctx().idempotency_scope(), idempotency_key);
+        let request_key = InvocationRequestKey::external(self.idempotency_scope(), idempotency_key);
         let (target, constructor) =
             invocation_target(component, agent_id, &request_key.owner_key(method_name))?;
         self.invoke_and_await_target(
@@ -1097,7 +1096,7 @@ impl TestDsl for TestWorkerExecutor {
             .get_oplog(workerexecutor::v1::GetOplogRequest {
                 agent_id: Some(agent_id.agent_id.into()),
                 environment_id: Some(agent_id.environment_id.into()),
-                from_oplog_index: OplogIndex::INITIAL.into(),
+                from_oplog_index: None,
                 cursor: None,
                 count: 1,
                 auth_ctx: Some(self.auth_ctx().into()),
@@ -1384,6 +1383,7 @@ impl TestDsl for TestWorkerExecutor {
                 agent_id: Some(agent_id.agent_id.into()),
                 environment_id: Some(agent_id.environment_id.into()),
                 auth_ctx: Some(self.auth_ctx().into()),
+                include_retained_start: false,
             })
             .await?
             .into_inner();
@@ -1402,7 +1402,10 @@ impl TestDsl for TestWorkerExecutor {
                     golem_api_grpc::proto::golem::worker::v1::WorkerExecutionError {
                         error: Some(golem_api_grpc::proto::golem::worker::v1::worker_execution_error::Error::AgentNotFound(_)),
                     } => Ok(None),
-                    _ => Err(anyhow!("Failed getting worker metadata: {error:?}")),
+                    _ => Err(match WorkerExecutorError::try_from(error.clone()) {
+                        Ok(error) => anyhow!("Failed getting worker metadata: {error}"),
+                        Err(_) => anyhow!("Failed getting worker metadata: {error:?}"),
+                    }),
                 }
             }
         }
@@ -1469,7 +1472,6 @@ impl TestDsl for TestWorkerExecutor {
                 environment_id: Some(agent_id.environment_id.into()),
                 auth_ctx: Some(self.auth_ctx().into()),
                 caller: Some(Caller::anonymous().into()),
-                scheduled: None,
                 expected_fingerprint: None,
             })
             .await?
@@ -1893,7 +1895,7 @@ impl TestWorkerExecutor {
                 .get_oplog(workerexecutor::v1::GetOplogRequest {
                     agent_id: Some(agent_id.agent_id.into()),
                     environment_id: Some(agent_id.environment_id.into()),
-                    from_oplog_index: from.into(),
+                    from_oplog_index: Some(from.into()),
                     cursor,
                     count: 100,
                     auth_ctx: Some(self.auth_ctx().into()),

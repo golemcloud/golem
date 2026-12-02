@@ -144,9 +144,9 @@ impl Drop for ReadBody {
     }
 }
 
-/// The invocation loop awaits this while holding the resident Store and exclusive OwnerLane.
-/// Ownership is released after all selected bytes have been copied into the bounded response;
-/// mutable filesystem work cannot overlap production, but does not wait for consumer-observed EOF.
+/// A worker task awaits this beside the agent's invocations and tool bodies, which may write the
+/// file while its bytes are copied into the bounded response, so the response can show a partial
+/// write. It does not wait for consumer-observed EOF.
 /// No producer task is spawned, and file length is never converted to a host-sized allocation.
 pub(crate) async fn produce_file_read<Adapter: SandboxFilesystemAdapter>(
     handle: &FilesystemGenerationHandle<Adapter>,

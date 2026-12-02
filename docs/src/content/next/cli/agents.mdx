@@ -185,7 +185,7 @@ Each invocation entry shows its caller in three lines: `original caller:` is the
 
 ### Viewing the oplog in a browser
 
-The oplog can be explored in an **interactive HTML viewer** instead of the terminal. The viewer groups the entries by invocation, merges each durable host call's **start** and **end** entries into one foldable row with its duration, nests the entries executed by tool entities under the tool invocation, and marks the regions skipped by a **jump** or a **revert**. It can filter by entry category, log level or index range, search the content of the entries, decode typed payloads, binary and snapshot data, and it shows per-invocation and per-type statistics.
+The oplog can be explored in an **interactive HTML viewer** instead of the terminal. The viewer groups the entries by invocation, merges each durable host call's **start** and **end** entries into one foldable row with its duration, nests the entries executed by tool entities under the tool invocation, and marks dropped or skipped oplog regions. It can filter by entry category, log level or index range, search the content of the entries, decode typed payloads, binary and snapshot data, and it shows per-invocation and per-type statistics.
 
 The `--serve` parameter starts a local server that hosts the viewer and opens it in the default browser:
 
@@ -247,6 +247,7 @@ The terms and fields are interpreted in the following way:
 | `End` (durable host call finished)                           | `end`, match on response value(\*)                                                                                                                            |
 | `Cancelled`                                                  | `cancelled`, match on partial value(\*)                                                                                                                       |
 | `CompletionDiscarded` / `CompletionDelivered`                | `completion-discarded` / `completion-delivered`                                                                                                               |
+| `FilesystemOrderingPoint`                                    | `filesystem-ordering-point`                                                                                                                                   |
 | `AgentInvocationStarted`                                     | `agent-invocation-started`, `invoke`, and depending on the invocation kind: `agent-initialization`, `agent-method-invocation`, `external-tool`, `save-snapshot`, `load-snapshot`, `process-oplog-entries`; match on method or tool name, match on idempotency key, match on target revision (manual updates), match on the caller and on the requester of a manual update (see below) |
 | `AgentInvocationFinished`                                    | `agent-invocation-finished`, `invoke`, match on consumed fuel                                                                                                 |
 | `AgentInvocationSettled`                                     | `agent-invocation-settled`, match on invocation ID, match on consumed fuel |
@@ -254,7 +255,6 @@ The terms and fields are interpreted in the following way:
 | `Suspend`                                                    | `suspend`                                                                                                                                                     |
 | `Error`                                                      | `error`, match on error message                                                                                                                               |
 | `RecoverySucceeded`                                          | `recovery-succeeded`                                                                                                                                          |
-| `Jump`                                                       | `jump`                                                                                                                                                        |
 | `Interrupted`                                                | `interrupted`                                                                                                                                                 |
 | `Exited`                                                     | `exited`                                                                                                                                                      |
 | `PendingUpdate`                                              | `pending-update`, `update`, match on target revision, match on the requester (see below)                                                                      |

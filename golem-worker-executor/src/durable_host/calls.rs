@@ -102,8 +102,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 self.entity_parent_start_index(),
             )
             .with_invocation_id(owner.invocation_id)
-            .with_observational_owner(owner.observational_owner)
-            .with_driver(owner.driver);
+            .with_observational_owner(owner.observational_owner);
             let expected = claim.expected_description();
             let store_continued_live = self.state.store_continued_live();
             match self
@@ -165,13 +164,9 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         } else {
             self.direct_call_invocation_id()?
         };
-        let driver = (self.runtime == OwnerRuntime::Agent)
-            .then(|| self.state.recording_driver())
-            .flatten();
         Ok(TransactionScopeOwner {
             invocation_id,
             observational_owner,
-            driver,
         })
     }
 
@@ -214,7 +209,6 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 function_name: scope_name,
                 invocation_id,
                 observational_owner: owner.observational_owner,
-                driver: owner.driver,
                 request: None,
                 durable_function_type: DurableFunctionType::WriteRemote,
                 span_started: None,
@@ -476,7 +470,6 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
 struct TransactionScopeOwner {
     invocation_id: Option<DurableInvocationId>,
     observational_owner: Option<OplogIndex>,
-    driver: Option<OplogIndex>,
 }
 
 impl PrivateDurableWorkerState {

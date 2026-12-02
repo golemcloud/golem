@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use crate::durable_host::durable_stream::{
-    DurableStreamCommit, DurableStreamStore, StreamStoreError,
+    DurableStreamCommit, DurableStreamInputWake, DurableStreamStore, StreamStoreError,
 };
 use crate::services::activity::ActivityGate;
 use futures::FutureExt;
@@ -324,7 +324,10 @@ async fn wait_for_result<T: Clone>(
 #[cfg(test)]
 mod tests;
 
+use crate::services::HasWorkerActivator;
+use crate::services::worker_activator::ExactExistingDelivery;
 use crate::worker::*;
+use std::sync::atomic::AtomicBool;
 
 impl<Ctx: WorkerCtx> Worker<Ctx> {
     pub(crate) fn notify_stream_invocation_result(&self) {
@@ -384,6 +387,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         let mode = data.initial_worker_metadata.agent_mode;
         let tasks = data.tasks.clone();
         let published_horizon = Self::durable_stream_published_horizon_for(data);
+        let input_wake = self.durable_stream_input_wake(fingerprint);
         data.durable_stream_producer
             .get_or_load(commit.clone(), move || async move {
                 let producer = DurableStreamStore::load_indexed_with_commit(
@@ -398,10 +402,35 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 .await?;
                 producer.set_worker_tasks(tasks);
                 producer.set_published_horizon(published_horizon);
+                producer.set_input_wake(input_wake);
                 Ok(producer)
             })
             .await
             .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))
+    }
+    /// Resumes the agent after external input is appended: a consumer suspended while waiting
+    /// for that input reads it on replay. At most one wake is in flight per producer.
+    fn durable_stream_input_wake(&self, fingerprint: AgentFingerprint) -> DurableStreamInputWake {
+        let activator = self.deps.worker_activator();
+        let owner = self.owned_agent_id.clone();
+        let in_flight = Arc::new(AtomicBool::new(false));
+        Arc::new(move || {
+            if in_flight.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            let activator = activator.clone();
+            let owner = owner.clone();
+            let in_flight = in_flight.clone();
+            tokio::spawn(async move {
+                in_flight.store(false, Ordering::Release);
+                if let Err(error) = activator
+                    .enqueue_exact_existing(&owner, fingerprint, ExactExistingDelivery::Resume)
+                    .await
+                {
+                    warn!(error = %error, "Failed to resume the agent after appended stream input");
+                }
+            });
+        })
     }
     pub(in crate::worker) fn durable_stream_commit_for(
         data: &ResolvedWorkerData<Ctx>,
@@ -462,6 +491,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         let mode = data.initial_worker_metadata.agent_mode;
         let tasks = data.tasks.clone();
         let published_horizon = Self::durable_stream_published_horizon_for(data);
+        let input_wake = self.durable_stream_input_wake(fingerprint);
         data.durable_stream_producer
             .get_or_load(commit.clone(), move || async move {
                 let producer = DurableStreamStore::load_indexed_with_commit(
@@ -476,6 +506,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 .await?;
                 producer.set_worker_tasks(tasks);
                 producer.set_published_horizon(published_horizon);
+                producer.set_input_wake(input_wake);
                 Ok(producer)
             })
             .await

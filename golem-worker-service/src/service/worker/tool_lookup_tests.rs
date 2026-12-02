@@ -29,6 +29,7 @@ mod tool_lookup_tests {
         );
         harness.worker_service.agent_types = agent_type_resolver(Arc::new(TestRegistryService {
             removed: false,
+            older: Vec::new(),
             provisional_tool_state: Some(state),
             resolved: ResolvedAgentType {
                 registered_agent_type: RegisteredAgentType {
@@ -56,7 +57,7 @@ mod tool_lookup_tests {
         let unique = StandaloneToolInvocation::unique_part(
             harness.environment_id,
             &tool,
-            auth.idempotency_scope(),
+            harness.worker_service.rest_idempotency_scope(&auth),
             "current",
             Some(&key),
         );
@@ -85,6 +86,7 @@ mod tool_lookup_tests {
                 &id,
                 ClaimVisibility::Hidden,
                 auth.clone(),
+                Surface::Rest,
             )
             .await
             .unwrap();
@@ -109,6 +111,7 @@ mod tool_lookup_tests {
                     Some(&tool),
                     command,
                     auth.clone(),
+                    Surface::Rest,
                 )
                 .await
                 .unwrap();
@@ -129,6 +132,7 @@ mod tool_lookup_tests {
             .unwrap();
         harness.worker_service.agent_types = agent_type_resolver(Arc::new(TestRegistryService {
             removed: true,
+            older: Vec::new(),
             provisional_tool_state: None,
             resolved: ResolvedAgentType {
                 registered_agent_type: RegisteredAgentType {
@@ -156,7 +160,7 @@ mod tool_lookup_tests {
         let unique = golem_common::model::StandaloneToolInvocation::unique_part(
             harness.environment_id,
             &tool,
-            auth.idempotency_scope(),
+            harness.worker_service.rest_idempotency_scope(&auth),
             "current",
             Some(&key),
         );
@@ -177,6 +181,7 @@ mod tool_lookup_tests {
                 &id,
                 ClaimVisibility::Hidden,
                 auth.clone(),
+                Surface::Rest,
             )
             .await
             .unwrap();
@@ -189,7 +194,7 @@ mod tool_lookup_tests {
             .clear();
         harness
             .worker_service
-            .cancel_invocation_by_id(harness.environment_id, &id, auth.clone())
+            .cancel_invocation_by_id(harness.environment_id, &id, auth.clone(), Surface::Rest)
             .await
             .unwrap();
         assert!(
@@ -210,6 +215,7 @@ mod tool_lookup_tests {
                 Some(&tool),
                 Some("current"),
                 auth.clone(),
+                Surface::Rest,
             )
             .await
             .unwrap();
@@ -238,6 +244,7 @@ mod tool_lookup_tests {
                 Some(&tool),
                 Some("current"),
                 auth.clone(),
+                Surface::Rest,
             )
             .await
             .unwrap();
@@ -256,6 +263,7 @@ mod tool_lookup_tests {
                     Some(&tool),
                     None,
                     auth.clone(),
+                    Surface::Rest,
                 )
                 .await
                 .unwrap_err();
@@ -284,6 +292,7 @@ mod tool_lookup_tests {
                 &renamed,
                 ClaimVisibility::Hidden,
                 auth.clone(),
+                Surface::Rest,
             )
             .await
             .unwrap();
@@ -311,7 +320,8 @@ mod tool_lookup_tests {
                     harness.environment_id,
                     &never,
                     ClaimVisibility::Hidden,
-                    auth
+                    auth,
+                    Surface::Rest,
                 )
                 .await,
             Err(WorkerServiceError::InvocationNotFound(_))
@@ -388,6 +398,7 @@ mod tool_lookup_tests {
         });
         harness.worker_service.agent_types = agent_type_resolver(Arc::new(TestRegistryService {
             removed: false,
+            older: Vec::new(),
             provisional_tool_state: Some(state),
             resolved: ResolvedAgentType {
                 registered_agent_type: RegisteredAgentType {
@@ -418,6 +429,7 @@ mod tool_lookup_tests {
                 request,
                 Some(key.clone()),
                 auth.clone(),
+                Surface::Rest,
             )
             .await
             .expect("the outward middleware command is callable");
@@ -447,6 +459,7 @@ mod tool_lookup_tests {
                 &id,
                 ClaimVisibility::Hidden,
                 auth.clone(),
+                Surface::Rest,
             )
             .await
             .expect("the invocation exists and is readable");
@@ -462,6 +475,7 @@ mod tool_lookup_tests {
                     Some(&tool_name),
                     command,
                     auth.clone(),
+                    Surface::Rest,
                 )
                 .await
                 .expect("lookup must accept the currently callable outward command");
@@ -477,6 +491,7 @@ mod tool_lookup_tests {
                     Some(&tool_name),
                     command,
                     auth.clone(),
+                    Surface::Rest,
                 )
                 .await
                 .unwrap();

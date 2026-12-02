@@ -237,6 +237,15 @@ fn idx(index: &OplogIndex) -> ReportNode {
     number(index.as_u64())
 }
 
+fn durable_invocation_id(
+    DurableInvocationId { anchor, ordinal }: &DurableInvocationId,
+) -> ReportNode {
+    Fields::new()
+        .add("anchor", idx(anchor))
+        .add("ordinal", number(*ordinal))
+        .build()
+}
+
 fn timestamp(value: &Timestamp) -> ReportNode {
     ReportNode::Timestamp(TimestampNode { value: *value })
 }
@@ -573,20 +582,12 @@ impl Walker<'_, '_> {
                     )
                     .opt(
                         "invocationId",
-                        call.invocation_id.as_ref().map(
-                            |DurableInvocationId { anchor, ordinal }| {
-                                Fields::new()
-                                    .add("anchor", idx(anchor))
-                                    .add("ordinal", number(*ordinal))
-                                    .build()
-                            },
-                        ),
+                        call.invocation_id.as_ref().map(durable_invocation_id),
                     )
                     .opt(
                         "observationalOwner",
                         call.observational_owner.as_ref().map(idx),
                     )
-                    .opt("driver", call.driver.as_ref().map(idx))
                     .add("carriesRequest", flag(call.carries_request))
                     .opt("request", request)
                     .build();
@@ -1206,7 +1207,6 @@ impl Walker<'_, '_> {
                 function_name,
                 invocation_id,
                 observational_owner,
-                driver,
                 request,
                 durable_function_type,
                 span_started,
@@ -1216,17 +1216,9 @@ impl Walker<'_, '_> {
                 .add("functionName", text(function_name.clone()))
                 .opt(
                     "invocationId",
-                    invocation_id
-                        .as_ref()
-                        .map(|DurableInvocationId { anchor, ordinal }| {
-                            Fields::new()
-                                .add("anchor", idx(anchor))
-                                .add("ordinal", number(*ordinal))
-                                .build()
-                        }),
+                    invocation_id.as_ref().map(durable_invocation_id),
                 )
                 .opt("observationalOwner", observational_owner.as_ref().map(idx))
-                .opt("driver", driver.as_ref().map(idx))
                 .opt(
                     "request",
                     request
@@ -1370,18 +1362,12 @@ impl Walker<'_, '_> {
                     invocation_id.as_ref().map(|id| self.tok(id)),
                 )
                 .build(),
-            PublicOplogEntry::Jump(JumpParams { timestamp: _, jump })
-            | PublicOplogEntry::Revert(RevertParams {
+            PublicOplogEntry::Revert(RevertParams {
                 timestamp: _,
-                dropped_region: jump,
-            }) => {
-                let field = if matches!(entry, PublicOplogEntry::Jump(_)) {
-                    "jump"
-                } else {
-                    "droppedRegion"
-                };
-                Fields::new().add(field, oplog_region(jump)).build()
-            }
+                dropped_region,
+            }) => Fields::new()
+                .add("droppedRegion", oplog_region(dropped_region))
+                .build(),
             PublicOplogEntry::PendingAgentInvocation(PendingAgentInvocationParams {
                 timestamp: _,
                 invocation,
@@ -1560,6 +1546,7 @@ impl Walker<'_, '_> {
                 .build(),
             PublicOplogEntry::SetRetryPolicy(SetRetryPolicyParams {
                 timestamp: _,
+                invocation_id,
                 policy,
             }) => {
                 let golem_common::model::oplog::PublicNamedRetryPolicy {
@@ -1569,6 +1556,10 @@ impl Walker<'_, '_> {
                     policy,
                 } = policy;
                 Fields::new()
+                    .opt(
+                        "invocationId",
+                        invocation_id.as_ref().map(durable_invocation_id),
+                    )
                     .add(
                         "policy",
                         Fields::new()
@@ -1585,8 +1576,13 @@ impl Walker<'_, '_> {
             }
             PublicOplogEntry::RemoveRetryPolicy(RemoveRetryPolicyParams {
                 timestamp: _,
+                invocation_id,
                 name: policy_name,
             }) => Fields::new()
+                .opt(
+                    "invocationId",
+                    invocation_id.as_ref().map(durable_invocation_id),
+                )
                 .add("name", self.str_leaf(policy_name, Region::Customer))
                 .build(),
             PublicOplogEntry::CardEventQueued(CardEventQueuedParams {
@@ -1753,6 +1749,14 @@ impl Walker<'_, '_> {
                 timestamp: _,
                 start_index,
             }) => Fields::new().add("startIndex", idx(start_index)).build(),
+            PublicOplogEntry::FilesystemOrderingPoint(FilesystemOrderingPointParams {
+                timestamp: _,
+                anchor,
+                point,
+            }) => Fields::new()
+                .add("anchor", idx(anchor))
+                .add("point", number(*point))
+                .build(),
             PublicOplogEntry::SnapshotConfirmed(SnapshotConfirmedParams {
                 timestamp: _,
                 filesystem_snapshot,

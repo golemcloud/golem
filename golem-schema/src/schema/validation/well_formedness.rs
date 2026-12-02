@@ -29,7 +29,15 @@ use std::fmt::{self, Display, Formatter};
 pub enum SchemaError {
     /// Validation requires an optional Cargo feature.
     UnsupportedFeature(&'static str),
-    UnsupportedRole(Role),
+    /// A type carries `Role::StandardMultimodal` or `Role::TaskUpdate` but does
+    /// not have that role's shape.
+    RoleShapeMismatch {
+        role: Role,
+        reason: String,
+    },
+    /// `Role::StandardMultimodal` or `Role::TaskUpdate` is set on a field,
+    /// case or branch declaration instead of on a type.
+    MisplacedRole(Role),
     DuplicateTypeId(TypeId),
     DanglingRef(TypeId),
     /// A named reference whose alias chain is a pure cycle
@@ -115,8 +123,17 @@ impl Display for SchemaError {
             SchemaError::UnsupportedFeature(feature) => {
                 write!(f, "schema requires feature `{feature}`")
             }
-            SchemaError::UnsupportedRole(role) => {
-                write!(f, "role `{role:?}` has no supported schema shape")
+            SchemaError::RoleShapeMismatch { role, reason } => {
+                write!(
+                    f,
+                    "a type with role `{role:?}` has the wrong shape: {reason}"
+                )
+            }
+            SchemaError::MisplacedRole(role) => {
+                write!(
+                    f,
+                    "role `{role:?}` must mark a type, not a field, case or branch declaration"
+                )
             }
             SchemaError::DuplicateTypeId(id) => write!(f, "duplicate type id `{id}`"),
             SchemaError::DanglingRef(id) => write!(f, "dangling type reference `{id}`"),
@@ -276,7 +293,20 @@ pub fn validate_root_type(graph: &SchemaGraph, ty: &SchemaType) -> Result<(), Ve
 
 fn check_role(metadata: &MetadataEnvelope, errors: &mut Vec<SchemaError>) {
     if let Some(role @ (Role::StandardMultimodal | Role::TaskUpdate)) = &metadata.role {
-        errors.push(SchemaError::UnsupportedRole(role.clone()));
+        errors.push(SchemaError::MisplacedRole(role.clone()));
+    }
+}
+
+fn check_type_role(graph: &SchemaGraph, ty: &SchemaType, errors: &mut Vec<SchemaError>) {
+    // An unresolvable reference is reported by the reference check itself.
+    if let Some(role @ (Role::StandardMultimodal | Role::TaskUpdate)) = &ty.metadata().role
+        && graph.resolve_ref(ty).is_ok()
+        && let Err(reason) = crate::schema::multimodal::check_role_shape(graph, ty)
+    {
+        errors.push(SchemaError::RoleShapeMismatch {
+            role: role.clone(),
+            reason,
+        });
     }
 }
 
@@ -286,7 +316,7 @@ fn check_type(
     known: &HashSet<TypeId>,
     errors: &mut Vec<SchemaError>,
 ) {
-    check_role(ty.metadata(), errors);
+    check_type_role(graph, ty, errors);
     match ty {
         SchemaType::Ref { id, .. } => {
             if !known.contains(id) {

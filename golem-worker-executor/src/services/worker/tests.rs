@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::services::oplog::retention::OplogRetention;
 use golem_common::model::InvocationId;
 
 use super::*;
@@ -180,6 +181,14 @@ impl OplogService for IndexTestOplogService {
         _expected_epoch: golem_common::model::ShardEpoch,
     ) -> Result<(), crate::services::oplog::OplogError> {
         Ok(())
+    }
+
+    async fn retention(
+        &self,
+        _owned_agent_id: &OwnedAgentId,
+        _agent_mode: AgentMode,
+    ) -> Result<OplogRetention, UnreadableOplog> {
+        Ok(OplogRetention::FULL)
     }
 
     async fn delete(
@@ -659,6 +668,90 @@ async fn rejected_periodic_snapshots_are_exact_indexes_and_incarnation_scoped() 
     );
 }
 
+/// The stored rejections are a hint that a start can lose: a set that does not decode is a miss,
+/// not a failed start, and the next rejection replaces it.
+#[test]
+async fn undecodable_stored_rejections_are_a_miss_that_the_next_rejection_replaces() {
+    let (service, _, owned_agent_id) = index_test_service(BTreeMap::new());
+    let fingerprint = AgentFingerprint::new();
+    service
+        .key_value_storage
+        .with_entity("test", "corrupt_rejections", "oplog_indexes")
+        .set_raw(
+            DefaultWorkerService::rejected_periodic_snapshots_namespace(&owned_agent_id),
+            &DefaultWorkerService::rejected_periodic_snapshots_field(fingerprint),
+            &[0xff, 0x13, 0x37],
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        service
+            .get_rejected_periodic_snapshots(&owned_agent_id, fingerprint)
+            .await
+            .unwrap(),
+        HashSet::new()
+    );
+    service
+        .reject_periodic_snapshots(
+            &owned_agent_id,
+            fingerprint,
+            &with_candidates(12, Some(7)),
+            &HashSet::from([OplogIndex::from_u64(12)]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        service
+            .get_rejected_periodic_snapshots(&owned_agent_id, fingerprint)
+            .await
+            .unwrap(),
+        HashSet::from([OplogIndex::from_u64(12)])
+    );
+}
+
+#[test]
+async fn unreadable_status_cache_is_refolded_and_replaced() {
+    let storage = Arc::new(InMemoryKeyValueStorage::new());
+    let owned_agent_id = test_owned_agent_id("unreadable-status-cache");
+    let fingerprint = AgentFingerprint::new();
+    let service = DefaultWorkerService::new(
+        storage.clone(),
+        Arc::new(ShardServiceDefault::new()),
+        Arc::new(IndexTestOplogService::new(BTreeMap::from([
+            (
+                OplogIndex::INITIAL,
+                test_create_entry(&owned_agent_id, AgentMode::Durable, fingerprint),
+            ),
+            (OplogIndex::from_u64(2), OplogEntry::exited().rounded()),
+        ]))),
+        Arc::new(IndexTestComponentService),
+        Arc::new(GolemConfig::default()),
+    );
+    let namespace = DefaultWorkerService::status_namespace(&owned_agent_id, fingerprint);
+    storage
+        .with_entity("test", "corrupt", "status")
+        .set_raw(
+            namespace.clone(),
+            status::STATUS_CORE_FIELD,
+            b"\xffprivate payload",
+        )
+        .await
+        .unwrap();
+
+    let metadata = service.get(&owned_agent_id).await.unwrap().unwrap();
+    let status = metadata.last_known_status.unwrap();
+    assert_eq!(status.status, AgentStatus::Exited);
+    assert_eq!(status.oplog_idx, OplogIndex::from_u64(2));
+    assert_eq!(
+        service
+            .read_split_status(&owned_agent_id, namespace)
+            .await
+            .unwrap(),
+        Some(status)
+    );
+}
+
 #[test]
 async fn remembered_status_baseline_recovers_complete_hash_after_cache_loss() {
     let storage = Arc::new(InMemoryKeyValueStorage::new());
@@ -853,7 +946,9 @@ async fn invocation_index_metadata(
     service: &DefaultWorkerService,
     owned_agent_id: &OwnedAgentId,
 ) -> InvocationResultIndexMetadata {
-    let value: Option<Result<InvocationResultIndexMetadata, String>> = service
+    let value: Option<
+        Result<InvocationResultIndexMetadata, golem_common::serialization::DecodeError>,
+    > = service
         .key_value_storage
         .with_entity("test", "read_invocation_result_index", "metadata")
         .get_attempt_deserialize(
@@ -976,7 +1071,6 @@ fn sample_status() -> AgentStatusRecord {
                     parent_start_index: None,
                     invocation_id: None,
                     observational_owner: None,
-                    driver: None,
                     carries_request: true,
                     request: None,
                 },
@@ -991,7 +1085,6 @@ fn sample_status() -> AgentStatusRecord {
                     parent_start_index: None,
                     invocation_id: None,
                     observational_owner: None,
-                    driver: None,
                     carries_request: false,
                     request: None,
                 },
@@ -1757,7 +1850,7 @@ async fn stale_reset_cannot_delete_independent_newer_progress() {
     })
     .unwrap();
     malformed_metadata.pop();
-    assert!(deserialize::<InvocationResultIndexMetadata>(&malformed_metadata).is_err());
+    assert!(decode::<InvocationResultIndexMetadata>(&malformed_metadata).is_err());
     inner
         .set_many(
             "test",
@@ -2407,6 +2500,14 @@ impl OplogService for FakeOplogService {
         _expected_epoch: golem_common::model::ShardEpoch,
     ) -> Result<(), crate::services::oplog::OplogError> {
         Ok(())
+    }
+
+    async fn retention(
+        &self,
+        _owned_agent_id: &OwnedAgentId,
+        _agent_mode: AgentMode,
+    ) -> Result<OplogRetention, UnreadableOplog> {
+        Ok(OplogRetention::FULL)
     }
 
     async fn delete(
@@ -3604,6 +3705,53 @@ fn batch(cursor: &str, examined_keys: u64) -> ScanPage {
 }
 
 #[test]
+async fn invocation_result_index_catches_up_from_the_stored_retained_start() {
+    use crate::services::oplog::retention::test_oplog::{RetainedOplog, dated_entry};
+    use golem_common::model::ShardEpoch;
+
+    let oplog = RetainedOplog::new().await;
+    let _handle = oplog.create(oplog.create_entry(), ShardEpoch(1)).await;
+    let key = idempotency_key("retained");
+    let mut entries = BTreeMap::new();
+    invocation_pair(&mut entries, 4, &key);
+    oplog
+        .add(
+            [dated_entry(2), dated_entry(3)]
+                .into_iter()
+                .chain(entries.into_values()),
+        )
+        .await;
+    oplog.advance(4).await;
+
+    let service = DefaultWorkerService::new(
+        oplog.key_value_storage(),
+        Arc::new(ShardServiceDefault::new()),
+        oplog.service.clone(),
+        Arc::new(IndexTestComponentService),
+        Arc::new(GolemConfig::default()),
+    );
+    let status = invocation_status(5, 0, &[], 0, DeletedRegions::new());
+    let fingerprint = invocation_index_fingerprint();
+    service
+        .catch_up_invocation_result_index(
+            &oplog.owned_agent_id,
+            AgentMode::Durable,
+            fingerprint,
+            &status,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        service
+            .lookup_invocation_result_index(&oplog.owned_agent_id, fingerprint, &status, &key)
+            .await
+            .map(positions_only)
+            .unwrap(),
+        InvocationResultIndexLookup::Found(result_at(5))
+    );
+}
+
+#[test]
 async fn invocation_result_index_keeps_a_result_when_a_later_chunk_withdraws_its_duplicate() {
     let key = idempotency_key("duplicate");
     let mut entries = invocation_entries(&[key]);
@@ -3892,7 +4040,7 @@ async fn a_result_index_field_that_does_not_decode_resets_the_index() {
             "invocation_result",
         )
         .set_raw(
-            namespace,
+            namespace.clone(),
             &invocation_result_index_field(&first),
             &[0xff, 0x00],
         )
@@ -3934,6 +4082,44 @@ async fn a_result_index_field_that_does_not_decode_resets_the_index() {
     assert_eq!(
         positions_only(lookup(first).await),
         InvocationResultIndexLookup::Found(result_at(3))
+    );
+    assert_eq!(
+        positions_only(lookup(second).await),
+        InvocationResultIndexLookup::Found(result_at(5))
+    );
+
+    storage
+        .with_entity("test", "corrupt_result_listing", "invocation_result")
+        .set_raw(namespace, &invocation_result_index_field(&first), &[3])
+        .await
+        .unwrap();
+    assert!(
+        service
+            .list_invocation_result_index(&owned_agent_id, invocation_index_fingerprint(), &status,)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        lookup(second).await,
+        InvocationResultIndexLookup::Incomplete
+    );
+    service
+        .catch_up_invocation_result_index(
+            &owned_agent_id,
+            AgentMode::Durable,
+            invocation_index_fingerprint(),
+            &status,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        positions_only(lookup(first).await),
+        InvocationResultIndexLookup::Found(result_at(3))
+    );
+    assert_eq!(
+        positions_only(lookup(second).await),
+        InvocationResultIndexLookup::Found(result_at(5))
     );
 }
 
