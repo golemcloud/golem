@@ -62,6 +62,8 @@ service RegistryService {
   rpc ResolveAgentTypeName (ResolveAgentTypeNameRequest) returns (ResolveAgentTypeNameResponse);
   // Resolves a retained tool name, including tools that are no longer deployed.
   rpc ResolveToolTypeId (ResolveToolTypeIdRequest) returns (ResolveToolTypeIdResponse);
+  // Fresh standalone invocation only. Discovery and retained-ID lookup never allocate.
+  rpc AllocateImportedToolTypeId (AllocateImportedToolTypeIdRequest) returns (AllocateImportedToolTypeIdResponse);
   // Resolves an agent type of the environment's current deployment by name.
   rpc GetDeployedAgentType (GetDeployedAgentTypeRequest) returns (GetDeployedAgentTypeResponse);
 
@@ -499,6 +501,27 @@ message ResolveTypeIdRequest {
 message ResolveToolTypeIdRequest {
   golem.common.EnvironmentId environment_id = 1;
   string tool_name = 2;
+}
+
+message AllocateImportedToolTypeIdRequest {
+  golem.common.EnvironmentId environment_id = 1;
+  golem.component.ComponentId component_id = 2;
+  uint64 component_revision = 3;
+  string tool_name = 4;
+  repeated string command_path = 5;
+  golem.common.UUID unique = 6;
+  optional string method_name = 7;
+  golem.auth.AuthCtx auth_ctx = 8;
+}
+
+message AllocateImportedToolTypeIdResponse {
+  oneof result {
+    // A retained ID, or a permitted allocation committed by this call.
+    uint32 allowed_type_id = 1;
+    // The exact denied candidate; no row is inserted or reserved for it.
+    uint32 denied_type_id = 2;
+    RegistryServiceError error = 3;
+  }
 }
 
 message ResolveToolTypeIdResponse {

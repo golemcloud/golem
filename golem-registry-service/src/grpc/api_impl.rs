@@ -32,6 +32,13 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use golem_api_grpc::proto::golem::registry::v1::{
+    AllocateImportedToolTypeIdRequest, AllocateImportedToolTypeIdResponse,
+    ResolveAgentTypeNameRequest, ResolveAgentTypeNameResponse, ResolveAgentTypeNameSuccessResponse,
+    ResolveToolTypeIdRequest, ResolveToolTypeIdResponse, ResolveToolTypeIdSuccessResponse,
+    allocate_imported_tool_type_id_response, resolve_agent_type_name_response,
+    resolve_tool_type_id_response,
+};
+use golem_api_grpc::proto::golem::registry::v1::{
     AuthenticateTokenRequest, AuthenticateTokenResponse, AuthenticateTokenSuccessResponse,
     AuthorizeEnvironmentRequest, AuthorizeEnvironmentResponse, BatchGetCardsRequest,
     BatchGetCardsResponse, BatchGetCardsSuccessResponse, BatchGetExistingCardsRequest,
@@ -89,11 +96,6 @@ use golem_api_grpc::proto::golem::registry::v1::{
 };
 use golem_api_grpc::proto::golem::registry::v1::{
     RecordAuditRequest, RecordAuditResponse, record_audit_response,
-};
-use golem_api_grpc::proto::golem::registry::v1::{
-    ResolveAgentTypeNameRequest, ResolveAgentTypeNameResponse, ResolveAgentTypeNameSuccessResponse,
-    ResolveToolTypeIdRequest, ResolveToolTypeIdResponse, ResolveToolTypeIdSuccessResponse,
-    resolve_agent_type_name_response, resolve_tool_type_id_response,
 };
 use golem_common::base_model::api;
 use golem_common::model::account::AccountId;
@@ -271,7 +273,6 @@ impl RegistryServiceGrpcApi {
         request: ResolveMcpImportRequest,
     ) -> Result<Vec<u8>, GrpcApiError> {
         let source = Self::mcp_source(request.source)?;
-        let environment_id = source.environment_id;
         let auth: AuthCtx = request
             .auth_ctx
             .ok_or("missing auth_ctx field")?
@@ -287,7 +288,7 @@ impl RegistryServiceGrpcApi {
                 .resolve_observation(source, auth)
                 .await?
         };
-        let names = observation
+        observation
             .tools
             .iter()
             .map(|tool| {
@@ -303,13 +304,145 @@ impl RegistryServiceGrpcApi {
                     .map_err(McpImportResolverError::Projection)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let json = observation
+        observation
             .to_json()
-            .map_err(|error| GrpcApiError::from(error.to_string()))?;
+            .map_err(|error| GrpcApiError::from(error.to_string()))
+    }
+
+    async fn allocate_imported_tool_type_id_internal(
+        &self,
+        request: AllocateImportedToolTypeIdRequest,
+    ) -> Result<golem_service_base::model::auth::tool_invocation::ToolTypeIdAllocation, GrpcApiError>
+    {
+        use golem_common::model::tool::{ToolBindingOwner, ToolName};
+        use golem_service_base::model::auth::tool_invocation::ImportedToolInvocation;
+        use golem_service_base::model::mcp_import::{
+            McpImportObservation, tool_activation_from_mcp,
+        };
+        let invocation = ImportedToolInvocation {
+            environment_id: request
+                .environment_id
+                .ok_or("missing environment_id field")?
+                .try_into()?,
+            component_id: request
+                .component_id
+                .ok_or("missing component_id field")?
+                .try_into()?,
+            component_revision: request.component_revision.try_into()?,
+            tool_name: ToolName::try_from(request.tool_name)
+                .map_err(McpImportResolverError::Projection)?,
+            command_path: request.command_path,
+            unique: golem_common::model::InvocationId(
+                request.unique.ok_or("missing unique field")?.into(),
+            ),
+            method_name: request.method_name,
+        };
+        if uuid::Uuid::parse_str(invocation.tool_name.as_str()).is_ok() {
+            return Err(McpImportResolverError::Projection(
+                "UUID-shaped projected tool name".into(),
+            )
+            .into());
+        }
+        let auth: AuthCtx = request
+            .auth_ctx
+            .ok_or("missing auth_ctx field")?
+            .try_into()?;
         self.deployment_service
-            .allocate_discovered_tool_type_ids(environment_id, names)
+            .authorize_environment(invocation.environment_id, &auth)
             .await?;
-        Ok(json)
+        let epoch = self
+            .deployment_service
+            .imported_tool_allocation_epoch(invocation.environment_id)
+            .await?;
+        let component = self
+            .component_service
+            .get_deployed_component(invocation.component_id, &AuthCtx::System)
+            .await?;
+        if component.environment_id != invocation.environment_id
+            || component.revision != invocation.component_revision
+        {
+            return Err(McpImportResolverError::Projection(
+                "tool component revision is not deployed in the target environment".into(),
+            )
+            .into());
+        }
+        let state = self
+            .deployment_service
+            .get_current_tool_deployment_state(invocation.environment_id)
+            .await?
+            .ok_or_else(|| {
+                McpImportResolverError::Projection(
+                    "no tool deployment is active for the target".into(),
+                )
+            })?;
+        // Static registrations, including unbound names, never fall through to an import.
+        if state.registered_tools.contains_key(&invocation.tool_name) {
+            return Err(McpImportResolverError::Projection(
+                "tool has a static registration".into(),
+            )
+            .into());
+        }
+        for index in 0..state.mcp_imports.len() {
+            let source = golem_common::model::mcp_import::McpImportSource {
+                environment_id: invocation.environment_id,
+                deployment_revision: state.deployment_revision,
+                import_index: index.try_into().map_err(|_| "too many MCP imports")?,
+                upstream_tool_name: String::new(),
+            };
+            let observation = self
+                .resolve_mcp_import_internal(ResolveMcpImportRequest {
+                    source: Some(
+                        golem_api_grpc::proto::golem::registry::v1::McpImportSource {
+                            environment_id: Some(source.environment_id.into()),
+                            deployment_revision: source.deployment_revision.into(),
+                            import_index: source.import_index,
+                            upstream_tool_name: source.upstream_tool_name.clone(),
+                        },
+                    ),
+                    auth_ctx: Some(auth.clone().into()),
+                    refresh: false,
+                })
+                .await?;
+            let observation =
+                McpImportObservation::from_json(&observation).map_err(|error| error.to_string())?;
+            let Some(tool) = observation
+                .tools
+                .into_iter()
+                .find(|tool| tool.definition.name() == Some(invocation.tool_name.as_str()))
+            else {
+                continue;
+            };
+            let activation = tool_activation_from_mcp(
+                source,
+                observation.protocol_version,
+                tool,
+                &state,
+                &component,
+                &ToolBindingOwner::ComponentBaseline {
+                    component_id: component.id,
+                },
+            )
+            .map_err(McpImportResolverError::Projection)?;
+            let definition = activation
+                .middleware_chain
+                .map(|chain| chain.effective_definition)
+                .unwrap_or(activation.registered_tool.definition);
+            if definition
+                .canonical_command_path(&invocation.command_path)
+                .as_ref()
+                != Some(&invocation.command_path)
+            {
+                return Err(McpImportResolverError::Projection(
+                    "tool command is not canonical or does not exist".into(),
+                )
+                .into());
+            }
+            return Ok(self
+                .deployment_service
+                .allocate_imported_tool_type_id(&invocation, &component, &auth, epoch)
+                .await?);
+        }
+        Err(DeploymentError::ToolNotFound(invocation.tool_name).into())
     }
 
     async fn authenticate_token_internal(
@@ -1743,6 +1876,31 @@ impl golem_api_grpc::proto::golem::registry::v1::registry_service_server::Regist
         };
         Ok(Response::new(ResolveToolTypeIdResponse {
             result: Some(response),
+        }))
+    }
+
+    async fn allocate_imported_tool_type_id(
+        &self,
+        request: Request<AllocateImportedToolTypeIdRequest>,
+    ) -> Result<Response<AllocateImportedToolTypeIdResponse>, Status> {
+        use golem_service_base::model::auth::tool_invocation::ToolTypeIdAllocation;
+        let record = recorded_grpc_api_request!("allocate_imported_tool_type_id",);
+        let result = self
+            .allocate_imported_tool_type_id_internal(request.into_inner())
+            .instrument(record.span.clone())
+            .await
+            .apply(|r| record.result(r));
+        let result = match result {
+            Ok(ToolTypeIdAllocation::Allowed(id)) => {
+                allocate_imported_tool_type_id_response::Result::AllowedTypeId(id.get())
+            }
+            Ok(ToolTypeIdAllocation::Denied(id)) => {
+                allocate_imported_tool_type_id_response::Result::DeniedTypeId(id.get())
+            }
+            Err(error) => allocate_imported_tool_type_id_response::Result::Error(error.into()),
+        };
+        Ok(Response::new(AllocateImportedToolTypeIdResponse {
+            result: Some(result),
         }))
     }
 

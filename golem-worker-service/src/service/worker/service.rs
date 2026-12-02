@@ -550,6 +550,18 @@ impl AgentAccess {
         }
     }
 
+    fn tool_invocation_method_name(&self) -> WorkerResult<Option<&str>> {
+        match self.permissions.as_slice() {
+            [AgentPermission::Agent(AgentVerb::Invoke, AgentResourcePattern::Any)] => Ok(None),
+            [AgentPermission::Agent(AgentVerb::Invoke, AgentResourcePattern::Method(name))] => {
+                Ok(Some(&name.0))
+            }
+            _ => Err(WorkerServiceError::Internal(
+                "fresh tool invocation requires invocation access".into(),
+            )),
+        }
+    }
+
     /// A creation of the agent, which a caller that may invoke `resource` on it may make.
     fn create_agent(resource: AgentResourcePattern) -> Self {
         Self::new(
@@ -1290,40 +1302,31 @@ impl WorkerService {
         access: &AgentAccess,
         surface: Surface,
     ) -> WorkerResult<()> {
+        if !access.is_lookup() {
+            let (operation, checks) =
+                golem_service_base::model::auth::tool_invocation::tool_invocation_authorization(
+                    component,
+                    owner_agent,
+                    ToolName::try_from(tool_name).map_err(WorkerServiceError::TypeChecker)?,
+                    command_path,
+                    access.tool_invocation_method_name()?,
+                )
+                .map_err(WorkerServiceError::TypeChecker)?;
+            self.decide(auth_ctx, access, operation, checks, surface)
+                .await
+                .map_err(AuthServiceError::Unauthorized)?;
+            return Ok(());
+        }
         let owner = agent_owner(component, owner_agent, None);
         let checks = access
             .permissions
             .iter()
             .map(|permission| permission.target(owner.clone()))
             .collect::<Vec<_>>();
-        let operation = ToolName::try_from(tool_name)
-            .map_err(|error| error.to_string())
-            .and_then(|tool_name| {
-                Operation::single(
-                    CatalogOperation::InvokeTool,
-                    Resource::Command(command_path.join(" ")),
-                    DecisionTarget::Tool(ToolTarget {
-                        environment_id: component.environment_id,
-                        tool_name,
-                    }),
-                )
-                .map_err(|error| error.to_string())
-            });
-        let result = match operation {
-            Ok(operation) if !access.is_lookup() => self
-                .decide(auth_ctx, access, operation, vec![checks.into()], surface)
-                .await
-                .map(|_| ()),
-            other => {
-                if let Err(error) = other {
-                    tracing::error!("Tool call {tool_name} has no valid decision request: {error}");
-                }
-                checks
-                    .iter()
-                    .try_for_each(|check| auth_ctx.authorize_permission(check))
-            }
-        };
-        result.map_err(AuthServiceError::Unauthorized)?;
+        checks
+            .iter()
+            .try_for_each(|check| auth_ctx.authorize_permission(check))
+            .map_err(AuthServiceError::Unauthorized)?;
         Ok(())
     }
 
@@ -5460,9 +5463,50 @@ impl WorkerService {
                 auth,
             )
             .await?;
-        let (owner, final_key) = self
-            .standalone_tool_owner(&component, tool_name, &command_path, request_key)
-            .await?;
+        let retained = self.agent_types.tool_type_id(environment_id, &name).await?;
+        let allocation = match retained {
+            Some(type_id) => {
+                golem_service_base::model::auth::tool_invocation::ToolTypeIdAllocation::Allowed(
+                    type_id,
+                )
+            }
+            None if access.is_lookup() => {
+                return Err(WorkerServiceError::TypeChecker(format!(
+                    "tool '{name}' is not registered"
+                )));
+            }
+            None => {
+                self.agent_types
+                    .allocate_imported_tool_type_id(
+                        &golem_service_base::model::auth::tool_invocation::ImportedToolInvocation {
+                            environment_id,
+                            component_id,
+                            component_revision: component.revision,
+                            tool_name: name.clone(),
+                            command_path: command_path.clone(),
+                            unique: StandaloneToolInvocation::for_request(
+                                environment_id,
+                                &name,
+                                &command_path,
+                                request_key,
+                            ),
+                            method_name: access.tool_invocation_method_name()?.map(str::to_string),
+                        },
+                        auth,
+                    )
+                    .await?
+            }
+        };
+        use golem_service_base::model::auth::tool_invocation::ToolTypeIdAllocation;
+        let (ToolTypeIdAllocation::Allowed(type_id) | ToolTypeIdAllocation::Denied(type_id)) =
+            allocation;
+        let (owner, final_key) = Self::standalone_tool_identity(
+            environment_id,
+            type_id,
+            &name,
+            &command_path,
+            request_key,
+        );
         let target = RoutedTarget::fresh_tool_owner(owner, component_id);
         self.authorize_fresh_tool_owner(
             auth,
@@ -5474,6 +5518,11 @@ impl WorkerService {
             surface,
         )
         .await?;
+        if matches!(allocation, ToolTypeIdAllocation::Denied(_)) {
+            return Err(WorkerServiceError::Internal(
+                "tool allocation and ordinary admission decisions disagree".into(),
+            ));
+        }
         Ok((target, component, command_path, final_key))
     }
 
@@ -5508,24 +5557,8 @@ impl WorkerService {
         command_path: &[String],
         request_key: &InvocationRequestKey,
     ) -> (AgentId, Option<IdempotencyKey>) {
-        let unique = match request_key {
-            InvocationRequestKey::External { scope, key } => StandaloneToolInvocation::unique_part(
-                environment_id,
-                name,
-                Some(scope.clone()),
-                &command_path.join(" "),
-                Some(key),
-            ),
-            InvocationRequestKey::Unkeyed(uuid) => InvocationId(*uuid),
-            InvocationRequestKey::Internal(_) | InvocationRequestKey::RouteSession { .. } => {
-                let operation =
-                    golem_common::model::InvocationOperation::tool_operation(name, command_path);
-                InvocationId(uuid::Uuid::new_v5(
-                    &environment_id.0,
-                    request_key.owner_key(&operation).value.as_bytes(),
-                ))
-            }
-        };
+        let unique =
+            StandaloneToolInvocation::for_request(environment_id, name, command_path, request_key);
         (
             AgentId::standalone_tool_invocation(environment_id, type_id, unique),
             Some(IdempotencyKey::new(unique.to_string())),
@@ -12593,6 +12626,19 @@ mod tests {
             } else {
                 assert!(
                     matches!(result, Err(WorkerServiceError::TypeChecker(message)) if message.contains("not bound"))
+                );
+                let invocation = harness
+                    .worker_service
+                    .invoke_tool_rest(
+                        harness.environment_id,
+                        harness.tool_request(),
+                        Some(RestHarness::tool_key()),
+                        scoped_invocation_auth(),
+                        Surface::Rest,
+                    )
+                    .await;
+                assert!(
+                    matches!(invocation, Err(WorkerServiceError::TypeChecker(message)) if message.contains("not bound"))
                 );
             }
             assert!(registry.mcp_requests.lock().unwrap().is_empty());

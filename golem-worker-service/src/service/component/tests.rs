@@ -116,6 +116,10 @@ pub(crate) struct TestRegistry {
     pub(crate) resolution_reads: std::sync::atomic::AtomicUsize,
     pub(crate) mcp_observation: Mutex<Option<Result<McpImportObservation, RegistryServiceError>>>,
     pub(crate) mcp_requests: Mutex<Vec<(McpImportSource, AuthCtx, bool)>>,
+    pub(crate) tool_type_id_allocation:
+        Mutex<Option<golem_service_base::model::auth::tool_invocation::ToolTypeIdAllocation>>,
+    pub(crate) tool_allocation_requests:
+        Mutex<Vec<golem_service_base::model::auth::tool_invocation::ImportedToolInvocation>>,
 }
 
 /// Holds the next deployed lookup after it read the registry state, until the test releases it.
@@ -155,6 +159,8 @@ impl TestRegistry {
             resolution_reads: std::sync::atomic::AtomicUsize::new(0),
             mcp_observation: Mutex::new(None),
             mcp_requests: Mutex::new(Vec::new()),
+            tool_type_id_allocation: Mutex::new(None),
+            tool_allocation_requests: Mutex::new(Vec::new()),
         }
     }
 }
@@ -182,6 +188,39 @@ pub(crate) fn component() -> Component {
 
 #[async_trait]
 impl RegistryService for TestRegistry {
+    async fn resolve_tool_type_id(
+        &self,
+        _: EnvironmentId,
+        _: &golem_common::model::tool::ToolName,
+    ) -> Result<Option<golem_common::model::type_id::TypeId>, RegistryServiceError> {
+        Ok(None)
+    }
+
+    async fn authorize_environment(
+        &self,
+        _: EnvironmentId,
+        _: &AuthCtx,
+    ) -> Result<(), RegistryServiceError> {
+        Ok(())
+    }
+
+    async fn allocate_imported_tool_type_id(
+        &self,
+        invocation: &golem_service_base::model::auth::tool_invocation::ImportedToolInvocation,
+        _: &AuthCtx,
+    ) -> Result<
+        golem_service_base::model::auth::tool_invocation::ToolTypeIdAllocation,
+        RegistryServiceError,
+    > {
+        self.tool_allocation_requests
+            .lock()
+            .unwrap()
+            .push(invocation.clone());
+        self.tool_type_id_allocation.lock().unwrap().ok_or_else(|| {
+            RegistryServiceError::InternalServerError("unexpected tool ID allocation".into())
+        })
+    }
+
     async fn get_tool_deployment_state(
         &self,
         _: EnvironmentId,

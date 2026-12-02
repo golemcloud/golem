@@ -42,7 +42,11 @@ use golem_common::{
     SafeDisplay, error_forwarding,
     model::{deployment::Deployment, environment::EnvironmentId},
 };
+use golem_service_base::model::auth::tool_invocation::{
+    ImportedToolInvocation, ToolTypeIdAllocation,
+};
 use golem_service_base::model::auth::{AuthCtx, AuthorizationError};
+use golem_service_base::model::component::Component;
 use golem_service_base::repo::RepoError;
 use std::sync::Arc;
 
@@ -178,16 +182,28 @@ impl DeploymentService {
             .transpose()
     }
 
-    /// Called only after authorized discovery and complete projection have succeeded.
-    pub(crate) async fn allocate_discovered_tool_type_ids(
+    pub(crate) async fn imported_tool_allocation_epoch(
         &self,
         environment_id: EnvironmentId,
-        names: Vec<ToolName>,
-    ) -> Result<(), DeploymentError> {
-        self.deployment_repo
-            .allocate_environment_tool_type_ids(environment_id.0, names)
-            .await?;
-        Ok(())
+    ) -> Result<i64, DeploymentError> {
+        Ok(self
+            .deployment_repo
+            .get_http_routing_epoch(environment_id.0)
+            .await?)
+    }
+
+    /// Called after selecting and validating one command against trusted deployment metadata.
+    pub(crate) async fn allocate_imported_tool_type_id(
+        &self,
+        invocation: &ImportedToolInvocation,
+        component: &Component,
+        auth: &AuthCtx,
+        expected_epoch: i64,
+    ) -> Result<ToolTypeIdAllocation, DeploymentError> {
+        Ok(self
+            .deployment_repo
+            .allocate_imported_tool_type_id(invocation, component, auth, expected_epoch)
+            .await?)
     }
 
     pub async fn resolve_tool_type_id(

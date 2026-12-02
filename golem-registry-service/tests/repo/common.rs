@@ -15147,11 +15147,32 @@ pub async fn test_environment_type_ids_rollback_and_environment_isolation(deps: 
 
 pub async fn test_environment_discovered_tool_type_ids(deps: &Deps) {
     let env = setup_resolve_env(deps).await;
-    let names = |values: &[&str]| {
-        values
-            .iter()
-            .map(|name| ToolName::try_from(*name).unwrap())
-            .collect()
+    use golem_service_base::model::auth::tool_invocation::{
+        ImportedToolInvocation, ToolTypeIdAllocation,
+    };
+    let registered = deps
+        .full_deployment_repo
+        .list_deployment_agent_types(env.environment_id, 1)
+        .await
+        .unwrap()
+        .remove(0);
+    let component = deps
+        .component_repo
+        .get_by_id_and_revision(registered.component_id, registered.component_revision_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .record
+        .try_into_model()
+        .unwrap();
+    let invocation = |name: &str| ImportedToolInvocation {
+        environment_id: EnvironmentId(env.environment_id),
+        component_id: component.id,
+        component_revision: component.revision,
+        tool_name: ToolName::try_from(name).unwrap(),
+        command_path: Vec::new(),
+        unique: golem_common::model::InvocationId(Uuid::new_v4()),
+        method_name: None,
     };
     let epoch = deps
         .full_deployment_repo
@@ -15159,24 +15180,38 @@ pub async fn test_environment_discovered_tool_type_ids(deps: &Deps) {
         .await
         .unwrap();
     let creation = type_id_deployment(deps, &env, 2, "shared-name").await;
+    let shared_request = invocation("shared-name");
+    let first_request = invocation("discovered-a");
+    let second_request = invocation("discovered-b");
     let (first, second, deployed) = tokio::join!(
-        deps.full_deployment_repo
-            .allocate_environment_tool_type_ids(
-                env.environment_id,
-                names(&["shared-name", "discovered-a"])
-            ),
-        deps.full_deployment_repo
-            .allocate_environment_tool_type_ids(
-                env.environment_id,
-                names(&["shared-name", "discovered-b"])
-            ),
+        deps.full_deployment_repo.allocate_imported_tool_type_id(
+            &first_request,
+            &component,
+            &AuthCtx::System,
+            epoch,
+        ),
+        deps.full_deployment_repo.allocate_imported_tool_type_id(
+            &second_request,
+            &component,
+            &AuthCtx::System,
+            epoch,
+        ),
         deps.full_deployment_repo.deploy(creation, false, epoch),
     );
-    first.unwrap();
-    second.unwrap();
     deployed
         .unwrap()
         .signal_new_events_available(&deps.test_registry_change_notifier());
+    for (request, result) in [(&first_request, first), (&second_request, second)] {
+        match result {
+            Ok(ToolTypeIdAllocation::Allowed(_)) | Err(DeployRepoError::ConcurrentModification) => {
+            }
+            other => panic!("unexpected allocation outcome: {other:?}"),
+        }
+        deps.full_deployment_repo
+            .allocate_imported_tool_type_id(request, &component, &AuthCtx::System, epoch + 1)
+            .await
+            .unwrap();
+    }
     let rows = deps
         .full_deployment_repo
         .list_environment_type_ids(env.environment_id)
@@ -15207,6 +15242,17 @@ pub async fn test_environment_discovered_tool_type_ids(deps: &Deps) {
         Some(shared.type_id),
         "static and discovered names share the retained Tool identity"
     );
+    assert!(matches!(
+        deps.full_deployment_repo
+            .allocate_imported_tool_type_id(
+                &invocation("stale-snapshot"),
+                &component,
+                &AuthCtx::System,
+                epoch,
+            )
+            .await,
+        Err(DeployRepoError::ConcurrentModification),
+    ));
     assert!(
         deps.full_deployment_repo
             .get_environment_tool_type_id(env.environment_id, "never-discovered")
@@ -15227,19 +15273,14 @@ pub async fn test_environment_discovered_tool_type_ids(deps: &Deps) {
             .await
             .unwrap(),
         epoch + 1,
-        "discovery shares deployment's row lock but does not mutate the routing epoch"
+        "admission shares deployment's row lock but does not mutate the routing epoch"
     );
-    deps.full_deployment_repo
-        .allocate_environment_tool_type_ids(env.environment_id, names(&[]))
-        .await
-        .unwrap();
-    deps.full_deployment_repo
-        .allocate_environment_tool_type_ids(
-            env.environment_id,
-            names(&["shared-name", "discovered-a"]),
-        )
-        .await
-        .unwrap();
+    for request in [&shared_request, &first_request] {
+        deps.full_deployment_repo
+            .allocate_imported_tool_type_id(request, &component, &AuthCtx::System, epoch + 1)
+            .await
+            .unwrap();
+    }
     assert_eq!(
         deps.full_deployment_repo
             .list_environment_type_ids(env.environment_id)
@@ -15256,7 +15297,7 @@ pub async fn test_environment_discovered_tool_type_ids(deps: &Deps) {
         .unwrap()
         .signal_new_events_available(&deps.test_registry_change_notifier());
     deps.full_deployment_repo
-        .allocate_environment_tool_type_ids(env.environment_id, names(&["shared-name"]))
+        .allocate_imported_tool_type_id(&shared_request, &component, &AuthCtx::System, epoch + 2)
         .await
         .unwrap();
     assert_eq!(

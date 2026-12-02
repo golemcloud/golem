@@ -72,6 +72,24 @@ async fn standalone_tool_invoke_calls_an_mcp_imported_tool() {
     .unwrap();
     assert!(ctx.cli([flag::YES, cmd::DEPLOY]).await.success_or_dump());
 
+    let missing = ctx
+        .cli([
+            "--format",
+            "json",
+            "invocation",
+            "get",
+            "--tool",
+            "legacy-ping",
+            "--command",
+            "",
+            "--idempotency-key",
+            "fresh-mcp-smoke",
+        ])
+        .await;
+    assert!(!missing.success());
+    assert!(says(&missing, "No invocation matches the idempotency key"));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
     let output = ctx
         .cli_with_input(
             [
@@ -82,6 +100,8 @@ async fn standalone_tool_invoke_calls_an_mcp_imported_tool() {
                 "invoke",
                 "--component",
                 "standalone-mcp:owner",
+                "--idempotency-key",
+                "fresh-mcp-smoke",
                 "--stdout",
                 "--output",
                 "mcp-stdout.txt",
@@ -107,6 +127,36 @@ async fn standalone_tool_invoke_calls_an_mcp_imported_tool() {
         ),
         "{document}"
     );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let public_id = document["invocationId"].as_str().unwrap();
+    let found = ctx
+        .cli(["--format", "json", "invocation", "get", public_id])
+        .await;
+    assert!(found.success_or_dump());
+    let found = found.stdout_json::<Value>().pop().unwrap();
+    assert_eq!(found["summary"]["invocationId"], public_id);
+    assert_eq!(found["summary"]["state"], "completed");
+    assert_eq!(found["result"]["type"], "Tool");
+    assert!(!found["result"]["result"].is_null(), "{found}");
+    let keyed = ctx
+        .cli([
+            "--format",
+            "json",
+            "invocation",
+            "get",
+            "--tool",
+            "legacy-ping",
+            "--command",
+            "",
+            "--idempotency-key",
+            "fresh-mcp-smoke",
+        ])
+        .await;
+    assert!(keyed.success_or_dump());
+    let keyed = keyed.stdout_json::<Value>().pop().unwrap();
+    assert_eq!(keyed["summary"]["invocationId"], public_id);
+    assert_eq!(keyed["result"], found["result"]);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 
     let manifest = std::fs::read_to_string(ctx.cwd_path_join("golem.yaml")).unwrap();

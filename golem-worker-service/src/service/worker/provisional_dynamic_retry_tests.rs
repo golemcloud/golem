@@ -2,6 +2,7 @@
 mod provisional_dynamic_retry_tests {
     use super::*;
     use crate::service::worker::test_audit::{TestAuditSink, audit_into};
+    use golem_api_grpc::proto::golem::worker::ExternalToolInvocation;
     use golem_common::model::authority::CatalogOperation;
     use golem_common::model::mcp_import::McpImportSource;
     use golem_mcp_import::tool::{Limits, ProjectedTool};
@@ -10,6 +11,155 @@ mod provisional_dynamic_retry_tests {
     use golem_service_base::model::mcp_import::McpImportObservation;
     use std::sync::atomic::Ordering;
     use test_r::test;
+
+    #[test]
+    async fn unallocated_dynamic_tool_denial_uses_ordinary_audit_and_never_dispatches() {
+        for surface in [Surface::Rest, Surface::Attach] {
+            for (ordinary_allows, audit_fails) in [(false, false), (false, true), (true, false)] {
+                let (mut harness, registry) = mcp_description_harness(false, false).await;
+                let sink = if audit_fails {
+                    TestAuditSink::failing()
+                } else {
+                    TestAuditSink::keeping()
+                };
+                harness.worker_service.audit = audit_into(sink.clone());
+                *registry.tool_type_id_allocation.lock().unwrap() = Some(
+                    golem_service_base::model::auth::tool_invocation::ToolTypeIdAllocation::Denied(
+                        7u32.try_into().unwrap(),
+                    ),
+                );
+                harness.worker_service.agent_types = Arc::new(AgentTypeResolver::new(
+                    registry.clone(),
+                    1,
+                    Duration::from_secs(60),
+                    Duration::from_secs(60),
+                ));
+                *registry.mcp_observation.lock().unwrap() = Some(Ok(McpImportObservation {
+                    source: McpImportSource {
+                        environment_id: harness.environment_id,
+                        deployment_revision: DeploymentRevision::INITIAL,
+                        import_index: 0,
+                        upstream_tool_name: String::new(),
+                    },
+                    protocol_version: "2025-06-18".into(),
+                    tools: vec![ProjectedTool::new(
+                        &serde_json::json!({"name":"upstream-weather", "inputSchema":{"type":"object", "properties":{}, "additionalProperties":false}}),
+                        "weather", Limits::default(),
+                    ).unwrap()],
+                    diagnostics: vec![],
+                }));
+                let auth = if ordinary_allows {
+                    scoped_invocation_auth()
+                } else {
+                    auth_ctx_with_permissions(vec![PermissionTarget::Environment(ClassPermissionTarget {
+                        owner: golem_common::model::card::owner::EnvironmentOwnerPattern::AnyEnvironments,
+                        verb: Some(golem_common::model::card::EnvironmentVerb::View),
+                        resource: golem_common::model::card::EnvironmentResourcePattern::Any,
+                    })])
+                };
+                let result = match surface {
+                    Surface::Rest => {
+                        let mut request = harness.tool_request();
+                        request.command_path.clear();
+                        harness
+                            .worker_service
+                            .invoke_tool_rest(
+                                harness.environment_id,
+                                request,
+                                Some(RestHarness::tool_key()),
+                                auth,
+                                surface,
+                            )
+                            .await
+                            .map(|_| ())
+                    }
+                    Surface::Attach => harness
+                        .worker_service
+                        .invoke_agent_session(
+                            InvocationStart {
+                                environment_id: Some(harness.environment_id.into()),
+                                component_id: Some(harness.component_id.into()),
+                                mode:
+                                    golem_api_grpc::proto::golem::worker::AgentInvocationMode::Await
+                                        as i32,
+                                method_name: Some("run".into()),
+                                external_tool: Some(ExternalToolInvocation {
+                                    tool_name: "weather".into(),
+                                    fresh_owner: true,
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            },
+                            Box::pin(stream::empty()),
+                            false,
+                            auth,
+                            surface,
+                        )
+                        .await
+                        .map(|_| ()),
+                    _ => unreachable!(),
+                };
+                match result.unwrap_err() {
+                    WorkerServiceError::Internal(error) if ordinary_allows => {
+                        assert!(error.contains("decisions disagree"))
+                    }
+                    WorkerServiceError::AuthError(AuthServiceError::Unauthorized(_))
+                        if !ordinary_allows => {}
+                    other => panic!("unexpected refusal: {other:?}"),
+                }
+                {
+                    let requests = registry.tool_allocation_requests.lock().unwrap();
+                    assert_eq!(requests.len(), 1);
+                    assert_eq!(requests[0].environment_id, harness.environment_id);
+                    assert_eq!(requests[0].component_id, harness.component_id);
+                    assert_eq!(requests[0].tool_name.as_str(), "weather");
+                    assert!(requests[0].command_path.is_empty());
+                    assert_eq!(
+                        requests[0].method_name.as_deref(),
+                        match surface {
+                            Surface::Rest => None,
+                            Surface::Attach => Some("run"),
+                            _ => unreachable!(),
+                        }
+                    );
+                }
+                let records = sink.records();
+                if ordinary_allows || audit_fails {
+                    assert!(records.is_empty());
+                } else {
+                    assert_eq!(records.len(), 1);
+                    assert_eq!(records[0].surface, surface.label());
+                    assert_eq!(records[0].operation, CatalogOperation::InvokeTool.name());
+                    assert_ne!(records[0].outcome, AuditOutcome::Allowed);
+                }
+                assert!(
+                    harness
+                        .worker_client
+                        .invocation_session_starts
+                        .lock()
+                        .unwrap()
+                        .is_empty()
+                );
+                if ordinary_allows {
+                    let lookup = harness.worker_service.invoke_agent_session(
+                        InvocationStart {
+                            environment_id: Some(harness.environment_id.into()),
+                            component_id: Some(harness.component_id.into()),
+                            mode: golem_api_grpc::proto::golem::worker::AgentInvocationMode::Lookup as i32,
+                            idempotency_key: Some(RestHarness::tool_key().into()),
+                            external_tool: Some(ExternalToolInvocation { tool_name: "weather".into(), fresh_owner: true, ..Default::default() }),
+                            ..Default::default()
+                        },
+                        Box::pin(stream::empty()), false, scoped_invocation_auth(), surface,
+                    ).await;
+                    assert!(
+                        matches!(lookup, Err(WorkerServiceError::TypeChecker(message)) if message.contains("not registered"))
+                    );
+                    assert_eq!(registry.tool_allocation_requests.lock().unwrap().len(), 1);
+                }
+            }
+        }
+    }
 
     #[test]
     async fn accepted_dynamic_tool_retry_survives_unavailable_discovery() {
