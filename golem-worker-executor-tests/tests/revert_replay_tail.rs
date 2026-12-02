@@ -22,8 +22,11 @@ use golem_common::model::{AgentStatus, OplogIndex};
 use golem_common::schema::FromSchema;
 use golem_common::{agent_key, data_value};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
+use golem_test_framework::dsl::SETTLE_TIMEOUT;
 use golem_test_framework::dsl::TestDsl;
+use golem_test_framework::dsl::poll_until;
 use golem_worker_executor::services::card::{CardService, CardState};
+use golem_worker_executor_test_utils::Teardown;
 use golem_worker_executor_test_utils::{
     LastUniqueId, PrecompiledComponent, TestCardService, TestContext, TestExecutorOverrides,
     WorkerExecutorTestDependencies, initial_card, start_with_overrides,
@@ -165,7 +168,7 @@ async fn replay_tail_revert_records_and_authorizes_the_resolved_index(
         .await?;
     executor.resume(&caller_id, true).await?;
     executor
-        .wait_for_status(&caller_id, AgentStatus::Idle, Duration::from_secs(30))
+        .wait_for_status(&caller_id, AgentStatus::Idle, SETTLE_TIMEOUT)
         .await?;
     let after = executor.get_oplog(&caller_id, OplogIndex::INITIAL).await?;
     let start = after
@@ -254,7 +257,7 @@ async fn revert_resolution_errors_survive_replay_tail_and_reconstruction(
             .await?;
         executor.resume(&caller_id, true).await?;
         executor
-            .wait_for_status(&caller_id, AgentStatus::Idle, Duration::from_secs(30))
+            .wait_for_status(&caller_id, AgentStatus::Idle, SETTLE_TIMEOUT)
             .await?;
         let after = executor.get_oplog(&caller_id, OplogIndex::INITIAL).await?;
         let start = after
@@ -290,8 +293,7 @@ async fn revert_resolution_errors_survive_replay_tail_and_reconstruction(
                 }),
             )
             .await?;
-        drop(executor);
-        let executor = start_with_overrides(deps, &context, Default::default()).await?;
+        let executor = executor.restart(Teardown::Drop).await?;
         executor
             .invoke_and_await_agent(
                 &component,
@@ -329,8 +331,7 @@ async fn revert_resolution_errors_survive_replay_tail_and_reconstruction(
             target_after.last().unwrap().oplog_index
         );
         // Reconstruct the completed failure too, not just its incomplete Start.
-        drop(executor);
-        let executor = start_with_overrides(deps, &context, Default::default()).await?;
+        let executor = executor.restart(Teardown::Drop).await?;
         executor
             .invoke_and_await_agent(
                 &component,
@@ -354,8 +355,11 @@ pub(crate) async fn settled_oplog(
     executor: &(impl TestDsl + Sync),
     agent_id: &golem_common::model::OwnedAgentId,
 ) -> anyhow::Result<Vec<golem_common::model::oplog::PublicOplogEntryWithIndex>> {
-    tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
+    poll_until(
+        SETTLE_TIMEOUT,
+        Duration::from_millis(50),
+        "every finished invocation to settle",
+        || async {
             let oplog = executor.get_oplog(agent_id, OplogIndex::INITIAL).await?;
             let finished = oplog
                 .iter()
@@ -365,11 +369,12 @@ pub(crate) async fn settled_oplog(
                 .iter()
                 .filter(|e| matches!(e.entry, PublicOplogEntry::AgentInvocationSettled(_)))
                 .count();
-            if finished == settled {
-                return Ok(oplog);
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await?
+            Ok(if finished == settled {
+                Ok(oplog)
+            } else {
+                Err(format!("{finished} finished, {settled} settled"))
+            })
+        },
+    )
+    .await
 }

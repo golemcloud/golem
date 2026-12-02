@@ -13,21 +13,36 @@
 // limitations under the License.
 
 use crate::Tracing;
+use futures::StreamExt;
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     ResolveRevertLastInvocationsRequest, RevertWorkerRequest,
     resolve_revert_last_invocations_response, revert_worker_response,
 };
+use golem_common::model::PromiseId;
+use golem_common::model::agent::AgentMode;
 use golem_common::model::agent::{RevertLastInvocations, RevertToOplogIndex, RevertWorkerTarget};
 use golem_common::model::component::{ComponentRevision, PluginInstallationId};
+use golem_common::model::component::{InstalledPlugin, PluginPriority};
+use golem_common::model::environment_plugin_grant::EnvironmentPluginGrantId;
+use golem_common::model::oplog::OplogEntry;
+use golem_common::model::oplog::PublicAgentInvocation;
 use golem_common::model::oplog::PublicOplogEntry;
+use golem_common::model::plugin_registration::PluginRegistrationId;
 use golem_common::model::{AgentStatus, OplogIndex};
+use golem_common::serialization::{decode, serialize};
 use golem_common::{agent_key, data_value};
+use golem_test_framework::dsl::SETTLE_TIMEOUT;
 use golem_test_framework::dsl::{TestDsl, UpdateCounts};
+use golem_test_framework::dsl::{poll_until, within};
+use golem_worker_executor::services::golem_config::OplogConfig;
+use golem_worker_executor::storage::indexed::sqlite::SqliteIndexedStorage;
+use golem_worker_executor::storage::indexed::{IndexedStorageLabelledApi, IndexedStorageNamespace};
 use golem_worker_executor_test_utils::callers;
 use golem_worker_executor_test_utils::{
     ComponentServiceOutage, LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides,
     WorkerExecutorTestDependencies, start, start_with_overrides,
 };
+use golem_worker_executor_test_utils::{sqlite_storage_config, start_with_oplog_config};
 use log::info;
 use pretty_assertions::{assert_eq, assert_ne};
 use std::sync::Arc;
@@ -65,20 +80,6 @@ async fn revert_validates_delivery_snapshots_only_in_its_retained_prefix(
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use futures::StreamExt;
-    use golem_common::model::agent::AgentMode;
-    use golem_common::model::component::{InstalledPlugin, PluginPriority};
-    use golem_common::model::environment_plugin_grant::EnvironmentPluginGrantId;
-    use golem_common::model::oplog::OplogEntry;
-    use golem_common::model::plugin_registration::PluginRegistrationId;
-    use golem_common::serialization::{decode, serialize};
-    use golem_worker_executor::services::golem_config::OplogConfig;
-    use golem_worker_executor::storage::indexed::sqlite::SqliteIndexedStorage;
-    use golem_worker_executor::storage::indexed::{
-        IndexedStorageLabelledApi, IndexedStorageNamespace,
-    };
-    use golem_worker_executor_test_utils::{sqlite_storage_config, start_with_oplog_config};
-
     let context = TestContext::new(last_unique_id);
     let executor = start_with_oplog_config(
         deps,
@@ -229,8 +230,9 @@ async fn self_revert_is_rejected_without_stopping_the_agent(
         ("revert_last_invocations_result", 1u64),
         ("revert_last_invocations_result", u64::MAX),
     ] {
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(30),
+        let result = within(
+            SETTLE_TIMEOUT,
+            "the invocation",
             executor.invoke_and_await_agent(
                 &component,
                 &agent,
@@ -608,9 +610,6 @@ async fn count_based_revert_of_an_invocation_with_background_work(
     case: &str,
     settle_first: bool,
 ) -> anyhow::Result<()> {
-    use golem_common::model::PromiseId;
-    use golem_common::model::oplog::PublicAgentInvocation;
-
     let context = TestContext::new(last_unique_id);
     let executor = start_with_overrides(
         deps,
@@ -693,20 +692,26 @@ async fn count_based_revert_of_an_invocation_with_background_work(
                 _ => None,
             })
             .expect("add_after_release started");
-        let settled = tokio::time::timeout(std::time::Duration::from_secs(30), async {
-            loop {
+        let settled = poll_until(
+            SETTLE_TIMEOUT,
+            std::time::Duration::from_millis(50),
+            "the settlement of add_after_release",
+            || async {
                 let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
-                if oplog.iter().any(|entry| {
-                    matches!(&entry.entry,
-                        PublicOplogEntry::AgentInvocationSettled(settled)
-                            if settled.invocation_id == invocation)
-                }) {
-                    return Ok::<_, anyhow::Error>(oplog);
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            }
-        })
-        .await??;
+                Ok(
+                    if oplog.iter().any(|entry| {
+                        matches!(&entry.entry,
+                            PublicOplogEntry::AgentInvocationSettled(settled)
+                                if settled.invocation_id == invocation)
+                    }) {
+                        Ok(oplog)
+                    } else {
+                        Err("the invocation has not settled".to_string())
+                    },
+                )
+            },
+        )
+        .await?;
         assert_ne!(
             settled.last().map(|entry| entry.oplog_index),
             resolved_tail,
@@ -840,8 +845,6 @@ async fn revert_failed_worker(
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use golem_common::data_value;
-
     let context = TestContext::new(last_unique_id);
     let executor = start(deps, &context).await?;
 
@@ -901,8 +904,6 @@ async fn revert_failed_worker_to_invoke_of_failed_invocation(
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use golem_common::data_value;
-
     let context = TestContext::new(last_unique_id);
     let executor = start(deps, &context).await?;
 
@@ -975,8 +976,6 @@ async fn revert_auto_update(
     #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use golem_common::data_value;
-
     let context = TestContext::new(last_unique_id);
     let executor = start(deps, &context).await?;
 
@@ -1325,8 +1324,11 @@ async fn revert_to_an_automatic_update_without_a_strategy_ignores_its_unavailabl
 
     // The start writes the strategy entry after the admission entry, then fails to get the
     // target.
-    let pending_updates = tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        loop {
+    let pending_updates = poll_until(
+        SETTLE_TIMEOUT,
+        std::time::Duration::from_millis(50),
+        "two pending updates and a refused component request",
+        || async {
             let pending_updates = executor
                 .get_oplog(&worker_id, before_update.next())
                 .await?
@@ -1334,13 +1336,17 @@ async fn revert_to_an_automatic_update_without_a_strategy_ignores_its_unavailabl
                 .filter(|entry| matches!(entry.entry, PublicOplogEntry::PendingUpdate(_)))
                 .map(|entry| entry.oplog_index)
                 .collect::<Vec<_>>();
-            if pending_updates.len() >= 2 && outage.refused() > 0 {
-                break anyhow::Ok(pending_updates);
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-    })
-    .await??;
+            Ok(if pending_updates.len() >= 2 && outage.refused() > 0 {
+                Ok(pending_updates)
+            } else {
+                Err(format!(
+                    "pending updates {pending_updates:?}, {} refused",
+                    outage.refused()
+                ))
+            })
+        },
+    )
+    .await?;
     let admission = pending_updates[0];
 
     executor

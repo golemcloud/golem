@@ -23,15 +23,16 @@ use golem_api_grpc::proto::golem::worker::{
 };
 use golem_common::model::AgentStatus;
 use golem_common::model::account::AccountId;
-use golem_common::model::agent::ParsedAgentKey;
-use golem_common::model::component::ComponentDto;
 use golem_common::model::durable_stream::StreamTerminal;
 use golem_common::model::oplog::{OplogIndex, PublicAgentInvocation, PublicOplogEntry};
 use golem_common::model::{IdempotencyKey, OwnedAgentId, PromiseId};
-use golem_common::schema::{FromSchema, SchemaValue, TypedSchemaValue};
+use golem_common::schema::{SchemaValue, TypedSchemaValue};
 use golem_common::{agent_key, data_value};
+use golem_test_framework::dsl::SETTLE_TIMEOUT;
 use golem_test_framework::dsl::TestDsl;
+use golem_test_framework::dsl::{poll_until, within};
 use golem_worker_executor::services::golem_config::SnapshotPolicy;
+use golem_worker_executor_test_utils::Teardown;
 use golem_worker_executor_test_utils::{
     LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides, TestWorkerExecutor,
     WorkerExecutorTestDependencies, callers, start, start_with_overrides,
@@ -41,6 +42,7 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
 inherit_test_dep!(LastUniqueId);
@@ -57,19 +59,6 @@ inherit_test_dep!(
     PrecompiledComponent
 );
 inherit_test_dep!(Tracing);
-
-async fn invoke<T: FromSchema>(
-    executor: &(impl TestDsl + Sync),
-    component: &ComponentDto,
-    agent: &ParsedAgentKey,
-    method: &str,
-    params: TypedSchemaValue,
-) -> anyhow::Result<T> {
-    executor
-        .invoke_and_await_agent(component, agent, method, params)
-        .await?
-        .into_typed::<T>()
-}
 
 /// The agent type reports `serial = false`. An invocation and the background work spawned by an
 /// earlier invocation update the same agent value, and a real restart replays that value with
@@ -102,52 +91,49 @@ async fn a_non_serial_agent_shares_its_value_with_its_background_work(
 
     let agent = agent_key!("SharedTally", context.redis_prefix());
     executor.start_agent(&component.id, agent.clone()).await?;
-    let release: PromiseId = invoke(
-        &executor,
-        &component,
-        &agent,
-        "create_release",
-        data_value!(),
-    )
-    .await?;
+    let release: PromiseId = executor
+        .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+        .await?;
 
-    let total: u64 = invoke(
-        &executor,
-        &component,
-        &agent,
-        "add_when_released",
-        data_value!(Option::<PromiseId>::None, 3u64),
-    )
-    .await?;
+    let total: u64 = executor
+        .invoke_and_await_typed(
+            &component,
+            &agent,
+            "add_when_released",
+            data_value!(Option::<PromiseId>::None, 3u64),
+        )
+        .await?;
     assert_eq!(total, 3);
-    let returned: String = invoke(
-        &executor,
-        &component,
-        &agent,
-        "add_in_background",
-        data_value!(release.clone(), 4u64),
-    )
-    .await?;
+    let returned: String = executor
+        .invoke_and_await_typed(
+            &component,
+            &agent,
+            "add_in_background",
+            data_value!(release.clone(), 4u64),
+        )
+        .await?;
     assert_eq!(returned, "returned");
 
     executor
         .complete_promise(&component.environment_id, &release, vec![1])
         .await?;
-    let total: u64 = invoke(
-        &executor,
-        &component,
-        &agent,
-        "add_when_released",
-        data_value!(Option::<PromiseId>::None, 5u64),
-    )
-    .await?;
+    let total: u64 = executor
+        .invoke_and_await_typed(
+            &component,
+            &agent,
+            "add_when_released",
+            data_value!(Option::<PromiseId>::None, 5u64),
+        )
+        .await?;
     assert_eq!(total, 12);
 
-    drop(executor);
-    let executor = start(deps, &context).await?;
-    let total: u64 = invoke(&executor, &component, &agent, "total", data_value!()).await?;
-    let additions: Vec<u64> =
-        invoke(&executor, &component, &agent, "additions", data_value!()).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
+    let total: u64 = executor
+        .invoke_and_await_typed(&component, &agent, "total", data_value!())
+        .await?;
+    let additions: Vec<u64> = executor
+        .invoke_and_await_typed(&component, &agent, "additions", data_value!())
+        .await?;
     assert_eq!(total, 12);
     assert_eq!(additions, vec![3, 4, 5]);
 
@@ -257,31 +243,29 @@ async fn a_call_during_the_constructor_starts_after_its_result(
         let agent = agent.clone();
         async move { executor.start_agent(&component.id, agent).await }
     });
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    let promise_start = loop {
-        let promise_start = executor
-            .get_oplog(&agent_id, OplogIndex::INITIAL)
-            .await
-            .ok()
-            .and_then(|oplog| {
-                oplog.into_iter().find_map(|entry| match &entry.entry {
-                    PublicOplogEntry::Start(start)
-                        if start.function_name.ends_with("create_promise") =>
-                    {
-                        Some(entry.oplog_index)
-                    }
-                    _ => None,
-                })
-            });
-        if let Some(promise_start) = promise_start {
-            break promise_start;
-        }
-        anyhow::ensure!(
-            tokio::time::Instant::now() < deadline,
-            "the constructor did not create its promise"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    };
+    let promise_start = poll_until(
+        Duration::from_secs(30),
+        Duration::from_millis(10),
+        "the promise of the constructor",
+        || async {
+            let promise_start = executor
+                .get_oplog(&agent_id, OplogIndex::INITIAL)
+                .await
+                .ok()
+                .and_then(|oplog| {
+                    oplog.into_iter().find_map(|entry| match &entry.entry {
+                        PublicOplogEntry::Start(start)
+                            if start.function_name.ends_with("create_promise") =>
+                        {
+                            Some(entry.oplog_index)
+                        }
+                        _ => None,
+                    })
+                });
+            Ok(promise_start.ok_or_else(|| "no create_promise call".to_string()))
+        },
+    )
+    .await?;
     let release = PromiseId {
         agent_id: agent_id.agent_id,
         fingerprint: executor.get_worker_metadata(&agent_id).await?.fingerprint,
@@ -291,30 +275,35 @@ async fn a_call_during_the_constructor_starts_after_its_result(
         let executor = executor.clone();
         let component = component.clone();
         let agent = agent.clone();
-        async move { invoke::<bool>(&executor, &component, &agent, "constructed", data_value!()).await }
+        async move {
+            executor
+                .invoke_and_await_typed::<bool>(&component, &agent, "constructed", data_value!())
+                .await
+        }
     });
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    loop {
-        let oplog = executor.get_oplog(&agent_id, OplogIndex::INITIAL).await?;
-        if oplog.iter().any(|entry| {
-            matches!(&entry.entry, PublicOplogEntry::PendingAgentInvocation(params)
-                if matches!(&params.invocation, PublicAgentInvocation::AgentMethodInvocation(call)
-                    if call.method_name == "constructed"))
-        }) {
+    poll_until(
+        Duration::from_secs(30),
+        Duration::from_millis(10),
+        "the acceptance of the call",
+        || async {
+            let oplog = executor.get_oplog(&agent_id, OplogIndex::INITIAL).await?;
+            if !oplog.iter().any(|entry| {
+                matches!(&entry.entry, PublicOplogEntry::PendingAgentInvocation(params)
+                    if matches!(&params.invocation, PublicAgentInvocation::AgentMethodInvocation(call)
+                        if call.method_name == "constructed"))
+            }) {
+                return Ok(Err("the call is not pending".to_string()));
+            }
             assert!(
                 method_invocations(&executor, &agent_id, "constructed")
                     .await?
                     .is_empty(),
                 "the call started while the constructor ran"
             );
-            break;
-        }
-        anyhow::ensure!(
-            tokio::time::Instant::now() < deadline,
-            "the call was not accepted"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+            Ok(Ok(()))
+        },
+    )
+    .await?;
     assert!(!construction.is_finished(), "the constructor did not wait");
 
     executor
@@ -336,9 +325,12 @@ async fn a_call_during_the_constructor_starts_after_its_result(
     };
     check_order(&executor).await?;
 
-    drop(executor);
-    let executor = start(deps, &context).await?;
-    assert!(invoke::<bool>(&executor, &component, &agent, "constructed", data_value!()).await?);
+    let executor = executor.restart(Teardown::Drop).await?;
+    assert!(
+        executor
+            .invoke_and_await_typed::<bool>(&component, &agent, "constructed", data_value!())
+            .await?
+    );
     check_order(&executor).await?;
 
     drop(executor);
@@ -368,7 +360,9 @@ async fn a_call_during_a_manual_update_snapshot_load_starts_after_the_load(
         .await?;
     let agent = agent_key!("SharedUpdateTest");
     let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
-    let total: u64 = invoke(&executor, &component, &agent, "add", data_value!(5u64)).await?;
+    let total: u64 = executor
+        .invoke_and_await_typed(&component, &agent, "add", data_value!(5u64))
+        .await?;
     assert_eq!(total, 5);
     let updated = executor
         .update_component(&component.id, "it_agent_update_v3_release")
@@ -377,50 +371,57 @@ async fn a_call_during_a_manual_update_snapshot_load_starts_after_the_load(
     executor
         .manual_update_worker(&agent_id, updated.revision, false)
         .await?;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    loop {
-        let oplog = executor.get_oplog(&agent_id, OplogIndex::INITIAL).await?;
-        let update_started = oplog
-            .iter()
-            .any(|entry| matches!(entry.entry, PublicOplogEntry::PendingUpdate(_)));
-        if update_started {
-            break;
-        }
-        anyhow::ensure!(
-            tokio::time::Instant::now() < deadline,
-            "the manual update did not save its snapshot"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    poll_until(
+        Duration::from_secs(30),
+        Duration::from_millis(10),
+        "the snapshot of the manual update",
+        || async {
+            let oplog = executor.get_oplog(&agent_id, OplogIndex::INITIAL).await?;
+            let update_started = oplog
+                .iter()
+                .any(|entry| matches!(entry.entry, PublicOplogEntry::PendingUpdate(_)));
+            Ok(if update_started {
+                Ok(())
+            } else {
+                Err("no pending update".to_string())
+            })
+        },
+    )
+    .await?;
     let call = tokio::spawn({
         let executor = executor.clone();
         let component = component.clone();
         let agent = agent.clone();
-        async move { invoke::<u64>(&executor, &component, &agent, "total", data_value!()).await }
+        async move {
+            executor
+                .invoke_and_await_typed::<u64>(&component, &agent, "total", data_value!())
+                .await
+        }
     });
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    loop {
-        let oplog = executor.get_oplog(&agent_id, OplogIndex::INITIAL).await?;
-        let accepted = oplog.iter().any(|entry| {
-            matches!(&entry.entry, PublicOplogEntry::PendingAgentInvocation(params)
-                if matches!(&params.invocation, PublicAgentInvocation::AgentMethodInvocation(call)
-                    if call.method_name == "total"))
-        });
-        if accepted {
+    poll_until(
+        Duration::from_secs(30),
+        Duration::from_millis(10),
+        "the acceptance of the call",
+        || async {
+            let oplog = executor.get_oplog(&agent_id, OplogIndex::INITIAL).await?;
+            let accepted = oplog.iter().any(|entry| {
+                matches!(&entry.entry, PublicOplogEntry::PendingAgentInvocation(params)
+                    if matches!(&params.invocation, PublicAgentInvocation::AgentMethodInvocation(call)
+                        if call.method_name == "total"))
+            });
+            if !accepted {
+                return Ok(Err("the call is not pending".to_string()));
+            }
             assert!(
                 !oplog
                     .iter()
                     .any(|entry| matches!(entry.entry, PublicOplogEntry::SuccessfulUpdate(_))),
                 "the update ended before the call arrived, so the test shows nothing"
             );
-            break;
-        }
-        anyhow::ensure!(
-            tokio::time::Instant::now() < deadline,
-            "the call was not accepted"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+            Ok(Ok(()))
+        },
+    )
+    .await?;
 
     assert_eq!(call.await??, 5, "the call ran before the snapshot load");
     let check_order = async |executor: &TestWorkerExecutor| -> anyhow::Result<()> {
@@ -440,12 +441,17 @@ async fn a_call_during_a_manual_update_snapshot_load_starts_after_the_load(
         Ok(())
     };
     check_order(&executor).await?;
-    assert!(invoke::<bool>(&executor, &component, &agent, "loaded", data_value!()).await?);
+    assert!(
+        executor
+            .invoke_and_await_typed::<bool>(&component, &agent, "loaded", data_value!())
+            .await?
+    );
 
-    drop(executor);
-    let executor = start(deps, &context).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     assert_eq!(
-        invoke::<u64>(&executor, &component, &agent, "total", data_value!()).await?,
+        executor
+            .invoke_and_await_typed::<u64>(&component, &agent, "total", data_value!())
+            .await?,
         5
     );
     check_order(&executor).await?;
@@ -475,14 +481,9 @@ async fn a_second_invocation_runs_and_returns_while_the_first_waits(
         .await?;
     let agent = agent_key!("SharedTally", context.redis_prefix());
     let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
-    let release: PromiseId = invoke(
-        &executor,
-        &component,
-        &agent,
-        "create_release",
-        data_value!(),
-    )
-    .await?;
+    let release: PromiseId = executor
+        .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+        .await?;
 
     let account_a = AccountId::new();
     let account_b = AccountId::new();
@@ -504,18 +505,26 @@ async fn a_second_invocation_runs_and_returns_while_the_first_waits(
                 .into_typed::<String>()
         }
     });
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    while observed_invocations(&executor, &agent_id).await?.is_empty() {
-        anyhow::ensure!(
-            tokio::time::Instant::now() < deadline,
-            "the first invocation did not start"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    poll_until(
+        Duration::from_secs(30),
+        Duration::from_millis(50),
+        "the start of the first invocation",
+        || async {
+            Ok(
+                if observed_invocations(&executor, &agent_id).await?.is_empty() {
+                    Err("no observed invocation".to_string())
+                } else {
+                    Ok(())
+                },
+            )
+        },
+    )
+    .await?;
 
     // B must not wait for A: A's promise is completed only after B returned.
-    let second = tokio::time::timeout(
-        Duration::from_secs(30),
+    let second = within(
+        SETTLE_TIMEOUT,
+        "the second invocation, which must not wait for the first",
         executor.invoke_and_await_agent_as_caller(
             &component,
             &agent,
@@ -524,8 +533,7 @@ async fn a_second_invocation_runs_and_returns_while_the_first_waits(
             data_value!(Option::<PromiseId>::None, 2u64),
         ),
     )
-    .await
-    .map_err(|_| anyhow::anyhow!("the second invocation waited for the first"))??
+    .await??
     .into_typed::<String>()?;
     assert!(!first.is_finished(), "the first invocation did not wait");
 
@@ -559,11 +567,13 @@ async fn a_second_invocation_runs_and_returns_while_the_first_waits(
         "B reads its own caller: {b_caller}"
     );
 
-    drop(executor);
-    let executor = start(deps, &context).await?;
-    let total: u64 = invoke(&executor, &component, &agent, "total", data_value!()).await?;
-    let additions: Vec<u64> =
-        invoke(&executor, &component, &agent, "additions", data_value!()).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
+    let total: u64 = executor
+        .invoke_and_await_typed(&component, &agent, "total", data_value!())
+        .await?;
+    let additions: Vec<u64> = executor
+        .invoke_and_await_typed(&component, &agent, "additions", data_value!())
+        .await?;
     assert_eq!(total, 3);
     assert_eq!(additions, vec![2, 1]);
 
@@ -594,14 +604,9 @@ async fn a_new_invocation_starts_where_the_guest_blocks(
         .await?;
     let agent = agent_key!("SharedTally", context.redis_prefix());
     let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
-    let release: PromiseId = invoke(
-        &executor,
-        &component,
-        &agent,
-        "create_release",
-        data_value!(),
-    )
-    .await?;
+    let release: PromiseId = executor
+        .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+        .await?;
 
     let first = tokio::spawn({
         let executor = executor.clone();
@@ -609,29 +614,38 @@ async fn a_new_invocation_starts_where_the_guest_blocks(
         let agent = agent.clone();
         let release = release.clone();
         async move {
-            invoke::<u64>(
-                &executor,
-                &component,
-                &agent,
-                "spin_then_wait",
-                data_value!(SPINS, release),
-            )
-            .await
+            executor
+                .invoke_and_await_typed::<u64>(
+                    &component,
+                    &agent,
+                    "spin_then_wait",
+                    data_value!(SPINS, release),
+                )
+                .await
         }
     });
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    while method_invocations(&executor, &agent_id, "spin_then_wait")
-        .await?
-        .is_empty()
-    {
-        anyhow::ensure!(
-            tokio::time::Instant::now() < deadline,
-            "the first invocation did not start"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    poll_until(
+        Duration::from_secs(30),
+        Duration::from_millis(10),
+        "the start of spin_then_wait",
+        || async {
+            Ok(
+                if method_invocations(&executor, &agent_id, "spin_then_wait")
+                    .await?
+                    .is_empty()
+                {
+                    Err("spin_then_wait has not started".to_string())
+                } else {
+                    Ok(())
+                },
+            )
+        },
+    )
+    .await?;
 
-    let seen: u64 = invoke(&executor, &component, &agent, "add_spins", data_value!()).await?;
+    let seen: u64 = executor
+        .invoke_and_await_typed(&component, &agent, "add_spins", data_value!())
+        .await?;
     assert_eq!(seen, SPINS, "B started before A blocked");
     assert!(!first.is_finished(), "the first invocation did not wait");
     executor
@@ -639,10 +653,10 @@ async fn a_new_invocation_starts_where_the_guest_blocks(
         .await?;
     assert_eq!(first.await??, SPINS);
 
-    drop(executor);
-    let executor = start(deps, &context).await?;
-    let additions: Vec<u64> =
-        invoke(&executor, &component, &agent, "additions", data_value!()).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
+    let additions: Vec<u64> = executor
+        .invoke_and_await_typed(&component, &agent, "additions", data_value!())
+        .await?;
     assert_eq!(additions, vec![SPINS]);
 
     drop(executor);
@@ -672,47 +686,54 @@ async fn agent_level_work_runs_after_the_last_invocation_settled(
         .await?;
     let agent = agent_key!("SharedTally", context.redis_prefix());
     let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
-    let left: String = invoke(
-        &executor,
-        &component,
-        &agent,
-        "leave_waiter",
-        data_value!(300u64, 5u64),
-    )
-    .await?;
+    let left: String = executor
+        .invoke_and_await_typed(
+            &component,
+            &agent,
+            "leave_waiter",
+            data_value!(300u64, 5u64),
+        )
+        .await?;
     assert_eq!(left, "returned");
-    let woken: u64 = invoke(&executor, &component, &agent, "wake_waiters", data_value!()).await?;
+    let woken: u64 = executor
+        .invoke_and_await_typed(&component, &agent, "wake_waiters", data_value!())
+        .await?;
     assert_eq!(woken, 1);
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        let oplog = executor.get_oplog(&agent_id, OplogIndex::INITIAL).await?;
-        let timer = oplog.iter().find_map(|entry| match &entry.entry {
-            PublicOplogEntry::Start(params) if params.function_name.ends_with("wait-for") => {
-                Some(entry.oplog_index)
-            }
-            _ => None,
-        });
-        let ended = timer.is_some_and(|start| {
-            oplog.iter().any(|entry| {
-                matches!(&entry.entry, PublicOplogEntry::End(params) if params.start_index == start)
+    poll_until(
+        Duration::from_secs(10),
+        Duration::from_millis(100),
+        "the timer of the woken background work to complete without another invocation",
+        || async {
+            let oplog = executor.get_oplog(&agent_id, OplogIndex::INITIAL).await?;
+            let timer = oplog.iter().find_map(|entry| match &entry.entry {
+                PublicOplogEntry::Start(params) if params.function_name.ends_with("wait-for") => {
+                    Some(entry.oplog_index)
+                }
+                _ => None,
+            });
+            let ended = timer.is_some_and(|start| {
+                oplog.iter().any(|entry| {
+                    matches!(&entry.entry, PublicOplogEntry::End(params) if params.start_index == start)
+                })
+            });
+            Ok(if ended {
+                Ok(())
+            } else {
+                Err(format!("the timer started at {timer:?} has not ended"))
             })
-        });
-        if ended {
-            break;
-        }
-        anyhow::ensure!(
-            tokio::time::Instant::now() < deadline,
-            "the woken background work's timer did not complete without another invocation"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    let total: u64 = invoke(&executor, &component, &agent, "total", data_value!()).await?;
+        },
+    )
+    .await?;
+    let total: u64 = executor
+        .invoke_and_await_typed(&component, &agent, "total", data_value!())
+        .await?;
     assert_eq!(total, 5);
 
-    drop(executor);
-    let executor = start(deps, &context).await?;
-    let total: u64 = invoke(&executor, &component, &agent, "total", data_value!()).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
+    let total: u64 = executor
+        .invoke_and_await_typed(&component, &agent, "total", data_value!())
+        .await?;
     assert_eq!(total, 5, "the restarted agent replays the woken work once");
 
     drop(executor);
@@ -743,14 +764,9 @@ async fn overlapping_filesystem_effects_replay_in_their_recorded_order(
         .await?;
     let agent = agent_key!("SharedTally", context.redis_prefix());
     let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
-    let release: PromiseId = invoke(
-        &executor,
-        &component,
-        &agent,
-        "create_release",
-        data_value!(),
-    )
-    .await?;
+    let release: PromiseId = executor
+        .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+        .await?;
 
     let spawn_invocation = |method: &'static str, params: TypedSchemaValue| {
         let executor = executor.clone();
@@ -770,20 +786,8 @@ async fn overlapping_filesystem_effects_replay_in_their_recorded_order(
         "count_directories",
         data_value!(release.clone(), "w".to_string(), ROUNDS),
     );
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    while method_invocations(&executor, &agent_id, "make_directories")
-        .await?
-        .is_empty()
-        || method_invocations(&executor, &agent_id, "count_directories")
-            .await?
-            .is_empty()
-    {
-        anyhow::ensure!(
-            tokio::time::Instant::now() < deadline,
-            "the two invocations did not start"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    wait_for_started(&executor, &agent_id, "make_directories", 1).await?;
+    wait_for_started(&executor, &agent_id, "count_directories", 1).await?;
     executor
         .complete_promise(&component.environment_id, &release, vec![1])
         .await?;
@@ -874,16 +878,10 @@ async fn overlapping_filesystem_effects_replay_in_their_recorded_order(
         "each probe finds the directories whose creation has an earlier ordering point"
     );
 
-    drop(executor);
-    let executor = start(deps, &context).await?;
-    let replayed: Vec<u64> = invoke(
-        &executor,
-        &component,
-        &agent,
-        "directory_counts",
-        data_value!(),
-    )
-    .await?;
+    let executor = executor.restart(Teardown::Drop).await?;
+    let replayed: Vec<u64> = executor
+        .invoke_and_await_typed(&component, &agent, "directory_counts", data_value!())
+        .await?;
     assert_eq!(
         replayed, counts,
         "replay applies the effects in the recorded order"
@@ -927,14 +925,9 @@ async fn a_synchronous_listing_beside_async_effects_replays_after_a_restart(
         .await?;
     let agent = agent_key!("SharedTally", context.redis_prefix());
     let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
-    let release: PromiseId = invoke(
-        &executor,
-        &component,
-        &agent,
-        "create_release",
-        data_value!(),
-    )
-    .await?;
+    let release: PromiseId = executor
+        .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+        .await?;
 
     let spawn_invocation = |method: &'static str, params: TypedSchemaValue| {
         let executor = executor.clone();
@@ -954,20 +947,8 @@ async fn a_synchronous_listing_beside_async_effects_replays_after_a_restart(
         "list_directories",
         data_value!(release.clone(), "w".to_string(), ROUNDS),
     );
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    while method_invocations(&executor, &agent_id, "make_directories")
-        .await?
-        .is_empty()
-        || method_invocations(&executor, &agent_id, "list_directories")
-            .await?
-            .is_empty()
-    {
-        anyhow::ensure!(
-            tokio::time::Instant::now() < deadline,
-            "the two invocations did not start"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    wait_for_started(&executor, &agent_id, "make_directories", 1).await?;
+    wait_for_started(&executor, &agent_id, "list_directories", 1).await?;
     executor
         .complete_promise(&component.environment_id, &release, vec![1])
         .await?;
@@ -1017,16 +998,10 @@ async fn a_synchronous_listing_beside_async_effects_replays_after_a_restart(
         "each listing counts the creations whose ordering points lie before its own"
     );
 
-    drop(executor);
-    let executor = start(deps, &context).await?;
-    let replayed: Vec<u64> = invoke(
-        &executor,
-        &component,
-        &agent,
-        "directory_counts",
-        data_value!(),
-    )
-    .await?;
+    let executor = executor.restart(Teardown::Drop).await?;
+    let replayed: Vec<u64> = executor
+        .invoke_and_await_typed(&component, &agent, "directory_counts", data_value!())
+        .await?;
     assert_eq!(
         replayed, counts,
         "replay reaches the end with the same counts"
@@ -1061,14 +1036,9 @@ async fn preview2_stream_reads_beside_async_effects_replay_after_a_restart(
         .await?;
     let agent = agent_key!("SharedTally", context.redis_prefix());
     let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
-    let release: PromiseId = invoke(
-        &executor,
-        &component,
-        &agent,
-        "create_release",
-        data_value!(),
-    )
-    .await?;
+    let release: PromiseId = executor
+        .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+        .await?;
 
     let spawn_invocation = |method: &'static str, params: TypedSchemaValue| {
         let executor = executor.clone();
@@ -1084,31 +1054,12 @@ async fn preview2_stream_reads_beside_async_effects_replay_after_a_restart(
         "grow_file",
         data_value!(release.clone(), "grown".to_string(), SIZE),
     );
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    while method_invocations(&executor, &agent_id, "grow_file")
-        .await?
-        .is_empty()
-    {
-        anyhow::ensure!(
-            tokio::time::Instant::now() < deadline,
-            "the grower did not start"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    wait_for_started(&executor, &agent_id, "grow_file", 1).await?;
     let reader = spawn_invocation(
         "measure_file",
         data_value!(release.clone(), "grown".to_string(), ROUNDS),
     );
-    while method_invocations(&executor, &agent_id, "measure_file")
-        .await?
-        .is_empty()
-    {
-        anyhow::ensure!(
-            tokio::time::Instant::now() < deadline,
-            "the reader did not start"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    wait_for_started(&executor, &agent_id, "measure_file", 1).await?;
     executor
         .complete_promise(&component.environment_id, &release, vec![1])
         .await?;
@@ -1181,10 +1132,10 @@ async fn preview2_stream_reads_beside_async_effects_replay_after_a_restart(
         .filter(|entry| matches!(entry.entry, PublicOplogEntry::FilesystemOrderingPoint(_)))
         .count();
 
-    drop(executor);
-    let executor = start(deps, &context).await?;
-    let replayed: Vec<u64> =
-        invoke(&executor, &component, &agent, "file_lengths", data_value!()).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
+    let replayed: Vec<u64> = executor
+        .invoke_and_await_typed(&component, &agent, "file_lengths", data_value!())
+        .await?;
     assert_eq!(replayed, lengths, "replay reads the same lengths");
     let replayed_points = executor
         .get_oplog(&agent_id, OplogIndex::INITIAL)
@@ -1225,14 +1176,9 @@ async fn preview3_stream_reads_and_writes_replay_in_their_recorded_order(
         .await?;
     let agent = agent_key!("SharedTally", context.redis_prefix());
     let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
-    let release: PromiseId = invoke(
-        &executor,
-        &component,
-        &agent,
-        "create_release",
-        data_value!(),
-    )
-    .await?;
+    let release: PromiseId = executor
+        .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+        .await?;
 
     let spawn_invocation = |method: &'static str, params: TypedSchemaValue| {
         let executor = executor.clone();
@@ -1248,31 +1194,12 @@ async fn preview3_stream_reads_and_writes_replay_in_their_recorded_order(
         "append_bytes",
         data_value!(release.clone(), "appended".to_string(), SIZE),
     );
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    while method_invocations(&executor, &agent_id, "append_bytes")
-        .await?
-        .is_empty()
-    {
-        anyhow::ensure!(
-            tokio::time::Instant::now() < deadline,
-            "the writer did not start"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    wait_for_started(&executor, &agent_id, "append_bytes", 1).await?;
     let reader = spawn_invocation(
         "read_lengths",
         data_value!(release.clone(), "appended".to_string(), ROUNDS),
     );
-    while method_invocations(&executor, &agent_id, "read_lengths")
-        .await?
-        .is_empty()
-    {
-        anyhow::ensure!(
-            tokio::time::Instant::now() < deadline,
-            "the reader did not start"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    wait_for_started(&executor, &agent_id, "read_lengths", 1).await?;
     executor
         .complete_promise(&component.environment_id, &release, vec![1])
         .await?;
@@ -1364,10 +1291,10 @@ async fn preview3_stream_reads_and_writes_replay_in_their_recorded_order(
         .filter(|entry| matches!(entry.entry, PublicOplogEntry::FilesystemOrderingPoint(_)))
         .count();
 
-    drop(executor);
-    let executor = start(deps, &context).await?;
-    let replayed: Vec<u64> =
-        invoke(&executor, &component, &agent, "file_lengths", data_value!()).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
+    let replayed: Vec<u64> = executor
+        .invoke_and_await_typed(&component, &agent, "file_lengths", data_value!())
+        .await?;
     assert_eq!(replayed, lengths, "replay reads the same lengths");
     let replayed_points = executor
         .get_oplog(&agent_id, OplogIndex::INITIAL)
@@ -1409,49 +1336,47 @@ async fn a_recovered_invocation_keeps_writing_through_its_open_file_streams(
         .await?;
     let agent = agent_key!("SharedTally", context.redis_prefix());
     let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
-    let release: PromiseId = invoke(
-        &executor,
-        &component,
-        &agent,
-        "create_release",
-        data_value!(),
-    )
-    .await?;
+    let release: PromiseId = executor
+        .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+        .await?;
     let key = IdempotencyKey::fresh();
     let params = || data_value!(release.clone(), "handover".to_string(), HALF);
     executor
         .invoke_agent_with_key(&component, &agent, &key, "write_across_release", params())
         .await?;
     // A waits for the release once its promise wait is committed.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    loop {
-        executor.commit_oplog(&agent_id.agent_id).await?;
-        let oplog = executor.get_oplog(&agent_id, OplogIndex::INITIAL).await?;
-        if oplog.iter().any(|entry| {
-            matches!(
-                &entry.entry,
-                PublicOplogEntry::Start(parameters)
-                    if parameters.function_name == "golem::api::get_promise_result"
-            )
-        }) {
-            break;
-        }
-        anyhow::ensure!(
-            tokio::time::Instant::now() < deadline,
-            "the writer did not reach its promise wait"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-
-    drop(executor);
-    let executor = start(deps, &context).await?;
-
-    let total: u64 = tokio::time::timeout(
+    poll_until(
         Duration::from_secs(30),
-        invoke(&executor, &component, &agent, "total", data_value!()),
+        Duration::from_millis(50),
+        "the promise wait of the writer",
+        || async {
+            executor.commit_oplog(&agent_id.agent_id).await?;
+            let oplog = executor.get_oplog(&agent_id, OplogIndex::INITIAL).await?;
+            Ok(
+                if oplog.iter().any(|entry| {
+                    matches!(
+                        &entry.entry,
+                        PublicOplogEntry::Start(parameters)
+                            if parameters.function_name == "golem::api::get_promise_result"
+                    )
+                }) {
+                    Ok(())
+                } else {
+                    Err("no promise wait".to_string())
+                },
+            )
+        },
     )
-    .await
-    .map_err(|_| anyhow::anyhow!("a new invocation waited for the recovered writer"))??;
+    .await?;
+
+    let executor = executor.restart(Teardown::Drop).await?;
+
+    let total: u64 = within(
+        SETTLE_TIMEOUT,
+        "a new invocation, which must not wait for the recovered writer",
+        executor.invoke_and_await_typed(&component, &agent, "total", data_value!()),
+    )
+    .await??;
     assert_eq!(total, 0);
 
     executor
@@ -1485,14 +1410,15 @@ async fn a_recovered_invocation_keeps_writing_through_its_open_file_streams(
         "the writer never failed"
     );
 
-    drop(executor);
-    let executor = start(deps, &context).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     let replayed = executor
         .invoke_and_await_agent_with_key(&component, &agent, &key, "write_across_release", params())
         .await?
         .into_typed::<Vec<u64>>()?;
     assert_eq!(replayed, sizes);
-    let total: u64 = invoke(&executor, &component, &agent, "total", data_value!()).await?;
+    let total: u64 = executor
+        .invoke_and_await_typed(&component, &agent, "total", data_value!())
+        .await?;
     assert_eq!(total, 0);
     let ordering_points = |oplog: &[golem_common::model::oplog::PublicOplogEntryWithIndex]| {
         oplog
@@ -1536,14 +1462,9 @@ async fn a_recovered_invocation_keeps_waiting_while_a_new_one_runs(
         .await?;
     let agent = agent_key!("SharedTally", context.redis_prefix());
     let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
-    let release: PromiseId = invoke(
-        &executor,
-        &component,
-        &agent,
-        "create_release",
-        data_value!(),
-    )
-    .await?;
+    let release: PromiseId = executor
+        .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+        .await?;
 
     let first_key = IdempotencyKey::fresh();
     executor
@@ -1555,31 +1476,36 @@ async fn a_recovered_invocation_keeps_waiting_while_a_new_one_runs(
             data_value!(Some(release.clone()), 1u64),
         )
         .await?;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    while observed_invocations(&executor, &agent_id).await?.is_empty() {
-        anyhow::ensure!(
-            tokio::time::Instant::now() < deadline,
-            "the first invocation did not start"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    poll_until(
+        Duration::from_secs(30),
+        Duration::from_millis(50),
+        "the start of the first invocation",
+        || async {
+            Ok(
+                if observed_invocations(&executor, &agent_id).await?.is_empty() {
+                    Err("no observed invocation".to_string())
+                } else {
+                    Ok(())
+                },
+            )
+        },
+    )
+    .await?;
 
-    drop(executor);
-    let executor = start(deps, &context).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
 
     // B must not wait for the recovered A: A's promise is completed only after B returned.
-    let second: String = tokio::time::timeout(
-        Duration::from_secs(30),
-        invoke(
-            &executor,
+    let second: String = within(
+        SETTLE_TIMEOUT,
+        "the second invocation, which must not wait for the recovered first one",
+        executor.invoke_and_await_typed(
             &component,
             &agent,
             "observe_when_released",
             data_value!(Option::<PromiseId>::None, 2u64),
         ),
     )
-    .await
-    .map_err(|_| anyhow::anyhow!("the second invocation waited for the recovered first one"))??;
+    .await??;
 
     executor
         .complete_promise(&component.environment_id, &release, vec![1])
@@ -1609,9 +1535,12 @@ async fn a_recovered_invocation_keeps_waiting_while_a_new_one_runs(
     );
     assert_eq!(first.split_once(' ').expect("id and caller").0, a_id);
     assert_eq!(second.split_once(' ').expect("id and caller").0, b_id);
-    let total: u64 = invoke(&executor, &component, &agent, "total", data_value!()).await?;
-    let additions: Vec<u64> =
-        invoke(&executor, &component, &agent, "additions", data_value!()).await?;
+    let total: u64 = executor
+        .invoke_and_await_typed(&component, &agent, "total", data_value!())
+        .await?;
+    let additions: Vec<u64> = executor
+        .invoke_and_await_typed(&component, &agent, "additions", data_value!())
+        .await?;
     assert_eq!(total, 3);
     assert_eq!(additions, vec![2, 1]);
 
@@ -1626,15 +1555,20 @@ async fn wait_for_started(
     method: &str,
     count: usize,
 ) -> anyhow::Result<()> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    while method_invocations(executor, agent_id, method).await?.len() < count {
-        anyhow::ensure!(
-            tokio::time::Instant::now() < deadline,
-            "{count} invocations of {method} did not start"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    Ok(())
+    poll_until(
+        Duration::from_secs(30),
+        Duration::from_millis(50),
+        format!("{count} started invocations of {method}"),
+        || async {
+            let started = method_invocations(executor, agent_id, method).await?.len();
+            Ok(if started < count {
+                Err(format!("{started} started"))
+            } else {
+                Ok(())
+            })
+        },
+    )
+    .await
 }
 
 /// The running bound: with `max_running_invocations_per_agent = 2`, a third invocation stays
@@ -1662,22 +1596,12 @@ async fn a_third_invocation_waits_for_a_free_running_slot(
         .await?;
     let agent = agent_key!("SharedTally", context.redis_prefix());
     let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
-    let release_a: PromiseId = invoke(
-        &executor,
-        &component,
-        &agent,
-        "create_release",
-        data_value!(),
-    )
-    .await?;
-    let release_b: PromiseId = invoke(
-        &executor,
-        &component,
-        &agent,
-        "create_release",
-        data_value!(),
-    )
-    .await?;
+    let release_a: PromiseId = executor
+        .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+        .await?;
+    let release_b: PromiseId = executor
+        .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+        .await?;
 
     let (key_a, key_b, key_c) = (
         IdempotencyKey::fresh(),
@@ -1735,8 +1659,9 @@ async fn a_third_invocation_waits_for_a_free_running_slot(
         a_finished < c_started && b_started < c_started && c_started < b_finished,
         "C starts after A ended and while B waits: A finished {a_finished}, B {b_started}..{b_finished}, C started {c_started}"
     );
-    let additions: Vec<u64> =
-        invoke(&executor, &component, &agent, "additions", data_value!()).await?;
+    let additions: Vec<u64> = executor
+        .invoke_and_await_typed(&component, &agent, "additions", data_value!())
+        .await?;
     assert_eq!(additions, vec![1, 4, 2]);
 
     drop(executor);
@@ -1762,22 +1687,12 @@ async fn two_recovered_invocations_finish_once_each(
         .await?;
     let agent = agent_key!("SharedTally", context.redis_prefix());
     let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
-    let release_a: PromiseId = invoke(
-        &executor,
-        &component,
-        &agent,
-        "create_release",
-        data_value!(),
-    )
-    .await?;
-    let release_b: PromiseId = invoke(
-        &executor,
-        &component,
-        &agent,
-        "create_release",
-        data_value!(),
-    )
-    .await?;
+    let release_a: PromiseId = executor
+        .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+        .await?;
+    let release_b: PromiseId = executor
+        .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+        .await?;
     let (key_a, key_b) = (IdempotencyKey::fresh(), IdempotencyKey::fresh());
     for (key, release, amount) in [(&key_a, &release_a, 1u64), (&key_b, &release_b, 2u64)] {
         executor
@@ -1792,8 +1707,7 @@ async fn two_recovered_invocations_finish_once_each(
     }
     wait_for_started(&executor, &agent_id, "observe_when_released", 2).await?;
 
-    drop(executor);
-    let executor = start(deps, &context).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
 
     // B's promise first: completion order differs from start order.
     for (key, release, amount) in [(&key_b, &release_b, 2u64), (&key_a, &release_a, 1u64)] {
@@ -1811,17 +1725,18 @@ async fn two_recovered_invocations_finish_once_each(
             .await?;
     }
 
-    let additions: Vec<u64> =
-        invoke(&executor, &component, &agent, "additions", data_value!()).await?;
+    let additions: Vec<u64> = executor
+        .invoke_and_await_typed(&component, &agent, "additions", data_value!())
+        .await?;
     assert_eq!(additions, vec![2, 1]);
     assert_each_invocation_finished_once(&executor, &agent_id).await?;
 
     // A second restart replays the interleaved history: the same additions in the same order,
     // and no invocation finishes again.
-    drop(executor);
-    let executor = start(deps, &context).await?;
-    let replayed: Vec<u64> =
-        invoke(&executor, &component, &agent, "additions", data_value!()).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
+    let replayed: Vec<u64> = executor
+        .invoke_and_await_typed(&component, &agent, "additions", data_value!())
+        .await?;
     assert_eq!(replayed, additions);
     assert_each_invocation_finished_once(&executor, &agent_id).await?;
 
@@ -1876,14 +1791,9 @@ async fn retry_policy_changes_of_overlapping_invocations_survive_a_restart(
     let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
     let mut releases = Vec::new();
     for _ in 0..4 {
-        let release: PromiseId = invoke(
-            &executor,
-            &component,
-            &agent,
-            "create_release",
-            data_value!(),
-        )
-        .await?;
+        let release: PromiseId = executor
+            .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+            .await?;
         releases.push(release);
     }
     let changes = [
@@ -1933,13 +1843,13 @@ async fn retry_policy_changes_of_overlapping_invocations_survive_a_restart(
     wait_for_started(&executor, &agent_id, REMOVE, 1).await?;
     wait_for_started(&executor, &agent_id, SET, 3).await?;
 
-    drop(executor);
-    let executor = start(deps, &context).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
     release_and_await(&executor, 3).await?;
     release_and_await(&executor, 2).await?;
 
-    let names: Vec<String> =
-        invoke(&executor, &component, &agent, "policy_names", data_value!()).await?;
+    let names: Vec<String> = executor
+        .invoke_and_await_typed(&component, &agent, "policy_names", data_value!())
+        .await?;
     assert_eq!(
         names
             .into_iter()
@@ -2057,30 +1967,20 @@ async fn serial_flip_survives_a_restart(
         SerialFlip::ToSerial => agent_key!("OverlapFlipBackTest"),
     };
     let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
-    let release_a: PromiseId = invoke(
-        &executor,
-        &component,
-        &agent,
-        "create_release",
-        data_value!(),
-    )
-    .await?;
-    let release_b: PromiseId = invoke(
-        &executor,
-        &component,
-        &agent,
-        "create_release",
-        data_value!(),
-    )
-    .await?;
-    let _: u64 = invoke(
-        &executor,
-        &component,
-        &agent,
-        "add_when_released",
-        data_value!(None::<PromiseId>, 1u64),
-    )
-    .await?;
+    let release_a: PromiseId = executor
+        .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+        .await?;
+    let release_b: PromiseId = executor
+        .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+        .await?;
+    let _: u64 = executor
+        .invoke_and_await_typed(
+            &component,
+            &agent,
+            "add_when_released",
+            data_value!(None::<PromiseId>, 1u64),
+        )
+        .await?;
     executor
         .wait_for_snapshot_after(&agent_id, OplogIndex::INITIAL, Duration::from_secs(30))
         .await?;
@@ -2141,8 +2041,9 @@ async fn serial_flip_survives_a_restart(
             .await?;
     }
 
-    let additions: Vec<u64> =
-        invoke(&executor, &component, &agent, "additions", data_value!()).await?;
+    let additions: Vec<u64> = executor
+        .invoke_and_await_typed(&component, &agent, "additions", data_value!())
+        .await?;
     let invocations = method_invocations(&executor, &agent_id, "add_when_released").await?;
     let [
         _,
@@ -2190,14 +2091,9 @@ async fn a_serial_agent_starts_the_next_invocation_after_the_first_ends(
         .await?;
     let agent = agent_key!("Tally", context.redis_prefix());
     let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
-    let release: PromiseId = invoke(
-        &executor,
-        &component,
-        &agent,
-        "create_release",
-        data_value!(),
-    )
-    .await?;
+    let release: PromiseId = executor
+        .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+        .await?;
     let (key_a, key_b) = (IdempotencyKey::fresh(), IdempotencyKey::fresh());
     executor
         .invoke_agent_with_key(
@@ -2217,26 +2113,7 @@ async fn a_serial_agent_starts_the_next_invocation_after_the_first_ends(
             data_value!(Option::<PromiseId>::None, 2u64),
         )
         .await?;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    while !executor
-        .get_oplog(&agent_id, OplogIndex::INITIAL)
-        .await?
-        .iter()
-        .any(|entry| {
-            matches!(
-                &entry.entry,
-                PublicOplogEntry::AgentInvocationStarted(params)
-                    if matches!(&params.invocation, PublicAgentInvocation::AgentMethodInvocation(call)
-                        if call.method_name == "add_when_released")
-            )
-        })
-    {
-        anyhow::ensure!(
-            tokio::time::Instant::now() < deadline,
-            "the first invocation did not start"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    wait_for_started(&executor, &agent_id, "add_when_released", 1).await?;
 
     executor
         .complete_promise(&component.environment_id, &release, vec![1])
@@ -2317,24 +2194,27 @@ async fn two_invocations_on_long_timers_suspend_and_both_resume(
     executor
         .wait_for_status(&agent_id, AgentStatus::Suspended, Duration::from_secs(15))
         .await?;
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while executor.worker_is_loaded(&agent_id).await {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .map_err(|_| anyhow::anyhow!("the suspended agent did not unload"))?;
+    within(
+        Duration::from_secs(5),
+        "the suspended agent to unload",
+        async {
+            while executor.worker_is_loaded(&agent_id).await {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        },
+    )
+    .await?;
     anyhow::ensure!(
         started.elapsed() < Duration::from_secs(12),
         "the agent suspended only after the earlier deadline"
     );
 
-    let total: u64 = tokio::time::timeout(
+    let total: u64 = within(
         Duration::from_secs(10),
-        invoke(&executor, &component, &agent, "total", data_value!()),
+        "a call to the suspended agent, which must not wait for the timers",
+        executor.invoke_and_await_typed(&component, &agent, "total", data_value!()),
     )
-    .await
-    .map_err(|_| anyhow::anyhow!("a call to the suspended agent waited for the timers"))??;
+    .await??;
     assert_eq!(total, 0);
 
     let a: u64 = executor
@@ -2359,8 +2239,9 @@ async fn two_invocations_on_long_timers_suspend_and_both_resume(
         .into_typed()?;
     assert_eq!((a, b), (1, 3));
     assert!(started.elapsed() >= Duration::from_secs(20));
-    let additions: Vec<u64> =
-        invoke(&executor, &component, &agent, "additions", data_value!()).await?;
+    let additions: Vec<u64> = executor
+        .invoke_and_await_typed(&component, &agent, "additions", data_value!())
+        .await?;
     assert_eq!(additions, vec![1, 2]);
 
     drop(executor);
@@ -2387,14 +2268,9 @@ async fn a_trap_in_one_invocation_stops_every_running_invocation(
         .await?;
     let agent = agent_key!("SharedTally", context.redis_prefix());
     let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
-    let release: PromiseId = invoke(
-        &executor,
-        &component,
-        &agent,
-        "create_release",
-        data_value!(),
-    )
-    .await?;
+    let release: PromiseId = executor
+        .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+        .await?;
     let a = tokio::spawn({
         let executor = executor.clone();
         let component = component.clone();
@@ -2425,9 +2301,8 @@ async fn a_trap_in_one_invocation_stops_every_running_invocation(
         b.to_string().contains("trap_when_released traps"),
         "B gets its trap: {b}"
     );
-    let a = tokio::time::timeout(Duration::from_secs(30), a)
-        .await
-        .map_err(|_| anyhow::anyhow!("A kept waiting after B's trap"))??
+    let a = within(SETTLE_TIMEOUT, "the result of A after B's trap", a)
+        .await??
         .expect_err("B's trap stops A");
     assert!(
         a.to_string().contains("trap_when_released traps"),
@@ -2487,14 +2362,9 @@ async fn an_interrupt_stops_every_running_invocation(
         .await?;
     let agent = agent_key!("SharedTally", context.redis_prefix());
     let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
-    let release: PromiseId = invoke(
-        &executor,
-        &component,
-        &agent,
-        "create_release",
-        data_value!(),
-    )
-    .await?;
+    let release: PromiseId = executor
+        .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+        .await?;
     let waiters = [1u64, 2u64].map(|amount| {
         let executor = executor.clone();
         let component = component.clone();
@@ -2515,11 +2385,12 @@ async fn an_interrupt_stops_every_running_invocation(
 
     executor.interrupt(&agent_id).await?;
     for (amount, waiter) in [1u64, 2u64].into_iter().zip(waiters) {
-        let result = tokio::time::timeout(Duration::from_secs(30), waiter)
-            .await
-            .map_err(|_| {
-                anyhow::anyhow!("invocation {amount} kept waiting after the interrupt")
-            })??;
+        let result = within(
+            SETTLE_TIMEOUT,
+            format!("the result of invocation {amount} after the interrupt"),
+            waiter,
+        )
+        .await??;
         let error = result.expect_err("the interrupt stops the invocation");
         assert!(
             error.to_string().contains("Interrupted via the Golem API"),
@@ -2561,15 +2432,19 @@ async fn an_interrupt_stops_invocations_that_wait_on_in_guest_state(
     });
     wait_for_started(&executor, &agent_id, "wait_local", 2).await?;
 
-    tokio::time::timeout(Duration::from_secs(20), executor.interrupt(&agent_id))
-        .await
-        .map_err(|_| anyhow::anyhow!("the interrupt did not complete"))??;
+    within(
+        Duration::from_secs(20),
+        "the interrupt to complete",
+        executor.interrupt(&agent_id),
+    )
+    .await??;
     for (amount, waiter) in [1u64, 2u64].into_iter().zip(waiters) {
-        let result = tokio::time::timeout(Duration::from_secs(30), waiter)
-            .await
-            .map_err(|_| {
-                anyhow::anyhow!("invocation {amount} kept waiting after the interrupt")
-            })??;
+        let result = within(
+            SETTLE_TIMEOUT,
+            format!("the result of invocation {amount} after the interrupt"),
+            waiter,
+        )
+        .await??;
         let error = result.expect_err("the interrupt stops the invocation");
         assert!(
             error.to_string().contains("Interrupted via the Golem API"),
@@ -2590,7 +2465,6 @@ struct HeldHttpServer {
 }
 
 async fn start_held_http_server() -> anyhow::Result<HeldHttpServer> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
     let received = Arc::new(tokio::sync::Notify::new());
@@ -2678,9 +2552,7 @@ async fn an_active_invocation_keeps_the_agent_from_suspending(
             data_value!(server.url.clone(), 2u64),
         )
         .await?;
-    tokio::time::timeout(Duration::from_secs(30), received)
-        .await
-        .map_err(|_| anyhow::anyhow!("B's request did not arrive"))?;
+    within(SETTLE_TIMEOUT, "B's request", received).await?;
 
     // A alone on its timer may suspend the agent before B starts; count only later suspensions.
     let suspensions = || async {
@@ -2779,26 +2651,24 @@ async fn a_sibling_runs_while_an_invocation_waits_out_a_retry_backoff(
             data_value!(server.url.clone(), 2u64),
         )
         .await?;
-    tokio::time::timeout(Duration::from_secs(30), async {
+    within(SETTLE_TIMEOUT, "B's first request", async {
         while server.connections.load(std::sync::atomic::Ordering::SeqCst) == 0 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
-    .await
-    .map_err(|_| anyhow::anyhow!("B's first request did not arrive"))?;
+    .await?;
 
-    let a: u64 = tokio::time::timeout(
+    let a: u64 = within(
         Duration::from_secs(3),
-        invoke(
-            &executor,
+        "A, which must not wait for B's retry backoff",
+        executor.invoke_and_await_typed(
             &component,
             &agent,
             "add_when_released",
             data_value!(Option::<PromiseId>::None, 1u64),
         ),
     )
-    .await
-    .map_err(|_| anyhow::anyhow!("A waited for B's retry backoff"))??;
+    .await??;
     assert_eq!(a, 1);
     assert_eq!(
         server.connections.load(std::sync::atomic::Ordering::SeqCst),
@@ -2881,14 +2751,9 @@ async fn a_stream_input_invocation_waits_while_a_sibling_runs_and_returns(
     let tally = agent_key!("SharedTally", tally_name.clone());
     let tally_id = executor.start_agent(&component.id, tally.clone()).await?;
     let caller = agent_key!("SharedTallyStreamCaller", tally_name.clone());
-    let input_release: PromiseId = invoke(
-        &executor,
-        &component,
-        &caller,
-        "create_release",
-        data_value!(),
-    )
-    .await?;
+    let input_release: PromiseId = executor
+        .invoke_and_await_typed(&component, &caller, "create_release", data_value!())
+        .await?;
 
     let streaming = tokio::spawn({
         let executor = executor.clone();
@@ -2897,32 +2762,31 @@ async fn a_stream_input_invocation_waits_while_a_sibling_runs_and_returns(
         let input_release = input_release.clone();
         let tally_name = tally_name.clone();
         async move {
-            invoke::<u64>(
-                &executor,
-                &component,
-                &caller,
-                "add_stream",
-                data_value!(tally_name, 1u64, input_release, vec![2u64, 3u64]),
-            )
-            .await
+            executor
+                .invoke_and_await_typed::<u64>(
+                    &component,
+                    &caller,
+                    "add_stream",
+                    data_value!(tally_name, 1u64, input_release, vec![2u64, 3u64]),
+                )
+                .await
         }
     });
     wait_for_started(&executor, &tally_id, "add_stream", 1).await?;
 
     // The sibling must not wait for the stream method: its input ends only after the sibling
     // returned.
-    let total: u64 = tokio::time::timeout(
-        Duration::from_secs(30),
-        invoke(
-            &executor,
+    let total: u64 = within(
+        SETTLE_TIMEOUT,
+        "the sibling, which must not wait for the stream method",
+        executor.invoke_and_await_typed(
             &component,
             &tally,
             "add_when_released",
             data_value!(Option::<PromiseId>::None, 10u64),
         ),
     )
-    .await
-    .map_err(|_| anyhow::anyhow!("the sibling waited for the stream method"))??;
+    .await??;
     assert_eq!(total, 10);
     assert!(!streaming.is_finished(), "the stream method did not wait");
 
@@ -2936,10 +2800,10 @@ async fn a_stream_input_invocation_waits_while_a_sibling_runs_and_returns(
     assert_eq!((streams.len(), siblings.len()), (1, 1));
     assert_runs_inside(&streams[0], &siblings[0]);
 
-    drop(executor);
-    let executor = start(deps, &context).await?;
-    let additions: Vec<u64> =
-        invoke(&executor, &component, &tally, "additions", data_value!()).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
+    let additions: Vec<u64> = executor
+        .invoke_and_await_typed(&component, &tally, "additions", data_value!())
+        .await?;
     assert_eq!(additions, vec![10, 6]);
 
     drop(executor);
@@ -2967,14 +2831,9 @@ async fn two_stream_result_invocations_overlap_and_finish_in_either_order(
     let tally_name = context.redis_prefix();
     let tally = agent_key!("SharedTally", tally_name.clone());
     let tally_id = executor.start_agent(&component.id, tally.clone()).await?;
-    let release: PromiseId = invoke(
-        &executor,
-        &component,
-        &tally,
-        "create_release",
-        data_value!(),
-    )
-    .await?;
+    let release: PromiseId = executor
+        .invoke_and_await_typed(&component, &tally, "create_release", data_value!())
+        .await?;
     let caller_a = agent_key!("SharedTallyStreamCaller", format!("{tally_name}-a"));
     let caller_b = agent_key!("SharedTallyStreamCaller", format!("{tally_name}-b"));
 
@@ -2984,30 +2843,29 @@ async fn two_stream_result_invocations_overlap_and_finish_in_either_order(
         let release = release.clone();
         let tally_name = tally_name.clone();
         async move {
-            invoke::<Vec<u64>>(
-                &executor,
-                &component,
-                &caller_a,
-                "collect_count",
-                data_value!(tally_name, Some(release), 2u64),
-            )
-            .await
+            executor
+                .invoke_and_await_typed::<Vec<u64>>(
+                    &component,
+                    &caller_a,
+                    "collect_count",
+                    data_value!(tally_name, Some(release), 2u64),
+                )
+                .await
         }
     });
     wait_for_started(&executor, &tally_id, "count_to", 1).await?;
 
-    let second: Vec<u64> = tokio::time::timeout(
-        Duration::from_secs(30),
-        invoke(
-            &executor,
+    let second: Vec<u64> = within(
+        SETTLE_TIMEOUT,
+        "the second stream method, which must not wait for the first",
+        executor.invoke_and_await_typed(
             &component,
             &caller_b,
             "collect_count",
             data_value!(tally_name.clone(), Option::<PromiseId>::None, 3u64),
         ),
     )
-    .await
-    .map_err(|_| anyhow::anyhow!("the second stream method waited for the first"))??;
+    .await??;
     assert_eq!(second, vec![1, 2, 3]);
     assert!(!first.is_finished(), "the first stream method did not wait");
 
@@ -3020,10 +2878,10 @@ async fn two_stream_result_invocations_overlap_and_finish_in_either_order(
     assert_eq!(invocations.len(), 2);
     assert_runs_inside(&invocations[0], &invocations[1]);
 
-    drop(executor);
-    let executor = start(deps, &context).await?;
-    let additions: Vec<u64> =
-        invoke(&executor, &component, &tally, "additions", data_value!()).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
+    let additions: Vec<u64> = executor
+        .invoke_and_await_typed(&component, &tally, "additions", data_value!())
+        .await?;
     assert_eq!(additions, vec![3, 2]);
 
     drop(executor);
@@ -3053,14 +2911,9 @@ async fn a_recovered_stream_input_invocation_keeps_waiting_while_a_sibling_runs(
     let tally = agent_key!("SharedTally", tally_name.clone());
     let tally_id = executor.start_agent(&component.id, tally.clone()).await?;
     let caller = agent_key!("SharedTallyStreamCaller", tally_name.clone());
-    let input_release: PromiseId = invoke(
-        &executor,
-        &component,
-        &caller,
-        "create_release",
-        data_value!(),
-    )
-    .await?;
+    let input_release: PromiseId = executor
+        .invoke_and_await_typed(&component, &caller, "create_release", data_value!())
+        .await?;
     let key = IdempotencyKey::fresh();
     let params = || {
         data_value!(
@@ -3075,21 +2928,19 @@ async fn a_recovered_stream_input_invocation_keeps_waiting_while_a_sibling_runs(
         .await?;
     wait_for_started(&executor, &tally_id, "add_stream", 1).await?;
 
-    drop(executor);
-    let executor = start(deps, &context).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
 
-    let total: u64 = tokio::time::timeout(
-        Duration::from_secs(30),
-        invoke(
-            &executor,
+    let total: u64 = within(
+        SETTLE_TIMEOUT,
+        "the sibling, which must not wait for the recovered stream method",
+        executor.invoke_and_await_typed(
             &component,
             &tally,
             "add_when_released",
             data_value!(Option::<PromiseId>::None, 10u64),
         ),
     )
-    .await
-    .map_err(|_| anyhow::anyhow!("the sibling waited for the recovered stream method"))??;
+    .await??;
     assert_eq!(total, 10);
 
     executor
@@ -3105,8 +2956,9 @@ async fn a_recovered_stream_input_invocation_keeps_waiting_while_a_sibling_runs(
     let siblings = method_invocations(&executor, &tally_id, "add_when_released").await?;
     assert_eq!((streams.len(), siblings.len()), (1, 1));
     assert_runs_inside(&streams[0], &siblings[0]);
-    let additions: Vec<u64> =
-        invoke(&executor, &component, &tally, "additions", data_value!()).await?;
+    let additions: Vec<u64> = executor
+        .invoke_and_await_typed(&component, &tally, "additions", data_value!())
+        .await?;
     assert_eq!(additions, vec![10, 6]);
 
     drop(executor);
@@ -3145,14 +2997,9 @@ async fn a_stream_input_wait_and_a_promise_wait_suspend_the_agent(
     let tally_name = context.redis_prefix();
     let tally = agent_key!("SharedTally", tally_name.clone());
     let tally_id = executor.start_agent(&component.id, tally.clone()).await?;
-    let release: PromiseId = invoke(
-        &executor,
-        &component,
-        &tally,
-        "create_release",
-        data_value!(),
-    )
-    .await?;
+    let release: PromiseId = executor
+        .invoke_and_await_typed(&component, &tally, "create_release", data_value!())
+        .await?;
 
     let caller = crate::agent::keyed_agent_id(
         component.environment_id,
@@ -3180,19 +3027,19 @@ async fn a_stream_input_wait_and_a_promise_wait_suspend_the_agent(
         let tally = tally.clone();
         let release = release.clone();
         async move {
-            invoke::<u64>(
-                &executor,
-                &component,
-                &tally,
-                "add_when_released",
-                data_value!(Some(release), 10u64),
-            )
-            .await
+            executor
+                .invoke_and_await_typed::<u64>(
+                    &component,
+                    &tally,
+                    "add_when_released",
+                    data_value!(Some(release), 10u64),
+                )
+                .await
         }
     });
     wait_for_started(&executor, &tally_id, "add_when_released", 1).await?;
     executor
-        .wait_for_status(&tally_id, AgentStatus::Suspended, Duration::from_secs(30))
+        .wait_for_status(&tally_id, AgentStatus::Suspended, SETTLE_TIMEOUT)
         .await?;
     let loads = executor.instance_load_count(&tally_id.agent_id);
     tokio::time::sleep(Duration::from_secs(3)).await;
@@ -3240,8 +3087,12 @@ async fn a_stream_input_wait_and_a_promise_wait_suspend_the_agent(
         })
         .await?;
     let mut output = None;
-    while let Some(response) =
-        tokio::time::timeout(Duration::from_secs(30), responses.message()).await??
+    while let Some(response) = within(
+        SETTLE_TIMEOUT,
+        "the next session message",
+        responses.message(),
+    )
+    .await??
     {
         match response.response {
             Some(invocation_response::Response::Result(result)) => {
@@ -3266,8 +3117,9 @@ async fn a_stream_input_wait_and_a_promise_wait_suspend_the_agent(
         .complete_promise(&component.environment_id, &release, vec![1])
         .await?;
     assert_eq!(waiting.await??, 16);
-    let additions: Vec<u64> =
-        invoke(&executor, &component, &tally, "additions", data_value!()).await?;
+    let additions: Vec<u64> = executor
+        .invoke_and_await_typed(&component, &tally, "additions", data_value!())
+        .await?;
     assert_eq!(additions, vec![6, 10]);
 
     drop(executor);
@@ -3296,14 +3148,9 @@ async fn a_recovered_stream_result_invocation_keeps_producing_while_a_sibling_ru
     let tally_name = context.redis_prefix();
     let tally = agent_key!("SharedTally", tally_name.clone());
     let tally_id = executor.start_agent(&component.id, tally.clone()).await?;
-    let release: PromiseId = invoke(
-        &executor,
-        &component,
-        &tally,
-        "create_release",
-        data_value!(),
-    )
-    .await?;
+    let release: PromiseId = executor
+        .invoke_and_await_typed(&component, &tally, "create_release", data_value!())
+        .await?;
     let caller = agent_key!("SharedTallyStreamCaller", tally_name.clone());
     let key = IdempotencyKey::fresh();
     let params = || data_value!(tally_name.clone(), Some(release.clone()), 3u64);
@@ -3312,21 +3159,19 @@ async fn a_recovered_stream_result_invocation_keeps_producing_while_a_sibling_ru
         .await?;
     wait_for_started(&executor, &tally_id, "count_to", 1).await?;
 
-    drop(executor);
-    let executor = start(deps, &context).await?;
+    let executor = executor.restart(Teardown::Drop).await?;
 
-    let total: u64 = tokio::time::timeout(
-        Duration::from_secs(30),
-        invoke(
-            &executor,
+    let total: u64 = within(
+        SETTLE_TIMEOUT,
+        "the sibling, which must not wait for the recovered stream method",
+        executor.invoke_and_await_typed(
             &component,
             &tally,
             "add_when_released",
             data_value!(Option::<PromiseId>::None, 10u64),
         ),
     )
-    .await
-    .map_err(|_| anyhow::anyhow!("the sibling waited for the recovered stream method"))??;
+    .await??;
     assert_eq!(total, 10);
 
     executor
@@ -3342,8 +3187,9 @@ async fn a_recovered_stream_result_invocation_keeps_producing_while_a_sibling_ru
     let siblings = method_invocations(&executor, &tally_id, "add_when_released").await?;
     assert_eq!((streams.len(), siblings.len()), (1, 1));
     assert_runs_inside(&streams[0], &siblings[0]);
-    let additions: Vec<u64> =
-        invoke(&executor, &component, &tally, "additions", data_value!()).await?;
+    let additions: Vec<u64> = executor
+        .invoke_and_await_typed(&component, &tally, "additions", data_value!())
+        .await?;
     assert_eq!(additions, vec![10, 3]);
 
     drop(executor);

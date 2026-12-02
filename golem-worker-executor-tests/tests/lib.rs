@@ -60,6 +60,7 @@ mod invocation_reads;
 mod invocation_waits;
 pub mod key_value_storage;
 pub mod keyvalue;
+mod lifecycle_support;
 pub mod mcp_stdout;
 pub mod namespace_routed_key_value_storage;
 pub mod non_serial;
