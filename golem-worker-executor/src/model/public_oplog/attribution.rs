@@ -428,11 +428,11 @@ impl<'a> PublicOplogAttributionResolver<'a> {
         index: OplogIndex,
         access: &mut impl OwnerStartAccess,
     ) -> Result<Option<OplogStartAttributionSource>, WorkerExecutorError> {
-        if let Some(start) = self.starts.get(&index) {
-            return Ok(start.clone());
-        }
         if !self.retention.retains(index) {
             return Ok(None);
+        }
+        if let Some(start) = self.starts.get(&index) {
+            return Ok(start.clone());
         }
         access
             .check(index)

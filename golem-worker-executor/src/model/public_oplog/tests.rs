@@ -2190,6 +2190,131 @@ impl OwnerStartAccess for RecordingOwnerStarts {
     }
 }
 
+/// The attribution of enriched entries does not go back past the retained start, also when the
+/// guest passes a `Start` below it: the passed `Start` does not stand in for an entry that the
+/// oplog no longer keeps. A tool whose middleware `Start` is below the retained start has no
+/// ancestor, and the passed middleware `Start` is attributed to the agent.
+#[test]
+async fn enrichment_attribution_ignores_a_passed_start_below_the_retained_start() {
+    use crate::services::oplog::retention::{RetentionOplogService, advance_oplog_retention};
+    use crate::storage::keyvalue::memory::InMemoryKeyValueStorage;
+
+    let key_value_storage = Arc::new(InMemoryKeyValueStorage::new());
+    let primary = PrimaryOplogService::new(
+        Arc::new(InMemoryIndexedStorage::new()),
+        Arc::new(InMemoryBlobStorage::new()),
+        1,
+        1,
+        100,
+        32,
+        RetryConfig::default(),
+    )
+    .await;
+    let oplog_service: Arc<dyn OplogService> = Arc::new(RetentionOplogService::new(
+        Arc::new(primary),
+        key_value_storage.clone(),
+    ));
+    let environment_id = EnvironmentId::new();
+    let agent_id = AgentId::from_parts(7, 5);
+    let owned_agent_id = OwnedAgentId::new(environment_id, &agent_id);
+    let oplog = oplog_service
+        .open(
+            &mut oplog_service.lock_lifecycle(&agent_id).await,
+            &owned_agent_id,
+            AgentMode::Durable,
+            None,
+            make_agent_metadata(agent_id, AccountId::new(), environment_id),
+            default_last_known_status(),
+            default_execution_status(AgentMode::Durable),
+            None,
+        )
+        .await
+        .unwrap();
+    let entity_start = |parent_start_index, entity| OplogEntry::Start {
+        timestamp: Timestamp::now_utc(),
+        parent_start_index,
+        function_name: HostFunctionName::GolemEntityInvoke,
+        invocation_id: None,
+        observational_owner: None,
+        request: Some(OplogPayload::Inline(Box::new(test_entity_request(
+            &owned_agent_id,
+            entity,
+            EntityCallMode::Synchronous,
+            None,
+            "input".to_string().into_typed_schema_value().unwrap(),
+        )))),
+        durable_function_type: DurableFunctionType::WriteLocal,
+        span_started: None,
+        denial: None,
+    };
+    let middleware_start = oplog
+        .add(entity_start(
+            None,
+            AgentEntity::ToolMiddleware(ToolMiddlewareName::try_from("audit").unwrap()),
+        ))
+        .await
+        .unwrap();
+    let tool_start = oplog
+        .add(entity_start(
+            Some(middleware_start),
+            AgentEntity::Tool(ToolName::try_from("lookup").unwrap()),
+        ))
+        .await
+        .unwrap();
+    let log_index = oplog
+        .add(OplogEntry::Log {
+            timestamp: Timestamp::now_utc(),
+            parent_start_index: Some(tool_start),
+            level: LogLevel::Info,
+            context: "tool".to_string(),
+            message: "retained".to_string(),
+            trace_context: None,
+        })
+        .await
+        .unwrap();
+    oplog.commit(CommitLevel::Always).await.unwrap();
+    let mut entries = Vec::new();
+    for index in [middleware_start, log_index] {
+        let entry = oplog_service
+            .read_exact(&owned_agent_id, AgentMode::Durable, index, 1)
+            .await
+            .unwrap()
+            .remove(&index)
+            .unwrap();
+        entries.push((
+            index.as_u64(),
+            golem_common::model::oplog::OplogEnrichmentEntry::Other(entry),
+        ));
+    }
+    advance_oplog_retention(
+        key_value_storage.as_ref(),
+        oplog_service.as_ref(),
+        &owned_agent_id,
+        AgentMode::Durable,
+        tool_start,
+    )
+    .await
+    .unwrap();
+
+    let mut access = RecordingOwnerStarts::default();
+    let attributions = enrichment_attributions(
+        oplog_service,
+        &owned_agent_id,
+        AgentMode::Durable,
+        &entries,
+        &mut access,
+    )
+    .await
+    .unwrap();
+    assert_eq!(attributions[0], PublicOplogEntryAttribution::agent());
+    let PublicOplogEntryAttribution::Entity(context) = &attributions[1] else {
+        panic!("the retained log keeps the attribution of its tool, got {attributions:?}");
+    };
+    assert_eq!(context.invocation.start_index, tool_start);
+    assert!(context.ancestors.is_empty(), "{:?}", context.ancestors);
+    assert_eq!(access.checked, vec![tool_start]);
+}
+
 #[test]
 async fn explicit_entity_attribution_rejects_non_start_and_non_entity_anchors() {
     let indexed_storage = Arc::new(InMemoryIndexedStorage::new());
