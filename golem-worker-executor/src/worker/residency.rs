@@ -372,7 +372,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         let has_pending_invocations = self.has_due_invocations().await;
         let has_queued_internal_work = {
             let mut queue = running.queue.write().await;
-            queue.retain(|invocation| !invocation.is_abandoned());
+            queue.prune_abandoned();
             !queue.is_empty()
         };
         let has_interrupt = running.interrupts.lock().await.has_interrupt();
@@ -489,7 +489,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 let waiting_for_command = running.waiting_for_command.load(Ordering::Acquire);
                 let has_queued_internal_work = {
                     let mut queue = running.queue.write().await;
-                    queue.retain(|invocation| !invocation.is_abandoned());
+                    queue.prune_abandoned();
                     !queue.is_empty()
                 };
                 let has_interrupt = running.interrupts.lock().await.has_interrupt();
@@ -554,7 +554,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 let waiting_for_command = running.waiting_for_command.load(Ordering::Acquire);
                 let has_queued_internal_work = {
                     let mut queue = running.queue.write().await;
-                    queue.retain(|invocation| !invocation.is_abandoned());
+                    queue.prune_abandoned();
                     !queue.is_empty()
                 };
                 let has_interrupt = running.interrupts.lock().await.has_interrupt();

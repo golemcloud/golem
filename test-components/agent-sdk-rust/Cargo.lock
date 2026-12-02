@@ -425,6 +425,7 @@ dependencies = [
  "serde_json",
  "url",
  "wasi-fetch",
+ "wasip2",
 ]
 
 [[package]]

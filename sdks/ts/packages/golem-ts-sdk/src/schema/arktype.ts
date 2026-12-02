@@ -21,12 +21,14 @@
 // into the SDK / WASM. The per-kind `t.*` / `v.*` shapes match the Zod walker.
 //
 // COVERAGE: primitives (string / number→f64 / bigint→s64 / boolean), array→list,
-// object→record, optional/nullable→option, tuple, string-literal union→enum,
-// single literal, and index-signature record→map. ArkType has no first-class
-// discriminated-union *carrier* distinct from a plain union, and it does not
+// object→record, optional/nullable→option, tuple, string-literal enum,
+// tagged-object variant, single literal, and index-signature record→map.
+// ArkType has no first-class discriminated-union *carrier* distinct from a
+// plain union, and it does not
 // preserve object field declaration order (required keys are sorted, then
 // optional keys); fields round-trip self-consistently in the walker's own
-// emitted order. Plain non-literal unions are deferred with a clear error.
+// emitted order. Native sums use ArkType's sorted order; use s.enum or s.variant
+// when the schema needs an explicit case order.
 
 import {
   field,
@@ -37,10 +39,10 @@ import {
   t,
   v,
 } from '../internal/schema-model';
-import { SchemaCodec, SchemaWalker } from './codec';
-import { buildUnionVariantCodec, matchesSchemaType } from './union';
+import { readDeclaredField, SchemaCodec, SchemaWalker } from './codec';
 import { registerSchemaWalker } from './adapter';
 import { RecursionRegistry } from './recursion';
+import { buildDiscriminatedVariantCodec } from './union';
 
 type Node = any;
 
@@ -190,14 +192,14 @@ function walkNodeBody(node: Node, reg: RecursionRegistry): SchemaCodec {
       throw new Error(
         `ArkType node kind '${kind}' is not yet supported by the TypeScript SDK schema walker ` +
           `(supported: string, number, bigint, boolean, array, object, tuple, optional/nullable, ` +
-          `string-literal enum, single literal, and index-signature record).`,
+          `string-literal enum, tagged-object variant, single literal, and index-signature record).`,
       );
   }
 }
 
 /**
- * `union` node: `boolean`, a string-literal enum, or an optional/nullable
- * (`T | undefined` / `T | null`). Plain non-literal unions are deferred.
+ * `union` node: boolean, option, string-literal enum or tagged-object variant.
+ * Native sum cases follow ArkType's sorted branch order.
  */
 function walkUnion(node: Node, reg: RecursionRegistry): SchemaCodec {
   if (isBooleanUnion(node)) {
@@ -225,7 +227,6 @@ function walkUnion(node: Node, reg: RecursionRegistry): SchemaCodec {
     return optionCodec(walkNode(realBranches[0], reg), mode);
   }
 
-  // String-literal enum: every branch is a string `unit`.
   if (
     branches.length > 0 &&
     branches.every((b) => b.kind === 'unit' && typeof unitValueOf(b) === 'string')
@@ -238,16 +239,17 @@ function walkUnion(node: Node, reg: RecursionRegistry): SchemaCodec {
     );
   }
 
-  // Plain (non-literal) union → WIT `variant` with auto-named cases
-  // `case0..caseN-1`. Decode by `caseIndex`; encode disambiguates structurally
-  // over the compiled member types (ArkType branches are internal nodes, not
-  // Standard Schema values).
   if (branches.length === 0) throw new Error('ArkType union has no branches');
-  const memberCodecs = branches.map((b) => walkNode(b, reg));
-  return buildUnionVariantCodec(
-    memberCodecs,
-    (value) => memberCodecs.findIndex((c) => matchesSchemaType(c.graph.defs, c.graph.root, value)),
-    'ArkType union',
+  return buildDiscriminatedVariantCodec(
+    branches.map((b) => walkNode(b, reg)),
+    branches.map((branch) =>
+      Object.fromEntries(
+        (branch.inner?.structure?.inner?.required ?? []).map((entry: Node) => {
+          const node = nodeOf(entry.value);
+          return [entry.key, node.kind === 'unit' ? unitValueOf(node) : undefined];
+        }),
+      ),
+    ),
   );
 }
 
@@ -331,18 +333,18 @@ function walkStructure(node: Node, reg: RecursionRegistry): SchemaCodec {
   return {
     graph: { defs, root: t.record(fields) },
     toValue: (value) =>
-      v.record(fieldCodecs.map((f) => f.codec.toValue((value as Record<string, unknown>)[f.name]))),
+      v.record(fieldCodecs.map((f) => f.codec.toValue(readDeclaredField(value, f.name)))),
     fromValue: (sv) => {
       const recFields = (sv as Extract<SchemaValue, { tag: 'record' }>).fields;
-      const out: Record<string, unknown> = {};
+      const entries: [string, unknown][] = [];
       fieldCodecs.forEach((f, i) => {
         const decoded = f.codec.fromValue(recFields[i]);
-        if (!f.optional || decoded !== undefined) out[f.name] = decoded;
+        if (!f.optional || decoded !== undefined) entries.push([f.name, decoded]);
       });
-      return out;
+      return Object.fromEntries(entries);
     },
     // Expose per-field codecs so the config surface can flatten nested config.
-    fields: fieldCodecs.map((f) => ({ name: f.name, codec: f.codec })),
+    fields: fieldCodecs,
   };
 }
 

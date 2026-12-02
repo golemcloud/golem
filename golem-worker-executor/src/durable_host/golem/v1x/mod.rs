@@ -1013,13 +1013,11 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
                     parent_start_index,
                     invocation_id,
                     observational_owner,
-                    driver,
                     ..
                 } => ForkCallOwner {
                     parent_start_index,
                     invocation_id,
                     observational_owner,
-                    driver,
                 },
                 other => {
                     return Err(handle.trap(anyhow!(

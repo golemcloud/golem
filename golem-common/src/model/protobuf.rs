@@ -20,9 +20,9 @@ use crate::model::{
     AgentCreatedAtFilter, AgentEnvFilter, AgentEvent, AgentFilePermissions, AgentFilter,
     AgentFingerprint, AgentIdFilter, AgentKeyFilter, AgentModeFilter, AgentNotFilter,
     AgentRevisionFilter, AgentStatus, AgentStatusFilter, FilterComparator, IdempotencyKey,
-    IdempotencyScope, InvocationId, InvocationRequestKey, LogLevel, NumberOfShards, Pod, PromiseId,
-    RoutingTable, RoutingTableEntry, ScanCursor, ShardEpoch, ShardId, StringFilterComparator,
-    Timestamp,
+    IdempotencyScope, InvocationId, InvocationRequestKey, LogLevel, NumberOfShards, PageScanGrant,
+    PageScanRequest, Pod, PromiseId, RoutingTable, RoutingTableEntry, ScanCursor, ShardEpoch,
+    ShardId, StringFilterComparator, Timestamp,
 };
 use applying::Apply;
 use golem_api_grpc::proto::golem;
@@ -33,6 +33,7 @@ use golem_api_grpc::proto::golem::shardmanager::{
 use golem_api_grpc::proto::golem::worker::Cursor;
 use jiff::{SignedDuration, Timestamp as JiffTimestamp};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::num::NonZeroUsize;
 use std::ops::Add;
 use std::time::{Duration, Instant};
 
@@ -147,6 +148,19 @@ pub fn shard_epochs_from_proto<C: FromIterator<(ShardId, ShardEpoch)>>(
             ))
         })
         .collect()
+}
+
+pub fn executor_count_to_proto(count: usize, field: &str) -> Result<u32, String> {
+    if count == 0 {
+        return Err(format!("{field} must not be 0"));
+    }
+    u32::try_from(count).map_err(|_| format!("{field} {count} does not fit a u32"))
+}
+
+pub fn executor_count_from_proto(count: u32, field: &str) -> Result<NonZeroUsize, String> {
+    let count =
+        usize::try_from(count).map_err(|_| format!("{field} {count} does not fit a usize"))?;
+    NonZeroUsize::new(count).ok_or_else(|| format!("{field} must not be 0"))
 }
 
 /// Decodes a lease TTL off the wire into an expiry on the receiver's own
@@ -335,12 +349,20 @@ impl From<IdempotencyScope> for golem::worker::CallerIdempotencyScope {
 
         Self {
             value: Some(match value {
-                IdempotencyScope::User(account) => Value::User(account.into()),
-                IdempotencyScope::Agent(account) => Value::Agent(account.into()),
-                IdempotencyScope::AdminImpersonation { admin, target } => {
-                    Value::AdminImpersonation(golem::worker::AdminImpersonationIdempotencyScope {
-                        admin: Some(admin.into()),
-                        target: Some(target.into()),
+                IdempotencyScope::Pair { issuer, subject } => {
+                    Value::Pair(golem::worker::PairIdempotencyScope { issuer, subject })
+                }
+                IdempotencyScope::AdminImpersonation {
+                    admin,
+                    issuer,
+                    subject,
+                } => Value::AdminImpersonation(golem::worker::AdminImpersonationIdempotencyScope {
+                    admin: Some(admin.into()),
+                    target: Some(golem::worker::PairIdempotencyScope { issuer, subject }),
+                }),
+                IdempotencyScope::Tokens(ids) => {
+                    Value::Tokens(golem::worker::TokenSetIdempotencyScope {
+                        ids: ids.into_iter().map(Into::into).collect(),
                     })
                 }
             }),
@@ -355,18 +377,24 @@ impl TryFrom<golem::worker::CallerIdempotencyScope> for IdempotencyScope {
         use golem::worker::caller_idempotency_scope::Value;
 
         match value.value.ok_or("missing caller idempotency scope")? {
-            Value::User(account) => Ok(Self::User(account.try_into()?)),
-            Value::Agent(account) => Ok(Self::Agent(account.try_into()?)),
-            Value::AdminImpersonation(scope) => Ok(Self::AdminImpersonation {
-                admin: scope
-                    .admin
-                    .ok_or("missing admin idempotency account")?
-                    .try_into()?,
-                target: scope
-                    .target
-                    .ok_or("missing target idempotency account")?
-                    .try_into()?,
+            Value::Pair(pair) => Ok(Self::Pair {
+                issuer: pair.issuer,
+                subject: pair.subject,
             }),
+            Value::AdminImpersonation(scope) => {
+                let target = scope.target.ok_or("missing target idempotency pair")?;
+                Ok(Self::AdminImpersonation {
+                    admin: scope
+                        .admin
+                        .ok_or("missing admin idempotency account")?
+                        .try_into()?,
+                    issuer: target.issuer,
+                    subject: target.subject,
+                })
+            }
+            // The token IDs get their normal form: ascending order, each ID one time.
+            Value::Tokens(tokens) => Self::tokens(tokens.ids.into_iter().map(Into::into))
+                .ok_or_else(|| "a token idempotency scope has no token".to_string()),
         }
     }
 }
@@ -653,6 +681,44 @@ impl From<ScanCursor> for Cursor {
     fn from(value: ScanCursor) -> Self {
         Self {
             value: value.into_inner(),
+        }
+    }
+}
+
+impl From<golem::workerexecutor::v1::PageScanRequest> for PageScanRequest {
+    fn from(value: golem::workerexecutor::v1::PageScanRequest) -> Self {
+        Self {
+            keys: value.keys,
+            millis: value.millis,
+        }
+    }
+}
+
+impl From<PageScanRequest> for golem::workerexecutor::v1::PageScanRequest {
+    fn from(value: PageScanRequest) -> Self {
+        Self {
+            keys: value.keys,
+            millis: value.millis,
+        }
+    }
+}
+
+impl From<golem::workerexecutor::v1::PageScanGrant> for PageScanGrant {
+    fn from(value: golem::workerexecutor::v1::PageScanGrant) -> Self {
+        Self {
+            calls: value.calls,
+            keys: value.keys,
+            millis: value.millis,
+        }
+    }
+}
+
+impl From<PageScanGrant> for golem::workerexecutor::v1::PageScanGrant {
+    fn from(value: PageScanGrant) -> Self {
+        Self {
+            calls: value.calls,
+            keys: value.keys,
+            millis: value.millis,
         }
     }
 }
@@ -1044,7 +1110,6 @@ mod tests {
         use uuid::Uuid;
 
         let account = AccountId(Uuid::from_u128(11));
-        let target = AccountId(Uuid::from_u128(12));
         let agent_id = crate::base_model::AgentId::from_parts(7, 13);
         let fingerprint = AgentFingerprint(Uuid::from_u128(14));
         let key = IdempotencyKey::from("same-key");
@@ -1057,12 +1122,16 @@ mod tests {
             InvocationRequestKey::external(None, Some(&key)),
         ];
         for scope in [
-            IdempotencyScope::User(account),
-            IdempotencyScope::Agent(account),
+            IdempotencyScope::Pair {
+                issuer: "https://issuer.example/雪".to_string(),
+                subject: "alice".to_string(),
+            },
             IdempotencyScope::AdminImpersonation {
                 admin: account,
-                target,
+                issuer: "https://issuer.example/雪".to_string(),
+                subject: "alice".to_string(),
             },
+            IdempotencyScope::Tokens(vec![Uuid::from_u128(5), Uuid::from_u128(7)]),
         ] {
             requests.push(InvocationRequestKey::External {
                 scope,
@@ -1089,7 +1158,13 @@ mod tests {
         use uuid::Uuid;
 
         let account = AccountId(Uuid::from_u128(11));
-        let scope: golem::worker::CallerIdempotencyScope = IdempotencyScope::User(account).into();
+        let pair = golem::worker::PairIdempotencyScope {
+            issuer: "https://issuer.example".to_string(),
+            subject: "alice".to_string(),
+        };
+        let scope = golem::worker::CallerIdempotencyScope {
+            value: Some(Scope::Pair(pair.clone())),
+        };
         let key = Some(IdempotencyKey::from("key").into());
         for value in [
             None,
@@ -1123,7 +1198,7 @@ mod tests {
                     .is_err()
             );
         }
-        for (admin, target) in [(None, Some(account.into())), (Some(account.into()), None)] {
+        for (admin, target) in [(None, Some(pair)), (Some(account.into()), None)] {
             let scope = golem::worker::CallerIdempotencyScope {
                 value: Some(Scope::AdminImpersonation(
                     golem::worker::AdminImpersonationIdempotencyScope { admin, target },
@@ -1131,17 +1206,32 @@ mod tests {
             };
             assert!(IdempotencyScope::try_from(scope).is_err());
         }
-        for value in [
-            Scope::User(Default::default()),
-            Scope::Agent(Default::default()),
-        ] {
-            assert!(
-                IdempotencyScope::try_from(golem::worker::CallerIdempotencyScope {
-                    value: Some(value)
-                })
-                .is_err()
-            );
-        }
+        // A token scope without a token is not a scope.
+        assert!(
+            IdempotencyScope::try_from(golem::worker::CallerIdempotencyScope {
+                value: Some(Scope::Tokens(Default::default()))
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn a_token_scope_from_protobuf_gets_its_normal_form() {
+        use golem::worker::caller_idempotency_scope::Value as Scope;
+        use uuid::Uuid;
+
+        let wire = golem::worker::CallerIdempotencyScope {
+            value: Some(Scope::Tokens(golem::worker::TokenSetIdempotencyScope {
+                ids: [7u128, 5, 7]
+                    .into_iter()
+                    .map(|id| Uuid::from_u128(id).into())
+                    .collect(),
+            })),
+        };
+        assert_eq!(
+            IdempotencyScope::try_from(wire).unwrap(),
+            IdempotencyScope::Tokens(vec![Uuid::from_u128(5), Uuid::from_u128(7)])
+        );
     }
 
     #[test]
@@ -1182,6 +1272,7 @@ mod tests {
                 incarnation: manager,
                 number: 1,
             },
+            NonZeroUsize::MIN,
         );
 
         assert_eq!(assignment.epoch_of(&ShardId::new(0)), Some(ShardEpoch(1)));

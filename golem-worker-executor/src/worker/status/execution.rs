@@ -1,5 +1,5 @@
+use super::fields::RunningAfter;
 use super::*;
-use golem_common::model::InvocationId;
 
 type LatestWorkerStatus = (
     AgentStatus,
@@ -7,19 +7,18 @@ type LatestWorkerStatus = (
     HashMap<OplogIndex, RetryPolicyState>,
     HashMap<OplogIndex, Timestamp>,
     Option<RetryConfig>,
-    Option<InvocationId>,
 );
 
-/// Folds `entries` into the agent's execution status. An invocation whose result awaits
-/// settlement keeps the agent running until its `AgentInvocationSettled`; the last element of
-/// the result is that invocation (`AgentStatusRecord::settling_invocation`).
+/// Folds `entries` into the agent's execution status. The agent runs while it holds a running
+/// invocation (`running_after`): one that has no result yet, or one whose result awaits
+/// settlement until its `AgentInvocationSettled`.
 pub(super) fn calculate_latest_worker_status(
     mut current_status: AgentStatus,
     mut last_error_kind: Option<OplogErrorKind>,
     mut current_retry_state: HashMap<OplogIndex, RetryPolicyState>,
     mut current_retry_at: HashMap<OplogIndex, Timestamp>,
     current_retry_policy: Option<RetryConfig>,
-    mut settling_invocation: Option<InvocationId>,
+    running_after: &RunningAfter,
     default_retry_policy: &RetryConfig,
     skipped_regions: &DeletedRegions,
     deleted_regions: &DeletedRegions,
@@ -28,8 +27,7 @@ pub(super) fn calculate_latest_worker_status(
     terminal_failure_index: &mut Option<OplogIndex>,
 ) -> LatestWorkerStatus {
     for (idx, entry) in entries {
-        // Errors are counted in skipped regions too (but not in deleted ones), so retained
-        // retry state survives a Jump.
+        // Retained errors still count when replay skips their region.
         // This must happen before the skipped-region continue below.
         if !deleted_regions.is_in_deleted_region(*idx)
             && let OplogEntry::Error {
@@ -86,7 +84,7 @@ pub(super) fn calculate_latest_worker_status(
                     AgentError::InvalidRequest(_) | AgentError::PermissionDenied(_)
                 )
             {
-                current_status = idle_unless_settling(settling_invocation);
+                current_status = idle_unless_running(running_after, *idx);
                 last_error_kind = None;
                 current_retry_state.clear();
                 current_retry_at.clear();
@@ -128,7 +126,9 @@ pub(super) fn calculate_latest_worker_status(
             OplogEntry::Cancelled { .. } => {
                 current_status = AgentStatus::Running;
             }
-            OplogEntry::CompletionDiscarded { .. } | OplogEntry::CompletionDelivered { .. } => {}
+            OplogEntry::CompletionDiscarded { .. }
+            | OplogEntry::CompletionDelivered { .. }
+            | OplogEntry::FilesystemOrderingPoint { .. } => {}
             OplogEntry::AgentInvocationStarted { .. } => {
                 current_status = AgentStatus::Running;
                 if !unresolved_recovery {
@@ -137,31 +137,17 @@ pub(super) fn calculate_latest_worker_status(
                     current_retry_at.clear();
                 }
             }
-            OplogEntry::AgentInvocationFinished {
-                invocation_id,
-                awaits_settlement,
-                ..
-            }
-            | OplogEntry::AgentInvocationFailed {
-                invocation_id,
-                awaits_settlement,
-                ..
-            } => {
-                if *awaits_settlement {
-                    settling_invocation = Some(*invocation_id);
-                }
-                current_status = idle_unless_settling(settling_invocation);
+            OplogEntry::AgentInvocationFinished { .. }
+            | OplogEntry::AgentInvocationFailed { .. } => {
+                current_status = idle_unless_running(running_after, *idx);
                 if !unresolved_recovery {
                     last_error_kind = None;
                     current_retry_state.clear();
                     current_retry_at.clear();
                 }
             }
-            OplogEntry::AgentInvocationSettled { invocation_id, .. } => {
-                if settling_invocation == Some(*invocation_id) {
-                    settling_invocation = None;
-                }
-                current_status = idle_unless_settling(settling_invocation);
+            OplogEntry::AgentInvocationSettled { .. } => {
+                current_status = idle_unless_running(running_after, *idx);
                 if !unresolved_recovery {
                     last_error_kind = None;
                     current_retry_state.clear();
@@ -170,9 +156,6 @@ pub(super) fn calculate_latest_worker_status(
             }
             OplogEntry::Suspend { .. } => {
                 current_status = AgentStatus::Suspended;
-            }
-            OplogEntry::Jump { .. } => {
-                current_status = AgentStatus::Running;
             }
             OplogEntry::Interrupted { .. } => {
                 current_status = AgentStatus::Interrupted;
@@ -243,7 +226,8 @@ pub(super) fn calculate_latest_worker_status(
             OplogEntry::HostStreamFrame { .. } => {}
             OplogEntry::ToolAttachmentControl { .. } => {}
             OplogEntry::ToolAttachmentRead { .. } => {}
-            OplogEntry::StreamRegistered { .. }
+            OplogEntry::AgentInvocationReturned { .. }
+            | OplogEntry::StreamRegistered { .. }
             | OplogEntry::StreamItems { .. }
             | OplogEntry::StreamTerminal { .. }
             | OplogEntry::StreamSession { .. } => {}
@@ -255,7 +239,7 @@ pub(super) fn calculate_latest_worker_status(
                     && last_error_kind == Some(OplogErrorKind::Recovery)
                 {
                     if matches!(current_status, AgentStatus::Retrying | AgentStatus::Failed) {
-                        current_status = idle_unless_settling(settling_invocation);
+                        current_status = idle_unless_running(running_after, *idx);
                     }
                     last_error_kind = None;
                 }
@@ -292,14 +276,14 @@ pub(super) fn calculate_latest_worker_status(
         current_retry_state,
         current_retry_at,
         current_retry_policy,
-        settling_invocation,
     )
 }
 
-/// The status of an agent that has no running invocation: `Running` while the background work
-/// of an invocation whose result awaits settlement drains, `Idle` otherwise.
-fn idle_unless_settling(settling_invocation: Option<InvocationId>) -> AgentStatus {
-    if settling_invocation.is_some() {
+/// The status of an agent after an entry that ends or rejects an invocation: `Running` while
+/// another invocation executes or the background work of a result that awaits settlement drains,
+/// `Idle` otherwise.
+fn idle_unless_running(running_after: &RunningAfter, index: OplogIndex) -> AgentStatus {
+    if running_after.at(index) {
         AgentStatus::Running
     } else {
         AgentStatus::Idle

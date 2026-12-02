@@ -1,6 +1,8 @@
 /** Public read model. No GitHub access, workload execution or analysis credentials. */
 import { Effect } from "effect"
-import { timingSafeEqual } from "node:crypto"
+import { createHash, timingSafeEqual } from "node:crypto"
+import { promisify } from "node:util"
+import { gzip } from "node:zlib"
 import { cli, io, rejectCredentials } from "../runtime.ts"
 import { publicProgress, publicRun } from "./model.ts"
 import { Store } from "./store.ts"
@@ -14,6 +16,7 @@ const headers = {
     "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
 }
 const json = (status: number, data: unknown) => Response.json(data, { status, headers })
+const compress = promisify(gzip)
 const authenticated = (supplied: string, token: string) => {
   const a = Buffer.from(supplied), b = Buffer.from(`Bearer ${token}`)
   return !!token && a.length === b.length && timingSafeEqual(a, b)
@@ -24,7 +27,31 @@ export function handler(store: Store, token: string, progressToken = "") {
       Effect.gen(function*() {
         const path = new URL(request.url).pathname
         if (request.method === "GET") {
-          if (path === "/data.json") return json(200, store.snapshot())
+          if (path === "/data.json") {
+            const body = JSON.stringify(store.snapshot())
+            const etag = `W/"${createHash("sha256").update(body).digest("hex")}"`
+            const responseHeaders = {
+              ...headers,
+              "Cache-Control": "no-cache",
+              "Content-Type": "application/json;charset=utf-8",
+              Vary: "Accept-Encoding",
+              ETag: etag
+            }
+            const matches = request.headers.get("If-None-Match")?.split(",").some((value) =>
+              value.trim() === "*" || value.trim().replace(/^W\//, "") === etag.slice(2)
+            )
+            if (matches) return new Response(null, { status: 304, headers: responseHeaders })
+            const encodings = (request.headers.get("Accept-Encoding") ?? "").toLowerCase().split(",")
+              .map((value) => value.trim().split(";").map((part) => part.trim()))
+            const encoding = encodings.find(([name]) => name === "gzip") ?? encodings.find(([name]) => name === "*")
+            const quality = encoding?.slice(1).find((part) => part.startsWith("q="))?.slice(2) ?? "1"
+            if (encoding && Number(quality) > 0) {
+              return new Response(yield* io(() => compress(body)), {
+                headers: { ...responseHeaders, "Content-Encoding": "gzip" }
+              })
+            }
+            return new Response(body, { headers: responseHeaders })
+          }
           if (path === "/healthz") return json(200, { status: "ok" })
           if (path === "/" || path === "/brand.png") {
             return new Response(

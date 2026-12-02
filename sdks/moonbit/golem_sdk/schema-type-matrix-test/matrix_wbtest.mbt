@@ -143,6 +143,47 @@ fn same_shape(
         })
       })
     }
+    Union(branches) => {
+      if kind != "union" {
+        return false
+      }
+      let expected = array(field(field(body, "spec"), "branches"))
+      branches.length() == expected.length() &&
+      branches
+      .iter2()
+      .iter()
+      .all(pair => {
+        let (i, branch) = pair
+        let discriminator = field(expected[i], "discriminator")
+        let value = field(discriminator, "value")
+        let rule = match branch.discriminator {
+          Prefix(v) =>
+            text(field(discriminator, "rule")) == "prefix" &&
+            text(field(value, "prefix")) == v
+          Suffix(v) =>
+            text(field(discriminator, "rule")) == "suffix" &&
+            text(field(value, "suffix")) == v
+          Contains(v) =>
+            text(field(discriminator, "rule")) == "contains" &&
+            text(field(value, "substring")) == v
+          Regex(v) =>
+            text(field(discriminator, "rule")) == "regex" &&
+            text(field(value, "regex")) == v
+          FieldAbsent(v) =>
+            text(field(discriminator, "rule")) == "field-absent" &&
+            text(field(value, "fieldName")) == v
+          FieldEquals(v) => {
+            guard value is Object(fields) else { return false }
+            text(field(discriminator, "rule")) == "field-equals" &&
+            text(field(value, "fieldName")) == v.field_name &&
+            fields.get("literal").map(text) == v.literal
+          }
+        }
+        branch.tag == text(field(expected[i], "tag")) &&
+        child(branch.body, field(expected[i], "body")) &&
+        rule
+      })
+    }
     _ => false
   }
 }
@@ -172,6 +213,11 @@ fn wire_json(value : @model.SchemaValue) -> Json {
     Char(v) => tagged("char", Json::string(v.to_string()))
     String(v) => tagged("string", Json::string(v))
     Enum(index) => tagged("enum", Json::object({ "case": Json(index) }))
+    Union(tag, body) =>
+      tagged(
+        "union",
+        Json::object({ "tag": Json(tag), "body": wire_json(body) }),
+      )
     Variant(index, payload) => {
       let fields = { "case": Json(index) }
       if payload is Some(value) {
@@ -297,20 +343,14 @@ fn check_native_corpus(config_projection~ : Bool) -> Unit raise {
   let supported = [
     "bool", "s16", "s32", "s64", "u8", "u16", "u32", "u64", "f32", "f64", "char",
     "string", "variant", "enum", "tuple", "list", "optional-list", "map", "result",
-    "recursive",
+    "recursive", "unit-variant", "payload-variant", "record-union", "prefix-union",
+    "suffix-union", "contains-union", "regex-union", "overlap-union", "presence-union",
+    "nested-union", "record",
   ]
   let unsupported : Map[String, String] = {
     "s8": "No signed 8-bit native type or IntoSchema implementation",
     "flags": "No native flags authoring trait",
     "fixed-list": "Array derives List; native types do not encode a fixed length",
-    "record-union": "Generated sum types emit Variant, not Union",
-    "prefix-union": "No native union discriminator authoring",
-    "suffix-union": "No native union discriminator authoring",
-    "contains-union": "No native union discriminator authoring",
-    "regex-union": "No native union discriminator authoring",
-    "overlap-union": "No native union discriminator authoring",
-    "presence-union": "No native union discriminator authoring",
-    "record": "The fallback field requires native Union authoring",
   }
   guard field(corpus(), "types") is Object(types) else {
     fail("expected type roots")
@@ -398,8 +438,105 @@ fn check_native_corpus(config_projection~ : Bool) -> Unit raise {
       (
         "recursive/finite",
         Node::{
-          display_name: "outer",
-          next: Some({ display_name: "inner", next: None, }),
+          displayName: "outer",
+          next: Some({ displayName: "inner", next: None, }),
+        },
+      ),
+    ],
+    config_projection~,
+  )
+  check_native(
+    "unit-variant",
+    [("unit-variant/second", UnitVariant::Enabled)],
+    config_projection~,
+  )
+  check_native(
+    "payload-variant",
+    [
+      ("payload-variant/none", PayloadVariant::None_),
+      ("payload-variant/scalar", PayloadVariant::Scalar(3)),
+      ("payload-variant/record", PayloadVariant::Record(value=5)),
+      (
+        "payload-variant/empty-record",
+        PayloadVariant::EmptyRecord_(EmptyRecord::{ }),
+      ),
+      ("payload-variant/empty-tuple", PayloadVariant::EmptyTuple(())),
+      ("payload-variant/tuple", PayloadVariant::Tuple(@schema.Tuple1(7))),
+      ("payload-variant/pair", PayloadVariant::Pair(-2, "retained")),
+      ("payload-variant/other", PayloadVariant::Other(3)),
+    ],
+    config_projection~,
+  )
+  check_native(
+    "record-union",
+    [
+      (
+        "union/mail",
+        DeliveryUnion::Mail(kind="mail", address="ops@example.test"),
+      ),
+      ("union/queue", DeliveryUnion::Queue(kind="queue", queueName="jobs")),
+    ],
+    config_projection~,
+  )
+  check_native(
+    "prefix-union",
+    [
+      ("union/prefix-mail", PrefixUnion::Mail("mail:ops")),
+      ("union/prefix-queue", PrefixUnion::Queue("queue:jobs")),
+    ],
+    config_projection~,
+  )
+  check_native(
+    "suffix-union",
+    [("union/suffix", SuffixUnion::Queue("jobs.queue"))],
+    config_projection~,
+  )
+  check_native(
+    "contains-union",
+    [("union/contains", ContainsUnion::Cache("app:cache:primary"))],
+    config_projection~,
+  )
+  check_native(
+    "regex-union",
+    [("union/regex", RegexUnion::Job("job-17"))],
+    config_projection~,
+  )
+  check_native(
+    "overlap-union",
+    [
+      ("union/overlap-mail-only", OverlapUnion::Mail("mail:ops")),
+      ("union/overlap-queue-only", OverlapUnion::Queue("jobs.queue")),
+    ],
+    config_projection~,
+  )
+  check_native(
+    "presence-union",
+    [
+      ("union/presence-null", PresenceUnion::Configured(timeout=None)),
+      ("union/presence-zero", PresenceUnion::Configured(timeout=Some(0U))),
+      ("union/field-absent", PresenceUnion::Inherited(EmptyRecord::{ })),
+    ],
+    config_projection~,
+  )
+  check_native(
+    "nested-union",
+    [
+      (
+        "nested-union/variant",
+        NestedUnion::Mail(kind="mail", delivery=Delivery::Retry(13U)),
+      ),
+    ],
+    config_projection~,
+  )
+  check_native(
+    "record",
+    [
+      (
+        "record/nested-sums",
+        Settings::{
+          displayName: "nested",
+          delivery: Delivery::Retry(9U),
+          fallback: Some(DeliveryUnion::Queue(kind="queue", queueName="backup")),
         },
       ),
     ],

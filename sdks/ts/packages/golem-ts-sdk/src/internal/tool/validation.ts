@@ -13,7 +13,9 @@
 // limitations under the License.
 
 import type { SchemaCodec } from '../../schema/codec';
+import { compileSchema, SchemaCompilationError } from '../../schema/adapter';
 import { Uuid } from '../../uuid';
+import { parseJsonValue } from '../schema-model/json';
 import {
   assertSchemaValueRepresentable,
   cloneSchemaValue,
@@ -52,6 +54,18 @@ import {
 interface ValueScopeEntry {
   readonly codec?: SchemaCodec;
   readonly mode?: ValueIsMode;
+}
+
+export function compileToolSchema(schema: unknown, position: string): SchemaCodec {
+  try {
+    return compileSchema(schema);
+  } catch (error) {
+    if (error instanceof SchemaCompilationError) {
+      const first = error.errors[0];
+      toolBuildError(schemaErrorCode(first), `schema at ${position}: ${first.message}`);
+    }
+    throw error;
+  }
 }
 
 /** Validate all producer-owned invariants of a normalized extended tool tree. */
@@ -713,6 +727,14 @@ export function schemaLeafValueMatches(
       return value.tag === 'char' && isUnicodeScalar(value.value);
     case 'string':
       return value.tag === 'string' && typeof value.value === 'string';
+    case 'json':
+      if (value.tag !== 'json' || typeof value.value !== 'string') return false;
+      try {
+        parseJsonValue(value.value);
+        return true;
+      } catch {
+        return false;
+      }
     case 'uuid':
       return value.tag === 'uuid' && value.value instanceof Uuid;
     case 'path':

@@ -197,6 +197,7 @@ sealed trait JsAgentType extends js.Object {
   def methods: js.Array[JsAgentMethod]           = js.native
   def dependencies: js.Array[JsAgentDependency]  = js.native
   def mode: JsAgentMode                          = js.native
+  def serial: Boolean                            = js.native
   def httpMount: js.UndefOr[JsHttpMountDetails]  = js.native
   def snapshotting: JsSnapshotting               = js.native
   def config: js.Array[JsAgentConfigDeclaration] = js.native
@@ -212,6 +213,7 @@ object JsAgentType {
     methods: js.Array[JsAgentMethod],
     dependencies: js.Array[JsAgentDependency],
     mode: JsAgentMode,
+    serial: Boolean,
     snapshotting: JsSnapshotting,
     config: js.Array[JsAgentConfigDeclaration],
     httpMount: js.UndefOr[JsHttpMountDetails] = js.undefined
@@ -226,6 +228,7 @@ object JsAgentType {
       "methods"        -> methods,
       "dependencies"   -> dependencies,
       "mode"           -> mode,
+      "serial"         -> serial,
       "snapshotting"   -> snapshotting,
       "config"         -> config
     )

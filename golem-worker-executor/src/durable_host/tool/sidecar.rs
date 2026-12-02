@@ -33,7 +33,6 @@ use crate::durable_host::stream_outcome::supervise_schema_outputs;
 use crate::worker::invocation::{
     SettlementDeadline, run_guest_call_settled, run_guest_call_settled_at, run_tool_guest_call,
 };
-use futures::FutureExt;
 use wasmtime::component::Accessor;
 
 async fn replay_disposal_termination<T>(
@@ -451,7 +450,10 @@ pub(super) async fn invoke_tool_sidecar<Ctx: WorkerCtx>(
     let replay_operation = operation.clone();
     let output_watch = tokio_util::sync::CancellationToken::new();
     let output_watch_guard = output_watch.clone().drop_guard();
-    let output_monitor = store.data().durable_ctx().schema_output_drain_monitor()?;
+    let output_monitor = store
+        .data_mut()
+        .durable_ctx_mut()
+        .schema_output_drain_monitor()?;
     let output_runtime = store.data().durable_ctx().runtime_suspension.clone();
     let deadline = if output_contract
         .result
@@ -479,6 +481,14 @@ pub(super) async fn invoke_tool_sidecar<Ctx: WorkerCtx>(
     let invocation_key = store.data().durable_ctx().invocation_key();
     let mut result = match position.layer() {
         golem_common::model::entity::EntityInvocationPlanLayer::Tool { .. } => {
+            let guest_tool_name = store
+                .data()
+                .durable_ctx()
+                .executable_component_metadata()
+                .and_then(|component| component.package_metadata.as_ref())
+                .and_then(|package| package.tool_guest_names.get(&tool_name))
+                .unwrap_or(&tool_name)
+                .to_string();
             let indices =
                 tool_guest_exports::GuestIndices::new(&instance_pre).map_err(|error| {
                     WorkerExecutorError::invalid_request(format!(
@@ -508,7 +518,7 @@ pub(super) async fn invoke_tool_sidecar<Ctx: WorkerCtx>(
                             invocation_key,
                             guest.call_invoke(
                                 accessor,
-                                tool_name,
+                                guest_tool_name,
                                 command_path,
                                 input,
                                 stdin,
@@ -582,7 +592,7 @@ pub(super) async fn invoke_tool_sidecar<Ctx: WorkerCtx>(
                             guest.call_invoke_tool_middleware(
                                 accessor,
                                 middleware_name,
-                                tool_name,
+                                tool_name.into_inner(),
                                 metadata,
                                 parameters,
                                 command_path,
@@ -614,13 +624,7 @@ pub(super) async fn invoke_tool_sidecar<Ctx: WorkerCtx>(
         .guest_returned();
     store.data().durable_ctx().entity_body_finalization.begin();
     let finish = finish_invocation_and_get_fuel_consumption(&mut store, &display_name).await;
-    if let Some(error) = store
-        .data()
-        .durable_ctx()
-        .schema_output_drain_monitor()?
-        .wait_for_failure()
-        .now_or_never()
-    {
+    if let Some(error) = store.data().durable_ctx().schema_output_failure()? {
         return Err(error);
     }
     let locally_cancelled = match &result {
@@ -667,7 +671,8 @@ pub(super) async fn invoke_tool_sidecar<Ctx: WorkerCtx>(
                 admission_refusal: None,
                 result: Err(SerializableToolRpcError::RemoteInternalError(
                     details.clone(),
-                )),
+                ))
+                .into(),
             },
             "failed to encode trapped tool terminal",
         )
@@ -727,9 +732,9 @@ pub(super) async fn invoke_tool_sidecar<Ctx: WorkerCtx>(
                 durability::finish_producer_disposals(ctx),
             )
             .await?;
-        super::prepare_tool_parent_end_owned(&ctx.owner_execution, parent).await
+        Ok(())
     } else {
-        let errors = prepare_tool_parent_end(&mut store, parent).await;
+        let errors = prepare_tool_parent_end(&mut store).await;
         durability::native_finalization_failures(store.data().durable_ctx(), errors).await
     };
     if matches!(&result, Ok(Ok(_))) && finish.is_ok() && parent_end.is_ok() {
