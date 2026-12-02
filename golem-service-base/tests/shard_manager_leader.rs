@@ -71,7 +71,8 @@ use uuid::Uuid;
 #[derive(Clone, Default)]
 struct FakeLeader {
     calls: Arc<AtomicUsize>,
-    /// Delays the next supported response by this much, once.
+    /// One-shot delay for the next routing reply, quota acquisition reply, unary or batch
+    /// quota renewal reply, or standby refusal on this replica.
     delay_next: Arc<Mutex<Option<Duration>>>,
     issuer: Arc<Mutex<String>>,
 }
