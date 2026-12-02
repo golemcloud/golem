@@ -1034,7 +1034,6 @@ describe('component exports', () => {
       payload: {
         tag: 'record',
         fields: [
-          { tag: 'string', value: 'right' },
           {
             tag: 'list',
             elements: [
@@ -1120,12 +1119,11 @@ describe('component exports', () => {
     });
     expect((await invoke(['valibot'], unit)).result.value).toEqual({
       valueNodes: [
-        { tag: 'string-value', val: 'label' },
         { tag: 'string-value', val: 'four' },
-        { tag: 'record-value', val: [0, 1] },
-        { tag: 'variant-value', val: { case_: 1, payload: 2 } },
+        { tag: 'record-value', val: [0] },
+        { tag: 'variant-value', val: { case_: 1, payload: 1 } },
       ],
-      root: 3,
+      root: 2,
     });
     let drops = 0;
     const raw = {

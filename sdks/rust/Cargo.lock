@@ -874,6 +874,7 @@ dependencies = [
  "async-trait",
  "bigdecimal",
  "bit-vec 0.10.2",
+ "blake3",
  "bytes",
  "criterion",
  "ctor",

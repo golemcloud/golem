@@ -20,6 +20,7 @@ import golem.{UByte, UInt, ULong, UShort}
 import zio.blocks.chunk.Chunk
 import zio.blocks.schema.{DynamicValue => DV, Modifier, PrimitiveType, PrimitiveValue, Reflect, Schema}
 import zio.blocks.typeid.{TypeId, TypeIdPrinter, TypeRepr}
+import zio.blocks.schema.json.Json
 
 import java.net.URI
 import java.time.{Duration => JDuration, Instant}
@@ -59,6 +60,7 @@ private[golem] object Derivation {
   private val instantTypeId: TypeId[Instant]       = TypeId.of[Instant]
   private val durationTypeId: TypeId[JDuration]    = TypeId.of[JDuration]
   private val uriTypeId: TypeId[URI]               = TypeId.of[URI]
+  private val jsonTypeId: TypeId[Json]             = TypeId.of[Json]
 
   // Inclusive upper bounds of the WIT unsigned ranges.
   private final val MaxU8: Long  = 0xffL
@@ -233,7 +235,8 @@ private[golem] object Derivation {
     Unstructured.restrictionFromModifiers(reflect.modifiers)
 
   private def richBody(reflect: Reflect.Bound[?]): Option[SchemaTypeBody] =
-    if (isPath(reflect)) Some(SchemaTypeBody.PathType(GolemPath.defaultSpec))
+    if (TypeId.structurallyEqual(reflect.typeId, jsonTypeId)) Some(SchemaTypeBody.JsonType)
+    else if (isPath(reflect)) Some(SchemaTypeBody.PathType(GolemPath.defaultSpec))
     else if (isUrl(reflect)) Some(SchemaTypeBody.UrlType(UrlText.defaultRestrictions))
     else if (isText(reflect)) Some(SchemaTypeBody.TextType(Text.defaultRestrictions))
     else if (isInstant(reflect)) Some(SchemaTypeBody.DatetimeType)
@@ -339,10 +342,16 @@ private[golem] object Derivation {
   }
 
   /**
-   * Payload shape of a variant case (mirrors [[extractValueRef]] semantics).
+   * Only an explicit annotation unwraps a user-defined case's constructor
+   * field.
    */
   private def casePayloadRef(caseReflect: Reflect.Bound[Any]): Option[Reflect.Bound[Any]] =
-    extractValueRef(caseReflect)
+    caseReflect.asRecord match {
+      case Some(record) if SumAnnotations.unwrapped(caseReflect.modifiers, record.fields.length) =>
+        Some(record.fields.head.value.asInstanceOf[Reflect.Bound[Any]])
+      case Some(record) if record.fields.isEmpty => None
+      case _                                     => Some(caseReflect)
+    }
 
   // ---------------------------------------------------------------------------
   // Reflect -> SchemaType (graph building)
@@ -428,8 +437,18 @@ private[golem] object Derivation {
                                 casePayloadRef(c.value.asInstanceOf[Reflect.Bound[Any]]).map(reflectToSchema(_, ctx))
                               VariantCaseType(c.name, payload)
                             }
-                            if (cases.forall(_.payload.isEmpty)) t.`enum`(cases.map(_.name))
-                            else t.variant(cases)
+                            SumAnnotations.kind(reflect.modifiers, cases.forall(_.payload.isEmpty)) match {
+                              case "enum"    => t.`enum`(cases.map(_.name))
+                              case "variant" => t.variant(cases)
+                              case _         =>
+                                SchemaType(SchemaTypeBody.UnionType(cases.zip(variant.cases).map { (c, term) =>
+                                  UnionBranch(
+                                    c.name,
+                                    c.payload.getOrElse(throw SchemaEncodeError("A Union case requires a body")),
+                                    SumAnnotations.rule(term.value.modifiers)
+                                  )
+                                }))
+                            }
                           }
                         )
 
@@ -499,7 +518,11 @@ private[golem] object Derivation {
     extractSingleRecordPrimitive[String](d, typeName) { case PrimitiveValue.String(v) => v }
 
   private def richToSchemaValue[A](reflect: Reflect.Bound[A], d: DV): SchemaValue =
-    if (isPath(reflect))
+    if (TypeId.structurallyEqual(reflect.typeId, jsonTypeId)) {
+      val value =
+        reflect.fromDynamicValue(d).fold(e => throw SchemaEncodeError(e.toString), identity).asInstanceOf[Json]
+      SchemaValue.JsonValue(NativeJson.encode(value).fold(e => throw SchemaEncodeError(e), identity))
+    } else if (isPath(reflect))
       SchemaValue.PathValue(UnicodeText.encodeText("path", stringFromSingleValueRecord(d, "GolemPath")))
     else if (isUrl(reflect))
       d match {
@@ -724,23 +747,27 @@ private[golem] object Derivation {
                       case Some(variant) =>
                         d match {
                           case DV.Variant(name, payload) =>
-                            val cases    = variant.cases.toList
-                            val pureEnum =
+                            val cases = variant.cases.toList
+                            val kind  = SumAnnotations.kind(
+                              reflect.modifiers,
                               cases.forall(c => casePayloadRef(c.value.asInstanceOf[Reflect.Bound[Any]]).isEmpty)
+                            )
                             val caseIndex = cases.indexWhere(_.name == name)
                             if (caseIndex < 0) throw SchemaEncodeError(s"unknown variant case '$name'")
                             val caseTerm   = cases(caseIndex)
                             val payloadRef = casePayloadRef(caseTerm.value.asInstanceOf[Reflect.Bound[Any]])
                             payloadRef match {
-                              case None if pureEnum => SchemaValue.EnumValue(caseIndex)
-                              case None             => SchemaValue.VariantValue(caseIndex, None)
-                              case Some(innerRef)   =>
+                              case None if kind == "enum" => SchemaValue.EnumValue(caseIndex)
+                              case None                   => SchemaValue.VariantValue(caseIndex, None)
+                              case Some(innerRef)         =>
                                 val inner = caseTerm.value.asInstanceOf[Reflect.Bound[Any]].asRecord match {
-                                  case Some(r) if r.fields.length == 1 && r.fields.head.name == "value" =>
-                                    unwrapValueField(payload, s"variant case '$name'")
+                                  case Some(r) if SumAnnotations.unwrapped(caseTerm.value.modifiers, r.fields.length) =>
+                                    payload.asInstanceOf[DV.Record].fields.head._2
                                   case _ => payload
                                 }
-                                SchemaValue.VariantValue(caseIndex, Some(dynamicToSchemaValue(innerRef, inner)))
+                                val body = dynamicToSchemaValue(innerRef, inner)
+                                if (kind == "union") SchemaValue.UnionValue(name, body)
+                                else SchemaValue.VariantValue(caseIndex, Some(body))
                             }
                           case other => throw SchemaEncodeError(s"expected variant dynamic value, found: $other")
                         }
@@ -810,7 +837,14 @@ private[golem] object Derivation {
     }
 
   private def richToDynamic[A](reflect: Reflect.Bound[A], value: SchemaValue): DV =
-    if (isPath(reflect))
+    if (TypeId.structurallyEqual(reflect.typeId, jsonTypeId))
+      value match {
+        case SchemaValue.JsonValue(text) =>
+          val parsed = NativeJson.parse(text).fold(e => throw FromSchemaError(e), identity)
+          reflect.toDynamicValue(parsed.asInstanceOf[A])
+        case other => throw FromSchemaError(s"expected JSON value, got $other")
+      }
+    else if (isPath(reflect))
       value match {
         case SchemaValue.PathValue(v) => DV.Record(Chunk("value" -> DV.Primitive(PrimitiveValue.String(v))))
         case other                    => throw FromSchemaError(s"expected path value for GolemPath, got $other")
@@ -985,20 +1019,39 @@ private[golem] object Derivation {
                     reflect.asVariant match {
                       case Some(variant) =>
                         val cases = variant.cases.toList
-                        value match {
-                          case SchemaValue.EnumValue(caseIndex) =>
+                        val kind  = SumAnnotations.kind(
+                          reflect.modifiers,
+                          cases.forall(c => casePayloadRef(c.value.asInstanceOf[Reflect.Bound[Any]]).isEmpty)
+                        )
+                        val caseValue = value match {
+                          case SchemaValue.UnionValue(tag, body) if kind == "union" =>
+                            val index = cases.indexWhere(_.name == tag)
+                            if (index < 0) throw FromSchemaError(s"unknown Union tag '$tag'")
+                            SchemaValue.VariantValue(index, Some(body))
+                          case _: SchemaValue.UnionValue => throw FromSchemaError("expected Variant or Enum")
+                          case _ if kind == "union"      => throw FromSchemaError("expected Union value")
+                          case other                     => other
+                        }
+                        caseValue match {
+                          case SchemaValue.EnumValue(caseIndex) if kind == "enum" =>
                             DV.Variant(cases(boundsCheck(cases, caseIndex)).name, DV.Record(Chunk.empty))
-                          case SchemaValue.VariantValue(caseIndex, payload) =>
-                            val caseTerm   = cases(boundsCheck(cases, caseIndex))
+                          case SchemaValue.VariantValue(caseIndex, payload) if kind != "enum" =>
+                            val caseTerm = cases(boundsCheck(cases, caseIndex))
+                            if (
+                              casePayloadRef(
+                                caseTerm.value.asInstanceOf[Reflect.Bound[Any]]
+                              ).isDefined != payload.isDefined
+                            )
+                              throw FromSchemaError(s"invalid payload for case '${caseTerm.name}'")
                             val payloadDyn = payload match {
                               case None     => DV.Record(Chunk.empty)
                               case Some(pv) =>
                                 val payloadRef = caseTerm.value.asInstanceOf[Reflect.Bound[Any]]
                                 payloadRef.asRecord match {
-                                  case Some(r) if r.fields.length == 1 && r.fields.head.name == "value" =>
+                                  case Some(r) if SumAnnotations.unwrapped(payloadRef.modifiers, r.fields.length) =>
                                     DV.Record(
                                       Chunk(
-                                        "value" -> schemaValueToDynamic(
+                                        r.fields.head.name -> schemaValueToDynamic(
                                           r.fields.head.value.asInstanceOf[Reflect.Bound[Any]],
                                           pv
                                         )

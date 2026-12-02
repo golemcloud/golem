@@ -24,13 +24,16 @@ use crate::services::oplog::{
     MultiLayerOplogService, Oplog, OplogArchiveService, OplogService, PrimaryOplogService,
 };
 use crate::services::shard::ShardServiceDefault;
-use crate::services::stream_session_index::{METADATA_FIELD, Metadata};
+use crate::services::stream_session_index::{
+    CONSUMER_JOURNAL_INDEX_PAGE_SIZE, METADATA_FIELD, Metadata,
+};
 use crate::storage::indexed::memory::InMemoryIndexedStorage;
 use crate::storage::keyvalue::fault_injecting::{
     FaultInjectingKeyValueStorage, KeyValueStorageFaults,
 };
 use crate::storage::keyvalue::memory::InMemoryKeyValueStorage;
 use async_trait::async_trait;
+use futures::StreamExt;
 use golem_common::model::InvocationRequestOperation;
 use golem_common::model::RetryConfig;
 use golem_common::model::StoredAgentInvocationPayload;
@@ -45,7 +48,7 @@ use golem_common::model::durable_stream::{
     StreamForkCutRecord, StreamInvocationId, StreamRegistrationInvocation, StreamResumeOperation,
     StreamSessionAttachedRecord, StreamSessionDetachedRecord, StreamSessionExpiredRecord,
     StreamSessionExpiryPolicy, StreamSessionExpiryRefreshedRecord, StreamSessionFinishedRecord,
-    StreamSessionInvocationResultRecord, StreamSessionPreparedRecord, StreamSessionRecord,
+    StreamSessionPreparedRecord, StreamSessionRecord, StreamSessionRemoteResultRecord,
     StreamSessionResumeAttemptRecord,
 };
 use golem_common::model::environment::EnvironmentId;
@@ -653,6 +656,7 @@ async fn source_loss_eof_does_not_advance_the_cascade_producer_prefix() {
                 format_version: STREAM_CONSUMER_RECORD_FORMAT_VERSION,
                 observation: StreamConsumerObservation::Guest {
                     parent_start_index: None,
+                    invocation: None,
                 },
                 reobserves: None,
                 session_key: local_registration(&invocation),
@@ -916,6 +920,18 @@ async fn append_session(oplog: &dyn Oplog, record: StreamSessionRecord) -> Oplog
         .expect("oplog write")
 }
 
+fn returned_entry(invocation_id: InvocationId, value: Vec<u8>) -> OplogEntry {
+    OplogEntry::agent_invocation_returned(
+        invocation_id,
+        OplogPayload::Inline(Box::new(golem_common::model::oplog::ReturnedValue {
+            value,
+            stream_bindings: vec![],
+        })),
+        None,
+        ComponentRevision::INITIAL,
+    )
+}
+
 async fn append_accepted_session(oplog: &dyn Oplog, record: StreamSessionRecord) -> OplogIndex {
     let StreamSessionRecord::Prepared(prepared) = &record else {
         panic!("expected Prepared record")
@@ -1165,103 +1181,151 @@ async fn reverted_session_is_absent_from_warm_and_cold_indexes_across_empty_chun
     use golem_common::model::durable_stream::StreamForkCutRecord;
     use golem_common::model::regions::OplogRegion;
 
-    for warm in [false, true] {
-        let (service, _, oplog_service) = service_with_oplog().await;
-        let id = owned_agent("reverted-session");
-        let key = test_invocation_id("discarded".into());
-        let fingerprint = session_key(&id, &key).callee_fingerprint;
-        let mut metadata = agent_metadata(&id);
-        metadata.fingerprint = fingerprint;
-        let oplog = oplog_service
-            .create_fresh(
-                &mut oplog_service.lock_lifecycle(&id.agent_id).await,
-                &id,
-                AgentMode::Durable,
-                create_entry(&id, AgentMode::Durable, metadata.created_by, fingerprint),
-                metadata,
-                stale_status(),
-                suspended_status(),
-                None,
-            )
-            .await
-            .unwrap();
-        append_session(oplog.as_ref(), prepared_record(&id, &key)).await;
-        for _ in 0..2050 {
-            append_memory_hint(oplog.as_ref()).await;
-        }
-        oplog.commit(CommitLevel::Always).await.unwrap();
-        let end = oplog.current_oplog_index().await;
-        if warm {
+    futures::stream::iter([false, true])
+        .for_each(|warm| async move {
+            let (service, _, oplog_service) = service_with_oplog().await;
+            let id = owned_agent("reverted-session");
+            let key = test_invocation_id("discarded".into());
+            let fingerprint = session_key(&id, &key).callee_fingerprint;
+            let mut metadata = agent_metadata(&id);
+            metadata.fingerprint = fingerprint;
+            let oplog = oplog_service
+                .create_fresh(
+                    &mut oplog_service.lock_lifecycle(&id.agent_id).await,
+                    &id,
+                    AgentMode::Durable,
+                    create_entry(&id, AgentMode::Durable, metadata.created_by, fingerprint),
+                    metadata,
+                    stale_status(),
+                    suspended_status(),
+                    None,
+                )
+                .await
+                .unwrap();
+            append_session(oplog.as_ref(), prepared_record(&id, &key)).await;
+            futures::stream::iter(0..2050)
+                .for_each(|_| async {
+                    append_memory_hint(oplog.as_ref()).await;
+                })
+                .await;
+            oplog.commit(CommitLevel::Always).await.unwrap();
+            let end = oplog.current_oplog_index().await;
+            if warm {
+                assert!(
+                    service
+                        .stream_session_index
+                        .lookup_persisted(&id, AgentMode::Durable, fingerprint, end, &key)
+                        .await
+                        .unwrap()
+                        .is_some()
+                );
+            }
+            let region = OplogRegion {
+                start: OplogIndex::INITIAL.next(),
+                end,
+            };
+            let cut = StreamSessionRecord::ForkCut(StreamForkCutRecord {
+                format_version: 1,
+                request_hash: vec![0; 32],
+                creation_fingerprint: fingerprint,
+                export: None,
+                cut_index: OplogIndex::INITIAL,
+                revert: Some(region.clone()),
+                epoch_floor: 2,
+                selected_stream_id: None,
+                retained_through: None,
+            });
+            let marker_entry =
+                DurableStreamOplogRecord::Session(None, Box::new(cut)).into_inline_entry();
+            oplog
+                .add_pair(OplogEntry::revert(region), Box::new(move |_| marker_entry))
+                .await
+                .unwrap();
+            oplog.commit(CommitLevel::Always).await.unwrap();
+            let marker = oplog.current_oplog_index().await;
             assert!(
                 service
                     .stream_session_index
-                    .lookup_persisted(&id, AgentMode::Durable, fingerprint, end, &key)
+                    .lookup_persisted(&id, AgentMode::Durable, fingerprint, marker, &key)
                     .await
                     .unwrap()
-                    .is_some()
+                    .is_none(),
+                "deleted session survived (warm={warm})"
             );
-        }
-        let region = OplogRegion {
-            start: OplogIndex::INITIAL.next(),
-            end,
-        };
-        let cut = StreamSessionRecord::ForkCut(StreamForkCutRecord {
-            format_version: 1,
-            request_hash: vec![0; 32],
-            creation_fingerprint: fingerprint,
-            export: None,
-            cut_index: OplogIndex::INITIAL,
-            revert: Some(region.clone()),
-            epoch_floor: 2,
-            selected_stream_id: None,
-            retained_through: None,
-        });
-        let marker_entry =
-            DurableStreamOplogRecord::Session(None, Box::new(cut)).into_inline_entry();
-        oplog
-            .add_pair(OplogEntry::revert(region), Box::new(move |_| marker_entry))
-            .await
-            .unwrap();
-        oplog.commit(CommitLevel::Always).await.unwrap();
-        let marker = oplog.current_oplog_index().await;
-        assert!(
-            service
-                .stream_session_index
-                .lookup_persisted(&id, AgentMode::Durable, fingerprint, marker, &key)
-                .await
-                .unwrap()
-                .is_none(),
-            "deleted session survived (warm={warm})"
-        );
-        assert!(
-            service
-                .lookup_durable_stream_recovery_metadata(&id, AgentMode::Durable, fingerprint,)
-                .await
-                .unwrap()
-                .sessions
-                .is_empty()
-        );
+            assert!(
+                service
+                    .lookup_durable_stream_recovery_metadata(&id, AgentMode::Durable, fingerprint,)
+                    .await
+                    .unwrap()
+                    .sessions
+                    .is_empty()
+            );
 
-        // The same invocation key can be accepted again after its old preparation is deleted.
-        let prepared = append_session(oplog.as_ref(), prepared_record(&id, &key)).await;
-        oplog.commit(CommitLevel::Always).await.unwrap();
-        let state = service
-            .stream_session_index
-            .lookup_persisted(&id, AgentMode::Durable, fingerprint, prepared, &key)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(state.first_prepared, Some(prepared));
-        assert_eq!(
-            service
-                .lookup_durable_stream_recovery_metadata(&id, AgentMode::Durable, fingerprint,)
+            // The same invocation key can be accepted again after its old preparation is deleted.
+            let prepared = append_session(oplog.as_ref(), prepared_record(&id, &key)).await;
+            oplog.commit(CommitLevel::Always).await.unwrap();
+            let state = service
+                .stream_session_index
+                .lookup_persisted(&id, AgentMode::Durable, fingerprint, prepared, &key)
                 .await
                 .unwrap()
-                .sessions
-                .len(),
-            1
-        );
-    }
+                .unwrap();
+            assert_eq!(state.first_prepared, Some(prepared));
+            assert_eq!(
+                service
+                    .lookup_durable_stream_recovery_metadata(&id, AgentMode::Durable, fingerprint,)
+                    .await
+                    .unwrap()
+                    .sessions
+                    .len(),
+                1
+            );
+        })
+        .await;
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn a_retained_unreadable_session_entry_fails_the_lookup_without_an_append() {
+    use crate::durable_host::durable_stream::SessionError;
+    use crate::services::oplog::OplogReadError;
+
+    let (service, _, oplog_service) = service_with_oplog().await;
+    let id = owned_agent("retained-corrupt-session");
+    let oplog = create_oplog(oplog_service.as_ref(), &id).await;
+    let key = test_invocation_id("retained".into());
+    append_session(oplog.as_ref(), prepared_record(&id, &key)).await;
+    let broken = oplog
+        .add(OplogEntry::StreamSession {
+            timestamp: Timestamp::now_utc(),
+            entity_parent_start_index: None,
+            record: OplogPayload::SerializedInline {
+                bytes: vec![255],
+                cached: None,
+            },
+            summary: None,
+        })
+        .await
+        .unwrap();
+    oplog.commit(CommitLevel::Always).await.unwrap();
+    let result = service
+        .stream_session_index
+        .lookup_persisted(&id, AgentMode::Durable, test_fingerprint(), broken, &key)
+        .await;
+    let Err(SessionError::Unreadable(error)) = result else {
+        panic!("a retained unreadable entry must fail the lookup: {result:?}");
+    };
+    assert_eq!(error.agent_id, id.agent_id);
+    assert!(
+        matches!(&error.error, OplogReadError::Corruption { detail, .. }
+            if detail.contains(&broken.to_string())),
+        "the error names the unreadable entry: {error:?}"
+    );
+    assert_eq!(
+        oplog.current_oplog_index().await,
+        broken,
+        "a failed history read appends nothing"
+    );
 }
 
 #[test]
@@ -1371,7 +1435,14 @@ async fn self_revert_retains_foreign_consumer_prefix_across_partial_page_and_rep
         .unwrap();
     assert_eq!(
         service
-            .read_durable_stream_consumer_page(&owner, fingerprint, &local_session, reader, 1,)
+            .read_durable_stream_consumer_page(
+                &owner,
+                AgentMode::Durable,
+                fingerprint,
+                &local_session,
+                reader,
+                1,
+            )
             .await
             .unwrap(),
         retained[256..]
@@ -1411,7 +1482,14 @@ async fn self_revert_retains_foreign_consumer_prefix_across_partial_page_and_rep
         .unwrap();
     assert_eq!(
         service
-            .read_durable_stream_consumer_page(&owner, fingerprint, &local_session, reader, 1,)
+            .read_durable_stream_consumer_page(
+                &owner,
+                AgentMode::Durable,
+                fingerprint,
+                &local_session,
+                reader,
+                1,
+            )
             .await
             .unwrap(),
         expected_second_page
@@ -1424,9 +1502,16 @@ async fn self_revert_retains_foreign_consumer_prefix_across_partial_page_and_rep
         Arc::new(GolemConfig::default()),
     );
     assert_eq!(
-        cold.read_durable_stream_consumer_page(&owner, fingerprint, &local_session, reader, 1,)
-            .await
-            .unwrap(),
+        cold.read_durable_stream_consumer_page(
+            &owner,
+            AgentMode::Durable,
+            fingerprint,
+            &local_session,
+            reader,
+            1,
+        )
+        .await
+        .unwrap(),
         expected_second_page
     );
     let replacement = append_session(
@@ -1457,9 +1542,16 @@ async fn self_revert_retains_foreign_consumer_prefix_across_partial_page_and_rep
         .await
         .unwrap();
     assert_eq!(
-        cold.read_durable_stream_consumer_page(&owner, fingerprint, &local_session, reader, 1,)
-            .await
-            .unwrap(),
+        cold.read_durable_stream_consumer_page(
+            &owner,
+            AgentMode::Durable,
+            fingerprint,
+            &local_session,
+            reader,
+            1,
+        )
+        .await
+        .unwrap(),
         retained[256..]
             .iter()
             .copied()
@@ -1579,7 +1671,14 @@ async fn concurrent_index_services_refold_same_paired_revert_without_stale_rows(
         .unwrap();
     assert_eq!(
         first
-            .read_durable_stream_consumer_page(&owner, fingerprint, &session, reader, 1)
+            .read_durable_stream_consumer_page(
+                &owner,
+                AgentMode::Durable,
+                fingerprint,
+                &session,
+                reader,
+                1
+            )
             .await
             .unwrap(),
         retained[256..]
@@ -1629,8 +1728,22 @@ async fn concurrent_index_services_refold_same_paired_revert_without_stale_rows(
         Some(&259)
     );
     let (left, right) = tokio::join!(
-        first.read_durable_stream_consumer_page(&owner, fingerprint, &session, reader, 1),
-        second.read_durable_stream_consumer_page(&owner, fingerprint, &session, reader, 1),
+        first.read_durable_stream_consumer_page(
+            &owner,
+            AgentMode::Durable,
+            fingerprint,
+            &session,
+            reader,
+            1
+        ),
+        second.read_durable_stream_consumer_page(
+            &owner,
+            AgentMode::Durable,
+            fingerprint,
+            &session,
+            reader,
+            1
+        ),
     );
     assert_eq!(left.unwrap(), expected);
     assert_eq!(right.unwrap(), expected);
@@ -1642,9 +1755,16 @@ async fn concurrent_index_services_refold_same_paired_revert_without_stale_rows(
         Arc::new(GolemConfig::default()),
     );
     assert_eq!(
-        cold.read_durable_stream_consumer_page(&owner, fingerprint, &session, reader, 1)
-            .await
-            .unwrap(),
+        cold.read_durable_stream_consumer_page(
+            &owner,
+            AgentMode::Durable,
+            fingerprint,
+            &session,
+            reader,
+            1
+        )
+        .await
+        .unwrap(),
         expected
     );
 }
@@ -1845,19 +1965,14 @@ async fn persisted_control_projection_reopens_without_history_and_catches_commit
     let id = owned_agent("control-projection");
     let oplog = create_oplog(oplog_service.as_ref(), &id).await;
     let key = session_key(&id, &test_invocation_id("result".into()));
+    append_session(oplog.as_ref(), prepared_record(&id, &key.idempotency_key)).await;
     for _ in 0..2050 {
         append_memory_hint(oplog.as_ref()).await;
     }
-    let result = append_session(
-        oplog.as_ref(),
-        StreamSessionRecord::InvocationResult(StreamSessionInvocationResultRecord {
-            format_version: 1,
-            session_key: local_registration(&key),
-            result: vec![42; 8192],
-            stream_mappings: vec![],
-        }),
-    )
-    .await;
+    let result = oplog
+        .add(returned_entry(key.idempotency_key, vec![42; 8192]))
+        .await
+        .unwrap();
     oplog
         .commit(CommitLevel::Always)
         .await
@@ -2018,6 +2133,7 @@ async fn persisted_control_projection_reopens_without_history_and_catches_commit
             reopened
                 .read_durable_stream_consumer_page(
                     &id,
+                    AgentMode::Durable,
                     test_fingerprint(),
                     &consumer_key,
                     stream,
@@ -3228,6 +3344,537 @@ async fn self_revert_preserves_retained_public_binding_in_warm_and_cold_indexes(
 }
 
 #[test]
+async fn unreadable_stream_index_rows_are_rebuilt_from_the_oplog() {
+    let (_service, kv, oplog_service) = service_with_oplog().await;
+    let id = owned_agent("unreadable-index");
+    let oplog = create_oplog(oplog_service.as_ref(), &id).await;
+    let key = session_key(&id, &test_invocation_id("cached-session".into()));
+    let result = append_session(
+        oplog.as_ref(),
+        StreamSessionRecord::RemoteResult(StreamSessionRemoteResultRecord {
+            format_version: 1,
+            session_key: local_registration(&key),
+            result: vec![42],
+            stream_mappings: vec![],
+        }),
+    )
+    .await;
+    oplog.commit(CommitLevel::Always).await.unwrap();
+    let index = independent_stream_index(kv.clone(), &oplog_service);
+    let expected = index
+        .lookup_control_metadata(&id, AgentMode::Durable, test_fingerprint(), &key)
+        .await
+        .unwrap();
+    assert_eq!(expected.result_position(), Some(result));
+    let namespace = StreamSessionIndexService::namespace(&id, test_fingerprint());
+    let control_field = format!("control:{}", hex::encode(serialize(&key).unwrap()));
+    kv.with_entity("test", "corrupt", "control")
+        .set_raw(namespace.clone(), &control_field, &[255])
+        .await
+        .unwrap();
+    let rebuilt = index
+        .lookup_control_metadata(&id, AgentMode::Durable, test_fingerprint(), &key)
+        .await
+        .unwrap();
+    assert_eq!(rebuilt.result_position(), Some(result));
+    kv.with_entity("test", "corrupt", "metadata")
+        .set_raw(namespace.clone(), METADATA_FIELD, &[])
+        .await
+        .unwrap();
+    let rebuilt = index
+        .lookup_control_metadata(&id, AgentMode::Durable, test_fingerprint(), &key)
+        .await
+        .unwrap();
+    assert_eq!(rebuilt.result_position(), Some(result));
+
+    let global = ProducerMetadataKey::Global;
+    let expected = index
+        .lookup_producer_metadata(
+            &id,
+            AgentMode::Durable,
+            test_fingerprint(),
+            vec![global.clone()],
+        )
+        .await
+        .unwrap();
+    let rows = kv.with_entity("test", "observe_refill", "producer");
+    let original = rows
+        .get_raw(namespace.clone(), &global.field().unwrap())
+        .await
+        .unwrap()
+        .expect("the fold publishes the global producer row");
+    kv.with_entity("test", "corrupt", "producer")
+        .set_raw(namespace.clone(), &global.field().unwrap(), &[255])
+        .await
+        .unwrap();
+    let rebuilt = index
+        .lookup_producer_metadata(
+            &id,
+            AgentMode::Durable,
+            test_fingerprint(),
+            vec![global.clone()],
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        rebuilt.1.as_slice(),
+        [Some(ProducerMetadataRow::Global { .. })]
+    ));
+    assert_eq!(serialize(&rebuilt).unwrap(), serialize(&expected).unwrap());
+    assert_eq!(
+        rows.get_raw(namespace.clone(), &global.field().unwrap())
+            .await
+            .unwrap(),
+        Some(original.clone()),
+        "the refold refills the unreadable global row in shared storage"
+    );
+    let malformed = serialize(&ProducerMetadataRow::Batch(result)).unwrap();
+    kv.with_entity("test", "corrupt", "producer")
+        .set_raw(namespace.clone(), &global.field().unwrap(), &malformed)
+        .await
+        .unwrap();
+    let rebuilt = index
+        .lookup_producer_metadata(
+            &id,
+            AgentMode::Durable,
+            test_fingerprint(),
+            vec![global.clone()],
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        rebuilt.1.as_slice(),
+        [Some(ProducerMetadataRow::Global { .. })]
+    ));
+    assert_eq!(serialize(&rebuilt).unwrap(), serialize(&expected).unwrap());
+    assert_eq!(
+        rows.get_raw(namespace.clone(), &global.field().unwrap())
+            .await
+            .unwrap(),
+        Some(original),
+        "a decoded row of another variant is a cache miss and is refilled"
+    );
+
+    kv.with_entity("test", "corrupt", "producer")
+        .set_raw(namespace, &global.field().unwrap(), &malformed)
+        .await
+        .unwrap();
+    let suffix = oplog.add(OplogEntry::grow_memory(7)).await.unwrap();
+    oplog.commit(CommitLevel::Always).await.unwrap();
+    let rebuilt = index
+        .lookup_control_metadata(&id, AgentMode::Durable, test_fingerprint(), &key)
+        .await
+        .unwrap();
+    assert_eq!(rebuilt.result_position(), Some(result));
+    assert_eq!(rebuilt.covered_through(), suffix);
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn cache_repair_retries_when_an_independent_writer_advances_coverage() {
+    futures::stream::iter([false, true])
+        .for_each(|writer_wins| async move {
+            let (_service, kv, oplog_service) = service_with_oplog().await;
+            let id = owned_agent("cache-repair-race");
+            let oplog = create_oplog(oplog_service.as_ref(), &id).await;
+            let key = session_key(&id, &test_invocation_id("cached-session".into()));
+            let result = append_session(
+                oplog.as_ref(),
+                StreamSessionRecord::RemoteResult(StreamSessionRemoteResultRecord {
+                    format_version: 1,
+                    session_key: local_registration(&key),
+                    result: vec![42],
+                    stream_mappings: vec![],
+                }),
+            )
+            .await;
+            oplog.commit(CommitLevel::Always).await.unwrap();
+            let writer = independent_stream_index(kv.clone(), &oplog_service);
+            writer
+                .lookup_control_metadata(&id, AgentMode::Durable, test_fingerprint(), &key)
+                .await
+                .unwrap();
+            let namespace = StreamSessionIndexService::namespace(&id, test_fingerprint());
+            let field = format!("control:{}", hex::encode(serialize(&key).unwrap()));
+            kv.with_entity("test", "corrupt", "control")
+                .set_raw(namespace.clone(), &field, &[255])
+                .await
+                .unwrap();
+            let faults = KeyValueStorageFaults::default();
+            let faulting = Arc::new(FaultInjectingKeyValueStorage::new(
+                kv.clone(),
+                faults.clone(),
+            ));
+            let reader = independent_stream_index(faulting, &oplog_service);
+            let read_gate = faults.gate_next_pass("lookup_control");
+            let gate = faults.gate_next_pass("refold_publish");
+            let lookup = tokio::spawn({
+                let id = id.clone();
+                let key = key.clone();
+                async move {
+                    reader
+                        .lookup_control_metadata(&id, AgentMode::Durable, test_fingerprint(), &key)
+                        .await
+                }
+            });
+            read_gate.entered().await;
+            let published = oplog.add(OplogEntry::grow_memory(6)).await.unwrap();
+            oplog.commit(CommitLevel::Always).await.unwrap();
+            writer
+                .catch_up(&id, AgentMode::Durable, test_fingerprint(), published)
+                .await
+                .unwrap();
+            let metadata = kv.with_entity("test", "observe_coverage", "metadata");
+            metadata
+                .set_raw(namespace.clone(), METADATA_FIELD, &[255])
+                .await
+                .unwrap();
+            read_gate.release();
+            gate.entered().await;
+            let (expected_coverage, winning_marker) = if writer_wins {
+                let suffix = oplog.add(OplogEntry::grow_memory(7)).await.unwrap();
+                oplog.commit(CommitLevel::Always).await.unwrap();
+                writer
+                    .catch_up(&id, AgentMode::Durable, test_fingerprint(), suffix)
+                    .await
+                    .unwrap();
+                let marker = metadata
+                    .get_raw(namespace.clone(), METADATA_FIELD)
+                    .await
+                    .unwrap();
+                (suffix, marker)
+            } else {
+                (published, None)
+            };
+            gate.release();
+            let rebuilt = lookup.await.unwrap().unwrap();
+            assert_eq!(rebuilt.result_position(), Some(result));
+            assert_eq!(rebuilt.covered_through(), expected_coverage);
+            let marker = metadata
+                .get_raw(namespace, METADATA_FIELD)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                decode::<Metadata>(&marker).unwrap().covered_through,
+                expected_coverage
+            );
+            if let Some(winning_marker) = winning_marker {
+                assert_eq!(marker, winning_marker);
+            }
+        })
+        .await;
+}
+
+/// A reader refolds a corrupt control row and publishes coverage through the tail. Before it reads
+/// again, an independent writer puts back an older marker whose coverage is below that refold, with
+/// the row of that coverage. The older coverage is not an answer: the reader refolds again and
+/// answers with the coverage of the tail.
+#[test]
+async fn a_reread_below_the_coverage_of_its_own_refold_refolds_again() {
+    let (_service, kv, oplog_service) = service_with_oplog().await;
+    let id = owned_agent("reread-below-refold");
+    let oplog = create_oplog(oplog_service.as_ref(), &id).await;
+    let key = session_key(&id, &test_invocation_id("reread-session".into()));
+    let result = append_session(
+        oplog.as_ref(),
+        StreamSessionRecord::RemoteResult(StreamSessionRemoteResultRecord {
+            format_version: 1,
+            session_key: local_registration(&key),
+            result: vec![42],
+            stream_mappings: vec![],
+        }),
+    )
+    .await;
+    oplog.commit(CommitLevel::Always).await.unwrap();
+    let writer = independent_stream_index(kv.clone(), &oplog_service);
+    let older = writer
+        .lookup_control_metadata(&id, AgentMode::Durable, test_fingerprint(), &key)
+        .await
+        .unwrap();
+    let namespace = StreamSessionIndexService::namespace(&id, test_fingerprint());
+    let field = format!("control:{}", hex::encode(serialize(&key).unwrap()));
+    let store = kv.with_entity("test", "older_writer", "control");
+    let older_marker = store
+        .get_raw(namespace.clone(), METADATA_FIELD)
+        .await
+        .unwrap()
+        .unwrap();
+    let older_row = store
+        .get_raw(namespace.clone(), &field)
+        .await
+        .unwrap()
+        .unwrap();
+    let tail = oplog.add(OplogEntry::grow_memory(6)).await.unwrap();
+    oplog.commit(CommitLevel::Always).await.unwrap();
+    assert!(older.covered_through() < tail);
+    store
+        .set_raw(namespace.clone(), &field, &[255])
+        .await
+        .unwrap();
+
+    let faults = KeyValueStorageFaults::default();
+    let reader = independent_stream_index(
+        Arc::new(FaultInjectingKeyValueStorage::new(
+            kv.clone(),
+            faults.clone(),
+        )),
+        &oplog_service,
+    );
+    let refold = faults.gate_next_pass("refold_publish");
+    let lookup = tokio::spawn({
+        let id = id.clone();
+        let key = key.clone();
+        async move {
+            reader
+                .lookup_control_metadata(&id, AgentMode::Durable, test_fingerprint(), &key)
+                .await
+        }
+    });
+    refold.entered().await;
+    let reread = faults.gate_next_pass("lookup_control");
+    refold.release();
+    reread.entered().await;
+    store
+        .set_raw(namespace.clone(), METADATA_FIELD, &older_marker)
+        .await
+        .unwrap();
+    store.set_raw(namespace, &field, &older_row).await.unwrap();
+    reread.release();
+
+    let answered = lookup.await.unwrap().unwrap();
+    assert_eq!(answered.result_position(), Some(result));
+    assert_eq!(
+        answered.covered_through(),
+        tail,
+        "the answer must hold the coverage of the reader's refold, not the older writer's"
+    );
+}
+
+#[test]
+async fn consumer_page_refolds_when_coverage_is_absent_or_unreadable() {
+    use golem_common::base_model::durable_stream::{
+        STREAM_CONSUMER_RECORD_FORMAT_VERSION, StreamConsumerItemValueRecord,
+        StreamConsumerObservation, StreamOffset,
+    };
+
+    let (_service, kv, oplog_service) = service_with_oplog().await;
+    let id = owned_agent("uncovered-consumer-page");
+    let oplog = create_oplog(oplog_service.as_ref(), &id).await;
+    let invocation = test_invocation_id("stream".into());
+    let key = session_key(&id, &invocation);
+    let introduced = append_session(oplog.as_ref(), prepared_with_reader(&id, &invocation)).await;
+    let reader = local_reader(introduced, 0);
+    let item = append_session(
+        oplog.as_ref(),
+        StreamSessionRecord::ConsumerItemValue(StreamConsumerItemValueRecord {
+            format_version: STREAM_CONSUMER_RECORD_FORMAT_VERSION,
+            observation: StreamConsumerObservation::Host,
+            reobserves: None,
+            session_key: local_registration(&key),
+            reader_id: reader,
+            source_offset: StreamOffset::new(OplogIndex::INITIAL, 0),
+            consumer_read_ordinal: 0,
+            value: vec![42],
+            packed_u8: true,
+            recursive_mappings: vec![],
+        }),
+    )
+    .await;
+    oplog.commit(CommitLevel::Always).await.unwrap();
+    let index = independent_stream_index(kv.clone(), &oplog_service);
+    index
+        .catch_up(&id, AgentMode::Durable, test_fingerprint(), item)
+        .await
+        .unwrap();
+    let namespace = StreamSessionIndexService::namespace(&id, test_fingerprint());
+    let cache = kv.with_entity("test", "corrupt", "journal");
+    let page_field = format!(
+        "journal:{}:{}:0",
+        hex::encode(serialize(&key).unwrap()),
+        hex::encode(serialize(&reader).unwrap()),
+    );
+    let (cache, kv, namespace, page_field, index, id, key) =
+        (&cache, &kv, &namespace, &page_field, &index, &id, &key);
+    futures::stream::iter([false, true])
+        .for_each(|unreadable| async move {
+            cache
+                .set_raw(
+                    namespace.clone(),
+                    page_field,
+                    &serialize(&vec![introduced]).unwrap(),
+                )
+                .await
+                .unwrap();
+            if unreadable {
+                cache
+                    .set_raw(namespace.clone(), METADATA_FIELD, &[255])
+                    .await
+                    .unwrap();
+            } else {
+                kv.with("test", "corrupt")
+                    .del(namespace.clone(), METADATA_FIELD)
+                    .await
+                    .unwrap();
+            }
+            let page = index
+                .read_consumer_page(id, AgentMode::Durable, test_fingerprint(), key, reader, 0)
+                .await
+                .unwrap();
+            assert_eq!(page, vec![item]);
+        })
+        .await;
+}
+
+#[test]
+async fn a_lookup_answers_from_coverage_that_another_writer_advanced_past_its_horizon() {
+    futures::stream::iter(["lookup_resume", "read_recovery", "lookup"])
+        .for_each(|label| async move {
+            let (_service, kv, oplog_service) = service_with_oplog().await;
+            let id = owned_agent(label);
+            let oplog = create_oplog(oplog_service.as_ref(), &id).await;
+            let invocation = test_invocation_id("stream".into());
+            let prepared = prepared_record(&id, &invocation);
+            let StreamSessionRecord::Prepared(prepared_value) = &prepared else {
+                unreachable!()
+            };
+            let session_key = prepared_value.attempt.session_key.clone();
+            let attachment_id = prepared_value.attempt.attachment_id;
+            let public = prepared_value.public_session_id.clone();
+            let attempt = AttemptId::fresh();
+            append_session(oplog.as_ref(), prepared).await;
+            let resumed = append_session(
+                oplog.as_ref(),
+                StreamSessionRecord::ResumeAttempt(StreamSessionResumeAttemptRecord {
+                    format_version: 1,
+                    session_key: invocation,
+                    attempt: ResumeAttemptDescriptor {
+                        format_version: 1,
+                        operation: StreamResumeOperation::Takeover,
+                        session_key: session_key.clone(),
+                        attachment_id,
+                        expected_callee_fingerprint: session_key.callee_fingerprint,
+                        attempt_id: attempt,
+                        expected_epoch: 1,
+                        effective_identity: vec![],
+                        cursors: vec![],
+                        live_join_buffer_events: 1,
+                    },
+                    accepted_epoch: 2,
+                }),
+            )
+            .await;
+            oplog.commit(CommitLevel::Always).await.unwrap();
+
+            let faults = KeyValueStorageFaults::default();
+            let reader = independent_stream_index(
+                Arc::new(FaultInjectingKeyValueStorage::new(
+                    kv.clone(),
+                    faults.clone(),
+                )),
+                &oplog_service,
+            );
+            let writer = independent_stream_index(kv.clone(), &oplog_service);
+            let gate = faults.gate_next_pass(label);
+            let lookup = tokio::spawn({
+                let (id, session_key, public) = (id.clone(), session_key.clone(), public.clone());
+                async move {
+                    match label {
+                        "lookup_resume" => reader
+                            .lookup_resume_offset(
+                                &id,
+                                AgentMode::Durable,
+                                test_fingerprint(),
+                                &session_key,
+                                attempt,
+                            )
+                            .await
+                            .map(|offset| format!("{offset:?}")),
+                        "read_recovery" => reader
+                            .lookup_recovery_metadata(&id, AgentMode::Durable, test_fingerprint())
+                            .await
+                            .map(|recovery| format!("{} sessions", recovery.sessions.len())),
+                        _ => reader
+                            .lookup_public_binding(
+                                &id,
+                                AgentMode::Durable,
+                                test_fingerprint(),
+                                &test_route_scope(),
+                                &public,
+                            )
+                            .await
+                            .map(|binding| format!("{}", binding.is_some())),
+                    }
+                }
+            });
+            gate.entered().await;
+            let advanced = oplog.add(OplogEntry::grow_memory(6)).await.unwrap();
+            oplog.commit(CommitLevel::Always).await.unwrap();
+            writer
+                .catch_up(&id, AgentMode::Durable, test_fingerprint(), advanced)
+                .await
+                .unwrap();
+            gate.release();
+
+            let expected = match label {
+                "lookup_resume" => format!("{:?}", Some(resumed)),
+                "read_recovery" => "1 sessions".to_string(),
+                _ => "false".to_string(),
+            };
+            assert_eq!(
+                tokio::time::timeout(std::time::Duration::from_secs(5), lookup)
+                    .await
+                    .unwrap_or_else(|_| panic!("{label}: the lookup must not wait again"))
+                    .unwrap()
+                    .unwrap_or_else(|error| panic!(
+                        "{label}: coverage past the horizon must answer, not fail: {error}"
+                    )),
+                expected,
+                "{label}"
+            );
+        })
+        .await;
+}
+
+#[test]
+async fn a_covered_consumer_page_over_its_bound_is_an_error_and_not_refolded() {
+    let (_service, kv, oplog_service) = service_with_oplog().await;
+    let id = owned_agent("oversized-consumer-page");
+    let oplog = create_oplog(oplog_service.as_ref(), &id).await;
+    let invocation = test_invocation_id("stream".into());
+    let key = session_key(&id, &invocation);
+    let introduced = append_session(oplog.as_ref(), prepared_with_reader(&id, &invocation)).await;
+    let reader = local_reader(introduced, 0);
+    oplog.commit(CommitLevel::Always).await.unwrap();
+    let index = independent_stream_index(kv.clone(), &oplog_service);
+    index
+        .catch_up(&id, AgentMode::Durable, test_fingerprint(), introduced)
+        .await
+        .unwrap();
+    let namespace = StreamSessionIndexService::namespace(&id, test_fingerprint());
+    let page_field = format!(
+        "journal:{}:{}:0",
+        hex::encode(serialize(&key).unwrap()),
+        hex::encode(serialize(&reader).unwrap()),
+    );
+    let oversized = vec![introduced; CONSUMER_JOURNAL_INDEX_PAGE_SIZE as usize + 1];
+    kv.with_entity("test", "seed", "journal")
+        .set_raw(namespace, &page_field, &serialize(&oversized).unwrap())
+        .await
+        .unwrap();
+
+    let error = index
+        .read_consumer_page(&id, AgentMode::Durable, test_fingerprint(), &key, reader, 0)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "consumer journal index page exceeds its bound",
+        "a covered page that decodes but breaks its bound must fail, not be computed again"
+    );
+}
+
+#[test]
 async fn covered_physical_index_resolves_evicted_session_and_definitively_misses_absent_key() {
     let (service, kv) = service().await;
     let id = owned_agent("coverage");
@@ -3299,7 +3946,7 @@ fn stream_session_index_survives_cache_and_checkpoint_binary_roundtrip() {
     status.durable_stream_sessions.insert(key, expected.clone());
 
     let bytes = serialize(&status).unwrap();
-    let decoded: AgentStatusRecord = deserialize(&bytes).unwrap();
+    let decoded: AgentStatusRecord = decode(&bytes).unwrap();
     assert_eq!(decoded.durable_stream_sessions.get(&key), Some(&expected));
 
     let mut checkpoint = decoded.clone();
@@ -3840,6 +4487,7 @@ async fn stream_projection_clear_retries_when_a_writer_advances_its_snapshot() {
 }
 
 #[test]
+#[test_r::timeout("30s")]
 async fn resume_lookup_rebuilds_when_projection_disappears_after_catch_up() {
     let (_service, inner, oplog_service) = service_with_oplog().await;
     let id = owned_agent("resume-expiry-race");
@@ -3912,16 +4560,7 @@ async fn catchup_scans_multiple_chunks_and_recovers_evicted_completed_session() 
     let oplog = create_oplog(oplog_service.as_ref(), &id).await;
     let old = test_invocation_id("old".into());
     let old_first = append_session(oplog.as_ref(), prepared_record(&id, &old)).await;
-    let old_result = append_session(
-        oplog.as_ref(),
-        StreamSessionRecord::InvocationResult(StreamSessionInvocationResultRecord {
-            format_version: 1,
-            session_key: StreamRegistrationInvocation::Local(old),
-            result: vec![1],
-            stream_mappings: vec![],
-        }),
-    )
-    .await;
+    let old_result = oplog.add(returned_entry(old, vec![1])).await.unwrap();
     let old_finished = append_session(
         oplog.as_ref(),
         StreamSessionRecord::Finished(StreamSessionFinishedRecord {
@@ -3972,6 +4611,318 @@ async fn catchup_scans_multiple_chunks_and_recovers_evicted_completed_session() 
     assert_eq!(actual.invocation_result, Some(old_result));
     assert_eq!(actual.finished, Some(old_finished));
     assert_eq!(actual.session_key, Some(old));
+}
+
+#[test]
+async fn stream_free_results_skip_session_reads_and_control_rows_across_chunks() {
+    let (_, kv, oplog_service) = service_with_oplog().await;
+    let id = owned_agent("stream-free-result-index");
+    let oplog = create_oplog(oplog_service.as_ref(), &id).await;
+    let session = InvocationId::new();
+    append_session(oplog.as_ref(), prepared_record(&id, &session)).await;
+    let scalar_session = InvocationId::new();
+    append_session(oplog.as_ref(), prepared_record(&id, &scalar_session)).await;
+    oplog.commit(CommitLevel::Always).await.unwrap();
+    let faults = KeyValueStorageFaults::default();
+    let storage = Arc::new(FaultInjectingKeyValueStorage::new(
+        kv.clone(),
+        faults.clone(),
+    ));
+    let index = independent_stream_index(storage.clone(), &oplog_service);
+    index
+        .catch_up(
+            &id,
+            AgentMode::Durable,
+            test_fingerprint(),
+            oplog.current_oplog_index().await,
+        )
+        .await
+        .unwrap();
+    let reads = faults.calls("read");
+    let control_reads = faults.calls("read_control");
+    for _ in 0..2050 {
+        oplog
+            .add(OplogEntry::agent_invocation_finished(
+                InvocationId::new(),
+                golem_common::model::oplog::FinishedResult::Payload(OplogPayload::Inline(
+                    Box::new(golem_common::model::AgentInvocationResult::AgentInitialization),
+                )),
+                None,
+                0,
+                ComponentRevision::INITIAL,
+                true,
+            ))
+            .await
+            .unwrap();
+    }
+    let without_session = InvocationId::new();
+    oplog
+        .add(returned_entry(without_session, vec![19]))
+        .await
+        .unwrap();
+    oplog.commit(CommitLevel::Always).await.unwrap();
+    // A fresh reader must use persisted exact membership, not the current chunk or bounded status.
+    let index = independent_stream_index(storage, &oplog_service);
+    index
+        .catch_up(
+            &id,
+            AgentMode::Durable,
+            test_fingerprint(),
+            oplog.current_oplog_index().await,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        faults.calls("read") - reads,
+        4,
+        "only three chunk metadata reads and the final coverage read"
+    );
+    assert_eq!(faults.calls("read_control"), control_reads);
+    let key = StreamRegistrationInvocation::Local(without_session).qualify(
+        id.environment_id,
+        &id.agent_id,
+        test_fingerprint(),
+    );
+    assert!(
+        kv.with_entity("test", "test", "control")
+            .get_raw(
+                StreamSessionIndexService::namespace(&id, test_fingerprint()),
+                &format!("control:{}", hex::encode(serialize(&key).unwrap())),
+            )
+            .await
+            .unwrap()
+            .is_none(),
+        "an early return without a session creates no control row"
+    );
+
+    let result = oplog.add(returned_entry(session, vec![23])).await.unwrap();
+    oplog.commit(CommitLevel::Always).await.unwrap();
+    let status = index
+        .lookup_latest(&id, AgentMode::Durable, test_fingerprint(), &session)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        status.invocation_result,
+        Some(result),
+        "membership survives intervening chunks"
+    );
+    let finished = oplog
+        .add(OplogEntry::agent_invocation_finished(
+            scalar_session,
+            golem_common::model::oplog::FinishedResult::Payload(OplogPayload::Inline(Box::new(
+                golem_common::model::AgentInvocationResult::AgentInitialization,
+            ))),
+            None,
+            0,
+            ComponentRevision::INITIAL,
+            true,
+        ))
+        .await
+        .unwrap();
+    oplog.commit(CommitLevel::Always).await.unwrap();
+    let status = index
+        .lookup_latest(&id, AgentMode::Durable, test_fingerprint(), &scalar_session)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.invocation_result, Some(finished));
+
+    let namespace = StreamSessionIndexService::namespace(&id, test_fingerprint());
+    let metadata: Metadata = kv
+        .with_entity("test", "read", "metadata")
+        .get(namespace.clone(), METADATA_FIELD)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(metadata.session_invocations, HashSet::from([session]));
+
+    oplog
+        .add(OplogEntry::agent_invocation_failed(
+            None,
+            session,
+            golem_common::model::oplog::AgentError::InternalError("failed after return".into()),
+            result,
+            false,
+        ))
+        .await
+        .unwrap();
+    oplog.commit(CommitLevel::Always).await.unwrap();
+    let status = index
+        .lookup_latest(&id, AgentMode::Durable, test_fingerprint(), &session)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.invocation_result, Some(result));
+    let metadata: Metadata = kv
+        .with_entity("test", "read", "metadata")
+        .get(namespace.clone(), METADATA_FIELD)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(metadata.session_invocations.is_empty());
+
+    // Input cleanup and attachment renewal after an invocation terminal must not restore membership.
+    for key in [session, scalar_session] {
+        append_session(oplog.as_ref(), prepared_record(&id, &key)).await;
+        append_session(
+            oplog.as_ref(),
+            StreamSessionRecord::Finished(StreamSessionFinishedRecord {
+                format_version: 1,
+                session_key: StreamRegistrationInvocation::Local(key),
+                result: Ok(()),
+            }),
+        )
+        .await;
+    }
+    let failed_before_return = InvocationId::new();
+    for n in 0..1100 {
+        let key = if n == 0 {
+            failed_before_return
+        } else {
+            InvocationId::new()
+        };
+        append_session(oplog.as_ref(), prepared_record(&id, &key)).await;
+        oplog
+            .add(if n == 0 {
+                OplogEntry::agent_invocation_failed(
+                    None,
+                    key,
+                    golem_common::model::oplog::AgentError::InternalError(
+                        "failed before return".into(),
+                    ),
+                    OplogIndex::INITIAL,
+                    false,
+                )
+            } else {
+                OplogEntry::agent_invocation_finished(
+                    key,
+                    golem_common::model::oplog::FinishedResult::Payload(OplogPayload::Inline(
+                        Box::new(golem_common::model::AgentInvocationResult::AgentInitialization),
+                    )),
+                    None,
+                    0,
+                    ComponentRevision::INITIAL,
+                    true,
+                )
+            })
+            .await
+            .unwrap();
+        append_session(
+            oplog.as_ref(),
+            StreamSessionRecord::Finished(StreamSessionFinishedRecord {
+                format_version: 1,
+                session_key: StreamRegistrationInvocation::Local(key),
+                result: Ok(()),
+            }),
+        )
+        .await;
+    }
+    oplog.commit(CommitLevel::Always).await.unwrap();
+    index
+        .catch_up(
+            &id,
+            AgentMode::Durable,
+            test_fingerprint(),
+            oplog.current_oplog_index().await,
+        )
+        .await
+        .unwrap();
+    let metadata: Metadata = kv
+        .with_entity("test", "read", "metadata")
+        .get(namespace, METADATA_FIELD)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(metadata.session_invocations.is_empty());
+    assert_eq!(
+        index
+            .lookup_latest(
+                &id,
+                AgentMode::Durable,
+                test_fingerprint(),
+                &failed_before_return
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .invocation_result,
+        None,
+        "failure removes membership without indexing a result"
+    );
+    for (key, expected) in [(session, result), (scalar_session, finished)] {
+        assert_eq!(
+            index
+                .lookup_latest(&id, AgentMode::Durable, test_fingerprint(), &key)
+                .await
+                .unwrap()
+                .unwrap()
+                .invocation_result,
+            Some(expected)
+        );
+    }
+
+    let region = golem_common::model::regions::OplogRegion {
+        start: finished,
+        end: oplog.current_oplog_index().await,
+    };
+    let marker = DurableStreamOplogRecord::Session(
+        None,
+        Box::new(StreamSessionRecord::ForkCut(StreamForkCutRecord {
+            format_version: 1,
+            request_hash: vec![0; 32],
+            creation_fingerprint: test_fingerprint(),
+            export: None,
+            cut_index: OplogIndex::from_u64(finished.as_u64() - 1),
+            revert: Some(region.clone()),
+            epoch_floor: 2,
+            selected_stream_id: None,
+            retained_through: None,
+        })),
+    )
+    .into_inline_entry();
+    oplog
+        .add_pair(OplogEntry::revert(region), Box::new(move |_| marker))
+        .await
+        .unwrap();
+    oplog.commit(CommitLevel::Always).await.unwrap();
+    index
+        .catch_up(
+            &id,
+            AgentMode::Durable,
+            test_fingerprint(),
+            oplog.current_oplog_index().await,
+        )
+        .await
+        .unwrap();
+    let metadata: Metadata = kv
+        .with_entity("test", "read", "metadata")
+        .get(
+            StreamSessionIndexService::namespace(&id, test_fingerprint()),
+            METADATA_FIELD,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        metadata.session_invocations,
+        HashSet::from([session, scalar_session]),
+        "a revert dropping both terminals reconstructs membership from retained session records"
+    );
+    let replacement = oplog
+        .add(returned_entry(scalar_session, vec![31]))
+        .await
+        .unwrap();
+    oplog.commit(CommitLevel::Always).await.unwrap();
+    assert_eq!(
+        index
+            .lookup_latest(&id, AgentMode::Durable, test_fingerprint(), &scalar_session)
+            .await
+            .unwrap()
+            .unwrap()
+            .invocation_result,
+        Some(replacement)
+    );
 }
 
 #[test]
@@ -4027,16 +4978,7 @@ async fn incremental_catchup_merges_later_fields_into_old_unfinished_session() {
     assert_eq!(initial.first_prepared, Some(first));
     assert_eq!(initial.finished, None);
 
-    let result = append_session(
-        oplog.as_ref(),
-        StreamSessionRecord::InvocationResult(StreamSessionInvocationResultRecord {
-            format_version: 1,
-            session_key: StreamRegistrationInvocation::Local(key),
-            result: vec![2],
-            stream_mappings: vec![],
-        }),
-    )
-    .await;
+    let result = oplog.add(returned_entry(key, vec![2])).await.unwrap();
     let finished = append_session(
         oplog.as_ref(),
         StreamSessionRecord::Finished(StreamSessionFinishedRecord {
@@ -4094,35 +5036,34 @@ fn status_fold_tracks_local_lifecycle_without_retaining_caller_results() {
     .unwrap();
     assert!(!status.has_durable_stream_history);
     status = AgentStatusRecord::default();
-    let records = [
-        StreamSessionRecord::InvocationResult(StreamSessionInvocationResultRecord {
-            format_version: 1,
-            session_key: remote_registration(&outgoing_session),
-            result: vec![],
-            stream_mappings: vec![],
-        }),
-        prepared_record(&id, &key),
-        StreamSessionRecord::InvocationResult(StreamSessionInvocationResultRecord {
-            format_version: 1,
-            session_key: StreamRegistrationInvocation::Local(key),
-            result: vec![],
-            stream_mappings: vec![],
-        }),
-        StreamSessionRecord::Finished(StreamSessionFinishedRecord {
-            format_version: 1,
-            session_key: StreamRegistrationInvocation::Local(key),
-            result: Ok(()),
-        }),
-    ];
-    for (offset, record) in records.into_iter().enumerate() {
-        let entry = OplogEntry::stream_session(
+    let session_entry = |record| {
+        OplogEntry::stream_session(
             None,
             OplogPayload::SerializedInline {
                 bytes: serialize(&record).unwrap(),
                 cached: None,
             },
             None,
-        );
+        )
+    };
+    let records = [
+        session_entry(StreamSessionRecord::RemoteResult(
+            StreamSessionRemoteResultRecord {
+                format_version: 1,
+                session_key: remote_registration(&outgoing_session),
+                result: vec![],
+                stream_mappings: vec![],
+            },
+        )),
+        session_entry(prepared_record(&id, &key)),
+        returned_entry(key, vec![]),
+        session_entry(StreamSessionRecord::Finished(StreamSessionFinishedRecord {
+            format_version: 1,
+            session_key: StreamRegistrationInvocation::Local(key),
+            result: Ok(()),
+        })),
+    ];
+    for (offset, entry) in records.into_iter().enumerate() {
         status = update_status_with_new_entries(
             AgentMode::Durable,
             status,
@@ -4848,6 +5789,105 @@ async fn indexed_raw_authority_cold_and_warm_lookups_do_not_read_oplog_history()
 }
 
 #[test]
+async fn raw_authority_preserves_history_and_buffer_read_errors() {
+    use crate::durable_host::durable_stream::SessionError;
+    use crate::services::oplog::tests::ReadCountingIndexedStorage;
+    use crate::services::oplog::{OplogReadError, OplogReadSource};
+    use crate::storage::indexed::IndexedStorageError;
+
+    let storage = Arc::new(ReadCountingIndexedStorage::new());
+    let service = Arc::new(
+        PrimaryOplogService::new(
+            storage.clone(),
+            Arc::new(InMemoryBlobStorage::new()),
+            10000,
+            10000,
+            100,
+            32,
+            RetryConfig {
+                max_attempts: 2,
+                min_delay: std::time::Duration::ZERO,
+                max_delay: std::time::Duration::ZERO,
+                ..Default::default()
+            },
+        )
+        .await,
+    );
+    let _worker_service = DefaultWorkerService::new(
+        Arc::new(InMemoryKeyValueStorage::new()),
+        Arc::new(ShardServiceDefault::new()),
+        service.clone(),
+        Arc::new(UnusedComponentService),
+        Arc::new(GolemConfig::default()),
+    );
+    let id = owned_agent("raw-authority-read-failure");
+    let oplog = create_oplog(service.as_ref(), &id).await;
+    let key = test_invocation_id("session".into());
+    let session = session_key(&id, &key);
+    let prepared = append_session(oplog.as_ref(), prepared_record(&id, &key)).await;
+    oplog.commit(CommitLevel::Always).await.unwrap();
+
+    storage.set_read_error(Some(IndexedStorageError::Transient(
+        "read unavailable".into(),
+    )));
+    let result = oplog.raw_durable_stream_session_status(&session).await;
+    assert!(matches!(result.status, Err(SessionError::Unreadable(error))
+        if error.agent_id == id.agent_id && error.is_transient()));
+
+    storage.set_read_error(Some(IndexedStorageError::Other("read refused".into())));
+    let result = oplog.raw_durable_stream_session_status(&session).await;
+    assert!(matches!(result.status, Err(SessionError::Unreadable(error))
+        if error.agent_id == id.agent_id && !error.is_transient()));
+    assert_eq!(
+        oplog.current_oplog_index().await,
+        prepared,
+        "a failed history read appends nothing"
+    );
+
+    storage.set_read_error(None);
+    let result = oplog.raw_durable_stream_session_status(&session).await;
+    assert_eq!(
+        result.status.unwrap().unwrap().first_prepared,
+        Some(prepared)
+    );
+    assert_eq!(oplog.current_oplog_index().await, prepared);
+
+    let mut bytes = vec![255];
+    bytes.extend_from_slice(b"private payload");
+    let broken_index = oplog
+        .add(OplogEntry::stream_session(
+            None,
+            OplogPayload::SerializedInline {
+                bytes,
+                cached: None,
+            },
+            None,
+        ))
+        .await
+        .unwrap();
+    let result = oplog.raw_durable_stream_session_status(&session).await;
+    let Err(SessionError::Unreadable(error)) = result.status else {
+        panic!("buffer decode failure must remain an unreadable oplog");
+    };
+    assert_eq!(error.agent_id, id.agent_id);
+    let OplogReadError::Corruption { source, detail } = error.error else {
+        panic!("buffer decode failure must be permanent");
+    };
+    assert_eq!(source, OplogReadSource::Other("stream session buffer"));
+    assert_eq!(
+        detail,
+        format!(
+            "cannot decode stream session record at oplog index {broken_index}: unknown serialization version: 255"
+        )
+    );
+    assert_eq!(
+        oplog.current_oplog_index().await,
+        broken_index,
+        "a failed buffer read appends nothing"
+    );
+}
+
+#[test]
 async fn raw_authority_ignores_foreign_results_sharing_an_idempotency_key() {
     let (_worker_service, _kv, oplog_service) = service_with_oplog().await;
     let id = owned_agent("raw-shared-idempotency-key");
@@ -4860,7 +5900,7 @@ async fn raw_authority_ignores_foreign_results_sharing_an_idempotency_key() {
     let first_key = first_value.attempt.session_key.clone();
     let remote = owned_agent("remote-callee");
     let second_key = session_key(&remote, &idempotency_key);
-    let second = StreamSessionRecord::InvocationResult(StreamSessionInvocationResultRecord {
+    let second = StreamSessionRecord::RemoteResult(StreamSessionRemoteResultRecord {
         format_version: 1,
         session_key: remote_registration(&second_key),
         result: vec![],
@@ -5084,7 +6124,7 @@ async fn a_stream_index_rebuild_over_an_undecodable_later_chunk_keeps_the_unread
         .expect("the producer load over an undecodable chunk must fail")
         .into_worker_executor_error(WorkerExecutorError::runtime);
     assert!(
-        matches!(&producer, WorkerExecutorError::OplogFailed { agent_id, details }
+        matches!(&producer, WorkerExecutorError::OplogFailed { agent_id, details, .. }
             if agent_id == &id.agent_id && details.contains("archive layer 1")),
         "{producer:?}"
     );
@@ -5197,7 +6237,7 @@ async fn a_cached_status_write_over_an_undecodable_chunk_keeps_the_oplog_failure
             .await
             .expect_err("the catch-up over an undecodable chunk must fail");
         assert!(
-            matches!(&error, WorkerExecutorError::OplogFailed { agent_id, details }
+            matches!(&error, WorkerExecutorError::OplogFailed { agent_id, details, .. }
                 if agent_id == &id.agent_id && details.contains("archive layer 1")),
             "stream history {has_durable_stream_history}: {error:?}"
         );
@@ -5245,7 +6285,7 @@ async fn a_listing_skips_or_fails_only_the_agents_whose_oplog_does_not_read() {
         let mut listed = Vec::new();
         let mut cursor = Some(golem_common::model::ScanCursor::default());
         while let Some(current) = cursor {
-            let (next, page) = enumeration
+            let page = enumeration
                 .get(
                     &environment_id,
                     golem_common::model::type_id::TypeId::try_from(7u32).unwrap(),
@@ -5253,11 +6293,12 @@ async fn a_listing_skips_or_fails_only_the_agents_whose_oplog_does_not_read() {
                     current,
                     100,
                     precise,
+                    None,
                 )
                 .await
                 .expect("one agent's unreadable oplog must not fail the listing");
-            listed.extend(page);
-            cursor = next;
+            listed.extend(page.agents);
+            cursor = page.cursor;
         }
         let mut listed_ids = listed
             .iter()
@@ -5281,4 +6322,147 @@ async fn a_listing_skips_or_fails_only_the_agents_whose_oplog_does_not_read() {
 
 fn test_invocation_id(value: String) -> InvocationId {
     InvocationId(Uuid::new_v5(&Uuid::NAMESPACE_OID, value.as_bytes()))
+}
+
+/// A pending invocation that a later catch-up folds applies to the session status that an earlier
+/// catch-up stored in the index.
+#[test]
+async fn a_later_pending_invocation_applies_to_the_stored_session_status() {
+    let (service, _kv, oplog_service) = service_with_oplog().await;
+    let id = owned_agent("stored-pending");
+    let oplog = create_oplog(oplog_service.as_ref(), &id).await;
+    let key = test_invocation_id("stored-pending".into());
+    let first = append_session(oplog.as_ref(), prepared_record(&id, &key)).await;
+    futures::stream::iter(0..130)
+        .for_each(|_| async {
+            let other = test_invocation_id(InvocationId(Uuid::new_v4()).to_string());
+            append_session(oplog.as_ref(), prepared_record(&id, &other)).await;
+            append_session(
+                oplog.as_ref(),
+                StreamSessionRecord::Finished(StreamSessionFinishedRecord {
+                    format_version: 1,
+                    session_key: StreamRegistrationInvocation::Local(other),
+                    result: Ok(()),
+                }),
+            )
+            .await;
+        })
+        .await;
+    oplog
+        .commit(CommitLevel::Always)
+        .await
+        .expect("oplog write");
+    let mut status = AgentStatusRecord {
+        oplog_idx: oplog.current_oplog_index().await,
+        durable_stream_sessions: (0..129).fold(
+            DurableStreamSessionIndex::default(),
+            |mut index, n| {
+                index.insert(
+                    test_invocation_id(format!("bounded-{n}")),
+                    completed(n * 2 + 2, n * 2 + 3),
+                );
+                index
+            },
+        ),
+        ..AgentStatusRecord::default()
+    };
+    let initial = service
+        .lookup_durable_stream_session(&id, AgentMode::Durable, test_fingerprint(), &status, &key)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(initial.first_prepared, Some(first));
+    assert_eq!(initial.validated_initial_pending_invocation, None);
+
+    let pending = append_pending_invocation(oplog.as_ref(), &key).await;
+    oplog
+        .commit(CommitLevel::Always)
+        .await
+        .expect("oplog write");
+    status.oplog_idx = pending;
+
+    let actual = service
+        .lookup_durable_stream_session(&id, AgentMode::Durable, test_fingerprint(), &status, &key)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(actual.first_prepared, Some(first));
+    assert_eq!(actual.validated_initial_pending_invocation, Some(pending));
+}
+
+/// A catch-up whose projection read of the index storage gets no answer returns that read error
+/// when the coverage marker is still the one it folded from: it does not fold the same range
+/// again. When an independent writer published the range while the read waited, the marker is
+/// another one, and the catch-up reads it again instead of returning the error.
+#[test]
+async fn a_failed_projection_read_ends_the_catch_up_only_while_the_marker_is_unchanged() {
+    use crate::durable_host::durable_stream::SessionError;
+    use crate::storage::keyvalue::KeyValueStorageError;
+
+    let unanswered = || KeyValueStorageError::Transient("index row read timed out".into());
+    let outcomes = futures::stream::iter([false, true])
+        .then(|marker_changes| async move {
+            let (_service, kv, oplog_service) = service_with_oplog().await;
+            let id = owned_agent(if marker_changes {
+                "projection-read-marker-changes"
+            } else {
+                "projection-read-marker-unchanged"
+            });
+            let oplog = create_oplog(oplog_service.as_ref(), &id).await;
+            let key = test_invocation_id("projection-read".into());
+            append_session(oplog.as_ref(), prepared_record(&id, &key)).await;
+            oplog.commit(CommitLevel::Always).await.unwrap();
+            let horizon = oplog.current_oplog_index().await;
+            let faults = KeyValueStorageFaults::default();
+            let reader = independent_stream_index(
+                Arc::new(FaultInjectingKeyValueStorage::new(
+                    kv.clone(),
+                    faults.clone(),
+                )),
+                &oplog_service,
+            );
+            let caught_up = if marker_changes {
+                let gate = faults.gate_next("read_control", unanswered());
+                let catch_up = tokio::spawn({
+                    let id = id.clone();
+                    async move {
+                        reader
+                            .catch_up(&id, AgentMode::Durable, test_fingerprint(), horizon)
+                            .await
+                    }
+                });
+                gate.entered().await;
+                independent_stream_index(kv.clone(), &oplog_service)
+                    .catch_up(&id, AgentMode::Durable, test_fingerprint(), horizon)
+                    .await
+                    .unwrap();
+                gate.release();
+                catch_up.await.unwrap()
+            } else {
+                faults.fail("read_control", 1, unanswered());
+                reader
+                    .catch_up(&id, AgentMode::Durable, test_fingerprint(), horizon)
+                    .await
+            };
+            (marker_changes, id, caught_up, faults.calls("read_control"))
+        })
+        .collect::<Vec<_>>()
+        .await;
+    outcomes
+        .into_iter()
+        .for_each(|(marker_changes, id, caught_up, reads)| {
+            if marker_changes {
+                assert!(
+                    caught_up.is_ok(),
+                    "a changed marker is read again: {caught_up:?}"
+                );
+            } else {
+                assert!(
+                    matches!(&caught_up, Err(SessionError::Unreadable(unreadable))
+                        if unreadable.agent_id == id.agent_id && unreadable.is_transient()),
+                    "the unanswered read is the error of the catch-up: {caught_up:?}"
+                );
+                assert_eq!(reads, 1, "the catch-up must not fold the same range again");
+            }
+        });
 }

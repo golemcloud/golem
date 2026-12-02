@@ -35,6 +35,7 @@ pub struct AgentType {
   description : String
   source_language : String
   mode : AgentMode
+  serial : Bool
   constructor_input : SchemaRef
   methods : Array[AgentMethod]
   config : Array[ReflectedConfigDeclaration]
@@ -112,6 +113,12 @@ pub fn AgentType::source_language(self : AgentType) -> String {
 ///|
 pub fn AgentType::mode(self : AgentType) -> AgentMode {
   self.mode
+}
+
+///|
+/// Reports whether the agent type runs one invocation at a time.
+pub fn AgentType::serial(self : AgentType) -> Bool {
+  self.serial
 }
 
 ///|
@@ -232,6 +239,7 @@ fn decode_agent_type(
       DURABLE => Durable
       EPHEMERAL => Ephemeral
     },
+    serial: raw.serial,
     constructor_input: decode_input(decoded, raw.constructor_.input_schema),
     methods,
     config,

@@ -37,7 +37,10 @@ mod tests {
         IntoWire, MultimodalSchema, WireSchema,
     };
     use golem_rust::{ScheduledTime, SchemaType, SchemaValue, http_router};
-    use golem_rust::{agent_definition, agent_implementation, agentic::BaseAgent};
+    use golem_rust::{
+        agent_definition, agent_implementation,
+        agentic::{BaseAgent, ExclusiveAgent},
+    };
     use golem_rust_macro::{description, endpoint, prompt, read_only};
     use std::fmt::Debug;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1151,7 +1154,7 @@ mod tests {
     #[test]
     async fn agent_stream_dispatch_rejects_missing_streams() {
         StreamingAgentImpl::__register_agent_type();
-        let mut agent = StreamingAgentImpl::new();
+        let agent = StreamingAgentImpl::new();
         let scalar = wire_input(vec![SchemaValue::String("p".to_string())]);
         assert!(
             agent
@@ -1247,7 +1250,7 @@ mod tests {
     #[test]
     async fn method_parameter_named_in_streams_does_not_shadow_abi_state() {
         NativeStreamStateShadowAgentImpl::__register_agent_type();
-        let mut agent = NativeStreamStateShadowAgentImpl::new();
+        let agent = NativeStreamStateShadowAgentImpl::new();
 
         let invocation = agent
             .invoke(
@@ -2241,7 +2244,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::await_holding_refcell_ref)]
     async fn test_auto_restore_factory_does_not_call_constructor_and_can_save() {
         use golem_rust::agentic::{SnapshotRestoreContext, with_agent_initiator};
 
@@ -2286,7 +2288,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(SERIALIZABLE_AGENT_CONSTRUCTIONS.load(Ordering::SeqCst), 0);
-        let saved = restored.agent.borrow().save_snapshot_base().await.unwrap();
+        let saved = restored.agent.save_snapshot_base().await.unwrap();
         let SnapshotData::Json(saved) = saved else {
             panic!("expected JSON");
         };
@@ -2317,7 +2319,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::await_holding_refcell_ref)]
     async fn test_custom_snapshot_agent_uses_custom_methods() {
         use golem_rust::agentic::{
             BaseAgent, SnapshotRestoreContext, get_resolved_agent, with_agent_initiator,
@@ -2380,7 +2381,7 @@ mod tests {
             0
         );
         assert_eq!(CUSTOM_SNAPSHOT_AGENT_RESTORATIONS.load(Ordering::SeqCst), 2);
-        let saved = restored.agent.borrow().save_snapshot_base().await.unwrap();
+        let saved = restored.agent.save_snapshot_base().await.unwrap();
         let SnapshotData::Bytes(saved) = saved else {
             panic!("expected bytes");
         };
@@ -2390,7 +2391,6 @@ mod tests {
         struct NoArguments {}
         let constructor = restored
             .agent
-            .borrow_mut()
             .invoke(
                 "get_constructor".to_string(),
                 direct::encode(&NoArguments {}).unwrap(),
@@ -2565,7 +2565,7 @@ mod tests {
     // --- Read-only marker tests ---
 
     #[agent_definition]
-    trait ReadOnlyAgent: BaseAgent {
+    trait ReadOnlyAgent {
         fn new(name: String) -> Self;
 
         #[read_only]
@@ -3354,7 +3354,7 @@ mod tests {
     }
 
     async fn invoke_raw_response_agent<T: IntoSchema + FromSchema>(method: &str, value: T) -> T {
-        let mut agent = RawResponseAgentImpl;
+        let agent = RawResponseAgentImpl;
         let input = golem_rust::encode_schema_value(&SchemaValue::Record {
             fields: vec![value.to_value()],
         })
@@ -3666,7 +3666,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::await_holding_refcell_ref)]
     async fn multipart_hooks_restore_fresh_nonserde_live_state_and_reject_wrong_modes() {
         use golem_rust::agentic::{SnapshotRestoreContext, with_agent_initiator};
         MultipartIndexAgentImpl::__register_agent_type();
@@ -3721,7 +3720,6 @@ mod tests {
         assert_eq!(PARTS_RESTORATIONS.load(Ordering::SeqCst), 1);
         let saved: golem_rust::agentic::MultipartSnapshot = restored
             .agent
-            .borrow()
             .save_snapshot_base()
             .await
             .unwrap()
@@ -3734,6 +3732,90 @@ mod tests {
                 .unwrap(),
             bytes
         );
-        assert_eq!(restored.agent.borrow().get_definition().methods.len(), 1);
+        assert_eq!(restored.agent.get_definition().methods.len(), 1);
+    }
+
+    #[agent_definition(serial = false)]
+    trait SharedCounter {
+        fn new(name: String) -> Self;
+        async fn wait_for_release(&self) -> u32;
+        fn release(&self) -> u32;
+    }
+
+    struct SharedCounterImpl {
+        release: std::cell::RefCell<Option<futures::channel::oneshot::Sender<()>>>,
+        calls: std::cell::Cell<u32>,
+    }
+
+    #[agent_implementation]
+    impl SharedCounter for SharedCounterImpl {
+        fn new(_name: String) -> Self {
+            SharedCounterImpl {
+                release: std::cell::RefCell::new(None),
+                calls: std::cell::Cell::new(0),
+            }
+        }
+
+        async fn wait_for_release(&self) -> u32 {
+            let (release, released) = futures::channel::oneshot::channel();
+            *self.release.borrow_mut() = Some(release);
+            released.await.unwrap();
+            self.calls.set(self.calls.get() + 1);
+            self.calls.get()
+        }
+
+        fn release(&self) -> u32 {
+            self.release.borrow_mut().take().unwrap().send(()).unwrap();
+            self.calls.set(self.calls.get() + 1);
+            self.calls.get()
+        }
+    }
+
+    #[test]
+    async fn non_serial_agent_runs_overlapping_invocations_on_the_shared_value() {
+        use golem_rust::agentic::with_agent_initiator;
+        use golem_rust::schema::wit::direct;
+
+        SharedCounterImpl::__register_agent_type();
+        let agent_type = AgentTypeName("SharedCounter".to_string());
+        assert!(
+            !golem_rust::agentic::get_agent_type_by_name(&agent_type)
+                .unwrap()
+                .serial
+        );
+        let resolved = with_agent_initiator(
+            |initiator| async move {
+                initiator
+                    .initiate(
+                        wire_input(vec![SchemaValue::String("shared".to_string())]),
+                        InvocationContext::anonymous(),
+                    )
+                    .await
+            },
+            &agent_type,
+        )
+        .await
+        .unwrap();
+
+        #[derive(IntoWire)]
+        struct NoArguments {}
+        let call = |method: &str| {
+            resolved.agent.invoke(
+                method.to_string(),
+                direct::encode(&NoArguments {}).unwrap(),
+                InvocationContext::anonymous(),
+            )
+        };
+        // The first call waits inside the agent until the second one releases it, so the two
+        // invocations hold the agent value at the same time.
+        let (waited, released) = futures::join!(call("wait_for_release"), call("release"));
+        assert_eq!(
+            direct::decode::<u32>(released.unwrap().value.unwrap()).unwrap(),
+            1
+        );
+        assert_eq!(
+            direct::decode::<u32>(waited.unwrap().value.unwrap()).unwrap(),
+            2
+        );
     }
 }

@@ -79,6 +79,7 @@ import {
 import { PERMISSION_CARD_INTERNAL } from "./internal/schema-model/permissionCardInternal.js"
 import { SchemaRef, SchemaRenderError, type JsonValue } from "./SchemaRef.js"
 import { packJson, unpackJson } from "./internal/reflection/schemaRender.js"
+import { parseJsonValue, stringifyJsonValue } from "./internal/schema-model/json.js"
 import { schemaValueConforms } from "./internal/reflection/schemaValidation.js"
 
 // Branded so `Durability.wrap` (and any other downstream consumer that uses
@@ -627,6 +628,21 @@ const encodedShapeOf = (a: SchemaAST.AST): EncodedShape => {
 const variantCaseNameOf = (a: SchemaAST.AST): string | undefined =>
   annotationOf<string>(a, variantCaseNameAnnotationKey)
 
+const hasDeclaredField = (value: unknown, name: string): boolean => {
+  if (value === null || typeof value !== "object") return false
+  for (
+    let owner = value;
+    owner !== null && owner !== Object.prototype;
+    owner = Object.getPrototypeOf(owner)
+  ) {
+    if (Object.hasOwn(owner, name)) return true
+  }
+  return false
+}
+
+const readDeclaredField = (value: unknown, name: string): unknown =>
+  hasDeclaredField(value, name) ? (value as Record<string, unknown>)[name] : undefined
+
 const discriminatorMatches = (rule: UnionBranch["discriminator"], value: unknown): boolean => {
   switch (rule.tag) {
     case "prefix":
@@ -641,12 +657,12 @@ const discriminatorMatches = (rule: UnionBranch["discriminator"], value: unknown
       return (
         typeof value === "object" &&
         value !== null &&
-        rule.val.fieldName in value &&
+        hasDeclaredField(value, rule.val.fieldName) &&
         (rule.val.literal === undefined ||
           (value as Record<string, unknown>)[rule.val.fieldName] === rule.val.literal)
       )
     case "field-absent":
-      return typeof value === "object" && value !== null && !(rule.val in value)
+      return typeof value === "object" && value !== null && !hasDeclaredField(value, rule.val)
   }
 }
 
@@ -858,34 +874,36 @@ const walk = (
         const type = t.record(fields.map((f) => field(f.name, f.type, f.type.metadata)))
         const pair: ValuePair = {
           toValue: (obj: Record<string, unknown>) =>
-            v.record(fields.map((f) => f.pair.toValue(obj[f.name]))),
+            v.record(fields.map((f) => f.pair.toValue(readDeclaredField(obj, f.name)))),
           fromValue: (sv) => {
             const rv = sv as { fields: ReadonlyArray<SchemaValue> }
-            const out: Record<string, unknown> = {}
+            const entries: Array<[string, unknown]> = []
             for (let i = 0; i < fields.length; i++) {
               const f = fields[i]!
               const val = f.pair.fromValue(rv.fields[i]!)
-              if (!f.optional || val !== undefined) out[f.name] = val
+              if (!f.optional || val !== undefined) entries.push([f.name, val])
             }
-            return out
+            return Object.fromEntries(entries)
           },
           wire: fields.every((f) => f.pair.wire)
             ? {
                 write: (obj, writer) =>
                   writer.add({
                     tag: "record-value",
-                    val: fields.map((f) => f.pair.wire!.write(obj[f.name], writer)),
+                    val: fields.map((f) =>
+                      f.pair.wire!.write(readDeclaredField(obj, f.name), writer),
+                    ),
                   }),
                 read: (nodes, index) => {
                   const indices = wireNode(nodes, index, "record-value").val
                   if (indices.length !== fields.length)
                     throw new Error(`value: expected record with ${fields.length} fields`)
-                  const out: Record<string, unknown> = {}
+                  const entries: Array<[string, unknown]> = []
                   fields.forEach((f, i) => {
                     const val = f.pair.wire!.read(nodes, indices[i]!)
-                    if (!f.optional || val !== undefined) out[f.name] = val
+                    if (!f.optional || val !== undefined) entries.push([f.name, val])
                   })
-                  return out
+                  return Object.fromEntries(entries)
                 },
               }
             : undefined,
@@ -959,6 +977,39 @@ const walk = (
         const native = annotationOf<WitSchemaNode>(a, witSchemaNodeAnnotationKey)
         if (native !== undefined) {
           switch (native.tag) {
+            case "variant": {
+              const entries = Object.entries(native.cases)
+              const payloads: Array<{ type: SchemaType; pair: ValuePair } | undefined> = []
+              for (const [, schema] of entries)
+                payloads.push(schema === undefined ? undefined : yield* child(schema.ast))
+              return {
+                type: t.variant(
+                  entries.map(([name], index) => variantCase(name, payloads[index]?.type)),
+                ),
+                pair: {
+                  toValue: (value: { _tag: string; value?: unknown }) => {
+                    const index = entries.findIndex(([name]) => name === value._tag)
+                    if (index < 0) throw new Error("Unknown variant case")
+                    if (!payloads[index] && "value" in value)
+                      throw new Error("Unexpected variant payload")
+                    return v.variant(index, payloads[index]?.pair.toValue(value.value))
+                  },
+                  fromValue: (value) => {
+                    if (value.tag !== "variant" || !entries[value.caseIndex])
+                      throw new Error("Unknown variant case")
+                    const payload = payloads[value.caseIndex]
+                    if ((payload === undefined) !== (value.payload === undefined))
+                      throw new Error("Variant payload arity mismatch")
+                    return payload
+                      ? {
+                          _tag: entries[value.caseIndex]![0],
+                          value: payload.pair.fromValue(value.payload!),
+                        }
+                      : { _tag: entries[value.caseIndex]![0] }
+                  },
+                },
+              }
+            }
             case "text":
               return {
                 type: schemaType(native),
@@ -991,6 +1042,24 @@ const walk = (
               return { type: t.url(native.restrictions), pair: primPair(v.url) }
             case "uuid":
               return { type: t.uuid(), pair: primPair(v.uuid) }
+            case "json": {
+              return {
+                type: t.json(),
+                pair: {
+                  toValue: (value) => v.json(stringifyJsonValue(value)),
+                  fromValue: (value) => {
+                    if (value.tag !== "json") throw new TypeError("Expected a JSON schema value")
+                    return parseJsonValue(value.value)
+                  },
+                  wire: {
+                    write: (value, writer) =>
+                      writer.add({ tag: "json-value", val: stringifyJsonValue(value) }),
+                    read: (nodes, index) =>
+                      parseJsonValue(wireNode(nodes, index, "json-value").val),
+                  },
+                },
+              }
+            }
             case "datetime":
               return { type: t.datetime(), pair: primPair(v.datetime) }
             case "duration":
@@ -1277,7 +1346,7 @@ const walk = (
           }
 
           case "Arrays": {
-            if (a.rest.length === 0 && a.elements.length > 0) {
+            if (a.rest.length === 0) {
               const elemTypes: Array<SchemaType> = []
               const elemPairs: Array<ValuePair> = []
               for (const el of a.elements) {
@@ -1529,13 +1598,15 @@ const walk = (
         const variantCases: Array<VariantCaseType> = cases.map((c) =>
           variantCase(c.tag, c.payloadType, c.payloadType?.metadata),
         )
+        const isEnum = cases.every((c) => c.payloadPair === undefined)
         return {
-          type: t.variant(variantCases),
+          type: isEnum ? t.enum(cases.map((c) => c.tag)) : t.variant(variantCases),
           pair: {
             toValue: (obj: { _tag: string } & Record<string, unknown>) => {
               const i = tagToIdx.get(obj._tag)
               if (i === undefined) throw new Error(`unknown variant tag: ${obj._tag}`)
               const c = cases[i]!
+              if (isEnum) return v.enum(i)
               if (c.payloadPair === undefined) return v.variant(i, undefined)
               const { _tag, ...rest } = obj
               void _tag
@@ -1554,11 +1625,8 @@ const walk = (
       })
 
     /**
-     * Build a generic variant for an arbitrary `Schema.Union(...)`. Each member
-     * becomes a variant case (auto-named `caseN` or annotated via
-     * {@link withVariantCaseName}). Encode picks the first member whose
-     * `EncodedShape.matches(encoded)` returns true, in declaration order; decode
-     * uses the case index.
+     * Each member requires a stable case name and a distinguishable native shape.
+     * Overlapping payloads use the explicit Variant carrier instead.
      */
     const genericVariantNode = (
       a: SchemaAST.Union,
@@ -1645,7 +1713,11 @@ const walk = (
         for (let i = 0; i < a.types.length; i++) {
           const m = a.types[i]!
           const annotated = variantCaseNameOf(m)
-          const name = annotated ?? `case${i}`
+          if (annotated === undefined)
+            return yield* unsupported(
+              "Payload sums require explicit case names or discriminator rules",
+            )
+          const name = annotated
           if (usedNames.has(name)) {
             return yield* unsupported(`duplicate variant case name '${name}' in Schema.Union`)
           }
@@ -1672,14 +1744,11 @@ const walk = (
           type: t.variant(variantCases),
           pair: {
             toValue: (val: unknown) => {
-              for (let i = 0; i < cases.length; i++) {
-                const c = cases[i]!
-                if (c.matches(val)) {
-                  if (c.pair === undefined) return v.variant(i, undefined)
-                  return v.variant(i, c.pair.toValue(val))
-                }
-              }
-              throw new Error(`Schema.Union: no member matched value of type ${typeof val}`)
+              const matches = cases.map((c, i) => ({ c, i })).filter(({ c }) => c.matches(val))
+              if (matches.length !== 1)
+                throw new Error(`Named sum matched ${matches.length} cases; expected exactly one`)
+              const { c, i } = matches[0]!
+              return v.variant(i, c.pair?.toValue(val))
             },
             fromValue: (sv) => {
               const vv = sv as { caseIndex: number; payload?: SchemaValue }

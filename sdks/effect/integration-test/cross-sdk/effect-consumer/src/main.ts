@@ -143,12 +143,12 @@ defineAgent({
           const reflected = yield* Reflection.getAgentType("TsPrincipalPeer")
           if (reflected === undefined || reflected.mode !== "durable")
             return "missing-principal-type"
-          const client = yield* reflected.client.upsert({ tenant })
+          const client = yield* reflected.client.upsert({ tenant, owner: owner.toJSON() })
           const first = yield* (yield* client.method("value")).invoke({})
           const agentId = first.metadata.agentId
           const byId = yield* Reflection.getAgentTypeByAgentId(agentId)
           if (byId?.name !== "TsPrincipalPeer") return "type-mismatch"
-          const local = yield* TsPrincipalPeer.client.upsert({ tenant })
+          const local = yield* TsPrincipalPeer.client.upsert({ tenant, owner })
           if ((yield* local.agentId) !== agentId) return "principal-in-key"
           const full = yield* Client.bind(agentId, TsPrincipalPeer)
           const methodOnly = yield* Client.bind(

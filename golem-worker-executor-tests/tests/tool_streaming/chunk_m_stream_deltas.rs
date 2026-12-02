@@ -20,6 +20,8 @@ fn set_effect_fixture_secret(
 
     environment.set_agent_secret(AgentSecret {
         id: AgentSecretId::new(),
+        owner: golem_common::model::agent_secret::AgentSecretOwner::Environment,
+        destinations: vec![],
         environment_id,
         path: CanonicalAgentSecretPath(vec!["secret".to_string()]),
         revision: AgentSecretRevision::INITIAL,
@@ -96,7 +98,6 @@ async fn assert_runtime_cleaned_up(
                 .await
                 .is_none_or(|active| {
                     active.tool_operations.operations.is_empty()
-                        && active.lane.holder.is_none()
                         && active.lane.active_invocation_count == 0
                         && active.slots.iter().all(|slot| slot.invocations.is_empty())
                 })

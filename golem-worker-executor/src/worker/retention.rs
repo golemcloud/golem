@@ -23,7 +23,7 @@ pub(super) fn deadline(
 ) -> Option<jiff::Timestamp> {
     let key = invocation_id?;
     let gave_up = matches!(status.status, AgentStatus::Failed | AgentStatus::Exited);
-    if !gave_up && (status.running.is_some() || status.settling_invocation.is_some()) {
+    if !gave_up && !status.running.is_empty() {
         return None;
     }
     let finished_at = match status.invocation_results.position(&key) {

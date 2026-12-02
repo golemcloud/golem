@@ -554,13 +554,13 @@ async fn live_file_inspection_corpus_byte_selections(
 
 #[test]
 #[timeout("2m")]
-async fn live_file_inspection_releases_ownership_after_production(
+async fn live_file_read_does_not_hold_back_a_write(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("initial_file_system")] fixture: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let id = "lifecycle-live-read-serialized";
+    let id = "lifecycle-live-read-beside-write";
     let vector = case(id);
     let events = vector["input"]["events"].as_array().unwrap();
     let initial = bytes(
@@ -594,8 +594,7 @@ async fn live_file_inspection_releases_ownership_after_production(
         panic!("{id}: {:?}", response.head)
     };
     assert_eq!(metadata.total_size, 4, "{id}");
-    // Once the selected bytes have been copied into the bounded response, filesystem ownership
-    // is released without waiting for consumer-observed EOF.
+    // The write does not wait for the response to reach its EOF.
     assert_eq!(
         response.body.next().await.unwrap()?.as_ref(),
         b"abcd",
@@ -744,16 +743,16 @@ async fn live_file_inspection_drop_releases_update_without_changing_selected_roo
 
 #[test]
 #[timeout("2m")]
-async fn live_file_inspection_queued_before_suspend_observes_completed_write(
+async fn live_file_reads_run_beside_writes_and_wait_across_suspend(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("initial_file_system")] fixture: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     use anyhow::Context as _;
+    use golem_common::model::InterruptKind;
     use golem_common::model::Timestamp;
-    use golem_service_base::error::worker_executor::InterruptKind;
-    let id = "lifecycle-reads-use-common-scheduling";
+    let id = "lifecycle-reads-run-beside-invocations";
     let vector = case(id);
     let context = TestContext::new(last_unique_id);
     let executor = start_with_concurrent_agent_limit(deps, &context, 1).await?;
@@ -834,18 +833,16 @@ async fn live_file_inspection_queued_before_suspend_observes_completed_write(
     .await
     .context("file inspection queued final write")?;
 
-    // The pending write predates this read, but inspection must observe the current state at
-    // the next invocation boundary instead of waiting for already-queued invocations.
-    let mut read = Box::pin(worker.read_file(
-        CanonicalFilePath::from_abs_str("/a.txt").unwrap(),
-        FileByteSelection::Full,
-    ));
-    assert!(
-        tokio::time::timeout(Duration::from_secs(1), &mut read)
-            .await
-            .is_err(),
-        "read completed before the active write"
-    );
+    // The read runs beside the active write and the queued one, and sees the current state.
+    let target = CanonicalFilePath::from_abs_str("/a.txt").unwrap();
+    let beside = tokio::time::timeout(
+        Duration::from_secs(5),
+        worker.read_file(target.clone(), FileByteSelection::Full),
+    )
+    .await
+    .context("file inspection read beside the active write")??;
+    assert_eq!(body(beside).await?, b"before");
+    assert!(!write.is_finished() && !final_write.is_finished());
 
     let permit_agent = executor.keyed_agent_id(
         context.default_environment_id,
@@ -878,11 +875,16 @@ async fn live_file_inspection_queued_before_suspend_observes_completed_write(
         .resume(&agent, false)
         .await
         .context("file inspection first resume")?;
-    tokio::select! {
-        biased;
-        result = &mut read => panic!("read bypassed the concurrent-agent permit: {result:?}"),
-        _ = tokio::task::yield_now() => {}
-    }
+    // Without a resident agent the read waits for its next residency.
+    let read = tokio::spawn({
+        let worker = worker.clone();
+        async move { worker.read_file(target, FileByteSelection::Full).await }
+    });
+    tokio::task::yield_now().await;
+    assert!(
+        !read.is_finished(),
+        "read bypassed the concurrent-agent permit"
+    );
     tokio::time::timeout(Duration::from_secs(10), async {
         while !executor.worker_has_pending_startup(&owned).await
             || executor.worker_is_loaded(&owned).await
@@ -901,11 +903,11 @@ async fn live_file_inspection_queued_before_suspend_observes_completed_write(
         executor.worker_has_pending_startup(&owned).await,
         "Suspend waits for normal permit wakeup before startup can process it"
     );
-    tokio::select! {
-        biased;
-        result = &mut read => panic!("permit-wait Suspend discarded the read: {result:?}"),
-        _ = tokio::task::yield_now() => {}
-    }
+    tokio::task::yield_now().await;
+    assert!(
+        !read.is_finished(),
+        "permit-wait Suspend discarded the read"
+    );
     drop(held_permit);
     tokio::time::timeout(Duration::from_secs(10), async {
         while executor.worker_has_pending_startup(&owned).await
@@ -924,23 +926,27 @@ async fn live_file_inspection_queued_before_suspend_observes_completed_write(
     .await
     .context("file inspection account permit released after second Suspend")?;
     drop(released_permit);
-    tokio::select! {
-        biased;
-        result = &mut read => panic!("permit-wait Suspend discarded the read: {result:?}"),
-        _ = tokio::task::yield_now() => {}
-    }
+    tokio::task::yield_now().await;
+    assert!(
+        !read.is_finished(),
+        "permit-wait Suspend discarded the read"
+    );
     executor
         .resume(&agent, false)
         .await
         .context("file inspection second resume")?;
     let response = tokio::time::timeout(Duration::from_secs(20), read)
         .await
-        .context("file inspection retained read after second resume")??;
-    assert_eq!(
-        body(response)
-            .await
-            .context("file inspection retained read body")?,
-        b"after"
+        .context("file inspection retained read after second resume")???;
+    // The read runs once the agent is resident again, beside the write that the Suspend
+    // interrupted, so it sees the file before or after that write.
+    let retained = body(response)
+        .await
+        .context("file inspection retained read body")?;
+    assert!(
+        retained == b"before" || retained == b"after",
+        "{}",
+        String::from_utf8_lossy(&retained)
     );
     write.await.context("file inspection first write join")??;
     final_write
@@ -960,27 +966,28 @@ async fn live_file_inspection_queued_before_suspend_observes_completed_write(
     assert_eq!(count_agent_invocation_pair_since(&oplog, before), (2, 2));
     assert_eq!(
         vector["expect"]["scheduled_order"],
-        serde_json::json!(["a", "b", "c"]),
+        serde_json::json!(["b", "a", "c"]),
         "{id}"
     );
     Ok(())
 }
 
+/// Reads and listings run beside the invocations of the agent: they return while an invocation
+/// holds a write open and show its partial write, a read whose consumer stalls delays neither the
+/// running invocation nor a new one, and two reads overlap.
 #[test]
 #[timeout("2m")]
-async fn grpc_read_waits_for_blocking_invocation_and_completes(
+async fn external_reads_run_beside_an_invocation_that_holds_a_write_open(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("initial_file_system")] fixture: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    use golem_api_grpc::proto::golem::workerexecutor::v1::{
-        GetFileContentsRequest, get_file_contents_response,
-    };
-    use golem_worker_executor_test_utils::start;
+    use golem_common::model::agent::AgentFileSystemNodeKind;
 
-    let id = "lifecycle-read-waits-without-executor-deadline";
+    let id = "lifecycle-read-beside-invocation";
     let vector = case(id);
+    assert_eq!(vector["expect"]["pending_before_release"], false, "{id}");
     let context = TestContext::new(last_unique_id);
     let executor = start(deps, &context).await?;
     let component = executor
@@ -989,100 +996,91 @@ async fn grpc_read_waits_for_blocking_invocation_and_completes(
         .await?;
     let parsed = agent_key!("Inspection", id, "/a.txt", b"before".to_vec(), false);
     let agent = executor.start_agent(&component.id, parsed.clone()).await?;
-    // Complete initialization before starting the invocation that blocks inspection.
+    // Larger than the bounded body, so a read whose consumer stalls keeps its producer waiting.
+    let large = vec![7u8; 4 * 65536];
     executor
         .invoke_and_await_agent(
             &component,
             &parsed,
             "replace",
-            data_value!("/a.txt", b"before".to_vec(), 0u64),
+            data_value!("/large.bin", large.clone(), 0u64),
         )
         .await?;
-    let before = executor.oplog_max_index(&agent).await?;
+    let worker = executor.active_agent(&agent).await.unwrap().primary();
+
     let write = {
         let executor = executor.clone();
         let component = component.clone();
+        let parsed = parsed.clone();
         tokio::spawn(async move {
             executor
                 .invoke_and_await_agent(
                     &component,
                     &parsed,
-                    "replace",
-                    data_value!("/a.txt", b"after".to_vec(), 5000u64),
+                    "write_in_parts",
+                    data_value!("/a.txt", b"first".to_vec(), b"second".to_vec(), 8_000u64),
                 )
                 .await
         })
     };
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            let oplog = executor.get_oplog(&agent, before.next()).await.unwrap();
-            if oplog.iter().any(|entry| {
-                matches!(&entry.entry,
-                PublicOplogEntry::AgentInvocationStarted(parameters)
-                if matches!(parameters.invocation, PublicAgentInvocation::AgentMethodInvocation(_)))
-            }) {
-                break;
+            if executor.get_file_contents(&agent, "/a.txt").await?.as_ref() == b"first" {
+                return anyhow::Ok(());
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
-    .await?;
-    let mut client = executor.client.clone();
-    let mut read = Box::pin(client.get_file_contents(GetFileContentsRequest {
-        target: Some(crate::agent::id_target(&agent)),
-        component_id: None,
-        component_owner_account_id: Some(component.account_id.into()),
-        environment_id: Some(context.default_environment_id.into()),
-        file_path: "/a.txt".into(),
-        auth_ctx: Some(executor.auth_ctx().into()),
-        caller: Some(callers::anonymous().into()),
-        selection: Some(FileByteSelection::Full.into()),
-    }));
-    let pending_before_release = tokio::time::timeout(Duration::from_secs(2), &mut read)
-        .await
-        .is_err();
-    assert_eq!(
-        serde_json::Value::Bool(pending_before_release),
-        vector["expect"]["pending_before_release"],
-        "{id}"
-    );
+    .await??;
+    let listing = tokio::time::timeout(
+        Duration::from_secs(5),
+        executor.get_file_system_node(&agent, "/"),
+    )
+    .await??;
+    let partial = listing
+        .iter()
+        .find(|node| node.name == "a.txt")
+        .expect("the listing shows the file being written");
+    assert_eq!(partial.kind, AgentFileSystemNodeKind::File);
+    assert_eq!(partial.size, Some(5));
     assert!(
         !write.is_finished(),
-        "{id}: inspection must remain pending while the write is still pending"
+        "the partial write must be observed while the invocation holds the file open"
     );
-    write.await??;
-    let mut stream = tokio::time::timeout(Duration::from_secs(10), read)
-        .await??
-        .into_inner();
-    let first = tokio::time::timeout(Duration::from_secs(10), stream.message())
-        .await??
-        .unwrap();
-    assert!(matches!(
-        first.result,
-        Some(get_file_contents_response::Result::Header(_))
-    ));
-    let mut actual = Vec::new();
-    while let Some(frame) = stream.message().await? {
-        let Some(get_file_contents_response::Result::Success(bytes)) = frame.result else {
-            panic!("expected file bytes, got {:?}", frame.result);
-        };
-        actual.extend_from_slice(&bytes);
+
+    // A read whose consumer takes one chunk and then stalls.
+    let target = CanonicalFilePath::from_abs_str("/large.bin").unwrap();
+    let mut stalled = worker
+        .read_file(target.clone(), FileByteSelection::Full)
+        .await?;
+    assert_eq!(stalled.body.next().await.unwrap()?.len(), 64 * 1024);
+    let overlapping = tokio::time::timeout(
+        Duration::from_secs(5),
+        worker.read_file(target.clone(), FileByteSelection::Full),
+    )
+    .await??;
+    assert_eq!(body(overlapping).await?, large);
+
+    tokio::time::timeout(Duration::from_secs(20), write).await???;
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        executor.invoke_and_await_agent(
+            &component,
+            &parsed,
+            "replace",
+            data_value!("/b.txt", b"next".to_vec(), 0u64),
+        ),
+    )
+    .await??;
+    assert_eq!(
+        executor.get_file_contents(&agent, "/a.txt").await?.as_ref(),
+        b"firstsecond"
+    );
+    let mut rest = 64 * 1024;
+    while let Some(chunk) = stalled.body.next().await {
+        rest += chunk?.len();
     }
-    assert_eq!(actual, b"after", "{id}");
-    let follow_up = executor.get_file_contents(&agent, "/a.txt").await?;
-    assert_eq!(
-        serde_json::Value::Bool(follow_up.as_ref() == b"after"),
-        vector["expect"]["resources_released"],
-        "{id}"
-    );
-    let oplog = executor.get_oplog(&agent, before.next()).await?;
-    let invocation_pairs = count_agent_invocation_pair_since(&oplog, before);
-    assert_eq!(invocation_pairs, (1, 1), "{id}");
-    assert_eq!(
-        serde_json::json!(invocation_pairs.0 - 1),
-        vector["expect"]["exported_method_calls"],
-        "{id}"
-    );
+    assert_eq!(rest, large.len());
     Ok(())
 }
 

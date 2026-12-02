@@ -89,12 +89,40 @@ export const changesSincePreviousRun = Effect.fnUntraced(
   }
 )
 
+/**
+ * Counts the tests of tasks that never ran because of a failure. A task contributes the tests it
+ * reported in its latest earlier passing run with complete coverage; tasks without one stay unknown.
+ */
+export const blockedTests = Effect.fnUntraced(function*(facts: Record<string, unknown>, state = stateDirectory()) {
+  const evidence = yield* attempt(() => object(facts.evidence))
+  if (!Array.isArray(evidence.not_run)) return null
+  const pending = new Set(evidence.not_run.map(String))
+  const result = { tests: 0, tasks: pending.size, unknown: 0, estimated: false }
+  const created = Date.parse(String(facts.created_at))
+  const earlier: { time: number; run: number; tests: Record<string, unknown> }[] = []
+  for (const path of yield* files(resolve(state, "runs"), "*/facts.json")) {
+    const previous = yield* Effect.result(readJson(path).pipe(Effect.flatMap((value) => attempt(() => object(value)))))
+    if (previous._tag === "Failure" || previous.success.run_id === facts.run_id) continue
+    const time = Date.parse(String(previous.success.created_at))
+    const tests = object(object(previous.success.evidence).task_tests)
+    if (Number.isFinite(time) && time < created) earlier.push({ time, run: Number(previous.success.run_id), tests })
+  }
+  earlier.sort((a, b) => b.time - a.time || b.run - a.run)
+  for (const id of pending) {
+    const count = earlier.map((run) => run.tests[id]).find((value) => Number.isSafeInteger(value))
+    if (typeof count === "number" && count >= 0) result.tests += count
+    else result.unknown++
+  }
+  return result
+})
+
 export const preparePublication = Effect.fnUntraced(
   function*(facts: unknown, report: unknown, state?: string, cwd?: string) {
     const payload = yield* attempt(() => object(facts)), analysis = yield* attempt(() => object(report))
     const details = yield* attempt(() => object(analysis.analysis))
     return {
       ...payload,
+      tests: { ...(yield* attempt(() => object(payload.tests))), blocked: yield* blockedTests(payload, state) },
       classification: analysis.classification,
       analysis: { ...details, ...(analysis.classification !== "running" ? { published_at: now() } : {}) },
       changes: yield* changesSincePreviousRun(payload, state, cwd)

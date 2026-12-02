@@ -370,6 +370,39 @@ mod schema_type_conformance {
     }
 
     #[derive(Debug, PartialEq, Schema)]
+    #[schema(kind = "variant", rename_all = "camelCase")]
+    enum UnitVariant {
+        Disabled,
+        Enabled,
+    }
+
+    #[derive(Debug, PartialEq, Schema)]
+    #[schema(rename_all = "camelCase")]
+    enum PayloadVariant {
+        None,
+        Scalar(i32),
+        Record { value: i32 },
+        EmptyRecord {},
+        EmptyTuple(()),
+        Tuple((i32,)),
+        Pair(i32, String),
+        Other(i32),
+    }
+
+    #[derive(Debug, PartialEq, Schema)]
+    struct NestedMail {
+        kind: String,
+        delivery: Delivery,
+    }
+
+    #[derive(Debug, PartialEq, Schema)]
+    #[schema(union, rename_all = "camelCase")]
+    enum NestedUnion {
+        #[schema(field_equals(field = "kind", literal = "mail"))]
+        Mail(NestedMail),
+    }
+
+    #[derive(Debug, PartialEq, Schema)]
     #[schema(rename_all = "camelCase")]
     struct Node {
         display_name: String,
@@ -629,6 +662,34 @@ mod schema_type_conformance {
             })
         );
         case!("enum/second", Enabled::Enabled);
+        case!("unit-variant/second", UnitVariant::Enabled);
+        case!("payload-variant/none", PayloadVariant::None);
+        case!("payload-variant/scalar", PayloadVariant::Scalar(3));
+        case!(
+            "payload-variant/record",
+            PayloadVariant::Record { value: 5 }
+        );
+        case!(
+            "payload-variant/empty-record",
+            PayloadVariant::EmptyRecord {}
+        );
+        case!(
+            "payload-variant/empty-tuple",
+            PayloadVariant::EmptyTuple(())
+        );
+        case!("payload-variant/tuple", PayloadVariant::Tuple((7,)));
+        case!(
+            "payload-variant/pair",
+            PayloadVariant::Pair(-2, "retained".into())
+        );
+        case!("payload-variant/other", PayloadVariant::Other(3));
+        case!(
+            "nested-union/variant",
+            NestedUnion::Mail(NestedMail {
+                kind: "mail".into(),
+                delivery: Delivery::Retry(13),
+            })
+        );
         case!(
             "tuple/absent-first-slot",
             (None::<u32>, String::from("retained"))
