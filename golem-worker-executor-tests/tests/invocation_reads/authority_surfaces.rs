@@ -146,21 +146,6 @@ async fn operate_as(
         .expect("a handle operation result"))
 }
 
-fn assert_denied(result: response::Result) {
-    assert!(
-        matches!(&result, response::Result::Failure(error)
-            if matches!(error.error, Some(worker_execution_error::Error::PermissionDenied(_)))),
-        "expected permission denied, got {result:?}"
-    );
-}
-
-fn assert_success(result: response::Result, expected: success::Result) {
-    assert!(
-        matches!(&result, response::Result::Success(value) if value.result.as_ref() == Some(&expected)),
-        "expected {expected:?}, got {result:?}"
-    );
-}
-
 async fn setup(
     context: &TestContext,
     deps: &WorkerExecutorTestDependencies,

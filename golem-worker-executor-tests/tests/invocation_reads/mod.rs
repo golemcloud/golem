@@ -17,14 +17,16 @@
 use crate::Tracing;
 
 use golem_api_grpc::proto::golem::worker::Cursor;
+use golem_api_grpc::proto::golem::worker::v1::worker_execution_error;
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     InvocationKind, InvocationLifecycleState, InvocationSummary, ListInvocationsRequest,
+    invocation_handle_response as response, invocation_handle_success as success,
 };
 use golem_common::model::account::AccountId;
 use golem_common::model::agent::AgentTypeName;
 use golem_common::model::caller::Caller;
 use golem_common::model::invocation_context::InvocationContextStack;
-use golem_common::model::{AgentInvocation, IdempotencyKey, InvocationId};
+use golem_common::model::{AgentInvocation, IdempotencyKey, InvocationId, OwnedAgentId};
 use golem_common::{agent_key, data_value};
 use golem_service_base::model::auth::AuthCtx;
 use golem_test_framework::dsl::TestDsl;
@@ -33,6 +35,8 @@ use golem_worker_executor_test_utils::{
     WorkerExecutorTestDependencies, callers, start, start_with_overrides,
 };
 use pretty_assertions::assert_eq;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use test_r::{inherit_test_dep, test, timeout};
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
@@ -152,6 +156,89 @@ pub async fn handle_operation(
         .await?
         .into_inner();
     Ok(response.result.expect("a handle operation result"))
+}
+
+pub(super) fn handle_management(management: &Arc<AtomicBool>) -> TestExecutorOverrides {
+    let management = management.clone();
+    TestExecutorOverrides {
+        create_direct_invocation_auth: Some(Arc::new(move || {
+            Arc::new(HandleManagementAuth::new(management.clone()))
+        })),
+        ..Default::default()
+    }
+}
+
+/// Schedules `inc_global_by(amount)` on `target` an hour from now, as `starter`'s call.
+pub(super) async fn schedule_from(
+    executor: &TestWorkerExecutor,
+    target: &OwnedAgentId,
+    starter: &OwnedAgentId,
+    amount: u64,
+) -> anyhow::Result<InvocationId> {
+    let fingerprint = executor.get_worker_metadata(starter).await?.fingerprint;
+    let key = InvocationId(uuid::Uuid::new_v4());
+    executor
+        .active_agent(target)
+        .await
+        .expect("the target is resident")
+        .primary()
+        .schedule_invocation(
+            AgentInvocation::AgentMethod {
+                idempotency_key: key,
+                method_name: "inc_global_by".to_string(),
+                input: data_value!(amount).into_parts().1.try_into().unwrap(),
+                allow_streams: false,
+                invocation_context: InvocationContextStack::fresh(),
+                caller: callers::agent_in(
+                    starter.agent_id,
+                    AgentTypeName("ScheduledInvocationClient".to_string()),
+                    fingerprint,
+                    starter.environment_id,
+                ),
+                scope_card: None,
+            },
+            jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1),
+        )
+        .await?;
+    Ok(key)
+}
+
+pub(super) fn is_denied(result: &response::Result) -> bool {
+    matches!(result, response::Result::Failure(error)
+        if matches!(error.error, Some(
+            golem_api_grpc::proto::golem::worker::v1::worker_execution_error::Error::PermissionDenied(_))))
+}
+
+/// The retryable failure of a caller whose authority could not be established, which names
+/// neither the invocation, its owner nor the cause.
+pub(super) fn is_unestablished_authority(result: &response::Result) -> bool {
+    matches!(result, response::Result::Failure(error)
+        if matches!(&error.error, Some(
+            golem_api_grpc::proto::golem::worker::v1::worker_execution_error::Error::RuntimeError(error))
+            if error.details.contains("authority over the invocation could not be established")))
+}
+
+/// A routing failure that sends the caller to the owner's new executor.
+pub(super) fn is_reroute(result: &response::Result) -> bool {
+    matches!(result, response::Result::Failure(error)
+        if matches!(error.error, Some(
+            golem_api_grpc::proto::golem::worker::v1::worker_execution_error::Error::ShardingNotReady(_)
+            | golem_api_grpc::proto::golem::worker::v1::worker_execution_error::Error::InvalidShardId(_))))
+}
+
+pub(super) fn assert_denied(result: response::Result) {
+    assert!(
+        matches!(&result, response::Result::Failure(error)
+            if matches!(error.error, Some(worker_execution_error::Error::PermissionDenied(_)))),
+        "expected permission denied, got {result:?}"
+    );
+}
+
+pub(super) fn assert_success(result: response::Result, expected: success::Result) {
+    assert!(
+        matches!(&result, response::Result::Success(value) if value.result.as_ref() == Some(&expected)),
+        "expected {expected:?}, got {result:?}"
+    );
 }
 
 #[test]
