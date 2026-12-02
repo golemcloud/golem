@@ -427,21 +427,10 @@ impl WorkerApi {
                     .await?
             }
             None => {
-                // Preserve an omitted start so a revision-scan cursor can supply it.
-                let oplog_start = if to.is_some()
-                    && cursor
-                        .as_ref()
-                        .is_some_and(|cursor| cursor.scan_to.is_some())
-                    && from.is_none()
-                {
-                    OplogIndex::NONE
-                } else {
-                    range.first_index_in(OplogIndex::INITIAL)
-                };
                 self.worker_service
                     .get_oplog(
                         &agent_id,
-                        oplog_start,
+                        from.map(OplogIndex::from_u64),
                         cursor,
                         count,
                         expected_fingerprint,

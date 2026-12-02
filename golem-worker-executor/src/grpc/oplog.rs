@@ -60,9 +60,11 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         self.ensure_worker_belongs_to_this_executor(&owned_agent_id)?;
         let cursor = request.cursor.map(Into::into);
         check_oplog_cursor_query(&owned_agent_id, cursor.as_ref(), None)?;
-        let range =
-            OplogRange::from_indices(Some(request.from_oplog_index), request.to_oplog_index)
-                .map_err(|error| WorkerExecutorError::invalid_request(error.to_string()))?;
+        let range = OplogRange::from_indices(
+            request.from_oplog_index.map(|from| from.max(1)),
+            request.to_oplog_index,
+        )
+        .map_err(|error| WorkerExecutorError::invalid_request(error.to_string()))?;
 
         let component_service = self.component_service();
         let identity = self
@@ -80,12 +82,17 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         let limits = self.oplog_query_limits(request.count)?;
         let claims = ClaimVisibility::from_protobuf(request.claims)
             .map_err(WorkerExecutorError::invalid_request)?;
+        let retention = self
+            .oplog_service()
+            .retention(&owned_agent_id, agent_mode)
+            .await?;
         if request.to_oplog_index.is_some() {
             let page = get_public_oplog_range_page(
                 component_service,
                 self.oplog_service(),
                 &owned_agent_id,
                 agent_mode,
+                retention,
                 identity.create_parameters().component_id,
                 identity.create_parameters().owner_kind,
                 agent_type_name.as_ref(),
@@ -115,6 +122,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             self.oplog_service(),
             &owned_agent_id,
             agent_mode,
+            retention,
             cursor,
             range,
         )
@@ -124,6 +132,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             self.oplog_service(),
             &owned_agent_id,
             agent_mode,
+            retention,
             identity.create_parameters().component_id,
             identity.create_parameters().owner_kind,
             agent_type_name.as_ref(),
@@ -132,8 +141,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             limits,
             claims,
         )
-        .await
-        .map_err(WorkerExecutorError::from)?;
+        .await?;
 
         let next = oplog_page_cursor(
             chunk.next_oplog_index,
@@ -237,11 +245,16 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         let agent_type_name = &identity.create_parameters().agent_type_name;
 
         let limits = self.oplog_query_limits(request.count)?;
+        let retention = self
+            .oplog_service()
+            .retention(&owned_agent_id, agent_mode)
+            .await?;
         let page = search_public_oplog_remote(
             component_service,
             self.oplog_service(),
             &owned_agent_id,
             agent_mode,
+            retention,
             identity.create_parameters().component_id,
             identity.create_parameters().owner_kind,
             agent_type_name.as_ref(),

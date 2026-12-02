@@ -179,7 +179,7 @@ impl TestWorkerExecutor {
                     .get_oplog(workerexecutor::v1::GetOplogRequest {
                         agent_id: Some(agent_id.agent_id.into()),
                         environment_id: Some(agent_id.environment_id.into()),
-                        from_oplog_index: range.first_index_in(OplogIndex::INITIAL).into(),
+                        from_oplog_index,
                         to_oplog_index,
                         cursor,
                         count: 100,
@@ -1143,7 +1143,7 @@ impl TestDsl for TestWorkerExecutor {
             .get_oplog(workerexecutor::v1::GetOplogRequest {
                 agent_id: Some(agent_id.agent_id.into()),
                 environment_id: Some(agent_id.environment_id.into()),
-                from_oplog_index: OplogIndex::INITIAL.into(),
+                from_oplog_index: None,
                 cursor: None,
                 count: 1,
                 auth_ctx: Some(self.auth_ctx().into()),
@@ -1377,6 +1377,7 @@ impl TestDsl for TestWorkerExecutor {
                 agent_id: Some(agent_id.agent_id.into()),
                 environment_id: Some(agent_id.environment_id.into()),
                 auth_ctx: Some(self.auth_ctx().into()),
+                include_retained_start: false,
             })
             .await?
             .into_inner();

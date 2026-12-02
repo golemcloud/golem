@@ -1353,16 +1353,47 @@ impl WorkerService {
         access: &AgentAccess,
         surface: Surface,
     ) -> WorkerResult<ManagedAgent> {
+        let (agent, _) = self
+            .read_agent_with_access(
+                agent_id,
+                expected_fingerprint,
+                auth_ctx,
+                false,
+                |_| access.clone(),
+                surface,
+            )
+            .await?;
+        Ok(agent)
+    }
+
+    async fn read_agent_with_access(
+        &self,
+        agent_id: &OwnedAgentId,
+        expected_fingerprint: Option<AgentFingerprint>,
+        auth_ctx: &AuthCtx,
+        include_retained_start: bool,
+        access: impl FnOnce(Option<OplogIndex>) -> AgentAccess,
+        surface: Surface,
+    ) -> WorkerResult<(ManagedAgent, Option<OplogIndex>)> {
         match self
             .worker_client
             .get_metadata(
                 &agent_id.agent_id,
                 agent_id.environment_id,
+                include_retained_start,
                 auth_ctx.clone(),
             )
             .await
         {
             Ok(existing) => {
+                let retained_start = existing.retained_start;
+                if include_retained_start
+                    && !retained_start.is_some_and(|start| start >= OplogIndex::INITIAL)
+                {
+                    return Err(WorkerServiceError::Internal(
+                        "Missing or invalid retained start in agent metadata".to_string(),
+                    ));
+                }
                 let component = self
                     .component_service
                     .get_revision(existing.component_id, existing.metadata.component_revision)
@@ -1383,16 +1414,16 @@ impl WorkerService {
                         &self.audit.denials_only(),
                         &agent,
                         auth_ctx,
-                        access,
+                        &access(retained_start),
                         surface,
                     )
                     .await?;
                     return Err(WorkerServiceError::AgentNotFound(agent_id.agent_id));
                 }
-                Ok(agent)
+                Ok((agent, retained_start))
             }
             Err(error) if is_agent_not_found(&error) => {
-                self.authorize_missing(agent_id, auth_ctx, access, surface)
+                self.authorize_missing(agent_id, auth_ctx, &access(None), surface)
                     .await?;
                 Err(WorkerServiceError::AgentNotFound(agent_id.agent_id))
             }
@@ -1596,7 +1627,7 @@ impl WorkerService {
             let expected = expected.map(|expected| AgentFingerprint(uuid::Uuid::from(expected)));
             return match self
                 .worker_client
-                .get_metadata(&target.agent_id, component.environment_id, auth_ctx)
+                .get_metadata(&target.agent_id, component.environment_id, false, auth_ctx)
                 .await
             {
                 Ok(existing)
@@ -2244,11 +2275,12 @@ impl WorkerService {
 
     /// Reads an oplog page. With `range`, the read is a range read: it reads no entry after
     /// `range.to`, and the response accounts its scan. `claims` asks for the users' verified
-    /// claims among the callers; it reaches the executor only after the oplog read check.
+    /// claims among the callers. With no start or cursor, the service uses the retained start.
+    /// It authorizes the page window before the executor reads the page or resolves its claims.
     pub async fn get_oplog(
         &self,
         agent_id: &OwnedAgentId,
-        from_oplog_index: OplogIndex,
+        from_oplog_index: Option<OplogIndex>,
         cursor: Option<OplogCursor>,
         count: u64,
         expected_fingerprint: Option<AgentFingerprint>,
@@ -2260,33 +2292,43 @@ impl WorkerService {
         let start = cursor
             .as_ref()
             .map(|cursor| cursor.scan_to.unwrap_or(cursor.next_oplog_index))
-            .unwrap_or_else(|| from_oplog_index.into());
-        let end = start
-            .checked_add(count.saturating_sub(1))
-            .map(|end| match range {
-                Some(range) => end.min(range.to.into()),
-                None => end,
-            });
-        self.managed_agent(
-            agent_id,
-            expected_fingerprint,
-            &auth_ctx,
-            &AgentAccess::new(
+            .or(from_oplog_index.map(|index| index.as_u64()));
+        let to = range.as_ref().map(|range| range.to.into());
+        let access = |retained_start: Option<OplogIndex>| {
+            AgentAccess::new(
                 CatalogOperation::ReadAgentOplog,
                 Resource::None,
-                [AgentPermission::Oplog(OplogResourcePattern::range(
-                    Some(start),
-                    end,
+                [AgentPermission::Oplog(oplog_page_window(
+                    start
+                        .or(retained_start.map(|index| index.as_u64()))
+                        .unwrap_or(1)
+                        .max(1),
+                    count,
+                    to,
                 ))],
-            ),
-            surface,
-        )
-        .await?;
+            )
+        };
+        let (agent, retained_start) = self
+            .read_agent_with_access(
+                agent_id,
+                expected_fingerprint,
+                &auth_ctx,
+                start.is_none(),
+                access,
+                surface,
+            )
+            .await?;
+        self.authorize_managed(&agent, &auth_ctx, &access(retained_start), surface)
+            .await?;
 
         self.worker_client
             .get_oplog(
                 &agent_id.agent_id,
-                from_oplog_index,
+                if start.is_none() {
+                    retained_start
+                } else {
+                    from_oplog_index
+                },
                 cursor,
                 count,
                 range,
@@ -5242,7 +5284,7 @@ impl WorkerService {
         let access = AgentAccess::unclassified([AgentPermission::Agent(verb, resource)]);
         match self
             .worker_client
-            .get_metadata(&id.agent_id, id.environment_id, auth.clone())
+            .get_metadata(&id.agent_id, id.environment_id, false, auth.clone())
             .await
         {
             Ok(existing) => {
@@ -5640,6 +5682,18 @@ fn native_tool_result(
             NativeToolResult::Failure(NativeToolFailure { error })
         }
     })
+}
+
+/// The window of an oplog page read that a grant must cover: `count` indexes from `start`, cut at
+/// `to` for a range read. The window has no end when its end is after the last index that a
+/// `u64` holds.
+fn oplog_page_window(start: u64, count: u64, to: Option<u64>) -> OplogResourcePattern {
+    OplogResourcePattern::range(
+        Some(start),
+        start
+            .checked_add(count.saturating_sub(1))
+            .map(|end| to.map_or(end, |to| end.min(to))),
+    )
 }
 
 mod invocations;

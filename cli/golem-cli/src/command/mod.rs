@@ -1934,7 +1934,9 @@ pub mod worker {
             #[command(flatten)]
             agent_id: AgentIdArgs,
         },
-        /// Queries and streams an agent's full oplog.
+        /// Queries and streams an agent's oplog. An obfuscated export first requests a page at
+        /// index 1. If the retained start is later, the request expires before `--from` is used.
+        /// The export's data pages honor `--from`.
         /// Structured formats emit one output document per oplog entry; with `--page`, one
         /// `agent.oplog-page` document with one page of entries and the cursor of the next page.
         /// With `--obfuscate`, structured formats emit one header document, one document per entry and one coverage document.
@@ -1943,8 +1945,9 @@ pub mod worker {
         Oplog {
             #[command(flatten)]
             agent_id: AgentIdArgs,
-            /// Index of the first oplog entry to get. If missing, the read starts at the first
-            /// entry. Mutually exclusive with --cursor.
+            /// Index of the first oplog entry to get. If missing, the read starts at the retained
+            /// start, the first entry the oplog keeps. An earlier index is expired. Mutually
+            /// exclusive with --cursor.
             #[arg(long, conflicts_with = "cursor")]
             from: Option<u64>,
             /// Index of the last oplog entry to get. If missing, or after the end of the oplog,
@@ -1995,10 +1998,10 @@ pub mod worker {
             page: bool,
             /// The `cursor` of the previous page: reads the page after it. Pass it back unchanged,
             /// with the same `--query` and `--to`. The cursor is opaque; use `--from` to start at
-            /// an oplog index. The executor checks the query before the cursor range. A cursor
-            /// from a different or missing query is stale (`STALE_CURSOR`). With the same query,
-            /// the executor refuses a cursor outside the requested range as an invalid request.
-            /// A cursor within that range but past the end of the oplog is stale.
+            /// an oplog index. A cursor from a different or missing query is stale (`STALE_CURSOR`).
+            /// With the same query, a cursor below the retained start is expired (`OPLOG_EXPIRED`).
+            /// A cursor outside the requested range is invalid. A cursor within that range but
+            /// past the end of the oplog is stale.
             #[arg(long, requires = "page")]
             cursor: Option<OplogCursor>,
             #[command(flatten)]

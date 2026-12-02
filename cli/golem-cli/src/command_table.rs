@@ -302,8 +302,9 @@ pub const COMMAND_TABLE: &[CommandRow] = &[
         stdin_marker_args: &[],
         destructive: true,
     },
-    // `--html` and `--output` write a host file; the viewer flags serve or open it locally. The
-    // obfuscated export reads the whole oplog, and `--page` cannot be combined with `--obfuscate`.
+    // `--html` and `--output` write a host file; the viewer flags serve or open it locally.
+    // An obfuscated export first requests a page at index 1. If the retained start is later,
+    // the request expires before `--from` is used. Its data pages honor `--from`. It cannot use `--page`.
     CommandRow {
         path: &["agent", "oplog"],
         class: ManagementRead,

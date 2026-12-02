@@ -669,6 +669,10 @@ struct RecordingWorkerClient {
         Mutex<Option<golem_api_grpc::proto::golem::workerexecutor::v1::InvocationSummary>>,
     invocation_reads: Mutex<Vec<(AgentId, golem_common::model::InvocationId)>>,
     revert_resolution_error: Mutex<Option<String>>,
+    oplog_page_first_index: Mutex<u64>,
+    oplog_page_requests: Mutex<Vec<(Option<OplogIndex>, ClaimVisibility)>>,
+    oplog_page_error: Mutex<Option<WorkerExecutorError>>,
+    metadata_retention_requests: Mutex<Vec<bool>>,
 }
 
 impl RecordingWorkerClient {
@@ -708,6 +712,10 @@ impl RecordingWorkerClient {
             invocation_summary: Mutex::new(None),
             invocation_reads: Mutex::new(Vec::new()),
             revert_resolution_error: Mutex::new(None),
+            oplog_page_first_index: Mutex::new(0),
+            oplog_page_requests: Mutex::new(Vec::new()),
+            oplog_page_error: Mutex::new(None),
+            metadata_retention_requests: Mutex::new(Vec::new()),
         }
     }
 
@@ -902,9 +910,14 @@ impl WorkerClient for RecordingWorkerClient {
         &self,
         agent_id: &AgentId,
         environment_id: EnvironmentId,
+        include_retained_start: bool,
         _: AuthCtx,
     ) -> WorkerResult<ExistingAgent> {
         self.effects.lock().unwrap().push("metadata");
+        self.metadata_retention_requests
+            .lock()
+            .unwrap()
+            .push(include_retained_start);
         if self
             .metadata_environment_id
             .lock()
@@ -918,6 +931,9 @@ impl WorkerClient for RecordingWorkerClient {
             Some(component_revision) => Ok(ExistingAgent {
                 component_id: self.component_id,
                 state_oplog_index: OplogIndex::INITIAL,
+                retained_start: include_retained_start.then(|| {
+                    OplogIndex::from_u64((*self.oplog_page_first_index.lock().unwrap()).max(1))
+                }),
                 metadata: AgentMetadataDto {
                     agent_id: *agent_id,
                     environment_id,
@@ -1020,7 +1036,7 @@ impl WorkerClient for RecordingWorkerClient {
     async fn get_oplog(
         &self,
         _: &AgentId,
-        _: OplogIndex,
+        from: Option<OplogIndex>,
         _: Option<OplogCursor>,
         _: u64,
         _: Option<super::OplogRangeRead>,
@@ -1033,10 +1049,17 @@ impl WorkerClient for RecordingWorkerClient {
         } else {
             "get-oplog"
         });
+        self.oplog_page_requests
+            .lock()
+            .unwrap()
+            .push((from, claims));
+        if let Some(error) = self.oplog_page_error.lock().unwrap().take() {
+            return Err(error.into());
+        }
         Ok(GetOplogResponse {
             entries: Vec::new(),
             next: None,
-            first_index_in_chunk: 0,
+            first_index_in_chunk: *self.oplog_page_first_index.lock().unwrap(),
             last_index: 0,
             scan: None,
         })
@@ -2116,6 +2139,7 @@ async fn removed_type_lookup_and_listing_use_retained_declarations() {
         .get_metadata(
             &reference.agent_id,
             harness.environment_id,
+            false,
             AuthCtx::system(),
         )
         .await
@@ -2189,7 +2213,12 @@ async fn component_selection_uses_each_agents_recorded_owner_and_preserves_the_c
     let current_id = AgentId::from_parts(harness.type_id.get(), 1);
     let current = harness
         .worker_client
-        .get_metadata(&current_id, harness.environment_id, AuthCtx::system())
+        .get_metadata(
+            &current_id,
+            harness.environment_id,
+            false,
+            AuthCtx::system(),
+        )
         .await
         .unwrap();
     let current_component = harness
@@ -2264,7 +2293,12 @@ async fn a_listing_keeps_only_the_rows_that_the_callers_card_allows() {
     let allowed_id = AgentId::from_parts(harness.type_id.get(), 1);
     let allowed = harness
         .worker_client
-        .get_metadata(&allowed_id, harness.environment_id, AuthCtx::system())
+        .get_metadata(
+            &allowed_id,
+            harness.environment_id,
+            false,
+            AuthCtx::system(),
+        )
         .await
         .unwrap();
     let current_component = harness
@@ -2341,6 +2375,7 @@ async fn a_page_call_fails_when_a_listed_agent_has_no_component() {
         .get_metadata(
             &AgentId::from_parts(harness.type_id.get(), 1),
             harness.environment_id,
+            false,
             AuthCtx::system(),
         )
         .await
@@ -2755,7 +2790,7 @@ async fn service_operations_use_exact_agent_oplog_and_filesystem_resources() {
         .worker_service
         .get_oplog(
             &owned,
-            OplogIndex::from_u64(5),
+            Some(OplogIndex::from_u64(5)),
             None,
             3,
             None,
@@ -2814,6 +2849,9 @@ async fn service_operations_use_exact_agent_oplog_and_filesystem_resources() {
         ]
     );
 }
+
+#[path = "tests/retention/tests.rs"]
+mod retention;
 
 #[test]
 async fn oplog_entry_reads_require_permission_for_the_exact_oplog_index() {
@@ -2905,7 +2943,7 @@ async fn oplog_page_reads_pass_the_claims_request_after_the_permission_check() {
             .worker_service
             .get_oplog(
                 &owned,
-                OplogIndex::INITIAL,
+                Some(OplogIndex::INITIAL),
                 None,
                 10,
                 None,
@@ -2938,7 +2976,7 @@ async fn oplog_page_reads_pass_the_claims_request_after_the_permission_check() {
                 .worker_service
                 .get_oplog(
                     &owned,
-                    OplogIndex::INITIAL,
+                    Some(OplogIndex::INITIAL),
                     None,
                     10,
                     None,
@@ -3006,7 +3044,7 @@ async fn an_oplog_page_with_an_end_needs_permission_only_up_to_its_end() {
     let get_oplog = |to: Option<u64>, cursor| {
         harness.worker_service.get_oplog(
             &owned,
-            OplogIndex::from_u64(5),
+            Some(OplogIndex::from_u64(5)),
             cursor,
             50,
             None,
@@ -7331,7 +7369,7 @@ mod audit {
             .worker_service
             .get_oplog(
                 owned,
-                OplogIndex::from_u64(5),
+                Some(OplogIndex::from_u64(5)),
                 None,
                 3,
                 expected,

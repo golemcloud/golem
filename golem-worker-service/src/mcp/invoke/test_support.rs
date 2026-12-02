@@ -653,6 +653,7 @@ impl WorkerClient for RecordingWorkerClient {
         &self,
         agent_id: &AgentId,
         _: EnvironmentId,
+        include_retained_start: bool,
         _: AuthCtx,
     ) -> WorkerResult<ExistingAgent> {
         self.metadata_reads.lock().unwrap().push(*agent_id);
@@ -665,6 +666,7 @@ impl WorkerClient for RecordingWorkerClient {
                 state_oplog_index: metadata.last_oplog_index,
                 metadata,
                 component_id: self.component_id,
+                retained_start: include_retained_start.then_some(OplogIndex::INITIAL),
             })
             .ok_or(WorkerServiceError::AgentNotFound(*agent_id))
     }
@@ -711,7 +713,7 @@ impl WorkerClient for RecordingWorkerClient {
     async fn get_oplog(
         &self,
         _: &AgentId,
-        from_oplog_index: OplogIndex,
+        from_oplog_index: Option<OplogIndex>,
         _: Option<OplogCursor>,
         _: u64,
         range: Option<crate::service::worker::OplogRangeRead>,
@@ -720,7 +722,7 @@ impl WorkerClient for RecordingWorkerClient {
         _: AuthCtx,
     ) -> Result<GetOplogResponse, crate::service::worker::WorkerServiceError> {
         self.oplog_reads.lock().unwrap().push(OplogRead {
-            range: OplogRange::new(Some(from_oplog_index), range.map(|range| range.to))
+            range: OplogRange::new(from_oplog_index, range.map(|range| range.to))
                 .expect("the worker service validates the range of a page read"),
             query: None,
             allowance: range.and_then(|range| range.allowance),
