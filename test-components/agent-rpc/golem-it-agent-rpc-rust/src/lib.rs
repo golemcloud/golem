@@ -2394,6 +2394,17 @@ pub trait CancelTester {
         drop_after: PromiseId,
     );
 
+    /// Awaits `add_unless_cancelled(promise_id, amount)` on the blocking counter and races it
+    /// with the cancel request of its own invocation. On the request it drops the call, which
+    /// passes the request on to the counter, and ends cancelled.
+    async fn forward_cancel(
+        &self,
+        ctx: InvocationContext,
+        counter_name: String,
+        promise_id: PromiseId,
+        amount: u64,
+    ) -> Result<u64, Cancelled>;
+
     /// Triggers `inc_after_promise(promise_id)` on the blocking counter, polls an await of its
     /// handle once and drops the await. Keeps the ID of the invocation for `await_detached`.
     async fn drop_handle_await(&mut self, counter_name: String, promise_id: PromiseId) -> bool;
@@ -2859,6 +2870,26 @@ impl CancelTester for CancelTesterImpl {
 
     fn create_promise(&self) -> PromiseId {
         golem_rust::create_promise()
+    }
+
+    async fn forward_cancel(
+        &self,
+        ctx: InvocationContext,
+        counter_name: String,
+        promise_id: PromiseId,
+        amount: u64,
+    ) -> Result<u64, Cancelled> {
+        let signal = ctx.signal();
+        let mut callee = RpcBlockingCounterClient::upsert(counter_name);
+        let mut call = Box::pin(callee.add_unless_cancelled(promise_id, amount));
+        let mut cancelled = Box::pin(signal.cancelled());
+        std::future::poll_fn(|cx| {
+            if let std::task::Poll::Ready(cancelled) = cancelled.as_mut().poll(cx) {
+                return std::task::Poll::Ready(Err(cancelled));
+            }
+            call.as_mut().poll(cx)
+        })
+        .await
     }
 
     async fn drop_cooperative_call_when_released(

@@ -222,9 +222,16 @@ began, which gets a request like a started invocation.
   because the registry no longer holds the key of an ended invocation. A cancelled failure is never
   retried, and a later give-up leaves it `cancelled` (`InvocationEnd::Cancelled`). Code that catches
   the request and returns a value completes.
-- **RPC.** Dropping an awaited call sends a best-effort, unrecorded cancel to the target
+- **RPC.** Dropping an awaited call sends an unrecorded cancel to the target
   (`PendingWithdrawal`): it withdraws a pending invocation and requests the cancellation of a
-  started one. Its durable answer in the caller stays the call's `Cancelled` entry.
+  started one. Its durable answer in the caller stays the call's `Cancelled` entry. A store task
+  of the caller's invocation sends it, so an invocation that is still open settles only after the
+  target answered, and a crash before the answer leaves it open. A drop that replays sends the
+  cancel again once the Store is live, when the recorded history leaves the invocation open (no
+  `AgentInvocationSettled` and no terminal that settles it); when the replay goes live only at
+  its tail, it settles the invocation first, and a second crash before the answer loses that
+  send. The target records one request however often it is asked. Agent-level work, entity
+  bodies and ephemeral targets get no replayed send. A drop by a caller that is torn down sends nothing.
 
 ## External effects
 

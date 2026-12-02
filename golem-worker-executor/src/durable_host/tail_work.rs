@@ -62,7 +62,14 @@
 //!   invocation boundary (a terminal, an `AgentInvocationSettled` or an
 //!   `AgentInvocationStarted`) lies between the cursor and the marker. A reader
 //!   retained across invocations is consumed in a later invocation, which cannot
-//!   replay until this one settles.
+//!   replay until this one settles;
+//! * awaiting the guest's drop of an armed awaited RPC call
+//!   (`rpc::invoke_and_await::PendingWithdrawal`). The call itself keeps the
+//!   invocation open until it completes, and the drop wakes the task before the
+//!   Store's next blocked poll, so it counts again while it sends the cancel;
+//! * a replayed drop's wait for live publication before it sends the cancel
+//!   again. A single replayed invocation goes live only after its drain at the
+//!   replay tail, so a counted wait would deadlock that drain.
 //!
 //! Waits whose completion is *not* guest-driven — durable oplog appends,
 //! live network / file I/O, ordinary replay-resolver waits, queued or running cursor

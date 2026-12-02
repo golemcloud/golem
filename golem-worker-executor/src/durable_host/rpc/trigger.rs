@@ -51,13 +51,14 @@ pub async fn trigger<U: Send + 'static, Ctx: WorkerCtx>(
     method_name: String,
     input: core_wire::SchemaValueTree,
 ) -> anyhow::Result<Result<Resource<InvocationEntry>, RpcError>> {
-    match open_rpc_call::<_, _, GolemRpcWasmRpcTrigger>(
+    match open_rpc_call::<_, _, GolemRpcWasmRpcTrigger, _>(
         accessor,
         &this,
         RpcCallKind::Triggered,
         method_name,
         input,
         None,
+        |_, _| Ok(()),
     )
     .await?
     {
@@ -70,7 +71,7 @@ pub async fn trigger<U: Send + 'static, Ctx: WorkerCtx>(
             let response = complete_denied(accessor, handle, &span_id, denial).await?;
             accepted(accessor, response, &span_id)
         }
-        RpcCallOpening::Open { handle, call } => {
+        RpcCallOpening::Open { handle, call, .. } => {
             let response = resolve(accessor, handle, &call, &this).await?;
             accepted(accessor, response, call.span_id())
         }

@@ -88,7 +88,7 @@ impl RpcCallKind {
 /// Transient: the host function matches on it at once, so the size difference between the
 /// variants never outlives the opening.
 #[allow(clippy::large_enum_variant)]
-pub enum RpcCallOpening<Pair: HostPayloadPair> {
+pub enum RpcCallOpening<Pair: HostPayloadPair, Armed> {
     /// The request is invalid. The call has no `Start`.
     Rejected(RpcError),
     /// The live permission check refused the call. The guest gets the denial as the call's
@@ -103,6 +103,8 @@ pub enum RpcCallOpening<Pair: HostPayloadPair> {
     Open {
         handle: DurableCallSession<Pair, Cancellable>,
         call: RpcCall,
+        /// What the opening armed for a replayed call to a known target.
+        replayed: Option<Armed>,
     },
 }
 
@@ -134,14 +136,21 @@ struct RpcCallRequest<SpanBuilder> {
     streaming_origin: Option<StreamInvocationId>,
 }
 
-pub async fn open_rpc_call<U, Ctx, Pair>(
+/// `arm_replayed` runs for a replayed call to a known target with the ID of the target's
+/// invocation, as soon as the call claimed its `Start` and before the opening awaits again, so
+/// that a guest drop during the rest of the replay finds what it armed.
+pub async fn open_rpc_call<U, Ctx, Pair, Armed>(
     accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
     this: &Resource<WasmRpcEntry>,
     kind: RpcCallKind,
     method_name: String,
     input: core_wire::SchemaValueTree,
     scope_card: Option<Resource<PermissionCardHandleRep>>,
-) -> anyhow::Result<RpcCallOpening<Pair>>
+    arm_replayed: impl FnOnce(
+        &DurableCallSession<Pair, Cancellable>,
+        OwnedInvocationId,
+    ) -> anyhow::Result<Armed>,
+) -> anyhow::Result<RpcCallOpening<Pair, Armed>>
 where
     U: Send + 'static,
     Ctx: WorkerCtx,
@@ -204,8 +213,25 @@ where
             },
         )
         .await?;
-    let decision = decision.await.ok().flatten();
     let started_live = handle.is_live();
+    let (idempotency_key, remote_agent_id) = call_target
+        .at(handle.start_index())
+        .map_err(|error| handle.trap(error))?;
+    let known_fingerprint =
+        recorded_target_fingerprint(accessor, this).map_err(|error| handle.trap(error))?;
+    let replayed = match known_fingerprint {
+        Some(fingerprint) if !started_live => {
+            let final_id = final_invocation_id(
+                &idempotency_key,
+                &remote_agent_id,
+                &prepared.method_name,
+                fingerprint,
+            );
+            Some(arm_replayed(&handle, final_id).map_err(|error| handle.trap(error))?)
+        }
+        _ => None,
+    };
+    let decision = decision.await.ok().flatten();
     let span_id = restore_recorded_span(accessor, &mut handle, kind).await?;
 
     Ok(match decision {
@@ -215,11 +241,6 @@ where
             denial,
         },
         _ => {
-            let (idempotency_key, remote_agent_id) = call_target
-                .at(handle.start_index())
-                .map_err(|error| handle.trap(error))?;
-            let known_fingerprint =
-                recorded_target_fingerprint(accessor, this).map_err(|error| handle.trap(error))?;
             let start_index = handle.start_index();
             RpcCallOpening::Open {
                 handle,
@@ -234,9 +255,24 @@ where
                     known_fingerprint,
                     scope_card,
                 },
+                replayed,
             }
         }
     })
+}
+
+/// The ID of the target's invocation of a call.
+fn final_invocation_id(
+    idempotency_key: &IdempotencyKey,
+    remote_agent_id: &OwnedAgentId,
+    method_name: &str,
+    fingerprint: AgentFingerprint,
+) -> OwnedInvocationId {
+    InvocationRequestKey::Internal(idempotency_key.clone()).finalize(
+        remote_agent_id.agent_id(),
+        fingerprint,
+        method_name,
+    )
 }
 
 /// Validates the request and captures what the call needs after its first await. An invalid
@@ -500,10 +536,11 @@ impl RpcCall {
 
     /// The ID of the target's invocation, once the target's fingerprint is known.
     pub fn final_id(&self, fingerprint: AgentFingerprint) -> OwnedInvocationId {
-        InvocationRequestKey::Internal(self.idempotency_key.clone()).finalize(
-            self.remote_agent_id.agent_id(),
-            fingerprint,
+        final_invocation_id(
+            &self.idempotency_key,
+            &self.remote_agent_id,
             &self.prepared.method_name,
+            fingerprint,
         )
     }
 
