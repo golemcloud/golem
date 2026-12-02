@@ -115,8 +115,8 @@ fn cancelled_callee_is_the_same_permanent_error_before_and_after_acceptance() {
 }
 
 /// A reentrant call is the `reentrant-call` error, whether the target refused it before acceptance
-/// or ended it before it started; a full pending bound is a remote internal error that names the
-/// bound. The rejection's reason alone would read as a transient internal error, so the carried
+/// or ended it before it started; a full pending bound keeps the target's `Retry-After`, and
+/// guests see it as a remote internal error. The rejection's reason alone would read as a transient internal error, so the carried
 /// worker error decides.
 #[test]
 fn reentrant_call_and_a_full_pending_bound_keep_their_meaning_across_the_wire() {
@@ -150,11 +150,20 @@ fn reentrant_call_and_a_full_pending_bound_keep_their_meaning_across_the_wire() 
 
     let full = reject(&WorkerExecutorError::PendingBoundFull {
         agent_id,
-        retry_after_seconds: 1,
+        retry_after_seconds: 3,
     });
     assert!(
-        matches!(&full, RpcError::RemoteInternalError { details } if details.contains("too many pending invocations")),
+        matches!(&full, RpcError::PendingBoundFull { details, retry_after }
+            if details.contains("too many pending invocations")
+                && *retry_after == std::time::Duration::from_secs(3)),
         "{full:?}"
+    );
+    assert!(
+        matches!(
+            SerializableRpcError::from(full),
+            SerializableRpcError::RemoteInternalError { .. }
+        ),
+        "a guest and a recorded result see a full pending bound as a remote internal error"
     );
 }
 
