@@ -2408,9 +2408,10 @@ impl Streaming for StreamingImpl {
             )
             .await;
         }
-        if let Some(name) = mode.strip_prefix("late-call-agent-bump:") {
-            // A task of the body calls another agent once the body has returned its result. It
-            // waits on a signal that the body sets right before it returns.
+        if let Some(name) = mode.strip_prefix("late-create-agent:") {
+            // A task of the body creates another agent once the body has returned its result. It
+            // waits on a signal that the body sets right before it returns. The executor drops a
+            // returned tool Store's pending calls, so the task makes only this one call.
             let signal = Rc::new(std::cell::RefCell::new((false, None::<std::task::Waker>)));
             let wait = signal.clone();
             let name = name.to_string();
@@ -2425,7 +2426,7 @@ impl Streaming for StreamingImpl {
                     }
                 })
                 .await;
-                CallerReportClient::upsert(name).report_and_bump().await;
+                let _created = CallerReportClient::upsert(name);
             });
             let summary = write_text(stdout, "started".to_string()).await;
             let waker = {

@@ -541,9 +541,11 @@ async fn a_tools_start_up_code_reads_the_tool_calls_caller(
     Ok(())
 }
 
-/// A task of a tool's body calls another agent after the body returned its result. The call
+/// A task of a tool's body creates another agent after the body returned its result. The call
 /// keeps the tool call's caller: the user as the original caller and the tool as the immediate
-/// caller.
+/// caller. This guard also passes without the caller leaving with the tool's invocation: the
+/// executor runs such a task only until its first pending call, before the call's caller is
+/// removed, and then disposes of the returned Store and drops that call.
 #[test]
 #[timeout("3m")]
 async fn a_tools_task_after_the_result_calls_out_with_the_tool_calls_caller(
@@ -558,7 +560,7 @@ async fn a_tools_task_after_the_result_calls_out_with_the_tool_calls_caller(
     let user = callers::account(AccountId::new());
 
     let view = harness
-        .run_mode("late-a", &user, "late-call-agent-bump:late-b")
+        .run_mode("late-a", &user, "late-create-agent:late-b")
         .await?;
     assert_eq!(view, "started");
 
@@ -566,10 +568,10 @@ async fn a_tools_task_after_the_result_calls_out_with_the_tool_calls_caller(
     let recorded = poll_until(
         SETTLE_TIMEOUT,
         SCHEDULED_CALL_POLL_INTERVAL,
-        "the late call to reach its agent",
+        "the late call to create its agent",
         || async {
             let recorded = harness.executor.recorded_callers(&b.agent_id).await;
-            if recorded.iter().any(|(name, _)| name == "report_and_bump") {
+            if recorded.iter().any(|(name, _)| name == "create") {
                 Ok(Ok(recorded))
             } else {
                 Ok(Err(format!("{recorded:?}")))
