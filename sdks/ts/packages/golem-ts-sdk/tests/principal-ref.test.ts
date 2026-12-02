@@ -80,7 +80,10 @@ describe('s.principalRef()', () => {
       const original = new PrincipalRef('https://login.example/', 'Subject-1');
       for (const schema of [
         z.union([z.object({ creator: s.principalRef() }), z.string()]),
-        vb.union([vb.object({ creator: s.principalRef() }), vb.string()]),
+        vb.union([
+          vb.object({ creator: s.principalRef() as unknown as vb.GenericSchema<PrincipalRef> }),
+          vb.string(),
+        ]),
       ]) {
         const codec = compileSchema(schema);
         const wire = codec.toValue({ creator: original }) as Extract<
