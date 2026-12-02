@@ -551,6 +551,34 @@ fn placeholders_are_kept_or_resolved_for_one_principal() {
         PERSON,
         "a person keeps the exact pair"
     );
+
+    let mut earlier = w.grant(&format!("oplog({}) @ * : read : *", w.id(0)));
+    earlier
+        .agent_fingerprints
+        .insert(w.agents[0].id, AgentFingerprint(Uuid::from_u128(999)));
+    assert!(matches!(
+        earlier.narrow_for(&w.agent_pair(0), &w),
+        Err(ContainmentError::AgentLifetimeConflict)
+    ));
+    assert!(earlier.narrow_for(&w.agent_pair(1), &w).is_ok());
+
+    let mut rooted = world();
+    let root = AccountId(Uuid::from_u128(9));
+    rooted.accounts.push((root, "/"));
+    let root = Pair::new(
+        GOLEM,
+        GolemSubject::Account { account_id: root }.to_string(),
+    );
+    let every = rooted.grant("account(?account) @ * : * :");
+    assert!(matches!(
+        every.narrow_for(&root, &rooted),
+        Err(ContainmentError::NarrowingWidens)
+    ));
+    let narrowed = every.narrow_for(&rooted.account_pair(0), &rooted).unwrap();
+    assert_eq!(
+        narrowed.to_string(),
+        "account(/acme/customer-1) @ /acme/customer-1 : * :"
+    );
 }
 
 #[test]
@@ -614,6 +642,37 @@ fn exceptions_apply_before_containment() {
         )
         .is_err()
     );
+
+    let a = w.id(0);
+    let env = "/acme/customer-1/-/shop/prod";
+    let secret = format!("filesystem({a}) @ * : read : /secret/**");
+    let source = w.card(
+        1,
+        &[&format!("filesystem({env}) @ * : read : /**")],
+        &[&secret],
+    );
+    let earlier = AgentFingerprint(Uuid::from_u128(999));
+    let at_earlier = |text: String| {
+        let mut grant: Grant = text.parse().unwrap();
+        grant.agent_fingerprints.insert(w.agents[0].id, earlier);
+        grant
+    };
+    let child = |except: Vec<Grant>| Card {
+        ancestors: vec![source.id.clone()],
+        grants: vec![at_earlier(format!("filesystem({env}) @ {a} : read : /**"))],
+        except,
+        ..w.card(2, &[], &[])
+    };
+    assert!(matches!(
+        source.contains(
+            &child(vec![at_earlier(format!(
+                "filesystem({a}) @ {a} : read : /secret/**"
+            ))]),
+            &w
+        ),
+        Err(ContainmentError::ExceptNotKept { .. })
+    ));
+    assert!(source.contains(&child(vec![w.grant(&secret)]), &w).is_ok());
 
     let fs = |verb: &str, path: &str| format!("filesystem(?agent) @ * : {verb} : {path}");
     let viewing = ["read", "list", "stat"].map(|verb| fs(verb, "/data/**"));
@@ -847,6 +906,10 @@ fn restrictions_flow_down() {
         Err(ContainmentError::ConditionNotKept)
     ));
     assert!(matches!(
+        source.contains(&child(vec![Condition::SourceNetworks(vec![])], false), &w),
+        Err(ContainmentError::ConditionNotKept)
+    ));
+    assert!(matches!(
         source.contains(
             &child(
                 vec![Condition::SourceNetworks(vec![network("0.0.0.0/0")])],
@@ -1012,7 +1075,13 @@ mod generated {
         "person",
         "golem",
         "[@0, person]",
+        "@0~",
     ];
+    /// The recorded fingerprint of agent 0 in a grant whose recipient is `@0~`: an earlier
+    /// lifetime of agent 0. Such a grant also reads its owner `@0` at that lifetime.
+    const EARLIER: AgentFingerprint = AgentFingerprint(Uuid::from_u128(999));
+    /// The oracle's index of agent 0 at the earlier lifetime.
+    const AGENT_0_EARLIER: usize = 5;
     const VERBS: &[&str] = &["read", "write", "list", "stat", "delete", "mount", "*"];
     const STAR: usize = VERBS.len() - 1;
     const PATHS: &[&str] = &[
@@ -1055,6 +1124,7 @@ mod generated {
         Who::Agent(2),
         Who::Agent(3),
         Who::Agent(4),
+        Who::Agent(AGENT_0_EARLIER),
         Who::Person,
         Who::Account,
     ];
@@ -1071,7 +1141,8 @@ mod generated {
     const OP_DAYS: &[u64] = &[1, 20, 45, 100];
 
     fn expand(w: &World, text: &str) -> String {
-        text.replace("@0", &w.id(0))
+        text.replace("@0~", &w.id(0))
+            .replace("@0", &w.id(0))
             .replace("@1", &w.id(1))
             .replace("@3", &w.id(3))
             .replace("person", PERSON)
@@ -1088,20 +1159,24 @@ mod generated {
         )
     }
 
+    fn grant(w: &World, g: &GrantSpec) -> Grant {
+        let mut grant = w.grant(&grant_text(w, g));
+        if earlier(g) {
+            grant.agent_fingerprints.insert(w.agents[0].id, EARLIER);
+        }
+        grant
+    }
+
+    fn earlier(g: &GrantSpec) -> bool {
+        RECIPIENTS[g.recipient] == "@0~"
+    }
+
     fn card(w: &World, n: u128, spec: &CardSpec, ancestors: Vec<CardId>) -> Card {
         Card {
             id: CardId::Stored(Uuid::from_u128(n)),
             ancestors,
-            grants: spec
-                .grants
-                .iter()
-                .map(|g| w.grant(&grant_text(w, g)))
-                .collect(),
-            except: spec
-                .except
-                .iter()
-                .map(|g| w.grant(&grant_text(w, g)))
-                .collect(),
+            grants: spec.grants.iter().map(|g| grant(w, g)).collect(),
+            except: spec.except.iter().map(|g| grant(w, g)).collect(),
             conditions: spec
                 .network
                 .map(|n| Condition::SourceNetworks(vec![network(NETWORKS[n])]))
@@ -1125,12 +1200,16 @@ mod generated {
         ("/acme/customer-1", "shop", "staging", "Support"),
         ("/acme/customer-1", "billing", "prod", "Worker"),
         ("/acme/customer-1/team", "shop", "prod", "Support"),
+        ("/acme/customer-1", "shop", "prod", "Support"),
     ];
 
-    fn selects(selector: &str, agent: usize) -> bool {
+    /// Whether `selector` selects `agent`, in a grant that records agent 0 at the earlier
+    /// lifetime when `earlier` is true.
+    fn selects(selector: &str, agent: usize, earlier: bool) -> bool {
         let (account, application, environment, agent_type) = AGENTS[agent];
         match selector {
-            "@0" => agent == 0,
+            "@0" => agent == if earlier { AGENT_0_EARLIER } else { 0 },
+            "@0~" => agent == AGENT_0_EARLIER,
             "@1" => agent == 1,
             "@3" => agent == 3,
             "/acme/customer-1/-/shop/prod" => {
@@ -1138,25 +1217,25 @@ mod generated {
             }
             "/acme/customer-1/-/shop/*" => account == "/acme/customer-1" && application == "shop",
             "/acme/customer-1/-/shop/prod/Worker(*)" => {
-                selects("/acme/customer-1/-/shop/prod", agent) && agent_type == "Worker"
+                selects("/acme/customer-1/-/shop/prod", agent, earlier) && agent_type == "Worker"
             }
             _ => false,
         }
     }
 
-    fn admits(recipient: &str, who: Who) -> bool {
+    fn admits(recipient: &str, who: Who, earlier: bool) -> bool {
         match (recipient, who) {
             ("*", _) => true,
             ("person", Who::Person) => true,
             ("golem", Who::Agent(_) | Who::Account) => true,
             ("/acme/**", Who::Account) => true,
-            ("[@0, person]", who) => admits("@0", who) || admits("person", who),
-            (selector, Who::Agent(agent)) => selects(selector, agent),
+            ("[@0, person]", who) => admits("@0", who, earlier) || admits("person", who, earlier),
+            (selector, Who::Agent(agent)) => selects(selector, agent, earlier),
             _ => false,
         }
     }
 
-    fn owns(owner: &str, who: Who, agent: usize) -> bool {
+    fn owns(owner: &str, who: Who, agent: usize, earlier: bool) -> bool {
         let place = |n: usize| (AGENTS[n].0, AGENTS[n].1, AGENTS[n].2);
         match (owner, who) {
             ("?agent", Who::Agent(holder)) => holder == agent,
@@ -1166,7 +1245,7 @@ mod generated {
                 AGENTS[agent].0 == "/acme/customer-1"
                     || AGENTS[agent].0.starts_with("/acme/customer-1/")
             }
-            (selector, _) => selects(selector, agent),
+            (selector, _) => selects(selector, agent, earlier),
         }
     }
 
@@ -1189,8 +1268,8 @@ mod generated {
     fn grant_allows(g: &GrantSpec, op: &Op) -> bool {
         (VERBS[g.verb] == "*" || VERBS[g.verb] == op.verb)
             && path_matches(PATHS[g.path], op.path)
-            && admits(RECIPIENTS[g.recipient], op.who)
-            && owns(OWNERS[g.owner], op.who, op.agent)
+            && admits(RECIPIENTS[g.recipient], op.who, earlier(g))
+            && owns(OWNERS[g.owner], op.who, op.agent, earlier(g))
     }
 
     struct Op {
@@ -1339,7 +1418,10 @@ mod generated {
                     vec![g.verb]
                 };
                 let recipients = if RECIPIENTS[g.recipient] == "*" {
-                    (0..RECIPIENTS.len()).collect()
+                    // `@0~` would move the owner `@0` to another lifetime.
+                    (0..RECIPIENTS.len())
+                        .filter(|&r| OWNERS[g.owner] != "@0" || RECIPIENTS[r] != "@0~")
+                        .collect()
                 } else {
                     vec![g.recipient]
                 };
@@ -1410,6 +1492,34 @@ mod generated {
             .boxed()
     }
 
+    /// A source that excepts something of agent 0 at its current lifetime, and a child that
+    /// gives each source grant and exception to one principal, the shape that `narrow_for`
+    /// gives a held card. For agent 0 at the earlier lifetime, the child's copy of the
+    /// exception names the earlier lifetime and does not keep the source exception.
+    fn for_one_principal() -> BoxedStrategy<(CardSpec, CardSpec)> {
+        let position = |list: &[&str], text: &str| list.iter().position(|x| *x == text).unwrap();
+        (
+            card_spec(),
+            grant_spec(),
+            prop_oneof![2 => Just("@0~"), 1 => Just("@0"), 1 => Just("@1")],
+        )
+            .prop_map(move |(mut source, except, recipient)| {
+                source.except.push(GrantSpec {
+                    owner: position(OWNERS, "@0"),
+                    ..except
+                });
+                let recipient = position(RECIPIENTS, recipient);
+                let only = |g: &GrantSpec| GrantSpec { recipient, ..*g };
+                let child = CardSpec {
+                    grants: source.grants.iter().map(only).collect(),
+                    except: source.except.iter().map(only).collect(),
+                    ..source.clone()
+                };
+                (source, child)
+            })
+            .boxed()
+    }
+
     fn denied_by_source(source: &CardSpec, child: &CardSpec) -> Option<Op> {
         ops().find(|op| allows(child, op) && !allows(source, op))
     }
@@ -1419,7 +1529,10 @@ mod generated {
 
         #[test]
         fn accepted_derivations_never_allow_what_the_source_denies(
-            (source, child) in card_spec().prop_flat_map(|s| (Just(s.clone()), mutate(s)))
+            (source, child) in prop_oneof![
+                card_spec().prop_flat_map(|s| (Just(s.clone()), mutate(s))),
+                for_one_principal(),
+            ]
         ) {
             let w = world();
             let parent = card(&w, 1, &source, vec![]);

@@ -103,6 +103,10 @@ pub enum ContainmentError {
     PlaceholderHasNoValue,
     #[error("the principal has no exact recipient form")]
     NoExactRecipient,
+    #[error("the grant records another lifetime of the principal's agent")]
+    AgentLifetimeConflict,
+    #[error("the grant for the principal would allow more than the grant")]
+    NarrowingWidens,
     #[error(transparent)]
     Invalid(#[from] ParseError),
 }
@@ -273,7 +277,9 @@ impl Grant {
     }
 
     /// This grant for the principal with `pair` alone: each placeholder takes the principal's
-    /// value, and the recipient becomes the principal's exact form.
+    /// value, and the recipient becomes the principal's exact form. The result is always
+    /// inside this grant: a narrowing that would cover more, such as a wildcard verb that
+    /// covers more verbs for the resolved owner, is refused.
     pub fn narrow_for(
         &self,
         pair: &Pair,
@@ -283,7 +289,11 @@ impl Grant {
         if !recipient_admits(self, &holder, directory) {
             return Err(ContainmentError::NotAdmitted);
         }
-        narrow_for_holder(self, &holder)
+        let narrowed = narrow_for_holder(self, &holder)?;
+        if !self.contains(&narrowed, directory) {
+            return Err(ContainmentError::NarrowingWidens);
+        }
+        Ok(narrowed)
     }
 }
 
@@ -892,13 +902,20 @@ fn narrow_for_holder(grant: &Grant, holder: &Holder) -> Result<Grant, Containmen
         grant.resource().clone(),
     )?;
     narrowed.agent_fingerprints = grant.agent_fingerprints.clone();
+    // One map holds the fingerprints of the owner and the recipient, so a grant that records
+    // another lifetime of the holder's agent cannot name the holder as well.
     if let Holder::Agent {
         agent_id,
         fingerprint,
         ..
     } = holder
+        && *narrowed
+            .agent_fingerprints
+            .entry(*agent_id)
+            .or_insert(*fingerprint)
+            != *fingerprint
     {
-        narrowed.agent_fingerprints.insert(*agent_id, *fingerprint);
+        return Err(ContainmentError::AgentLifetimeConflict);
     }
     Ok(narrowed)
 }
@@ -1027,9 +1044,13 @@ fn except_kept(
 fn condition_kept(condition: &Condition, kept: &[Condition]) -> bool {
     match condition {
         Condition::SourceNetworks(source) => kept.iter().any(|kept| match kept {
-            Condition::SourceNetworks(child) => child
-                .iter()
-                .all(|network| source.iter().any(|outer| outer.0.contains(&network.0))),
+            // An empty list is refused, so no reading of it can lift the source's limit.
+            Condition::SourceNetworks(child) => {
+                !child.is_empty()
+                    && child
+                        .iter()
+                        .all(|network| source.iter().any(|outer| outer.0.contains(&network.0)))
+            }
         }),
     }
 }
