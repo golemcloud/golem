@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use async_trait::async_trait;
-use golem_client::api::{AgentClient, InvocationClient};
+use golem_client::api::{AgentClient, AgentError, InvocationClient};
 use golem_client::invocation_session::{
     InvocationSession, InvocationSessionRequestProvider, InvocationSessionStateSnapshot,
     ReconnectPolicy, SessionTransportError, drive_native_tool_session,
@@ -23,6 +23,7 @@ use golem_client::model::{
     NativeToolResult,
 };
 use golem_common::agent_key;
+use golem_common::base_model::api::error_code;
 use golem_common::model::IdempotencyKey;
 use golem_common::model::auth::TokenSecret;
 use golem_common::model::invocation_session_public::{
@@ -230,10 +231,14 @@ async fn env_overlay_of_external_tool_start_reaches_hosted_body(
             &rest_request(overlay(&[("COLUMNS", "80")])),
         )
         .await;
-    assert!(
-        changed.is_err(),
-        "the same key with another overlay must be refused, got {changed:?}"
-    );
+    match changed {
+        Err(golem_client::Error::Item(AgentError::Error422(body))) => {
+            assert_eq!(body.code, error_code::IDEMPOTENCY_CONFLICT);
+        }
+        other => anyhow::bail!(
+            "the same key with another overlay must be refused as an idempotency conflict, got {other:?}"
+        ),
+    }
     assert_eq!(read_invocation(rest.invocation_id).await?, expected_rest);
 
     let worker_service = deps.worker_service();
@@ -261,7 +266,7 @@ async fn env_overlay_of_external_tool_start_reaches_hosted_body(
                 tool_name: "env-overlay-probe".to_string(),
                 command_path: vec!["observe".to_string()],
                 target: PublicNativeToolTarget::Agent {
-                    agent_id: agent.clone(),
+                    agent_id: agent,
                 },
                 input: Box::new(public_empty_input()?),
                 stdin: false,

@@ -1198,3 +1198,21 @@ fn a_plan_without_installation_parameters_cleans_every_layer() {
         None
     );
 }
+
+#[test]
+fn env_overlay_validation_bounds_entries_and_bytes() {
+    let entries = |count: usize| -> EnvOverlay {
+        (0..count)
+            .map(|index| (format!("V{index}"), String::new()))
+            .collect()
+    };
+    assert!(validate_env_overlay(&entries(MAX_ENV_OVERLAY_ENTRIES)).is_ok());
+    assert!(validate_env_overlay(&entries(MAX_ENV_OVERLAY_ENTRIES + 1)).is_err());
+
+    // Names count toward the byte limit as well as values.
+    let sized = |bytes: usize| -> EnvOverlay {
+        BTreeMap::from([("TERM".to_string(), "x".repeat(bytes - "TERM".len()))])
+    };
+    assert!(validate_env_overlay(&sized(MAX_ENV_OVERLAY_BYTES)).is_ok());
+    assert!(validate_env_overlay(&sized(MAX_ENV_OVERLAY_BYTES + 1)).is_err());
+}

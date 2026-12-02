@@ -179,8 +179,9 @@ impl AgentConfig {
     }
 
     /// Applies an invocation's env overlay over its environment: an overlay value replaces the
-    /// value of the same name. Names that Golem sets keep Golem's value: every `GOLEM_*` name,
-    /// and `TMPDIR`, `TOOL_TMP` and `TOOL_CONFIG`, which a tool invocation gets for its roots.
+    /// value of the same name. An overlay never sets a name that Golem reserves: any `GOLEM_*`
+    /// name, and `TMPDIR`, `TOOL_TMP` and `TOOL_CONFIG`, which Golem reserves for the per-tool
+    /// roots of a tool invocation.
     pub(crate) fn apply_env_overlay(
         worker_env: &mut Vec<(String, String)>,
         overlay: &golem_common::model::entity::EnvOverlay,
