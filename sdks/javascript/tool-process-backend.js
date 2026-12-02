@@ -613,6 +613,7 @@ function prepareDispatch(host, runtimeProcess, command, args, options) {
     target.name,
     target.args,
     variables(runtimeProcess, options),
+    target.shell,
   );
   return prepared === undefined ? undefined : { target, prepared };
 }

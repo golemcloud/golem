@@ -114,6 +114,7 @@ test("canonical input, finite binary stdin, distinct channels and status reach t
       ["DECLARED", "value"],
       ["PWD", "/workspace/src"],
     ],
+    false,
   ]);
   assert.deepEqual(
     f.calls.find((call) => call[0] === "stdin"),
@@ -441,11 +442,13 @@ test("shell execution uses bound Bash's canonical CLI and projects both channels
     shell: true,
     cwd: "src",
   });
-  assert.deepEqual(f.calls[0].slice(0, 4), [
+  // The bridge renders the shell's result, which carries the exit code.
+  assert.deepEqual(f.calls[0], [
     "prepare",
     "bash",
     ["run", "--cwd", "/workspace/src", "--", "printf '%s' 'a b' ; exit 7"],
     [["PWD", "/workspace/src"]],
+    true,
   ]);
   assert.deepEqual(
     f.calls.find(([name]) => name === "rpc"),
