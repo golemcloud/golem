@@ -40,9 +40,15 @@ async fn attempt_handler(State(state): State<AttemptCounterState>) -> axum::resp
     }
 }
 
-pub(crate) async fn start_attempt_counter_server(
-    fail_count: usize,
-) -> (LocalHttpServer, u16, Arc<AtomicUsize>) {
+/// A server whose `/attempt` and `/attempt-post` routes fail the first `fail_count` requests
+/// with 500 and then answer 200. `counter` counts the requests of both routes.
+pub(crate) struct AttemptCounterServer {
+    pub port: u16,
+    pub counter: Arc<AtomicUsize>,
+    _server: LocalHttpServer,
+}
+
+pub(crate) async fn start_attempt_counter_server(fail_count: usize) -> AttemptCounterServer {
     let counter = Arc::new(AtomicUsize::new(0));
     let state = AttemptCounterState {
         counter: counter.clone(),
@@ -52,9 +58,12 @@ pub(crate) async fn start_attempt_counter_server(
         .route("/attempt", get(attempt_handler))
         .route("/attempt-post", post(attempt_post_handler))
         .with_state(state);
-    let http_server = LocalHttpServer::serve(app).await.unwrap();
-    let port = http_server.port();
-    (http_server, port, counter)
+    let server = LocalHttpServer::serve(app).await.unwrap();
+    AttemptCounterServer {
+        port: server.port(),
+        counter,
+        _server: server,
+    }
 }
 
 /// POST counterpart of `attempt_handler` that mirrors the user's

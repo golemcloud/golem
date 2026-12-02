@@ -18,19 +18,25 @@
 //! invocation handles of `trigger_*` and `schedule_*`.
 
 use crate::Tracing;
+use crate::custom_durability_support::{
+    AgentUnderTest, GENERATOR, HTTP_SEND, History, PartialRecoveryServer, PartialRecoveryTimeouts,
+    ReleaseRoute, assert_no_revert, assert_release_recovered, assert_replay_repeats_nothing,
+    assert_siblings_before_crash, assert_siblings_recovered, crash_with_one_sibling_incomplete,
+    custom_starts,
+};
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::Query;
 use axum::routing::{any, post};
 use golem_common::model::OwnedAgentId;
+use golem_common::model::agent::ParsedAgentKey;
 use golem_common::model::component::ComponentDto;
-use golem_common::model::oplog::{
-    OplogIndex, PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
-};
-use golem_common::schema::SchemaValue;
+use golem_common::model::oplog::{OplogIndex, PublicOplogEntry, PublicOplogEntryWithIndex};
+use golem_common::schema::FromSchema;
 use golem_common::{agent_key, data_value};
-use golem_test_framework::dsl::TestDsl;
+use golem_test_framework::dsl::{CALL_TIMEOUT, TestDsl};
 use golem_test_framework::local_http::LocalHttpServer;
+use golem_test_framework::oplog::OplogView;
 use golem_worker_executor_test_utils::{
     LastUniqueId, PrecompiledComponent, TestContext, TestWorkerExecutor,
     WorkerExecutorTestDependencies, start,
@@ -38,11 +44,9 @@ use golem_worker_executor_test_utils::{
 use pretty_assertions::assert_eq;
 use serde::Deserialize;
 use std::collections::{BTreeSet, HashMap};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::Arc;
 use test_r::{define_matrix_dimension, inherit_test_dep, test, timeout};
 use tokio::sync::Notify;
-use tracing::Instrument;
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
 inherit_test_dep!(LastUniqueId);
@@ -58,8 +62,6 @@ inherit_test_dep!(
 
 define_matrix_dimension!(backend: PrecompiledComponent -> "agent_sdk_moonbit", "agent_sdk_moonbit_gc");
 
-const GENERATOR: &str = "golem-it::test-generator";
-const SEND: &str = "http::client::send";
 const CONSUME_BODY: &str = "http::types::response::consume-body";
 
 #[derive(Deserialize)]
@@ -67,50 +69,74 @@ struct Params {
     payload: String,
 }
 
-type History = Arc<Mutex<Vec<String>>>;
-
+/// A warmed-up `CustomDurability` agent that reaches the test's server through `PORT`.
 struct Fixture {
     executor: TestWorkerExecutor,
     component: ComponentDto,
-    agent_id: golem_common::model::agent::ParsedAgentKey,
+    agent_id: ParsedAgentKey,
     worker_id: OwnedAgentId,
-    server: LocalHttpServer,
 }
 
-async fn fixture(
-    last_unique_id: &LastUniqueId,
-    deps: &WorkerExecutorTestDependencies,
-    agent_sdk_moonbit: &PrecompiledComponent,
-    name: &str,
-    route: Router,
-) -> anyhow::Result<Fixture> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-    let server = LocalHttpServer::serve(route).await?;
-    let port = server.port();
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_moonbit)
-        .store()
-        .await?;
-    let agent_id = agent_key!("CustomDurability", name);
-    let worker_id = executor
-        .start_agent_with(
-            &component.id,
-            agent_id.clone(),
-            HashMap::from([("PORT".to_string(), port.to_string())]),
-            Vec::new(),
-        )
-        .await?;
-    executor
-        .invoke_and_await_agent(&component, &agent_id, "warmup", data_value!())
-        .await?;
-    Ok(Fixture {
-        executor,
-        component,
-        agent_id,
-        worker_id,
-        server,
-    })
+impl Fixture {
+    async fn start(
+        last_unique_id: &LastUniqueId,
+        deps: &WorkerExecutorTestDependencies,
+        agent_sdk_moonbit: &PrecompiledComponent,
+        name: &str,
+        env: HashMap<String, String>,
+    ) -> anyhow::Result<Self> {
+        let context = TestContext::new(last_unique_id);
+        let executor = start(deps, &context).await?;
+        let component = executor
+            .component_dep(&context.default_environment_id, agent_sdk_moonbit)
+            .store()
+            .await?;
+        let agent_id = agent_key!("CustomDurability", name);
+        let worker_id = executor
+            .start_agent_with(&component.id, agent_id.clone(), env, Vec::new())
+            .await?;
+        executor
+            .invoke_and_await_agent(&component, &agent_id, "warmup", data_value!())
+            .await?;
+        Ok(Self {
+            executor,
+            component,
+            agent_id,
+            worker_id,
+        })
+    }
+
+    fn agent(&self) -> AgentUnderTest<'_> {
+        AgentUnderTest {
+            executor: &self.executor,
+            component: &self.component,
+            agent_id: &self.agent_id,
+            worker_id: &self.worker_id,
+        }
+    }
+
+    async fn invoke_strings(&self, method: &str) -> anyhow::Result<Vec<String>> {
+        self.executor
+            .invoke_and_await_agent(&self.component, &self.agent_id, method, data_value!())
+            .await?
+            .into_typed::<Vec<String>>()
+    }
+
+    async fn oplog(&self) -> anyhow::Result<Vec<PublicOplogEntryWithIndex>> {
+        self.executor
+            .get_oplog(&self.worker_id, OplogIndex::INITIAL)
+            .await
+    }
+
+    /// Crashes the agent, recovers it through the next invocation, and checks that replay
+    /// repeats no recorded effect.
+    async fn assert_replay_repeats_nothing(&self, history: &History) -> anyhow::Result<()> {
+        let after = assert_replay_repeats_nothing(&self.agent(), history, data_value!("after"))
+            .await?
+            .into_typed::<String>()?;
+        assert_eq!(after, "after");
+        Ok(())
+    }
 }
 
 fn recording_route(history: &History) -> Router {
@@ -129,57 +155,28 @@ fn recording_route(history: &History) -> Router {
 
 fn anchor(oplog: &[PublicOplogEntryWithIndex], method: &str) -> OplogIndex {
     oplog
-        .iter()
-        .find_map(|entry| match &entry.entry {
-            PublicOplogEntry::AgentInvocationStarted(params)
-                if matches!(&params.invocation,
-                    PublicAgentInvocation::AgentMethodInvocation(call) if call.method_name == method) =>
-            {
-                Some(entry.oplog_index)
-            }
-            _ => None,
-        })
+        .method_starts(method)
+        .first()
         .unwrap_or_else(|| panic!("agent invocation {method}"))
-}
-
-/// Custom `Start`s of `function_name` under `anchor`, ordered by ordinal, with
-/// their parent `Start` index.
-fn custom_starts(
-    oplog: &[PublicOplogEntryWithIndex],
-    function_name: &str,
-    anchor: OplogIndex,
-) -> Vec<(OplogIndex, u64, Option<OplogIndex>)> {
-    let mut starts: Vec<_> = oplog
-        .iter()
-        .filter_map(|entry| match &entry.entry {
-            PublicOplogEntry::Start(params)
-                if params.function_name == function_name
-                    && params.invocation_id.is_some_and(|id| id.anchor == anchor) =>
-            {
-                Some((
-                    entry.oplog_index,
-                    params.invocation_id.unwrap().ordinal,
-                    params.parent_start_index,
-                ))
-            }
-            _ => None,
-        })
-        .collect();
-    starts.sort_by_key(|(_, ordinal, _)| *ordinal);
-    starts
+        .oplog_index
 }
 
 /// Effects of `function_name` that a custom scope owns as observations.
-fn owned(oplog: &[PublicOplogEntryWithIndex], function_name: &str, owner: OplogIndex) -> usize {
+fn owned(
+    oplog: &[PublicOplogEntryWithIndex],
+    function_name: &str,
+    owner: OplogIndex,
+) -> Vec<OplogIndex> {
     oplog
-        .iter()
+        .owned_starts(owner)
+        .into_iter()
         .filter(|entry| {
             matches!(&entry.entry,
             PublicOplogEntry::Start(params) if params.function_name == function_name
-                && params.observational_owner == Some(owner)
                 && params.invocation_id.is_none())
         })
-        .count()
+        .map(|entry| entry.oplog_index)
+        .collect()
 }
 
 /// Effects of `function_name` that run at the root of the agent invocation.
@@ -189,11 +186,11 @@ fn root(
     anchor: OplogIndex,
 ) -> Vec<OplogIndex> {
     oplog
-        .iter()
+        .starts_of(function_name)
+        .into_iter()
         .filter_map(|entry| match &entry.entry {
             PublicOplogEntry::Start(params)
-                if params.function_name == function_name
-                    && params.invocation_id.is_some_and(|id| id.anchor == anchor) =>
+                if params.invocation_id.is_some_and(|id| id.anchor == anchor) =>
             {
                 assert_eq!(params.observational_owner, None);
                 assert_eq!(params.parent_start_index, None);
@@ -205,43 +202,7 @@ fn root(
 }
 
 fn ends(oplog: &[PublicOplogEntryWithIndex], start: OplogIndex) -> usize {
-    oplog
-        .iter()
-        .filter(|entry| {
-            matches!(&entry.entry,
-            PublicOplogEntry::End(params) if params.start_index == start)
-        })
-        .count()
-}
-
-async fn invoke_strings(fixture: &Fixture, method: &str) -> anyhow::Result<Vec<String>> {
-    fixture
-        .executor
-        .invoke_and_await_agent(&fixture.component, &fixture.agent_id, method, data_value!())
-        .await?
-        .into_typed::<Vec<String>>()
-}
-
-/// Crashes the agent, recovers it through the next invocation, and checks that replay
-/// repeats no recorded effect.
-async fn assert_replay_repeats_nothing(fixture: &Fixture, history: &History) -> anyhow::Result<()> {
-    let before = history.lock().unwrap().clone();
-    fixture.executor.simulated_crash(&fixture.worker_id).await?;
-    let after = fixture
-        .executor
-        .invoke_and_await_agent(
-            &fixture.component,
-            &fixture.agent_id,
-            "callback",
-            data_value!("after"),
-        )
-        .await?
-        .into_typed::<String>()?;
-    assert_eq!(after, "after");
-    let mut expected = before;
-    expected.push("after".to_string());
-    assert_eq!(*history.lock().unwrap(), expected);
-    Ok(())
+    oplog.call(start).ends.len()
 }
 
 #[test]
@@ -290,53 +251,51 @@ async fn moonbit_custom_scopes_stay_with_their_coroutines(
             }
         }),
     );
-    let fixture = fixture(
+    let server = LocalHttpServer::serve(route).await?;
+    let fixture = Fixture::start(
         last_unique_id,
         deps,
         agent_sdk_moonbit,
         "concurrent-siblings",
-        route,
+        server.env(),
     )
     .await?;
 
     assert_eq!(
-        invoke_strings(&fixture, "concurrent").await?,
+        fixture.invoke_strings("concurrent").await?,
         vec!["slow", "fast", "root"]
     );
     assert_eq!(*history.lock().unwrap(), vec!["slow", "fast", "root"]);
 
-    let oplog = fixture
-        .executor
-        .get_oplog(&fixture.worker_id, OplogIndex::INITIAL)
-        .await?;
+    let oplog = fixture.oplog().await?;
     let anchor = anchor(&oplog, "concurrent");
     let siblings = custom_starts(&oplog, GENERATOR, anchor);
     assert_eq!(
         siblings
             .iter()
-            .map(|(_, ordinal, _)| *ordinal)
+            .map(|sibling| sibling.ordinal)
             .collect::<Vec<_>>(),
         vec![0, 1]
     );
-    for (start, _, parent) in &siblings {
-        assert_eq!(*parent, None, "identical siblings are not nested");
-        assert_eq!(ends(&oplog, *start), 1);
+    for sibling in &siblings {
+        assert_eq!(sibling.parent, None, "identical siblings are not nested");
+        assert_eq!(ends(&oplog, sibling.index), 1);
         assert_eq!(
-            owned(&oplog, SEND, *start),
+            owned(&oplog, HTTP_SEND, sibling.index).len(),
             1,
             "each sibling owns its own send"
         );
-        assert_eq!(owned(&oplog, CONSUME_BODY, *start), 1);
+        assert_eq!(owned(&oplog, CONSUME_BODY, sibling.index).len(), 1);
     }
     assert_eq!(
-        root(&oplog, SEND, anchor).len(),
+        root(&oplog, HTTP_SEND, anchor).len(),
         1,
         "the root call made while a sibling scope waits belongs to no scope"
     );
     assert_eq!(root(&oplog, CONSUME_BODY, anchor).len(), 1);
 
-    assert_replay_repeats_nothing(&fixture, &history).await?;
-    drop(fixture.server);
+    fixture.assert_replay_repeats_nothing(&history).await?;
+    drop(server);
     Ok(())
 }
 
@@ -350,46 +309,48 @@ async fn moonbit_nested_custom_scopes_keep_their_parent(
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let history = History::default();
-    let fixture = fixture(
+    let server = LocalHttpServer::serve(recording_route(&history)).await?;
+    let fixture = Fixture::start(
         last_unique_id,
         deps,
         agent_sdk_moonbit,
         "nested",
-        recording_route(&history),
+        server.env(),
     )
     .await?;
 
     assert_eq!(
-        invoke_strings(&fixture, "nested").await?,
+        fixture.invoke_strings("nested").await?,
         vec!["nested+parent-own", "root-sibling"]
     );
 
-    let oplog = fixture
-        .executor
-        .get_oplog(&fixture.worker_id, OplogIndex::INITIAL)
-        .await?;
+    let oplog = fixture.oplog().await?;
     let anchor = anchor(&oplog, "nested");
     let outer = custom_starts(&oplog, "golem-it::test-generator-parent", anchor);
     assert_eq!(outer.len(), 1);
-    let (outer_start, _, outer_parent) = outer[0];
-    assert_eq!(outer_parent, None);
+    let outer_start = outer[0].index;
+    assert_eq!(outer[0].parent, None);
     assert!(custom_starts(&oplog, GENERATOR, anchor).is_empty());
     // A nested custom invocation is identified relative to its parent's Start.
     let inner = custom_starts(&oplog, GENERATOR, outer_start);
     assert_eq!(inner.len(), 1);
-    assert_eq!(inner[0].1, 0);
-    assert_eq!(inner[0].2, Some(outer_start), "the inner scope is nested");
-    assert_eq!(owned(&oplog, SEND, inner[0].0), 1);
-    assert_eq!(owned(&oplog, CONSUME_BODY, inner[0].0), 1);
+    assert_eq!(inner[0].ordinal, 0);
     assert_eq!(
-        owned(&oplog, SEND, outer_start),
+        inner[0].parent,
+        Some(outer_start),
+        "the inner scope is nested"
+    );
+    assert_eq!(owned(&oplog, HTTP_SEND, inner[0].index).len(), 1);
+    assert_eq!(owned(&oplog, CONSUME_BODY, inner[0].index).len(), 1);
+    assert_eq!(
+        owned(&oplog, HTTP_SEND, outer_start).len(),
         1,
         "the parent owns its own effect"
     );
-    assert_eq!(root(&oplog, SEND, anchor).len(), 1);
+    assert_eq!(root(&oplog, HTTP_SEND, anchor).len(), 1);
 
-    assert_replay_repeats_nothing(&fixture, &history).await?;
-    drop(fixture.server);
+    fixture.assert_replay_repeats_nothing(&history).await?;
+    drop(server);
     Ok(())
 }
 
@@ -402,82 +363,35 @@ async fn moonbit_custom_scopes_recover_with_one_completed_and_one_suspended_sibl
     #[dimension(backend)] agent_sdk_moonbit: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let history = History::default();
-    let second_arrived = Arc::new(Notify::new());
-    let checkpoint = Arc::new(Notify::new());
-    let resume = Arc::new(tokio::sync::Semaphore::new(0));
-    let route_history = history.clone();
-    let callback_resume = resume.clone();
-    let release_resume = resume.clone();
-    let route_checkpoint = checkpoint.clone();
-    let route = Router::new()
-        .route(
-            "/callback",
-            any(move |Query(params): Query<Params>| {
-                let history = route_history.clone();
-                let arrived = second_arrived.clone();
-                let resume = callback_resume.clone();
-                async move {
-                    history.lock().unwrap().push(params.payload.clone());
-                    match params.payload.as_str() {
-                        "first" => arrived.notified().await,
-                        "second" => {
-                            arrived.notify_one();
-                            let _ = resume.acquire().await;
-                        }
-                        _ => {}
-                    }
-                    params.payload
-                }
-            }),
-        )
-        .route(
-            "/release",
-            any(move || {
-                let checkpoint = route_checkpoint.clone();
-                let resume = release_resume.clone();
-                async move {
-                    // The guest sends this only after the first scope finished.
-                    checkpoint.notify_one();
-                    let _ = resume.acquire().await;
-                    "released"
-                }
-            }),
-        );
-    let fixture = fixture(
+    let server = PartialRecoveryServer::start(ReleaseRoute::Path { record: None }).await?;
+    let fixture = Fixture::start(
         last_unique_id,
         deps,
         agent_sdk_moonbit,
         "partial-recovery",
-        route,
+        server.env(),
     )
     .await?;
-    let invocation = tokio::spawn({
-        let executor = fixture.executor.clone();
-        let component = fixture.component.clone();
-        let agent_id = fixture.agent_id.clone();
-        async move {
-            executor
-                .invoke_and_await_agent(&component, &agent_id, "first_finishes", data_value!())
-                .await
-        }
-        .in_current_span()
-    });
-    tokio::time::timeout(Duration::from_secs(20), checkpoint.notified()).await?;
-    fixture
-        .executor
-        .commit_oplog(&fixture.worker_id.agent_id)
-        .await?;
-    let before = fixture
-        .executor
-        .get_oplog(&fixture.worker_id, OplogIndex::INITIAL)
-        .await?;
-    let anchor = anchor(&before, "first_finishes");
-    let siblings: Vec<_> = custom_starts(&before, GENERATOR, anchor)
+
+    let recovery = crash_with_one_sibling_incomplete(
+        &fixture.agent(),
+        &server,
+        "first_finishes",
+        data_value!(),
+        PartialRecoveryTimeouts {
+            gate: CALL_TIMEOUT,
+            join: None,
+        },
+    )
+    .await?;
+
+    let before = &recovery.before;
+    let anchor = recovery.anchor;
+    let siblings: Vec<_> = custom_starts(before, GENERATOR, anchor)
         .into_iter()
-        .map(|(start, ordinal, parent)| {
-            assert_eq!(parent, None);
-            (start, ordinal)
+        .map(|sibling| {
+            assert_eq!(sibling.parent, None);
+            (sibling.index, sibling.ordinal)
         })
         .collect();
     assert_eq!(
@@ -487,54 +401,45 @@ async fn moonbit_custom_scopes_recover_with_one_completed_and_one_suspended_sibl
             .collect::<Vec<_>>(),
         vec![0, 1]
     );
-    assert_eq!(ends(&before, siblings[0].0), 1);
-    assert_eq!(ends(&before, siblings[1].0), 0);
-    let release = root(&before, SEND, anchor);
+    assert_siblings_before_crash(before, siblings[0].0, siblings[1].0);
+    let release = root(before, HTTP_SEND, anchor);
     assert_eq!(release.len(), 1, "the release request started at the root");
-    assert_eq!(ends(&before, release[0]), 0);
+    assert_eq!(ends(before, release[0]), 0);
 
-    fixture.executor.simulated_crash(&fixture.worker_id).await?;
-    resume.close();
     assert_eq!(
-        invocation.await??.into_typed::<Vec<String>>()?,
+        recovery.result?.into_typed::<Vec<String>>()?,
         vec!["first", "second"]
     );
-    let effects = history.lock().unwrap().clone();
-    assert_eq!(effects.iter().filter(|p| *p == "first").count(), 1);
+    assert_eq!(server.count("first"), 1);
     assert_eq!(
-        effects.iter().filter(|p| *p == "second").count(),
+        server.count("second"),
         2,
         "only the incomplete sibling runs again"
     );
-    let recovered = fixture
-        .executor
-        .get_oplog(&fixture.worker_id, OplogIndex::INITIAL)
-        .await?;
-    let recovered_siblings: Vec<_> = custom_starts(&recovered, GENERATOR, anchor)
+    let recovered = &recovery.recovered;
+    let recovered_siblings: Vec<_> = custom_starts(recovered, GENERATOR, anchor)
         .into_iter()
-        .map(|(start, ordinal, _)| (start, ordinal))
+        .map(|sibling| (sibling.index, sibling.ordinal))
         .collect();
     assert_eq!(
         recovered_siblings, siblings,
         "recovery keeps both identities"
     );
-    for (start, _) in &siblings {
-        assert_eq!(ends(&recovered, *start), 1);
-        assert!(owned(&recovered, SEND, *start) >= 1);
-    }
-    assert!(
-        recovered
-            .iter()
-            .all(|entry| !matches!(&entry.entry, PublicOplogEntry::Revert(_))),
-        "call-local recovery must not roll back sibling history"
+    let sibling_starts: Vec<_> = siblings.iter().map(|(start, _)| *start).collect();
+    assert_siblings_recovered(recovered, &sibling_starts, |sibling| {
+        owned(recovered, HTTP_SEND, sibling).len()
+    });
+    assert_no_revert(
+        recovered,
+        "call-local recovery must not roll back sibling history",
     );
-    assert_eq!(
-        root(&recovered, SEND, anchor),
-        release,
-        "the release request completes under its original Start"
+    assert_release_recovered(
+        recovered,
+        &release,
+        &root(recovered, HTTP_SEND, anchor),
+        release[0],
     );
-    assert_eq!(ends(&recovered, release[0]), 1);
-    drop(fixture.server);
+    drop(server);
     Ok(())
 }
 
@@ -572,10 +477,18 @@ async fn moonbit_custom_scopes_clean_up_after_failure_and_cancellation(
             }
         }),
     );
-    let fixture = fixture(last_unique_id, deps, agent_sdk_moonbit, "failures", route).await?;
+    let server = LocalHttpServer::serve(route).await?;
+    let fixture = Fixture::start(
+        last_unique_id,
+        deps,
+        agent_sdk_moonbit,
+        "failures",
+        server.env(),
+    )
+    .await?;
 
     assert_eq!(
-        invoke_strings(&fixture, "failures").await?,
+        fixture.invoke_strings("failures").await?,
         vec!["caught", "cancelled", "after-failures"]
     );
     assert_eq!(
@@ -583,33 +496,30 @@ async fn moonbit_custom_scopes_clean_up_after_failure_and_cancellation(
         vec!["fail-body", "hang", "trigger", "after-failures"]
     );
 
-    let oplog = fixture
-        .executor
-        .get_oplog(&fixture.worker_id, OplogIndex::INITIAL)
-        .await?;
+    let oplog = fixture.oplog().await?;
     let anchor = anchor(&oplog, "failures");
     let failing = custom_starts(&oplog, "golem-it::test-failing", anchor);
     assert_eq!(failing.len(), 1);
     assert_eq!(
-        ends(&oplog, failing[0].0),
+        ends(&oplog, failing[0].index),
         0,
         "a failed body is not finished"
     );
-    assert_eq!(owned(&oplog, SEND, failing[0].0), 1);
+    assert_eq!(owned(&oplog, HTTP_SEND, failing[0].index).len(), 1);
     let cancelled = custom_starts(&oplog, GENERATOR, anchor);
     assert_eq!(cancelled.len(), 1);
     assert_eq!(
-        ends(&oplog, cancelled[0].0),
+        ends(&oplog, cancelled[0].index),
         0,
         "a cancelled body is not finished"
     );
-    assert_eq!(owned(&oplog, SEND, cancelled[0].0), 1);
+    assert_eq!(owned(&oplog, HTTP_SEND, cancelled[0].index).len(), 1);
     assert_eq!(
-        root(&oplog, SEND, anchor).len(),
+        root(&oplog, HTTP_SEND, anchor).len(),
         2,
         "the failing sibling and the call after both scopes belong to no scope"
     );
-    drop(fixture.server);
+    drop(server);
     Ok(())
 }
 
@@ -624,17 +534,18 @@ async fn assert_outlived_scope_is_caught(
     after: &str,
 ) -> anyhow::Result<()> {
     let history = History::default();
-    let fixture = fixture(
+    let server = LocalHttpServer::serve(recording_route(&history)).await?;
+    let fixture = Fixture::start(
         last_unique_id,
         deps,
         agent_sdk_moonbit,
         method,
-        recording_route(&history),
+        server.env(),
     )
     .await?;
 
     assert_eq!(
-        invoke_strings(&fixture, method).await?,
+        fixture.invoke_strings(method).await?,
         vec!["task-outlived-scope", after]
     );
     assert_eq!(
@@ -642,23 +553,20 @@ async fn assert_outlived_scope_is_caught(
         vec![after],
         "the scope cancels the task before it makes its call"
     );
-    let oplog = fixture
-        .executor
-        .get_oplog(&fixture.worker_id, OplogIndex::INITIAL)
-        .await?;
+    let oplog = fixture.oplog().await?;
     let anchor = anchor(&oplog, method);
     let scope = custom_starts(&oplog, function_name, anchor);
     assert_eq!(scope.len(), 1);
     assert_eq!(
-        ends(&oplog, scope[0].0),
+        ends(&oplog, scope[0].index),
         0,
         "the failed scope is not finished"
     );
-    assert_eq!(owned(&oplog, SEND, scope[0].0), 0);
-    assert_eq!(root(&oplog, SEND, anchor).len(), 1);
+    assert_eq!(owned(&oplog, HTTP_SEND, scope[0].index).len(), 0);
+    assert_eq!(root(&oplog, HTTP_SEND, anchor).len(), 1);
 
-    assert_replay_repeats_nothing(&fixture, &history).await?;
-    drop(fixture.server);
+    fixture.assert_replay_repeats_nothing(&history).await?;
+    drop(server);
     Ok(())
 }
 
@@ -712,17 +620,18 @@ async fn moonbit_failed_custom_scope_returns_before_its_future_producer(
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let history = History::default();
-    let fixture = fixture(
+    let server = LocalHttpServer::serve(recording_route(&history)).await?;
+    let fixture = Fixture::start(
         last_unique_id,
         deps,
         agent_sdk_moonbit,
         "failed-future-producer",
-        recording_route(&history),
+        server.env(),
     )
     .await?;
 
     assert_eq!(
-        invoke_strings(&fixture, "failed_future_producer").await?,
+        fixture.invoke_strings("failed_future_producer").await?,
         vec!["caught", "after-failed-trailers"],
         "the failure reaches the caller while the trailers producer still waits"
     );
@@ -730,23 +639,24 @@ async fn moonbit_failed_custom_scope_returns_before_its_future_producer(
         *history.lock().unwrap(),
         vec!["fail-trailers", "after-failed-trailers"]
     );
-    let oplog = fixture
-        .executor
-        .get_oplog(&fixture.worker_id, OplogIndex::INITIAL)
-        .await?;
+    let oplog = fixture.oplog().await?;
     let anchor = anchor(&oplog, "failed_future_producer");
     let scope = custom_starts(&oplog, "golem-it::test-failed-trailers", anchor);
     assert_eq!(scope.len(), 1);
-    assert_eq!(ends(&oplog, scope[0].0), 0, "a failed body is not finished");
-    assert_eq!(owned(&oplog, SEND, scope[0].0), 1);
     assert_eq!(
-        root(&oplog, SEND, anchor).len(),
+        ends(&oplog, scope[0].index),
+        0,
+        "a failed body is not finished"
+    );
+    assert_eq!(owned(&oplog, HTTP_SEND, scope[0].index).len(), 1);
+    assert_eq!(
+        root(&oplog, HTTP_SEND, anchor).len(),
         1,
         "the call after the failure belongs to no scope"
     );
 
-    assert_replay_repeats_nothing(&fixture, &history).await?;
-    drop(fixture.server);
+    fixture.assert_replay_repeats_nothing(&history).await?;
+    drop(server);
     Ok(())
 }
 
@@ -763,7 +673,15 @@ async fn moonbit_custom_scope_owns_its_stream_producer(
         "/echo",
         post(|body: Bytes| async move { String::from_utf8(body.to_vec()).unwrap() }),
     );
-    let fixture = fixture(last_unique_id, deps, agent_sdk_moonbit, "producer", route).await?;
+    let server = LocalHttpServer::serve(route).await?;
+    let fixture = Fixture::start(
+        last_unique_id,
+        deps,
+        agent_sdk_moonbit,
+        "producer",
+        server.env(),
+    )
+    .await?;
 
     let echoed = fixture
         .executor
@@ -777,15 +695,12 @@ async fn moonbit_custom_scope_owns_its_stream_producer(
         .into_typed::<String>()?;
     assert_eq!(echoed, "streamed");
 
-    let oplog = fixture
-        .executor
-        .get_oplog(&fixture.worker_id, OplogIndex::INITIAL)
-        .await?;
+    let oplog = fixture.oplog().await?;
     let anchor = anchor(&oplog, "producer");
     let upload = custom_starts(&oplog, "golem-it::test-upload", anchor);
     assert_eq!(upload.len(), 1);
-    assert_eq!(ends(&oplog, upload[0].0), 1);
-    assert_eq!(owned(&oplog, SEND, upload[0].0), 1);
+    assert_eq!(ends(&oplog, upload[0].index), 1);
+    assert_eq!(owned(&oplog, HTTP_SEND, upload[0].index).len(), 1);
     let root_effects: BTreeSet<_> = oplog
         .iter()
         .filter_map(|entry| match &entry.entry {
@@ -803,15 +718,8 @@ async fn moonbit_custom_scope_owns_its_stream_producer(
         BTreeSet::new(),
         "the producer's effects stay in the scope"
     );
-    drop(fixture.server);
+    drop(server);
     Ok(())
-}
-
-fn end_index(oplog: &[PublicOplogEntryWithIndex], start: OplogIndex) -> Option<OplogIndex> {
-    oplog.iter().find_map(|entry| match &entry.entry {
-        PublicOplogEntry::End(params) if params.start_index == start => Some(entry.oplog_index),
-        _ => None,
-    })
 }
 
 #[test]
@@ -835,42 +743,33 @@ async fn moonbit_custom_scope_waits_for_its_future_producer(
             }
         }),
     );
-    let fixture = fixture(
+    let server = LocalHttpServer::serve(route).await?;
+    let fixture = Fixture::start(
         last_unique_id,
         deps,
         agent_sdk_moonbit,
         "future-producer",
-        route,
+        server.env(),
     )
     .await?;
 
     assert_eq!(
-        invoke_strings(&fixture, "future_producer").await?,
+        fixture.invoke_strings("future_producer").await?,
         vec!["early", "after-producer"]
     );
 
-    let oplog = fixture
-        .executor
-        .get_oplog(&fixture.worker_id, OplogIndex::INITIAL)
-        .await?;
+    let oplog = fixture.oplog().await?;
     let anchor = anchor(&oplog, "future_producer");
     let upload = custom_starts(&oplog, "golem-it::test-trailers", anchor);
     assert_eq!(upload.len(), 1);
-    let scope = upload[0].0;
-    let scope_end = end_index(&oplog, scope).expect("the scope is finished");
-    let owned_sends: Vec<_> = oplog
-        .iter()
-        .filter_map(|entry| match &entry.entry {
-            PublicOplogEntry::Start(params)
-                if params.function_name == SEND
-                    && params.observational_owner == Some(scope)
-                    && params.invocation_id.is_none() =>
-            {
-                Some(entry.oplog_index)
-            }
-            _ => None,
-        })
-        .collect();
+    let scope = upload[0].index;
+    let scope_end = oplog
+        .call(scope)
+        .ends
+        .first()
+        .map(|end| end.oplog_index)
+        .expect("the scope is finished");
+    let owned_sends = owned(&oplog, HTTP_SEND, scope);
     assert_eq!(
         owned_sends.len(),
         4,
@@ -880,7 +779,7 @@ async fn moonbit_custom_scope_waits_for_its_future_producer(
         owned_sends.iter().all(|send| *send < scope_end),
         "the scope finishes after the producer that outlived its body"
     );
-    let root_sends = root(&oplog, SEND, anchor);
+    let root_sends = root(&oplog, HTTP_SEND, anchor);
     assert_eq!(root_sends.len(), 1);
     assert!(scope_end < root_sends[0]);
     let calls = history.lock().unwrap().clone();
@@ -894,8 +793,8 @@ async fn moonbit_custom_scope_waits_for_its_future_producer(
         ["body-returned", "producer-after-body", "after-producer"]
     );
 
-    assert_replay_repeats_nothing(&fixture, &history).await?;
-    drop(fixture.server);
+    fixture.assert_replay_repeats_nothing(&history).await?;
+    drop(server);
     Ok(())
 }
 
@@ -909,49 +808,64 @@ async fn moonbit_custom_scope_cancelled_while_finishing(
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     let history = History::default();
-    let fixture = fixture(
+    let server = LocalHttpServer::serve(recording_route(&history)).await?;
+    let fixture = Fixture::start(
         last_unique_id,
         deps,
         agent_sdk_moonbit,
         "cancel-finish",
-        recording_route(&history),
+        server.env(),
     )
     .await?;
 
     assert_eq!(
-        invoke_strings(&fixture, "cancel_finish").await?,
+        fixture.invoke_strings("cancel_finish").await?,
         vec!["during-finish", "after-finish-cancel"],
         "the sibling fails while the scope waits in finish-async"
     );
-    let oplog = fixture
-        .executor
-        .get_oplog(&fixture.worker_id, OplogIndex::INITIAL)
-        .await?;
+    let oplog = fixture.oplog().await?;
     let anchor = anchor(&oplog, "cancel_finish");
     let scope = custom_starts(&oplog, "golem-it::test-finish-cancelled", anchor);
     assert_eq!(scope.len(), 1);
     // The cancellation can arrive before or after the host appends the End.
-    assert!(ends(&oplog, scope[0].0) <= 1);
-    assert_eq!(owned(&oplog, SEND, scope[0].0), 0);
-    assert_eq!(root(&oplog, SEND, anchor).len(), 1);
+    assert!(ends(&oplog, scope[0].index) <= 1);
+    assert_eq!(owned(&oplog, HTTP_SEND, scope[0].index).len(), 0);
+    assert_eq!(root(&oplog, HTTP_SEND, anchor).len(), 1);
 
-    assert_replay_repeats_nothing(&fixture, &history).await?;
-    let oplog = fixture
-        .executor
-        .get_oplog(&fixture.worker_id, OplogIndex::INITIAL)
-        .await?;
+    fixture.assert_replay_repeats_nothing(&history).await?;
+    let oplog = fixture.oplog().await?;
     assert_eq!(
         custom_starts(&oplog, "golem-it::test-finish-cancelled", anchor).len(),
         1,
         "recovery does not start the cancelled scope again"
     );
     assert_eq!(
-        ends(&oplog, scope[0].0),
+        ends(&oplog, scope[0].index),
         1,
         "recovery leaves the scope finished"
     );
-    drop(fixture.server);
+    drop(server);
     Ok(())
+}
+
+/// What `HandleCaller::invocation_handles` observed.
+#[derive(Debug, PartialEq, FromSchema)]
+struct HandlesReport {
+    triggered_status: String,
+    cancel_completed: bool,
+    rebuilt_value: i64,
+    scheduled_status: String,
+    cancel_scheduled: bool,
+    cancelled_status: String,
+    await_cancelled: String,
+    value: i64,
+}
+
+/// What `HandleCaller::cancel_running` observed.
+#[derive(Debug, FromSchema)]
+struct CancelRunningReport {
+    running_status: String,
+    cancel_running: String,
 }
 
 /// The MoonBit SDK's invocation handles: a triggered invocation completes and can no
@@ -988,23 +902,18 @@ async fn moonbit_invocation_handles(
         .await?;
     executor.check_oplog_is_queryable(&caller).await?;
 
-    let Some(SchemaValue::Record { fields }) = result.value() else {
-        panic!("expected the invocation handle report record: {result:?}");
-    };
     assert_eq!(
-        fields.as_slice(),
-        [
-            SchemaValue::String("completed".to_string()),
-            SchemaValue::Bool(false),
-            SchemaValue::S64(3),
-            SchemaValue::String("scheduled".to_string()),
-            SchemaValue::Bool(true),
-            SchemaValue::String("cancelled".to_string()),
-            SchemaValue::String("cancelled".to_string()),
-            SchemaValue::S64(3),
-        ],
-        "triggered_status, cancel_completed, rebuilt_value, scheduled_status, cancel_scheduled, \
-         cancelled_status, await_cancelled, value"
+        result.into_typed::<HandlesReport>()?,
+        HandlesReport {
+            triggered_status: "completed".to_string(),
+            cancel_completed: false,
+            rebuilt_value: 3,
+            scheduled_status: "scheduled".to_string(),
+            cancel_scheduled: true,
+            cancelled_status: "cancelled".to_string(),
+            await_cancelled: "cancelled".to_string(),
+            value: 3,
+        }
     );
 
     // The cancelled addition of 100 never ran on the target.
@@ -1057,22 +966,14 @@ async fn moonbit_invocation_handle_cannot_cancel_running(
         )
         .await?;
     executor.check_oplog_is_queryable(&caller).await?;
+    let report = result.into_typed::<CancelRunningReport>()?;
 
-    let Some(SchemaValue::Record { fields }) = result.value() else {
-        panic!("expected the cancel-running report record: {result:?}");
-    };
-    let [
-        SchemaValue::String(running_status),
-        SchemaValue::String(cancel_running),
-    ] = fields.as_slice()
-    else {
-        panic!("unexpected cancel-running report: {fields:?}");
-    };
     assert!(
-        running_status == "running" || running_status == "waiting",
-        "the wait should have started: {running_status}"
+        report.running_status == "running" || report.running_status == "waiting",
+        "the wait should have started: {}",
+        report.running_status
     );
-    assert_eq!(cancel_running, "cannot-cancel-running");
+    assert_eq!(report.cancel_running, "cannot-cancel-running");
 
     // The refused cancellation left the wait running: completing its gate lets it finish,
     // and the target runs its next invocation only after that.

@@ -15,6 +15,7 @@
 //! Runs the shared permission-card scenario through the typed Scala SDK API.
 
 use crate::Tracing;
+use anyhow::anyhow;
 use golem_common::model::card::{PolymorphicPermissionPattern, parse_polymorphic_permission};
 use golem_common::schema::SchemaType;
 use golem_common::{agent_key, data_value};
@@ -87,7 +88,7 @@ async fn scala_sdk_runs_the_shared_permission_card_scenario(
         .iter()
         .map(|agent_type| &agent_type.declaration)
         .find(|agent_type| agent_type.type_name.0 == "ScalaPermissionCardTarget")
-        .ok_or_else(|| anyhow::anyhow!("missing ScalaPermissionCardTarget agent type"))?;
+        .ok_or_else(|| anyhow!("missing ScalaPermissionCardTarget agent type"))?;
     let card_parameter_polymorphism = |method_name: &str| {
         target_type
             .methods

@@ -37,6 +37,24 @@ inherit_test_dep!(
     PrecompiledComponent
 );
 
+/// How long the test lets the broadcast channel deliver the trailing `InvocationFinished` event
+/// before it stops capturing.
+const TRAILING_EVENT_WINDOW: Duration = Duration::from_millis(500);
+
+/// The `function` of every event that `select` picks from `events`.
+fn event_functions(
+    events: &[Option<LogEvent>],
+    select: impl Fn(&log_event::Event) -> Option<&String>,
+) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            Some(LogEvent { event: Some(event) }) => select(event).cloned(),
+            _ => None,
+        })
+        .collect()
+}
+
 #[test]
 #[tracing::instrument]
 #[timeout("2m")]
@@ -63,7 +81,7 @@ async fn ts_with_retry_policy_retries_on_user_land_error(
     let executor = start_with_overrides(deps, &context, overrides).await?;
 
     // Server fails the first 3 requests with HTTP 500, succeeds on the 4th.
-    let (_http_server, port, counter) = start_attempt_counter_server(3).await;
+    let server = start_attempt_counter_server(3).await;
 
     let component = executor
         .component_dep(&context.default_environment_id, agent_sdk_ts)
@@ -80,7 +98,7 @@ async fn ts_with_retry_policy_retries_on_user_land_error(
             &component,
             &agent_id,
             "withRetryPolicyTest",
-            data_value!("localhost", port as f64),
+            data_value!("localhost", server.port as f64),
         )
         .await?
         .into_typed::<bool>()?;
@@ -88,7 +106,7 @@ async fn ts_with_retry_policy_retries_on_user_land_error(
     assert!(result);
     // The server was called at least fail_count+1 times: once per failure plus the final success.
     // With oplog-replay retries the exact count may be higher, but it must be > 3.
-    assert!(counter.load(Ordering::SeqCst) > 3);
+    assert!(server.counter.load(Ordering::SeqCst) > 3);
 
     Ok(())
 }
@@ -105,7 +123,7 @@ async fn ts_http_status_retry_policy_retries_matching_status(
     let context = TestContext::new(last_unique_id);
     let executor = start_with_overrides(deps, &context, Default::default()).await?;
 
-    let (_http_server, port, counter) = start_attempt_counter_server(3).await;
+    let server = start_attempt_counter_server(3).await;
 
     let component = executor
         .component_dep(&context.default_environment_id, agent_sdk_ts)
@@ -122,13 +140,13 @@ async fn ts_http_status_retry_policy_retries_matching_status(
             &component,
             &agent_id,
             "withStatusRetryPolicyTest",
-            data_value!("localhost", port as f64),
+            data_value!("localhost", server.port as f64),
         )
         .await?
         .into_typed::<bool>()?;
 
     assert!(result);
-    assert_eq!(counter.load(Ordering::SeqCst), 4);
+    assert_eq!(server.counter.load(Ordering::SeqCst), 4);
 
     Ok(())
 }
@@ -146,7 +164,7 @@ async fn ts_invocation_events_use_method_display_name(
     let executor = start(deps, &context).await?;
 
     // Server fails the first request with HTTP 500, succeeds on the 2nd.
-    let (_http_server, port, _counter) = start_attempt_counter_server(1).await;
+    let server = start_attempt_counter_server(1).await;
 
     let component = executor
         .component_dep(&context.default_environment_id, agent_sdk_ts)
@@ -165,35 +183,23 @@ async fn ts_invocation_events_use_method_display_name(
             &component,
             &agent_id,
             "withRetryPolicyTest",
-            data_value!("localhost", port as f64),
+            data_value!("localhost", server.port as f64),
         )
         .await?;
 
-    // Give the broadcast channel a moment to deliver the trailing InvocationFinished event.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    tokio::time::sleep(TRAILING_EVENT_WINDOW).await;
 
     abort_capture.send(()).unwrap();
     let events = drain_connection(rx).await;
 
-    let invocation_started_functions: Vec<String> = events
-        .iter()
-        .filter_map(|e| match e {
-            Some(LogEvent {
-                event: Some(log_event::Event::InvocationStarted(inner)),
-            }) => Some(inner.function.clone()),
-            _ => None,
-        })
-        .collect();
-
-    let invocation_finished_functions: Vec<String> = events
-        .iter()
-        .filter_map(|e| match e {
-            Some(LogEvent {
-                event: Some(log_event::Event::InvocationFinished(inner)),
-            }) => Some(inner.function.clone()),
-            _ => None,
-        })
-        .collect();
+    let invocation_started_functions = event_functions(&events, |event| match event {
+        log_event::Event::InvocationStarted(inner) => Some(&inner.function),
+        _ => None,
+    });
+    let invocation_finished_functions = event_functions(&events, |event| match event {
+        log_event::Event::InvocationFinished(inner) => Some(&inner.function),
+        _ => None,
+    });
 
     tracing::info!(?invocation_started_functions, "captured InvocationStarted");
     tracing::info!(

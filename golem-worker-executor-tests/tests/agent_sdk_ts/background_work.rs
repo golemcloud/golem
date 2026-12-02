@@ -19,7 +19,8 @@ use crate::Tracing;
 use golem_common::model::PromiseId;
 use golem_common::model::oplog::{OplogIndex, PublicOplogEntry};
 use golem_common::{agent_key, data_value};
-use golem_test_framework::dsl::TestDsl;
+use golem_test_framework::dsl::{SETTLE_TIMEOUT, TestDsl, poll_until, within};
+use golem_test_framework::oplog::OplogView;
 use golem_worker_executor_test_utils::{
     LastUniqueId, PrecompiledComponent, TestContext, WorkerExecutorTestDependencies, start,
 };
@@ -33,6 +34,14 @@ inherit_test_dep!(
     #[tagged_as("agent_sdk_ts")]
     PrecompiledComponent
 );
+
+/// How often the test reads the oplog while it waits for the background work to settle.
+const SETTLE_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+fn creates_promise(entry: &PublicOplogEntry) -> bool {
+    matches!(entry, PublicOplogEntry::Start(start)
+        if start.function_name == "golem::api::create_promise")
+}
 
 #[test]
 #[timeout("3m")]
@@ -53,53 +62,52 @@ async fn ts_method_returns_before_its_background_work_and_settles_after_it(
 
     // The background work waits for the returned promise, which only the caller can complete,
     // so the result arrives only when it does not wait for the background work.
-    let release: PromiseId = tokio::time::timeout(
-        Duration::from_secs(30),
+    let release: PromiseId = within(
+        SETTLE_TIMEOUT,
+        "the result, which must not wait for the background work",
         executor.invoke_and_await_agent(&component, &agent, "returnBeforeRelease", data_value!()),
     )
-    .await
-    .map_err(|_| anyhow::anyhow!("the result waited for the background work"))??
+    .await??
     .into_typed()?;
     executor
         .complete_promise(&component.environment_id, &release, vec![1])
         .await?;
 
-    let creates_promise = |entry: &PublicOplogEntry| {
-        matches!(entry, PublicOplogEntry::Start(start)
-            if start.function_name == "golem::api::create_promise")
+    let oplog = poll_until(
+        SETTLE_TIMEOUT,
+        SETTLE_POLL_INTERVAL,
+        "the background work to settle",
+        || async {
+            let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+            // The constructor and the method each finish and settle.
+            let settled = oplog
+                .count_of(|entry| matches!(entry, PublicOplogEntry::AgentInvocationSettled(_)));
+            Ok(if settled == 2 {
+                Ok(oplog)
+            } else {
+                Err(oplog.describe())
+            })
+        },
+    )
+    .await?;
+    let indexes = |matches: &dyn Fn(&PublicOplogEntry) -> bool| {
+        oplog
+            .iter()
+            .filter(|entry| matches(&entry.entry))
+            .map(|entry| entry.oplog_index)
+            .collect::<Vec<_>>()
     };
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    loop {
-        let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
-        let position = |matches: &dyn Fn(&PublicOplogEntry) -> bool| {
-            oplog
-                .iter()
-                .filter(|entry| matches(&entry.entry))
-                .map(|entry| entry.oplog_index)
-                .collect::<Vec<_>>()
-        };
-        let finished =
-            position(&|entry| matches!(entry, PublicOplogEntry::AgentInvocationFinished(_)));
-        let settled =
-            position(&|entry| matches!(entry, PublicOplogEntry::AgentInvocationSettled(_)));
-        let promises = position(&creates_promise);
-        // The constructor and the method each finish and settle.
-        if settled.len() == 2 {
-            assert_eq!(finished.len(), 2, "{oplog:#?}");
-            assert_eq!(promises.len(), 2, "{oplog:#?}");
-            // The release is created before the result; the background promise between the
-            // result and the settlement.
-            assert!(promises[0] < finished[1], "{oplog:#?}");
-            assert!(
-                finished[1] < promises[1] && promises[1] < settled[1],
-                "{oplog:#?}"
-            );
-            return Ok(());
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the background work did not settle: {oplog:#?}"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    let finished = indexes(&|entry| matches!(entry, PublicOplogEntry::AgentInvocationFinished(_)));
+    let settled = indexes(&|entry| matches!(entry, PublicOplogEntry::AgentInvocationSettled(_)));
+    let promises = indexes(&creates_promise);
+    assert_eq!(finished.len(), 2, "{oplog:#?}");
+    assert_eq!(promises.len(), 2, "{oplog:#?}");
+    // The release is created before the result; the background promise between the
+    // result and the settlement.
+    assert!(promises[0] < finished[1], "{oplog:#?}");
+    assert!(
+        finished[1] < promises[1] && promises[1] < settled[1],
+        "{oplog:#?}"
+    );
+    Ok(())
 }
