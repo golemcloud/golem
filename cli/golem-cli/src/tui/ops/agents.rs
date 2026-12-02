@@ -309,7 +309,7 @@ impl AgentQueryScope {
         }
     }
 
-    fn value<'a>(self, agent: &'a AgentListItem) -> &'a str {
+    fn value(self, agent: &AgentListItem) -> &str {
         match self {
             Self::AgentId => &agent.agent_id,
             Self::Component => agent.component.as_deref().unwrap_or(""),
@@ -532,8 +532,8 @@ pub(in crate::tui) fn item_from_metadata(agent: AgentMetadataView) -> AgentListI
     let agent_id = agent.agent_id.0.clone();
     let component = Some(agent.component_name.0.clone());
     let agent_type = agent_type_from_agent_name(&agent_id);
-    let status = agent.status.clone();
-    let last_error_kind = agent.last_error_kind.clone();
+    let status = agent.status;
+    let last_error_kind = agent.last_error_kind;
     let revision = agent.component_revision.to_string();
     let pending = agent.pending_invocation_count.to_string();
     let created_at = agent.created_at.to_string();

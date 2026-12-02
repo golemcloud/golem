@@ -172,18 +172,13 @@ impl FromStr for AgentUpdateMode {
 /// short-lived ephemeral agents from previous runs do not clutter the default
 /// output. Use `Ephemeral` to list only ephemeral agents, or `All` to list
 /// agents in both modes.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, ValueEnum)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug, ValueEnum)]
 #[clap(rename_all = "kebab-case")]
 pub enum AgentListMode {
+    #[default]
     Durable,
     Ephemeral,
     All,
-}
-
-impl Default for AgentListMode {
-    fn default() -> Self {
-        Self::Durable
-    }
 }
 
 #[derive(Clone, Debug, Default)]

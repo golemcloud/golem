@@ -15,6 +15,7 @@
 use super::app::render_preview_buffer;
 #[cfg(test)]
 use super::app::render_production_preview_buffer;
+use crate::log::print_line;
 use crossterm::cursor::{Hide, Show};
 use crossterm::event::{self, Event, KeyCode};
 use crossterm::execute;
@@ -120,7 +121,7 @@ fn export(path: Option<PathBuf>) -> anyhow::Result<()> {
         std::fs::create_dir_all(parent)?;
     }
     std::fs::write(&path, gallery_html()?)?;
-    println!("exported {}", path.display());
+    print_line(format_args!("exported {}", path.display()));
     Ok(())
 }
 
@@ -131,7 +132,7 @@ fn serve(address: &str) -> anyhow::Result<()> {
         .as_nanos()
         .to_string();
     let listener = TcpListener::bind(address)?;
-    println!("Golem TUI preview: http://{address}");
+    print_line(format_args!("Golem TUI preview: http://{address}"));
     for stream in listener.incoming() {
         respond(stream?, &html, &revision)?;
     }

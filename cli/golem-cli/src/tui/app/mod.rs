@@ -2514,13 +2514,7 @@ impl TuiApp {
             } else {
                 self.ops.ssh.scroll_down(amount);
             }
-        } else if self.agent_details_focused() {
-            if up {
-                self.scroll_agent_details_up(amount);
-            } else {
-                self.scroll_agent_details_down(amount);
-            }
-        } else if self.ops_document_focused() {
+        } else if self.agent_details_focused() || self.ops_document_focused() {
             if up {
                 self.scroll_agent_details_up(amount);
             } else {
@@ -5584,16 +5578,16 @@ impl TuiApp {
 
     fn metrics_query(&self, load: MetricsLoad) -> Option<MetricsQuery> {
         let source = self.ops.metrics.source;
-        let agent_ids = (source == crate::model::local_observability::LocalMetricSource::Agents)
-            .then(|| {
-                self.ops
-                    .metrics
-                    .agent_scope
-                    .iter()
-                    .map(|agent| agent.agent_id.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let agent_ids = if source == crate::model::local_observability::LocalMetricSource::Agents {
+            self.ops
+                .metrics
+                .agent_scope
+                .iter()
+                .map(|agent| agent.agent_id.clone())
+                .collect()
+        } else {
+            Default::default()
+        };
         Some(MetricsQuery {
             source,
             mode: self.ops.metrics.mode,
@@ -5844,7 +5838,7 @@ impl TuiApp {
                 };
                 self.select_metrics_series(selected);
             }
-            MetricsFocus::Chart => return,
+            MetricsFocus::Chart => (),
         }
     }
 
@@ -7403,12 +7397,12 @@ impl TuiApp {
     fn toggle_agent_auto_refresh(&mut self, event_tx: Option<&TuiEventSender>) {
         self.ops.agents.auto_refresh = !self.ops.agents.auto_refresh;
         if self.ops.agents.auto_refresh {
-            if self.ops.agents.auto_refresh_stop.is_none() {
-                if let Some(event_tx) = event_tx.cloned() {
-                    let stop = Arc::new(AtomicBool::new(false));
-                    spawn_agent_auto_refresh(event_tx, stop.clone());
-                    self.ops.agents.auto_refresh_stop = Some(stop);
-                }
+            if self.ops.agents.auto_refresh_stop.is_none()
+                && let Some(event_tx) = event_tx.cloned()
+            {
+                let stop = Arc::new(AtomicBool::new(false));
+                spawn_agent_auto_refresh(event_tx, stop.clone());
+                self.ops.agents.auto_refresh_stop = Some(stop);
             }
             self.refresh_agents(event_tx);
         } else if let Some(stop) = self.ops.agents.auto_refresh_stop.take() {
@@ -7585,12 +7579,14 @@ impl TuiApp {
 
     #[cfg(test)]
     fn start_command(&mut self, kind: CommandKind, event_tx: Option<&TuiEventSender>) {
-        let mut values = CommandFormValues::default();
-        values.yes = self.command_options.yes;
-        values.post_deploy = if self.command_options.reset {
-            PostDeployPolicy::Reset
-        } else {
-            PostDeployPolicy::None
+        let values = CommandFormValues {
+            yes: self.command_options.yes,
+            post_deploy: if self.command_options.reset {
+                PostDeployPolicy::Reset
+            } else {
+                PostDeployPolicy::None
+            },
+            ..Default::default()
         };
         self.start_command_with_values(kind, values, event_tx);
     }
@@ -7702,10 +7698,8 @@ impl TuiApp {
             CommandKind::Deploy => vec!["deploy".to_string()],
             CommandKind::Clean => vec!["clean".to_string()],
         };
-        if kind == CommandKind::Build {
-            if values.skip_check {
-                args.push("--skip-check".to_string());
-            }
+        if kind == CommandKind::Build && values.skip_check {
+            args.push("--skip-check".to_string());
         }
         if matches!(
             kind,
@@ -7803,11 +7797,11 @@ impl TuiApp {
 
         match run.status {
             CommandStatus::Running => {
-                if let Some(runtime) = run.runtime.as_mut() {
-                    if let Err(error) = runtime.send_ctrl_c() {
-                        run.terminal
-                            .feed_local_line(format!("failed to send cancel: {error:#}"));
-                    }
+                if let Some(runtime) = run.runtime.as_mut()
+                    && let Err(error) = runtime.send_ctrl_c()
+                {
+                    run.terminal
+                        .feed_local_line(format!("failed to send cancel: {error:#}"));
                 }
                 run.status = CommandStatus::Cancelling;
                 run.stop_requested_at = Some(Instant::now());
@@ -8250,13 +8244,13 @@ impl TuiApp {
     fn stop_server(&mut self) {
         match self.server.run.status {
             ServerStatus::Starting | ServerStatus::Running => {
-                if let Some(runtime) = self.server.run.runtime.as_mut() {
-                    if let Err(error) = runtime.send_ctrl_c() {
-                        self.server
-                            .run
-                            .terminal
-                            .feed_local_line(format!("failed to stop server: {error:#}"));
-                    }
+                if let Some(runtime) = self.server.run.runtime.as_mut()
+                    && let Err(error) = runtime.send_ctrl_c()
+                {
+                    self.server
+                        .run
+                        .terminal
+                        .feed_local_line(format!("failed to stop server: {error:#}"));
                 }
                 self.server.run.status = ServerStatus::Stopping;
                 self.server.run.stop_requested_at = Some(Instant::now());
@@ -8303,9 +8297,10 @@ impl TuiApp {
         self.server.run.runtime = None;
         self.server.run.stop_spinner();
         self.server.run.exit_code = exit.code;
-        self.server.run.status = if pending_restart.is_some() {
-            ServerStatus::Stopped
-        } else if exit.success || matches!(self.server.run.status, ServerStatus::Stopping) {
+        self.server.run.status = if pending_restart.is_some()
+            || exit.success
+            || matches!(self.server.run.status, ServerStatus::Stopping)
+        {
             ServerStatus::Stopped
         } else {
             ServerStatus::Failed
@@ -9120,6 +9115,7 @@ struct LocalServerService {
     run: ServerRun,
 }
 
+#[derive(Default)]
 struct ReplState {
     run: ReplRun,
 }
@@ -9281,14 +9277,6 @@ impl Default for LocalServerService {
             launch_label: "local server".to_string(),
             next_id: 1,
             run: ServerRun::default(),
-        }
-    }
-}
-
-impl Default for ReplState {
-    fn default() -> Self {
-        Self {
-            run: ReplRun::default(),
         }
     }
 }

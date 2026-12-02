@@ -613,10 +613,7 @@ fn overview_muted_line(value: impl Into<String>) -> Line<'static> {
 
 fn render_ops_stream(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let chrome = PaneChrome { area };
-    let target = app
-        .ops
-        .current_stream()
-        .or_else(|| app.ops.stream.target.as_ref());
+    let target = app.ops.current_stream().or(app.ops.stream.target.as_ref());
     let mut status_lines = vec![stream_status_line(app, target, area.width as usize)];
     if let StreamStatus::Reconnecting {
         attempt,
@@ -1381,9 +1378,11 @@ fn oplog_list_labels(app: &TuiApp) -> Vec<OplogListLabel> {
                     1 => "└─ ",
                     _ => "  └─ ",
                 };
-                let identity = (!identity.is_empty())
-                    .then(|| format!("{identity} · "))
-                    .unwrap_or_default();
+                let identity = if !identity.is_empty() {
+                    format!("{identity} · ")
+                } else {
+                    Default::default()
+                };
                 OplogListLabel {
                     text: format!(
                         "{branch}{anchor}  {}  [{:<9}] {identity}{}{}{status}",
@@ -1416,9 +1415,11 @@ fn oplog_list_labels(app: &TuiApp) -> Vec<OplogListLabel> {
                 .flatten()
                 .collect::<Vec<_>>()
                 .join(" · ");
-                let identity = (!identity.is_empty())
-                    .then(|| format!("{identity} · "))
-                    .unwrap_or_default();
+                let identity = if !identity.is_empty() {
+                    format!("{identity} · ")
+                } else {
+                    Default::default()
+                };
                 OplogListLabel {
                     text: format!(
                         "#{:05}  {}  [{:<9}] {identity}{}{}",
@@ -1426,9 +1427,11 @@ fn oplog_list_labels(app: &TuiApp) -> Vec<OplogListLabel> {
                         entry.presentation.timestamp,
                         entry.presentation.category().label(),
                         entry.presentation.kind,
-                        (!suffix.is_empty())
-                            .then(|| format!(" · {suffix}"))
-                            .unwrap_or_default(),
+                        if !suffix.is_empty() {
+                            format!(" · {suffix}")
+                        } else {
+                            Default::default()
+                        },
                     ),
                     category: entry.presentation.category(),
                     context_only: false,

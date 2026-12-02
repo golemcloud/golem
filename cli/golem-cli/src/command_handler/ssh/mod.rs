@@ -158,7 +158,7 @@ impl SshEditorServices {
         self.completions.command_finished(cwd);
     }
 
-    #[cfg(any(test, feature = "tui-preview"))]
+    #[cfg(feature = "tui-preview")]
     pub(crate) fn offline() -> Self {
         struct OfflineFetcher;
         impl Fetch for OfflineFetcher {

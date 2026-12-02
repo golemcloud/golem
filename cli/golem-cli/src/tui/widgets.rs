@@ -3218,7 +3218,7 @@ mod tests {
         let regions = layout.regions(&[20, 20, 20]);
         for region in &regions {
             let slot = region.scrollbar.unwrap();
-            assert!(!layout.dividers.iter().any(|divider| *divider == slot.area));
+            assert!(!layout.dividers.contains(&slot.area));
             assert_eq!(
                 layout.hit_test(&regions, slot.area.x, slot.area.y),
                 Some(PaneHitTarget::Scrollbar { pane: region.index })

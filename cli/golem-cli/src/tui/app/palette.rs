@@ -846,7 +846,6 @@ pub(super) fn ranked_palette_actions(
     let mut matches = actions
         .iter()
         .copied()
-        .into_iter()
         .filter_map(|action| {
             let registry_index = ACTIONS
                 .iter()
@@ -931,13 +930,11 @@ pub(super) fn structured_palette_match(
             .and_then(|description| word_prefix_match_indices(description, &[token]))
         {
             matched.description_matches.extend(indices);
-        } else if let Some(indices) = action
-            .shortcut
-            .and_then(|shortcut| substring_match_indices(shortcut, token))
-        {
-            matched.shortcut_matches.extend(indices);
         } else {
-            return None;
+            let indices = action
+                .shortcut
+                .and_then(|shortcut| substring_match_indices(shortcut, token))?;
+            matched.shortcut_matches.extend(indices);
         }
     }
 
