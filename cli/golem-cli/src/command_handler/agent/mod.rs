@@ -925,6 +925,14 @@ impl AgentCommandHandler {
         let agent_id_match = self.match_agent_id(agent_id.agent_id).await?;
         let agent_id = self.agent_id_of(&agent_id_match).await?;
 
+        if !self
+            .ctx
+            .interactive_handler()
+            .confirm_simulate_crash(&agent_id_match.display_name())?
+        {
+            bail!(NonSuccessfulExit);
+        }
+
         log_action(
             "Simulating crash",
             format!("for agent {}", format_agent_id_match(&agent_id_match)),
@@ -2141,6 +2149,14 @@ impl AgentCommandHandler {
         self.ctx.silence_app_context_init().await;
         let agent_id_match = self.match_agent_id(agent_id.agent_id).await?;
         let agent_id = self.agent_id_of(&agent_id_match).await?;
+
+        if !self
+            .ctx
+            .interactive_handler()
+            .confirm_delete_agent(&agent_id_match.display_name())?
+        {
+            bail!(NonSuccessfulExit);
+        }
 
         log_warn_action(
             "Deleting",

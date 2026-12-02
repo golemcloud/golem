@@ -1697,7 +1697,7 @@ export class ScenarioExecutor {
     const projectDir = await this.findGolemProjectDir();
     const result = await this.runLocalCommand(
       "golem",
-      ["agent", "delete", spec.name],
+      ["agent", "delete", spec.name, "--yes"],
       timeout,
       projectDir,
       commandEnv,

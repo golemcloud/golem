@@ -7286,3 +7286,82 @@ async fn test_agent_oplog_shows_claims_on_request_on_every_output() {
     );
     assert!(!text.contains("claims:"), "{text}");
 }
+
+/// `agent delete` asks before the delete request. A shell that cannot answer refuses, and the
+/// agent stays; `--yes` answers the question.
+#[test]
+#[timeout("10 minutes")]
+async fn agent_delete_asks_before_it_deletes() {
+    let ctx = super::mcp_serve::counters_context(&["local"]).await;
+    let agent = r#"Counter("delete-asks")"#;
+    super::mcp_serve::invoke(&ctx, "local", agent).await;
+    let get = async || ctx.cli(["-E", "local", cmd::AGENT, "get", agent]).await;
+
+    let refused = ctx.cli(["-E", "local", cmd::AGENT, "delete", agent]).await;
+    assert!(!refused.success(), "an unanswered delete succeeded");
+    assert!(
+        refused.stdout_contains("--yes"),
+        "{}",
+        refused.stdout_text()
+    );
+    assert!(
+        get().await.success_or_dump(),
+        "an unanswered delete deleted the agent"
+    );
+
+    let deleted = ctx
+        .cli([flag::YES, "-E", "local", cmd::AGENT, "delete", agent])
+        .await;
+    assert!(deleted.success_or_dump());
+    let missing = get().await;
+    assert!(
+        !missing.success(),
+        "the agent is still there after the delete"
+    );
+}
+
+/// `agent simulate-crash` asks before the crash request. A shell that cannot answer refuses
+/// and reports no crash; `--yes` answers the question, and the command reports the crash.
+#[test]
+#[timeout("10 minutes")]
+async fn agent_simulate_crash_asks_before_it_crashes() {
+    let ctx = super::mcp_serve::counters_context(&["local"]).await;
+    let agent = r#"Counter("crash-asks")"#;
+    super::mcp_serve::invoke(&ctx, "local", agent).await;
+    let crash = async |yes: bool| {
+        let mut args = vec![
+            "-E",
+            "local",
+            cmd::AGENT,
+            "simulate-crash",
+            agent,
+            flag::FORMAT,
+            "json",
+        ];
+        if yes {
+            args.insert(0, flag::YES);
+        }
+        let outputs = ctx.cli(args).await;
+        let reported = outputs
+            .stdout_text()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|document| document["$type"] == "agent.simulate-crash")
+            .count();
+        (outputs, reported)
+    };
+
+    let (refused, reported) = crash(false).await;
+    assert!(!refused.success(), "an unanswered crash succeeded");
+    assert!(
+        refused.stdout_contains("--yes") || refused.stderr_contains("--yes"),
+        "{}\n{}",
+        refused.stdout_text(),
+        refused.stderr_text()
+    );
+    assert_eq!(reported, 0, "an unanswered crash reported a crash");
+
+    let (crashed, reported) = crash(true).await;
+    assert!(crashed.success_or_dump(), "the answered crash failed");
+    assert_eq!(reported, 1);
+}

@@ -11,8 +11,10 @@ Simulates a crash on an agent for testing purposes. The agent starts recovering 
 This is useful for verifying that an agent's durable state is correctly persisted and that it can recover from unexpected failures without data loss.
 
 ```shell
-golem agent simulate-crash <AGENT_ID>
+golem agent simulate-crash <AGENT_ID> --yes
 ```
+
+Simulating a crash asks for interactive confirmation; pass `--yes` (`-Y`) when running non-interactively. Without it, a non-interactive run exits with an error and does not crash the agent.
 
 ### What Happens
 
@@ -32,12 +34,12 @@ golem agent simulate-crash <AGENT_ID>
 
 Simulate a crash on an agent:
 ```shell
-golem agent simulate-crash <AGENT_ID>
+golem agent simulate-crash <AGENT_ID> --yes
 ```
 
 Typical test workflow — invoke a method, simulate a crash, then verify state is preserved:
 ```shell
 golem agent invoke <AGENT_ID> <METHOD> [ARGS]
-golem agent simulate-crash <AGENT_ID>
+golem agent simulate-crash <AGENT_ID> --yes
 golem agent invoke <AGENT_ID> <GETTER_METHOD>
 ```
