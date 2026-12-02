@@ -1264,26 +1264,25 @@ fn except_kept(
     child_except: &[Grant],
     directory: &dyn Directory,
 ) -> bool {
-    if child_except
-        .iter()
-        .any(|kept| kept.contains(except, directory))
-    {
+    // An identical exception removes exactly what `form` removes. `contains` alone refuses it
+    // when `form` names an agent without a recorded fingerprint.
+    let kept_in_child = |form: &Grant| {
+        child_except
+            .iter()
+            .any(|kept| kept == form || kept.contains(form, directory))
+    };
+    if kept_in_child(except) {
         return true;
     }
     single_holder(child_grant, directory).is_some_and(|holder| {
-        let kept_in_child = |form: Result<Grant, ContainmentError>| {
-            form.is_ok_and(|form| {
-                child_except
-                    .iter()
-                    .any(|kept| kept.contains(&form, directory))
-            })
-        };
-        kept_in_child(resolve_for_holder(
+        let form_kept =
+            |form: Result<Grant, ContainmentError>| form.is_ok_and(|form| kept_in_child(&form));
+        form_kept(resolve_for_holder(
             except,
             &holder,
             except.recipient().clone(),
         )) || (recipient_admits(except, &holder, directory)
-            && kept_in_child(narrow_for_holder(except, &holder)))
+            && form_kept(narrow_for_holder(except, &holder)))
     })
 }
 

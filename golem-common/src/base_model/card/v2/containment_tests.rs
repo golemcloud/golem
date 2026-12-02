@@ -777,6 +777,43 @@ fn exceptions_apply_before_containment() {
         Err(ContainmentError::ExceptNotKept { .. })
     ));
 
+    let unrecorded: Grant = format!("filesystem({k}) @ * : read : /data/secret/**")
+        .parse()
+        .unwrap();
+    let source = Card {
+        except: vec![unrecorded.clone()],
+        ..w.card(1, &["filesystem(?env) @ * : read : /data/**"], &[])
+    };
+    let check = |child_grant: &str, except: Vec<Grant>| {
+        source.contains(
+            &Card {
+                ancestors: vec![source.id.clone()],
+                except,
+                ..w.card(2, &[child_grant], &[])
+            },
+            &w,
+        )
+    };
+    let for_a = format!("filesystem({shop}) @ {a} : read : /data/**");
+    let mut filled_in = unrecorded.clone();
+    filled_in
+        .agent_fingerprints
+        .insert(w.agents[0].id, w.agents[0].fingerprint);
+    assert!(
+        check(
+            "filesystem(?env) @ * : read : /data/**",
+            vec![unrecorded.clone()]
+        )
+        .is_ok()
+    );
+    assert!(check(&for_a, vec![filled_in]).is_ok());
+    for except in [vec![], vec![secret(&k, "*")]] {
+        assert!(matches!(
+            check("filesystem(?env) @ * : read : /data/**", except),
+            Err(ContainmentError::ExceptNotKept { .. })
+        ));
+    }
+
     let account = |n: u128| {
         Pair::new(
             GOLEM,
