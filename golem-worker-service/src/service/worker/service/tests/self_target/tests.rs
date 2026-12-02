@@ -118,7 +118,7 @@ fn through_golem_tool(harness: &RestHarness, owner: InvocationOwner) -> RequestO
         tool_name: ToolName::try_from("golem").unwrap(),
     });
     RequestOrigin::Invocation {
-        caller: Caller::entry(account).propagate(golem_tool),
+        caller: Box::new(Caller::entry(account).propagate(golem_tool)),
         invocation: InvocationTarget {
             invocation_id: golem_common::model::InvocationId(Uuid::new_v4()),
             owner,
