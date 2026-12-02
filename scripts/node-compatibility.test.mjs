@@ -209,6 +209,22 @@ test('fixture publication checks every written file and rejects unresolved alias
     assert(!fs.existsSync(path.join(external, 'report.json')));
     assert(!fs.existsSync(path.join(external, 'report.md')));
   }
+  const missing = path.join(f.directory, 'missing');
+  const nestedOutput = `${missing}/../${path.basename(directoryAlias)}/../unwritten`;
+  assert.throws(() => isolatedMain(['export', f.manifest, nestedOutput]), /unsupported unresolved parent traversal/);
+  assert(!fs.existsSync(missing));
+  assert(!fs.existsSync(path.join(content, 'unwritten')));
+  if (process.platform === 'win32') {
+    const drive = path.parse(f.directory).root.slice(0, 2);
+    const driveRelative = file => `${drive}${path.relative(path.resolve(drive), file)}`;
+    for (const operation of ['generate', 'check']) {
+      assert.throws(() => isolatedMain([operation, f.manifest, driveRelative(existingPage)]), /contract fixtures cannot be published/);
+      assert.equal(fs.readFileSync(existingPage, 'utf8'), originalPage);
+    }
+    const destination = path.join(f.directory, 'drive-relative-export');
+    isolatedMain(['export', f.manifest, driveRelative(destination)]);
+    assert.equal(fs.readFileSync(path.join(destination, 'report.mdx'), 'utf8'), renderCampaign(loadCampaign(f.manifest)));
+  }
 });
 
 test('API anchors cannot take another generated section heading', t => {

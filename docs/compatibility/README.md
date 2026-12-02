@@ -39,7 +39,9 @@ in temporary directories; they do not establish runtime or host qualification.
 `generate`, `check` and `export` reject fixtures for the checked-in manifest or
 docs content paths. Use an explicit temporary destination to inspect a fixture.
 The publication check resolves existing ancestors natively and checks each export
-file before any write. Dangling publication links are unsupported and rejected.
+file before creating directories or writing files. Dangling publication links and
+parent traversal through missing directories are unsupported and rejected.
+Windows drive-relative paths use the current directory of the specified drive.
 Non-pending validation uses the docs heading slugger, and rendered-link checks use
 its HTML parser; install those dependencies with `bun install --cwd docs --frozen-lockfile`.
 Pending-page generation and drift checks do not need docs dependencies.

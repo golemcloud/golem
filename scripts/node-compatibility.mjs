@@ -27,7 +27,8 @@ const escape = value => text(value).replace(/[&<>|{}\r\n]/g, c => `&#${c.charCod
 
 function physicalPath(file) {
   // Preserve symlink/.. traversal until the filesystem resolves existing ancestors.
-  let ancestor = path.isAbsolute(file) ? file : `${process.cwd()}${path.sep}${file}`;
+  const drive = path.parse(file).root;
+  let ancestor = path.isAbsolute(file) ? file : `${path.resolve(drive || '.')}${path.sep}${file.slice(drive.length)}`;
   const missing = [];
   for (;;) {
     try {
@@ -35,6 +36,7 @@ function physicalPath(file) {
     } catch (error) {
       if (error.code !== 'ENOENT' || path.dirname(ancestor) === ancestor) throw error;
       assert(!fs.lstatSync(ancestor, { throwIfNoEntry: false })?.isSymbolicLink(), 'unsupported dangling publication alias');
+      assert.notEqual(path.basename(ancestor), '..', 'unsupported unresolved parent traversal');
       missing.push(path.basename(ancestor));
       ancestor = path.dirname(ancestor);
     }
