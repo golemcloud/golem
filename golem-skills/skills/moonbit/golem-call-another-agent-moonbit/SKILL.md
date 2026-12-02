@@ -9,7 +9,7 @@ description: "Calling another actor (agent) and awaiting the result in a MoonBit
 
 The `#derive.agent` code generation tool auto-generates a `<AgentName>Client` struct for each actor, enabling actor-to-actor communication via RPC. An awaited call blocks the calling actor until the target actor returns a result.
 
-Cancelling the task that makes an awaited call withdraws the invocation on a best-effort basis while it has not started; once it runs, it keeps running. To withdraw work later, start it with `trigger_<m>` and call the handle's `cancel()`, which records a cancel request that the invocation's code observes while it runs.
+Cancelling the task that makes an awaited call withdraws the invocation on a best-effort basis while it has not started; once it runs, cancelling the task sends it a cancel request, which its code may honour or ignore. To cancel work later, start it with `trigger_<m>` and call the handle's `cancel()`, which withdraws a pending invocation or records a cancel request for a running one.
 
 ## Getting a Client (Scoped)
 
