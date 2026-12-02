@@ -697,9 +697,11 @@ fn make_agent_type(name: &str, fields: Vec<(&str, SchemaType)>) -> AgentTypeSche
         methods: Vec::new(),
         dependencies: Vec::new(),
         mode: AgentMode::Durable,
+        serial: true,
         http_mount: None,
         snapshotting: Snapshotting::Disabled(Empty {}),
         config: Vec::new(),
+        a2a: None,
     }
 }
 
@@ -990,8 +992,9 @@ mod agent_error_tests {
                 }),
                 SchemaValue::Secret(SecretValuePayload {
                     secret_id: uuid::Uuid::nil(),
+                    environment_id: uuid::Uuid::nil().into(),
+                    owner: golem_schema::schema::schema_value::SecretOwner::Environment,
                     config_key: None,
-                    version: 0,
                     resolved_at: jiff::Timestamp::new(0, 0).unwrap(),
                     category: None,
                 }),

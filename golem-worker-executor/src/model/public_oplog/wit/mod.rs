@@ -65,18 +65,19 @@ use golem_common::model::oplog::public_oplog_entry::{
     CardInstallFailedParams, CardInstalledParams, CardRevokedParams,
     CommittedRemoteTransactionParams, CompletionDeliveredParams, CompletionDiscardedParams,
     CreateParams, CreateResourceParams, DeactivatePluginParams, DropResourceParams, EndParams,
-    ErrorParams, ExitedParams, FailedUpdateParams, GrowMemoryParams, HostStreamFrameParams,
-    InterruptedParams, JumpParams, LogParams, ManualUpdateParameters, MemorySizeReconciledParams,
-    OplogProcessorCheckpointParams, PendingAgentInvocationParams, PendingUpdateParams,
-    PluginInstallationDescription, PreCommitRemoteTransactionParams,
+    ErrorParams, ExitedParams, FailedUpdateParams, FilesystemOrderingPointParams, GrowMemoryParams,
+    HostStreamFrameParams, InterruptedParams, LogParams, ManualUpdateParameters,
+    MemorySizeReconciledParams, OplogProcessorCheckpointParams, PendingAgentInvocationParams,
+    PendingUpdateParams, PluginInstallationDescription, PreCommitRemoteTransactionParams,
     PreRollbackRemoteTransactionParams, PublicAgentInvocation, PublicAgentInvocationResult,
     PublicAttribute, PublicAttributeValue, PublicDurableFunctionType, PublicExternalToolResult,
     PublicSpanAttributes, PublicSpanData, PublicSpanFinished, PublicSpanKind, PublicSpanOutcome,
     PublicSpanStarted, RecoverySucceededParams, RemoveRetryPolicyParams, RestartParams,
-    ResumedParams, RevertParams, RolledBackRemoteTransactionParams, SetRetryPolicyParams,
-    SnapshotConfirmedParams, SnapshotParams, SpanClosedParams, StartParams, StreamItemsParams,
-    StreamRegisteredParams, StreamSessionParams, StreamTerminalParams, StringAttributeValue,
-    SuccessfulUpdateParams, SuspendParams, ToolAttachmentControlParams, ToolAttachmentReadParams,
+    ResumedParams, RevertParams, RolledBackRemoteTransactionParams, SecretStandInCreatedParams,
+    SetRetryPolicyParams, SnapshotConfirmedParams, SnapshotParams, SpanClosedParams, StartParams,
+    StreamItemsParams, StreamRegisteredParams, StreamSessionParams, StreamTerminalParams,
+    StringAttributeValue, SuccessfulUpdateParams, SuspendParams, ToolAttachmentControlParams,
+    ToolAttachmentReadParams,
 };
 
 use golem_common::model::Timestamp;
@@ -320,9 +321,10 @@ impl From<golem_common::model::oplog::LogLevel> for oplog::LogLevel {
 impl From<PluginInstallationDescription> for oplog::PluginInstallationDescription {
     fn from(value: PluginInstallationDescription) -> Self {
         Self {
-            environment_plugin_grant_id: oplog::EnvironmentPluginGrantId {
-                uuid: value.environment_plugin_grant_id.0.into(),
+            installation_id: oplog::PluginInstallationId {
+                uuid: value.installation_id.0.into(),
             },
+            installation_name: value.installation_name,
             plugin_priority: value.plugin_priority.0,
             plugin_name: value.plugin_name,
             plugin_version: value.plugin_version,
@@ -417,12 +419,10 @@ impl From<oplog::LogLevel> for golem_common::model::oplog::LogLevel {
     }
 }
 
-impl From<golem_common::base_model::environment_plugin_grant::EnvironmentPluginGrantId>
-    for oplog::EnvironmentPluginGrantId
+impl From<golem_common::base_model::component::PluginInstallationId>
+    for oplog::PluginInstallationId
 {
-    fn from(
-        value: golem_common::base_model::environment_plugin_grant::EnvironmentPluginGrantId,
-    ) -> Self {
+    fn from(value: golem_common::base_model::component::PluginInstallationId) -> Self {
         Self {
             uuid: value.0.into(),
         }

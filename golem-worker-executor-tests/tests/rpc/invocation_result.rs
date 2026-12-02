@@ -62,8 +62,7 @@ async fn start_input(
                 value: Some(schema_value::Value::RecordValue(RecordValue { fields })),
             }),
             request_key: Some(
-                InvocationRequestKey::external(executor.auth_ctx().idempotency_scope(), Some(&key))
-                    .into(),
+                InvocationRequestKey::external(executor.idempotency_scope(), Some(&key)).into(),
             ),
             idempotency_key: Some(key.into()),
             auth_ctx: Some(executor.auth_ctx().into()),

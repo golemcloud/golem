@@ -31,8 +31,8 @@ pub(crate) enum FileInspection {
 
 /// Opens a canonical absolute path without following any intermediate or final symlink.
 ///
-/// The caller must hold the resident Store and exclusive owner lane from before this call until
-/// the returned file has finished streaming. This is observation, not a durable guest invocation.
+/// The read runs beside the agent's invocations and tool bodies, which may change the file while
+/// it streams. This is observation, not a durable guest invocation.
 /// Metadata is captured from the opened descriptor; path metadata only rejects unsafe opens.
 /// Directories never select an index file. No returned error contains a host path.
 pub(crate) async fn open_file_for_inspection<Adapter: SandboxFilesystemAdapter>(

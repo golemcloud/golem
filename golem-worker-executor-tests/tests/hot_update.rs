@@ -536,6 +536,135 @@ async fn auto_update_on_idle(
 
 #[test]
 #[timeout("120s")]
+async fn automatic_http_write_layout_updates_keep_indexed_divergence(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    use anyhow::Context;
+
+    for scenario in [2u8, 0, 1] {
+        let uploads = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let received = uploads.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let router = Router::new().route(
+            "/writes",
+            post(move |body: Bytes| {
+                received.lock().unwrap().push(body.to_vec());
+                async { "accepted" }
+            }),
+        );
+        let _server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        }));
+        let context = TestContext::new(last_unique_id);
+        let executor = start(deps, &context).await?;
+        let component = executor
+            .component_dep(&context.default_environment_id, agent_update_v1)
+            .store()
+            .await?;
+        let agent = agent_key!("UpdateTest");
+        let worker = executor
+            .start_agent_with(
+                &component.id,
+                agent.clone(),
+                HashMap::from([("PORT".to_string(), port.to_string())]),
+                Vec::new(),
+            )
+            .await?;
+        let status = executor
+            .invoke_and_await_agent(&component, &agent, "http_write", data_value!(scenario))
+            .await?
+            .into_typed::<u16>()?;
+        assert_eq!(status, 200);
+        let body = if scenario == 1 {
+            b"".as_slice()
+        } else {
+            b"abcd"
+        };
+        assert_eq!(*uploads.lock().unwrap(), vec![body.to_vec()]);
+        let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+        let recorded_function = if scenario == 1 {
+            "http::types::request::trailers-write"
+        } else {
+            "http::types::request::contents-write"
+        };
+        let recorded_index = history
+            .iter()
+            .find_map(|entry| match &entry.entry {
+                PublicOplogEntry::Start(start) if start.function_name == recorded_function => {
+                    Some(entry.oplog_index)
+                }
+                _ => None,
+            })
+            .expect("the source must record its write");
+        let target = executor
+            .update_component(&component.id, "it_agent_update_v2_release")
+            .await?;
+        executor
+            .auto_update_worker(&worker, target.revision, false)
+            .await?;
+        let succeeds = scenario == 2;
+        let metadata = wait_for_update_counts(
+            &executor,
+            &worker,
+            if succeeds { (0, 1, 0) } else { (0, 0, 1) },
+        )
+        .await
+        .with_context(|| format!("HTTP write update scenario {scenario} must settle"))?;
+        assert_eq!(
+            metadata.component_revision,
+            if succeeds {
+                target.revision
+            } else {
+                component.revision
+            }
+        );
+        let failure = metadata.updates.iter().find_map(|record| match record {
+            UpdateRecord::FailedUpdate(update) => Some(update),
+            _ => None,
+        });
+        if let Some(failure) = failure {
+            assert_eq!(failure.failure_class, UpdateFailureClass::Divergence);
+            let divergence = failure.divergence.as_ref().expect("indexed divergence");
+            assert_eq!(divergence.oplog_index, recorded_index);
+            assert_ne!(divergence.expected, divergence.actual);
+            if scenario == 0 {
+                assert!(divergence.expected.to_string().contains("offered 4"));
+                assert!(divergence.actual.to_string().contains("offered 2"));
+            } else {
+                assert!(divergence.expected.to_string().contains("trailers-write"));
+                assert!(divergence.actual.to_string().contains("contents-write"));
+            }
+        }
+        assert_eq!(*uploads.lock().unwrap(), vec![body.to_vec()]);
+        drop(executor);
+        let executor = start(deps, &context).await?;
+        let recovered = executor.get_worker_metadata(&worker).await?;
+        assert_eq!(update_counts(&recovered), update_counts(&metadata));
+        assert_eq!(recovered.component_revision, metadata.component_revision);
+        let recovered_failure = recovered.updates.iter().find_map(|record| match record {
+            UpdateRecord::FailedUpdate(update) => Some(update),
+            _ => None,
+        });
+        assert_eq!(
+            recovered_failure.map(|failure| (&failure.failure_class, &failure.divergence)),
+            failure.map(|failure| (&failure.failure_class, &failure.divergence))
+        );
+        let status = executor
+            .invoke_and_await_agent(&component, &agent, "http_write", data_value!(scenario))
+            .await?
+            .into_typed::<u16>()?;
+        assert_eq!(status, 200);
+        assert_eq!(*uploads.lock().unwrap(), vec![body.to_vec(), body.to_vec()]);
+    }
+    Ok(())
+}
+
+#[test]
+#[timeout("120s")]
 async fn incompatible_http_timeout_update_rejects_and_recovers_queued_work(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
@@ -2811,8 +2940,7 @@ async fn repeated_trigger_after_an_update_keeps_the_retained_invocation(
             caller: Some(golem_worker_executor_test_utils::callers::anonymous().into()),
             freshness_disposition: InvocationFreshnessDisposition::MayExist as i32,
             request_key: Some(
-                InvocationRequestKey::external(executor.auth_ctx().idempotency_scope(), Some(&key))
-                    .into(),
+                InvocationRequestKey::external(executor.idempotency_scope(), Some(&key)).into(),
             ),
             ..Default::default()
         })
@@ -9070,7 +9198,6 @@ async fn a_divergent_bootstrap_block_fails_the_snapshot_based_update(
                 function_name: HostFunctionName::WallClockNow,
                 invocation_id: None,
                 observational_owner: None,
-                driver: None,
                 request: None,
                 durable_function_type: DurableFunctionType::ReadLocal,
                 span_started: None,
@@ -10329,5 +10456,133 @@ async fn a_diverging_automatic_update_keeps_its_class_and_divergence_across_a_re
     );
     assert!(recorded.request.is_some());
     assert_eq!(expected.request.as_deref(), recorded.request.as_ref());
+    Ok(())
+}
+
+/// After an update removed its method, a completed invocation stays observable through its
+/// handle: the status is `Completed` and the await returns the result recorded by the old
+/// revision, without running the method again.
+#[test]
+#[timeout("120s")]
+async fn a_handle_reads_a_completed_result_after_an_update_removed_its_method(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_update_v1")] agent_update_v1: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    use golem_api_grpc::proto::golem::worker::invocation_session_result;
+    use golem_api_grpc::proto::golem::workerexecutor::v1::{
+        InvocationHandleOperation as Operation, InvocationLifecycleState,
+        invocation_handle_response as response, invocation_handle_success as success,
+    };
+    use golem_common::model::agent::AgentTypeName;
+    use golem_common::model::invocation_context::InvocationContextStack;
+    use golem_common::model::{AgentInvocation, InvocationId};
+
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let http_server = TestHttpServer::start().await;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_update_v1)
+        .store()
+        .await?;
+    let agent_id = agent_key!("SnapshotUpdateTest");
+    let worker_id = executor
+        .start_agent_with(
+            &component.id,
+            agent_id.clone(),
+            HashMap::from([("PORT".to_string(), http_server.port().to_string())]),
+            Vec::new(),
+        )
+        .await?;
+    let worker = executor.active_agent(&worker_id).await.unwrap().primary();
+    let key = InvocationId(uuid::Uuid::new_v4());
+    worker
+        .clone()
+        .invoke(AgentInvocation::AgentMethod {
+            idempotency_key: key,
+            method_name: "revision_one_only".to_string(),
+            input: data_value!().into_parts().1.try_into().unwrap(),
+            allow_streams: false,
+            invocation_context: InvocationContextStack::fresh(),
+            caller: callers::agent_in(
+                worker_id.agent_id,
+                AgentTypeName("SnapshotUpdateTest".to_string()),
+                worker.get_initial_worker_metadata().fingerprint,
+                worker_id.environment_id,
+            ),
+            scope_card: None,
+        })
+        .await?;
+    drop(worker);
+    // Invocations run in order, so this read returns after the invocation finished.
+    executor
+        .invoke_and_await_agent(&component, &agent_id, "accumulated_value", data_value!())
+        .await?;
+    // Revision two has no `revision_one_only`, so the update restores a snapshot.
+    let target = executor
+        .update_component(&component.id, "it_agent_update_v2_release")
+        .await?;
+    executor
+        .manual_update_worker(&worker_id, target.revision, false)
+        .await?;
+    executor
+        .wait_for_component_revision(&worker_id, target.revision, Duration::from_secs(30))
+        .await?;
+
+    let status = crate::invocation_reads::handle_operation(
+        &executor,
+        &worker_id,
+        &worker_id.agent_id,
+        key,
+        Operation::Status,
+    )
+    .await?;
+    assert!(
+        matches!(&status, response::Result::Success(value)
+            if value.result == Some(success::Result::Status(InvocationLifecycleState::Completed as i32))),
+        "{status:?}"
+    );
+    let awaited = crate::invocation_reads::handle_operation(
+        &executor,
+        &worker_id,
+        &worker_id.agent_id,
+        key,
+        Operation::Await,
+    )
+    .await?;
+    let response::Result::Success(value) = &awaited else {
+        anyhow::bail!("the await failed: {awaited:?}");
+    };
+    let Some(success::Result::Output(output)) = &value.result else {
+        anyhow::bail!("expected the recorded result: {value:?}");
+    };
+    assert_eq!(
+        output.result,
+        Some(invocation_session_result::Result::MethodResult(
+            golem_common::schema::SchemaValue::U32(1)
+                .try_into()
+                .unwrap()
+        )),
+        "the result recorded by revision one"
+    );
+    let started = executor
+        .get_oplog(&worker_id, OplogIndex::INITIAL)
+        .await?
+        .iter()
+        .filter(|entry| {
+            matches!(&entry.entry,
+                PublicOplogEntry::AgentInvocationStarted(start)
+                    if matches!(&start.invocation,
+                        PublicAgentInvocation::AgentMethodInvocation(call)
+                            if call.method_name == "revision_one_only"))
+        })
+        .count();
+    assert_eq!(
+        started, 1,
+        "observing the result does not run the method again"
+    );
+
+    http_server.abort();
     Ok(())
 }

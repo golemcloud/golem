@@ -111,8 +111,8 @@ impl DeletedRegionsBuilder {
     }
 }
 
-/// Structure holding all the regions deleted from the oplog by jumps. Deleted regions
-/// can be stacked to introduce temporary overrides.
+/// Regions dropped from the oplog or skipped during replay. Regions can be stacked to introduce
+/// temporary overrides.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
 #[cfg_attr(feature = "full", desert(evolution()))]

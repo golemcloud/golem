@@ -309,6 +309,10 @@ impl PublicOplogEntry {
                 Self::string_match("CompletionDelivered", &[], query_path, query)
                     || Self::string_match("completion-delivered", &[], query_path, query)
             }
+            PublicOplogEntry::FilesystemOrderingPoint(_) => {
+                Self::string_match("FilesystemOrderingPoint", &[], query_path, query)
+                    || Self::string_match("filesystem-ordering-point", &[], query_path, query)
+            }
             PublicOplogEntry::AgentInvocationStarted(params) => {
                 Self::string_match("agentinvocationstarted", &[], query_path, query)
                     || Self::string_match("invoke", &[], query_path, query)
@@ -436,7 +440,6 @@ impl PublicOplogEntry {
                 Self::string_match("recoverysucceeded", &[], query_path, query)
                     || Self::string_match("recovery-succeeded", &[], query_path, query)
             }
-            PublicOplogEntry::Jump(_params) => Self::string_match("jump", &[], query_path, query),
             PublicOplogEntry::Interrupted(_params) => {
                 Self::string_match("interrupted", &[], query_path, query)
             }
@@ -612,6 +615,16 @@ impl PublicOplogEntry {
             PublicOplogEntry::SpanClosed(_params) => {
                 Self::string_match("spanclosed", &[], query_path, query)
                     || Self::string_match("span-closed", &[], query_path, query)
+            }
+            PublicOplogEntry::SecretStandInCreated(params) => {
+                Self::string_match("secret-stand-in-created", &[], query_path, query)
+                    || Self::string_match("secretstandincreated", &[], query_path, query)
+                    || Self::string_match(
+                        &params.secret,
+                        &["secret".to_string()],
+                        query_path,
+                        query,
+                    )
             }
             PublicOplogEntry::OplogProcessorCheckpoint(_params) => {
                 Self::string_match("oplogprocessorcheckpoint", &[], query_path, query)

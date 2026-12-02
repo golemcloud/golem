@@ -1,0 +1,50 @@
+agent(?env/Support(*)) @ [("https://login.acme.example",*), ?env/Support(*)] : invoke : *
+agent(?env/Support(*)) @ ("https://login.acme.example",*) : create : *
+card(?account) @ ?agent : install : ("https://login.acme.example","subject-123")
+oplog(?agent) @ ?env/Worker(*) : read : *
+filesystem(?agent) @ * : write : /data/**
+filesystem(?agent) @ ?agent : read : /data/foo/bar/**
+filesystem({ self }) @ ?env/pdf : read : /mnt/pdf/**
+tool({ field: "orders" }) @ ?agent : invoke : *
+tool({ field: "tools.search" }) @ ?agent : invoke : *
+quota(?env) @ ?agent : reserve : *
+quota(?env) @ ?agent : reserve : tenant-7
+domain(/acme/customer-1/**) @ * : publish : *.shops.acme.com
+protocol(/acme/customer-1/**) @ * : publish : mcp
+account(/) @ ("https://login.acme.example","operator") : configure-sign-in :
+account(/acme/customer-1) @ /acme/ci : create-api-tokens :
+account(/acme/customer-1) @ /acme/ci : view-api-tokens : *
+account(/acme/customer-1) @ /acme/ci : revoke-api-tokens : token-123
+account(/acme/customer-1) @ /acme/ci : set-spend-mode : hardLimit
+account(/acme/**) @ /acme/ci : view-account-counts-report :
+account(/acme/**) @ /acme/ci : view-account-summaries-report :
+account(/acme) @ /acme/ci : create :
+agent(?env/Report(*)) @ * : create : render
+agent(?env/Support(*)) @ ?app/* : limit :
+agent(/acme/customer-1/-/shop/prod/Support(*)) @ /acme/customer-1/-/shop/* : invoke : answer
+tool(?env/pdf) @ /acme/customer-1/-/*/* : invoke : *
+invocation(?env) @ ?account/-/*/* : cancel : *
+invocation(?env/Support(*)) @ ?agent : read : invocation-123
+invocation(?env/pdf) @ ?agent : send : *
+secret(?env) @ ?agent : reveal : stripe-key
+principal-secret(?agent) @ ?agent : hold : tokens.*
+principal-secret(?env/Support(*)) @ ?agent : update : upstream.**
+principal-secret(?env/pdf) @ ?agent : reveal : tokens.*
+principal-secret({ self }) @ ?env/pdf : hold : upstream.*
+principal-secret(/acme/**) @ /acme : reveal : *
+network(?account) @ ?agent : connect : [2001:db8::1]:443
+artifact(artifact-123) @ * : read :
+artifact(artifact-123) @ * : unpublish :
+card(?account) @ ?agent : install : *
+invocation(?env) @ * : read : *
+invocation(?env) @ * : send : invocation-123
+account(/acme/customer-1) @ /acme/ci : revoke-api-tokens : *
+account(/acme/customer-1) @ /acme/ci : set-spend-mode : *
+filesystem(?agent) @ ?agent : read : /data/**
+account(/**) @ /acme : view :
+agent(00000007-0000-8000-8000-000000000013) @ * : invoke : render
+oplog(00000007-0000-8000-8000-000000000013) @ 00000007-0000-8000-8000-000000000013 : read : *
+invocation(00000007-0000-8000-8000-000000000013) @ ?agent : cancel : invocation-123
+promise(00000007-0000-8000-8000-000000000013/00000000-0000-0000-0000-000000000025/81) @ * : send :
+card(?account) @ ?agent : revoke : card_s_aeaaaaaaaaaaaaaaaaaaaaaaaaabo
+card(card_s_aeaaaaaaaaaaaaaaaaaaaaaaaaabo) @ ?agent : install : *

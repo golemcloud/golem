@@ -101,7 +101,7 @@ async fn unrepresentable_schedule_is_rejected_before_committing_pending_work(
         Err(WorkerExecutorError::InvalidRequest { .. })
     ));
     assert_eq!(
-        worker.lookup_invocation_result(&key).await,
+        worker.lookup_invocation_result(&key).await?,
         LookupResult::New
     );
     assert!(
@@ -133,7 +133,7 @@ async fn unrepresentable_schedule_is_rejected_before_committing_pending_work(
     assert_eq!(value, 0);
     let worker = executor.active_agent(&target).await.unwrap().primary();
     assert_eq!(
-        worker.lookup_invocation_result(&key).await,
+        worker.lookup_invocation_result(&key).await?,
         LookupResult::New
     );
     assert!(
@@ -220,19 +220,11 @@ async fn late_rejection_after_cancel(
     let due = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1);
 
     let key = InvocationId(uuid::Uuid::new_v4());
-    let receipt = worker.schedule_invocation(invocation(&key, 5), due).await?;
+    worker.schedule_invocation(invocation(&key, 5), due).await?;
     if cancel_first {
-        assert!(
-            worker
-                .cancel_scheduled_invocation(
-                    key,
-                    receipt,
-                    &callers::agent_principal(
-                        owner.agent_id,
-                        AgentTypeName("ScheduledInvocationClient".to_string())
-                    )
-                )
-                .await?
+        assert_eq!(
+            worker.cancel_invocation(key).await?,
+            golem_worker_executor::worker::CancelInvocationOutcome::Withdrawn
         );
     }
 
@@ -259,20 +251,12 @@ async fn late_rejection_after_cancel(
     // persisted index or the oplog.
     for _ in 0..4 {
         let other = InvocationId(uuid::Uuid::new_v4());
-        let receipt = worker
+        worker
             .schedule_invocation(invocation(&other, 1), due)
             .await?;
-        assert!(
-            worker
-                .cancel_scheduled_invocation(
-                    other,
-                    receipt,
-                    &callers::agent_principal(
-                        owner.agent_id,
-                        AgentTypeName("ScheduledInvocationClient".to_string())
-                    )
-                )
-                .await?
+        assert_eq!(
+            worker.cancel_invocation(other).await?,
+            golem_worker_executor::worker::CancelInvocationOutcome::Withdrawn
         );
     }
 
@@ -293,7 +277,7 @@ async fn late_rejection_after_cancel(
     } else {
         WorkerExecutorError::invalid_request("Agent method 'gone' not found")
     };
-    let warm = worker.lookup_invocation_result(&key).await;
+    let warm = worker.lookup_invocation_result(&key).await?;
     assert_eq!(
         format!("{warm:?}"),
         format!("{:?}", LookupResult::Complete(Err(expected.clone()))),
@@ -307,7 +291,7 @@ async fn late_rejection_after_cancel(
         .invoke_and_await_agent(&component, &server, "get_global_value", data_value!())
         .await?;
     let worker = executor.active_agent(&owned).await.unwrap().primary();
-    let cold = worker.lookup_invocation_result(&key).await;
+    let cold = worker.lookup_invocation_result(&key).await?;
     assert_eq!(
         format!("{cold:?}"),
         format!("{:?}", LookupResult::Complete(Err(expected))),
@@ -419,18 +403,10 @@ async fn invocations_are_listed_the_same_after_eviction_and_restart(
     let mut cancelled = Vec::new();
     for _ in 0..3 {
         let key = InvocationId(uuid::Uuid::new_v4());
-        let receipt = worker.schedule_invocation(invocation(&key), due).await?;
-        assert!(
-            worker
-                .cancel_scheduled_invocation(
-                    key,
-                    receipt,
-                    &callers::agent_principal(
-                        owner.agent_id,
-                        AgentTypeName("ScheduledInvocationClient".to_string())
-                    )
-                )
-                .await?
+        worker.schedule_invocation(invocation(&key), due).await?;
+        assert_eq!(
+            worker.cancel_invocation(key).await?,
+            golem_worker_executor::worker::CancelInvocationOutcome::Withdrawn
         );
         cancelled.push(key);
     }
@@ -581,18 +557,10 @@ async fn a_withdrawn_duplicate_of_an_older_result_keeps_that_result(
     // Later results evict the finished one from the one-entry recent results.
     for _ in 0..3 {
         let other = InvocationId(uuid::Uuid::new_v4());
-        let receipt = worker.schedule_invocation(invocation(&other), due).await?;
-        assert!(
-            worker
-                .cancel_scheduled_invocation(
-                    other,
-                    receipt,
-                    &callers::agent_principal(
-                        owner.agent_id,
-                        AgentTypeName("ScheduledInvocationClient".to_string())
-                    )
-                )
-                .await?
+        worker.schedule_invocation(invocation(&other), due).await?;
+        assert_eq!(
+            worker.cancel_invocation(other).await?,
+            golem_worker_executor::worker::CancelInvocationOutcome::Withdrawn
         );
     }
     assert_eq!(
@@ -638,7 +606,7 @@ async fn a_withdrawn_duplicate_of_an_older_result_keeps_that_result(
         Some(InvocationState::Completed),
         "after the withdrawn duplicate: {listed:?}"
     );
-    let lookup = worker.lookup_invocation_result(&finished).await;
+    let lookup = worker.lookup_invocation_result(&finished).await?;
     assert!(
         matches!(lookup, LookupResult::Complete(Ok(_))),
         "lookup of the key after the withdrawn duplicate: {lookup:?}"
@@ -651,7 +619,7 @@ async fn a_withdrawn_duplicate_of_an_older_result_keeps_that_result(
         .invoke_and_await_agent(&component, &server, "get_global_value", data_value!())
         .await?;
     let worker = executor.active_agent(&owned).await.unwrap().primary();
-    let lookup = worker.lookup_invocation_result(&finished).await;
+    let lookup = worker.lookup_invocation_result(&finished).await?;
     assert!(
         matches!(lookup, LookupResult::Complete(Ok(_))),
         "lookup of the key after a restart: {lookup:?}"
@@ -705,11 +673,10 @@ async fn cancel_decides_before_reading_recent_results(
         .unwrap()
         .primary();
     tokio::time::timeout(std::time::Duration::from_secs(60), async {
-        while counter_worker
+        while !counter_worker
             .get_last_known_status()
             .await
-            .current_idempotency_key()
-            != Some(&running)
+            .is_executing(&running)
         {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
@@ -786,14 +753,14 @@ async fn cancel_decides_before_reading_recent_results(
             },
         )
         .await;
-    let fail_fast = worker.lookup_invocation_result(&queued).await;
+    let fail_fast = worker.lookup_invocation_result(&queued).await?;
     assert!(
         matches!(fail_fast, LookupResult::Complete(Err(_))),
         "the queued invocation has a warm fail-fast error: {fail_fast:?}"
     );
     assert!(executor.cancel_invocation(&target, &queued).await?);
     assert_eq!(
-        format!("{:?}", worker.lookup_invocation_result(&queued).await),
+        format!("{:?}", worker.lookup_invocation_result(&queued).await?),
         format!(
             "{:?}",
             LookupResult::Complete(Err(WorkerExecutorError::InvocationCancelled))

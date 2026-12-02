@@ -339,7 +339,7 @@ async fn p3_status_retry_header_wait_observes_interrupt(
     assert!(
         oplog
             .iter()
-            .all(|entry| !matches!(entry.entry, PublicOplogEntry::Jump(_))),
+            .all(|entry| !matches!(entry.entry, PublicOplogEntry::Revert(_))),
         "HTTP retry must not discard history"
     );
     assert_eq!(

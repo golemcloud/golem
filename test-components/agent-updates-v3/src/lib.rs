@@ -119,3 +119,52 @@ impl SnapshotUpdateTest for SnapshotUpdateTestImpl {
         std::fs::read_to_string(&path).ok()
     }
 }
+
+/// The `serial = false` agent of the previous revision. Its snapshot load waits on a timer for
+/// two seconds before it restores the total.
+#[agent_definition(serial = false)]
+pub trait SharedUpdateTest {
+    fn new() -> Self;
+    fn total(&self) -> u64;
+    /// Whether the agent value came from a snapshot load.
+    fn loaded(&self) -> bool;
+}
+
+struct SharedUpdateTestImpl {
+    total: u64,
+    loaded: bool,
+}
+
+#[agent_implementation]
+impl SharedUpdateTest for SharedUpdateTestImpl {
+    fn new() -> Self {
+        Self {
+            total: 0,
+            loaded: false,
+        }
+    }
+
+    fn total(&self) -> u64 {
+        self.total
+    }
+
+    fn loaded(&self) -> bool {
+        self.loaded
+    }
+
+    async fn save_snapshot(&self) -> Result<Vec<u8>, String> {
+        Ok(self.total.to_be_bytes().to_vec())
+    }
+
+    async fn load_snapshot(
+        bytes: Vec<u8>,
+        _context: golem_rust::agentic::SnapshotRestoreContext,
+    ) -> Result<Self, String> {
+        golem_rust::wasip3::clocks::monotonic_clock::wait_for(2_000_000_000).await;
+        let total = u64::from_be_bytes(bytes.try_into().map_err(|_| "invalid snapshot")?);
+        Ok(Self {
+            total,
+            loaded: true,
+        })
+    }
+}

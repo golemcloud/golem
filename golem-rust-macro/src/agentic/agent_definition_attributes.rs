@@ -27,6 +27,8 @@ pub struct AgentDefinitionAttributes {
     pub http_mount: Option<TokenStream>,
     pub snapshotting: TokenStream,
     pub snapshotting_enabled: bool,
+    pub serial: bool,
+    pub a2a: Option<ParsedA2a>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -52,6 +54,8 @@ pub fn parse_agent_definition_attributes(
         golem_rust::golem_agentic::golem::agent::common::Snapshotting::Disabled
     };
     let mut snapshotting_enabled = false;
+    let mut serial = true;
+    let mut a2a = None;
     let mut http = ParsedHttpMount {
         mount: None,
         cors: vec![],
@@ -76,6 +80,8 @@ pub fn parse_agent_definition_attributes(
             http_mount: None,
             snapshotting,
             snapshotting_enabled,
+            serial,
+            a2a,
         });
     }
 
@@ -94,9 +100,11 @@ pub fn parse_agent_definition_attributes(
             {
                 Some("mode".into())
             }
+            Expr::Path(path) if path.path.is_ident("serial") => Some("serial".into()),
             Expr::Call(call) if matches!(&*call.func, Expr::Path(path) if path.path.is_ident("agent_id")) => {
                 Some("agent_id".into())
             }
+            _ if is_call_to(expr, "a2a") => Some("a2a".into()),
             _ => None,
         };
         if let Some(key) = key
@@ -107,6 +115,13 @@ pub fn parse_agent_definition_attributes(
                 "duplicate agent option; declare each option once",
             ));
         }
+        if is_call_to(expr, "a2a") {
+            if kind == "HttpRouter" {
+                return Err(Error::new_spanned(expr, "HTTP routers cannot declare a2a"));
+            }
+            a2a = Some(parse_a2a(expr)?);
+            continue;
+        }
         if let Expr::Path(p) = expr {
             if p.path.is_ident("ephemeral") {
                 mode = quote! { golem_rust::golem_agentic::golem::agent::common::AgentMode::Ephemeral };
@@ -116,6 +131,8 @@ pub fn parse_agent_definition_attributes(
                 mode =
                     quote! { golem_rust::golem_agentic::golem::agent::common::AgentMode::Durable };
                 agent_is_durable = true;
+                continue;
+            } else if p.path.is_ident("serial") {
                 continue;
             }
         }
@@ -167,6 +184,21 @@ pub fn parse_agent_definition_attributes(
                         "mode must be a string literal",
                     ));
                 }
+            }
+
+            if left.path.is_ident("serial") {
+                if let Expr::Lit(ExprLit {
+                    lit: Lit::Bool(lit),
+                    ..
+                }) = &*assign.right
+                {
+                    serial = lit.value;
+                    continue;
+                }
+                return Err(Error::new_spanned(
+                    &assign.right,
+                    "serial must be a boolean literal",
+                ));
             }
 
             if left.path.is_ident("snapshotting") {
@@ -335,7 +367,232 @@ pub fn parse_agent_definition_attributes(
         http_mount: http_tokens,
         snapshotting,
         snapshotting_enabled,
+        serial,
+        a2a,
     })
+}
+
+/// The `a2a(...)` option of `#[agent_definition]`.
+pub struct ParsedA2a {
+    pub handler: syn::LitStr,
+    accepts: Vec<syn::LitStr>,
+    produces: Vec<syn::LitStr>,
+    skills: Vec<ParsedA2aSkill>,
+}
+
+struct ParsedA2aSkill {
+    id: syn::LitStr,
+    name: syn::LitStr,
+    description: Option<syn::LitStr>,
+    tags: Vec<syn::LitStr>,
+    examples: Vec<syn::LitStr>,
+}
+
+impl ParsedA2a {
+    /// The `a2a` field of the generated `AgentType`.
+    pub fn to_tokens(&self) -> TokenStream {
+        let handler = &self.handler;
+        let accepts = &self.accepts;
+        let produces = &self.produces;
+        let skills = self.skills.iter().map(|skill| {
+            let ParsedA2aSkill {
+                id,
+                name,
+                description,
+                tags,
+                examples,
+            } = skill;
+            let description = match description {
+                Some(description) => quote! { Some(#description.to_string()) },
+                None => quote! { None },
+            };
+            quote! {
+                golem_rust::golem_agentic::golem::agent::common::A2aSkill {
+                    id: #id.to_string(),
+                    name: #name.to_string(),
+                    description: #description,
+                    tags: vec![#(#tags.to_string()),*],
+                    examples: vec![#(#examples.to_string()),*],
+                }
+            }
+        });
+        quote! {
+            Some(golem_rust::golem_agentic::golem::agent::common::A2aDetails {
+                handler: #handler.to_string(),
+                accepts: vec![#(#accepts.to_string()),*],
+                produces: vec![#(#produces.to_string()),*],
+                skills: vec![#(#skills),*],
+            })
+        }
+    }
+}
+
+fn is_call_to(expr: &Expr, name: &str) -> bool {
+    matches!(expr, Expr::Call(call) if matches!(&*call.func, Expr::Path(path) if path.path.is_ident(name)))
+}
+
+/// The `key = value` arguments of `name(...)`, each key at most once.
+fn named_arguments<'a>(
+    call: &'a syn::ExprCall,
+    name: &str,
+    allowed: &[&str],
+) -> Result<Vec<(String, &'a Expr)>, Error> {
+    let mut seen = std::collections::HashSet::new();
+    let mut arguments = Vec::new();
+    for arg in &call.args {
+        let Expr::Assign(assign) = arg else {
+            return Err(Error::new_spanned(
+                arg,
+                format!("{name} takes `key = value` arguments"),
+            ));
+        };
+        let key = match &*assign.left {
+            Expr::Path(path) if path.path.get_ident().is_some() => {
+                path.path.get_ident().unwrap().to_string()
+            }
+            other => {
+                return Err(Error::new_spanned(
+                    other,
+                    format!("{name} takes `key = value` arguments"),
+                ));
+            }
+        };
+        if !allowed.contains(&key.as_str()) {
+            return Err(Error::new_spanned(
+                &assign.left,
+                format!(
+                    "unknown {name} option `{key}`; expected one of: {}",
+                    allowed.join(", ")
+                ),
+            ));
+        }
+        if !seen.insert(key.clone()) {
+            return Err(Error::new_spanned(
+                &assign.left,
+                format!("duplicate {name} option `{key}`"),
+            ));
+        }
+        arguments.push((key, &*assign.right));
+    }
+    Ok(arguments)
+}
+
+fn string_literal(expr: &Expr, what: &str) -> Result<syn::LitStr, Error> {
+    match expr {
+        Expr::Lit(ExprLit {
+            lit: Lit::Str(lit), ..
+        }) => Ok(lit.clone()),
+        other => Err(Error::new_spanned(
+            other,
+            format!("{what} must be a string literal"),
+        )),
+    }
+}
+
+fn string_literals(expr: &Expr, what: &str) -> Result<Vec<syn::LitStr>, Error> {
+    match expr {
+        Expr::Array(ExprArray { elems, .. }) => elems
+            .iter()
+            .map(|elem| string_literal(elem, what))
+            .collect(),
+        other => Err(Error::new_spanned(
+            other,
+            format!("{what} must be an array of string literals"),
+        )),
+    }
+}
+
+fn parse_a2a(expr: &Expr) -> Result<ParsedA2a, Error> {
+    let Expr::Call(call) = expr else {
+        unreachable!("parse_a2a is called on a2a(...) only")
+    };
+    let mut handler = None;
+    let mut accepts = vec![];
+    let mut produces = vec![];
+    let mut skills = vec![];
+    for (key, value) in named_arguments(call, "a2a", &["handler", "accepts", "produces", "skills"])?
+    {
+        match key.as_str() {
+            "handler" => {
+                let lit = string_literal(value, "a2a handler")?;
+                if lit.value().trim().is_empty() {
+                    return Err(Error::new_spanned(lit, "a2a handler must not be empty"));
+                }
+                handler = Some(lit);
+            }
+            "accepts" => accepts = string_literals(value, "a2a accepts")?,
+            "produces" => produces = string_literals(value, "a2a produces")?,
+            _ => skills = parse_a2a_skills(value)?,
+        }
+    }
+    let handler = handler.ok_or_else(|| {
+        Error::new_spanned(
+            call,
+            "a2a requires a handler, such as a2a(handler = \"on_message\")",
+        )
+    })?;
+    Ok(ParsedA2a {
+        handler,
+        accepts,
+        produces,
+        skills,
+    })
+}
+
+fn parse_a2a_skills(expr: &Expr) -> Result<Vec<ParsedA2aSkill>, Error> {
+    let Expr::Array(ExprArray { elems, .. }) = expr else {
+        return Err(Error::new_spanned(
+            expr,
+            "a2a skills must be an array of skill(...) entries",
+        ));
+    };
+    elems
+        .iter()
+        .map(|elem| {
+            let Expr::Call(call) = elem else {
+                return Err(Error::new_spanned(
+                    elem,
+                    "each a2a skill must be skill(id = \"...\", name = \"...\", ...)",
+                ));
+            };
+            if !is_call_to(elem, "skill") {
+                return Err(Error::new_spanned(
+                    &call.func,
+                    "each a2a skill must be skill(id = \"...\", name = \"...\", ...)",
+                ));
+            }
+            let mut id = None;
+            let mut name = None;
+            let mut description = None;
+            let mut tags = vec![];
+            let mut examples = vec![];
+            for (key, value) in named_arguments(
+                call,
+                "skill",
+                &["id", "name", "description", "tags", "examples"],
+            )? {
+                match key.as_str() {
+                    "id" => id = Some(string_literal(value, "skill id")?),
+                    "name" => name = Some(string_literal(value, "skill name")?),
+                    "description" => {
+                        description = Some(string_literal(value, "skill description")?)
+                    }
+                    "tags" => tags = string_literals(value, "skill tags")?,
+                    _ => examples = string_literals(value, "skill examples")?,
+                }
+            }
+            let required = |value: Option<syn::LitStr>, key: &str| {
+                value.ok_or_else(|| Error::new_spanned(call, format!("skill requires `{key}`")))
+            };
+            Ok(ParsedA2aSkill {
+                id: required(id, "id")?,
+                name: required(name, "name")?,
+                description,
+                tags,
+                examples,
+            })
+        })
+        .collect()
 }
 
 struct ParsedHttpMount {
@@ -890,6 +1147,42 @@ mod tests {
         let compiled = compile_exposure_mount(&mount, true).unwrap().to_string();
         assert!(compiled.contains("\"files\""));
         assert!(!compiled.contains("%66"));
+    }
+
+    #[test]
+    fn agents_are_serial_unless_they_opt_out() {
+        for attrs in [
+            quote! {},
+            quote! { durable },
+            quote! { serial },
+            quote! { serial = true },
+            quote! { ephemeral, serial },
+        ] {
+            let parsed =
+                parse_agent_definition_attributes(attrs.clone(), AgentDefinitionKind::Regular)
+                    .unwrap_or_else(|error| panic!("{attrs}: {error}"));
+            assert!(parsed.serial, "{attrs}");
+        }
+        for attrs in [
+            quote! { serial = false },
+            quote! { ephemeral, serial = false },
+        ] {
+            let parsed =
+                parse_agent_definition_attributes(attrs.clone(), AgentDefinitionKind::Regular)
+                    .unwrap_or_else(|error| panic!("{attrs}: {error}"));
+            assert!(!parsed.serial, "{attrs}");
+        }
+        for attrs in [
+            quote! { serial = "true" },
+            quote! { serial = false, serial = true },
+            quote! { serial, serial = true },
+        ] {
+            assert!(
+                parse_agent_definition_attributes(attrs.clone(), AgentDefinitionKind::Regular)
+                    .is_err(),
+                "{attrs}"
+            );
+        }
     }
 
     #[test]

@@ -59,6 +59,7 @@ async fn open_input_session(
         &component,
         &target,
         &caller,
+        "StreamingRpcCaller",
         fingerprint,
         &IdempotencyKey::fresh(),
         "consume",

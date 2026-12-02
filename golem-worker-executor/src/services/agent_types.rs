@@ -431,9 +431,11 @@ mod cache_tests {
                     methods: vec![],
                     dependencies: vec![],
                     mode: golem_common::model::agent::AgentMode::Durable,
+                    serial: true,
                     http_mount: None,
                     snapshotting: Snapshotting::Disabled(golem_schema::Empty {}),
                     config: vec![],
+                    a2a: None,
                 },
                 implemented_by: RegisteredAgentTypeImplementer {
                     component_id: ComponentId::new(),

@@ -42,8 +42,56 @@ struct PreparedRead {
     replay_slot: Option<OwnedSemaphorePermit>,
     observer: Option<InputReadObserver>,
     observation: StreamConsumerObservation,
+    consumer: ConsumingObservation,
     from_journal: bool,
     recorded_index: Option<OplogIndex>,
+}
+
+/// The observation that a prepared read records at its guest boundary. A guest read prepared in
+/// one invocation can be delivered in a later one, so the read that delivers it decides the
+/// observation, before its observer can record it. In replay the delivering read must match the
+/// observation recorded at that boundary.
+#[derive(Clone)]
+struct ConsumingObservation {
+    delivered: Arc<std::sync::Mutex<StreamConsumerObservation>>,
+    recorded: Option<StreamConsumerObservation>,
+}
+
+impl ConsumingObservation {
+    /// The observation of a read prepared with `prepared`, until a read delivers it.
+    fn new(prepared: StreamConsumerObservation) -> Self {
+        Self {
+            delivered: Arc::new(std::sync::Mutex::new(prepared)),
+            recorded: None,
+        }
+    }
+
+    /// The same observation, which replay recorded as `recorded`.
+    fn recorded_as(self, recorded: StreamConsumerObservation) -> Self {
+        Self {
+            recorded: Some(recorded),
+            ..self
+        }
+    }
+
+    /// Delivers the read to a read with `observation`. Returns `false`, and changes nothing,
+    /// when `observation` differs from the recorded one.
+    fn deliver(&self, observation: &StreamConsumerObservation) -> bool {
+        if self
+            .recorded
+            .as_ref()
+            .is_some_and(|recorded| recorded != observation)
+        {
+            return false;
+        }
+        *self.delivered.lock().unwrap() = observation.clone();
+        true
+    }
+
+    /// The observation the read records.
+    fn delivered(&self) -> StreamConsumerObservation {
+        self.delivered.lock().unwrap().clone()
+    }
 }
 
 /// Keeps the consumer binding across invocations while obtaining physical attribution from
@@ -116,9 +164,7 @@ impl<U: 'static, Ctx: WorkerCtx> StreamProducer<U> for AttachmentInputProducer<U
         let observation = if host {
             StreamConsumerObservation::Host
         } else {
-            StreamConsumerObservation::Guest {
-                parent_start_index: ctx.entity_parent_start_index(),
-            }
+            ctx.guest_stream_observation()
         };
         let ordinal = self.ordinal.load(Ordering::Acquire);
         let recorded = ctx.state.replay_state.tool_attachment_observation(
@@ -178,6 +224,7 @@ impl<U: 'static, Ctx: WorkerCtx> StreamProducer<U> for AttachmentInputProducer<U
                     guest_order: ctx.guest_read_order(),
                     runtime: ctx.runtime_suspension.clone(),
                     activity: ctx.tail_work_tracker().activity(),
+                    incomplete_body: ctx.incomplete_entity_body(),
                     runtime_teardown: ctx.stream_runtime_teardown_probe(),
                     cleanup_sink: ctx
                         .state
@@ -196,6 +243,7 @@ impl<U: 'static, Ctx: WorkerCtx> StreamProducer<U> for AttachmentInputProducer<U
                     attempt: self.attempt.clone(),
                     parent: ctx.entity_parent_start_index(),
                     observation: observation.clone(),
+                    consumer: ConsumingObservation::new(observation.clone()),
                     recorded,
                     live,
                     replay_slot: self.replay_slot.clone(),
@@ -216,7 +264,7 @@ impl<U: 'static, Ctx: WorkerCtx> StreamProducer<U> for AttachmentInputProducer<U
             let prepared = prepared.map_err(|_| {
                 wasmtime::Error::msg("attachment observation preparation stopped")
             })??;
-            if prepared.observation == observation {
+            if prepared.observation.same_read_boundary(&observation) {
                 break prepared;
             }
             if prepared.recorded_index.is_some() || !host || prepared.observer.is_none() {
@@ -227,6 +275,16 @@ impl<U: 'static, Ctx: WorkerCtx> StreamProducer<U> for AttachmentInputProducer<U
             prepared.observer.unwrap()(TerminalConsumption::NotDelivered)?;
             retained_item = Some(prepared.item);
         };
+        // A guest read prepared in one invocation can be delivered in a later one: it records,
+        // and replay checks, the invocation that consumes it.
+        if !prepared.consumer.deliver(&observation) {
+            let ctx = (self.getter)(store.data_mut());
+            return Poll::Ready(Err(ctx
+                .state
+                .replay_state
+                .fail_stream_observation(prepared.recorded_index.unwrap_or(OplogIndex::NONE))
+                .into()));
+        }
         let PreparedRead {
             item,
             replay_slot,
@@ -294,6 +352,7 @@ struct PrepareAttachmentObservation<Ctx: WorkerCtx> {
     attempt: Arc<AtomicU64>,
     parent: Option<OplogIndex>,
     observation: StreamConsumerObservation,
+    consumer: ConsumingObservation,
     recorded: Option<(OplogIndex, Option<(OplogIndex, u64)>)>,
     live: Option<AttachmentStreamRead>,
     replay_slot: Arc<Semaphore>,
@@ -320,6 +379,7 @@ impl<Ctx: WorkerCtx> PrepareAttachmentObservation<Ctx> {
         } else {
             None
         };
+        let mut consumer = self.consumer.clone();
         let (item, outcome) = if let Some((original, boundary)) = self.recorded {
             let (_, read, payload) = self
                 .delivery
@@ -331,11 +391,12 @@ impl<Ctx: WorkerCtx> PrepareAttachmentObservation<Ctx> {
                 .await?;
             if let Some((index, _)) = boundary {
                 let entry = self.oplog.read(index).await?;
-                if read.observation != self.observation
+                if !read.observation.same_read_boundary(&self.observation)
                     || entry.entity_parent_start_index() != self.parent
                 {
                     return Err(self.delivery.replay.fail_stream_observation(index).into());
                 }
+                consumer = consumer.recorded_as(read.observation.clone());
             }
             let item = match &read.outcome {
                 ToolAttachmentReadOutcome::TypedChunk(end) => AttachmentStreamRead::Chunk {
@@ -417,10 +478,12 @@ impl<Ctx: WorkerCtx> PrepareAttachmentObservation<Ctx> {
         // eagerly, because `DurableOnly` does not commit an ephemeral oplog.
         let commit_eagerly = self.observation == StreamConsumerObservation::Host
             || self.worker.agent_mode() != AgentMode::Durable;
+        let delivered = consumer.clone();
         let prepare_live = async move {
             let enqueue: EnqueueInputObservation = Box::new(move || {
                 let mut observation = observation;
                 observation.read_attempt_ordinal = self.attempt.load(Ordering::Acquire) - 1;
+                observation.observation = delivered.delivered();
                 let receipt = self.oplog.enqueue_add(OplogEntry::ToolAttachmentRead {
                     timestamp: Timestamp::now_utc(),
                     entity_parent_start_index: self.parent,
@@ -448,6 +511,7 @@ impl<Ctx: WorkerCtx> PrepareAttachmentObservation<Ctx> {
                 replay_slot,
                 observer: None,
                 observation: self.observation,
+                consumer,
                 from_journal: self.recorded.is_some(),
                 recorded_index,
             }));
@@ -467,6 +531,7 @@ impl<Ctx: WorkerCtx> PrepareAttachmentObservation<Ctx> {
             replay_slot,
             observer: Some(observer),
             observation: self.observation,
+            consumer,
             from_journal: self.recorded.is_some(),
             recorded_index,
         })) && !teardown()
@@ -558,6 +623,7 @@ impl NativeAttachmentInput {
                     attempt: self.attempt.clone(),
                     parent: ctx.entity_parent_start_index(),
                     observation: StreamConsumerObservation::Host,
+                    consumer: ConsumingObservation::new(StreamConsumerObservation::Host),
                     recorded,
                     live,
                     replay_slot: self.replay_slot.clone(),
@@ -567,6 +633,7 @@ impl NativeAttachmentInput {
                         guest_order: None,
                         runtime: ctx.runtime_suspension.clone(),
                         activity: ctx.tail_work_tracker().activity(),
+                        incomplete_body: ctx.incomplete_entity_body(),
                         runtime_teardown: ctx.stream_runtime_teardown_probe(),
                         cleanup_sink: ctx
                             .state

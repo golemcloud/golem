@@ -42,6 +42,7 @@ mod tool_attachment {
             logical_invocation: uuid::Uuid::from_u128(0x0123456789abcdef_fedcba9876543210).into(),
             observation: StreamConsumerObservation::Guest {
                 parent_start_index: Some(index(3)),
+                invocation: None,
             },
             ordinal: 3,
             read_attempt_ordinal: 7,
@@ -222,6 +223,7 @@ mod tool_attachment {
         replacement.read_attempt_ordinal = 2;
         replacement.observation = StreamConsumerObservation::Guest {
             parent_start_index: Some(index(16)),
+            invocation: None,
         };
         assert_eq!(history.validate_read(index(20), &replacement), Ok(()));
         history.observations.insert(index(20), replacement.clone());
@@ -249,6 +251,7 @@ mod tool_attachment {
         let mut invalid_original = read.clone();
         invalid_original.observation = StreamConsumerObservation::Guest {
             parent_start_index: Some(index(11)),
+            invocation: None,
         };
         history.observations.insert(index(10), invalid_original);
         assert_eq!(
@@ -824,7 +827,7 @@ mod tool_attachment {
 use super::{
     HostRequestGolemApiGetAgents, HostRequestGolemApiRevertAgent,
     HostRequestGolemContextSpanAttributes, HostRequestGolemContextSpanResource,
-    HostRequestGolemRpcAsyncInvokeRejection, HostRequestGolemRpcInvoke, HostResponseGolemApiAgents,
+    HostRequestGolemRpcInvoke, HostResponseGolemApiAgents,
 };
 use crate::model::agent::{
     AgentTypeName, ResolvedRevert, RevertLastInvocations, RevertToOplogIndex, RevertWorkerTarget,
@@ -846,17 +849,16 @@ use crate::model::oplog::payload::types::{
 use crate::model::oplog::raw_types::SpanData;
 use crate::model::oplog::types::{
     SerializableCustomToolError, SerializableDateTime, SerializableEntityBodyExecution,
-    SerializableFileTimes, SerializableHttpErrorCode, SerializableHttpMethod,
+    SerializableFileKind, SerializableFileStat, SerializableHttpErrorCode, SerializableHttpMethod,
     SerializableIpAddress, SerializableIpAddresses, SerializableP3FileSystemError,
     SerializableP3FsErrorCode, SerializableP3HttpBodyChunk, SerializableP3HttpClientSend,
     SerializableP3HttpClientSendResult, SerializableP3HttpConsumeBodyResult,
     SerializableP3HttpRequestBodyFrame, SerializableP3HttpRequestOptions, SerializableP3HttpScheme,
     SerializableP3IpSocketAddress, SerializableP3SocketErrorCode, SerializableP3TcpChunk,
     SerializableP3UdpDatagram, SerializableP3UdpEndpoint, SerializableResponseHeaders,
-    SerializableRpcError, SerializableScheduleId, SerializableStreamError,
-    SerializableToolAdmissionRefusal, SerializableToolError, SerializableToolInvocationResult,
-    SerializableToolOperationTerminal, SerializableToolResultValue, SerializableToolRpcError,
-    SerializableToolStructuredResult,
+    SerializableRpcError, SerializableToolAdmissionRefusal, SerializableToolError,
+    SerializableToolInvocationResult, SerializableToolOperationTerminal,
+    SerializableToolResultValue, SerializableToolRpcError, SerializableToolStructuredResult,
 };
 use crate::model::oplog::{
     HostPayloadPair, HostRequest, HostRequestCliEnvironmentGetEnvironment,
@@ -873,20 +875,20 @@ use crate::model::oplog::{
     HostResponseCliEnvironmentGetEnvironment, HostResponseEntityInvocation,
     HostResponseGolemAgentAgentType, HostResponseGolemApiOplogChunk,
     HostResponseGolemApiOplogEntries, HostResponseGolemApiUnit,
-    HostResponseGolemRpcScheduledInvocation, HostResponseGolemRpcScheduledInvocationCompat,
-    HostResponseGolemToolInvokeResult, HostResponseGolemToolResponseSecretHoldAdmission,
-    HostResponseGolemToolTool, HostResponseGolemToolTools, HostResponseGolemToolUnitOrFailure,
-    HostResponseKVDelete, HostResponseKVGet, HostResponseKVUnit,
-    HostResponseMonotonicClockTimestamp, HostResponseP3BlobstoreIncomingValueStream,
-    HostResponseP3FileSystemStat, HostResponseP3FileSystemWriteAdmission,
-    HostResponseP3HttpClientConsumeBodyChunk, HostResponseP3HttpClientConsumeBodyResult,
-    HostResponseP3HttpClientRequestBodyTransmission, HostResponseP3HttpClientSendResult,
-    HostResponseP3KeyvalueIncomingValueStream, HostResponseP3MonotonicClockUnit,
-    HostResponseP3SocketsTcpAcquire, HostResponseP3SocketsTcpReceive,
-    HostResponseP3SocketsTcpReceiveChunk, HostResponseP3SocketsTcpSend,
-    HostResponseP3SocketsTcpSendChunk, HostResponseP3SocketsUdpReceive,
-    HostResponseP3SocketsUdpSend, HostResponsePermissionCheck, HostResponseRandomBytes,
-    HostResponseRandomSeed, HostResponseRandomU64, HostResponseWallClock, host_functions,
+    HostResponseGolemRpcInvocationAccepted, HostResponseGolemToolInvokeResult,
+    HostResponseGolemToolResponseSecretHoldAdmission, HostResponseGolemToolTool,
+    HostResponseGolemToolTools, HostResponseGolemToolUnitOrFailure, HostResponseKVDelete,
+    HostResponseKVGet, HostResponseKVUnit, HostResponseMonotonicClockTimestamp,
+    HostResponseP3BlobstoreIncomingValueStream, HostResponseP3FileSystemStat,
+    HostResponseP3FileSystemWriteAdmission, HostResponseP3HttpClientConsumeBodyChunk,
+    HostResponseP3HttpClientConsumeBodyResult, HostResponseP3HttpClientRequestBodyTransmission,
+    HostResponseP3HttpClientSendResult, HostResponseP3KeyvalueIncomingValueStream,
+    HostResponseP3MonotonicClockUnit, HostResponseP3SocketsTcpAcquire,
+    HostResponseP3SocketsTcpReceive, HostResponseP3SocketsTcpReceiveChunk,
+    HostResponseP3SocketsTcpSend, HostResponseP3SocketsTcpSendChunk,
+    HostResponseP3SocketsUdpReceive, HostResponseP3SocketsUdpSend, HostResponsePermissionCheck,
+    HostResponseRandomBytes, HostResponseRandomSeed, HostResponseRandomU64, HostResponseWallClock,
+    host_functions,
 };
 use crate::model::{AgentFingerprint, AgentId, IdempotencyKey, InvocationId, OplogIndex};
 use crate::model::{ScanCursor, Timestamp};
@@ -927,6 +929,41 @@ fn installed_child_persistence_has_a_distinct_host_function_name() {
     let bytes = desert_rust::serialize_to_byte_vec(&function_name).unwrap();
     let decoded: HostFunctionName = desert_rust::deserialize(&bytes).unwrap();
     assert_eq!(decoded, function_name);
+}
+
+#[test]
+fn http_request_write_acknowledgements_roundtrip() {
+    use super::types::SerializableP3HttpWriteOutcome;
+    use super::{HostRequestP3HttpRequestBodyWrite, HostResponseP3HttpRequestBodyWrite};
+
+    for outcome in [
+        SerializableP3HttpWriteOutcome::Completed(11),
+        SerializableP3HttpWriteOutcome::Cancelled(3),
+        SerializableP3HttpWriteOutcome::Dropped(0),
+    ] {
+        let request = HostRequestP3HttpRequestBodyWrite {
+            sequence: 7,
+            offered: 19,
+            outcome,
+        };
+        let response = HostResponseP3HttpRequestBodyWrite {};
+        assert_host_payload_pair_roundtrip::<host_functions::P3HttpRequestContentsWrite>(
+            request.clone(),
+            response.clone(),
+        );
+        assert_host_payload_pair_schema_roundtrip::<host_functions::P3HttpRequestContentsWrite>(
+            request.clone(),
+            response.clone(),
+        );
+        assert_host_payload_pair_roundtrip::<host_functions::P3HttpRequestTrailersWrite>(
+            request.clone(),
+            response.clone(),
+        );
+        assert_host_payload_pair_schema_roundtrip::<host_functions::P3HttpRequestTrailersWrite>(
+            request.clone(),
+            response,
+        );
+    }
 }
 
 #[test]
@@ -1020,63 +1057,32 @@ fn rpc_durable_request_captures_scope_card_and_logical_streaming_origin_determin
 }
 
 #[test]
-fn async_rpc_rejection_request_roundtrips_stable_identity() {
-    let request = HostRequestGolemRpcAsyncInvokeRejection {
-        remote_agent_id: AgentId::from_parts(7, 3),
-        idempotency_key: IdempotencyKey::new("rejected-at-42".to_string()),
-        method_name: "increment".to_string(),
-        error: SerializableRpcError::ProtocolError {
-            details: "invalid input".to_string(),
-        },
-    };
-    let bytes = desert_rust::serialize_to_byte_vec(&request).unwrap();
-    let decoded: HostRequestGolemRpcAsyncInvokeRejection =
-        desert_rust::deserialize(&bytes).unwrap();
-    assert_eq!(decoded, request);
-}
-
-#[test]
-fn scheduled_invocation_typed_result_preserves_final_receipt() {
-    let schedule_id = SerializableScheduleId {
-        id: uuid::Uuid::from_u128(0x123456789abcdef00123456789abcdef),
-    };
+fn accepted_invocation_round_trips_its_final_id_and_its_refusal() {
     let invocation_id = crate::model::OwnedInvocationId::internal(
         AgentId::from_parts(7, 1),
         AgentFingerprint(uuid::Uuid::from_u128(42)),
         "run",
         &IdempotencyKey::from("child"),
     );
-    let response: HostResponse = HostResponseGolemRpcScheduledInvocation {
-        schedule_id: schedule_id.clone(),
-        invocation_id: invocation_id.clone(),
-    }
-    .into();
-    let compatible: HostResponse = HostResponseGolemRpcScheduledInvocationCompat {
-        result: Ok((schedule_id.clone(), invocation_id.clone())),
-    }
-    .into();
-
-    assert_eq!(compatible, response);
-    assert_eq!(
-        HostResponseGolemRpcScheduledInvocationCompat::try_from(response).unwrap(),
-        HostResponseGolemRpcScheduledInvocationCompat {
-            result: Ok((schedule_id, invocation_id)),
-        }
-    );
-
     let denied = SerializableRpcError::Denied {
         details: "agent:invoke is not permitted".to_string(),
     };
-    let durable_denial: HostResponse = HostResponseGolemRpcScheduledInvocationCompat {
-        result: Err(denied.clone()),
-    }
-    .into();
-    assert_eq!(
-        HostResponseGolemRpcScheduledInvocationCompat::try_from(durable_denial).unwrap(),
-        HostResponseGolemRpcScheduledInvocationCompat {
+    for accepted in [
+        HostResponseGolemRpcInvocationAccepted {
+            result: Ok(invocation_id),
+        },
+        HostResponseGolemRpcInvocationAccepted {
             result: Err(denied),
-        }
-    );
+        },
+    ] {
+        let response: HostResponse = accepted.clone().into();
+        let encoded = crate::serialization::serialize(&response).unwrap();
+        let decoded: HostResponse = crate::serialization::deserialize(&encoded).unwrap();
+        assert_eq!(
+            HostResponseGolemRpcInvocationAccepted::try_from(decoded).unwrap(),
+            accepted
+        );
+    }
 }
 
 fn datetime_strat()
@@ -1933,7 +1939,10 @@ fn p3_filesystem_host_payload_pairs_roundtrip() {
             path: "/tmp/file.txt".to_string(),
         },
         HostResponseP3FileSystemStat {
-            result: Ok(SerializableFileTimes {
+            result: Ok(SerializableFileStat {
+                kind: SerializableFileKind::RegularFile,
+                link_count: 1,
+                size: 6,
                 data_access_timestamp: Some(SerializableDateTime {
                     seconds: 1,
                     nanoseconds: 2,
@@ -2201,10 +2210,7 @@ fn tool_response_secret_hold_admission_payload_pair_roundtrips() {
         },
     );
     assert_host_payload_pair_roundtrip::<host_functions::GolemToolResponseSecretHoldAdmission>(
-        HostRequestGolemToolResponseSecretHoldAdmission {
-            value,
-            targets: Vec::new(),
-        },
+        HostRequestGolemToolResponseSecretHoldAdmission { value },
         HostResponseGolemToolResponseSecretHoldAdmission { admitted: false },
     );
 }
@@ -2274,12 +2280,16 @@ fn external_durable_stream_payloads_preserve_checkpoints_and_producer_identity()
     };
     use crate::schema::schema_value::SecretValuePayload;
 
-    let auth = Some(SecretValuePayload {
-        secret_id: uuid::Uuid::from_u128(37),
-        config_key: Some(vec!["external".to_string(), "credential".to_string()]),
-        version: 9,
-        resolved_at: jiff::Timestamp::new(1_700_000_000, 0).unwrap(),
-        category: None,
+    let auth = Some(DurableStreamAuth {
+        secret: SecretValuePayload {
+            secret_id: uuid::Uuid::from_u128(37),
+            environment_id: uuid::Uuid::from_u128(38).into(),
+            owner: golem_schema::schema::schema_value::SecretOwner::Environment,
+            config_key: Some(vec!["external".to_string(), "credential".to_string()]),
+            resolved_at: jiff::Timestamp::new(1_700_000_000, 0).unwrap(),
+            category: None,
+        },
+        revision: Ok(crate::model::agent_secret::AgentSecretRevision::INITIAL),
     });
     let reader = HostRequestDurableStreamReaderNew {
         options: DurableStreamReaderOptions {
@@ -2299,10 +2309,28 @@ fn external_durable_stream_payloads_preserve_checkpoints_and_producer_identity()
     let bytes = desert_rust::serialize_to_byte_vec(&HostRequest::from(reader.clone())).unwrap();
     assert_eq!(
         desert_rust::deserialize::<HostRequest>(&bytes).unwrap(),
-        reader.into()
+        reader.clone().into()
+    );
+    let mut refused_reader = reader.clone();
+    refused_reader.auth.as_mut().unwrap().revision = Err(DurableStreamError::new(
+        DurableStreamErrorKind::PermissionDenied,
+        "Durable stream access denied",
+    ));
+    let refused_id = refused_reader
+        .options
+        .resource_id(refused_reader.auth.as_ref())
+        .unwrap();
+    assert_ne!(refused_id, reader_id);
+    assert_host_payload_pair_schema_roundtrip::<host_functions::GolemAgentDurableStreamReaderNew>(
+        refused_reader,
+        HostResponseDurableStreamResource {
+            resource_id: refused_id,
+        },
     );
     let read = HostRequestDurableStreamRead {
         resource_id: reader_id,
+        options: reader.options,
+        auth: reader.auth,
         checkpoint: DurableStreamCheckpoint {
             offset: "opaque-17".to_string(),
             cursor: Some("cursor-23".to_string()),
@@ -2349,10 +2377,12 @@ fn external_durable_stream_payloads_preserve_checkpoints_and_producer_identity()
     let bytes = desert_rust::serialize_to_byte_vec(&HostRequest::from(writer.clone())).unwrap();
     assert_eq!(
         desert_rust::deserialize::<HostRequest>(&bytes).unwrap(),
-        writer.into()
+        writer.clone().into()
     );
     let append = HostRequestDurableStreamAppend {
         resource_id: writer_id,
+        options: writer.options,
+        auth: writer.auth,
         payload: DurableStreamAppendPayload::Json(vec![
             "[7,3]".to_string(),
             "9007199254740993".to_string(),
@@ -2385,19 +2415,39 @@ fn external_durable_stream_resource_identity_covers_descriptor_and_pinned_creden
     };
     let auth = SecretValuePayload {
         secret_id: uuid::Uuid::from_u128(37),
+        environment_id: uuid::Uuid::from_u128(38).into(),
+        owner: golem_schema::schema::schema_value::SecretOwner::Environment,
         config_key: Some(vec!["external".into(), "credential".into()]),
-        version: 9,
         resolved_at: jiff::Timestamp::new(1_700_000_000, 0).unwrap(),
         category: Some("streams".into()),
     };
-    let id = reader.resource_id(Some(&auth)).unwrap();
-    let mut reconstructed_auth = auth.clone();
-    reconstructed_auth.resolved_at += jiff::SignedDuration::from_secs(123);
+    let descriptor = DurableStreamAuth {
+        secret: auth.clone(),
+        revision: Ok(crate::model::agent_secret::AgentSecretRevision::INITIAL),
+    };
+    let id = reader.resource_id(Some(&descriptor)).unwrap();
+    let mut reconstructed_auth = descriptor.clone();
+    reconstructed_auth.secret.resolved_at += jiff::SignedDuration::from_secs(123);
     assert_eq!(reader.resource_id(Some(&reconstructed_auth)).unwrap(), id);
     assert_ne!(reader.resource_id(None).unwrap(), id);
+    reconstructed_auth.revision = Ok(crate::model::agent_secret::AgentSecretRevision::INITIAL
+        .next()
+        .unwrap());
+    assert_ne!(reader.resource_id(Some(&reconstructed_auth)).unwrap(), id);
+    reconstructed_auth.revision = Err(DurableStreamError::new(
+        DurableStreamErrorKind::Unavailable,
+        "unavailable",
+    ));
+    assert_ne!(reader.resource_id(Some(&reconstructed_auth)).unwrap(), id);
     for altered in [
         SecretValuePayload {
-            version: 10,
+            environment_id: uuid::Uuid::from_u128(39).into(),
+            ..auth.clone()
+        },
+        SecretValuePayload {
+            owner: golem_schema::schema::schema_value::SecretOwner::Tool {
+                tool_name: "other".into(),
+            },
             ..auth.clone()
         },
         SecretValuePayload {
@@ -2413,6 +2463,10 @@ fn external_durable_stream_resource_identity_covers_descriptor_and_pinned_creden
             ..auth.clone()
         },
     ] {
+        let altered = DurableStreamAuth {
+            secret: altered,
+            ..descriptor.clone()
+        };
         assert_ne!(reader.resource_id(Some(&altered)).unwrap(), id);
     }
     for altered in [
@@ -2429,7 +2483,7 @@ fn external_durable_stream_resource_identity_covers_descriptor_and_pinned_creden
             ..reader.clone()
         },
     ] {
-        assert_ne!(altered.resource_id(Some(&auth)).unwrap(), id);
+        assert_ne!(altered.resource_id(Some(&descriptor)).unwrap(), id);
     }
     let writer = DurableStreamWriterOptions {
         url: reader.url,
@@ -2438,7 +2492,7 @@ fn external_durable_stream_resource_identity_covers_descriptor_and_pinned_creden
         producer_epoch: 13,
         timeout_ms: reader.timeout_ms,
     };
-    let writer_id = writer.resource_id(Some(&auth)).unwrap();
+    let writer_id = writer.resource_id(Some(&descriptor)).unwrap();
     assert_ne!(writer_id, id);
     for altered in [
         DurableStreamWriterOptions {
@@ -2462,7 +2516,7 @@ fn external_durable_stream_resource_identity_covers_descriptor_and_pinned_creden
             ..writer.clone()
         },
     ] {
-        assert_ne!(altered.resource_id(Some(&auth)).unwrap(), writer_id);
+        assert_ne!(altered.resource_id(Some(&descriptor)).unwrap(), writer_id);
     }
 }
 
@@ -2845,6 +2899,7 @@ fn tool_operation_terminal_is_schema_native_and_excludes_output_attachments() {
             consumer_read_ordinal: 11,
             observation: StreamConsumerObservation::Guest {
                 parent_start_index: Some(crate::base_model::OplogIndex::from_u64(23)),
+                invocation: None,
             },
         },
         SerializableToolAdmissionRefusal::BeforeAttachmentDisposal {
@@ -3193,14 +3248,6 @@ proptest! {
         let bytes = desert_rust::serialize_to_byte_vec(&serialized).unwrap();
         let deserialized: SerializableIpAddress = desert_rust::deserialize(&bytes).unwrap();
         prop_assert_eq!(serialized, deserialized);
-    }
-
-    #[test]
-    fn roundtrip_stream_error_closed(_dummy in Just(())) {
-        let original = StreamError::Closed;
-        let serializable: SerializableStreamError = original.into();
-        let roundtripped: StreamError = serializable.into();
-        prop_assert!(matches!(roundtripped, StreamError::Closed));
     }
 
     #[test]

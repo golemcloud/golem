@@ -25,6 +25,7 @@ use golem_service_base::service::compiled_component::CompiledComponentServiceCon
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 mod filesystem;
@@ -83,11 +84,10 @@ mod tests;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GolemConfig {
     /// The installation's Golem issuer: the issuer of the identities of its agents, tools and
-    /// accounts. It is not configured here: the registry service keeps it in its database, and the
-    /// executor asks the registry for it at start and stores it here. Code that embeds the
-    /// executor without a registry (the tests) sets it before the start.
+    /// accounts. Registration supplies the registry's value before any agent runs. Configuration
+    /// clones share the pinned issuer. Single-shard embedders set it before startup.
     #[serde(skip)]
-    pub golem_issuer: Option<GolemIssuer>,
+    pub golem_issuer: Arc<OnceLock<GolemIssuer>>,
     pub tracing: TracingConfig,
     pub tracing_file_name_with_port: bool,
     pub key_value_storage: KeyValueStorageConfig,
@@ -167,15 +167,19 @@ pub struct GolemConfig {
 }
 
 impl GolemConfig {
-    /// Stores the installation's Golem issuer, which the registry service gave at start.
+    /// Pins the installation's issuer for an embedded executor before startup.
     pub fn set_golem_issuer(&mut self, golem_issuer: GolemIssuer) {
-        self.golem_issuer = Some(golem_issuer);
+        let pinned = self.golem_issuer.get_or_init(|| golem_issuer.clone());
+        assert_eq!(
+            pinned, &golem_issuer,
+            "the pinned Golem issuer cannot change"
+        );
     }
 
-    /// The issuer that `set_golem_issuer` stored at start.
+    /// The issuer pinned by registration or supplied by the embedder.
     pub fn resolved_golem_issuer(&self) -> &GolemIssuer {
-        self.golem_issuer.as_ref().expect(
-            "the Golem issuer is resolved by bootstrap_and_run_worker_executor before any agent runs",
+        self.golem_issuer.get().expect(
+            "the Golem issuer must be pinned by registration or the embedder before any agent runs",
         )
     }
 }
@@ -186,11 +190,11 @@ impl SafeDisplay for GolemConfig {
 
         let mut result = String::new();
 
-        let _ = match &self.golem_issuer {
+        let _ = match self.golem_issuer.get() {
             Some(golem_issuer) => writeln!(&mut result, "golem issuer: {golem_issuer}"),
             None => writeln!(
                 &mut result,
-                "golem issuer: asked from the registry at start"
+                "golem issuer: supplied by shard manager registration"
             ),
         };
         let _ = writeln!(&mut result, "tracing:");
@@ -427,7 +431,7 @@ impl SafeDisplay for GolemConfig {
 impl Default for GolemConfig {
     fn default() -> Self {
         Self {
-            golem_issuer: None,
+            golem_issuer: Arc::new(OnceLock::new()),
             tracing: TracingConfig::local_dev("worker-executor"),
             tracing_file_name_with_port: true,
             key_value_storage: KeyValueStorageConfig::default(),
@@ -560,6 +564,13 @@ impl GolemConfig {
 impl HasConfigExamples<GolemConfig> for GolemConfig {
     fn examples() -> Vec<ConfigExample<GolemConfig>> {
         vec![
+            (
+                "with s3 blob storage",
+                Self {
+                    blob_storage: BlobStorageConfig::default_s3(),
+                    ..Self::default()
+                },
+            ),
             (
                 "with dual-stack listeners and an advertised executor address",
                 Self {

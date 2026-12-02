@@ -22,7 +22,9 @@ use super::{
 use crate::model::public_oplog::with_expected_request;
 use crate::services::{HasAgentTypesService, HasComponentService, HasOplogService};
 use golem_common::model::agent::{AgentKey, ParsedAgentKey};
+use golem_common::model::oplog::OplogIndex;
 use golem_common::model::type_id::TypeId;
+use tracing::warn;
 
 impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 'static>
     WorkerExecutorImpl<Ctx, Svcs>
@@ -30,7 +32,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
     pub(super) async fn get_agent_metadata_internal(
         &self,
         request: golem::workerexecutor::v1::GetAgentMetadataRequest,
-    ) -> Result<golem::worker::AgentMetadata, WorkerExecutorError> {
+    ) -> Result<(golem::worker::AgentMetadata, Option<OplogIndex>), WorkerExecutorError> {
         let owned_agent_id =
             extract_owned_agent_id(&request, |r| &r.agent_id, |r| &r.environment_id)?;
         self.ensure_worker_belongs_to_this_executor(&owned_agent_id)?;
@@ -41,16 +43,29 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                 owned_agent_id.agent_id(),
             ))?;
 
+        let retained_start = if request.include_retained_start {
+            Some(
+                self.oplog_service()
+                    .retention(&owned_agent_id, metadata.agent_mode)
+                    .await?
+                    .start(),
+            )
+        } else {
+            None
+        };
         let last_error_and_retry_count = Ctx::get_last_error_and_retry_count(
             self,
             &owned_agent_id,
             metadata.agent_mode,
             &metadata.last_known_status,
         )
-        .await;
+        .await?;
 
         let metadata = self.with_expected_requests(metadata).await;
-        Self::create_proto_metadata(metadata, last_error_and_retry_count)
+        Ok((
+            Self::create_proto_metadata(metadata, last_error_and_retry_count)?,
+            retained_start,
+        ))
     }
 
     /// Resolves a key to the current agent that owns it. It never creates an agent. An agent at
@@ -180,13 +195,27 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         let mut result = Vec::new();
 
         for worker_metadata in listing.agents {
-            let last_error_and_retry_count = Ctx::get_last_error_and_retry_count(
+            let owned_agent_id = worker_metadata.owned_agent_id();
+            // An agent whose error history does not read is listed with its status and no last
+            // error. The other agents of the page are not affected.
+            let last_error_and_retry_count = match Ctx::get_last_error_and_retry_count(
                 self,
-                &worker_metadata.owned_agent_id(),
+                &owned_agent_id,
                 worker_metadata.agent_mode,
                 &worker_metadata.last_known_status,
             )
-            .await;
+            .await
+            {
+                Ok(last_error) => last_error,
+                Err(unreadable) => {
+                    warn!(
+                        agent_id = %owned_agent_id,
+                        transient = unreadable.is_transient(),
+                        "The last error of the agent does not read; listing the agent without it"
+                    );
+                    None
+                }
+            };
             let worker_metadata = self.with_expected_requests(worker_metadata).await;
             let metadata =
                 Self::create_proto_metadata(worker_metadata, last_error_and_retry_count)?;

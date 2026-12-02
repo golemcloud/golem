@@ -67,12 +67,13 @@ use tonic::server::NamedService;
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
-/// Serves and counts the supported calls to the leader.
+/// Serves routing, deregistration, registration and quota calls.
 #[derive(Clone, Default)]
 struct FakeLeader {
     calls: Arc<AtomicUsize>,
     /// Delays the next supported response by this much, once.
     delay_next: Arc<Mutex<Option<Duration>>>,
+    issuer: Arc<Mutex<String>>,
 }
 
 async fn delay_reply(delay_next: &Mutex<Option<Duration>>) {
@@ -132,7 +133,24 @@ impl ShardManagerService for FakeLeader {
         &self,
         _: Request<RegisterRequest>,
     ) -> Result<Response<RegisterResponse>, Status> {
-        Err(Status::unimplemented("register"))
+        Ok(Response::new(RegisterResponse {
+            result: Some(
+                golem_api_grpc::proto::golem::shardmanager::v1::register_response::Result::Success(
+                    golem_api_grpc::proto::golem::shardmanager::v1::RegisterSuccess {
+                        number_of_shards: 8,
+                        shard_epochs: vec![],
+                        executor_count: 2,
+                        lease_ttl: Some(prost_types::Duration {
+                            seconds: 60,
+                            nanos: 0,
+                        }),
+                        revision: 3,
+                        incarnation_id: Uuid::from_u128(42).to_string(),
+                        golem_issuer: self.issuer.lock().unwrap().clone(),
+                    },
+                ),
+            ),
+        }))
     }
 
     async fn renew_shard_lease(
@@ -247,6 +265,7 @@ struct FakeReplica {
     /// replica through a sequence by call count instead of by time.
     script: Arc<Mutex<std::collections::VecDeque<Mode>>>,
     delay_next: Arc<Mutex<Option<Duration>>>,
+    issuer: Arc<Mutex<String>>,
 }
 
 impl NamedService for FakeReplica {
@@ -369,10 +388,12 @@ async fn run_replica_at(
     let fake = FakeLeader {
         calls: Arc::new(AtomicUsize::new(0)),
         delay_next: delay.clone(),
+        issuer: Arc::new(Mutex::new("https://issuer.golem-test.example".to_string())),
     };
     let replica = FakeReplica {
         mode: Arc::new(Mutex::new(mode)),
         calls: fake.calls.clone(),
+        issuer: fake.issuer.clone(),
         leader: ShardManagerServiceServer::new(fake)
             .accept_compressed(CompressionEncoding::Gzip)
             .send_compressed(CompressionEncoding::Gzip),
@@ -569,6 +590,49 @@ async fn quota_unary_replies_anchor_to_send_before_delayed_receipt() {
     assert_anchor(lease, Duration::from_secs(7), before, "renew");
 
     assert_eq!(leader.calls(), 2);
+    leader.stop().await;
+}
+
+#[test]
+async fn registration_decodes_the_installation_issuer_and_refuses_invalid_issuers() {
+    let leader = run_replica(Mode::Leader).await;
+    let client = client_for(&leader);
+    let endpoint = golem_service_base::clients::shard_manager::ExecutorEndpoint {
+        port: 9000,
+        advertised_ip: None,
+    };
+
+    for issuer in [
+        "https://issuer.golem-test.example",
+        "urn:golem:issuer:12345678-1234-4321-8765-123456789abc",
+    ] {
+        *leader.replica.issuer.lock().unwrap() = issuer.to_string();
+        let registration = client
+            .register(endpoint, None, Uuid::new_v4())
+            .await
+            .unwrap();
+        assert_eq!(registration.golem_issuer.as_str(), issuer);
+        assert_eq!(registration.number_of_shards, 8);
+        assert_eq!(registration.lease.executor_count.get(), 2);
+    }
+
+    for issuer in [
+        "",
+        "http://issuer.golem-test.example",
+        "https://ISSUER.golem-test.example",
+    ] {
+        *leader.replica.issuer.lock().unwrap() = issuer.to_string();
+        let error = client
+            .register(endpoint, None, Uuid::new_v4())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            golem_service_base::clients::shard_manager::ShardManagerError::ConversionError(message)
+                if message.contains("RegisterSuccess.golem_issuer")
+        ));
+    }
+
     leader.stop().await;
 }
 

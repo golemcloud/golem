@@ -1841,6 +1841,7 @@
       "additionalProperties": false,
       "description": "Represents an installed plugin",
       "properties": {
+        "installationName": { "type": "string", "minLength": 1 },
         "account": {
           "type": "string",
           "description": "Account of the plugin"
@@ -1862,6 +1863,7 @@
         }
       },
       "required": [
+        "installationName",
         "name",
         "version"
       ]

@@ -308,7 +308,7 @@ async fn stop_order(
     assert!(
         !entries
             .values()
-            .any(|entry| matches!(entry, OplogEntry::Jump { .. }))
+            .any(|entry| matches!(entry, OplogEntry::Revert { .. }))
     );
     if let Some(deleting) = deleting {
         before_remove.take().unwrap().1.send(()).unwrap();

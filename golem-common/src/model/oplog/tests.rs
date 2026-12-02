@@ -19,7 +19,7 @@ use crate::base_model::caller::{
     Caller, ClaimVisibility, Claims, Pair, Principal, PublicCaller, PublicClaims, PublicPrincipal,
     PublicUserPrincipal, UserPrincipal,
 };
-use crate::base_model::environment_plugin_grant::EnvironmentPluginGrantId;
+use crate::base_model::component::PluginInstallationId;
 use crate::model::card::{
     AccountCardHolder, AgentCardHolder, ApplicationCardHolder, Card, CardHolder, CardId,
     InvocationWalletPin, PublicInvocationWalletPin, WalletVersionToken,
@@ -38,11 +38,12 @@ use crate::model::oplog::public_oplog_entry::{
     CardInstalledParams, CardRevokedCascadeParams, CardRevokedParams, CardTransferConfirmedParams,
     CardTransferStartedParams, CardTransferredParams, CommittedRemoteTransactionParams,
     CreateParams, CreateResourceParams, DeactivatePluginParams, DropResourceParams, EndParams,
-    ErrorParams, ExitedParams, FailedUpdateParams, GrowMemoryParams, InterruptedParams, JumpParams,
-    LogParams, PendingAgentInvocationParams, PendingUpdateParams, PreCommitRemoteTransactionParams,
-    PreRollbackRemoteTransactionParams, RemoveRetryPolicyParams, RestartParams, ResumedParams,
-    RevertParams, RolledBackRemoteTransactionParams, SetRetryPolicyParams, SnapshotConfirmedParams,
-    SnapshotParams, SpanClosedParams, StartParams, SuccessfulUpdateParams, SuspendParams,
+    ErrorParams, ExitedParams, FailedUpdateParams, FilesystemOrderingPointParams, GrowMemoryParams,
+    InterruptedParams, LogParams, PendingAgentInvocationParams, PendingUpdateParams,
+    PreCommitRemoteTransactionParams, PreRollbackRemoteTransactionParams, RemoveRetryPolicyParams,
+    RestartParams, ResumedParams, RevertParams, RolledBackRemoteTransactionParams,
+    SetRetryPolicyParams, SnapshotConfirmedParams, SnapshotParams, SpanClosedParams, StartParams,
+    SuccessfulUpdateParams, SuspendParams,
 };
 use crate::model::oplog::{
     AgentInitializationParameters, AgentInvocationOutputParameters,
@@ -127,7 +128,6 @@ fn durable_function_type_contract() {
             function_name: HostFunctionName::Custom("operation".to_string()),
             invocation_id: None,
             observational_owner: None,
-            driver: None,
             request: None,
             durable_function_type: function_type,
             span_started: None,
@@ -179,7 +179,6 @@ fn start_desert_roundtrip() {
         function_name: HostFunctionName::Custom("operation".to_string()),
         invocation_id: Some(DurableInvocationId::new(OplogIndex::from_u64(300_000), 129)),
         observational_owner: Some(OplogIndex::from_u64(6)),
-        driver: Some(OplogIndex::from_u64(5)),
         request: None,
         durable_function_type: DurableFunctionType::WriteRemote,
         span_started: Some(Box::new(SpanStarted {
@@ -734,7 +733,6 @@ fn observational_start_public_protobuf_roundtrip() {
         function_name: "wasi:http/outgoing-handler::handle".to_string(),
         invocation_id: None,
         observational_owner: Some(owner),
-        driver: None,
         request: None,
         durable_function_type: PublicDurableFunctionType::WriteRemote(Empty {}),
         span_started: None,
@@ -746,32 +744,6 @@ fn observational_start_public_protobuf_roundtrip() {
 }
 
 #[test]
-fn driven_start_public_protobuf_and_json_roundtrip() {
-    let entry = PublicOplogEntry::Start(StartParams {
-        timestamp: Timestamp::now_utc().rounded(),
-        parent_start_index: Some(OplogIndex::from_u64(12)),
-        function_name: "wasi:http/types::incoming-body::read".to_string(),
-        invocation_id: Some(DurableInvocationId::new(OplogIndex::from_u64(10), 2)),
-        observational_owner: None,
-        driver: Some(OplogIndex::from_u64(21)),
-        request: None,
-        durable_function_type: PublicDurableFunctionType::ReadRemote(Empty {}),
-        span_started: None,
-        denial: None,
-    });
-
-    let proto: golem_api_grpc::proto::golem::worker::OplogEntry = entry.clone().try_into().unwrap();
-    assert_eq!(PublicOplogEntry::try_from(proto).unwrap(), entry);
-
-    let json = serde_json::to_value(&entry).unwrap();
-    assert_eq!(json["driver"], serde_json::json!(21));
-    assert_eq!(
-        serde_json::from_value::<PublicOplogEntry>(json).unwrap(),
-        entry
-    );
-}
-
-#[test]
 fn denied_start_public_protobuf_roundtrip() {
     let entry = PublicOplogEntry::Start(StartParams {
         timestamp: Timestamp::now_utc().rounded(),
@@ -779,7 +751,6 @@ fn denied_start_public_protobuf_roundtrip() {
         function_name: "keyvalue::eventual::set".to_string(),
         invocation_id: None,
         observational_owner: None,
-        driver: None,
         request: None,
         durable_function_type: PublicDurableFunctionType::WriteRemote(Empty {}),
         span_started: None,
@@ -828,6 +799,7 @@ fn entity_attribution_public_protobuf_and_json_roundtrip() {
         entry: PublicOplogEntry::RemoveRetryPolicy(RemoveRetryPolicyParams {
             timestamp: Timestamp::now_utc().rounded(),
             name: "policy".to_string(),
+            invocation_id: None,
         }),
     };
 
@@ -878,7 +850,11 @@ fn entity_attribution_public_protobuf_rejects_invalid_start_index() {
 fn entity_attribution_raw_protobuf_roundtrip() {
     let parent_start_index = Some(OplogIndex::from_u64(17));
     let entries = vec![
-        OplogEntry::remove_retry_policy(parent_start_index, "policy".to_string()),
+        OplogEntry::remove_retry_policy(
+            parent_start_index,
+            Some(DurableInvocationId::new(OplogIndex::from_u64(9), 2)),
+            "policy".to_string(),
+        ),
         OplogEntry::Log {
             timestamp: Timestamp::now_utc().rounded(),
             parent_start_index,
@@ -896,7 +872,7 @@ fn entity_attribution_raw_protobuf_roundtrip() {
     }
 
     let mut invalid: golem_api_grpc::proto::golem::worker::RawOplogEntry =
-        OplogEntry::remove_retry_policy(parent_start_index, "policy".to_string())
+        OplogEntry::remove_retry_policy(parent_start_index, None, "policy".to_string())
             .try_into()
             .unwrap();
     invalid.entity_parent_start_index = Some(0);
@@ -984,7 +960,8 @@ fn create_serialization_poem_serde_equivalence() {
         component_size: 100_000_000,
         initial_total_linear_memory_size: 200_000_000,
         initial_active_plugins: BTreeSet::from_iter(vec![PluginInstallationDescription {
-            environment_plugin_grant_id: EnvironmentPluginGrantId::new(),
+            installation_id: PluginInstallationId::new(),
+            installation_name: "test-installation".to_string(),
             plugin_priority: PluginPriority(0),
             plugin_name: "plugin1".to_string(),
             plugin_version: "1".to_string(),
@@ -1237,7 +1214,6 @@ fn start_serialization_poem_serde_equivalence() {
         function_name: "test".to_string(),
         invocation_id: None,
         observational_owner: Some(OplogIndex::from_u64(7)),
-        driver: None,
         request: Some(typed(
             SchemaType::string(),
             SchemaValue::String("test".to_string()),
@@ -1259,7 +1235,6 @@ fn start_with_span_serialization_poem_serde_equivalence() {
         function_name: "rpc".to_string(),
         invocation_id: None,
         observational_owner: None,
-        driver: None,
         request: None,
         durable_function_type: PublicDurableFunctionType::ReadRemote(Empty {}),
         span_started: Some(PublicSpanStarted {
@@ -1325,7 +1300,6 @@ fn start_with_handle_serialization_poem_serde_equivalence() {
         function_name: "golem:rpc/wasm-rpc.{invoke-and-await}".to_string(),
         invocation_id: None,
         observational_owner: None,
-        driver: None,
         request: Some(typed(
             SchemaType::record(vec![
                 nf("uri", SchemaType::string()),
@@ -1355,7 +1329,6 @@ fn start_with_complex_values_serialization_poem_serde_equivalence() {
         function_name: "wasi:keyvalue/store.{get}".to_string(),
         invocation_id: None,
         observational_owner: None,
-        driver: None,
         request: Some(typed(
             SchemaType::record(vec![
                 nf("name", SchemaType::string()),
@@ -1438,7 +1411,6 @@ fn matcher_matches_payload_less_variant_case_name() {
         function_name: "test".to_string(),
         invocation_id: None,
         observational_owner: None,
-        driver: None,
         request: Some(typed(
             SchemaType::variant(vec![vc("none", None), vc("some", Some(SchemaType::u32()))]),
             SchemaValue::Variant(VariantValuePayload {
@@ -1463,7 +1435,6 @@ fn matcher_matches_variant_payload_under_case_path() {
         function_name: "test".to_string(),
         invocation_id: None,
         observational_owner: None,
-        driver: None,
         request: Some(typed(
             SchemaType::variant(vec![vc("none", None), vc("some", Some(SchemaType::u32()))]),
             SchemaValue::Variant(VariantValuePayload {
@@ -1481,10 +1452,92 @@ fn matcher_matches_variant_payload_under_case_path() {
 }
 
 #[test]
+fn secret_disguise_payloads_preserve_identity_and_recorded_holder() {
+    use crate::base_model::oplog::secret::{SecretStandInIdentity, SecretStandInRef};
+    use crate::model::oplog::payload::types::SecretEgressError;
+    use crate::model::oplog::payload::{HostRequestSecretDisguise, HostResponseSecretDisguised};
+    use crate::schema::schema_value::SecretOwner;
+    use crate::schema::{FromSchema, IntoTypedSchemaValue};
+
+    let identity = SecretStandInIdentity {
+        environment_id: Uuid::from_u128(13).into(),
+        owner: SecretOwner::Agent {
+            agent_id: AgentId::from_parts(3, 7).as_uuid(),
+            fingerprint: Uuid::from_u128(29),
+        },
+        secret_id: Uuid::from_u128(31),
+    };
+    let request = HostRequestSecretDisguise {
+        identity: identity.clone(),
+        config_key: Some(vec!["service".into(), "token".into()]),
+    };
+    let typed = request.clone().into_typed_schema_value().unwrap();
+    assert_eq!(
+        HostRequestSecretDisguise::from_value(typed.value()).unwrap(),
+        request
+    );
+    let restored: HostRequestSecretDisguise =
+        crate::serialization::deserialize(&crate::serialization::serialize(&request).unwrap())
+            .unwrap();
+    assert_eq!(restored, request);
+
+    let reference = SecretStandInRef {
+        holder_environment_id: Uuid::from_u128(37).into(),
+        holder: AgentId::from_parts(5, 11),
+        identity,
+        path: vec!["service".into(), "token".into()],
+    };
+    for result in [
+        Ok(reference),
+        Err(SecretEgressError::UnsupportedInvocation),
+        Err(SecretEgressError::UnsupportedOwner),
+        Err(SecretEgressError::InvalidHandle),
+        Err(SecretEgressError::HoldDenied),
+        Err(SecretEgressError::NetworkDenied),
+        Err(SecretEgressError::Unavailable),
+        Err(SecretEgressError::DestinationRejected),
+        Err(SecretEgressError::StandInUnavailable),
+    ] {
+        let response = HostResponseSecretDisguised { result };
+        let typed = response.clone().into_typed_schema_value().unwrap();
+        assert_eq!(
+            HostResponseSecretDisguised::from_value(typed.value()).unwrap(),
+            response
+        );
+        let restored: HostResponseSecretDisguised =
+            crate::serialization::deserialize(&crate::serialization::serialize(&response).unwrap())
+                .unwrap();
+        assert_eq!(restored, response);
+    }
+}
+
+#[test]
+fn matcher_matches_secret_stand_in_hint_names_and_path() {
+    let entry = PublicOplogEntry::SecretStandInCreated(
+        crate::model::oplog::public_oplog_entry::SecretStandInCreatedParams {
+            timestamp: Timestamp::now_utc().rounded(),
+            secret: "‹secret service.token›".to_string(),
+        },
+    );
+    for query in [
+        "secret-stand-in-created",
+        "secretstandincreated",
+        "secret:service.token",
+    ] {
+        assert!(entry.matches(&Query::parse(query).unwrap()), "{query}");
+    }
+    assert!(!entry.matches(&Query::parse("secret:other.token").unwrap()));
+}
+
+#[test]
 fn matcher_matches_secret_reveal_request_payload() {
     let secret_id = Uuid::parse_str("00000000-0000-0000-0000-000000000123").unwrap();
     let request = HostRequestSecretReveal {
-        secret_id,
+        identity: crate::base_model::oplog::secret::SecretStandInIdentity {
+            environment_id: crate::model::environment::EnvironmentId(Uuid::nil()),
+            owner: golem_schema::schema::schema_value::SecretOwner::Environment,
+            secret_id,
+        },
         expected_type: SchemaGraph::anonymous(SchemaType::string()),
     }
     .into_typed_schema_value()
@@ -1496,7 +1549,6 @@ fn matcher_matches_secret_reveal_request_payload() {
         function_name: "golem::secrets::reveal".to_string(),
         invocation_id: None,
         observational_owner: None,
-        driver: None,
         request: Some(request),
         durable_function_type: PublicDurableFunctionType::ReadRemote(Empty {}),
         span_started: None,
@@ -1504,11 +1556,9 @@ fn matcher_matches_secret_reveal_request_payload() {
     });
 
     assert!(entry.matches(&Query::parse("reveal").unwrap()));
-    assert!(
-        entry.matches(
-            &Query::parse("request.secret_id:00000000-0000-0000-0000-000000000123").unwrap()
-        )
-    );
+    assert!(entry.matches(
+        &Query::parse("request.identity.secret_id:00000000-0000-0000-0000-000000000123").unwrap()
+    ));
 }
 
 #[test]
@@ -1522,7 +1572,6 @@ fn matcher_matches_span_started_trace_context() {
         function_name: "rpc".into(),
         invocation_id: None,
         observational_owner: None,
-        driver: None,
         request: None,
         durable_function_type: PublicDurableFunctionType::ReadRemote(Empty {}),
         span_started: Some(PublicSpanStarted {
@@ -1602,12 +1651,11 @@ fn matcher_matches_secret_revealed_response_payload() {
     let secret_id = Uuid::parse_str("00000000-0000-0000-0000-000000000123").unwrap();
     let response = HostResponseSecretRevealed {
         secret_id,
-        pinned_revision: 7,
         resolved_at: SerializableDateTime {
             seconds: 1_700_000_000,
             nanoseconds: 0,
         },
-        result: Ok(()),
+        result: Ok(crate::model::agent_secret::AgentSecretRevision::INITIAL),
         audit: SecretRevealAudit {
             calling_agent: AgentId::from_parts(7, 5),
             config_key: Some(vec!["db".to_string(), "password".to_string()]),
@@ -1632,7 +1680,7 @@ fn matcher_matches_secret_revealed_response_payload() {
     assert!(entry.matches(
         &Query::parse("response.secret_id:00000000-0000-0000-0000-000000000123").unwrap()
     ));
-    assert!(entry.matches(&Query::parse("response.pinned_revision:7").unwrap()));
+    assert!(entry.matches(&Query::parse("response.result.ok:0").unwrap()));
     assert!(entry.matches(&Query::parse("response.audit.config_key:password").unwrap()));
 }
 
@@ -1926,20 +1974,6 @@ fn agent_invocation_settled_is_a_hint_and_roundtrips() {
 }
 
 #[test]
-fn jump_serialization_poem_serde_equivalence() {
-    let entry = PublicOplogEntry::Jump(JumpParams {
-        timestamp: Timestamp::now_utc().rounded(),
-        jump: OplogRegion {
-            start: OplogIndex::from_u64(1),
-            end: OplogIndex::from_u64(2),
-        },
-    });
-    let serialized = entry.to_json_string();
-    let deserialized: PublicOplogEntry = serde_json::from_str(&serialized).unwrap();
-    assert_eq!(entry, deserialized);
-}
-
-#[test]
 fn interrupted_serialization_poem_serde_equivalence() {
     let entry = PublicOplogEntry::Interrupted(InterruptedParams {
         timestamp: Timestamp::now_utc().rounded(),
@@ -2120,7 +2154,8 @@ fn successful_update_serialization_poem_serde_equivalence() {
         target_revision: ComponentRevision::new(1).unwrap(),
         new_component_size: 100_000_000,
         new_active_plugins: BTreeSet::from_iter(vec![PluginInstallationDescription {
-            environment_plugin_grant_id: EnvironmentPluginGrantId::new(),
+            installation_id: PluginInstallationId::new(),
+            installation_name: "test-installation".to_string(),
             plugin_priority: PluginPriority(0),
             plugin_name: "plugin1".to_string(),
             plugin_version: "1".to_string(),
@@ -2634,7 +2669,8 @@ fn activate_plugin_serialization_poem_serde_equivalence() {
     let entry = PublicOplogEntry::ActivatePlugin(ActivatePluginParams {
         timestamp: Timestamp::now_utc().rounded(),
         plugin: PluginInstallationDescription {
-            environment_plugin_grant_id: EnvironmentPluginGrantId::new(),
+            installation_id: PluginInstallationId::new(),
+            installation_name: "test-installation".to_string(),
             plugin_priority: PluginPriority(1),
             plugin_name: "my-plugin".to_string(),
             plugin_version: "1.0.0".to_string(),
@@ -2651,7 +2687,8 @@ fn deactivate_plugin_serialization_poem_serde_equivalence() {
     let entry = PublicOplogEntry::DeactivatePlugin(DeactivatePluginParams {
         timestamp: Timestamp::now_utc().rounded(),
         plugin: PluginInstallationDescription {
-            environment_plugin_grant_id: EnvironmentPluginGrantId::new(),
+            installation_id: PluginInstallationId::new(),
+            installation_name: "test-installation".to_string(),
             plugin_priority: PluginPriority(2),
             plugin_name: "my-plugin".to_string(),
             plugin_version: "2.0.0".to_string(),
@@ -3119,6 +3156,44 @@ fn span_closed_is_a_hint_and_roundtrips() {
             other => panic!("expected span closed entry, got {other:?}"),
         }
     }
+}
+
+#[test]
+fn filesystem_ordering_point_is_a_hint_and_roundtrips() {
+    let timestamp = Timestamp::now_utc().rounded();
+    let raw = OplogEntry::FilesystemOrderingPoint {
+        timestamp,
+        anchor: OplogIndex::from_u64(7),
+        point: 3,
+    };
+    assert!(raw.is_hint());
+
+    let bytes = crate::serialization::serialize(&raw).unwrap();
+    let decoded = crate::serialization::deserialize::<OplogEntry>(&bytes).unwrap();
+    assert_eq!(decoded, raw);
+    let proto: golem_api_grpc::proto::golem::worker::RawOplogEntry =
+        raw.clone().try_into().unwrap();
+    assert_eq!(OplogEntry::try_from(proto).unwrap(), raw);
+
+    let public = PublicOplogEntry::FilesystemOrderingPoint(FilesystemOrderingPointParams {
+        timestamp,
+        anchor: OplogIndex::from_u64(7),
+        point: 3,
+    });
+    let json: PublicOplogEntry = serde_json::from_str(&public.to_json_string()).unwrap();
+    assert_eq!(json, public);
+    let proto: golem_api_grpc::proto::golem::worker::OplogEntry =
+        public.clone().try_into().unwrap();
+    assert_eq!(PublicOplogEntry::try_from(proto).unwrap(), public);
+    assert!(public.matches(&Query::Term {
+        value: "filesystem-ordering-point".to_string(),
+    }));
+    let super::OplogEnrichmentEntry::Other(projected) =
+        super::OplogEnrichmentEntry::try_from(public).unwrap()
+    else {
+        panic!("expected non-Create projection");
+    };
+    assert_eq!(projected, raw);
 }
 
 #[test]
@@ -3675,6 +3750,7 @@ fn set_retry_policy_serialization_poem_serde_equivalence() {
     let entry = PublicOplogEntry::SetRetryPolicy(SetRetryPolicyParams {
         timestamp: Timestamp::now_utc().rounded(),
         policy: PublicNamedRetryPolicy::from(named_policy),
+        invocation_id: None,
     });
     let serialized = entry.to_json_string();
     let deserialized: PublicOplogEntry = serde_json::from_str(&serialized).unwrap();
@@ -3686,6 +3762,7 @@ fn remove_retry_policy_serialization_poem_serde_equivalence() {
     let entry = PublicOplogEntry::RemoveRetryPolicy(RemoveRetryPolicyParams {
         timestamp: Timestamp::now_utc().rounded(),
         name: "http-transient".to_string(),
+        invocation_id: None,
     });
     let serialized = entry.to_json_string();
     let deserialized: PublicOplogEntry = serde_json::from_str(&serialized).unwrap();
@@ -3718,7 +3795,6 @@ mod scope_projection {
             function_name: HostFunctionName::Custom("test".to_string()),
             invocation_id: None,
             observational_owner: None,
-            driver: None,
             request: None,
             durable_function_type,
             span_started: None,
@@ -3792,11 +3868,11 @@ mod scope_projection {
             ),
             (
                 13,
-                OplogEntry::remove_retry_policy(Some(idx(10)), "policy".to_string()),
+                OplogEntry::remove_retry_policy(Some(idx(10)), None, "policy".to_string()),
             ),
             (
                 14,
-                OplogEntry::remove_retry_policy(None, "policy".to_string()),
+                OplogEntry::remove_retry_policy(None, None, "policy".to_string()),
             ),
             (
                 15,
@@ -3945,14 +4021,10 @@ mod scope_projection {
             ),
             (
                 12,
-                OplogEntry::Jump {
-                    timestamp: Timestamp::now_utc(),
-                    entity_parent_start_index: None,
-                    jump: OplogRegion {
-                        start: idx(11),
-                        end: idx(12),
-                    },
-                },
+                OplogEntry::revert(OplogRegion {
+                    start: idx(11),
+                    end: idx(11),
+                }),
             ),
             (
                 13,

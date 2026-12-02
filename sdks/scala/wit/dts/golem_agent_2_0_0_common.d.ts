@@ -21,6 +21,28 @@ declare module 'golem:agent/common@2.0.0' {
   export type FileResponseHeader = golemCore200Http.FileResponseHeader;
   export type Duration = wasiClocks030Types.Duration;
   export type AgentMode = "durable" | "ephemeral";
+  /**
+   * One skill listed on the agent type's A2A Agent Card.
+   */
+  export type A2aSkill = {
+    id: string;
+    name: string;
+    description?: string;
+    tags: string[];
+    examples: string[];
+  };
+  /**
+   * The A2A handler declaration of an agent type.
+   */
+  export type A2aDetails = {
+    /** Name of the method that handles A2A messages. */
+    handler: string;
+    /** Media types the handler accepts. Empty when not declared. */
+    accepts: string[];
+    /** Media types the handler produces. Empty when not declared. */
+    produces: string[];
+    skills: A2aSkill[];
+  };
   export type AgentTypeKind = "regular" | "http-router";
   export type FieldSource =
   {
@@ -284,9 +306,16 @@ declare module 'golem:agent/common@2.0.0' {
     methods: AgentMethod[];
     dependencies: AgentDependency[];
     mode: AgentMode;
+    /**
+     * Whether the agent starts an invocation only while it is idle. A serial agent runs one
+     * invocation at a time; a non-serial agent admits invocations while others wait.
+     */
+    serial: boolean;
     httpMount?: HttpMountDetails;
     snapshotting: Snapshotting;
     config: AgentConfigDeclaration[];
+    /** The agent type's A2A handler. Present only when the type declares one. */
+    a2a?: A2aDetails;
   };
   /**
    * An agent type deployed in the current environment

@@ -610,6 +610,7 @@ async fn recorded_input_observation() -> (
         format_version: STREAM_CONSUMER_RECORD_FORMAT_VERSION,
         observation: StreamConsumerObservation::Guest {
             parent_start_index: None,
+            invocation: None,
         },
         session_key: StreamRegistrationInvocation::Local(identity.invocation.idempotency_key),
         reader_id: LocalStreamReaderId {
@@ -627,6 +628,7 @@ async fn recorded_input_observation() -> (
             .add(OplogEntry::RemoveRetryPolicy {
                 timestamp: Timestamp::now_utc(),
                 entity_parent_start_index: None,
+                invocation_id: None,
                 name: "test-policy".to_string(),
             })
             .await
@@ -646,6 +648,7 @@ async fn recorded_input_observation() -> (
             timestamp: Timestamp::now_utc(),
             entity_parent_start_index: None,
             name: "test-policy".to_string(),
+            invocation_id: None,
         })
         .await
         .unwrap();
@@ -660,6 +663,7 @@ async fn recorded_input_observation() -> (
         crate::durable_host::tool::operation::OwnerToolOperations::new(),
         oplog.current_oplog_index().await,
         None,
+        crate::durable_host::replay_state::ReplayOverlap::SERIAL,
     )
     .await
     .unwrap();
@@ -681,16 +685,19 @@ async fn recorded_input_observation() -> (
                         OplogIndex::from_u64(3),
                         StreamConsumerObservation::Guest {
                             parent_start_index: None,
+                            invocation: None,
                         },
                     )],
                 }),
                 introduced: None,
             },
+            recorded_delivery: RecordedDelivery::default(),
             streams,
             replay,
             guest_order: None,
             runtime: None,
             activity: crate::durable_host::tail_work::TailWorkTracker::new().activity(),
+            incomplete_body: None,
             result,
             runtime_teardown: Arc::new(|| false),
             cleanup_sink,
@@ -757,7 +764,7 @@ async fn durable_read_wait_late_binding_preserves_source_and_revokes_on_ready_or
         let (tx, rx) = oneshot::channel();
         let starts = Arc::new(AtomicU64::new(0));
         let source_starts = starts.clone();
-        let mut future = Box::pin(wait.wait(async move {
+        let mut future = Box::pin(wait.wait(SourceWaitWake::Recheck, async move {
             source_starts.fetch_add(1, Ordering::Relaxed);
             rx.await.unwrap()
         }));
@@ -806,7 +813,7 @@ async fn durable_read_wait_explicit_interrupt_wins_committed_suspension() {
         recheck: Duration::from_secs(30),
         interrupt: Box::pin(async move { rx.await.unwrap() }),
     };
-    let mut future = Box::pin(wait.wait(std::future::pending::<()>()));
+    let mut future = Box::pin(wait.wait(SourceWaitWake::Recheck, std::future::pending::<()>()));
     let mut cx = Context::from_waker(futures::task::noop_waker_ref());
     assert!(future.as_mut().poll(&mut cx).is_pending());
     assert!(commit_now(&owner));
@@ -880,9 +887,12 @@ async fn fork_consumer_payloads_preserve_observations_under_new_identities() {
     assert_fork_consumer_payloads(true).await;
 }
 
-async fn assert_local_source_wait_provenance(source_kind: StreamSourceKind, expected: bool) {
+async fn assert_local_source_wait_provenance(
+    source_kind: StreamSourceKind,
+    expected: SourceWaitWake,
+) {
     use crate::worker::suspension::OwnerSuspension;
-    use crate::worker::suspension::tests::{blocked_timer, eligible_now};
+    use crate::worker::suspension::tests::{blocked_timer, eligible_now, resume_deadline_now};
     use wasmtime::component::{RuntimeActivityKind, RuntimeObservation, RuntimeObserver};
 
     let identity = identity();
@@ -1006,7 +1016,7 @@ async fn assert_local_source_wait_provenance(source_kind: StreamSourceKind, expe
                     .await
                     .unwrap();
                 let reader = session.stream_reader(mapping, *after).await.unwrap();
-                assert_eq!(reader.source_wait_can_suspend(), expected);
+                assert_eq!(reader.source_wait_wake(), expected);
                 let mut endpoint = session
                     .endpoint(handle.clone(), index as u64, SessionStreamRole::Input)
                     .await
@@ -1028,11 +1038,16 @@ async fn assert_local_source_wait_provenance(source_kind: StreamSourceKind, expe
                     recheck: Duration::from_secs(30),
                     interrupt: Box::pin(std::future::pending()),
                 };
+                let started = Instant::now();
                 let mut receive = endpoint.receive(None, Some(wait));
                 assert!(futures::poll!(&mut receive).is_pending());
+                // The blocked timer resumes the owner after 60 s; a recheck resumes it sooner.
+                let resume = resume_deadline_now(&owner).unwrap_or_else(|| {
+                    panic!("depth {index}, reconstructed={reconstructed}, forwarded={forwarded}")
+                });
                 assert_eq!(
-                    eligible_now(&owner),
-                    expected,
+                    resume >= started + Duration::from_secs(59),
+                    expected == SourceWaitWake::OnInput,
                     "depth {index}, reconstructed={reconstructed}, forwarded={forwarded}"
                 );
                 drop(receive);
@@ -1044,20 +1059,32 @@ async fn assert_local_source_wait_provenance(source_kind: StreamSourceKind, expe
 
 #[test]
 #[test_r::timeout("10s")]
-async fn external_inline_local_readers_and_nested_descendants_do_not_suspend() {
-    assert_local_source_wait_provenance(StreamSourceKind::ExternalInlineInput, false).await;
+async fn external_inline_local_readers_and_nested_descendants_suspend_until_input() {
+    assert_local_source_wait_provenance(
+        StreamSourceKind::ExternalInlineInput,
+        SourceWaitWake::OnInput,
+    )
+    .await;
 }
 
 #[test]
 #[test_r::timeout("10s")]
 async fn agent_hosted_local_readers_and_nested_descendants_can_suspend() {
-    assert_local_source_wait_provenance(StreamSourceKind::AgentHostedInput, true).await;
+    assert_local_source_wait_provenance(
+        StreamSourceKind::AgentHostedInput,
+        SourceWaitWake::Recheck,
+    )
+    .await;
 }
 
 #[test]
 #[test_r::timeout("10s")]
 async fn invocation_output_local_readers_and_nested_descendants_can_suspend() {
-    assert_local_source_wait_provenance(StreamSourceKind::InvocationOutput, true).await;
+    assert_local_source_wait_provenance(
+        StreamSourceKind::InvocationOutput,
+        SourceWaitWake::Recheck,
+    )
+    .await;
 }
 
 async fn assert_fork_consumer_payloads(overlay_before_fork: bool) {
@@ -1734,7 +1761,7 @@ async fn session_value_maps_canonical_indices_to_binding_local_transport_ids() {
         .encode_to_vec(),
         stream_mappings: mappings.iter().map(StreamBindingRecord::foreign).collect(),
     };
-    let value = SessionValue::from_persisted(&producer, record.clone())
+    let value = SessionValue::from_persisted(&producer, OplogIndex::from_u64(29), record.clone())
         .await
         .unwrap();
     assert_eq!(
@@ -1767,10 +1794,20 @@ async fn session_value_maps_canonical_indices_to_binding_local_transport_ids() {
         result: reference(2).encode_to_vec(),
         ..record
     };
+    let error = SessionValue::from_persisted(&producer, OplogIndex::from_u64(29), invalid)
+        .await
+        .expect_err("a result that names an unmapped handle is corrupt history");
+    let SessionError::Unreadable(unreadable) = error else {
+        panic!("a corrupt stored result must fail its agent, got {error:?}");
+    };
+    assert_eq!(unreadable.agent_id, identity.agent_id);
+    assert!(!unreadable.is_transient());
     assert!(
-        SessionValue::from_persisted(&producer, invalid)
-            .await
-            .is_err()
+        unreadable
+            .error
+            .to_string()
+            .contains("invalid durable invocation result at oplog index 29: "),
+        "{unreadable}"
     );
 }
 
@@ -3377,7 +3414,7 @@ async fn assert_local_nested_stream_drains_after_root_admission(root_kind: Strea
 
     for (handle, expected) in [(first_handle, 17), (second_handle, 29)] {
         let mut reader = DurableStreamReader::Owned {
-            source_wait_can_suspend: producer.source_wait_can_suspend(&handle).await.unwrap(),
+            source_wait_wake: producer.source_wait_wake(&handle).await.unwrap(),
             reader: Box::new(producer.catch_up(handle.clone(), None).await.unwrap()),
             source: producer.clone(),
             handle: Box::new(handle),
@@ -3500,6 +3537,19 @@ struct AttachedProducerRpc {
 #[async_trait::async_trait]
 #[golem_async_trait::region_simple]
 impl Rpc for AttachedProducerRpc {
+    async fn invocation_handle(
+        &self,
+        _invocation_id: &golem_common::model::OwnedInvocationId,
+        _caller: &golem_common::model::caller::Caller,
+        _operation: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation,
+        _auth: &AuthCtx,
+    ) -> Result<
+        golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleSuccess,
+        WorkerExecutorError,
+    > {
+        unreachable!("test RPC only serves attached stream segments")
+    }
+
     async fn create_and_initialize(
         &self,
         _target: ResolvedTarget,
@@ -3516,19 +3566,6 @@ impl Rpc for AttachedProducerRpc {
         unreachable!("test RPC only serves attached stream segments")
     }
 
-    async fn cancel_scheduled_invocation(
-        &self,
-        _target: &OwnedAgentId,
-        _key: golem_common::model::InvocationId,
-        _receipt: golem_common::model::ScheduleId,
-        _canceller: &golem_common::model::caller::Principal,
-        _auth: &AuthCtx,
-    ) -> Result<bool, RpcError> {
-        Err(RpcError::ProtocolError {
-            details: "schedule cancellation is not supported by this test RPC".to_string(),
-        })
-    }
-
     async fn schedule_invocation(
         &self,
         _owned_agent_id: &OwnedAgentId,
@@ -3538,7 +3575,7 @@ impl Rpc for AttachedProducerRpc {
         _scheduled_at: jiff::Timestamp,
         _self_agent_id: &golem_common::model::AgentId,
         _auth_ctx: &AuthCtx,
-    ) -> Result<golem_common::model::ScheduleId, RpcError> {
+    ) -> Result<(), RpcError> {
         Err(RpcError::ProtocolError {
             details: "scheduling is not supported by this test RPC".to_string(),
         })
@@ -6962,7 +6999,7 @@ async fn owned_tail_backlog_uses_source_history() {
         .unwrap()
         .value;
     let mut reader = DurableStreamReader::Owned {
-        source_wait_can_suspend: producer.source_wait_can_suspend(&handle).await.unwrap(),
+        source_wait_wake: producer.source_wait_wake(&handle).await.unwrap(),
         reader: Box::new(producer.catch_up(handle.clone(), None).await.unwrap()),
         source: producer.clone(),
         handle: Box::new(handle.clone()),
@@ -8023,6 +8060,7 @@ async fn guest_byte_journal_covers_only_observed_bytes_after_reconstruction() {
     let before = oplog.current_oplog_index().await;
     let guest = StreamConsumerObservation::Guest {
         parent_start_index: None,
+        invocation: None,
     };
     let unread = endpoint
         .receive_observed(None, None, guest.clone(), 3)
@@ -8068,6 +8106,7 @@ async fn guest_byte_journal_covers_only_observed_bytes_after_reconstruction() {
         crate::durable_host::tool::operation::OwnerToolOperations::new(),
         oplog.current_oplog_index().await,
         None,
+        crate::durable_host::replay_state::ReplayOverlap::SERIAL,
     )
     .await
     .unwrap();
@@ -8076,11 +8115,13 @@ async fn guest_byte_journal_covers_only_observed_bytes_after_reconstruction() {
     let live_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let settled = PrepareInputObservation {
         observation,
+        recorded_delivery: RecordedDelivery::default(),
         streams: streams.clone(),
         replay: replay.clone(),
         guest_order: None,
         runtime: None,
         activity: crate::durable_host::tail_work::TailWorkTracker::new().activity(),
+        incomplete_body: None,
         result,
         runtime_teardown: Arc::new(|| false),
         cleanup_sink: cleanup_sink.clone(),
@@ -8158,11 +8199,13 @@ async fn guest_byte_journal_covers_only_observed_bytes_after_reconstruction() {
     let (result, receiver) = oneshot::channel();
     let settled = PrepareInputObservation {
         observation: remainder.observation.take().unwrap(),
+        recorded_delivery: RecordedDelivery::default(),
         streams: streams.clone(),
         replay,
         guest_order: None,
         runtime: None,
         activity: crate::durable_host::tail_work::TailWorkTracker::new().activity(),
+        incomplete_body: None,
         result,
         runtime_teardown: Arc::new(|| false),
         cleanup_sink,
@@ -8662,6 +8705,7 @@ async fn replay_input_disposal_recognizes_exact_source_terminals_without_cancel_
                 format_version: STREAM_CONSUMER_RECORD_FORMAT_VERSION,
                 observation: StreamConsumerObservation::Guest {
                     parent_start_index: None,
+                    invocation: None,
                 },
                 reobserves: None,
                 session_key: session.clone(),
@@ -8683,6 +8727,7 @@ async fn replay_input_disposal_recognizes_exact_source_terminals_without_cancel_
                 format_version: STREAM_CONSUMER_RECORD_FORMAT_VERSION,
                 observation: StreamConsumerObservation::Guest {
                     parent_start_index: None,
+                    invocation: None,
                 },
                 reobserves: None,
                 session_key: session.clone(),
@@ -8717,6 +8762,7 @@ async fn replay_input_disposal_recognizes_exact_source_terminals_without_cancel_
             crate::durable_host::tool::operation::OwnerToolOperations::new(),
             horizon,
             None,
+            crate::durable_host::replay_state::ReplayOverlap::SERIAL,
         )
     };
     let replay = replay_at(before, Default::default()).await.unwrap();
@@ -10733,7 +10779,7 @@ async fn projected_durable_store_loss_only_publishes_a_selected_body_trap() {
         let before = oplog.current_oplog_index().await;
         let (sender, mut receiver) = mpsc::unbounded_channel();
         let (drop_event_sink, mut drop_events) = mpsc::unbounded_channel();
-        let mut body = crate::durable_host::stream_outcome::ProducerOutcomeScope::default();
+        let mut body = crate::durable_host::stream_outcome::InvocationProducers::default();
         let mut projection = ExecutorProjectionStreams {
             capacity: 1,
             runtime_teardown: Arc::new(|| false),
@@ -16503,7 +16549,10 @@ async fn external_inline_source_for_test() -> (StreamSession, DurableInputProduc
         .unwrap();
     endpoint.reader_id.clone().await.unwrap();
     endpoint.reader = Some(streams.stream_reader(mapping, None).await.unwrap());
-    assert!(!endpoint.reader.as_ref().unwrap().source_wait_can_suspend());
+    assert_eq!(
+        endpoint.reader.as_ref().unwrap().source_wait_wake(),
+        SourceWaitWake::OnInput
+    );
     assert!(!endpoint.opens_source());
     assert!(endpoint.journal.is_empty());
     assert_eq!(endpoint.consumer_read_ordinal, 0);
@@ -16520,7 +16569,7 @@ async fn first_source_wait_real_reader_pending_interrupt_and_drop() {
     guard.interrupt = Some(Box::pin(async move { signal.await.unwrap() }));
     let mut guard = Some(guard);
     let reader = input.input.reader.as_mut().unwrap();
-    assert!(!reader.source_wait_can_suspend());
+    assert_eq!(reader.source_wait_wake(), SourceWaitWake::OnInput);
     let (native, counts) = SourceFutureProbe::new(reader.next());
     let mut wait = Box::pin(await_first_durable_source(native, &mut guard));
     let mut cx = Context::from_waker(futures::task::noop_waker_ref());
@@ -16666,11 +16715,16 @@ async fn external_inline_demand_interrupt_preserves_ordinal_and_journal() {
     let (mut guard, live_calls) = receive_guard_counts();
     let (stop, signal) = oneshot::channel();
     let kind = InterruptKind::Suspend(Timestamp::from(62_u64));
-    guard.interrupt = Some(Box::pin(async move { signal.await.unwrap() }));
-    let (mut suspension, owner, _timer) = receive_wait_for_test();
+    // The external input wait is a classified passive wait, so the wait's interrupt applies and
+    // the guard's is never polled.
     let wait_polls = Arc::new(AtomicU64::new(0));
     let wait_drops = Arc::new(AtomicU64::new(0));
-    suspension.interrupt = ignored_wait_interrupt(wait_polls.clone(), wait_drops.clone());
+    guard.interrupt = Some(ignored_wait_interrupt(
+        wait_polls.clone(),
+        wait_drops.clone(),
+    ));
+    let (mut suspension, owner, _timer) = receive_wait_for_test();
+    suspension.interrupt = Box::pin(async move { signal.await.unwrap() });
     input.pending = Some(input.input.receive_observed(
         Some(guard),
         Some(suspension),
@@ -16690,7 +16744,7 @@ async fn external_inline_demand_interrupt_preserves_ordinal_and_journal() {
     assert_eq!(live_calls.load(Ordering::Acquire), 1);
     assert_eq!(wait_polls.load(Ordering::SeqCst), 0);
     assert_eq!(wait_drops.load(Ordering::SeqCst), 0);
-    assert!(!crate::worker::suspension::tests::eligible_now(&owner));
+    assert!(crate::worker::suspension::tests::eligible_now(&owner));
     stop.send(kind).unwrap();
     let result = input.pending.take().unwrap().await;
     let error = input.finish_receive(result).unwrap_err();
@@ -16857,11 +16911,14 @@ async fn external_inline_demand_interrupt_preserves_ordinal_and_journal() {
         .unwrap();
     let (mut guard, live_calls) = receive_guard_counts();
     let (stop, signal) = oneshot::channel();
-    guard.interrupt = Some(Box::pin(async move { signal.await.unwrap() }));
-    let (mut suspension, _owner, _timer) = receive_wait_for_test();
     let wait_polls = Arc::new(AtomicU64::new(0));
     let wait_drops = Arc::new(AtomicU64::new(0));
-    suspension.interrupt = ignored_wait_interrupt(wait_polls.clone(), wait_drops.clone());
+    guard.interrupt = Some(ignored_wait_interrupt(
+        wait_polls.clone(),
+        wait_drops.clone(),
+    ));
+    let (mut suspension, _owner, _timer) = receive_wait_for_test();
+    suspension.interrupt = Box::pin(async move { signal.await.unwrap() });
     let mut receive = input.input.receive(Some(guard), Some(suspension));
     tokio::select! {
         biased;
@@ -16871,7 +16928,8 @@ async fn external_inline_demand_interrupt_preserves_ordinal_and_journal() {
     assert_eq!(live_calls.load(Ordering::Acquire), 1);
     assert_eq!(wait_polls.load(Ordering::SeqCst), 0);
     assert_eq!(wait_drops.load(Ordering::SeqCst), 0);
-    stop.send(kind).unwrap();
+    // Source selection ends the wait and drops its interrupt, so nothing can cancel the commit.
+    assert!(stop.send(kind).is_err());
     assert!(receive.as_mut().poll(&mut cx).is_pending());
     assert_eq!(live_calls.load(Ordering::Acquire), 1);
     assert_eq!(wait_drops.load(Ordering::SeqCst), 0);
@@ -16884,4 +16942,85 @@ async fn external_inline_demand_interrupt_preserves_ordinal_and_journal() {
     assert_eq!(live_calls.load(Ordering::Acquire), 0);
     assert_eq!(wait_polls.load(Ordering::SeqCst), 0);
     assert_eq!(wait_drops.load(Ordering::SeqCst), 1);
+}
+
+/// A stream session of `identity` over an oplog of jumps from index 1 to 4, behind the retention
+/// layer at start 3, with the oplog of jumps.
+async fn session_from_start_3(identity: &TestIdentity) -> (Arc<TestOplog>, StreamSession) {
+    use crate::services::oplog::retention::test_oplog::{at, dated_entry, retained_handle};
+    use futures::{StreamExt, TryStreamExt};
+
+    let physical = Arc::new(TestOplog::default());
+    futures::stream::iter(1..=4)
+        .then(|index| physical.add(dated_entry(index)))
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let oplog = retained_handle(physical.clone(), identity.agent_id, at(3));
+    let store = DurableStreamStore::load(
+        oplog.clone(),
+        identity.environment_id,
+        identity.agent_id,
+        identity.fingerprint,
+        None,
+    )
+    .await
+    .unwrap();
+    let session = StreamSession::new(
+        store,
+        oplog,
+        StreamRegistrationInvocation::Local(identity.invocation.idempotency_key),
+        [],
+    );
+    (physical, session)
+}
+
+/// The consumer journal of a reader walks the oplog from the retained start, not from index 1.
+#[test]
+async fn the_consumer_journal_walk_reads_from_the_retained_start() {
+    use crate::services::oplog::retention::test_oplog::idx;
+
+    let identity = identity();
+    let (physical, session) = session_from_start_3(&identity).await;
+    physical.take_read_ranges();
+    let reader = LocalStreamReaderId {
+        introducing_oplog_index: idx(3),
+        binding_slot: 0,
+    };
+    assert_eq!(
+        session.consumer_history_positions(reader).await,
+        Ok(Vec::new())
+    );
+    assert_eq!(
+        physical
+            .take_read_ranges()
+            .into_iter()
+            .map(|(start, _)| start)
+            .min(),
+        Some(idx(3))
+    );
+}
+
+/// The journal of a reader starts at the record that introduced it. For a reader introduced
+/// below the retained start, the journal is expired with the start; for a reader introduced at
+/// the start that the session does not know, the error is not the expired error.
+#[test]
+async fn the_consumer_journal_of_a_reader_introduced_below_the_retained_start_is_expired() {
+    use crate::services::oplog::UnreadableOplog;
+    use crate::services::oplog::retention::test_oplog::{expired, idx};
+
+    let identity = identity();
+    let (_, session) = session_from_start_3(&identity).await;
+    let history = |introducing| {
+        session.consumer_history(LocalStreamReaderId {
+            introducing_oplog_index: idx(introducing),
+            binding_slot: 0,
+        })
+    };
+    assert!(matches!(
+        history(2).await,
+        Err(SessionError::Unreadable(unreadable))
+            if unreadable == UnreadableOplog::new(&identity.agent_id, expired(3))
+    ));
+    assert!(matches!(history(3).await, Err(SessionError::Failed(_))));
 }

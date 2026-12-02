@@ -313,6 +313,10 @@ impl GenerationRegistry {
         }
     }
 
+    pub(super) fn has_calls(&self) -> bool {
+        self.state.lock().unwrap().calls > 0
+    }
+
     pub(super) async fn wait_for_calls(&self) {
         loop {
             let notified = self.changed.notified();
