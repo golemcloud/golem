@@ -12,8 +12,8 @@
 # script tags it at once. When the approved commit already tracks the bindings (an older
 # maintenance branch), the script tags the approved commit.
 #
-# The script does not push anything. It verifies the committed tree from `git archive`,
-# because a pushed Go module version is permanent.
+# The script does not push anything. It verifies the tagged tree from `git archive`, because
+# a pushed Go module version is permanent, and deletes the tags when the check fails.
 set -euo pipefail
 
 if [ $# -lt 1 ] || [ $# -gt 2 ]; then
@@ -71,13 +71,29 @@ else
   release="$(git -C "$work/tree" rev-parse HEAD)"
 fi
 
-mkdir "$work/archive"
-git -C "$repo" archive "$release" sdks/go | tar -x -C "$work/archive"
-(cd "$work/archive/sdks/go/golem" && GOWORK=off GOFLAGS='' GOOS=wasip1 GOARCH=wasm go build ./...)
-
 for tag in "${tags[@]}"; do
   git -C "$repo" tag "$tag" "$release"
 done
+
+# Checks what the tags point to, not $release, so tagging the wrong commit fails here.
+verify_tags() {
+  local tag
+  for tag in "${tags[@]}"; do
+    if ! git -C "$repo" cat-file -e "$tag:sdks/go/golem/internal/wit/.wit-inputs" 2>/dev/null; then
+      echo "tag $tag points to a commit without the generated bindings" >&2
+      return 1
+    fi
+  done
+  # `set -e` does not apply inside an `if` condition, so the steps are chained.
+  mkdir "$work/archive" &&
+    git -C "$repo" archive "sdks/go/golem/v$version" sdks/go | tar -x -C "$work/archive" &&
+    (cd "$work/archive/sdks/go/golem" && GOWORK=off GOFLAGS='' GOOS=wasip1 GOARCH=wasm go build ./...)
+}
+if ! verify_tags; then
+  git -C "$repo" tag -d "${tags[@]}" >/dev/null
+  echo "Deleted the tags because the tagged tree does not build with its bindings." >&2
+  exit 1
+fi
 
 echo
 echo "Release commit $release builds from its committed files and has these local tags:"

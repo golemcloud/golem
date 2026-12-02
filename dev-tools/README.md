@@ -39,7 +39,9 @@ generate the SDK bindings, apply the existing fixups, format the output and comp
 WebAssembly. The driver replaces only the generated output directory; hand-written
 `internal/exports` stays separate. The task's last step (`go-bindgen stamp`) writes
 `.wit-inputs` into the output: the SHA-256 of each input `.wit` file and generator source,
-which golem-cli uses to refuse stale bindings.
+which golem-cli uses to refuse stale bindings. The task skips the generation when
+`go-bindgen check` finds the record current, and it replaces the bindings only after a
+staged generation succeeds.
 Run its checks separately with `--manifest-path dev-tools/go-bindgen/Cargo.toml`:
 `cargo fmt -- --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test`.
 `cargo make validate-sdk-go` runs these checks because `dev-tools-tests` does not cover

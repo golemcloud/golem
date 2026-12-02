@@ -18,7 +18,7 @@ use std::path::Path;
 use std::{env, fs};
 use wit_bindgen_core::{Files, wit_parser::Resolve};
 
-const USAGE: &str = "usage: go-bindgen <wit> <output> | go-bindgen stamp <sdk> <output>";
+const USAGE: &str = "usage: go-bindgen <wit> <output> | go-bindgen stamp <sdk> <output> | go-bindgen check <sdk> <output>";
 
 fn main() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
@@ -28,6 +28,18 @@ fn main() -> Result<()> {
             binding_inputs(Path::new(sdk))?,
         )
         .context("writing the binding inputs record"),
+        // Exits with status 1 unless the record in `output` matches the current inputs.
+        [command, sdk, output] if command == "check" => {
+            let recorded = fs::read_to_string(Path::new(output).join(".wit-inputs"));
+            if recorded.ok() != Some(binding_inputs(Path::new(sdk))?) {
+                eprintln!(
+                    "The bindings in {} are missing or stale",
+                    Path::new(output).display()
+                );
+                std::process::exit(1);
+            }
+            Ok(())
+        }
         [wit, output] => generate(Path::new(wit), Path::new(output)),
         _ => bail!(USAGE),
     }

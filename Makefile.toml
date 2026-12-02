@@ -512,16 +512,37 @@ output = get_env GO_SDK_BINDINGS_OUTPUT
 if is_empty ${output}
     output = set internal/wit
 end
+generator = set ../../../dev-tools/go-bindgen/Cargo.toml
 
-# Imports + the wasmexport glue are generated into the output directory (wiped each run).
+# The record of the SDK's own bindings lists every input, so current bindings need no new
+# generation (and no Go toolchain). Other outputs, such as the determinism check of
+# validate-sdk-go, are always generated.
+if eq ${output} internal/wit
+    current = exec --get-exit-code cargo run --quiet --locked --manifest-path ${generator} -- check . ${output}
+    if eq ${current} 0
+        echo "The Go SDK bindings in ${output} are current"
+        exit 0
+    end
+end
+
+# Generation goes to a staging directory, which the Go tool ignores because its name starts
+# with a dot. A failed generation leaves the previous bindings and their record in place.
+parent = dirname ${output}
+name = basename ${output}
+staging = set ${parent}/.${name}-staging
+
+# Imports + the wasmexport glue are generated into the staging directory (wiped each run).
 # Export implementations stay in hand-written internal/exports; the driver points
 # the generated glue there instead of generating implementation stubs.
-exec --fail-on-error cargo run --quiet --locked --manifest-path ../../../dev-tools/go-bindgen/Cargo.toml -- wit ${output}
-exec --fail-on-error gofmt -w ${output}
+exec --fail-on-error cargo run --quiet --locked --manifest-path ${generator} -- wit ${staging}
+exec --fail-on-error gofmt -w ${staging}
 
 # Works around a wit-bindgen crates/go codegen bug; see dev-tools/go-bindgen-fixup.
-exec --fail-on-error cargo run --quiet --manifest-path ../../../dev-tools/Cargo.toml --bin go-bindgen-fixup -- ${output}
-exec --fail-on-error gofmt -w ${output}
+exec --fail-on-error cargo run --quiet --manifest-path ../../../dev-tools/Cargo.toml --bin go-bindgen-fixup -- ${staging}
+exec --fail-on-error gofmt -w ${staging}
+
+rm -r ${output}
+mv ${staging} ${output}
 
 # The generated code is wasm-only (//go:wasmimport declarations have no bodies),
 # so it can only be type-checked for the wasip1 target, not the host.
@@ -532,7 +553,7 @@ if eq ${output} internal/wit
 end
 
 # golem-cli refuses bindings without a current record, so it is written last.
-exec --fail-on-error cargo run --quiet --locked --manifest-path ../../../dev-tools/go-bindgen/Cargo.toml -- stamp . ${output}
+exec --fail-on-error cargo run --quiet --locked --manifest-path ${generator} -- stamp . ${output}
 '''
 
 [tasks.clean-sdk-scala]
@@ -1130,7 +1151,7 @@ exec --fail-on-error %{TEST_R_COMMAND} run %{TEST_R_BUILD_OPTS} --package golem-
 '''
 
 [tasks.cli-integration-tests-bridge-rust]
-dependencies = ["build-cli-test-bins-non-ci", "generate-sdk-go-bindings", "ensure-builtin-artifacts"]
+dependencies = ["build-cli-test-bins-non-ci", "ensure-builtin-artifacts"]
 description = "Runs the it-cli 'bridge_gen_rust' shard (bridge_gen::rust)"
 env = { "RUST_LOG" = "info", "RUST_BACKTRACE" = "1", "QUIET" = "true" }
 script_runner = "@duckscript"
