@@ -293,6 +293,20 @@ fn grants_narrow_and_never_widen() {
         "filesystem(/acme/customer-1/-/shop/prod/Support(*)) @ * : read : /data/**",
         "filesystem(/acme/customer-1/-/shop/prod) @ * : read : /data/**"
     ));
+    let connect = |host: &str| format!("network(/acme) @ * : connect : {host}");
+    assert!(w.contains(&connect("*"), &connect("*.example.com:443")));
+    assert!(w.contains(&connect("10.0.0.1"), &connect("10.0.0.1:443")));
+    for wildcard in ["*", "*:443", "*.0.0.1:443"] {
+        assert!(!w.contains(&connect(wildcard), &connect("10.0.0.1:443")));
+    }
+    assert!(!w.contains(&connect("*"), &connect("db.example.com")));
+    for ports in ["443", "1-65535"] {
+        let source = connect(&format!("*:{ports}"));
+        assert!(w.contains(&source, &source));
+        assert!(!w.contains(&source, &connect("*.example.com:443")));
+    }
+    assert!(w.contains(&connect("*"), &connect("*:443")));
+    assert!(!w.contains("network(/acme) @ * : * : *", &connect("10.0.0.1:443")));
 }
 
 #[test]
@@ -695,7 +709,10 @@ fn exceptions_apply_before_containment() {
             &w,
         )
     };
-    assert!(check(&a).is_ok());
+    assert!(matches!(
+        check(&a),
+        Err(ContainmentError::ExceptNotKept { .. })
+    ));
     assert!(matches!(
         check("?env"),
         Err(ContainmentError::ExceptNotKept { .. })
@@ -704,6 +721,54 @@ fn exceptions_apply_before_containment() {
         check(&k),
         Err(ContainmentError::ExceptNotKept { .. })
     ));
+
+    let account = |n: u128| {
+        Pair::new(
+            GOLEM,
+            GolemSubject::Account {
+                account_id: AccountId(Uuid::from_u128(n)),
+            }
+            .to_string(),
+        )
+    };
+    for n in [1, 77] {
+        let source = w.card(
+            1,
+            &["account(/acme/**) @ * : view :"],
+            &[&format!("account(/acme/**) @ {} : view :", account(n))],
+        );
+        let child = Card {
+            ancestors: vec![source.id.clone()],
+            ..w.card(2, &["account(/acme/**) @ /acme/customer-1 : view :"], &[])
+        };
+        assert!(matches!(
+            source.contains(&child, &w),
+            Err(ContainmentError::ExceptNotKept { .. })
+        ));
+    }
+
+    let source = w.card(
+        1,
+        &["filesystem(?agent) @ * : read : *"],
+        &[&format!(
+            "filesystem(?agent) @ * : read : /{}x",
+            "**/".repeat(40)
+        )],
+    );
+    let child = Card {
+        ancestors: vec![source.id.clone()],
+        ..w.card(
+            2,
+            &[&format!(
+                "filesystem(?agent) @ * : read : /{}y",
+                "a/".repeat(40)
+            )],
+            &[],
+        )
+    };
+    let started = std::time::Instant::now();
+    assert!(source.contains(&child, &w).is_ok());
+    assert!(started.elapsed() < Duration::from_secs(5));
 
     let fs = |verb: &str, path: &str| format!("filesystem(?agent) @ * : {verb} : {path}");
     let viewing = ["read", "list", "stat"].map(|verb| fs(verb, "/data/**"));
@@ -910,6 +975,18 @@ fn restrictions_flow_down() {
             &w,
         )
         .unwrap();
+    assert!(matches!(
+        source.derive(
+            Derivation {
+                conditions: vec![Condition::SourceNetworks(vec![])],
+                ..w.derivation(&[grant], &[])
+            },
+            CardId::Stored(Uuid::from_u128(2)),
+            at(NOW),
+            &w,
+        ),
+        Err(ContainmentError::EmptySourceNetworks)
+    ));
     assert_eq!(derived.conditions.len(), 2);
     assert_eq!(derived.bounds, std::slice::from_ref(&agent_bound));
     assert_eq!(derived.confinement, Some(confinement));

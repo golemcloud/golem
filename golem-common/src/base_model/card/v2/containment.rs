@@ -27,7 +27,9 @@ use crate::base_model::application::ApplicationName;
 use crate::base_model::authority::{Class, EntityIdText};
 use crate::base_model::caller::{GolemSubject, Pair};
 use crate::base_model::card::ResourcePattern as Subsumes;
-use crate::base_model::card::{FilesystemPathSegmentPattern, FilesystemResourcePattern};
+use crate::base_model::card::{
+    FilesystemPathSegmentPattern, FilesystemResourcePattern, NetworkResourcePattern, PortPattern,
+};
 use crate::base_model::environment::{EnvironmentId, EnvironmentName};
 use crate::base_model::tool::ToolName;
 use crate::base_model::{AgentFingerprint, AgentId, Timestamp};
@@ -97,6 +99,8 @@ pub enum ContainmentError {
     SourceEnded,
     #[error("the lifetime is out of range")]
     LifetimeOutOfRange,
+    #[error("a source network condition lists no network")]
+    EmptySourceNetworks,
     #[error("the grant's recipient does not admit the principal")]
     NotAdmitted,
     #[error("a placeholder has no value for the principal")]
@@ -153,6 +157,9 @@ impl Card {
         }
         let mut conditions = self.conditions.clone();
         for condition in request.conditions {
+            if condition == Condition::SourceNetworks(Vec::new()) {
+                return Err(ContainmentError::EmptySourceNetworks);
+            }
             if !conditions.contains(&condition) {
                 conditions.push(condition);
             }
@@ -683,6 +690,16 @@ fn verb_contains(parent: &Grant, child: &Grant) -> bool {
 
 pub(super) fn resource_contains(parent: &ResourcePattern, child: &ResourcePattern) -> bool {
     use ResourcePattern as R;
+    if wildcard_network_host(parent) && named_network_host(child) {
+        // A wildcard host reaches public socket addresses only, and a named host also reaches
+        // private ones, so no wildcard host contains a named host.
+        return false;
+    }
+    if star_host_with_ports(parent) && host_other_than_star(child) {
+        // A host of exactly `*` with ports allows no name lookup, and every other host allows
+        // one, so such a host contains only a host of exactly `*`.
+        return false;
+    }
     match (parent, child) {
         (R::Any, _) | (R::Empty, R::Empty) => true,
         (R::Filesystem(a), R::Filesystem(b)) => Subsumes::subsumes(a, b),
@@ -698,6 +715,40 @@ pub(super) fn resource_contains(parent: &ResourcePattern, child: &ResourcePatter
         (R::Text(a), R::Text(b)) => a == b,
         _ => false,
     }
+}
+
+/// Whether a network resource names its host with a wildcard. `*` is the wildcard resource of
+/// every class, so it counts here too.
+fn wildcard_network_host(resource: &ResourcePattern) -> bool {
+    match resource {
+        ResourcePattern::Any | ResourcePattern::Network(NetworkResourcePattern::Any) => true,
+        ResourcePattern::Network(NetworkResourcePattern::HostPort { host, .. }) => {
+            host.contains('*')
+        }
+        _ => false,
+    }
+}
+
+fn named_network_host(resource: &ResourcePattern) -> bool {
+    matches!(
+        resource,
+        ResourcePattern::Network(NetworkResourcePattern::HostPort { host, .. }) if !host.contains('*')
+    )
+}
+
+fn star_host_with_ports(resource: &ResourcePattern) -> bool {
+    matches!(
+        resource,
+        ResourcePattern::Network(NetworkResourcePattern::HostPort { host, ports })
+            if host == "*" && *ports != PortPattern::Any
+    )
+}
+
+fn host_other_than_star(resource: &ResourcePattern) -> bool {
+    matches!(
+        resource,
+        ResourcePattern::Network(NetworkResourcePattern::HostPort { host, .. }) if host != "*"
+    )
 }
 
 fn owner_contains(parent: &Grant, child: &Grant, directory: &dyn Directory) -> bool {
@@ -1099,20 +1150,31 @@ pub(super) fn resources_disjoint(a: &ResourcePattern, b: &ResourcePattern) -> bo
     }
 }
 
+/// Whether two path patterns match a common path. Each pair of positions is checked once, so
+/// the cost grows with the product of the path lengths, whatever the number of globstars.
 fn paths_overlap(a: &[FilesystemPathSegmentPattern], b: &[FilesystemPathSegmentPattern]) -> bool {
     use FilesystemPathSegmentPattern as S;
-    match (a.first(), b.first()) {
-        (None, None) => true,
-        (Some(S::GlobStar), _) => {
-            paths_overlap(&a[1..], b) || (!b.is_empty() && paths_overlap(a, &b[1..]))
+    fn from(
+        a: &[FilesystemPathSegmentPattern],
+        b: &[FilesystemPathSegmentPattern],
+        (i, j): (usize, usize),
+        checked: &mut HashSet<(usize, usize)>,
+    ) -> bool {
+        // A pair checked before gave no overlap: an overlap ends the whole search at once.
+        if !checked.insert((i, j)) {
+            return false;
         }
-        (_, Some(S::GlobStar)) => {
-            paths_overlap(a, &b[1..]) || (!a.is_empty() && paths_overlap(&a[1..], b))
+        let mut next = |position| from(a, b, position, checked);
+        match (a.get(i), b.get(j)) {
+            (None, None) => true,
+            (Some(S::GlobStar), _) => next((i + 1, j)) || (j < b.len() && next((i, j + 1))),
+            (_, Some(S::GlobStar)) => next((i, j + 1)) || (i < a.len() && next((i + 1, j))),
+            (None, _) | (_, None) => false,
+            (Some(S::Literal(x)), Some(S::Literal(y))) if x != y => false,
+            _ => next((i + 1, j + 1)),
         }
-        (None, _) | (_, None) => false,
-        (Some(S::Literal(x)), Some(S::Literal(y))) if x != y => false,
-        _ => paths_overlap(&a[1..], &b[1..]),
     }
+    from(a, b, (0, 0), &mut HashSet::new())
 }
 
 /// Whether no account matches both patterns. An account that the holder decides may match
@@ -1173,7 +1235,7 @@ fn owners_disjoint(a: &Scope, b: &Scope, directory: &dyn Directory) -> bool {
 
 /// Whether the child's own exceptions remove the part of `child_grant` that the source
 /// exception removes. A child grant that serves one principal only needs the exception for
-/// that principal, and none when the exception's recipient does not admit that principal.
+/// that principal.
 fn except_kept(
     except: &Grant,
     child_grant: &Grant,
@@ -1187,16 +1249,12 @@ fn except_kept(
         return true;
     }
     single_holder(child_grant, directory).is_some_and(|holder| {
-        if !recipient_admits(except, &holder, directory) {
-            // The exception removes nothing from a grant that only this principal uses. A
-            // recipient that still holds a placeholder may admit the principal once resolved.
-            return !super::grant::contains_placeholder(&except.recipient().to_string());
-        }
-        narrow_for_holder(except, &holder).is_ok_and(|narrowed| {
-            child_except
-                .iter()
-                .any(|kept| kept.contains(&narrowed, directory))
-        })
+        recipient_admits(except, &holder, directory)
+            && narrow_for_holder(except, &holder).is_ok_and(|narrowed| {
+                child_except
+                    .iter()
+                    .any(|kept| kept.contains(&narrowed, directory))
+            })
     })
 }
 
