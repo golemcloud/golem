@@ -5946,8 +5946,7 @@ async fn public_reads_start_at_the_retained_start_and_refuse_an_earlier_start_as
         ClaimVisibility::Hidden,
     )
     .await
-    .err()
-    .expect("expired");
+    .expect_err("expired");
     assert_eq!(
         search, expired,
         "a search below the start keeps the expired error"
