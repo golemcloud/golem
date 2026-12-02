@@ -51,6 +51,10 @@ pub enum Denial {
     LooksUnknown { kind: DesignatedKind },
     /// A `403`. It names the missing grant only for a target that the principal may view.
     Forbidden { missing_grant: Option<GrantText> },
+    /// The caller is the target of a control that D10 forbids: an agent deletes, reverts,
+    /// interrupts or crashes itself through a management surface. No grant removes it; it is not
+    /// a `403`.
+    SelfTarget,
 }
 
 /// The kinds of target whose denial looks like an unknown ID.
