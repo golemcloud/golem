@@ -5,6 +5,7 @@ import {
   "golemcloud/golem_sdk/schema",
   "golemcloud/golem_sdk/schema_model",
   "moonbitlang/core/debug",
+  "moonbitlang/core/json",
 }
 
 // Values
@@ -12,10 +13,11 @@ import {
 // Errors
 
 // Types and methods
+#derive(Eq, @debug.Debug)
 pub(all) enum BinaryContent {
   Inline(Bytes)
   Url(String)
-} derive(Eq, @debug.Debug)
+}
 
 pub(all) struct Multimodal[T] {
   items : Array[T]
@@ -27,27 +29,30 @@ pub impl[T : MultimodalModality] @schema.IntoSchema for Multimodal[T]
 pub impl[T : @schema.IntoWire] @schema.IntoWire for Multimodal[T]
 pub impl[T : @schema.WireSchema] @schema.WireSchema for Multimodal[T]
 
+#derive(Eq, @debug.Debug)
 pub(all) enum Part {
   Text(text~ : String, annotations~ : PartAnnotations)
   Binary(content~ : BinaryContent, annotations~ : PartAnnotations)
-  Data(data~ : Json, annotations~ : PartAnnotations)
-} derive(Eq, @debug.Debug)
+  Data(data~ : @json.Json, annotations~ : PartAnnotations)
+}
 pub fn Part::annotations(Self) -> PartAnnotations
-pub fn Part::binary(Bytes, String, filename? : String, metadata? : Map[String, Json]) -> Self
-pub fn Part::data(Json, media_type? : String, filename? : String, metadata? : Map[String, Json]) -> Self
-pub fn Part::text(String, media_type? : String, filename? : String, metadata? : Map[String, Json]) -> Self
-pub fn Part::url(String, media_type? : String, filename? : String, metadata? : Map[String, Json]) -> Self
+pub fn Part::binary(Bytes, String, filename? : String, metadata? : Map[String, @json.Json]) -> Self
+pub fn Part::data(@json.Json, media_type? : String, filename? : String, metadata? : Map[String, @json.Json]) -> Self
+pub fn Part::text(String, media_type? : String, filename? : String, metadata? : Map[String, @json.Json]) -> Self
+pub fn Part::url(String, media_type? : String, filename? : String, metadata? : Map[String, @json.Json]) -> Self
 
+#derive(Eq, @debug.Debug)
 pub(all) struct PartAnnotations {
   media_type : String?
   filename : String?
-  metadata : Map[String, Json]?
-} derive(Eq, @debug.Debug)
-pub fn PartAnnotations::new(media_type? : String, filename? : String, metadata? : Map[String, Json]) -> Self
+  metadata : Map[String, @json.Json]?
+}
+pub fn PartAnnotations::new(media_type? : String, filename? : String, metadata? : Map[String, @json.Json]) -> Self
 
+#derive(Eq, @debug.Debug)
 pub(all) struct Standard {
   parts : Array[Part]
-} derive(Eq, @debug.Debug)
+}
 pub fn Standard::new(Array[Part]) -> Self
 pub impl @schema.FromSchema for Standard
 pub impl @schema.FromWire for Standard
@@ -55,10 +60,11 @@ pub impl @schema.IntoSchema for Standard
 pub impl @schema.IntoWire for Standard
 pub impl @schema.WireSchema for Standard
 
+#derive(Eq, @debug.Debug)
 pub(all) enum TaskUpdate {
   Progress(Standard)
   Artifact(id~ : String, parts~ : Standard, append~ : Bool, last~ : Bool)
-} derive(Eq, @debug.Debug)
+}
 pub fn TaskUpdate::artifact(String, Array[Part], append? : Bool, last? : Bool) -> Self
 pub fn TaskUpdate::progress(Array[Part]) -> Self
 pub impl @schema.FromSchema for TaskUpdate

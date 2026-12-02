@@ -10,7 +10,8 @@ description: "Calls a generated typed Golem tool client from MoonBit. Use when i
 Load `golem-generating-tool-clients` for built-in releases and MCP imports. Add the
 tool to the MoonBit component's `dependencies.tools` and configure its runtime
 binding separately. `golem build` automatically generates the client without an
-explicit bridge selection. Add the generated module as a local dependency, then import
+explicit bridge selection. Add the generated module to the application's `moon.work`
+workspace and import it from `moon.mod` (`moon.mod` cannot declare path dependencies), then import
 `"bash-tool-guest-client/client" @bash` in the consumer's `moon.pkg`.
 Call the built-in `bash` release `0.2.1` inside an async agent method:
 

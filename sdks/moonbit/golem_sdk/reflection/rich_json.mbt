@@ -54,7 +54,7 @@ fn datetime_to_json(value : @types.Datetime) -> String raise ReflectError {
   if value.nanoseconds != 0U {
     let mut fraction = "\{value.nanoseconds}".pad_start(9, '0')
     while fraction.has_suffix("0") {
-      fraction = fraction.view()[0:fraction.length() - 1].to_owned()
+      fraction = fraction[0:fraction.length() - 1].to_owned()
     }
     result += "." + fraction
   }
@@ -67,22 +67,22 @@ fn datetime_from_json(text : String) -> @types.Datetime raise ReflectError {
     text,
   )
   guard matched is Some(m) else { raise json_error("invalid UTC datetime") }
-  let year = @string.parse_int(m.group(1).unwrap(), base=10) catch {
+  let year = @string.parse_int(m.group(1).unwrap(), radix=10) catch {
     _ => raise json_error("invalid UTC datetime")
   }
-  let month = @string.parse_int(m.group(2).unwrap(), base=10) catch {
+  let month = @string.parse_int(m.group(2).unwrap(), radix=10) catch {
     _ => raise json_error("invalid UTC datetime")
   }
-  let day = @string.parse_int(m.group(3).unwrap(), base=10) catch {
+  let day = @string.parse_int(m.group(3).unwrap(), radix=10) catch {
     _ => raise json_error("invalid UTC datetime")
   }
-  let hour = @string.parse_int(m.group(4).unwrap(), base=10) catch {
+  let hour = @string.parse_int(m.group(4).unwrap(), radix=10) catch {
     _ => raise json_error("invalid UTC datetime")
   }
-  let minute = @string.parse_int(m.group(5).unwrap(), base=10) catch {
+  let minute = @string.parse_int(m.group(5).unwrap(), radix=10) catch {
     _ => raise json_error("invalid UTC datetime")
   }
-  let second = @string.parse_int(m.group(6).unwrap(), base=10) catch {
+  let second = @string.parse_int(m.group(6).unwrap(), radix=10) catch {
     _ => raise json_error("invalid UTC datetime")
   }
   guard month >= 1 &&
@@ -100,7 +100,7 @@ fn datetime_from_json(text : String) -> @types.Datetime raise ReflectError {
   }
   let nanos = match m.group(7) {
     Some(fraction) =>
-      @string.parse_uint(fraction.to_owned().pad_end(9, '0').view(), base=10) catch {
+      @string.parse_uint(fraction.to_owned().pad_end(9, '0')[:], radix=10) catch {
         _ => raise json_error("invalid UTC datetime")
       }
     None => 0U
