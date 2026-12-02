@@ -273,8 +273,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 return Ok(next);
             }
             drop(next);
-            // A retirement whose stop failed keeps its generation cached until a retry of the
-            // stop succeeds.
+            // A retirement whose stop failed keeps its generation cached. Only a retirement for
+            // a deleted environment tries the stop again.
             if let WorkerInstance::CleanupFailed(error) = self.instance.lock().await.state() {
                 return Err(error.clone());
             }
@@ -287,7 +287,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 match self.owner_retirement.get() {
                     // An interrupt: its shared stop removes this generation before it ends.
                     Some(retirement) => {
-                        let stop = retirement.stop.lock().unwrap().clone();
+                        let stop = retirement.current_stop();
                         if let Some(stop) = stop {
                             stop.await?;
                             if self.is_current_cached_owner().await

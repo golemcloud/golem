@@ -149,6 +149,14 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         interrupt: InterruptKind,
         reason: RetirementReason,
     ) -> Result<(), WorkerExecutorError> {
+        self.retire(interrupt, reason, StopRequest::Share).await
+    }
+    async fn retire(
+        self: &Arc<Self>,
+        interrupt: InterruptKind,
+        reason: RetirementReason,
+        request: StopRequest,
+    ) -> Result<(), WorkerExecutorError> {
         self.record_retirement(interrupt, reason);
         if matches!(interrupt, InterruptKind::ShardLost) {
             // Signalled first, so a running guest leaves wasmtime even when a deletion owns the
@@ -172,63 +180,38 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .get()
             .expect("the retirement was recorded above");
         let interrupt = retirement.kind;
-        let stop = retirement
-            .stop
-            .lock()
-            .unwrap()
-            .get_or_insert_with(|| {
-                let worker = self.clone();
-                let task = tokio::spawn(async move {
-                    let mut cleanup = worker.owner_cleanup.lock().await;
-                    if worker.deletion_owns_retirement().await {
-                        return worker.retirement_result();
-                    }
-                    if *cleanup == OwnerCleanupState::Retired
-                        || !worker.is_current_cached_owner().await
-                    {
-                        return worker.retirement_result();
-                    }
-                    let forwarding = downcast_oplog::<ForwardingOplog>(&worker.oplog);
-                    worker
-                        .quiesce_for_owner_retirement(Some(interrupt), forwarding.as_deref())
-                        .await?;
-                    worker.remove_from_active_agents().await;
-                    *cleanup = OwnerCleanupState::Retired;
-                    worker.retirement_result()
-                });
-                async move {
-                    task.await.map_err(|error| {
-                        WorkerExecutorError::runtime(format!("Worker retirement failed: {error}"))
-                    })?
+        let stop = retirement.stop_to_await(request, || {
+            let worker = self.clone();
+            let task = tokio::spawn(async move {
+                let mut cleanup = worker.owner_cleanup.lock().await;
+                if worker.deletion_owns_retirement().await {
+                    return worker.retirement_result();
                 }
-                .boxed()
-                .shared()
-            })
-            .clone();
+                if *cleanup == OwnerCleanupState::Retired || !worker.is_current_cached_owner().await
+                {
+                    return worker.retirement_result();
+                }
+                let forwarding = downcast_oplog::<ForwardingOplog>(&worker.oplog);
+                worker
+                    .quiesce_for_owner_retirement(Some(interrupt), forwarding.as_deref())
+                    .await?;
+                worker.remove_from_active_agents().await;
+                *cleanup = OwnerCleanupState::Retired;
+                worker.retirement_result()
+            });
+            async move {
+                task.await.map_err(|error| {
+                    WorkerExecutorError::runtime(format!("Worker retirement failed: {error}"))
+                })?
+            }
+            .boxed()
+            .shared()
+        });
         stop.await
     }
-    /// [`Self::interrupt_and_retire`], but a stop of this retirement that failed is dropped first,
-    /// so the stop runs again. A stop that is in progress or that succeeded is shared as usual.
-    pub(crate) async fn retry_failed_retirement(
-        self: &Arc<Self>,
-        interrupt: InterruptKind,
-        reason: RetirementReason,
-    ) -> Result<(), WorkerExecutorError> {
-        if let Some(retirement) = self.owner_retirement.get() {
-            let mut stop = retirement.stop.lock().unwrap();
-            if stop
-                .as_ref()
-                .and_then(|stop| stop.peek())
-                .is_some_and(Result::is_err)
-            {
-                *stop = None;
-            }
-        }
-        self.interrupt_and_retire(interrupt, reason).await
-    }
-    /// Retires this worker because its environment is deleted. A retirement that fails is tried
-    /// again in a task of its own, after a delay that grows to 30 seconds, until it succeeds. The
-    /// tries end earlier when this generation is no longer cached, when its shard moves to
+    /// Retires this worker because its environment is deleted. When the retirement fails, a task
+    /// of its own tries it again. The delay between two tries doubles, up to 30 seconds. The tries
+    /// end when one succeeds, when this generation is no longer cached, when its shard moves to
     /// another executor, or when the executor stops.
     pub(crate) async fn retire_for_deleted_environment(self: &Arc<Self>) {
         let first = self
@@ -237,7 +220,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 RetirementReason::Requested,
             )
             .await;
-        if !self.deleted_environment_retirement_failed(first).await {
+        if !self.must_retry_deleted_environment_retirement(first).await {
             return;
         }
         let worker = self.clone();
@@ -246,33 +229,36 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             let worker = worker.clone();
             async move {
                 let result = worker
-                    .retry_failed_retirement(
+                    .retire(
                         InterruptKind::Interrupt(Timestamp::now_utc()),
                         RetirementReason::Requested,
+                        StopRequest::RetryFailed,
                     )
                     .await;
-                worker.deleted_environment_retirement_failed(result).await
+                worker
+                    .must_retry_deleted_environment_retirement(result)
+                    .await
             }
         }));
     }
-    /// Whether a retirement for a deleted environment must be tried again: it failed, and this
-    /// generation is still the cached one and still owns its shard.
-    async fn deleted_environment_retirement_failed(
+    /// Reads the state that [`must_retry`] decides on, and logs a retry.
+    async fn must_retry_deleted_environment_retirement(
         &self,
         result: Result<(), WorkerExecutorError>,
     ) -> bool {
-        let Err(error) = result else {
-            return false;
-        };
-        if self.retired_for_lost_shard() || !self.is_current_cached_owner().await {
-            return false;
-        }
-        warn!(
-            agent_id = %self.owned_agent_id,
-            error = %error,
-            "Failed to retire an agent of a deleted environment; retrying"
+        let retry = must_retry(
+            result.is_err(),
+            self.retired_for_lost_shard(),
+            self.is_current_cached_owner().await,
         );
-        true
+        if retry && let Err(error) = result {
+            warn!(
+                agent_id = %self.owned_agent_id,
+                error = %error,
+                "Failed to retire an agent of a deleted environment; retrying"
+            );
+        }
+        retry
     }
     pub(in crate::worker) async fn quiesce_for_owner_retirement(
         self: &Arc<Self>,
@@ -533,6 +519,48 @@ pub(crate) fn retired_by_assignment(
         None => true,
         assigned => epoch_superseded(held, assigned),
     }
+}
+
+/// What a caller asks of the stop slot of a retirement.
+#[derive(Clone, Copy)]
+enum StopRequest {
+    /// Await the stop in the slot, or start one when the slot is empty.
+    Share,
+    /// As `Share`, but first drop a stop in the slot that failed, so that a new stop starts.
+    RetryFailed,
+}
+
+impl OwnerRetirement {
+    /// The one transition of the stop slot. The slot is empty, has a stop in progress, or has a
+    /// stop that succeeded or failed. This function starts a stop with `start` when the slot is
+    /// empty. For `RetryFailed` it first empties a slot whose stop failed. It returns the stop to
+    /// await.
+    fn stop_to_await(
+        &self,
+        request: StopRequest,
+        start: impl FnOnce() -> RetirementStop,
+    ) -> RetirementStop {
+        let mut slot = self.stop.lock().unwrap();
+        let failed = slot
+            .as_ref()
+            .and_then(|stop| stop.peek())
+            .is_some_and(Result::is_err);
+        if failed && matches!(request, StopRequest::RetryFailed) {
+            *slot = None;
+        }
+        slot.get_or_insert_with(start).clone()
+    }
+
+    /// The stop in the slot, if a stop started. Does not change the slot.
+    pub(in crate::worker) fn current_stop(&self) -> Option<RetirementStop> {
+        self.stop.lock().unwrap().clone()
+    }
+}
+
+/// Whether a retirement for a deleted environment is tried again: the try `failed`, the shard of
+/// the generation is not `lost`, and the generation is still `cached`.
+fn must_retry(failed: bool, lost: bool, cached: bool) -> bool {
+    failed && !lost && cached
 }
 
 /// Runs `attempt` after each delay of [`deleted_environment_retry_delays`] until `attempt`

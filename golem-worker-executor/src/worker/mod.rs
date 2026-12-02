@@ -797,8 +797,8 @@ pub(crate) enum RetirementReason {
 /// it is the watch of the worker, set once and later than the rest when it has to be.
 pub(super) struct OwnerRetirement {
     kind: InterruptKind,
-    /// The shared stop. `None` until the first `interrupt_and_retire`, and again after
-    /// `retry_failed_retirement` drops a stop that failed.
+    /// The shared stop. `None` until the first `interrupt_and_retire`. Only
+    /// `OwnerRetirement::stop_to_await` changes it.
     stop: std::sync::Mutex<Option<RetirementStop>>,
 }
 
