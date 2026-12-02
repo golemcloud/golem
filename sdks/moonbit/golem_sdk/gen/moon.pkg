@@ -6,13 +6,16 @@ import {
   "golemcloud/golem_sdk/gen/interface/golem/tool/tool-middleware-guest",
 }
 
-warnings = "-44"
+warnings = "-44-deprecated_syntax"
 
 supported_targets = "+wasm+wasm-gc"
 
 options(
   // BEGIN generated backend
-  targets: { "ffi.mbt": [ "wasm" ], "ffi_gc.mbt": [ "wasm-gc" ] },
+  targets: {
+    "ffi.mbt": ["wasm"],
+    "ffi_gc.mbt": ["wasm-gc"],
+  },
   // END generated backend
   link: {
     // BEGIN generated backend
@@ -43,7 +46,7 @@ options(
         "wasmExportInvokeGolemToolGuest:[async-lift]golem:tool/guest@0.1.0#invoke",
         "wasmExportInvokeToolMiddleware:[async-lift]golem:tool/tool-middleware-guest@0.1.0#invoke-tool-middleware",
         "wasmExportLoad:[async-lift]golem:api/load-snapshot@1.5.0#load",
-        "wasmExportSave:[async-lift]golem:api/save-snapshot@1.5.0#save",
+        "wasmExportSave:[async-lift]golem:api/save-snapshot@1.5.0#save"
       ],
     },
     // END generated backend

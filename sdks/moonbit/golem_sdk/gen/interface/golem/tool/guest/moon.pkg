@@ -8,7 +8,7 @@ import {
   "golemcloud/golem_sdk/schema_model" @model,
 }
 
-warnings = "-44-1"
+warnings = "-44-1-deprecated_syntax"
 
 supported_targets = "+wasm+wasm-gc"
 
@@ -20,8 +20,10 @@ import {
 // END generated backend
 
 // BEGIN generated backend
-
 options(
-  targets: { "ffi.mbt": [ "wasm" ], "ffi_gc.mbt": [ "wasm-gc" ] },
+  targets: {
+    "ffi.mbt": ["wasm"],
+    "ffi_gc.mbt": ["wasm-gc"],
+  },
 )
 // END generated backend

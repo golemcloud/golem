@@ -1,3 +1,5 @@
+warnings = "-deprecated_syntax"
+
 import {
   "moonbitlang/core/encoding/utf16",
 }
@@ -5,8 +7,9 @@ import {
 supported_targets = "wasm-gc"
 
 // BEGIN generated backend
-
 options(
-  targets: { "runtime.mbt": [ "wasm-gc" ] },
+  targets: {
+    "runtime.mbt": ["wasm-gc"],
+  },
 )
 // END generated backend

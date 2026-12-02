@@ -1,4 +1,4 @@
-warnings = "-44"
+warnings = "-44-deprecated_syntax-deprecated"
 
 import {
   "moonbitlang/core/deque",
@@ -15,8 +15,10 @@ import {
 // END generated backend
 
 // BEGIN generated backend
-
 options(
-  targets: { "async_poll.mbt": [ "wasm" ], "async_poll_gc.mbt": [ "wasm-gc" ] },
+  targets: {
+    "async_poll.mbt": ["wasm"],
+    "async_poll_gc.mbt": ["wasm-gc"],
+  },
 )
 // END generated backend

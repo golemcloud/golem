@@ -3,7 +3,7 @@ import {
   "golemcloud/golem_sdk/interface/golem/permissions/types",
 }
 
-warnings = "-44"
+warnings = "-44-deprecated_syntax"
 
 supported_targets = "+wasm+wasm-gc"
 
@@ -15,8 +15,10 @@ import {
 // END generated backend
 
 // BEGIN generated backend
-
 options(
-  targets: { "ffi.mbt": [ "wasm" ], "ffi_gc.mbt": [ "wasm-gc" ] },
+  targets: {
+    "ffi.mbt": ["wasm"],
+    "ffi_gc.mbt": ["wasm-gc"],
+  },
 )
 // END generated backend

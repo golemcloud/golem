@@ -1,4 +1,4 @@
-warnings = "-44-unused_value-declaration_unimplemented"
+warnings = "-44-unused_value-declaration_unimplemented-deprecated_syntax"
 
 import {
   "golemcloud/golem_sdk/interface/golem/agent/common",
@@ -15,8 +15,10 @@ import {
 // END generated backend
 
 // BEGIN generated backend
-
 options(
-  targets: { "ffi.mbt": [ "wasm" ], "ffi_gc.mbt": [ "wasm-gc" ] },
+  targets: {
+    "ffi.mbt": ["wasm"],
+    "ffi_gc.mbt": ["wasm-gc"],
+  },
 )
 // END generated backend

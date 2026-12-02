@@ -15,9 +15,10 @@ import {
 pub fn[T : @schema.IntoSchema] typed_config_value(Array[String], T) -> @common.TypedAgentConfigValue raise @common.AgentError
 
 // Errors
+#derive(Eq, @debug.Debug)
 pub suberror InvocationIdParseError {
   InvocationIdParseError(String)
-} derive(Eq, @debug.Debug)
+}
 pub fn InvocationIdParseError::equal(Self, Self) -> Bool
 pub fn InvocationIdParseError::not_equal(Self, Self) -> Bool
 pub fn InvocationIdParseError::to_repr(Self) -> @debug.Repr
@@ -51,10 +52,11 @@ pub fn[T] Invocation::get(InvocationId, (@types.SchemaValueTree?) -> T raise) ->
 pub fn[T] Invocation::id(Self[T]) -> InvocationId
 pub async fn[T] Invocation::status(Self[T]) -> InvocationStatus
 
+#derive(Eq, Hash, @debug.Debug)
 pub struct InvocationId {
   agent_id : @schema.AgentId
   uuid : @schema.Uuid
-} derive(Eq, Hash, @debug.Debug)
+}
 pub fn InvocationId::agent_id(Self) -> @schema.AgentId
 pub fn InvocationId::equal(Self, Self) -> Bool
 pub fn InvocationId::from_host(@host.InvocationMetadata) -> Self
@@ -81,6 +83,7 @@ pub(all) struct InvocationResult[T] {
   value : T
 }
 
+#derive(Eq, @debug.Debug)
 pub(all) enum InvocationStatus {
   Pending
   Scheduled
@@ -92,7 +95,7 @@ pub(all) enum InvocationStatus {
   Failed
   Cancelled
   BackgroundFailed
-} derive(Eq, @debug.Debug)
+}
 pub fn InvocationStatus::equal(Self, Self) -> Bool
 pub fn InvocationStatus::not_equal(Self, Self) -> Bool
 pub fn InvocationStatus::to_repr(Self) -> @debug.Repr
