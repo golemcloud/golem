@@ -25,7 +25,7 @@ use golem_common::model::{AgentInvocation, InvocationRequestKey};
 use golem_common::schema::IntoSchema;
 use golem_test_framework::assert_worker_error;
 use golem_test_framework::dsl::{CALL_TIMEOUT, GATE_TIMEOUT, poll_until, within};
-use golem_test_framework::oplog::{Count, Key, OplogRules, OplogView};
+use golem_test_framework::oplog::{Count, Key, OplogRules};
 use golem_worker_executor::model::LookupResult;
 use golem_worker_executor_test_utils::Teardown;
 use pretty_assertions::assert_eq;

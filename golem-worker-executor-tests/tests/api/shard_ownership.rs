@@ -13,8 +13,8 @@
 // limitations under the License.
 
 use super::support::{
-    DeletionStageHook, TEST_SHARD_MANAGER, assign_shard_zero, old_method_invocation_pair,
-    promise_id_from_value, revoke_shard_zero,
+    DeletionStageHook, TEST_SHARD_MANAGER, assign_shard_zero, promise_id_from_value,
+    revoke_shard_zero,
 };
 use super::*;
 use anyhow::Context as _;

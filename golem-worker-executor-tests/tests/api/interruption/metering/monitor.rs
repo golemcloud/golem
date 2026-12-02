@@ -253,9 +253,7 @@ monitor_control!(silent_tcp_monitor_111, true, true, true);
 mod retries {
     use super::*;
     use golem_common::model::InterruptKind;
-    use golem_common::model::oplog::{
-        PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
-    };
+    use golem_common::model::oplog::PublicOplogEntry;
     use golem_test_framework::dsl::spin_until;
     use golem_test_framework::oplog::{Count, Key, OplogRules, OplogView};
     use pretty_assertions::assert_eq;

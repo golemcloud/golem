@@ -38,7 +38,7 @@ use golem_worker_executor_test_utils::{
     TestWorkerCtx, TestWorkerExecutor, WorkerExecutorTestDependencies, start_with_overrides,
     start_with_resource_limits_and_configure,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};

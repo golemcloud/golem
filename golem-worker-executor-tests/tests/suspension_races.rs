@@ -29,9 +29,7 @@ use golem_worker_executor_test_utils::scheduler_storage_decorator::{
 };
 
 use golem_common::agent_key;
-use golem_common::model::oplog::{
-    OplogIndex, PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
-};
+use golem_common::model::oplog::{OplogIndex, PublicAgentInvocation, PublicOplogEntry};
 use golem_common::model::{IdempotencyKey, PromiseId, ScheduleId, ScheduledAction, ShardId};
 use golem_common::schema::{FromSchema, SchemaValue};
 use golem_common::serialization::deserialize;

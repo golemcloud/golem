@@ -5,7 +5,6 @@ mod initialization {
     use super::*;
     use golem_common::model::InterruptKind;
     use golem_common::model::agent::InvocationFreshnessDisposition;
-    use golem_common::model::oplog::PublicOplogEntryWithIndex;
     use golem_common::model::oplog::{AgentError, OplogEntry, OplogErrorKind};
     use golem_test_framework::dsl::{GATE_TIMEOUT, spin_until, within};
     use golem_test_framework::oplog::{Count, OplogRules, OplogView};

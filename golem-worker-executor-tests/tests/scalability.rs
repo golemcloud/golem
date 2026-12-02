@@ -29,7 +29,7 @@ use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::{
     AgentResult, GATE_TIMEOUT, SETTLE_TIMEOUT, TestDsl, poll_until, within,
 };
-use golem_test_framework::oplog::{Boundary, Count, Forbid, OplogRules, OplogView, Until};
+use golem_test_framework::oplog::{Boundary, Count, Forbid, OplogRules, Until};
 use golem_worker_executor::services::golem_config::{MemoryConfig, OplogConfig};
 use golem_worker_executor_test_utils::{
     LastUniqueId, PrecompiledComponent, Teardown, TestContext, TestExecutorOverrides,
@@ -37,7 +37,6 @@ use golem_worker_executor_test_utils::{
     start_with_overrides,
 };
 use pretty_assertions::assert_eq;
-use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;

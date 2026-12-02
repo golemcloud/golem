@@ -189,40 +189,40 @@ impl WriteServer {
 #[derive(Clone, Copy, Debug)]
 enum HttpWriteLayout {
     /// Both revisions write `abcd` in one write, so the update replays the history.
-    SameWrite,
+    Same,
     /// v1 writes `abcd` in one write and v2 in two writes of two bytes.
-    SplitWrite,
+    Split,
     /// v1 writes no body, so it records only the trailers write, and v2 writes `abcd`.
-    AddedWrite,
+    Added,
 }
 
 impl HttpWriteLayout {
     fn scenario(self) -> u8 {
         match self {
-            Self::SplitWrite => 0,
-            Self::AddedWrite => 1,
-            Self::SameWrite => 2,
+            Self::Split => 0,
+            Self::Added => 1,
+            Self::Same => 2,
         }
     }
 
     /// The body that v1 uploads.
     fn body(self) -> Vec<u8> {
         match self {
-            Self::AddedWrite => Vec::new(),
-            Self::SameWrite | Self::SplitWrite => b"abcd".to_vec(),
+            Self::Added => Vec::new(),
+            Self::Same | Self::Split => b"abcd".to_vec(),
         }
     }
 
     /// The host function of the first write that v1 records.
     fn recorded_function(self) -> &'static str {
         match self {
-            Self::AddedWrite => TRAILERS_WRITE,
-            Self::SameWrite | Self::SplitWrite => CONTENTS_WRITE,
+            Self::Added => TRAILERS_WRITE,
+            Self::Same | Self::Split => CONTENTS_WRITE,
         }
     }
 
     fn update_succeeds(self) -> bool {
-        matches!(self, Self::SameWrite)
+        matches!(self, Self::Same)
     }
 }
 
@@ -235,9 +235,9 @@ async fn automatic_http_write_layout_updates_keep_indexed_divergence(
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     for layout in [
-        HttpWriteLayout::SameWrite,
-        HttpWriteLayout::SplitWrite,
-        HttpWriteLayout::AddedWrite,
+        HttpWriteLayout::Same,
+        HttpWriteLayout::Split,
+        HttpWriteLayout::Added,
     ] {
         update_http_write_layout(deps, last_unique_id, agent_update_v1, layout).await?;
     }
@@ -317,10 +317,8 @@ async fn update_http_write_layout(
         assert_eq!(divergence.oplog_index, recorded_index);
         assert_ne!(divergence.expected, divergence.actual);
         let (expected, actual) = match layout {
-            HttpWriteLayout::SplitWrite => ("offered 4", "offered 2"),
-            HttpWriteLayout::SameWrite | HttpWriteLayout::AddedWrite => {
-                ("trailers-write", "contents-write")
-            }
+            HttpWriteLayout::Split => ("offered 4", "offered 2"),
+            HttpWriteLayout::Same | HttpWriteLayout::Added => ("trailers-write", "contents-write"),
         };
         assert!(
             divergence.expected.to_string().contains(expected),

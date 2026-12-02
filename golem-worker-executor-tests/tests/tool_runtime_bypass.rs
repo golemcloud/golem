@@ -31,9 +31,7 @@ use golem_common::model::component::{ComponentDto, ComponentId, ComponentName, C
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::invocation_context::InvocationContextStack;
 use golem_common::model::oplog::payload::types::{SerializableToolError, SerializableToolRpcError};
-use golem_common::model::oplog::{
-    OplogIndex, PublicOplogEntryAttribution, PublicOplogEntryWithIndex,
-};
+use golem_common::model::oplog::{OplogIndex, PublicOplogEntryAttribution};
 use golem_common::model::quota::{Reservation, ReserveResult, ResourceName};
 use golem_common::model::tool::{
     ConfigKeyScope, SecretKeyScope, ToolBindingOwner, ToolDeploymentState, ToolFilesystemAccess,

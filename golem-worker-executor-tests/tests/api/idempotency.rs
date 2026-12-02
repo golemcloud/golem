@@ -15,11 +15,10 @@
 use super::support::promise_id_from_value;
 use super::*;
 use anyhow::Context as _;
-use golem_common::model::oplog::PublicAgentInvocation;
 use golem_common::model::{IdempotencyScope, OwnedInvocationId};
 use golem_test_framework::assert_worker_error;
 use golem_test_framework::dsl::{SETTLE_TIMEOUT, poll_until};
-use golem_test_framework::oplog::{Count, Key, OplogRules, OplogView};
+use golem_test_framework::oplog::{Count, Key, OplogRules};
 use golem_worker_executor_test_utils::Teardown;
 use pretty_assertions::assert_eq;
 use test_r::{test, timeout};

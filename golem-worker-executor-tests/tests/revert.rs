@@ -27,7 +27,6 @@ use golem_common::model::environment_plugin_grant::EnvironmentPluginGrantId;
 use golem_common::model::oplog::OplogEntry;
 use golem_common::model::oplog::PublicAgentInvocation;
 use golem_common::model::oplog::PublicOplogEntry;
-use golem_common::model::oplog::PublicOplogEntryWithIndex;
 use golem_common::model::plugin_registration::PluginRegistrationId;
 use golem_common::model::{AgentStatus, OplogIndex};
 use golem_common::serialization::{decode, serialize};

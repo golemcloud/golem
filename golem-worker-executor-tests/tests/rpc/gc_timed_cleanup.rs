@@ -5,7 +5,7 @@
 
 use super::*;
 use golem_common::schema::IntoSchema;
-use golem_test_framework::oplog::{Calls, Count, OplogRules, OplogShape, Terminals};
+use golem_test_framework::oplog::{Calls, Count, OplogRules, Terminals};
 use pretty_assertions::assert_eq;
 use std::collections::HashSet;
 use test_r::test;

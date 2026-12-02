@@ -274,32 +274,6 @@ fn incomplete_starts(
         .collect()
 }
 
-/// How far an interrupted durable wait and the invocations after `after` got.
-#[derive(Debug, PartialEq)]
-struct WaitProgress {
-    wait_starts: usize,
-    wait_ends: usize,
-    invocations_started: usize,
-    invocations_finished: usize,
-}
-
-impl WaitProgress {
-    fn of(oplog: &[PublicOplogEntryWithIndex], wait_start: OplogIndex, after: OplogIndex) -> Self {
-        let wait = oplog.call(wait_start);
-        let later = || oplog.iter().filter(|entry| entry.oplog_index > after);
-        Self {
-            wait_starts: usize::from(wait.start.is_some()),
-            wait_ends: wait.ends.len(),
-            invocations_started: later()
-                .filter(|entry| matches!(&entry.entry, PublicOplogEntry::AgentInvocationStarted(_)))
-                .count(),
-            invocations_finished: later()
-                .filter(|entry| is_invocation_finished(&entry.entry))
-                .count(),
-        }
-    }
-}
-
 /// The `AgentInvocationStarted` and `AgentInvocationFinished` entries after `after` of the
 /// method invocation with this ID and method name.
 fn method_invocation_progress(

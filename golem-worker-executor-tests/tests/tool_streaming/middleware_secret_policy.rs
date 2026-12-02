@@ -19,7 +19,7 @@ use golem_common::model::agent::ParsedAgentKey;
 use golem_common::model::component::ComponentDto;
 use golem_common::model::oplog::host_functions::host_response_from_typed_schema_value;
 use golem_common::model::oplog::payload::HostResponse;
-use golem_test_framework::oplog::{Calls, OplogRules, OplogView, Terminals};
+use golem_test_framework::oplog::{Calls, OplogRules, Terminals};
 use test_r::test;
 
 /// The agent type of the Rust caller whose tool calls pass the secret-policy chain.

@@ -3,7 +3,6 @@ use futures::{SinkExt, StreamExt};
 use golem_common::model::durable_stream::{
     StreamConsumerItemValueRecord, StreamConsumerObservation,
 };
-use golem_test_framework::dsl::count_agent_invocation_pair_since;
 use golem_test_framework::oplog::{Calls, Count, OplogRules, Terminals};
 use golem_worker_executor_test_utils::InvocationSession;
 use pretty_assertions::assert_eq;

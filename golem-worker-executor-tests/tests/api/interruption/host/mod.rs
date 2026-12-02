@@ -1,6 +1,5 @@
 use super::*;
-use anyhow::ensure;
-use golem_common::model::oplog::{PublicAgentInvocation, PublicOplogEntryWithIndex};
+use golem_common::model::oplog::PublicOplogEntryWithIndex;
 use golem_test_framework::oplog::{Count, Key, OplogRules, OplogShape};
 
 mod blob_filesystem;

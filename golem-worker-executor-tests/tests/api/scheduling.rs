@@ -717,25 +717,21 @@ async fn invocation_identity_rejects_changed_payload_and_scope_after_reconstruct
             .and()
             .check();
         for entry in entries {
-            match entry.entry {
-                PublicOplogEntry::PendingAgentInvocation(parameters) => {
-                    raced_count += usize::from(
-                        matches!(&parameters.invocation, PublicAgentInvocation::AgentMethodInvocation(method) if method.invocation_id == raced_key),
+            if let PublicOplogEntry::PendingAgentInvocation(parameters) = entry.entry {
+                raced_count += usize::from(
+                    matches!(&parameters.invocation, PublicAgentInvocation::AgentMethodInvocation(method) if method.invocation_id == raced_key),
+                );
+                if matches!(&parameters.invocation, PublicAgentInvocation::AgentMethodInvocation(method) if method.invocation_id == pending_key)
+                {
+                    pending_count += 1;
+                    assert_eq!(
+                        parameters.not_before.unwrap().to_millis(),
+                        deadline.as_millisecond() as u64
+                            + u64::from(
+                                !(deadline.subsec_nanosecond() as u32).is_multiple_of(1_000_000)
+                            )
                     );
-                    if matches!(&parameters.invocation, PublicAgentInvocation::AgentMethodInvocation(method) if method.invocation_id == pending_key)
-                    {
-                        pending_count += 1;
-                        assert_eq!(
-                            parameters.not_before.unwrap().to_millis(),
-                            deadline.as_millisecond() as u64
-                                + u64::from(
-                                    !(deadline.subsec_nanosecond() as u32)
-                                        .is_multiple_of(1_000_000)
-                                )
-                        );
-                    }
                 }
-                _ => {}
             }
         }
         assert_eq!(pending_count, 1);

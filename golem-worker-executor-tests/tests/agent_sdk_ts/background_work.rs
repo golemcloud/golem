@@ -17,7 +17,7 @@
 
 use crate::Tracing;
 use golem_common::model::PromiseId;
-use golem_common::model::oplog::{OplogIndex, PublicOplogEntry, PublicOplogEntryWithIndex};
+use golem_common::model::oplog::{OplogIndex, PublicOplogEntry};
 use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::{SETTLE_TIMEOUT, TestDsl, poll_until, within};
 use golem_test_framework::oplog::{Count, OplogRules, OplogView};

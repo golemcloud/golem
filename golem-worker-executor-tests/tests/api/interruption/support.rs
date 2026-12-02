@@ -408,6 +408,7 @@ pub(super) const STORAGE_SIGNAL_TIMEOUT: Duration = Duration::from_secs(45);
 /// The storage stop bound of the files that wait on the monitor's own cadence.
 pub(super) const STORAGE_MONITOR_TIMEOUT: Duration = Duration::from_secs(40);
 /// How long a test waits for the first managed XFS usage flush.
+#[cfg(target_os = "linux")]
 pub(super) const STORAGE_FLUSH_TIMEOUT: Duration = Duration::from_secs(35);
 
 type Configure = Arc<dyn Fn(&mut GolemConfig) + Send + Sync>;
@@ -456,6 +457,7 @@ impl QuotaSetup {
 
     /// Uses the managed filesystem when the metering meters the filesystem, without lending
     /// the Store fuel.
+    #[cfg(target_os = "linux")]
     pub(super) fn managed_filesystem(mut self) -> Self {
         self.managed_filesystem = true;
         self
@@ -908,6 +910,7 @@ impl RawHistory {
         self.count(|entry| matches!(entry, OplogEntry::Suspend { .. }))
     }
 
+    #[cfg(target_os = "linux")]
     pub(super) fn interrupts(&self) -> usize {
         self.count(|entry| matches!(entry, OplogEntry::Interrupted { .. }))
     }

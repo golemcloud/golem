@@ -18,8 +18,8 @@ use super::standalone_fixture::{
 use super::support::{
     CALLER_AGENT_TYPE, ProbeEffectServer, RUST_MIDDLEWARE_RECORDED_NAME, RUST_MIDDLEWARE_WASM,
     ReorderedToolActivationService, empty_middleware_parameters, extracted_metadata,
-    incomplete_starts_before, install_middleware_chain_from_source,
-    parameterized_middleware_parameters, rust_provider_deployment, start_native_order_http_server,
+    install_middleware_chain_from_source, parameterized_middleware_parameters,
+    rust_provider_deployment, start_native_order_http_server,
 };
 use super::*;
 use golem_api_grpc::proto::golem::worker::InvocationSessionResult;

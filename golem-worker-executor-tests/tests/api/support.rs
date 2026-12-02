@@ -22,9 +22,6 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::{
     AssignShardsRequest, GetAgentWalletRequest, RevokeShardsRequest, assign_shards_response,
     get_agent_wallet_response, revoke_shards_response,
 };
-use golem_common::model::oplog::{
-    PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
-};
 use golem_common::model::{AgentId, OwnedAgentId, PromiseId};
 use golem_common::schema::{FromSchema, SchemaValue};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
