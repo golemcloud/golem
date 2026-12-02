@@ -885,11 +885,16 @@ fn an_exception_removes_only_for_the_principals_its_recipient_admits() {
     for (id, allowed) in [(&id1, true), (&id0, false)] {
         let mut unrecorded = except_for(id);
         unrecorded.except[0].agent_fingerprints.clear();
-        assert_eq!(
-            allows(&w, Some(&agent_0), &[wallet(&unrecorded)], &[], &parts),
-            allowed,
-            "{id} without a recorded lifetime"
-        );
+        let child = unrecorded
+            .narrow_for(&agent_0, CardId::Stored(Uuid::from_u128(5)), at(NOW), &w)
+            .unwrap();
+        for card in [&unrecorded, &child] {
+            assert_eq!(
+                allows(&w, Some(&agent_0), &[wallet(card)], &[], &parts),
+                allowed,
+                "{id} without a recorded lifetime"
+            );
+        }
     }
     assert!(!allows(&w, None, &[wallet(&except_for("*"))], &[], &parts));
     assert!(allows(&w, None, &[wallet(&except_for(&id0))], &[], &parts));
