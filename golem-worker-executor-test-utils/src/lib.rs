@@ -1267,6 +1267,16 @@ impl TestWorkerExecutor {
         self.gate_oplog_function_end(agent_id, function, None, fail)
     }
 
+    /// Fails the append of the agent's next `Start` of `function`, as a crash right before that
+    /// `Start` became durable.
+    pub fn fail_next_oplog_start(&self, agent_id: &AgentId, function: HostFunctionName) {
+        self.additional_test_deps
+            .oplog_start_failures
+            .lock()
+            .unwrap()
+            .insert(*agent_id, function);
+    }
+
     /// Holds the End receipt of an already-started call. Concurrent calls with the same
     /// function name must select their recorded Start, not whichever Start is observed first.
     pub fn gate_oplog_function_end_at(
@@ -6269,6 +6279,17 @@ impl TestOplog {
     }
 
     async fn check_oplog_add(&self, entry: &OplogEntry) -> Result<(), String> {
+        if let OplogEntry::Start { function_name, .. } = entry {
+            let mut failures = self
+                .additional_test_deps
+                .oplog_start_failures
+                .lock()
+                .unwrap();
+            if failures.get(&self.owned_agent_id.agent_id) == Some(function_name) {
+                failures.remove(&self.owned_agent_id.agent_id);
+                return Err(format!("injected Start append failure for {function_name}"));
+            }
+        }
         if let Some((start, fail, gate)) = self.take_targeted_end_gate(entry) {
             let _ = gate.entered_tx.send(());
             let _ = gate.release_rx.await;
@@ -7347,6 +7368,7 @@ pub struct AdditionalTestDeps {
     oplog_failures: Arc<scc::HashMap<AgentId, scc::HashMap<String, usize>>>,
     stdin_terminal_receipt_gates: Arc<std::sync::Mutex<HashMap<AgentId, OplogReadGate>>>,
     oplog_end_gates: Arc<std::sync::Mutex<OplogEndGates>>,
+    oplog_start_failures: Arc<std::sync::Mutex<HashMap<AgentId, HostFunctionName>>>,
     oplog_call_counts: Arc<std::sync::Mutex<HashMap<(OwnedAgentId, &'static str), usize>>>,
     oplog_entries_read: Arc<std::sync::Mutex<HashMap<OwnedAgentId, u64>>>,
     oplog_commit_writes: Arc<std::sync::Mutex<HashMap<OwnedAgentId, Vec<Vec<OplogIndex>>>>>,
@@ -7442,6 +7464,7 @@ impl AdditionalTestDeps {
             oplog_failures,
             stdin_terminal_receipt_gates: Arc::default(),
             oplog_end_gates: Arc::default(),
+            oplog_start_failures: Arc::default(),
             rpc_memory_failures: Arc::new(std::sync::Mutex::new(HashMap::new())),
             oplog_call_counts: Arc::new(std::sync::Mutex::new(HashMap::new())),
             oplog_entries_read: Arc::new(std::sync::Mutex::new(HashMap::new())),

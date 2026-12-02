@@ -822,11 +822,7 @@ fn matrix_resource_evidence(caller: &golem_rust::agentic::Caller) -> (String, St
         .agent_id
         .uuid
         .to_string();
-    (
-        "rust".to_string(),
-        matrix_principal(caller),
-        owner_agent_id,
-    )
+    ("rust".to_string(), matrix_principal(caller), owner_agent_id)
 }
 
 #[tool_definition]
@@ -847,8 +843,7 @@ impl Secret for SecretImpl {
         secret: GuestSecretHandle,
         context: InvocationContext,
     ) -> SecretExchange {
-        let (provider, principal, owner_agent_id) =
-            matrix_resource_evidence(context.caller());
+        let (provider, principal, owner_agent_id) = matrix_resource_evidence(context.caller());
         let revealed = reveal_string(&secret)
             .map(|value| value == "matrix-secret-value")
             .unwrap_or(false);
@@ -880,8 +875,7 @@ impl Quota for QuotaImpl {
         token: MatrixCapacityToken,
         context: InvocationContext,
     ) -> QuotaExchange {
-        let (provider, principal, owner_agent_id) =
-            matrix_resource_evidence(context.caller());
+        let (provider, principal, owner_agent_id) = matrix_resource_evidence(context.caller());
         let reserved = token
             .0
             .reserve(1)
@@ -917,8 +911,7 @@ impl Permissions for PermissionsImpl {
     ) -> PermissionExchange {
         // Panics unless the received card is present and known to the host.
         let _ = card.id();
-        let (provider, principal, owner_agent_id) =
-            matrix_resource_evidence(context.caller());
+        let (provider, principal, owner_agent_id) = matrix_resource_evidence(context.caller());
         PermissionExchange {
             provider,
             principal,
@@ -1370,7 +1363,10 @@ async fn run_bash(script: &str) -> String {
 }
 
 /// Writes `text` to stdout and finishes it.
-async fn write_text(mut stdout: OutputStream, text: String) -> Result<StreamSummary, StreamingError> {
+async fn write_text(
+    mut stdout: OutputStream,
+    text: String,
+) -> Result<StreamSummary, StreamingError> {
     let output_closed = !write_chunk(&mut stdout, text.into_bytes()).await;
     let _ = stdout.finish().await;
     Ok(StreamSummary {
@@ -2317,13 +2313,19 @@ impl Streaming for StreamingImpl {
         if let Some(arguments) = mode.strip_prefix("rdbms-drop-trap:") {
             use golem_rust::bindings::golem::rdbms::postgres::DbConnection;
             let (address, table) = arguments.split_once('|').expect("database and table");
-            let connection = DbConnection::open(address).expect("open postgres");
-            let transaction = connection.begin_transaction().expect("begin transaction");
+            let connection = DbConnection::open(address.to_string())
+                .await
+                .expect("open postgres");
+            let transaction = connection
+                .begin_transaction()
+                .await
+                .expect("begin transaction");
             transaction
                 .execute(
-                    &format!("INSERT INTO {table} VALUES (nextval('{table}_effects'))"),
+                    format!("INSERT INTO {table} VALUES (nextval('{table}_effects'))"),
                     vec![],
                 )
+                .await
                 .expect("insert uncommitted row");
             let schedule = unsafe { std::ptr::read_volatile(&DISPOSAL_SCHEDULE[24]) };
             let mut transaction = Some(transaction);
@@ -2331,7 +2333,8 @@ impl Streaming for StreamingImpl {
                 drop(transaction.take());
             }
             connection
-                .query("SELECT 1", vec![])
+                .query("SELECT 1".to_string(), vec![])
+                .await
                 .expect("intervening recorded query");
             // The live trapped Store owns the handle until disposal. Replay can collect it
             // earlier, but must retain the same rollback terminal through Store destruction.

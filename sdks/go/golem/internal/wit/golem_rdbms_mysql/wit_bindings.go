@@ -36,6 +36,7 @@ package golem_rdbms_mysql
 
 import (
 	"github.com/golemcloud/golem/sdks/go/golem/internal/wit/golem_rdbms_types"
+	witAsync "go.bytecodealliance.org/pkg/wit/async"
 	witRuntime "go.bytecodealliance.org/pkg/wit/runtime"
 	witTypes "go.bytecodealliance.org/pkg/wit/types"
 	"runtime"
@@ -791,15 +792,16 @@ func DbTransactionFromBorrowHandle(handleValue int32) *DbTransaction {
 	return &DbTransaction{handle}
 }
 
-//go:wasmimport golem:rdbms/mysql@1.5.0 [method]db-result-stream.get-columns
-func wasm_import_method_db_result_stream_get_columns(arg0 int32, arg1 uintptr)
+//go:wasmimport golem:rdbms/mysql@1.5.0 [async-lower][method]db-result-stream.get-columns
+func wasm_import_method_db_result_stream_get_columns(arg0 int32, arg1 uintptr) int32
 
 func (self *DbResultStream) GetColumns() witTypes.Result[[]DbColumn, Error] {
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
 	returnArea := uintptr(witRuntime.Allocate(pinner, (4 * 4), 4))
-	wasm_import_method_db_result_stream_get_columns((self).Handle(), returnArea)
+
+	witAsync.SubtaskWait(uint32(wasm_import_method_db_result_stream_get_columns((self).Handle(), returnArea)))
 	var result2 witTypes.Result[[]DbColumn, Error]
 	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), 0))) {
 	case 0:
@@ -819,20 +821,21 @@ func (self *DbResultStream) GetColumns() witTypes.Result[[]DbColumn, Error] {
 	default:
 		panic("unreachable")
 	}
-	result3 := result2
-	return result3
+
+	return result2
 
 }
 
-//go:wasmimport golem:rdbms/mysql@1.5.0 [method]db-result-stream.get-next
-func wasm_import_method_db_result_stream_get_next(arg0 int32, arg1 uintptr)
+//go:wasmimport golem:rdbms/mysql@1.5.0 [async-lower][method]db-result-stream.get-next
+func wasm_import_method_db_result_stream_get_next(arg0 int32, arg1 uintptr) int32
 
 func (self *DbResultStream) GetNext() witTypes.Result[witTypes.Option[[]DbRow], Error] {
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
 	returnArea := uintptr(witRuntime.Allocate(pinner, (4 * 4), 4))
-	wasm_import_method_db_result_stream_get_next((self).Handle(), returnArea)
+
+	witAsync.SubtaskWait(uint32(wasm_import_method_db_result_stream_get_next((self).Handle(), returnArea)))
 	var result2 witTypes.Result[witTypes.Option[[]DbRow], Error]
 	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), 0))) {
 	case 0:
@@ -863,13 +866,13 @@ func (self *DbResultStream) GetNext() witTypes.Result[witTypes.Option[[]DbRow], 
 	default:
 		panic("unreachable")
 	}
-	result3 := result2
-	return result3
+
+	return result2
 
 }
 
-//go:wasmimport golem:rdbms/mysql@1.5.0 [static]db-connection.open
-func wasm_import_static_db_connection_open(arg0 uintptr, arg1 uint32, arg2 uintptr)
+//go:wasmimport golem:rdbms/mysql@1.5.0 [async-lower][static]db-connection.open
+func wasm_import_static_db_connection_open(arg0 uintptr, arg1 uint32, arg2 uintptr) int32
 
 func DbConnectionOpen(address string) witTypes.Result[*DbConnection, Error] {
 	pinner := &runtime.Pinner{}
@@ -878,7 +881,8 @@ func DbConnectionOpen(address string) witTypes.Result[*DbConnection, Error] {
 	returnArea := uintptr(witRuntime.Allocate(pinner, (4 * 4), 4))
 	utf8 := unsafe.Pointer(unsafe.StringData(address))
 	pinner.Pin(utf8)
-	wasm_import_static_db_connection_open(uintptr(utf8), uint32(len(address)), returnArea)
+
+	witAsync.SubtaskWait(uint32(wasm_import_static_db_connection_open(uintptr(utf8), uint32(len(address)), returnArea)))
 	var result0 witTypes.Result[*DbConnection, Error]
 	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), 0))) {
 	case 0:
@@ -891,21 +895,25 @@ func DbConnectionOpen(address string) witTypes.Result[*DbConnection, Error] {
 	default:
 		panic("unreachable")
 	}
-	result1 := result0
-	return result1
+
+	return result0
 
 }
 
-//go:wasmimport golem:rdbms/mysql@1.5.0 [method]db-connection.query
-func wasm_import_method_db_connection_query(arg0 int32, arg1 uintptr, arg2 uint32, arg3 uintptr, arg4 uint32, arg5 uintptr)
+//go:wasmimport golem:rdbms/mysql@1.5.0 [async-lower][method]db-connection.query
+func wasm_import_method_db_connection_query(arg0 uintptr, arg1 uintptr) int32
 
 func (self *DbConnection) Query(statement string, params []DbValue) witTypes.Result[DbResult, Error] {
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
 	returnArea := uintptr(witRuntime.Allocate(pinner, (5 * 4), 4))
+	params0 := witRuntime.Allocate(pinner, (5 * 4), 4)
+	*(*int32)(unsafe.Add(unsafe.Pointer(unsafe.Add(unsafe.Pointer(params0), 0)), 0)) = (self).Handle()
 	utf8 := unsafe.Pointer(unsafe.StringData(statement))
 	pinner.Pin(utf8)
+	*(*uint32)(unsafe.Add(unsafe.Pointer(unsafe.Add(unsafe.Pointer(params0), 4)), 4)) = uint32(uint32(len(statement)))
+	*(*uint32)(unsafe.Add(unsafe.Pointer(unsafe.Add(unsafe.Pointer(params0), 4)), 0)) = uint32(uintptr(uintptr(utf8)))
 	slice := params
 	length := uint32(len(slice))
 	result := witRuntime.Allocate(pinner, uintptr(length*24), 8)
@@ -915,35 +923,42 @@ func (self *DbConnection) Query(statement string, params []DbValue) witTypes.Res
 
 	}
 
-	wasm_import_method_db_connection_query((self).Handle(), uintptr(utf8), uint32(len(statement)), uintptr(result), length, returnArea)
-	var result2 witTypes.Result[DbResult, Error]
+	*(*uint32)(unsafe.Add(unsafe.Pointer(unsafe.Add(unsafe.Pointer(params0), (3*4))), 4)) = uint32(length)
+	*(*uint32)(unsafe.Add(unsafe.Pointer(unsafe.Add(unsafe.Pointer(params0), (3*4))), 0)) = uint32(uintptr(uintptr(result)))
+
+	witAsync.SubtaskWait(uint32(wasm_import_method_db_connection_query(uintptr(params0), returnArea)))
+	var result3 witTypes.Result[DbResult, Error]
 	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), 0))) {
 	case 0:
-		result0 := wasm_lift_1_t872(unsafe.Add(unsafe.Pointer(returnArea), 4))
+		result1 := wasm_lift_1_t872(unsafe.Add(unsafe.Pointer(returnArea), 4))
 
-		result2 = witTypes.Ok[DbResult, Error](result0)
+		result3 = witTypes.Ok[DbResult, Error](result1)
 	case 1:
-		result1 := wasm_lift_1_t863(unsafe.Add(unsafe.Pointer(returnArea), 4))
+		result2 := wasm_lift_1_t863(unsafe.Add(unsafe.Pointer(returnArea), 4))
 
-		result2 = witTypes.Err[DbResult, Error](result1)
+		result3 = witTypes.Err[DbResult, Error](result2)
 	default:
 		panic("unreachable")
 	}
-	result3 := result2
+
 	return result3
 
 }
 
-//go:wasmimport golem:rdbms/mysql@1.5.0 [method]db-connection.query-stream
-func wasm_import_method_db_connection_query_stream(arg0 int32, arg1 uintptr, arg2 uint32, arg3 uintptr, arg4 uint32, arg5 uintptr)
+//go:wasmimport golem:rdbms/mysql@1.5.0 [async-lower][method]db-connection.query-stream
+func wasm_import_method_db_connection_query_stream(arg0 uintptr, arg1 uintptr) int32
 
 func (self *DbConnection) QueryStream(statement string, params []DbValue) witTypes.Result[*DbResultStream, Error] {
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
 	returnArea := uintptr(witRuntime.Allocate(pinner, (4 * 4), 4))
+	params0 := witRuntime.Allocate(pinner, (5 * 4), 4)
+	*(*int32)(unsafe.Add(unsafe.Pointer(unsafe.Add(unsafe.Pointer(params0), 0)), 0)) = (self).Handle()
 	utf8 := unsafe.Pointer(unsafe.StringData(statement))
 	pinner.Pin(utf8)
+	*(*uint32)(unsafe.Add(unsafe.Pointer(unsafe.Add(unsafe.Pointer(params0), 4)), 4)) = uint32(uint32(len(statement)))
+	*(*uint32)(unsafe.Add(unsafe.Pointer(unsafe.Add(unsafe.Pointer(params0), 4)), 0)) = uint32(uintptr(uintptr(utf8)))
 	slice := params
 	length := uint32(len(slice))
 	result := witRuntime.Allocate(pinner, uintptr(length*24), 8)
@@ -953,34 +968,41 @@ func (self *DbConnection) QueryStream(statement string, params []DbValue) witTyp
 
 	}
 
-	wasm_import_method_db_connection_query_stream((self).Handle(), uintptr(utf8), uint32(len(statement)), uintptr(result), length, returnArea)
-	var result1 witTypes.Result[*DbResultStream, Error]
+	*(*uint32)(unsafe.Add(unsafe.Pointer(unsafe.Add(unsafe.Pointer(params0), (3*4))), 4)) = uint32(length)
+	*(*uint32)(unsafe.Add(unsafe.Pointer(unsafe.Add(unsafe.Pointer(params0), (3*4))), 0)) = uint32(uintptr(uintptr(result)))
+
+	witAsync.SubtaskWait(uint32(wasm_import_method_db_connection_query_stream(uintptr(params0), returnArea)))
+	var result2 witTypes.Result[*DbResultStream, Error]
 	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), 0))) {
 	case 0:
 
-		result1 = witTypes.Ok[*DbResultStream, Error](DbResultStreamFromOwnHandle(int32(uintptr(*(*int32)(unsafe.Add(unsafe.Pointer(returnArea), 4))))))
+		result2 = witTypes.Ok[*DbResultStream, Error](DbResultStreamFromOwnHandle(int32(uintptr(*(*int32)(unsafe.Add(unsafe.Pointer(returnArea), 4))))))
 	case 1:
-		result0 := wasm_lift_1_t863(unsafe.Add(unsafe.Pointer(returnArea), 4))
+		result1 := wasm_lift_1_t863(unsafe.Add(unsafe.Pointer(returnArea), 4))
 
-		result1 = witTypes.Err[*DbResultStream, Error](result0)
+		result2 = witTypes.Err[*DbResultStream, Error](result1)
 	default:
 		panic("unreachable")
 	}
-	result2 := result1
+
 	return result2
 
 }
 
-//go:wasmimport golem:rdbms/mysql@1.5.0 [method]db-connection.execute
-func wasm_import_method_db_connection_execute(arg0 int32, arg1 uintptr, arg2 uint32, arg3 uintptr, arg4 uint32, arg5 uintptr)
+//go:wasmimport golem:rdbms/mysql@1.5.0 [async-lower][method]db-connection.execute
+func wasm_import_method_db_connection_execute(arg0 uintptr, arg1 uintptr) int32
 
 func (self *DbConnection) Execute(statement string, params []DbValue) witTypes.Result[uint64, Error] {
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
 	returnArea := uintptr(witRuntime.Allocate(pinner, (16 + 2*4), 8))
+	params0 := witRuntime.Allocate(pinner, (5 * 4), 4)
+	*(*int32)(unsafe.Add(unsafe.Pointer(unsafe.Add(unsafe.Pointer(params0), 0)), 0)) = (self).Handle()
 	utf8 := unsafe.Pointer(unsafe.StringData(statement))
 	pinner.Pin(utf8)
+	*(*uint32)(unsafe.Add(unsafe.Pointer(unsafe.Add(unsafe.Pointer(params0), 4)), 4)) = uint32(uint32(len(statement)))
+	*(*uint32)(unsafe.Add(unsafe.Pointer(unsafe.Add(unsafe.Pointer(params0), 4)), 0)) = uint32(uintptr(uintptr(utf8)))
 	slice := params
 	length := uint32(len(slice))
 	result := witRuntime.Allocate(pinner, uintptr(length*24), 8)
@@ -990,33 +1012,37 @@ func (self *DbConnection) Execute(statement string, params []DbValue) witTypes.R
 
 	}
 
-	wasm_import_method_db_connection_execute((self).Handle(), uintptr(utf8), uint32(len(statement)), uintptr(result), length, returnArea)
-	var result1 witTypes.Result[uint64, Error]
+	*(*uint32)(unsafe.Add(unsafe.Pointer(unsafe.Add(unsafe.Pointer(params0), (3*4))), 4)) = uint32(length)
+	*(*uint32)(unsafe.Add(unsafe.Pointer(unsafe.Add(unsafe.Pointer(params0), (3*4))), 0)) = uint32(uintptr(uintptr(result)))
+
+	witAsync.SubtaskWait(uint32(wasm_import_method_db_connection_execute(uintptr(params0), returnArea)))
+	var result2 witTypes.Result[uint64, Error]
 	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), 0))) {
 	case 0:
 
-		result1 = witTypes.Ok[uint64, Error](uint64(*(*int64)(unsafe.Add(unsafe.Pointer(returnArea), 8))))
+		result2 = witTypes.Ok[uint64, Error](uint64(*(*int64)(unsafe.Add(unsafe.Pointer(returnArea), 8))))
 	case 1:
-		result0 := wasm_lift_1_t863(unsafe.Add(unsafe.Pointer(returnArea), 8))
+		result1 := wasm_lift_1_t863(unsafe.Add(unsafe.Pointer(returnArea), 8))
 
-		result1 = witTypes.Err[uint64, Error](result0)
+		result2 = witTypes.Err[uint64, Error](result1)
 	default:
 		panic("unreachable")
 	}
-	result2 := result1
+
 	return result2
 
 }
 
-//go:wasmimport golem:rdbms/mysql@1.5.0 [method]db-connection.begin-transaction
-func wasm_import_method_db_connection_begin_transaction(arg0 int32, arg1 uintptr)
+//go:wasmimport golem:rdbms/mysql@1.5.0 [async-lower][method]db-connection.begin-transaction
+func wasm_import_method_db_connection_begin_transaction(arg0 int32, arg1 uintptr) int32
 
 func (self *DbConnection) BeginTransaction() witTypes.Result[*DbTransaction, Error] {
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
 	returnArea := uintptr(witRuntime.Allocate(pinner, (4 * 4), 4))
-	wasm_import_method_db_connection_begin_transaction((self).Handle(), returnArea)
+
+	witAsync.SubtaskWait(uint32(wasm_import_method_db_connection_begin_transaction((self).Handle(), returnArea)))
 	var result0 witTypes.Result[*DbTransaction, Error]
 	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), 0))) {
 	case 0:
@@ -1029,21 +1055,25 @@ func (self *DbConnection) BeginTransaction() witTypes.Result[*DbTransaction, Err
 	default:
 		panic("unreachable")
 	}
-	result1 := result0
-	return result1
+
+	return result0
 
 }
 
-//go:wasmimport golem:rdbms/mysql@1.5.0 [method]db-transaction.query
-func wasm_import_method_db_transaction_query(arg0 int32, arg1 uintptr, arg2 uint32, arg3 uintptr, arg4 uint32, arg5 uintptr)
+//go:wasmimport golem:rdbms/mysql@1.5.0 [async-lower][method]db-transaction.query
+func wasm_import_method_db_transaction_query(arg0 uintptr, arg1 uintptr) int32
 
 func (self *DbTransaction) Query(statement string, params []DbValue) witTypes.Result[DbResult, Error] {
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
 	returnArea := uintptr(witRuntime.Allocate(pinner, (5 * 4), 4))
+	params0 := witRuntime.Allocate(pinner, (5 * 4), 4)
+	*(*int32)(unsafe.Add(unsafe.Pointer(unsafe.Add(unsafe.Pointer(params0), 0)), 0)) = (self).Handle()
 	utf8 := unsafe.Pointer(unsafe.StringData(statement))
 	pinner.Pin(utf8)
+	*(*uint32)(unsafe.Add(unsafe.Pointer(unsafe.Add(unsafe.Pointer(params0), 4)), 4)) = uint32(uint32(len(statement)))
+	*(*uint32)(unsafe.Add(unsafe.Pointer(unsafe.Add(unsafe.Pointer(params0), 4)), 0)) = uint32(uintptr(uintptr(utf8)))
 	slice := params
 	length := uint32(len(slice))
 	result := witRuntime.Allocate(pinner, uintptr(length*24), 8)
@@ -1053,35 +1083,42 @@ func (self *DbTransaction) Query(statement string, params []DbValue) witTypes.Re
 
 	}
 
-	wasm_import_method_db_transaction_query((self).Handle(), uintptr(utf8), uint32(len(statement)), uintptr(result), length, returnArea)
-	var result2 witTypes.Result[DbResult, Error]
+	*(*uint32)(unsafe.Add(unsafe.Pointer(unsafe.Add(unsafe.Pointer(params0), (3*4))), 4)) = uint32(length)
+	*(*uint32)(unsafe.Add(unsafe.Pointer(unsafe.Add(unsafe.Pointer(params0), (3*4))), 0)) = uint32(uintptr(uintptr(result)))
+
+	witAsync.SubtaskWait(uint32(wasm_import_method_db_transaction_query(uintptr(params0), returnArea)))
+	var result3 witTypes.Result[DbResult, Error]
 	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), 0))) {
 	case 0:
-		result0 := wasm_lift_1_t872(unsafe.Add(unsafe.Pointer(returnArea), 4))
+		result1 := wasm_lift_1_t872(unsafe.Add(unsafe.Pointer(returnArea), 4))
 
-		result2 = witTypes.Ok[DbResult, Error](result0)
+		result3 = witTypes.Ok[DbResult, Error](result1)
 	case 1:
-		result1 := wasm_lift_1_t863(unsafe.Add(unsafe.Pointer(returnArea), 4))
+		result2 := wasm_lift_1_t863(unsafe.Add(unsafe.Pointer(returnArea), 4))
 
-		result2 = witTypes.Err[DbResult, Error](result1)
+		result3 = witTypes.Err[DbResult, Error](result2)
 	default:
 		panic("unreachable")
 	}
-	result3 := result2
+
 	return result3
 
 }
 
-//go:wasmimport golem:rdbms/mysql@1.5.0 [method]db-transaction.query-stream
-func wasm_import_method_db_transaction_query_stream(arg0 int32, arg1 uintptr, arg2 uint32, arg3 uintptr, arg4 uint32, arg5 uintptr)
+//go:wasmimport golem:rdbms/mysql@1.5.0 [async-lower][method]db-transaction.query-stream
+func wasm_import_method_db_transaction_query_stream(arg0 uintptr, arg1 uintptr) int32
 
 func (self *DbTransaction) QueryStream(statement string, params []DbValue) witTypes.Result[*DbResultStream, Error] {
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
 	returnArea := uintptr(witRuntime.Allocate(pinner, (4 * 4), 4))
+	params0 := witRuntime.Allocate(pinner, (5 * 4), 4)
+	*(*int32)(unsafe.Add(unsafe.Pointer(unsafe.Add(unsafe.Pointer(params0), 0)), 0)) = (self).Handle()
 	utf8 := unsafe.Pointer(unsafe.StringData(statement))
 	pinner.Pin(utf8)
+	*(*uint32)(unsafe.Add(unsafe.Pointer(unsafe.Add(unsafe.Pointer(params0), 4)), 4)) = uint32(uint32(len(statement)))
+	*(*uint32)(unsafe.Add(unsafe.Pointer(unsafe.Add(unsafe.Pointer(params0), 4)), 0)) = uint32(uintptr(uintptr(utf8)))
 	slice := params
 	length := uint32(len(slice))
 	result := witRuntime.Allocate(pinner, uintptr(length*24), 8)
@@ -1091,34 +1128,41 @@ func (self *DbTransaction) QueryStream(statement string, params []DbValue) witTy
 
 	}
 
-	wasm_import_method_db_transaction_query_stream((self).Handle(), uintptr(utf8), uint32(len(statement)), uintptr(result), length, returnArea)
-	var result1 witTypes.Result[*DbResultStream, Error]
+	*(*uint32)(unsafe.Add(unsafe.Pointer(unsafe.Add(unsafe.Pointer(params0), (3*4))), 4)) = uint32(length)
+	*(*uint32)(unsafe.Add(unsafe.Pointer(unsafe.Add(unsafe.Pointer(params0), (3*4))), 0)) = uint32(uintptr(uintptr(result)))
+
+	witAsync.SubtaskWait(uint32(wasm_import_method_db_transaction_query_stream(uintptr(params0), returnArea)))
+	var result2 witTypes.Result[*DbResultStream, Error]
 	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), 0))) {
 	case 0:
 
-		result1 = witTypes.Ok[*DbResultStream, Error](DbResultStreamFromOwnHandle(int32(uintptr(*(*int32)(unsafe.Add(unsafe.Pointer(returnArea), 4))))))
+		result2 = witTypes.Ok[*DbResultStream, Error](DbResultStreamFromOwnHandle(int32(uintptr(*(*int32)(unsafe.Add(unsafe.Pointer(returnArea), 4))))))
 	case 1:
-		result0 := wasm_lift_1_t863(unsafe.Add(unsafe.Pointer(returnArea), 4))
+		result1 := wasm_lift_1_t863(unsafe.Add(unsafe.Pointer(returnArea), 4))
 
-		result1 = witTypes.Err[*DbResultStream, Error](result0)
+		result2 = witTypes.Err[*DbResultStream, Error](result1)
 	default:
 		panic("unreachable")
 	}
-	result2 := result1
+
 	return result2
 
 }
 
-//go:wasmimport golem:rdbms/mysql@1.5.0 [method]db-transaction.execute
-func wasm_import_method_db_transaction_execute(arg0 int32, arg1 uintptr, arg2 uint32, arg3 uintptr, arg4 uint32, arg5 uintptr)
+//go:wasmimport golem:rdbms/mysql@1.5.0 [async-lower][method]db-transaction.execute
+func wasm_import_method_db_transaction_execute(arg0 uintptr, arg1 uintptr) int32
 
 func (self *DbTransaction) Execute(statement string, params []DbValue) witTypes.Result[uint64, Error] {
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
 	returnArea := uintptr(witRuntime.Allocate(pinner, (16 + 2*4), 8))
+	params0 := witRuntime.Allocate(pinner, (5 * 4), 4)
+	*(*int32)(unsafe.Add(unsafe.Pointer(unsafe.Add(unsafe.Pointer(params0), 0)), 0)) = (self).Handle()
 	utf8 := unsafe.Pointer(unsafe.StringData(statement))
 	pinner.Pin(utf8)
+	*(*uint32)(unsafe.Add(unsafe.Pointer(unsafe.Add(unsafe.Pointer(params0), 4)), 4)) = uint32(uint32(len(statement)))
+	*(*uint32)(unsafe.Add(unsafe.Pointer(unsafe.Add(unsafe.Pointer(params0), 4)), 0)) = uint32(uintptr(uintptr(utf8)))
 	slice := params
 	length := uint32(len(slice))
 	result := witRuntime.Allocate(pinner, uintptr(length*24), 8)
@@ -1128,33 +1172,37 @@ func (self *DbTransaction) Execute(statement string, params []DbValue) witTypes.
 
 	}
 
-	wasm_import_method_db_transaction_execute((self).Handle(), uintptr(utf8), uint32(len(statement)), uintptr(result), length, returnArea)
-	var result1 witTypes.Result[uint64, Error]
+	*(*uint32)(unsafe.Add(unsafe.Pointer(unsafe.Add(unsafe.Pointer(params0), (3*4))), 4)) = uint32(length)
+	*(*uint32)(unsafe.Add(unsafe.Pointer(unsafe.Add(unsafe.Pointer(params0), (3*4))), 0)) = uint32(uintptr(uintptr(result)))
+
+	witAsync.SubtaskWait(uint32(wasm_import_method_db_transaction_execute(uintptr(params0), returnArea)))
+	var result2 witTypes.Result[uint64, Error]
 	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), 0))) {
 	case 0:
 
-		result1 = witTypes.Ok[uint64, Error](uint64(*(*int64)(unsafe.Add(unsafe.Pointer(returnArea), 8))))
+		result2 = witTypes.Ok[uint64, Error](uint64(*(*int64)(unsafe.Add(unsafe.Pointer(returnArea), 8))))
 	case 1:
-		result0 := wasm_lift_1_t863(unsafe.Add(unsafe.Pointer(returnArea), 8))
+		result1 := wasm_lift_1_t863(unsafe.Add(unsafe.Pointer(returnArea), 8))
 
-		result1 = witTypes.Err[uint64, Error](result0)
+		result2 = witTypes.Err[uint64, Error](result1)
 	default:
 		panic("unreachable")
 	}
-	result2 := result1
+
 	return result2
 
 }
 
-//go:wasmimport golem:rdbms/mysql@1.5.0 [method]db-transaction.commit
-func wasm_import_method_db_transaction_commit(arg0 int32, arg1 uintptr)
+//go:wasmimport golem:rdbms/mysql@1.5.0 [async-lower][method]db-transaction.commit
+func wasm_import_method_db_transaction_commit(arg0 int32, arg1 uintptr) int32
 
 func (self *DbTransaction) Commit() witTypes.Result[witTypes.Unit, Error] {
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
 	returnArea := uintptr(witRuntime.Allocate(pinner, (4 * 4), 4))
-	wasm_import_method_db_transaction_commit((self).Handle(), returnArea)
+
+	witAsync.SubtaskWait(uint32(wasm_import_method_db_transaction_commit((self).Handle(), returnArea)))
 	var result0 witTypes.Result[witTypes.Unit, Error]
 	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), 0))) {
 	case 0:
@@ -1167,20 +1215,21 @@ func (self *DbTransaction) Commit() witTypes.Result[witTypes.Unit, Error] {
 	default:
 		panic("unreachable")
 	}
-	result1 := result0
-	return result1
+
+	return result0
 
 }
 
-//go:wasmimport golem:rdbms/mysql@1.5.0 [method]db-transaction.rollback
-func wasm_import_method_db_transaction_rollback(arg0 int32, arg1 uintptr)
+//go:wasmimport golem:rdbms/mysql@1.5.0 [async-lower][method]db-transaction.rollback
+func wasm_import_method_db_transaction_rollback(arg0 int32, arg1 uintptr) int32
 
 func (self *DbTransaction) Rollback() witTypes.Result[witTypes.Unit, Error] {
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
 	returnArea := uintptr(witRuntime.Allocate(pinner, (4 * 4), 4))
-	wasm_import_method_db_transaction_rollback((self).Handle(), returnArea)
+
+	witAsync.SubtaskWait(uint32(wasm_import_method_db_transaction_rollback((self).Handle(), returnArea)))
 	var result0 witTypes.Result[witTypes.Unit, Error]
 	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), 0))) {
 	case 0:
@@ -1193,8 +1242,8 @@ func (self *DbTransaction) Rollback() witTypes.Result[witTypes.Unit, Error] {
 	default:
 		panic("unreachable")
 	}
-	result1 := result0
-	return result1
+
+	return result0
 
 }
 
