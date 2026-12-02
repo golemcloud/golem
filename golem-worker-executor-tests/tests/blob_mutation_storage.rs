@@ -35,12 +35,16 @@ impl Default for MutationGate {
     }
 }
 
-struct MutationWait<'a>(&'a MutationGate, bool);
+/// Counts a gated mutation as dropped unless it reached `completed`.
+struct MutationWait<'a> {
+    gate: &'a MutationGate,
+    completed: bool,
+}
 
 impl Drop for MutationWait<'_> {
     fn drop(&mut self) {
-        if !self.1 {
-            self.0.dropped.fetch_add(1, Ordering::SeqCst);
+        if !self.completed {
+            self.gate.dropped.fetch_add(1, Ordering::SeqCst);
         }
     }
 }
@@ -51,7 +55,10 @@ impl MutationGate {
         if !self.armed.swap(false, Ordering::SeqCst) {
             return work.await;
         }
-        let mut wait = MutationWait(self, false);
+        let mut wait = MutationWait {
+            gate: self,
+            completed: false,
+        };
         let mut acquire = std::pin::pin!(self.release.acquire());
         futures::future::poll_fn(|cx| {
             let result = acquire.as_mut().poll(cx);
@@ -64,7 +71,7 @@ impl MutationGate {
         .unwrap()
         .forget();
         let result = work.await;
-        wait.1 = true;
+        wait.completed = true;
         self.completed.fetch_add(1, Ordering::SeqCst);
         result
     }

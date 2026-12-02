@@ -23,6 +23,7 @@ use golem_api_grpc::proto::golem::workerexecutor::v1::{
 };
 use golem_common::base_model::worker_filter::StringFilterComparator;
 use golem_common::model::agent::AgentTypeName;
+use golem_common::model::caller::ClaimVisibility;
 use golem_common::model::component::ComponentDto;
 use golem_common::model::oplog::{
     OplogCursor as CommonOplogCursor, OplogIndex, PublicOplogEntry, PublicOplogPageEntry,
@@ -33,8 +34,8 @@ use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::TestDsl;
 use golem_worker_executor::services::golem_config::ScanBudget;
 use golem_worker_executor_test_utils::{
-    LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides, TestWorkerExecutor,
-    WorkerExecutorTestDependencies, start_with_overrides,
+    ExecutorTest, LastUniqueId, PrecompiledComponent, Teardown, TestContext, TestExecutorOverrides,
+    TestWorkerExecutor, WorkerExecutorTestDependencies, start_with_overrides,
 };
 use std::collections::BTreeSet;
 use std::num::NonZeroU64;
@@ -52,35 +53,71 @@ inherit_test_dep!(Tracing);
 
 /// Matches only the entries of the last invocation of `oplog_with_a_rare_match_at_the_end`.
 const RARE_QUERY: &str = "generate_idempotency";
+/// The method of that last invocation.
+const KEY_METHOD: &str = "generate_idempotency_keys";
+/// The page size of every oplog read and search of these tests.
+const PAGE: u64 = 100;
+/// A time budget that no scan of these tests reaches.
+const NO_TIME_LIMIT: Duration = Duration::from_secs(3600);
+/// The most batches a guest search of these tests runs.
+const MAX_BATCHES: u64 = 10_000;
+
+/// A budget of `entries` entries per scan and no time limit.
+fn entry_budget(entries: u64) -> ScanBudget {
+    ScanBudget {
+        entries: NonZeroU64::new(entries).unwrap(),
+        time: NO_TIME_LIMIT,
+    }
+}
+
+/// The agent that `oplog_with_a_rare_match_at_the_end` starts.
+struct RareMatchOplog {
+    component: ComponentDto,
+    worker_id: OwnedAgentId,
+    last_index: u64,
+}
+
+/// The indexes of the `Start` entries from `from` on whose function matches `RARE_QUERY`.
+async fn rare_match_indices(
+    executor: &TestWorkerExecutor,
+    worker_id: &OwnedAgentId,
+    from: u64,
+) -> anyhow::Result<Vec<u64>> {
+    Ok(executor
+        .get_oplog(worker_id, OplogIndex::from_u64(from))
+        .await?
+        .into_iter()
+        .filter(|entry| matches!(&entry.entry, PublicOplogEntry::Start(start) if start.function_name.contains(RARE_QUERY)))
+        .map(|entry| entry.oplog_index.as_u64())
+        .collect())
+}
+
+fn scan_budget_overrides(budget: ScanBudget) -> TestExecutorOverrides {
+    TestExecutorOverrides {
+        configure: Some(Arc::new(move |config| {
+            config.limits.scan_budget = budget;
+        })),
+        ..Default::default()
+    }
+}
 
 async fn start_with_scan_budget(
     deps: &WorkerExecutorTestDependencies,
     context: &TestContext,
     budget: ScanBudget,
 ) -> anyhow::Result<TestWorkerExecutor> {
-    start_with_overrides(
-        deps,
-        context,
-        TestExecutorOverrides {
-            configure: Some(Arc::new(move |config| {
-                config.limits.scan_budget = budget;
-            })),
-            ..Default::default()
-        },
-    )
-    .await
+    start_with_overrides(deps, context, scan_budget_overrides(budget)).await
 }
 
 /// Starts an agent with `calls` clock calls in its oplog, each a `Start` and an `End`, followed
-/// by one invocation whose entries match `RARE_QUERY`. Returns the component, the agent and its
-/// last index.
+/// by one invocation whose entries match `RARE_QUERY`.
 async fn oplog_with_a_rare_match_at_the_end(
     executor: &TestWorkerExecutor,
     context: &TestContext,
     host_api_tests: &PrecompiledComponent,
     name: &str,
     calls: u64,
-) -> anyhow::Result<(ComponentDto, OwnedAgentId, u64)> {
+) -> anyhow::Result<RareMatchOplog> {
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
         .store()
@@ -111,42 +148,28 @@ async fn oplog_with_a_rare_match_at_the_end(
         )
         .await?;
     executor
-        .invoke_and_await_agent(
-            &component,
-            &agent_id,
-            "generate_idempotency_keys",
-            data_value!(),
-        )
+        .invoke_and_await_agent(&component, &agent_id, KEY_METHOD, data_value!())
         .await?;
     let last_index = executor.get_oplog_last_index(&worker_id).await?;
     assert!(
         last_index >= 2 * calls,
         "every clock call appends a Start and an End, got {last_index} entries for {calls} calls"
     );
-    Ok((component, worker_id, last_index))
+    Ok(RareMatchOplog {
+        component,
+        worker_id,
+        last_index,
+    })
 }
 
+/// One page of a search for `RARE_QUERY`.
 async fn search_page(
     executor: &TestWorkerExecutor,
     worker_id: &OwnedAgentId,
     cursor: Option<OplogCursor>,
 ) -> anyhow::Result<SearchOplogSuccessResponse> {
-    let response = executor
-        .client
-        .clone()
-        .search_oplog(SearchOplogRequest {
-            agent_id: Some(worker_id.agent_id.into()),
-            environment_id: Some(worker_id.environment_id.into()),
-            cursor,
-            count: 100,
-            query: RARE_QUERY.to_string(),
-            auth_ctx: Some(executor.auth_ctx().into()),
-            claims: golem_common::model::caller::ClaimVisibility::Hidden.to_protobuf(),
-        })
-        .await?
-        .into_inner();
-    match response.result {
-        Some(search_oplog_response::Result::Success(page)) => Ok(page),
+    match search_oplog(executor, worker_id, cursor, RARE_QUERY, PAGE).await? {
+        search_oplog_response::Result::Success(page) => Ok(page),
         other => Err(anyhow::anyhow!("the oplog search failed: {other:?}")),
     }
 }
@@ -173,16 +196,12 @@ async fn oplog_search_stops_at_the_entry_budget_and_continues_with_its_cursor(
 ) -> anyhow::Result<()> {
     const BUDGET: u64 = 100_000;
     let context = TestContext::new(last_unique_id);
-    let executor = start_with_scan_budget(
-        deps,
-        &context,
-        ScanBudget {
-            entries: NonZeroU64::new(BUDGET).unwrap(),
-            time: Duration::from_secs(3600),
-        },
-    )
-    .await?;
-    let (_, worker_id, last_index) = oplog_with_a_rare_match_at_the_end(
+    let executor = start_with_scan_budget(deps, &context, entry_budget(BUDGET)).await?;
+    let RareMatchOplog {
+        worker_id,
+        last_index,
+        ..
+    } = oplog_with_a_rare_match_at_the_end(
         &executor,
         &context,
         host_api_tests,
@@ -190,7 +209,10 @@ async fn oplog_search_stops_at_the_entry_budget_and_continues_with_its_cursor(
         125_000,
     )
     .await?;
-    assert!(last_index >= 250_000);
+    assert!(
+        last_index >= 250_000,
+        "the oplog must be longer than two budgets, got {last_index} entries"
+    );
 
     // Each call reads exactly the budget and stops before the match, with an empty page and a
     // cursor to the first entry it did not read.
@@ -209,14 +231,12 @@ async fn oplog_search_stops_at_the_entry_budget_and_continues_with_its_cursor(
     let page = search_page(&executor, &worker_id, cursor).await?;
     assert_eq!(page.next, None);
     let found = page_indices(&page);
-    let expected = executor
-        .get_oplog(&worker_id, OplogIndex::from_u64(2 * BUDGET + 1))
-        .await?
-        .into_iter()
-        .filter(|entry| matches!(&entry.entry, PublicOplogEntry::Start(start) if start.function_name.contains("generate_idempotency")))
-        .map(|entry| entry.oplog_index.as_u64())
-        .collect::<Vec<_>>();
-    assert_eq!(expected.len(), 2);
+    let expected = rare_match_indices(&executor, &worker_id, 2 * BUDGET + 1).await?;
+    assert_eq!(
+        expected.len(),
+        2,
+        "the rest of the oplog holds two key generation calls: {expected:?}"
+    );
     assert!(
         expected.iter().all(|index| found.contains(index)),
         "the search found {found:?}, which lacks the key generation calls {expected:?}"
@@ -242,7 +262,11 @@ async fn oplog_search_stops_at_the_time_budget_and_continues_with_its_cursor(
         },
     )
     .await?;
-    let (_, worker_id, last_index) = oplog_with_a_rare_match_at_the_end(
+    let RareMatchOplog {
+        worker_id,
+        last_index,
+        ..
+    } = oplog_with_a_rare_match_at_the_end(
         &executor,
         &context,
         host_api_tests,
@@ -270,13 +294,19 @@ async fn oplog_search_stops_at_the_time_budget_and_continues_with_its_cursor(
     while let Some(current) = cursor {
         let page = search_page(&executor, &worker_id, Some(current.clone())).await?;
         if let Some(next) = &page.next {
-            assert!(next.next_oplog_index > current.next_oplog_index);
+            assert!(
+                next.next_oplog_index > current.next_oplog_index,
+                "a call read no chunk: {current:?} -> {next:?}"
+            );
         }
         found.extend(page_indices(&page));
         cursor = page.next;
         calls += 1;
     }
-    assert!(calls > 2);
+    assert!(
+        calls > 2,
+        "the time budget stopped only the first call of {calls}"
+    );
     assert!(
         found.len() >= 2 && found.iter().all(|index| *index > last_index - 100),
         "the search found {found:?} in an oplog that ends at {last_index}"
@@ -296,17 +326,19 @@ async fn a_guest_search_of_its_own_oplog_ends_with_a_budget_of_one_entry(
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
     const NAME: &str = "scan-budget-own-search";
-    const MAX_BATCHES: u64 = 10_000;
-    let budget = ScanBudget {
-        entries: NonZeroU64::MIN,
-        time: Duration::from_secs(3600),
-    };
+    let budget = entry_budget(1);
     let context = TestContext::new(last_unique_id);
     let executor = start_with_scan_budget(deps, &context, budget).await?;
-    let (component, worker_id, last_index) =
-        oplog_with_a_rare_match_at_the_end(&executor, &context, host_api_tests, NAME, 100).await?;
-    // More entries than the oplog buffers before it commits, so the search sees its own batches.
-    assert!(last_index > 128);
+    let RareMatchOplog {
+        component,
+        worker_id,
+        last_index,
+    } = oplog_with_a_rare_match_at_the_end(&executor, &context, host_api_tests, NAME, 100).await?;
+    assert!(
+        last_index > 128,
+        "the oplog must hold more entries than it buffers before it commits, so the search sees \
+         its own batches; got {last_index}"
+    );
 
     let search_to_end = async |executor: &TestWorkerExecutor| -> anyhow::Result<u64> {
         let batches = executor
@@ -331,9 +363,7 @@ async fn a_guest_search_of_its_own_oplog_ends_with_a_budget_of_one_entry(
     );
 
     // After a restart, the agent replays the first search from its oplog, then searches again.
-    executor.shutdown_and_wait_for_invocation_loops().await?;
-    drop(executor);
-    let executor = start_with_scan_budget(deps, &context, budget).await?;
+    let executor = executor.restart(Teardown::Shutdown).await?;
     let replayed_last_index = executor.get_oplog_last_index(&worker_id).await?;
     let batches = search_to_end(&executor).await?;
     assert!(
@@ -353,17 +383,8 @@ async fn a_reconstructed_guest_search_keeps_the_end_of_its_first_batch(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    const MAX_BATCHES: u64 = 10_000;
     let context = TestContext::new(last_unique_id);
-    let executor = start_with_scan_budget(
-        deps,
-        &context,
-        ScanBudget {
-            entries: NonZeroU64::MIN,
-            time: Duration::from_secs(3600),
-        },
-    )
-    .await?;
+    let executor = start_with_scan_budget(deps, &context, entry_budget(1)).await?;
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
         .store()
@@ -385,24 +406,16 @@ async fn a_reconstructed_guest_search_keeps_the_end_of_its_first_batch(
     let end_of_first_batch = executor.get_oplog_last_index(&worker_id).await?;
 
     // After a restart, the agent replays the first batch and adds entries that match the query.
-    executor.shutdown_and_wait_for_invocation_loops().await?;
-    drop(executor);
-    let executor = start_with_scan_budget(deps, &context, ScanBudget::default()).await?;
-    executor
-        .invoke_and_await_agent(
-            &component,
-            &agent,
-            "generate_idempotency_keys",
-            data_value!(),
+    let executor = executor
+        .restart_with(
+            Teardown::Shutdown,
+            scan_budget_overrides(ScanBudget::default()),
         )
         .await?;
-    let added = executor
-        .get_oplog(&worker_id, OplogIndex::from_u64(end_of_first_batch + 1))
-        .await?
-        .into_iter()
-        .filter(|entry| matches!(&entry.entry, PublicOplogEntry::Start(start) if start.function_name.contains("generate_idempotency")))
-        .map(|entry| entry.oplog_index.as_u64())
-        .collect::<Vec<_>>();
+    executor
+        .invoke_and_await_agent(&component, &agent, KEY_METHOD, data_value!())
+        .await?;
+    let added = rare_match_indices(&executor, &worker_id, end_of_first_batch + 1).await?;
     assert!(
         !added.is_empty(),
         "the agent added no matching entry after {end_of_first_batch}"
@@ -437,15 +450,7 @@ async fn agent_list_with_an_unbounded_count_stops_at_the_scan_budget(
     const BUDGET: u64 = 5;
     const AGENTS: u64 = 12;
     let context = TestContext::new(last_unique_id);
-    let executor = start_with_scan_budget(
-        deps,
-        &context,
-        ScanBudget {
-            entries: NonZeroU64::new(BUDGET).unwrap(),
-            time: Duration::from_secs(3600),
-        },
-    )
-    .await?;
+    let executor = start_with_scan_budget(deps, &context, entry_budget(BUDGET)).await?;
     let component = executor
         .component_dep(&context.default_environment_id, host_api_tests)
         .store()
@@ -501,7 +506,7 @@ async fn agent_list_with_an_unbounded_count_stops_at_the_scan_budget(
             None => break,
         }
     }
-    assert_eq!(found, expected);
+    assert_eq!(found, expected, "the listing finds every matching agent");
     assert!(
         calls >= AGENTS.div_ceil(BUDGET),
         "{calls} calls listed {AGENTS} agents with a budget of {BUDGET}"
@@ -525,7 +530,7 @@ async fn get_oplog(
             cursor,
             count,
             auth_ctx: Some(executor.auth_ctx().into()),
-            claims: golem_common::model::caller::ClaimVisibility::Hidden.to_protobuf(),
+            claims: ClaimVisibility::Hidden.to_protobuf(),
             to_oplog_index: None,
             scan_allowance: None,
         })
@@ -552,7 +557,7 @@ async fn search_oplog(
             count,
             query: query.to_string(),
             auth_ctx: Some(executor.auth_ctx().into()),
-            claims: golem_common::model::caller::ClaimVisibility::Hidden.to_protobuf(),
+            claims: ClaimVisibility::Hidden.to_protobuf(),
         })
         .await?
         .into_inner()
@@ -584,12 +589,17 @@ async fn a_cursor_past_the_end_of_the_oplog_is_refused_as_stale(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start_with_overrides(deps, &context, Default::default()).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start_with_overrides(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        Default::default(),
+    )
+    .await?;
     let worker_id = executor
         .start_agent(&component.id, agent_key!("GolemHostApi", "stale-cursor"))
         .await?;
@@ -614,16 +624,19 @@ async fn a_cursor_past_the_end_of_the_oplog_is_refused_as_stale(
         &executor,
         &worker_id,
         Some(cursor_at(last_index, None)),
-        100,
+        PAGE,
     )
     .await?;
     let get_oplog_response::Result::Success(page) = at_last else {
         panic!("a cursor at the last entry must be accepted, got {at_last:?}");
     };
-    assert!(!page.entries.is_empty());
+    assert!(
+        !page.entries.is_empty(),
+        "a cursor at the last entry reads that entry"
+    );
 
     // A cursor past it did not come from a page of this oplog, for get and for search.
-    let got = get_oplog(&executor, &worker_id, Some(cursor_at(past_end, None)), 100).await?;
+    let got = get_oplog(&executor, &worker_id, Some(cursor_at(past_end, None)), PAGE).await?;
     assert!(
         matches!(&got, get_oplog_response::Result::Failure(failure) if is_past_end(failure)),
         "expected a stale cursor past the end, got {got:?}"
@@ -633,7 +646,7 @@ async fn a_cursor_past_the_end_of_the_oplog_is_refused_as_stale(
         &worker_id,
         Some(cursor_at(past_end, Some(RARE_QUERY))),
         RARE_QUERY,
-        100,
+        PAGE,
     )
     .await?;
     assert!(
@@ -651,23 +664,23 @@ async fn a_cursor_of_another_query_is_refused_as_stale(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start_with_overrides(deps, &context, Default::default()).await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
-        .await?;
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start_with_overrides(
+        deps,
+        last_unique_id,
+        host_api_tests,
+        Default::default(),
+    )
+    .await?;
     let agent_id = agent_key!("GolemHostApi", "query-cursor");
     let worker_id = executor
         .start_agent(&component.id, agent_id.clone())
         .await?;
     executor
-        .invoke_and_await_agent(
-            &component,
-            &agent_id,
-            "generate_idempotency_keys",
-            data_value!(),
-        )
+        .invoke_and_await_agent(&component, &agent_id, KEY_METHOD, data_value!())
         .await?;
 
     // The query matches more than one entry, so a page of one match hands out a cursor.
@@ -690,13 +703,16 @@ async fn a_cursor_of_another_query_is_refused_as_stale(
         &worker_id,
         Some(search_cursor.clone()),
         RARE_QUERY,
-        100,
+        PAGE,
     )
     .await?;
     let search_oplog_response::Result::Success(page) = &same else {
         panic!("the same query must continue its cursor, got {same:?}");
     };
-    assert!(!page.entries.is_empty());
+    assert!(
+        !page.entries.is_empty(),
+        "the continued search finds the next match"
+    );
 
     // Another query, a read without a query, and a search of a cursor without a query refuse it.
     let is_query_mismatch = |failure: &WorkerExecutionError, cursor: &OplogCursor| {
@@ -709,15 +725,15 @@ async fn a_cursor_of_another_query_is_refused_as_stale(
         &executor,
         &worker_id,
         Some(search_cursor.clone()),
-        "generate_idempotency_keys",
-        100,
+        KEY_METHOD,
+        PAGE,
     )
     .await?;
     assert!(
         matches!(&other_query, search_oplog_response::Result::Failure(failure) if is_query_mismatch(failure, &search_cursor)),
         "a search of another query must refuse the cursor, got {other_query:?}"
     );
-    let get = get_oplog(&executor, &worker_id, Some(search_cursor.clone()), 100).await?;
+    let get = get_oplog(&executor, &worker_id, Some(search_cursor.clone()), PAGE).await?;
     assert!(
         matches!(&get, get_oplog_response::Result::Failure(failure) if is_query_mismatch(failure, &search_cursor)),
         "a read without a query must refuse the cursor of a search, got {get:?}"
@@ -727,7 +743,7 @@ async fn a_cursor_of_another_query_is_refused_as_stale(
         &worker_id,
         Some(get_cursor.clone()),
         RARE_QUERY,
-        100,
+        PAGE,
     )
     .await?;
     assert!(
@@ -747,7 +763,7 @@ async fn a_cursor_of_another_query_is_refused_as_stale(
         &missing_id,
         Some(search_cursor.clone()),
         RARE_QUERY,
-        100,
+        PAGE,
     )
     .await?;
     assert!(
@@ -759,8 +775,8 @@ async fn a_cursor_of_another_query_is_refused_as_stale(
         &executor,
         &missing_id,
         Some(search_cursor.clone()),
-        "generate_idempotency_keys",
-        100,
+        KEY_METHOD,
+        PAGE,
     )
     .await?;
     assert!(
@@ -768,7 +784,7 @@ async fn a_cursor_of_another_query_is_refused_as_stale(
             if matches!(stale_reason(failure, &missing_id, search_cursor.next_oplog_index), Some(stale_cursor::Reason::QueryMismatch(_)))),
         "a search must refuse the cursor of another query before it resolves the agent, got {missing_other_query:?}"
     );
-    let missing_get = get_oplog(&executor, &missing_id, Some(search_cursor.clone()), 100).await?;
+    let missing_get = get_oplog(&executor, &missing_id, Some(search_cursor.clone()), PAGE).await?;
     assert!(
         matches!(&missing_get, get_oplog_response::Result::Failure(failure)
             if matches!(stale_reason(failure, &missing_id, search_cursor.next_oplog_index), Some(stale_cursor::Reason::QueryMismatch(_)))),
