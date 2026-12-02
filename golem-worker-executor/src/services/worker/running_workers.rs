@@ -14,6 +14,7 @@
 
 use super::*;
 use golem_common::model::Timestamp;
+use tracing::warn;
 
 /// Why a recovery-index member is stale.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,6 +42,17 @@ fn skip_unreadable_agent(owned_agent_id: &OwnedAgentId, error: &WorkerExecutorEr
         agent_id = %owned_agent_id,
         error = %error,
         "Skipping agent during recovery: its oplog is unreadable"
+    );
+}
+
+/// Logs that recovery leaves the agent as it is, because the registry does not find its component
+/// revision, for example because its environment is deleted. The member stays in the recovery
+/// index, and the agent keeps its oplog and its filesystem snapshots. After a restore, the next
+/// shard assignment change or the next call resumes the agent.
+fn skip_agent_without_component(owned_agent_id: &OwnedAgentId) {
+    warn!(
+        agent_id = %owned_agent_id,
+        "Skipping agent during recovery: the registry does not find its component revision"
     );
 }
 
@@ -100,6 +112,11 @@ impl DefaultWorkerService {
             //
             // An oplog that does not read is the exception: no retry reads it, so failing the scan
             // would strand every other agent of the shards behind it. That agent is left as it is.
+            //
+            // An agent whose component revision the registry does not find is the other exception.
+            // Its environment, application or account is deleted. The agent must not run, and no
+            // retry finds the revision until a restore. Failing the scan would strand every other
+            // agent of the shards. That agent is left as it is, and its member stays in the index.
             let identity = match self.resolve_agent_identity(owned_agent_id).await {
                 Ok(identity) => identity,
                 Err(error @ WorkerExecutorError::OplogFailed { .. }) => {
@@ -142,6 +159,10 @@ impl DefaultWorkerService {
                     {
                         self.drop_stale_member(key, &running_worker, reason, on_stale)
                             .await?;
+                    } else if let Some(identity) = &current
+                        && self.component_revision_is_not_found(identity).await
+                    {
+                        skip_agent_without_component(owned_agent_id);
                     } else {
                         return Err(WorkerExecutorError::runtime(format!(
                             "failed to load metadata for existing {owned_agent_id} during recovery"
@@ -160,6 +181,18 @@ impl DefaultWorkerService {
         }
 
         Ok(workers)
+    }
+
+    /// Whether the registry does not find the component revision of the agent. The registry
+    /// finds no component of a deleted environment, application or account.
+    async fn component_revision_is_not_found(&self, identity: &ResolvedAgentIdentity) -> bool {
+        let parameters = identity.create_parameters();
+        matches!(
+            self.component_service
+                .get_metadata(parameters.component_id, Some(parameters.component_revision))
+                .await,
+            Err(WorkerExecutorError::ComponentNotFound { .. })
+        )
     }
 
     /// Requests the delete of the snapshots of the stale member, then removes it from the index.

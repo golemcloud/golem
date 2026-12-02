@@ -1392,7 +1392,8 @@ impl AttemptFailure {
 /// What shard-assignment recovery does with one worker's computed status: `Ok(Some)` to restart
 /// it, `Ok(None)` to skip it, `Err` to fail the whole assignment.
 ///
-/// The same distinction `enum_workers_at_key` draws for the scan itself:
+/// The same distinction `enum_workers_at_key` draws for the scan itself. The scan also skips an
+/// agent whose component revision the registry does not find, because its environment is deleted:
 ///
 /// - `Ok(None)` from the status computation means the oplog is gone - a delete that raced the
 ///   index read. There is nothing to resume, so that one agent is skipped.

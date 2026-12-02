@@ -1890,27 +1890,33 @@ assignment change.
 ### Deleted environments
 
 The executor runs no agent of a deleted environment, and it keeps no record of the deletion.
-The component metadata lookup does not find a revision of a component whose environment,
-application or account is deleted, so the deleted state is read from the registry each time it
-matters, and a restored environment is usable again without an event:
+The registry does not find a component whose environment, application or account is deleted.
+The executor reads the deleted state through its component metadata lookups. A restored
+environment is usable again without an event.
 
-- **No start.** Each start reads the component through `ComponentService::get`, which looks up
-  the metadata of the agent's revision. For a deleted environment the lookup fails with
-  `ComponentNotFound`, so the instance is not created. After an executor restart this is how the
-  executor learns of the deletion.
+- **Cold agent.** A call to an agent that is not loaded fails before the start. Target
+  resolution (`worker/target.rs`) or construction (`worker/acquisition.rs`) gets
+  `ComponentNotFound` from its lookup. Nothing is written to the agent's oplog.
 - **Unload.** The `EnvironmentDeleted` and `ApplicationDeleted` events invalidate the component
-  metadata of the environment, then retire its resolved agents
-  (`ActiveAgents::unload_environment`, `Worker::retire_for_deleted_environment`). A revision
-  lookup that was in flight during the invalidation does not keep its answer
-  (`ComponentServiceDefault`, generations per environment), so no cached answer lets a start
-  through.
-- **Late construction.** An agent still being built is not in that snapshot. Construction
-  creates no instance: the start comes after the agent is published, and its lookup runs after
-  the invalidation, so the start fails.
+  metadata of the environment. Then they retire its resolved agents
+  (`ActiveAgents::unload_environment`, `Worker::retire_for_deleted_environment`). The retirement
+  of a running agent records `Interrupted`.
+- **Revision cache.** A revision lookup that was in flight during the invalidation does not
+  keep its answer (`revision_metadata_generations` in `ComponentServiceDefault`). Only an
+  invalidation of all metadata of the environment makes a cached revision stale. A deployment
+  does not.
+- **Late construction.** An agent that is still being built is not in the snapshot of
+  `unload_environment`. After construction publishes the generation, it looks up the agent's
+  revision under the lifecycle lock. On `ComponentNotFound` it records the retirement, then
+  retires the generation before its completion reaches a caller. So no start of it runs.
+- **Recovery.** After a restart, the recovery scan skips an agent whose revision lookup gives
+  `ComponentNotFound` (`enum_workers_at_key`). Its member stays in the recovery index, with its
+  oplog and filesystem snapshots. After a restore, the next shard assignment change or the next
+  call resumes it.
 - **Failed unload.** A retirement whose stop failed keeps its generation cached. The retirement
-  for a deleted environment tries the stop again (`retry_failed_retirement`, which drops the
-  failed shared stop), with a delay that grows to 30 seconds, until it succeeds, the generation
-  is no longer cached, the shard moves, or the executor stops.
+  for a deleted environment tries the stop again (`StopRequest::RetryFailed`). The delay between
+  two tries grows to 30 seconds. It tries until it succeeds, the generation is no longer cached,
+  the shard moves, or the executor stops.
 
 ## Oplog model
 
