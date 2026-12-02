@@ -16,13 +16,15 @@
 //! call later without the caller waiting, and `Invocation.Cancel` withdraws one
 //! that has not started yet and reports `false` for one already cancelled.
 
+use super::go_agent;
 use crate::Tracing;
+use golem_common::agent_key;
+use golem_common::data_value;
 use golem_common::model::account::AccountId;
 use golem_common::model::caller::Caller;
-use golem_common::{agent_key, data_value};
-use golem_test_framework::dsl::TestDsl;
+use golem_test_framework::dsl::{TestDsl, poll_until};
 use golem_worker_executor_test_utils::{
-    LastUniqueId, PrecompiledComponent, TestContext, WorkerExecutorTestDependencies, callers, start,
+    ExecutorTest, LastUniqueId, PrecompiledComponent, WorkerExecutorTestDependencies, callers,
 };
 use std::collections::HashMap;
 use std::time::Duration;
@@ -36,6 +38,14 @@ inherit_test_dep!(
     PrecompiledComponent
 );
 
+/// How long the test waits for the scheduled increment to run.
+const SCHEDULED_RUN_TIMEOUT: Duration = Duration::from_secs(30);
+/// How often the test reads the target counter while it waits for the scheduled increment.
+const COUNTER_POLL_INTERVAL: Duration = Duration::from_millis(200);
+/// How long the test waits, well past the scheduled time, before it checks that a cancelled
+/// invocation did not run.
+const PAST_SCHEDULED_TIME: Duration = Duration::from_secs(3);
+
 /// A scheduled increment runs on its own: the caller returns immediately and the
 /// target counter moves once the scheduled time passes.
 #[test]
@@ -47,29 +57,20 @@ async fn go_scheduled_invocation_runs(
     _tracing: &Tracing,
     #[tagged_as("agent_sdk_go")] agent_sdk_go: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_go)
-        .store()
-        .await?;
-    let scheduler_id = agent_key!("SchedulerAgent", "go-sched-1");
-    let counter_id = agent_key!("CounterAgent", "go-sched-target-1");
-    let scheduler = executor
-        .start_agent_with(
-            &component.id,
-            scheduler_id.clone(),
-            HashMap::new(),
-            Vec::new(),
-        )
-        .await?;
+    let test = ExecutorTest::start(deps, last_unique_id, agent_sdk_go).await?;
+    let scheduler = go_agent(&test, "SchedulerAgent", "go-sched-1", HashMap::new()).await?;
+    let counter_key = agent_key!("CounterAgent", "go-sched-target-1");
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = test;
 
     let account = callers::account(AccountId::new());
     executor
         .invoke_and_await_agent_as_caller(
             &component,
-            &scheduler_id,
+            &scheduler.key,
             account.clone(),
             "bump",
             data_value!("go-sched-target-1", 500i64),
@@ -77,28 +78,40 @@ async fn go_scheduled_invocation_runs(
         .await?;
 
     // The scheduled call runs on its own schedule, so poll for its effect.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    let mut value = 0;
-    while tokio::time::Instant::now() < deadline {
-        value = executor
-            .invoke_and_await_agent(&component, &counter_id, "value", data_value!())
-            .await?
-            .into_typed::<i64>()?;
-        if value >= 1 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
+    let value = poll_until(
+        SCHEDULED_RUN_TIMEOUT,
+        COUNTER_POLL_INTERVAL,
+        "the scheduled increment to run",
+        || {
+            let executor = &executor;
+            let component = &component;
+            let counter_key = &counter_key;
+            async move {
+                let value = executor
+                    .invoke_and_await_typed::<i64>(component, counter_key, "value", data_value!())
+                    .await?;
+                Ok(if value >= 1 {
+                    Ok(value)
+                } else {
+                    Err(format!("the counter is {value}"))
+                })
+            }
+        },
+    )
+    .await?;
     assert_eq!(value, 1, "the scheduled increment should have run");
 
     // The counter recorded the account that started `bump` as the original caller and the
     // scheduler as the immediate caller, for the schedule and for the run.
-    let counter = executor.keyed_agent_id(component.environment_id, &counter_id)?;
+    let counter = executor.keyed_agent_id(component.environment_id, &counter_key)?;
     let expected = Caller {
         immediate: callers::agent_in(
-            scheduler.agent_id,
-            scheduler_id.agent_type.clone(),
-            executor.get_worker_metadata(&scheduler).await?.fingerprint,
+            scheduler.id.agent_id,
+            scheduler.key.agent_type.clone(),
+            executor
+                .get_worker_metadata(&scheduler.id)
+                .await?
+                .fingerprint,
             component.environment_id,
         )
         .immediate,
@@ -135,43 +148,32 @@ async fn go_scheduled_invocation_can_be_cancelled(
     _tracing: &Tracing,
     #[tagged_as("agent_sdk_go")] agent_sdk_go: &PrecompiledComponent,
 ) -> anyhow::Result<()> {
-    let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
-
-    let component = executor
-        .component_dep(&context.default_environment_id, agent_sdk_go)
-        .store()
-        .await?;
-    let scheduler_id = agent_key!("SchedulerAgent", "go-sched-2");
-    let counter_id = agent_key!("CounterAgent", "go-sched-target-2");
-    executor
-        .start_agent_with(
-            &component.id,
-            scheduler_id.clone(),
-            HashMap::new(),
-            Vec::new(),
-        )
-        .await?;
+    let test = ExecutorTest::start(deps, last_unique_id, agent_sdk_go).await?;
+    let scheduler = go_agent(&test, "SchedulerAgent", "go-sched-2", HashMap::new()).await?;
+    let counter_key = agent_key!("CounterAgent", "go-sched-target-2");
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = test;
 
     // The first cancellation withdraws the invocation; a repeated one finds it
     // already cancelled.
     let cancelled = executor
-        .invoke_and_await_agent(
+        .invoke_and_await_typed::<Vec<bool>>(
             &component,
-            &scheduler_id,
+            &scheduler.key,
             "bump-cancelled",
             data_value!("go-sched-target-2", 500i64),
         )
-        .await?
-        .into_typed::<Vec<bool>>()?;
+        .await?;
     assert_eq!(cancelled, vec![true, false]);
 
     // Well past the scheduled time: the cancelled invocation must not have run.
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    tokio::time::sleep(PAST_SCHEDULED_TIME).await;
     let value = executor
-        .invoke_and_await_agent(&component, &counter_id, "value", data_value!())
-        .await?
-        .into_typed::<i64>()?;
+        .invoke_and_await_typed::<i64>(&component, &counter_key, "value", data_value!())
+        .await?;
     drop(executor);
 
     assert_eq!(value, 0, "the cancelled increment must not have run");
