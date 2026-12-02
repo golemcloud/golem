@@ -3495,12 +3495,12 @@ async fn test_rust_code_first_with_rpc_and_all_types() {
     )
     .await;
 
-    // Multimodal with the built-in unstructured text / binary element types
+    // The standard multimodal value, whose text and binary parts are records
     run_and_assert(
         &ctx,
         "fun_multi_modal_basic",
         &[
-            r#"[Text(Url(Url("https://example.com/foo"))), Binary(Inline(Binary("data:text/plain;base64,Zm9v")))]"#,
+            r#"[Text({ text: "foo", media_type: None, filename: None, metadata: None }), Binary({ content: Inline(Binary("data:text/plain;base64,Zm9v")), media_type: Some("text/plain"), filename: None, metadata: None })]"#,
         ],
     )
     .await;

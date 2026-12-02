@@ -79,6 +79,9 @@ agents:
       typed-output-stream: {}
       clock-race: {}
       matrix-core: {}
+  ConcurrentStreamingCaller:
+    tools:
+      streaming: {}
   RustResourceToolStreamingCaller:
     tools:
       matrix-resource: {}

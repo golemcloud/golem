@@ -1362,6 +1362,14 @@ impl TextOutput for PublicOplogEntry {
                     format_id(&format!("{:?}", params.reason))
                 ));
             }
+            PublicOplogEntry::SecretStandInCreated(params) => {
+                logln(format_message_highlight("SECRET STAND-IN CREATED"));
+                logln(format!(
+                    "{pad}at:                {}",
+                    format_id(&params.timestamp)
+                ));
+                logln(format!("{pad}secret:            {}", params.secret));
+            }
             PublicOplogEntry::CardDerived(params) => {
                 logln(format_message_highlight("CARD DERIVED"));
                 logln(format!(

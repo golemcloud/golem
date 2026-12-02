@@ -138,6 +138,7 @@ async fn start_with_agent_sockets(
 }
 
 mod attachment_cost_contract;
+mod busy_period_tools;
 mod caller_chains;
 mod chunk_f_policy_acceptance;
 mod chunk_m_stream_deltas;
@@ -22891,8 +22892,9 @@ async fn builtin_git_remote_secrets_redirects_and_discovery(
     let secret = SchemaValue::Option {
         inner: Some(Box::new(SchemaValue::Secret(SecretValuePayload {
             secret_id: secret_id.0,
+            environment_id: harness.context.default_environment_id.0.into(),
+            owner: golem_schema::schema::schema_value::SecretOwner::Environment,
             config_key: Some(secret_path),
-            version: 0,
             resolved_at: jiff::Timestamp::now(),
             category: None,
         }))),
@@ -26325,6 +26327,12 @@ async fn native_tool_secret_permissions_and_completed_replay(
         let caller_component = executor
             .component_dep(&context.default_environment_id, caller)
             .update_agent_provision_config("ToolStreamingCaller", |config| {
+                config.initial_permissions.lower_bound.negative.push(
+                    golem_common::model::card::parse_polymorphic_permission(
+                        "secret(test@golem/renamed-app/renamed-env) @ * : hold : nativeSecret",
+                    )
+                    .unwrap(),
+                );
                 if denied {
                     config.initial_permissions.lower_bound.negative.push(
                         golem_common::model::card::parse_polymorphic_permission(
@@ -26366,13 +26374,14 @@ async fn native_tool_secret_permissions_and_completed_replay(
         // rather than accepting a capability supplied as public JSON.
         let secret = SchemaValue::Secret(SecretValuePayload {
             secret_id: secret_id.0,
+            environment_id: context.default_environment_id.0.into(),
+            owner: golem_schema::schema::schema_value::SecretOwner::Environment,
             config_key: Some(path),
-            version: 0,
             resolved_at: jiff::Timestamp::now(),
             category: None,
         });
-        for fail in [false, true] {
-            let input = TypedSchemaValue::new(
+        let input = |fail| {
+            TypedSchemaValue::new(
                 SchemaGraph::anonymous(SchemaType::record(vec![
                     NamedFieldType {
                         name: "value".to_string(),
@@ -26388,7 +26397,9 @@ async fn native_tool_secret_permissions_and_completed_replay(
                 SchemaValue::Record {
                     fields: vec![secret.clone(), SchemaValue::Bool(fail)],
                 },
-            );
+            )
+        };
+        for fail in [false, true] {
             let output = executor
                 .invoke_external_tool(
                     &worker_id.agent_id,
@@ -26396,7 +26407,7 @@ async fn native_tool_secret_permissions_and_completed_replay(
                     IdempotencyKey::fresh(),
                     ToolName::try_from("streaming").unwrap(),
                     vec!["echo-secret".to_string()],
-                    input,
+                    input(fail),
                     InvocationContextStack::fresh(),
                     callers::account(context.account_id),
                     None,
@@ -26438,11 +26449,81 @@ async fn native_tool_secret_permissions_and_completed_replay(
             if params.function_name == "golem::tool::internal::response-secret-hold-admission"
     )).count(), 2);
 
+        // The first admission succeeds, but its End is lost. Repair must resolve the
+        // current owner rather than reuse the original authority target.
+        let (entered, release) = executor.gate_next_oplog_function_end(
+            &worker_id.agent_id,
+            golem_common::model::oplog::host_functions::HostFunctionName::GolemToolResponseSecretHoldAdmission,
+            true,
+        );
+        let call = executor.invoke_external_tool(
+            &worker_id.agent_id,
+            fingerprint,
+            IdempotencyKey::fresh(),
+            ToolName::try_from("streaming").unwrap(),
+            vec!["echo-secret".to_string()],
+            input(false),
+            InvocationContextStack::fresh(),
+            callers::account(context.account_id),
+            None,
+        );
+        let rename_before_repair = async {
+            entered
+                .await
+                .expect("response admission must reach its End");
+            environment_state.set_environment_owner(
+                context.default_environment_id,
+                golem_common::model::card::owner::EnvironmentOwnerPattern::Environment {
+                    account: "test@golem".into(),
+                    application: "renamed-app".try_into().unwrap(),
+                    environment: "renamed-env".try_into().unwrap(),
+                },
+            );
+            release
+                .send(())
+                .expect("the admission End must still be waiting");
+        };
+        let (repaired, ()) = tokio::join!(call, rename_before_repair);
+        assert!(matches!(
+            repaired?.result,
+            AgentInvocationResult::ExternalTool {
+                result: Err(SerializableToolRpcError::Denied(_))
+            }
+        ));
+        let live_denied = executor
+            .invoke_external_tool(
+                &worker_id.agent_id,
+                fingerprint,
+                IdempotencyKey::fresh(),
+                ToolName::try_from("streaming").unwrap(),
+                vec!["echo-secret".to_string()],
+                input(false),
+                InvocationContextStack::fresh(),
+                callers::account(context.account_id),
+                None,
+            )
+            .await;
+        assert!(matches!(
+            live_denied,
+            Err(
+                golem_service_base::error::worker_executor::WorkerExecutorError::PermissionDenied { .. }
+            )
+        ));
+
         environment_state.set_tool_deployment(
             context.default_environment_id,
             caller_component.id,
             caller_component.revision,
             None,
+        );
+        let owner_lookups_before_replay = environment_state.environment_owner_calls();
+        environment_state.set_environment_owner(
+            context.default_environment_id,
+            golem_common::model::card::owner::EnvironmentOwnerPattern::Environment {
+                account: "test@golem".into(),
+                application: "renamed-app".try_into().unwrap(),
+                environment: "renamed-env".try_into().unwrap(),
+            },
         );
         drop(executor);
         let executor = start_with_overrides(deps, &context, overrides).await?;
@@ -26456,12 +26537,17 @@ async fn native_tool_secret_permissions_and_completed_replay(
             .await?
             .into_typed()?;
         assert_eq!(after, "R");
+        assert_eq!(
+            environment_state.environment_owner_calls(),
+            owner_lookups_before_replay,
+            "completed tool response admission replays after rename without ownership lookup"
+        );
         let replayed = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
         assert_eq!(replayed.iter().filter(|entry| matches!(
         &entry.entry,
         PublicOplogEntry::Start(params)
             if params.function_name == "golem::tool::internal::response-secret-hold-admission"
-    )).count(), 2);
+    )).count(), 3);
         assert_eq!(environment_state.agent_secret_revision_calls(), 0);
     }
     Ok(())

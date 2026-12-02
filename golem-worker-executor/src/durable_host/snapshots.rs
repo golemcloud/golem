@@ -479,6 +479,13 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             .durable_ctx_mut()
             .begin_call_snapshotting_function();
 
+        // A snapshot-only recovery cursor may already have published liveness.
+        store
+            .as_context_mut()
+            .data_mut()
+            .durable_ctx_mut()
+            .state
+            .recovery_snapshot_load = true;
         let load_result = invoke_observed_and_traced(lowered, store, instance, None, None).await;
         store.as_context_mut().data().set_suspended();
 
@@ -708,6 +715,7 @@ impl<Ctx: WorkerCtx> UpdateManagement for DurableWorkerCtx<Ctx> {
     fn end_call_snapshotting_function(&mut self) {
         if self.state.snapshotting_mode {
             self.state.snapshotting_mode = false;
+            self.state.recovery_snapshot_load = false;
         } else {
             warn!(
                 "end_call_snapshotting_function called without a matching begin_call_snapshotting_function"

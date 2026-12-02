@@ -78,6 +78,10 @@ fn hide_from_oplog_processor(entry: &mut OplogEntry) -> Result<bool, String> {
         }
         OplogEntry::PendingUpdate { requester, .. } => Ok(requester.remove_claims()),
         OplogEntry::OplogProcessorCheckpoint { delivery, .. } => Ok(delivery.take().is_some()),
+        OplogEntry::SecretStandInCreated { mapping, .. } => {
+            mapping.redact_stand_in();
+            Ok(true)
+        }
         OplogEntry::End { .. }
         | OplogEntry::Cancelled { .. }
         | OplogEntry::AgentInvocationReturned { .. }

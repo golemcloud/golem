@@ -4937,7 +4937,9 @@ async fn invoking_with_same_idempotency_key_is_idempotent(
 }
 
 /// One idempotency key names a different invocation for each operation and each caller scope.
-/// A caller with no scope, such as the system, never deduplicates by its key.
+/// The scope is the caller's pair, not the kind of authority, so an agent authority of the same
+/// account shares the user's scope. A caller with no scope, such as the system, never
+/// deduplicates by its key.
 #[test]
 #[tracing::instrument]
 #[timeout("4m")]
@@ -4977,9 +4979,9 @@ async fn idempotency_keys_are_scoped_by_operation_and_caller(
         (&executor, "increment", data_value!(), 1),
         (&executor, "sleep_and_increment", data_value!(0u32), 2),
         (&other_user, "increment", data_value!(), 3),
-        (&same_account_agent, "increment", data_value!(), 4),
+        (&same_account_agent, "increment", data_value!(), 1),
+        (&system, "increment", data_value!(), 4),
         (&system, "increment", data_value!(), 5),
-        (&system, "increment", data_value!(), 6),
         (&executor, "increment", data_value!(), 1),
     ];
     for (step, (caller, method, input, expected)) in steps.into_iter().enumerate() {

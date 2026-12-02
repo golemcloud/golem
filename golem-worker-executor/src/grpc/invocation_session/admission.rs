@@ -20,7 +20,7 @@ use super::{
     from_proto_invocation_context, golem,
 };
 use golem_common::model::InvocationRequestKey;
-use golem_common::model::caller::Caller;
+use golem_common::model::caller::{Caller, Principal};
 
 impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 'static>
     WorkerExecutorImpl<Ctx, Svcs>
@@ -579,6 +579,11 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                     ),
                     (None, _) => None,
                 };
+                // An agent's or a tool's remote schedule would record the refusal of a failed
+                // deletion as permanent, though the agent stays in place, so it gets a retryable
+                // error instead. Other callers get the deletion's refusal, as for the other modes.
+                let retry_failed_deletion =
+                    matches!(caller.immediate, Principal::Agent(_) | Principal::Tool(_));
                 // A pinned incarnation that is being deleted refuses the request before its
                 // scope is bound, as a deletion can already have stopped its state actor.
                 if let Some((worker, _)) = &pinned {
@@ -588,7 +593,11 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                             worker.try_get_latest_worker_metadata().await,
                         )
                         .await;
-                    worker.failed_deletion_as_retryable(checked).await?;
+                    if retry_failed_deletion {
+                        worker.failed_deletion_as_retryable(checked).await?;
+                    } else {
+                        checked?;
+                    }
                 }
                 let (worker, _response_lease) = match pinned {
                     Some(pinned) => pinned,
@@ -633,7 +642,11 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                     Some(scheduled_time) => {
                         let scheduled =
                             worker.schedule_invocation(invocation, scheduled_time).await;
-                        worker.failed_deletion_as_retryable(scheduled).await?;
+                        if retry_failed_deletion {
+                            worker.failed_deletion_as_retryable(scheduled).await?;
+                        } else {
+                            scheduled?;
+                        }
                         let metadata = worker.get_initial_worker_metadata();
                         publish_acceptance(
                             acceptance_committed,
