@@ -176,10 +176,11 @@ impl Card {
 
     /// The child that installing this card gives the principal with `pair`: each grant whose
     /// recipient admits the principal, with each owner placeholder replaced by the principal's
-    /// value and the principal's exact form as recipient. Every exception is narrowed the same
-    /// way, whatever its recipient, because an exception removes authority from every holder of
-    /// its card. A placeholder with no value for the principal refuses the child, so a stored
-    /// card holds no placeholder. This card does not change. A revoked card, or one whose time
+    /// value and the principal's exact form as recipient. Every exception whose recipient may
+    /// admit the principal is narrowed the same way; an exception whose recipient does not admit
+    /// it removes nothing for it and is left out, so the child answers the principal as this card
+    /// does. A placeholder with no value for the principal refuses the child, so a stored card
+    /// holds no placeholder. This card does not change. A revoked card, or one whose time
     /// bound has ended, gives no child.
     pub fn narrow_for(
         &self,
@@ -202,6 +203,7 @@ impl Card {
         let except = self
             .except
             .iter()
+            .filter(|except| recipient_may_admit(except, Some(&holder), directory))
             .map(|except| narrow_for_holder(except, &holder))
             .collect::<Result<Vec<_>, _>>()?;
         let mut ancestors = self.ancestors.clone();
@@ -326,15 +328,23 @@ impl Grant {
     }
 
     /// Whether this grant, used as an exception, may remove an operation that `child` allows,
-    /// whatever the resources and recipients. The verb `*` covers every verb of the class here,
-    /// including the verbs that a grant must name. Owner placeholders take the value of
-    /// `child`'s single principal. An owner that the patterns cannot settle may remove the
-    /// operation.
+    /// whatever the resources. The verb `*` covers every verb of the class here, including the
+    /// verbs that a grant must name. The exception removes only for a principal that its
+    /// recipient may admit. Owner placeholders take the value of `child`'s single principal. An
+    /// owner or a recipient that the patterns cannot settle may remove the operation.
     pub(super) fn may_remove(&self, child: &Grant, directory: &dyn Directory) -> bool {
         if self.class() != child.class() || (self.verb().is_some() && !verb_contains(self, child)) {
             return false;
         }
         let holder = single_holder(child, directory);
+        let admits = match (child.recipient(), &holder) {
+            // An authenticated principal that the patterns cannot place may be admitted.
+            (Recipient::Set(_), None) => true,
+            _ => recipient_may_admit(self, holder.as_ref(), directory),
+        };
+        if !admits {
+            return false;
+        }
         let owner = holder
             .as_ref()
             .and_then(|holder| resolve_owner(self.owner(), holder))
@@ -873,6 +883,33 @@ fn recipient_covers(parent: &Grant, child: &Grant, directory: &dyn Directory) ->
             })
         }),
     }
+}
+
+/// Whether an exception's recipient may admit `holder`, or an anonymous caller when `holder` is
+/// `None`. `*` admits every caller, and a recipient that names principals admits no anonymous
+/// caller, as for grants. A recipient that still holds a placeholder may admit any principal,
+/// and so may an agent named by ID whose lifetime the exception does not record, when that ID
+/// is the principal's agent.
+fn recipient_may_admit(except: &Grant, holder: Option<&Holder>, directory: &dyn Directory) -> bool {
+    let Recipient::Set(patterns) = except.recipient() else {
+        return true;
+    };
+    let Some(holder) = holder else {
+        return false;
+    };
+    if super::grant::contains_placeholder(&except.recipient().to_string()) {
+        return true;
+    }
+    patterns.iter().any(|pattern| {
+        pattern_admits(pattern, &except.agent_fingerprints, holder, directory)
+            || matches!(
+                (pattern, holder),
+                (
+                    PrincipalPattern::Selector(OwnerPattern::Agent(id)),
+                    Holder::Agent { agent_id, .. },
+                ) if id == agent_id && !except.agent_fingerprints.contains_key(id)
+            )
+    })
 }
 
 fn recipient_admits(grant: &Grant, holder: &Holder, directory: &dyn Directory) -> bool {

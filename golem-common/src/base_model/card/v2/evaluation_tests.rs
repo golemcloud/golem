@@ -837,6 +837,62 @@ fn an_exception_removes_every_request_that_it_may_overlap() {
 }
 
 #[test]
+fn an_exception_removes_only_for_the_principals_its_recipient_admits() {
+    let w = world();
+    let (id0, id1) = (w.id(0), w.id(1));
+    let owner = "agent(/acme/customer-1/-/shop/prod)";
+    let source = w.card(
+        1,
+        &[&format!("{owner} @ * : invoke : *")],
+        &[&format!("{owner} @ {id0} : invoke : *")],
+    );
+    let mut child = w.card(2, &[&format!("{owner} @ {id1} : invoke : *")], &[]);
+    child.ancestors = vec![source.id.clone()];
+    assert_eq!(source.contains(&child, &w), Ok(()));
+    let parts = [w.invoke(0)];
+    let (agent_0, agent_1) = (w.agent_pair(0), w.agent_pair(1));
+    assert!(allows(&w, Some(&agent_1), &[wallet(&source)], &[], &parts));
+    assert!(allows(&w, Some(&agent_1), &[wallet(&child)], &[], &parts));
+    assert!(!allows(&w, Some(&agent_0), &[wallet(&source)], &[], &parts));
+
+    let except_for = |recipient: &str| {
+        w.card(
+            3,
+            &[&format!("{owner} @ * : invoke : *")],
+            &[&format!("{owner} @ {recipient} : invoke : *")],
+        )
+    };
+    for (recipient, allowed) in [
+        ("/acme/customer-1/-/shop/prod/Worker(*)", true),
+        ("/acme/customer-1/-/shop/prod/Support(*)", false),
+        ("?env/Worker(*)", false),
+    ] {
+        assert_eq!(
+            allows(
+                &w,
+                Some(&agent_0),
+                &[wallet(&except_for(recipient))],
+                &[],
+                &parts
+            ),
+            allowed,
+            "{recipient}"
+        );
+    }
+    for (id, allowed) in [(&id1, true), (&id0, false)] {
+        let mut unrecorded = except_for(id);
+        unrecorded.except[0].agent_fingerprints.clear();
+        assert_eq!(
+            allows(&w, Some(&agent_0), &[wallet(&unrecorded)], &[], &parts),
+            allowed,
+            "{id} without a recorded lifetime"
+        );
+    }
+    assert!(!allows(&w, None, &[wallet(&except_for("*"))], &[], &parts));
+    assert!(allows(&w, None, &[wallet(&except_for(&id0))], &[], &parts));
+}
+
+#[test]
 fn a_limit_grant_whose_placeholder_has_no_value_allows_nothing() {
     let w = world();
     let account = w.account_pair(0);
@@ -1134,29 +1190,26 @@ fn installing_a_card_with_placeholders_gives_each_holder_its_own_child() {
         &["filesystem(/acme/**) @ * : read : /data/**"],
         &["filesystem(?agent) @ /acme/customer-1/-/shop/*/Worker(*) : read : /data/private/**"],
     );
-    let child = workers_only
-        .narrow_for(
-            &w.agent_pair(0),
-            CardId::Stored(Uuid::from_u128(15)),
-            at(NOW),
-            &w,
-        )
-        .unwrap();
-    assert!(
-        child
-            .except
-            .iter()
-            .all(|except| !except.to_string().contains('?'))
-    );
-    let hidden = [w.files(0, "read", "/data/private/x")];
-    for card in [&workers_only, &child] {
-        assert!(!allows(
-            &w,
-            Some(&w.agent_pair(0)),
-            &[wallet(card)],
-            &[],
-            &hidden
-        ));
+    for (n, removed) in [(0, false), (1, true)] {
+        let holder = w.agent_pair(n);
+        let child = workers_only
+            .narrow_for(&holder, CardId::Stored(Uuid::from_u128(15)), at(NOW), &w)
+            .unwrap();
+        assert_eq!(child.except.len(), usize::from(removed), "agent {n}");
+        assert!(
+            child
+                .except
+                .iter()
+                .all(|except| !except.to_string().contains('?'))
+        );
+        let hidden = [w.files(n, "read", "/data/private/x")];
+        for card in [&workers_only, &child] {
+            assert_eq!(
+                allows(&w, Some(&holder), &[wallet(card)], &[], &hidden),
+                !removed,
+                "agent {n}"
+            );
+        }
     }
 
     let (me, other) = (w.agent_pair(0), w.agent_pair(2));
