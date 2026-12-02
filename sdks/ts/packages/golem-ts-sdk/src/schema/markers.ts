@@ -180,6 +180,29 @@ export function isMarkerSchema(value: unknown): value is MarkerSchema<unknown, M
   );
 }
 
+/**
+ * Whether an SDK marker is reachable from `schema` through its own properties.
+ * It does not depend on the order in which a walker visits the fields.
+ */
+export function containsMarker(schema: unknown): boolean {
+  const seen = new WeakSet<object>();
+  const pending: unknown[] = [schema];
+  while (pending.length > 0) {
+    const value = pending.pop();
+    if (value === null || typeof value !== 'object' || seen.has(value)) continue;
+    seen.add(value);
+    if (isMarkerSchema(value)) return true;
+    for (const key of Object.keys(value)) {
+      try {
+        pending.push((value as Record<string, unknown>)[key]);
+      } catch {
+        // A throwing getter holds no marker that the walker could compile.
+      }
+    }
+  }
+  return false;
+}
+
 // ============================================================
 // Marker construction helpers
 // ============================================================

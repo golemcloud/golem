@@ -24,7 +24,7 @@
 
 import { SchemaCodec, freezeSchemaCodec, SchemaWalker, withDirectCodec } from './codec';
 import { isStandardSchema, type StandardSchemaV1 } from './standardSchema';
-import { isMarkerSchema, WIT_MARKER } from './markers';
+import { containsMarker, isMarkerSchema, WIT_MARKER } from './markers';
 import { RecursionRegistry } from './recursion';
 import { nestedOptionElement } from './render';
 import type { SchemaGraph, SchemaType } from '../internal/schema-model';
@@ -166,29 +166,6 @@ function nestedOptionOutsideRecordField(
     default:
       return undefined;
   }
-}
-
-/**
- * Whether an SDK marker is reachable from `schema` through its own properties.
- * It does not depend on the order in which a walker visits the fields.
- */
-function containsMarker(schema: unknown): boolean {
-  const seen = new WeakSet<object>();
-  const pending: unknown[] = [schema];
-  while (pending.length > 0) {
-    const value = pending.pop();
-    if (value === null || typeof value !== 'object' || seen.has(value)) continue;
-    seen.add(value);
-    if (isMarkerSchema(value)) return true;
-    for (const key of Object.keys(value)) {
-      try {
-        pending.push((value as Record<string, unknown>)[key]);
-      } catch {
-        // A throwing getter holds no marker that the walker could compile.
-      }
-    }
-  }
-  return false;
 }
 
 /**

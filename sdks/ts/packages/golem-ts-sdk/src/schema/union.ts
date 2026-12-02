@@ -23,7 +23,8 @@
 // whichever fits its member representation:
 //   - `matchesStandard` — for vendors whose union members are directly available
 //     as Standard Schema values (Zod / Valibot `.options`): runs the member's
-//     own `~standard.validate` synchronously.
+//     own `~standard.validate` synchronously. A member that contains an SDK
+//     marker uses `matchesSchemaType` instead (see `standardMemberPicker`).
 //   - `matchesSchemaType` — a vendor-agnostic structural predicate over the
 //     compiled schema-model type, for vendors whose members are internal nodes
 //     (ArkType branch nodes / Effect AST members) rather than Standard Schemas.
@@ -42,6 +43,7 @@ import {
   VariantCaseType,
 } from '../internal/schema-model';
 import { StandardSchemaV1 } from './standardSchema';
+import { containsMarker } from './markers';
 
 /**
  * Structural acceptance via a member's Standard Schema: runs
@@ -52,8 +54,30 @@ import { StandardSchemaV1 } from './standardSchema';
  */
 export function matchesStandard(schema: StandardSchemaV1, value: unknown): boolean {
   const result = schema['~standard'].validate(value);
-  if (result instanceof Promise) return false;
+  if (result instanceof Promise) {
+    result.catch(() => undefined);
+    return false;
+  }
   return (result as { issues?: unknown }).issues === undefined;
+}
+
+/**
+ * Encode branch choice for the members of a Zod or Valibot plain union: the
+ * index of the first member that accepts `value`. A vendor validator cannot run
+ * a nested SDK marker, so a member that contains one is checked structurally
+ * with {@link matchesSchemaType}; every other member runs its own validator.
+ */
+export function standardMemberPicker(
+  members: readonly StandardSchemaV1[],
+  memberCodecs: readonly SchemaCodec[],
+): (value: unknown) => number {
+  const structural = members.map((member) => containsMarker(member));
+  return (value) =>
+    members.findIndex((member, index) =>
+      structural[index]
+        ? matchesSchemaType(memberCodecs[index].graph.defs, memberCodecs[index].graph.root, value)
+        : matchesStandard(member, value),
+    );
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {

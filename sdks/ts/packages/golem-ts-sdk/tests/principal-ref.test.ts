@@ -16,6 +16,8 @@ import vectors from '../../../../../test-data/caller-identity/text-form-v1.json'
 import { PrincipalRef } from '../src/caller';
 import { compileSchema } from '../src/schema/adapter';
 import { s } from '../src/schema/markers';
+import { z } from 'zod';
+import * as vb from 'valibot';
 import type { SchemaValue } from '../src/internal/schema-model';
 
 describe('PrincipalRef text form', () => {
@@ -68,6 +70,36 @@ describe('s.principalRef()', () => {
     const decoded = codec.fromValue(wire) as PrincipalRef;
     expect(decoded).toBeInstanceOf(PrincipalRef);
     expect(decoded.equals(original)).toBe(true);
+  });
+
+  it('is selected inside a Zod or Valibot plain union member', async () => {
+    const rejections: unknown[] = [];
+    const onRejection = (reason: unknown) => rejections.push(reason);
+    process.on('unhandledRejection', onRejection);
+    try {
+      const original = new PrincipalRef('https://login.example/', 'Subject-1');
+      for (const schema of [
+        z.union([z.object({ creator: s.principalRef() }), z.string()]),
+        vb.union([vb.object({ creator: s.principalRef() }), vb.string()]),
+      ]) {
+        const codec = compileSchema(schema);
+        const wire = codec.toValue({ creator: original }) as Extract<
+          SchemaValue,
+          { tag: 'variant' }
+        >;
+        expect(wire.caseIndex).toBe(0);
+        const decoded = codec.fromValue(wire) as { creator: PrincipalRef };
+        expect(decoded.creator).toBeInstanceOf(PrincipalRef);
+        expect(decoded.creator.equals(original)).toBe(true);
+        expect((codec.toValue('text') as Extract<SchemaValue, { tag: 'variant' }>).caseIndex).toBe(
+          1,
+        );
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(rejections).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onRejection);
+    }
   });
 
   it('is accepted in an agent definition as a parameter, a result and a nested field', async () => {
