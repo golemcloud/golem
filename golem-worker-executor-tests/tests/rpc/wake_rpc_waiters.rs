@@ -1,15 +1,16 @@
 // A caller that suspends while it waits on another agent's invocation registers with that
 // agent, and the agent wakes it when the invocation's completion is published. Every test sets
-// the wake fallback and the poll interval to minutes, so only a wake resumes the caller within
-// `WOKEN_WITHIN`. Covered: an awaited call; handle awaits by the starter and by a manager; a
-// schedule; a long wait; a lost wake; failed and cancelled outcomes; waiters that no longer
-// wait; a restart between the registration and the terminal; an interrupt of the target.
+// the wake fallback to minutes, and every test but the one whose registration does not answer
+// also the poll interval, so only a wake resumes the caller within `WOKEN_WITHIN`. Covered: an
+// awaited call; handle awaits by the starter and by a manager; a schedule; a long wait; a lost
+// wake; a failed wake; a registration that does not answer; failed and cancelled outcomes;
+// waiters that no longer wait; a restart between the registration and the terminal; an
+// interrupt of the target.
 
 use super::guest_invocation_handles::{HandleAnswer, RpcCallOutcome, ends_of, started, starts_of};
 use super::*;
-use golem_worker_executor_test_utils::WakeRecordingRpc;
+use golem_worker_executor_test_utils::{WakeRecording, WakeRecordingRpc};
 use pretty_assertions::assert_eq;
-use std::sync::atomic::AtomicBool;
 use std::time::{SystemTime, UNIX_EPOCH};
 use test_r::test;
 
@@ -29,31 +30,25 @@ const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const BLOCKED_METHOD: &str = "inc_after_promise";
 const AWAITED_CALL: &str = "golem::rpc::wasm-rpc::invoke_and_await";
 
-/// The wakes the executor sends, and a switch that drops them before they reach the waiter.
+/// The wakes the executor sends, and switches that drop or fail them or hold the registrations.
 #[derive(Clone, Default)]
-struct Wakes {
-    sent: Arc<AtomicUsize>,
-    returned: Arc<AtomicUsize>,
-    dropped: Arc<AtomicBool>,
-}
+struct Wakes(WakeRecording);
 
 impl Wakes {
     /// The wakes whose send started. A waiter resumes only after its wake's send started, so
     /// the count is exact once the waiter's result arrived.
     fn sent(&self) -> usize {
-        self.sent.load(Ordering::SeqCst)
+        self.0.sent.load(Ordering::SeqCst)
     }
 
     /// The wakes whose send returned. A local wake has decided whether to activate its waiter
     /// by the time its send returns.
     fn returned(&self) -> usize {
-        self.returned.load(Ordering::SeqCst)
+        self.0.returned.load(Ordering::SeqCst)
     }
 
     fn overrides(&self, poll_after: Duration, fallback: Duration) -> TestExecutorOverrides {
-        let sent = self.sent.clone();
-        let returned = self.returned.clone();
-        let dropped = self.dropped.clone();
+        let recording = self.0.clone();
         TestExecutorOverrides {
             configure: Some(Arc::new(move |config| {
                 config.suspend.wait_suspend_check_interval = Duration::from_millis(100);
@@ -62,12 +57,7 @@ impl Wakes {
                 config.suspend.rpc_wake_fallback_after = fallback;
             })),
             wrap_rpc: Some(Arc::new(move |rpc| {
-                Arc::new(WakeRecordingRpc::new(
-                    rpc,
-                    sent.clone(),
-                    returned.clone(),
-                    dropped.clone(),
-                ))
+                Arc::new(WakeRecordingRpc::new(rpc, recording.clone()))
             })),
             ..Default::default()
         }
@@ -467,7 +457,7 @@ async fn a_lost_wake_falls_back_to_the_timer(
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     let wakes = Wakes::default();
-    wakes.dropped.store(true, Ordering::SeqCst);
+    wakes.0.drop_wakes.store(true, Ordering::SeqCst);
     let fallback = Duration::from_secs(10);
     let f = Fixture::start(deps, &context, fixture, wakes.overrides(NEVER, fallback)).await?;
     let (counter, promise) = f.counter("wake-lost-counter").await?;
@@ -498,6 +488,83 @@ async fn a_lost_wake_falls_back_to_the_timer(
         suspended_at.elapsed() >= fallback - Duration::from_secs(1),
         "the caller resumes at its fallback, not earlier: {:?}",
         suspended_at.elapsed()
+    );
+    assert_eq!(f.target_runs(&counter).await?, 1);
+    Ok(())
+}
+
+/// A wake that fails on its way to the waiter is retried, so the waiter resumes long before its
+/// fallback timer.
+#[test]
+#[timeout("3 minutes")]
+async fn a_failed_wake_is_retried(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc_rust")] fixture: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let wakes = Wakes::default();
+    wakes.0.fail_wakes.store(2, Ordering::SeqCst);
+    let f = Fixture::start(deps, &context, fixture, wakes.overrides(NEVER, NEVER)).await?;
+    let (counter, promise) = f.counter("wake-failed-counter").await?;
+    let caller_key = agent_key!("CancelTester", "wake-failed-caller");
+    let caller = f.start_agent(&caller_key).await?;
+    let waiting = f.spawn(
+        &caller_key,
+        &IdempotencyKey::fresh(),
+        "await_counter",
+        data_value!("wake-failed-counter", promise.clone()),
+    );
+    f.suspended(&caller).await?;
+
+    f.complete(&promise).await?;
+    let value: u64 = woken(waiting, WOKEN_WITHIN).await?;
+
+    assert_eq!(value, 7);
+    assert_eq!(
+        wakes.sent(),
+        3,
+        "two failed attempts, then the wake that reaches the waiter"
+    );
+    assert_eq!(f.target_runs(&counter).await?, 1);
+    Ok(())
+}
+
+/// A registration that its target does not answer does not keep the caller resident: the
+/// caller suspends and polls, and the poll returns the result.
+#[test]
+#[timeout("3 minutes")]
+async fn an_unanswered_registration_does_not_hold_off_the_suspension(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc_rust")] fixture: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let wakes = Wakes::default();
+    wakes.0.hang_registrations.store(true, Ordering::SeqCst);
+    let poll_after = Duration::from_secs(5);
+    let f = Fixture::start(deps, &context, fixture, wakes.overrides(poll_after, NEVER)).await?;
+    let (counter, promise) = f.counter("wake-hang-counter").await?;
+    let caller_key = agent_key!("CancelTester", "wake-hang-caller");
+    let caller = f.start_agent(&caller_key).await?;
+    let waiting = f.spawn(
+        &caller_key,
+        &IdempotencyKey::fresh(),
+        "await_counter",
+        data_value!("wake-hang-counter", promise.clone()),
+    );
+
+    f.suspended(&caller).await?;
+    f.complete(&promise).await?;
+    let value: u64 = woken(waiting, poll_after + WOKEN_WITHIN).await?;
+
+    assert_eq!(value, 7);
+    assert_eq!(
+        wakes.sent(),
+        0,
+        "no registration answered, so nobody is woken"
     );
     assert_eq!(f.target_runs(&counter).await?, 1);
     Ok(())

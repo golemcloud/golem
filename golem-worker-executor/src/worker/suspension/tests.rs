@@ -1953,6 +1953,7 @@ fn an_entity_delegated_to_another_store_keeps_a_root_only_run_from_a_deadlock() 
 
 const RPC_POLL: Duration = Duration::from_secs(5);
 const WAKE_FALLBACK: Duration = Duration::from_secs(600);
+const REGISTRATION_TIMEOUT: Duration = Duration::from_millis(100);
 
 /// A target whose registration answers `outcome` and counts its runs in `runs`.
 fn wait_target(
@@ -2006,7 +2007,9 @@ async fn a_registered_rpc_task_resumes_at_the_wake_fallback_and_registers_at_eve
     assert!(polls(&owner));
 
     assert_eq!(
-        owner.register_waits(Instant::now()).await,
+        owner
+            .register_waits(Instant::now(), REGISTRATION_TIMEOUT)
+            .await,
         Registrations::Ran
     );
     assert!(waits_for_the_fallback(&owner));
@@ -2018,7 +2021,9 @@ async fn a_registered_rpc_task_resumes_at_the_wake_fallback_and_registers_at_eve
     // The attempt did not commit: the next attempt registers again, because the target may have
     // dropped the registration meanwhile.
     assert_eq!(
-        owner.register_waits(Instant::now()).await,
+        owner
+            .register_waits(Instant::now(), REGISTRATION_TIMEOUT)
+            .await,
         Registrations::Ran
     );
     assert!(waits_for_the_fallback(&owner));
@@ -2047,9 +2052,13 @@ async fn a_registration_that_the_target_no_longer_accepts_returns_the_wait_to_po
         }),
     );
     let _task = passive_rpc_task(rpc);
-    owner.register_waits(Instant::now()).await;
+    owner
+        .register_waits(Instant::now(), REGISTRATION_TIMEOUT)
+        .await;
     assert!(waits_for_the_fallback(&owner));
-    owner.register_waits(Instant::now()).await;
+    owner
+        .register_waits(Instant::now(), REGISTRATION_TIMEOUT)
+        .await;
     assert!(polls(&owner));
 }
 
@@ -2064,7 +2073,9 @@ async fn an_earlier_timer_still_resumes_an_owner_with_a_registered_rpc_task() {
         Some(wait_target(|| WaiterRegistration::Registered, &runs)),
     );
     let _task = passive_rpc_task(rpc);
-    owner.register_waits(Instant::now()).await;
+    owner
+        .register_waits(Instant::now(), REGISTRATION_TIMEOUT)
+        .await;
     let after = resumes_in(&owner).unwrap();
     assert!(after > Duration::from_secs(50) && after <= Duration::from_secs(60));
 }
@@ -2081,16 +2092,50 @@ async fn a_refused_registration_keeps_polling() {
     );
     let _task = passive_rpc_task(rpc);
     assert_eq!(
-        owner.register_waits(Instant::now()).await,
+        owner
+            .register_waits(Instant::now(), REGISTRATION_TIMEOUT)
+            .await,
         Registrations::Ran
     );
     assert!(polls(&owner));
     assert_eq!(
-        owner.register_waits(Instant::now()).await,
+        owner
+            .register_waits(Instant::now(), REGISTRATION_TIMEOUT)
+            .await,
         Registrations::Ran
     );
     assert!(polls(&owner));
     assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+#[test]
+async fn a_registration_that_does_not_answer_lets_the_owner_suspend_with_polling() {
+    let owner = OwnerSuspension::new();
+    let (store, _, _timer) = blocked_timer(&owner, Instant::now() + Duration::from_secs(3600));
+    let rpc = store.rpc_activity(
+        Duration::ZERO,
+        RPC_POLL,
+        Some(RpcWaitTarget {
+            register: Arc::new(|| Box::pin(pending::<WaiterRegistration>())),
+            wake_fallback_after: WAKE_FALLBACK,
+        }),
+    );
+    let _task = passive_rpc_task(rpc);
+
+    let registered = tokio::time::timeout(
+        REGISTRATION_TIMEOUT * 20,
+        owner.register_waits(Instant::now(), REGISTRATION_TIMEOUT),
+    )
+    .await;
+
+    assert_eq!(
+        registered,
+        Ok(Registrations::Ran),
+        "the registration ends at its timeout"
+    );
+    assert!(polls(&owner), "a wait whose registration timed out polls");
+    let attempt = owner.prepare(Instant::now(), Duration::ZERO).unwrap();
+    assert!(owner.commit(&attempt, Instant::now(), Duration::ZERO));
 }
 
 #[test]
@@ -2106,7 +2151,9 @@ async fn a_finished_invocation_holds_off_the_suspension_check() {
     let _task = passive_rpc_task(rpc);
     let attempt = owner.prepare(Instant::now(), Duration::ZERO).unwrap();
     assert_eq!(
-        owner.register_waits(Instant::now()).await,
+        owner
+            .register_waits(Instant::now(), REGISTRATION_TIMEOUT)
+            .await,
         Registrations::Finished
     );
     assert!(!owner.commit(&attempt, Instant::now(), Duration::ZERO));
@@ -2131,7 +2178,9 @@ async fn a_wait_on_an_rpc_task_adds_no_deadline_and_ends_with_the_task() {
         .rpc_wait(import, Duration::ZERO, RpcWaitResume::With(rpc.revoker()))
         .unwrap();
     let task = passive_rpc_task(rpc);
-    owner.register_waits(Instant::now()).await;
+    owner
+        .register_waits(Instant::now(), REGISTRATION_TIMEOUT)
+        .await;
     assert!(waits_for_the_fallback(&owner));
 
     // The task finished, but the guest has not taken its result yet: the import's wait alone
@@ -2157,7 +2206,9 @@ async fn a_later_wait_on_the_same_import_does_not_inherit_a_registration() {
     let first = store
         .rpc_wait(import, Duration::ZERO, targeted(&runs))
         .unwrap();
-    owner.register_waits(Instant::now()).await;
+    owner
+        .register_waits(Instant::now(), REGISTRATION_TIMEOUT)
+        .await;
     assert!(waits_for_the_fallback(&owner));
     first.wait(std::future::ready(()), pending()).await.unwrap();
 
@@ -2178,7 +2229,9 @@ async fn a_later_wait_on_the_same_import_does_not_inherit_a_registration() {
         .rpc_wait(import, Duration::ZERO, targeted(&runs))
         .unwrap();
     assert!(polls(&owner));
-    owner.register_waits(Instant::now()).await;
+    owner
+        .register_waits(Instant::now(), REGISTRATION_TIMEOUT)
+        .await;
     assert!(waits_for_the_fallback(&owner));
     assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 2);
 }

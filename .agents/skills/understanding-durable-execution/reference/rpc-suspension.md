@@ -14,18 +14,20 @@ The owner policy in `RuntimeStore::drive` rechecks after `wait_suspend_check_int
 
 Once eligible, and before anything is persisted, each eligible RPC wait on an invocation registers
 the waiting agent with the invocation's owner, at every attempt (`RpcWaitTarget`, the
-`RegisterWaiter` invocation handle operation, `services/rpc_waiters.rs`). The target stores
-the waiter in its `RpcWaiters` key-value namespace, then reads the invocation's state, so either
-the registration sees the committed result or the terminal's `publish_completion` sees the
-registration and wakes the waiter through `resume_worker` with `wake` (only a `Suspended` or
-`Running` agent of the same incarnation starts; nothing is created). A registered wait resumes by
-itself only after `rpc_wake_fallback_after` (default 10m), which covers a lost wake. A wait whose
-registration was refused (an ephemeral or tool target, no authority) or failed polls every
-`rpc_poll_after` (default 5s). A registration that finds the result committed holds off the
-suspension check, because the live RPC returns it. An awaited call's target sits on its RPC
-task's activity; the import's wait follows that task (`RpcResume::With`) and adds no deadline.
-A resume that arrives between the invocation loop's decision to suspend and the stop is repeated
-after the stop (`stop_suspended`).
+`RegisterWaiter` invocation handle operation, `services/rpc_waiters.rs`). The target stores the
+waiter in its `RpcWaiters` key-value namespace, then reads the invocation's state, so either the
+registration sees the committed result or the terminal's `publish_completion` sees the registration
+and wakes the waiter through `resume_worker` with `wake` (only a `Suspended` or `Running` agent of
+the same incarnation starts; nothing is created). A registered wait resumes by itself only after
+`rpc_wake_fallback_after` (default 10m), which covers a lost wake. The target retries a wake that
+fails a few times with a short backoff, because it took the registrations before the wake. A wait
+whose registration was refused (an ephemeral or tool target, no authority), failed, or did not
+answer within 5s polls every `rpc_poll_after` (default 5s), so a slow or unreachable target delays
+the suspension by at most 5s. A registration that finds the result committed holds off the
+suspension check, because the live RPC returns it. An awaited call's target sits on its RPC task's
+activity; the import's wait follows that task (`RpcResume::With`) and adds no deadline. A resume
+that arrives between the invocation loop's decision to suspend and the stop is repeated after the
+stop (`stop_suspended`).
 
 The executor then persists the earliest wakeup among the owner's waits. After persistence, the
 same activity revision and eligibility are revalidated; readiness or new work invalidates stale

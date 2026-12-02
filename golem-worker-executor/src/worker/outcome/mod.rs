@@ -149,6 +149,17 @@ pub(crate) fn initialization_finished_below_start(
 
 use crate::worker::*;
 
+/// The retries of a wake of an RPC waiter that failed. The target took the registration before
+/// the wake, so a wake that every attempt fails leaves its waiter suspended until its fallback
+/// timer.
+const WAKE_RETRY: golem_common::model::RetryConfig = golem_common::model::RetryConfig {
+    max_attempts: 3,
+    min_delay: std::time::Duration::from_millis(100),
+    max_delay: std::time::Duration::from_secs(1),
+    multiplier: 3.0,
+    max_jitter_factor: Some(0.15),
+};
+
 impl<Ctx: WorkerCtx> Worker<Ctx> {
     /// Observes the reserved initialization without admitting another invocation.
     pub(crate) async fn await_initialization(self: Arc<Self>) -> Result<(), WorkerExecutorError> {
@@ -548,8 +559,15 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 }
             };
             for waiter in waiters {
-                if let Err(error) = rpc.wake_waiter(&waiter).await {
-                    warn!(agent_id = %owned_agent_id, invocation_id = %key, waiter = %waiter.owned_agent_id, error = %error, "Failed to wake an RPC waiter");
+                let mut attempts = 0;
+                while let Err(error) = rpc.wake_waiter(&waiter).await {
+                    attempts += 1;
+                    let Some(delay) = golem_common::retries::get_delay(&WAKE_RETRY, attempts)
+                    else {
+                        warn!(agent_id = %owned_agent_id, invocation_id = %key, waiter = %waiter.owned_agent_id, error = %error, "Failed to wake an RPC waiter");
+                        break;
+                    };
+                    tokio::time::sleep(delay).await;
                 }
             }
         });

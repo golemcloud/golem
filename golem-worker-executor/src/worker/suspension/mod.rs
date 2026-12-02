@@ -82,6 +82,10 @@ pub(crate) enum WaiterRegistration {
     Failed,
 }
 
+/// How long a suspension attempt waits for the answer to a waiter's registration. A wait whose
+/// registration does not answer in time polls.
+const RPC_WAITER_REGISTRATION_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Registers the waiting agent with the owner of the awaited invocation. Registering again is
 /// harmless: the owner keeps one entry per waiter.
 pub(crate) type RegisterWaiter =
@@ -526,15 +530,21 @@ impl OwnerSuspension {
     }
 
     /// Registers every eligible RPC wait that has a target with that target, and records the
-    /// outcome: a wait whose registration was refused or failed polls again.
-    async fn register_waits(&self, now: Instant) -> Registrations {
+    /// outcome: a wait whose registration was refused, failed, or did not answer within
+    /// `timeout` polls again. The bound keeps a slow or unreachable target from holding off the
+    /// suspension.
+    async fn register_waits(&self, now: Instant, timeout: Duration) -> Registrations {
         let registrations = self.eligible_registrations(now);
         if registrations.is_empty() {
             return Registrations::None;
         }
         let (waits, registrations): (Vec<_>, Vec<_>) = registrations.into_iter().unzip();
-        let outcomes =
-            futures::future::join_all(registrations.iter().map(|register| register())).await;
+        let outcomes = futures::future::join_all(registrations.iter().map(|register| async {
+            tokio::time::timeout(timeout, register())
+                .await
+                .unwrap_or(WaiterRegistration::Failed)
+        }))
+        .await;
         let mut finished = false;
         let mut state = self.state.lock().unwrap();
         for ((activity, classification), outcome) in waits.iter().zip(outcomes) {
@@ -1777,7 +1787,11 @@ impl RuntimeStore {
                 // Each eligible RPC wait registers with its target before the owner suspends, so
                 // that the target's wake, not a poll, resumes the owner; the attempt is then
                 // prepared again with the registrations' outcome.
-                let attempt = match self.owner.register_waits(Instant::now()).await {
+                let attempt = match self
+                    .owner
+                    .register_waits(Instant::now(), RPC_WAITER_REGISTRATION_TIMEOUT)
+                    .await
+                {
                     Registrations::None => attempt,
                     Registrations::Finished => continue,
                     Registrations::Ran => {

@@ -9967,32 +9967,36 @@ impl Rpc for RecordingRpc {
     }
 }
 
-/// Counts the wakes of RPC waiters that the executor sends, when each send starts (`sent`) and
-/// when it returned (`returned`), and drops them while `drop_wakes` is set, as a wake lost on
-/// its way to the waiter's executor.
+/// The switches and counters of [`WakeRecordingRpc`].
+#[derive(Clone, Default)]
+pub struct WakeRecording {
+    /// The wakes whose send started, including each failed attempt.
+    pub sent: Arc<AtomicUsize>,
+    /// The wakes whose send returned.
+    pub returned: Arc<AtomicUsize>,
+    /// While set, a wake is dropped: it returns success without reaching the waiter, as a wake
+    /// lost on its way to the waiter's executor.
+    pub drop_wakes: Arc<AtomicBool>,
+    /// The number of wakes still to fail with an error before they reach the waiter, as
+    /// transient failures of the route to the waiter's executor.
+    pub fail_wakes: Arc<AtomicUsize>,
+    /// While set, a waiter registration never answers, as an unreachable target executor.
+    pub hang_registrations: Arc<AtomicBool>,
+}
+
+/// Counts the wakes of RPC waiters that the executor sends, drops or fails them, and holds
+/// waiter registrations, as [`WakeRecording`] says.
 ///
 /// A worker that an incoming local RPC started holds the executor's own RPC, not this wrapper,
 /// so the wakes it sends are not counted.
 pub struct WakeRecordingRpc {
     inner: Arc<dyn Rpc>,
-    sent: Arc<AtomicUsize>,
-    returned: Arc<AtomicUsize>,
-    drop_wakes: Arc<AtomicBool>,
+    recording: WakeRecording,
 }
 
 impl WakeRecordingRpc {
-    pub fn new(
-        inner: Arc<dyn Rpc>,
-        sent: Arc<AtomicUsize>,
-        returned: Arc<AtomicUsize>,
-        drop_wakes: Arc<AtomicBool>,
-    ) -> Self {
-        Self {
-            inner,
-            sent,
-            returned,
-            drop_wakes,
-        }
+    pub fn new(inner: Arc<dyn Rpc>, recording: WakeRecording) -> Self {
+        Self { inner, recording }
     }
 }
 
@@ -10002,13 +10006,22 @@ impl Rpc for WakeRecordingRpc {
         &self,
         waiter: &golem_worker_executor::services::rpc_waiters::RpcWaiter,
     ) -> Result<(), golem_service_base::error::worker_executor::WorkerExecutorError> {
-        self.sent.fetch_add(1, Ordering::SeqCst);
-        let result = if self.drop_wakes.load(Ordering::SeqCst) {
+        let recording = &self.recording;
+        recording.sent.fetch_add(1, Ordering::SeqCst);
+        let fail = recording
+            .fail_wakes
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok();
+        let result = if fail {
+            Err(WorkerExecutorError::runtime("injected wake failure"))
+        } else if recording.drop_wakes.load(Ordering::SeqCst) {
             Ok(())
         } else {
             self.inner.wake_waiter(waiter).await
         };
-        self.returned.fetch_add(1, Ordering::SeqCst);
+        recording.returned.fetch_add(1, Ordering::SeqCst);
         result
     }
 
@@ -10022,6 +10035,12 @@ impl Rpc for WakeRecordingRpc {
         golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleSuccess,
         WorkerExecutorError,
     > {
+        if operation
+            == golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation::RegisterWaiter
+            && self.recording.hang_registrations.load(Ordering::SeqCst)
+        {
+            std::future::pending::<()>().await;
+        }
         self.inner
             .invocation_handle(invocation_id, caller, operation, auth)
             .await
