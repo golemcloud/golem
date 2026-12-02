@@ -462,10 +462,6 @@ pub enum RpcError {
     Cancelled {
         details: String,
     },
-    /// A cancellation found the invocation already running.
-    CannotCancelRunning {
-        details: String,
-    },
     /// The call would wait for an invocation of its target that it descends from.
     ReentrantCall {
         details: String,
@@ -495,9 +491,6 @@ impl From<SerializableRpcError> for RpcError {
             }
             SerializableRpcError::Conflict { details } => Self::Conflict { details },
             SerializableRpcError::Cancelled { details } => Self::Cancelled { details },
-            SerializableRpcError::CannotCancelRunning { details } => {
-                Self::CannotCancelRunning { details }
-            }
             SerializableRpcError::ReentrantCall { details } => Self::ReentrantCall { details },
         }
     }
@@ -522,9 +515,6 @@ impl From<RpcError> for SerializableRpcError {
             }
             RpcError::Conflict { details } => SerializableRpcError::Conflict { details },
             RpcError::Cancelled { details } => SerializableRpcError::Cancelled { details },
-            RpcError::CannotCancelRunning { details } => {
-                SerializableRpcError::CannotCancelRunning { details }
-            }
             RpcError::ReentrantCall { details } => SerializableRpcError::ReentrantCall { details },
         }
     }
@@ -545,9 +535,6 @@ impl Display for RpcError {
             RpcError::ResourceExhausted { details } => write!(f, "Resource exhausted: {details}"),
             RpcError::Conflict { details } => write!(f, "Conflict: {details}"),
             RpcError::Cancelled { details } => write!(f, "Cancelled: {details}"),
-            RpcError::CannotCancelRunning { details } => {
-                write!(f, "Cannot cancel a running invocation: {details}")
-            }
             RpcError::ReentrantCall { details } => write!(f, "Reentrant call: {details}"),
         }
     }
@@ -600,11 +587,6 @@ impl From<WorkerExecutorError> for RpcError {
             error @ WorkerExecutorError::InvocationCancelled => RpcError::Cancelled {
                 details: error.to_string(),
             },
-            error @ WorkerExecutorError::CannotCancelRunningInvocation => {
-                RpcError::CannotCancelRunning {
-                    details: error.to_string(),
-                }
-            }
             WorkerExecutorError::ReentrantCall { details } => RpcError::ReentrantCall { details },
             error @ WorkerExecutorError::PendingBoundFull {
                 retry_after_seconds,
@@ -686,7 +668,6 @@ impl RpcError {
             }
             RpcError::Conflict { details } => WitRpcError::Conflict(details),
             RpcError::Cancelled { details } => WitRpcError::Cancelled(details),
-            RpcError::CannotCancelRunning { details } => WitRpcError::CannotCancelRunning(details),
             RpcError::ReentrantCall { details } => WitRpcError::ReentrantCall(details),
             RpcError::ResourceExhausted { details } => WitRpcError::ResourceExhausted(details),
             RpcError::RemoteToolError { error } => crate::durable_host::tool::project_tool_error(

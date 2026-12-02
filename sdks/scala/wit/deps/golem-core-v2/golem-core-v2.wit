@@ -730,8 +730,6 @@ interface types {
         /// cancel request reached it, or explicit nested-call cancellation won
         /// terminal arbitration.
         cancelled(string),
-        /// Cancellation found an accepted invocation already running.
-        cannot-cancel-running(string),
         /// The call would wait for an invocation of its target that it descends
         /// from. The call was refused or ended before it started.
         reentrant-call(string),

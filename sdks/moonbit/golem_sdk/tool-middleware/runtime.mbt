@@ -15,7 +15,6 @@ pub(all) enum ToolInvokeError[E] {
   RemoteAgentError(@types.AgentError)
   Conflict(String)
   Cancelled(String)
-  CannotCancelRunning(String)
   ReentrantCall(String)
   ResourceExhausted(String)
 }
@@ -48,7 +47,6 @@ pub fn[E, M] ToolInvokeError::map_tool(
     RemoteAgentError(error) => RemoteAgentError(error)
     Conflict(message) => Conflict(message)
     Cancelled(message) => Cancelled(message)
-    CannotCancelRunning(message) => CannotCancelRunning(message)
     ReentrantCall(message) => ReentrantCall(message)
     ResourceExhausted(message) => ResourceExhausted(message)
   }
@@ -96,7 +94,6 @@ fn[E] decode_underlying_rpc_error(
     RemoteToolError(error) => decode_tool(error)
     Conflict(message) => Conflict(message)
     Cancelled(message) => Cancelled(message)
-    CannotCancelRunning(message) => CannotCancelRunning(message)
     ReentrantCall(message) => ReentrantCall(message)
     ResourceExhausted(message) => ResourceExhausted(message)
   }
@@ -596,7 +593,6 @@ pub fn encode_tool_error(
       @types.ToolError::InvalidResult("internal error: \{message}")
     NotFound(message)
     | Conflict(message)
-    | CannotCancelRunning(message)
     | ReentrantCall(message)
     | Cancelled(message) => @types.ToolError::ConstraintViolation(message)
     RemoteAgentError(error) => {

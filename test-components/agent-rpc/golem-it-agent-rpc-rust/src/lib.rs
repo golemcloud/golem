@@ -2256,7 +2256,6 @@ pub enum RpcCallOutcome {
     ResourceExhausted { details: String },
     Conflict { details: String },
     Cancelled { details: String },
-    CannotCancelRunning { details: String },
     ReentrantCall { details: String },
 }
 
@@ -2276,7 +2275,6 @@ impl From<RpcError> for RpcCallOutcome {
             RpcError::ResourceExhausted(details) => Self::ResourceExhausted { details },
             RpcError::Conflict(details) => Self::Conflict { details },
             RpcError::Cancelled(details) => Self::Cancelled { details },
-            RpcError::CannotCancelRunning(details) => Self::CannotCancelRunning { details },
             RpcError::ReentrantCall(details) => Self::ReentrantCall { details },
         }
     }

@@ -208,7 +208,6 @@ func TestRpcErrorsMapToDistinguishableKinds(t *testing.T) {
 		{"internal", types.MakeRpcErrorRemoteInternalError("boom"), RemoteInternalError},
 		{"conflict", types.MakeRpcErrorConflict("the key is current"), RemoteConflict},
 		{"cancelled", types.MakeRpcErrorCancelled("withdrawn"), RemoteCancelled},
-		{"cannot cancel running", types.MakeRpcErrorCannotCancelRunning("running"), RemoteCannotCancelRunning},
 		{"resource exhausted", types.MakeRpcErrorResourceExhausted("quota exceeded"), RemoteResourceExhausted},
 		{"tool error", types.MakeRpcErrorRemoteToolError(types.MakeToolErrorInvalidInput("bad tool input")), RemoteToolError},
 		{"reentrant call", types.MakeRpcErrorReentrantCall("self"), RemoteReentrantCall},

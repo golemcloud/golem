@@ -19,9 +19,9 @@ use super::{
     native_tool_result,
 };
 use crate::api::invocation::{
-    Invocation, InvocationBackgroundFailure, InvocationFailure, InvocationKind,
-    InvocationMethodResult, InvocationOutcome, InvocationPage, InvocationState, InvocationSummary,
-    InvocationToolResult,
+    Invocation, InvocationBackgroundFailure, InvocationCancellation, InvocationFailure,
+    InvocationKind, InvocationMethodResult, InvocationOutcome, InvocationPage, InvocationState,
+    InvocationSummary, InvocationToolResult,
 };
 use crate::service::worker::InvocationCallerRead;
 use golem_api_grpc::proto::golem::worker::{Cursor, InvocationStart};
@@ -501,7 +501,7 @@ impl WorkerService {
         invocation_id: &OwnedInvocationId,
         auth_ctx: AuthCtx,
         surface: Surface,
-    ) -> WorkerResult<InvocationSummary> {
+    ) -> WorkerResult<InvocationCancellation> {
         let (agent_id, agent) = async {
             let agent_id = self
                 .invocation_address(environment_id, invocation_id, &auth_ctx)
@@ -534,13 +534,12 @@ impl WorkerService {
         .await
         .map_err(|error| unknown_tool_invocation(invocation_id, error))?;
         // The executor rejects an unknown ID as an invalid request, so the ID is resolved first.
-        let summary = self
-            .invocation_summary(environment_id, &agent_id, invocation_id, auth_ctx.clone())
+        // A terminal invocation is still asked: a request after its result reaches the
+        // background work that runs until it settles.
+        self.invocation_summary(environment_id, &agent_id, invocation_id, auth_ctx.clone())
             .await?;
-        if summary.state.is_terminal() {
-            return Ok(summary);
-        }
-        self.worker_client
+        let accepted = self
+            .worker_client
             .cancel_invocation(
                 &agent_id,
                 &invocation_id.id(),
@@ -550,8 +549,15 @@ impl WorkerService {
                 Some(agent.metadata.fingerprint),
             )
             .await?;
-        self.invocation_summary(environment_id, &agent_id, invocation_id, auth_ctx)
-            .await
+        let summary = self
+            .invocation_summary(environment_id, &agent_id, invocation_id, auth_ctx)
+            .await?;
+        // The executor accepts a cancel when it withdraws a pending invocation, which is then
+        // `cancelled`, or when it records a request for code that still runs, also background
+        // work after a recorded result. An invocation that is not terminal is still running.
+        let requested = (accepted && summary.state != InvocationState::Cancelled)
+            || !summary.state.is_terminal();
+        Ok(InvocationCancellation { summary, requested })
     }
 
     async fn invocation_address(
@@ -879,6 +885,7 @@ fn summary_from_proto(
         changed_at: golem_common::model::poem::datetime::OpenApiTimestamp(timestamp(
             summary.changed_at.ok_or_else(|| invalid("change time"))?,
         )?),
+        cancel_requested: summary.cancel_requested,
     })
 }
 

@@ -963,7 +963,6 @@ const underlyingError = (cause: unknown): MiddlewareError => {
     case "remote-agent-error":
     case "not-found":
     case "conflict":
-    case "cannot-cancel-running":
     case "reentrant-call":
     case "cancelled":
     case "resource-exhausted":
@@ -986,7 +985,6 @@ const exportMiddlewareError = (cause: MiddlewareErrorCause): Common.ToolError =>
     case "remote-internal-error":
     case "not-found":
     case "conflict":
-    case "cannot-cancel-running":
     case "reentrant-call":
       return { tag: "invalid-result", val: `${cause.tag}: ${cause.val}` }
     case "remote-agent-error":

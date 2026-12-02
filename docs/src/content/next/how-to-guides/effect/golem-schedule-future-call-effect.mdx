@@ -102,8 +102,8 @@ const cancelBeforeStart = Effect.gen(function* () {
 }).pipe(Effect.scoped);
 ```
 
-`cancel` succeeds with `true` when it withdrew the invocation, `false` when it already finished or
-was already cancelled, and fails with `RpcCannotCancelRunning` when it is running. Awaiting a
+`cancel` succeeds with `true` when it withdrew the invocation, or recorded a cancel request for a
+running one, which its code observes; `false` when it already finished or was already withdrawn. Awaiting a
 cancelled invocation with `scheduled.awaitResult` fails with `RpcCancelled`. Closing the Scope, or
 dropping the handle, does not cancel the schedule.
 

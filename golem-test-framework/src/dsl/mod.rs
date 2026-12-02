@@ -2048,7 +2048,6 @@ pub fn worker_error_message(error: &WorkerExecutorError) -> String {
         } => format!("Agent {agent_id} has another key than the requested {requested_key}"),
         WorkerExecutorError::ShardingNotReady => "Sharing not ready".to_string(),
         error @ (WorkerExecutorError::InvocationCancelled
-        | WorkerExecutorError::CannotCancelRunningInvocation
         | WorkerExecutorError::PendingBoundFull { .. }
         | WorkerExecutorError::ReentrantCall { .. }) => error.to_string(),
         WorkerExecutorError::FileSystemError { reason, .. } => {

@@ -50,14 +50,6 @@ object AgentRpcError {
   final case class Cancelled(detail: String) extends AgentRpcError { val message = s"cancelled: $detail" }
 
   /**
-   * A cancellation found the invocation already running. Cancelling a running
-   * invocation is not supported.
-   */
-  final case class CannotCancelRunning(detail: String) extends AgentRpcError {
-    val message = s"cannot-cancel-running: $detail"
-  }
-
-  /**
    * The call would wait for an invocation of its target that the call itself
    * descends from, so it would never run.
    */
@@ -106,7 +98,6 @@ object AgentRpcError {
           case "remote-internal-error" => RemoteInternal(detail)
           case "conflict"              => Conflict(detail)
           case "cancelled"             => Cancelled(detail)
-          case "cannot-cancel-running" => CannotCancelRunning(detail)
           case "resource-exhausted"    => ResourceExhausted(detail)
           case "reentrant-call"        => ReentrantCall(detail)
           case other                   => Unknown(other, error.message)

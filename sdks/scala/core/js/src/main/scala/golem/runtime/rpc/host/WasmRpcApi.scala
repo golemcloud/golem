@@ -141,8 +141,6 @@ private[golem] object WasmRpcApi {
           RpcError("conflict", Some(value.asInstanceOf[JsRpcErrorString].value))
         case "cancelled" =>
           RpcError("cancelled", Some(value.asInstanceOf[JsRpcErrorString].value))
-        case "cannot-cancel-running" =>
-          RpcError("cannot-cancel-running", Some(value.asInstanceOf[JsRpcErrorString].value))
         case "resource-exhausted" =>
           RpcError("resource-exhausted", Some(value.asInstanceOf[JsRpcErrorString].value))
         case "reentrant-call" =>

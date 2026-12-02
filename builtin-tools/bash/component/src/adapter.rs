@@ -176,7 +176,6 @@ fn rpc_failure(
         | RpcError::RemoteInternalError(message)
         | RpcError::Conflict(message)
         | RpcError::ReentrantCall(message)
-        | RpcError::CannotCancelRunning(message)
         | RpcError::ResourceExhausted(message)
         | RpcError::RemoteToolError(ToolError::InvalidResult(message))
         | RpcError::RemoteAgentError(

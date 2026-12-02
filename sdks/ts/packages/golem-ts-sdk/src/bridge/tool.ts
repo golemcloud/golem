@@ -552,7 +552,6 @@ export function isRpcError(value: unknown): value is RpcError {
   switch (value.tag) {
     case 'cancelled':
     case 'conflict':
-    case 'cannot-cancel-running':
     case 'reentrant-call':
     case 'protocol-error':
     case 'denied':

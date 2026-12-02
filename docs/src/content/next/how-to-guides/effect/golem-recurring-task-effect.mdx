@@ -151,8 +151,8 @@ An invocation handle is a live scoped host resource, not schema-serializable sta
 in a `Ref` for a later invocation after `Effect.scoped` has closed. To also withdraw the pending
 tick, store its ID text (`InvocationId.format(scheduled.id)`) in state, and in `cancel` rebuild the
 handle with `InvocationId.get(id, TickerDefinition.methods.tick)` and yield its `cancel`. It
-succeeds with `true` when it withdrew the tick and `false` when the tick already finished, and
-fails with `RpcCannotCancelRunning` for a running invocation. Keep the generation check as well: a
+succeeds with `true` when it withdrew the tick and `false` when the tick already finished; for a
+running invocation it records a cancel request, which the tick's code observes. Keep the generation check as well: a
 tick whose ID was not stored, for example one scheduled from the CLI, still exits without doing
 work. Logical generation cancellation alone needs no stored ID.
 

@@ -119,8 +119,8 @@ class PollerAgentImpl(name: String) extends PollerAgent {
     cancelled = true
     val withdrawn = pending.fold(Future.successful(false))(id => Invocation.get[Unit](id).cancel())
     pending = None
-    // A poll that already started cannot be cancelled; the flag stops it.
-    withdrawn.map(_ => ()).recover { case AgentRpcException(AgentRpcError.CannotCancelRunning(_)) => () }
+    // A poll that already started gets a cancel request; the flag stops it.
+    withdrawn.map(_ => ())
   }
 }
 ```

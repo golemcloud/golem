@@ -829,10 +829,6 @@ describe('public bridge runtime', () => {
       mapped: { tag: 'cancelled', details: 'withdrawn' },
     },
     {
-      raw: { tag: 'cannot-cancel-running', val: 'running' },
-      mapped: { tag: 'cannot-cancel-running', details: 'running' },
-    },
-    {
       raw: { tag: 'reentrant-call', val: 'self' },
       mapped: { tag: 'reentrant-call', details: 'self' },
     },
@@ -881,7 +877,7 @@ describe('public bridge runtime', () => {
     const raw = fakeHostInvocation();
     raw.status.mockRejectedValue({ tag: 'not-found', val: 'gone' });
     raw.await_.mockRejectedValue({ tag: 'cancelled', val: 'withdrawn' });
-    raw.cancel.mockRejectedValue({ tag: 'cannot-cancel-running', val: 'running' });
+    raw.cancel.mockRejectedValue({ tag: 'denied', val: 'not the starter' });
     rpc.trigger.mockResolvedValue(raw);
 
     const invocation = await remote.trigger('run', bridge.v.tuple([]));
@@ -895,7 +891,7 @@ describe('public bridge runtime', () => {
     });
     await expect(invocation.cancel()).rejects.toMatchObject({
       _tag: 'RemoteCallError',
-      cause: { tag: 'cannot-cancel-running', details: 'running' },
+      cause: { tag: 'denied', details: 'not the starter' },
     });
   });
 

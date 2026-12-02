@@ -36,7 +36,6 @@ const RPC_TAGS: ReadonlySet<string> = new Set(
     "resource-exhausted": true,
     conflict: true,
     cancelled: true,
-    "cannot-cancel-running": true,
     "reentrant-call": true,
   } satisfies Record<AgentHost.RpcError["tag"], true>),
 )
@@ -59,8 +58,6 @@ export const wrapHostThrow = (error: unknown): RemoteCallError => {
   switch (cause.tag) {
     case "cancelled":
       return { _tag: "RpcCancelled", reason: cause.val }
-    case "cannot-cancel-running":
-      return { _tag: "RpcCannotCancelRunning", reason: cause.val }
     case "reentrant-call":
       return { _tag: "RpcReentrantCall", reason: cause.val }
     default:

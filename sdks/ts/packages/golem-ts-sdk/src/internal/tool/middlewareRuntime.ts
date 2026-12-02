@@ -157,7 +157,6 @@ export function encodeToolInvokeError<Errors>(
     error.cause.tag === 'remote-internal-error' ||
     error.cause.tag === 'not-found' ||
     error.cause.tag === 'conflict' ||
-    error.cause.tag === 'cannot-cancel-running' ||
     error.cause.tag === 'reentrant-call'
   ) {
     return { tag: 'invalid-result', val: `${error.cause.tag}: ${error.cause.val}` };
@@ -685,7 +684,6 @@ function decodeUnderlyingTerminal(error: unknown): unknown {
     terminal?.tag === 'remote-agent-error' ||
     terminal?.tag === 'not-found' ||
     terminal?.tag === 'conflict' ||
-    terminal?.tag === 'cannot-cancel-running' ||
     terminal?.tag === 'reentrant-call' ||
     terminal?.tag === 'cancelled' ||
     terminal?.tag === 'resource-exhausted'

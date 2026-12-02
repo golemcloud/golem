@@ -51,7 +51,6 @@ pub enum RpcCallOutcome {
     ResourceExhausted { details: String },
     Conflict { details: String },
     Cancelled { details: String },
-    CannotCancelRunning { details: String },
     ReentrantCall { details: String },
 }
 
@@ -65,7 +64,7 @@ pub enum HandleAnswer {
     },
     Unit,
     Cancel {
-        withdrawn: bool,
+        cancelled: bool,
     },
     Error {
         error: RpcCallOutcome,
@@ -687,7 +686,7 @@ async fn guest_handles_of_a_deleted_target_are_not_found(
     f.until_started(&probe, "held_status", data_value!())
         .await?;
     let requested: HandleAnswer = f.call(&probe, "held_cancel", data_value!()).await?;
-    assert_eq!(requested, HandleAnswer::Cancel { withdrawn: true });
+    assert_eq!(requested, HandleAnswer::Cancel { cancelled: true });
     let unknown = unknown_invocation_of_the_same_owner(&id);
     for method in ["status", "await_unit", "cancel"] {
         let answer: HandleAnswer = f.call(&probe, method, data_value!(unknown.clone())).await?;
@@ -834,7 +833,7 @@ async fn a_withdrawn_invocation_stays_cancelled_for_its_starter_across_a_restart
         assert!(answer.is_denied(), "{method} by another caller: {answer:?}");
     }
     let withdrawn: HandleAnswer = f.call(&probe, "cancel", data_value!(id.clone())).await?;
-    assert_eq!(withdrawn, HandleAnswer::Cancel { withdrawn: true });
+    assert_eq!(withdrawn, HandleAnswer::Cancel { cancelled: true });
 
     let f = f.restart(deps, &context, no_management()).await?;
     let awaited: HandleAnswer = f
@@ -842,7 +841,7 @@ async fn a_withdrawn_invocation_stays_cancelled_for_its_starter_across_a_restart
         .await?;
     assert!(awaited.is_cancelled(), "{awaited:?}");
     let repeated: HandleAnswer = f.call(&probe, "cancel", data_value!(id.clone())).await?;
-    assert_eq!(repeated, HandleAnswer::Cancel { withdrawn: false });
+    assert_eq!(repeated, HandleAnswer::Cancel { cancelled: false });
     let status: HandleAnswer = f.call(&probe, "status", data_value!(id.clone())).await?;
     assert_eq!(status, HandleAnswer::status("Cancelled"));
     let denied: HandleAnswer = f.call(&other, "status", data_value!(id.clone())).await?;
@@ -1211,7 +1210,7 @@ async fn a_cancel_racing_a_scheduled_start_withdraws_it_or_requests_it(
         // `true`; only the withdrawn one ends cancelled.
         assert_eq!(
             cancel,
-            HandleAnswer::Cancel { withdrawn: true },
+            HandleAnswer::Cancel { cancelled: true },
             "offset {offset:?}"
         );
         if awaited.is_cancelled() {
@@ -1863,7 +1862,7 @@ async fn a_failed_invocation_reaches_the_guest_as_a_typed_error(
     let status: HandleAnswer = f.call(&probe, "status", data_value!(id.clone())).await?;
     assert_eq!(status, HandleAnswer::status("Failed"));
     let cancel: HandleAnswer = f.call(&probe, "cancel", data_value!(id)).await?;
-    assert_eq!(cancel, HandleAnswer::Cancel { withdrawn: false });
+    assert_eq!(cancel, HandleAnswer::Cancel { cancelled: false });
     let oplog = f.oplog(&caller).await?;
     let awaits = starts_of(&oplog, HANDLE_AWAIT);
     assert_eq!(

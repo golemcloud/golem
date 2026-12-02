@@ -430,11 +430,6 @@ fn tool_failures_map_to_shell_statuses_and_messages() {
             "key already exists",
         ),
         (
-            RpcError::CannotCancelRunning("invocation already running".into()),
-            1,
-            "invocation already running",
-        ),
-        (
             RpcError::RemoteAgentError(AgentError::InvalidInput("agent input".into())),
             1,
             "agent input",

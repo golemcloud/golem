@@ -1029,11 +1029,6 @@ declare module 'golem:core/types@2.0.0' {
     tag: 'cancelled'
     val: string
   } |
-  /** Cancellation found an accepted invocation already running. */
-  {
-    tag: 'cannot-cancel-running'
-    val: string
-  } |
   /**
    * The call would wait for an invocation of its target that it descends
    * from. The call was refused or ended before it started.

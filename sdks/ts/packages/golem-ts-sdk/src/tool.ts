@@ -2631,7 +2631,6 @@ function formatToolInvokeError(cause: ToolInvokeErrorCause<unknown>): string {
       return `internal error: ${cause.val}`;
     case 'not-found':
     case 'conflict':
-    case 'cannot-cancel-running':
     case 'reentrant-call':
       return `${cause.tag}: ${cause.val}`;
     case 'remote-agent-error':

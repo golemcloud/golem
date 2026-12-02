@@ -670,7 +670,6 @@ pub fn[E] RawToolInvocation::encode_handler_error(
     RemoteAgentError(error) => RemoteAgentError(error)
     Conflict(message) => Conflict(message)
     Cancelled(message) => Cancelled(message)
-    CannotCancelRunning(message) => CannotCancelRunning(message)
     ReentrantCall(message) => ReentrantCall(message)
     ResourceExhausted(message) => ResourceExhausted(message)
     Tool(error) => {
@@ -880,7 +879,6 @@ pub fn encode_raw_tool_error(
       @types.ToolError::InvalidResult("internal error: \{message}")
     NotFound(message)
     | Conflict(message)
-    | CannotCancelRunning(message)
     | ReentrantCall(message)
     | Cancelled(message) => @types.ToolError::ConstraintViolation(message)
     RemoteAgentError(error) => {

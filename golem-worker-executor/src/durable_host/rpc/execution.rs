@@ -80,7 +80,6 @@ pub fn classify_rpc_error(err: &InternalRpcError) -> HostFailureKind {
         | InternalRpcError::ResourceExhausted { .. }
         | InternalRpcError::Conflict { .. }
         | InternalRpcError::Cancelled { .. }
-        | InternalRpcError::CannotCancelRunning { .. }
         | InternalRpcError::ReentrantCall { .. } => HostFailureKind::Permanent,
         InternalRpcError::RemoteInternalError { .. }
         | InternalRpcError::PendingBoundFull { .. } => HostFailureKind::Transient,

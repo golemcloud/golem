@@ -99,7 +99,6 @@ fn status_name(status : @rpc.InvocationStatus) -> String {
 fn rpc_error_name(error : Error) -> String {
   match error {
     @types.RpcError::Cancelled(_) => "cancelled"
-    @types.RpcError::CannotCancelRunning(_) => "cannot-cancel-running"
     error => "unexpected:\{error}"
   }
 }

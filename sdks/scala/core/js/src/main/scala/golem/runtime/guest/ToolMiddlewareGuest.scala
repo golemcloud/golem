@@ -287,8 +287,7 @@ object ToolMiddlewareGuest {
                         case None           =>
                           val rpc = golem.runtime.rpc.host.WasmRpcApi.decodeRpcError(value)
                           rpc.kind match {
-                            case "not-found" | "conflict" | "cannot-cancel-running" | "reentrant-call" |
-                                "remote-agent-error" =>
+                            case "not-found" | "conflict" | "reentrant-call" | "remote-agent-error" =>
                               Future.failed(
                                 golem.runtime.rpc.AgentRpcException(golem.runtime.rpc.AgentRpcError.fromRpcError(rpc))
                               )
