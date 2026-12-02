@@ -30,7 +30,7 @@ use golem_common::model::environment::EnvironmentId;
 use golem_common::model::invocation_context::TraceId;
 use golem_common::model::lucene::Query;
 use golem_common::model::oplog::host_functions::{
-    GolemRpcWasmRpcInvokeAndAwaitResult, GolemRpcWasmRpcTrigger,
+    GolemEntityInvoke, GolemRpcWasmRpcInvokeAndAwaitResult, GolemRpcWasmRpcTrigger,
 };
 use golem_common::model::oplog::payload::types::SerializableRpcError;
 use golem_common::model::oplog::public_oplog_entry::{
@@ -788,5 +788,72 @@ async fn a_trigger_whose_end_the_walk_did_not_read_is_not_reported_as_not_starte
             (billing, None, CallTreeNodeState::NotStarted),
             (receipt, None, CallTreeNodeState::Partial),
         ]
+    );
+}
+
+#[test]
+async fn the_node_limit_bounds_the_nodes_of_the_tree() {
+    let root_agent = agent(1);
+    let billing = agent(2);
+    let invocation = Uuid::from_u128(0x10);
+    let mut oplog = Oplog::new(root_agent);
+    let started = oplog.started(invocation, "run");
+    let mut billing_oplog = Oplog::new(billing);
+    for key in 0x20..0x25 {
+        oplog.awaited_call(Owner::Anchor(started), billing, "charge", key);
+        let callee = awaited_id(billing, "charge", key).uuid();
+        billing_oplog.started(callee, "charge");
+        billing_oplog.settled(callee);
+    }
+    for _ in 0..3 {
+        oplog.start(
+            GolemEntityInvoke::FQFN,
+            Owner::Anchor(started),
+            "tool".to_string().into_typed_schema_value().unwrap(),
+        );
+    }
+    oplog.settled(invocation);
+    let server = FakeServer::new([(root_agent, oplog), (billing, billing_oplog)]);
+    let root = OwnedInvocationId::new(root_agent, InvocationId(invocation));
+
+    let tree = server.trace(&root, 3).await;
+    assert!(!tree.complete);
+    assert_eq!(tree.root.state, CallTreeNodeState::Partial);
+    let children: Vec<_> = tree
+        .root
+        .children
+        .iter()
+        .map(|child| (child.invocation_id.clone(), child.state))
+        .collect();
+    assert_eq!(
+        children,
+        vec![
+            (
+                Some(awaited_id(billing, "charge", 0x20).to_string()),
+                CallTreeNodeState::Read
+            ),
+            (
+                Some(awaited_id(billing, "charge", 0x21).to_string()),
+                CallTreeNodeState::Read
+            ),
+        ]
+    );
+
+    let tree = server.trace(&root, 9).await;
+    assert!(tree.complete);
+    assert_eq!(tree.root.state, CallTreeNodeState::Read);
+    assert_eq!(tree.root.children.len(), 8);
+
+    let tree = server.trace(&root, 7).await;
+    assert!(!tree.complete);
+    assert_eq!(tree.root.state, CallTreeNodeState::Partial);
+    let calls: Vec<_> = tree.root.children.iter().map(|child| child.call).collect();
+    assert_eq!(
+        calls,
+        [
+            [Some(CallTreeCall::Await); 5].as_slice(),
+            &[Some(CallTreeCall::Tool)]
+        ]
+        .concat()
     );
 }

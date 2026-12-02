@@ -219,7 +219,7 @@ impl TextOutput for InvocationTraceView {
         if !self.0.complete {
             logln("");
             logln(format_warn(
-                "The trace reached --max-nodes; the nodes marked not-read were not read",
+                "The trace reached --max-nodes; the nodes marked partial can have more calls",
             ));
         }
     }

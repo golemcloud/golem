@@ -6176,7 +6176,6 @@ fn arb_call_tree_leaf() -> BoxedStrategy<crate::call_tree::CallTreeNode> {
         CallTreeNodeState::Partial,
         CallTreeNodeState::Opaque,
         CallTreeNodeState::NotStarted,
-        CallTreeNodeState::NotRead,
     ]);
     (
         call,

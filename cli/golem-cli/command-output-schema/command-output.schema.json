@@ -1910,7 +1910,7 @@
     },
     "invocation.trace": {
       "type": "object",
-      "description": "The call tree below an invocation, which `golem invocation trace` builds from the oplogs of the agents. A node that the reader may not read is `opaque`. `complete` is false when the walk reached `--max-nodes`.",
+      "description": "The call tree below an invocation, which `golem invocation trace` builds from the oplogs of the agents. A node that the reader may not read is `opaque`. `complete` is false when the tree reached `--max-nodes`.",
       "x-golem-output-mode": "single",
       "x-golem-command": "invocation trace",
       "required": ["$type", "root", "complete"],
@@ -9989,7 +9989,7 @@
       "enum": ["await", "trigger", "schedule", "tool", "tool-middleware"]
     },
     "CallTreeNodeState": {
-      "enum": ["read", "partial", "opaque", "not-started", "not-read"]
+      "enum": ["read", "partial", "opaque", "not-started"]
     },
     "InvocationState": {
       "enum": ["scheduled", "pending", "running", "waiting", "retrying", "interrupted", "completed", "background-failed", "failed", "cancelled"]
