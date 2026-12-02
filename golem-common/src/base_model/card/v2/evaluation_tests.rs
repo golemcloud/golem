@@ -1217,7 +1217,7 @@ fn installing_a_card_with_placeholders_gives_each_holder_its_own_child() {
         let child = workers_only
             .narrow_for(&holder, CardId::Stored(Uuid::from_u128(15)), at(NOW), &w)
             .unwrap();
-        assert_eq!(child.except.len(), usize::from(removed), "agent {n}");
+        assert_eq!(child.except.len(), 1, "agent {n}");
         assert!(
             child
                 .except
@@ -1229,6 +1229,29 @@ fn installing_a_card_with_placeholders_gives_each_holder_its_own_child() {
             assert_eq!(
                 allows(&w, Some(&holder), &[wallet(card)], &[], &hidden),
                 !removed,
+                "agent {n}"
+            );
+        }
+    }
+
+    let id0 = w.id(0);
+    let mut earlier_lifetime = w.card(
+        4,
+        &["agent(/acme/customer-1/-/shop/prod) @ * : invoke : *"],
+        &[&format!("agent({id0}) @ * : invoke : *")],
+    );
+    earlier_lifetime.except[0]
+        .agent_fingerprints
+        .insert(w.agents[0].id, AgentFingerprint(Uuid::from_u128(999)));
+    let holder = w.agent_pair(0);
+    let child = earlier_lifetime
+        .narrow_for(&holder, CardId::Stored(Uuid::from_u128(16)), at(NOW), &w)
+        .unwrap();
+    for (n, allowed) in [(0, false), (1, true)] {
+        for card in [&earlier_lifetime, &child] {
+            assert_eq!(
+                allows(&w, Some(&holder), &[wallet(card)], &[], &[w.invoke(n)]),
+                allowed,
                 "agent {n}"
             );
         }
