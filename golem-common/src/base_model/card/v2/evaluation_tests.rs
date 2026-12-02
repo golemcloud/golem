@@ -1257,6 +1257,55 @@ fn installing_a_card_with_placeholders_gives_each_holder_its_own_child() {
         }
     }
 
+    let own_private = [w.files(0, "read", "/data/private/x")];
+    let mut earlier_recipient = w.card(
+        5,
+        &["filesystem(/acme/**) @ * : read : /data/**"],
+        &[&format!(
+            "filesystem(?agent) @ {id0} : read : /data/private/**"
+        )],
+    );
+    earlier_recipient.except[0]
+        .agent_fingerprints
+        .insert(w.agents[0].id, AgentFingerprint(Uuid::from_u128(999)));
+    let child = earlier_recipient
+        .narrow_for(&holder, CardId::Stored(Uuid::from_u128(17)), at(NOW), &w)
+        .unwrap();
+    for card in [&earlier_recipient, &child] {
+        assert!(allows(
+            &w,
+            Some(&holder),
+            &[wallet(card)],
+            &[],
+            &own_private
+        ));
+    }
+    let git = w.tool_pair(SHOP_PROD, "git");
+    let child = workers_only
+        .narrow_for(&git, CardId::Stored(Uuid::from_u128(18)), at(NOW), &w)
+        .unwrap();
+    assert_eq!(child.except, workers_only.except);
+    for card in [&workers_only, &child] {
+        assert!(allows(&w, Some(&git), &[wallet(card)], &[], &own_private));
+    }
+    let tool_self = w.card(
+        6,
+        &["filesystem(/acme/**) @ * : read : /data/**"],
+        &["filesystem({ self }) @ * : read : /data/private/**"],
+    );
+    let child = tool_self
+        .narrow_for(&git, CardId::Stored(Uuid::from_u128(19)), at(NOW), &w)
+        .unwrap();
+    assert!(!child.except[0].to_string().contains("{ self }"));
+    let tool_private = [Part {
+        verb: verb(Class::Filesystem, "read"),
+        target: w.git(),
+        resource: resource(Class::Filesystem, "/data/private/x"),
+    }];
+    for card in [&tool_self, &child] {
+        assert!(!allows(&w, Some(&git), &[wallet(card)], &[], &tool_private));
+    }
+
     let (me, other) = (w.agent_pair(0), w.agent_pair(2));
     let own = [w.files(0, "read", "/data/x")];
     let theirs = [w.files(2, "read", "/data/x")];
