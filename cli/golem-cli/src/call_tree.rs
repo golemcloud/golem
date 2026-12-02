@@ -171,11 +171,34 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
         })
     }
 
+    /// Reads one node. A refused read makes the node opaque: it shows only what its parent
+    /// recorded about the call, and nothing that the step learned before the refusal.
     async fn read_node(&self, slots: &mut Vec<Slot>, index: usize) -> anyhow::Result<()> {
+        let as_called = slots[index].node.clone();
+        let len = slots.len();
+        let state = match self.read_step(slots, index).await? {
+            Ok(state) => state,
+            Err(Denied) => {
+                slots.truncate(len);
+                slots[index].children.clear();
+                slots[index].node = as_called;
+                CallTreeNodeState::Opaque
+            }
+        };
+        slots[index].node.state = state;
+        set_tool_states(slots, index, state);
+        Ok(())
+    }
+
+    /// The reads of [`Self::read_node`], which give the state of the node or a refusal.
+    async fn read_step(
+        &self,
+        slots: &mut Vec<Slot>,
+        index: usize,
+    ) -> anyhow::Result<Result<CallTreeNodeState, Denied>> {
         let agent_id = slots[index].node.agent_id;
         let Ok(fingerprint) = self.fingerprint(&agent_id).await? else {
-            slots[index].node.state = CallTreeNodeState::Opaque;
-            return Ok(());
+            return Ok(Err(Denied));
         };
         let invocation_id = match &slots[index].target {
             Target::Invocation(invocation_id) => invocation_id.clone(),
@@ -205,8 +228,7 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
             .map(Ok)
             .or_else(denied)?
         else {
-            slots[index].node.state = CallTreeNodeState::Opaque;
-            return Ok(());
+            return Ok(Err(Denied));
         };
         // The search matches its terms in any text of an entry, such as the request of a host
         // call, so the walk takes only the start entry with the invocation's ID.
@@ -218,8 +240,7 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                 continue;
             }
             let Ok(entry) = self.full_entry(&agent_id, page_entry).await? else {
-                slots[index].node.state = CallTreeNodeState::Opaque;
-                return Ok(());
+                return Ok(Err(Denied));
             };
             if let PublicOplogEntry::AgentInvocationStarted(params) = &entry.entry
                 && let Some((id, operation)) = started_invocation(&params.invocation)
@@ -230,18 +251,17 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
             }
         }
         let Some((start_index, operation)) = started else {
-            slots[index].node.state = if search.next.is_some() {
+            return Ok(Ok(if search.next.is_some() {
                 CallTreeNodeState::Partial
             } else {
                 CallTreeNodeState::NotStarted
-            };
-            return Ok(());
+            }));
         };
         slots[index].node.start_index = Some(start_index);
         if operation.is_some() {
             slots[index].node.operation = operation;
         }
-        let state = if search.last_index > start_index {
+        if search.last_index > start_index {
             self.read_calls(
                 slots,
                 index,
@@ -250,21 +270,10 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                 start_index,
                 search.last_index,
             )
-            .await?
+            .await
         } else {
-            Ok(CallTreeNodeState::Read)
-        };
-        let state = match state {
-            Ok(state) => state,
-            Err(Denied) => {
-                // An opaque node shows nothing below it, also the calls read before the refusal.
-                slots[index].children.clear();
-                CallTreeNodeState::Opaque
-            }
-        };
-        slots[index].node.state = state;
-        set_tool_states(slots, index, state);
-        Ok(())
+            Ok(Ok(CallTreeNodeState::Read))
+        }
     }
 
     /// Collects the calls of the invocation that started at `start_index`, from the entries after
