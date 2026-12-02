@@ -35,12 +35,10 @@ use golem_common::model::caller::{
 use golem_common::model::component::{AgentFilePermissions, CanonicalFilePath, ComponentDto};
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::oplog::public_oplog_entry::AgentInvocationStartedParams;
-use golem_common::model::oplog::{
-    OplogIndex, PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
-};
+use golem_common::model::oplog::{OplogIndex, PublicAgentInvocation, PublicOplogEntry};
 use golem_common::model::{
     AgentFilter, AgentId, AgentStatus, FilterComparator, IdempotencyKey, IdempotencyScope,
-    InvocationRequestKey, PromiseId, ScanCursor, StringFilterComparator,
+    InvocationId, InvocationRequestKey, PromiseId, ScanCursor, StringFilterComparator,
 };
 use golem_common::schema::{
     FromSchema, IntoSchema, SchemaGraph, SchemaType, SchemaValue, TypedSchemaValue,
@@ -1908,7 +1906,7 @@ async fn rest_controls_record_the_requesting_user(
             },
         )
         .await?;
-    let as_admin = golem_test_framework::config::dsl_impl::TestUserContext {
+    let as_admin = TestUserContext {
         token: impersonation.secret,
         ..owner.clone()
     };
@@ -2313,6 +2311,53 @@ async fn stale_scheduled_invocation_dropped_after_worker_recreation(
     Ok(())
 }
 
+/// A scheduling client and its server on two different executors.
+struct CrossExecutorSchedule {
+    client: ParsedAgentKey,
+    server: ParsedAgentKey,
+    server_name: String,
+}
+
+/// Finds a `ScheduledInvocationClient` and a `ScheduledInvocationServer` that the routing table
+/// places on two different executors.
+async fn cross_executor_schedule(
+    deps: &EnvBasedTestDependencies,
+    user: &TestUserContext<EnvBasedTestDependencies>,
+    component: &ComponentDto,
+) -> anyhow::Result<CrossExecutorSchedule> {
+    let server_name = |index: usize| format!("cross-server-{index}");
+    let routing_table = deps.shard_manager().get_routing_table().await?;
+    let agents = cross_executor_agents(user, component, &routing_table, |index| {
+        (
+            agent_key!("ScheduledInvocationClient", format!("cross-client-{index}")),
+            agent_key!("ScheduledInvocationServer", server_name(index)),
+        )
+    })
+    .await?;
+    Ok(CrossExecutorSchedule {
+        client: agents.caller,
+        server: agents.target,
+        server_name: server_name(agents.index),
+    })
+}
+
+/// The key of the scheduled method invocation in the server's oplog.
+fn scheduled_method_key(
+    oplog: &[golem_common::model::oplog::PublicOplogEntryWithIndex],
+) -> Option<InvocationId> {
+    use golem_common::model::oplog::PublicAgentInvocation;
+
+    oplog.iter().find_map(|entry| match &entry.entry {
+        PublicOplogEntry::PendingAgentInvocation(pending) if pending.not_before.is_some() => {
+            match &pending.invocation {
+                PublicAgentInvocation::AgentMethodInvocation(method) => Some(method.invocation_id),
+                _ => None,
+            }
+        }
+        _ => None,
+    })
+}
+
 /// A schedule on an agent owned by another executor is committed in the target's own oplog
 /// before the scheduling call returns, and runs once at its deadline.
 #[test]
@@ -2330,18 +2375,11 @@ async fn cross_executor_schedule_commits_in_the_target_oplog(
         .unique()
         .store()
         .await?;
-    let server_name = |index: usize| format!("cross-server-{index}");
-    let routing_table = deps.shard_manager().get_routing_table().await?;
-    let agents = cross_executor_agents(&user, &component, &routing_table, |index| {
-        (
-            agent_key!("ScheduledInvocationClient", format!("cross-client-{index}")),
-            agent_key!("ScheduledInvocationServer", server_name(index)),
-        )
-    })
-    .await?;
-    let client_parsed = agents.caller;
-    let server_parsed = agents.target;
-    let server_name = server_name(agents.index);
+    let CrossExecutorSchedule {
+        client: client_parsed,
+        server: server_parsed,
+        server_name,
+    } = cross_executor_schedule(deps, &user, &component).await?;
     let server = user
         .start_agent(&component.id, server_parsed.clone())
         .await?;
@@ -2360,21 +2398,7 @@ async fn cross_executor_schedule_commits_in_the_target_oplog(
         ),
     )
     .await?;
-    // The schedule is committed in the target's oplog before the scheduling call returns.
-    let scheduled_key = |oplog: &[PublicOplogEntryWithIndex]| {
-        oplog.iter().find_map(|entry| match &entry.entry {
-            PublicOplogEntry::PendingAgentInvocation(pending) if pending.not_before.is_some() => {
-                match &pending.invocation {
-                    PublicAgentInvocation::AgentMethodInvocation(method) => {
-                        Some(method.invocation_id)
-                    }
-                    _ => None,
-                }
-            }
-            _ => None,
-        })
-    };
-    let key = scheduled_key(&user.get_oplog(&server, OplogIndex::INITIAL).await?)
+    let key = scheduled_method_key(&user.get_oplog(&server, OplogIndex::INITIAL).await?)
         .ok_or_else(|| anyhow!("the schedule must be committed in the target oplog"))?;
     assert!(
         jiff::Timestamp::now() < due,
@@ -2419,6 +2443,92 @@ async fn cross_executor_schedule_commits_in_the_target_oplog(
         })
         .count();
     assert_eq!(starts, 1);
+    Ok(())
+}
+
+/// An agent that cancels its scheduled call on an agent of another executor goes through the
+/// worker service. The target records the cancel with the agent's caller: the user who invoked
+/// the agent as the original requester, and the agent as the immediate one.
+#[test]
+#[tracing::instrument]
+#[timeout(120000)]
+async fn cross_executor_scheduled_cancel_records_the_user_and_the_agent(
+    deps: &EnvBasedTestDependencies,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    use golem_common::model::oplog::{CancelInvocationControl, ControlAction};
+
+    let user = deps.user().await?;
+    let (_, env) = user.app_and_env().await?;
+    let component = user
+        .component(&env.id, "golem_it_agent_rpc_rust_release")
+        .name("golem-it:agent-rpc-rust")
+        .unique()
+        .store()
+        .await?;
+    let agents = cross_executor_schedule(deps, &user, &component).await?;
+    let server = user
+        .start_agent(&component.id, agents.server.clone())
+        .await?;
+    let client = user
+        .start_agent(&component.id, agents.client.clone())
+        .await?;
+
+    let due = jiff::Timestamp::now() + jiff::SignedDuration::from_mins(10);
+    user.invoke_and_await_agent(
+        &component,
+        &agents.client,
+        "schedule_at",
+        data_value!(
+            agents.server_name.clone(),
+            due.as_second() as u64,
+            due.subsec_nanosecond() as u32
+        ),
+    )
+    .await?;
+    let key = scheduled_method_key(&user.get_oplog(&server, OplogIndex::INITIAL).await?)
+        .ok_or_else(|| anyhow!("the schedule must be committed in the target oplog"))?;
+    user.invoke_and_await_agent(
+        &component,
+        &agents.client,
+        "cancel_scheduled",
+        data_value!(),
+    )
+    .await?;
+
+    let oplog = user.get_oplog(&server, OplogIndex::INITIAL).await?;
+    let record = oplog
+        .iter()
+        .position(|entry| {
+            matches!(&entry.entry,
+            PublicOplogEntry::Control(params)
+                if params.action
+                    == ControlAction::CancelInvocation(CancelInvocationControl {
+                        invocation_id: key,
+                    }))
+        })
+        .ok_or_else(|| anyhow!("the target must record the cancel: {oplog:#?}"))?;
+    let PublicOplogEntry::Control(params) = &oplog[record].entry else {
+        unreachable!()
+    };
+    assert!(
+        matches!(&params.requester.original,
+            PublicPrincipal::Account(account) if account.account_id == user.account_id),
+        "the user who invoked the client is the original requester: {:?}",
+        params.requester
+    );
+    assert!(
+        matches!(&params.requester.immediate,
+            PublicPrincipal::Agent(agent) if agent.agent_id == client.agent_id),
+        "the client agent is the immediate requester: {:?}",
+        params.requester
+    );
+    assert!(
+        matches!(oplog.get(record + 1).map(|entry| &entry.entry),
+            Some(PublicOplogEntry::CancelPendingInvocation(cancel)) if cancel.invocation_id == key),
+        "the cancellation follows its record: {:?}",
+        &oplog[record..]
+    );
     Ok(())
 }
 
