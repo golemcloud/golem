@@ -292,7 +292,7 @@ async fn multi_fork(&mut self, n: u32) -> Result<Vec<String>, String> {
 
 - **No CPU threads**: Async tasks can interleave within an invocation; distribute CPU work across agent instances
 - **Durability**: All RPC calls, promises, and fork operations are durably recorded — work survives crashes
-- **Deadlock avoidance**: Never have two agents awaiting each other synchronously — use `trigger_` to break cycles
+- **Call cycles**: A call back to an agent up the call tree fails with `reentrant-call`, a `trigger_` call included; schedule such a callback instead
 - **Cleanup**: Child agents persist after the coordinator finishes; delete them explicitly if they hold unwanted state
 - **`futures_concurrency`**: Use `Vec<Future>.join().await` to await all futures concurrently, or `.try_join().await` to short-circuit on the first error
 - **Always async**: Prefer `await_promise` / `await_promise_json` over blocking variants for all concurrent patterns

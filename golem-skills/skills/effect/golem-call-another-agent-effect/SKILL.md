@@ -183,6 +183,4 @@ Promises. Read the generated declarations for the exact constructor, method, and
 shapes; do not edit generated files.
 This guest bridge is distinct from the external REST bridge used by Node.js applications.
 
-Avoid awaited RPC cycles such as A waiting for B while B waits for A; sequential durable agents can
-deadlock. Use the real remote method's `.trigger(input)` form only when fire-and-forget semantics are
-acceptable and the result is not needed.
+Avoid RPC cycles where A calls B and B calls A back. A call that descends from one of the target's own invocations is a **reentrant call**. Golem refuses it at once with the `reentrant-call` RPC error instead of letting it hang, and never retries it. On a serial agent (the default) this holds for every such call, a `.trigger(input)` included, even after the original invocation finished. To call back an agent up the call tree, **schedule** the call for the current time instead: a scheduled invocation starts a new call tree and runs after the agent's current invocation. See [`golem-schedule-future-call-effect`](../golem-schedule-future-call-effect/SKILL.md).

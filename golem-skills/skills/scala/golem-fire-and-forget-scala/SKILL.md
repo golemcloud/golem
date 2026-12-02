@@ -51,22 +51,25 @@ for {
 
 ## When to Use
 
-- **Breaking RPC cycles**: If agent A calls agent B and B needs to call back to A, use `.trigger` for the callback to avoid deadlocks
 - **Background work**: Enqueue work on another agent without blocking the current agent
 - **Fan-out**: Trigger work on many agents in parallel without waiting for all results
 - **Event-driven patterns**: Notify other agents about events without coupling to their processing time
 
-## Example: Breaking a Deadlock
+## Calling Back the Caller
+
+A trigger does **not** break an RPC cycle. Golem records the call tree of every invocation, and a triggered invocation descends from the invocation that triggered it. When B calls back A, which called or triggered B, Golem refuses the call with the `reentrant-call` RPC error: on a serial agent (the default) always, even after A's invocation finished. Schedule the callback for the current time instead. A scheduled invocation starts a new call tree, so A accepts it and runs it after its current invocation.
 
 ```scala
 // In AgentAImpl: return B's Future, keeping A's invocation open until B returns.
 override def run(data: String): Future[String] =
   AgentBClient.upsert("b1").doWork(data)
 
-// In AgentBImpl: enqueue the callback without waiting for A to execute it.
+// In AgentBImpl: schedule the callback; a trigger here fails with reentrant-call.
 override def doWork(data: String): Future[String] = {
   val computed = s"processed: $data"
-  AgentAClient.upsert("a1").onWorkDone.trigger(computed).map(_ => computed)
+  AgentAClient.upsert("a1").onWorkDone
+    .scheduleAt(computed, golem.Datetime.afterSeconds(0))
+    .map(_ => computed)
 }
 ```
 
