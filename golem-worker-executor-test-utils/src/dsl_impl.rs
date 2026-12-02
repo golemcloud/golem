@@ -881,18 +881,17 @@ impl TestDsl for TestWorkerExecutor {
             if let Some(chunk) = chunk.result {
                 match chunk {
                     search_oplog_response::Result::Success(chunk) => {
-                        if chunk.entries.is_empty() {
-                            break;
-                        } else {
-                            result.extend(
-                                self.full_oplog_entries(
-                                    agent_id,
-                                    latest_version.environment_id,
-                                    chunk.entries,
-                                )
-                                .await?,
-                            );
-                            cursor = chunk.next;
+                        result.extend(
+                            self.full_oplog_entries(
+                                agent_id,
+                                latest_version.environment_id,
+                                chunk.entries,
+                            )
+                            .await?,
+                        );
+                        match chunk.next {
+                            None => break,
+                            Some(next_cursor) => cursor = Some(next_cursor),
                         }
                     }
                     search_oplog_response::Result::Failure(error) => {

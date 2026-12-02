@@ -575,14 +575,27 @@ async fn finished_guest_span_attribute_error_does_not_open_operation(
 
 #[test]
 #[tracing::instrument]
+#[timeout("2m")]
 async fn search_oplog_1(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
+    use golem_worker_executor_test_utils::{TestExecutorOverrides, start_with_overrides};
+
     let context = TestContext::new(last_unique_id);
-    let executor = start(deps, &context).await?;
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            configure: Some(Arc::new(|config| {
+                config.limits.max_oplog_search_scan_size = 2;
+            })),
+            ..Default::default()
+        },
+    )
+    .await?;
 
     let component = executor
         .component_dep(&context.default_environment_id, agent_counters)
