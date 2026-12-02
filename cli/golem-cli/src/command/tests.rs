@@ -198,6 +198,21 @@ fn oplog_show_claims_conflicts_only_with_obfuscate() {
 }
 
 #[test]
+fn invocation_get_accepts_claims_but_not_obfuscation() {
+    let args = [
+        "golem",
+        "invocation",
+        "get",
+        "report.00000000-0000-0000-0000-000000000001",
+        "--show-claims",
+    ];
+    assert!(GolemCliCommand::try_parse_from(args).is_ok());
+    let error =
+        GolemCliCommand::try_parse_from(args.into_iter().chain(["--obfuscate"])).unwrap_err();
+    assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
+}
+
+#[test]
 fn oplog_obfuscate_parses_with_from_query_html_serve() {
     for extra in [
         vec!["--from", "5"],

@@ -131,13 +131,12 @@ async fn reserve_and_commit_succeeds(
     )
     .await?;
 
+    let agent_id = agent_key!("QuotaApi", "reserve-and-commit-1");
     let component = user
         .component(&env.id, "golem_it_host_api_tests_release")
         .name("golem-it:host-api-tests")
         .store()
         .await?;
-
-    let agent_id = agent_key!("QuotaApi", "reserve-and-commit-1");
     user.start_agent(&component.id, agent_id.clone()).await?;
 
     let result = user
@@ -156,6 +155,48 @@ async fn reserve_and_commit_succeeds(
         SchemaValue::Record {
             fields: vec![SchemaValue::U64(50), SchemaValue::U64(50)]
         }
+    );
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn metered_agent_keeps_capacity_across_bounded_batch_renewals(
+    deps: &EnvBasedTestDependencies,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let user = deps.user().await?;
+    let (_, env) = user.app_and_env().await?;
+    let client = deps.registry_service().client(&user.token).await;
+    provision_capacity_resource(&client, &env.id.0, "tokens", 100, EnforcementAction::Reject)
+        .await?;
+    let agent_id = agent_key!("QuotaApi", "bounded-batch-renewal");
+    let component = user
+        .component(&env.id, "golem_it_host_api_tests_release")
+        .name("golem-it:host-api-tests")
+        .store()
+        .await?;
+    user.start_agent(&component.id, agent_id.clone()).await?;
+
+    // The shard manager grants a baseline of 50. After the executor spends 40,
+    // it must renew to reserve 35. The shard manager grants 52 on that renewal.
+    // The executor has 17 units left after commit.
+    // The final reservation of 22 also needs a renewal. Reacquisition alone
+    // cannot recover unused capacity from a prior grant.
+    let committed = user
+        .invoke_and_await_agent(
+            &component,
+            &agent_id,
+            "try_reserve_and_commit_sequence",
+            data_value!("tokens".to_string(), 100u64, vec![40u64, 35, 22, 4]),
+        )
+        .await?
+        .into_typed::<Vec<u64>>()?;
+    assert_eq!(
+        committed,
+        [40, 35, 22, 0],
+        "the metered agent must commit 97 units across renewals, then refuse 4 more"
     );
     Ok(())
 }

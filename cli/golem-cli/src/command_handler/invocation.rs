@@ -47,7 +47,10 @@ impl InvocationCommandHandler {
 
     pub async fn handle_command(&self, command: InvocationSubcommand) -> anyhow::Result<()> {
         match command {
-            InvocationSubcommand::Get { selector } => self.cmd_get(selector).await,
+            InvocationSubcommand::Get {
+                selector,
+                show_claims,
+            } => self.cmd_get(selector, show_claims).await,
             InvocationSubcommand::List {
                 agent,
                 operation,
@@ -67,7 +70,7 @@ impl InvocationCommandHandler {
         }
     }
 
-    async fn cmd_get(&self, selector: InvocationSelector) -> anyhow::Result<()> {
+    async fn cmd_get(&self, selector: InvocationSelector, show_claims: bool) -> anyhow::Result<()> {
         let (environment_id, invocation_ids) = self.resolve_all(selector).await?;
         let clients = self.ctx.golem_clients().await?;
         let mut invocations = Vec::with_capacity(invocation_ids.len());
@@ -75,7 +78,11 @@ impl InvocationCommandHandler {
             invocations.push(
                 clients
                     .invocation
-                    .get_invocation(&environment_id, invocation_id)
+                    .get_invocation(
+                        &environment_id,
+                        invocation_id,
+                        show_claims.then_some(&golem_common::model::oplog::OplogInclude::Claims),
+                    )
                     .await
                     .map_service_error()?,
             );
@@ -90,7 +97,9 @@ impl InvocationCommandHandler {
         } else {
             self.ctx
                 .log_handler()
-                .log_output(InvocationGetMatchesView { invocations })?;
+                .log_output(InvocationGetMatchesView {
+                    invocations: invocations.into_iter().map(InvocationGetView).collect(),
+                })?;
         }
         if cancelled {
             bail!(PipedExitCode(CANCELLED_EXIT));

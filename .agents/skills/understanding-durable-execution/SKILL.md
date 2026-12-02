@@ -2592,6 +2592,8 @@ entitled to nothing it did not record. Kind and owner are validated before consu
   other classes (or of none) do not suppress the charge. The charging sites name their class
   (HTTP for P3 HTTP, MCP dispatch and external durable streams; RPC for `golem:rpc` invokes).
 
+Resource quotas are separate from these per-call quotas. `services/quota/mod.rs` checks the local monotonic deadline on each reservation grant, including waiters already queued. Both reply variants carry a duration. The executor counts that duration from the successful RPC attempt's send time. An unused amount can still return to a retained bounded lease with the same epoch. A renewal error at or after the holder deadline can mark that lease lost earlier than under the former grantor deadline, so a later commit can skip the refund.
+
 Tests: `replay_state/tests.rs` (`positional_reader_waits_for_a_retained_entity_start_to_be_claimed`,
 `interleaved_positional_markers_are_consumed_only_by_the_recording_store`,
 `request_matching_claim_adopts_retained_start_behind_its_own_delivery_marker`,
@@ -2945,6 +2947,8 @@ ephemeral agent whose instance is gone is reconstructed for observation, and its
 read from the oplog, since it has no persisted index. The executor RPCs `GetInvocation`,
 `ListInvocations` and `LookupInvocations` (`grpc/invocations.rs`) expose them; the list cursor is
 bound to the agent and its fingerprint.
+
+Full invocation reads use the accepted request index to retrieve the recorded caller, including payloads stored in blob storage. List and lookup responses remain summaries. Unknown request entries produce no caller field. Claims stay hidden unless the reader requests them and can read that request entry. The claims-bearing read names the authorized request index; when the request entry changed in between, it returns no caller and the current index, which the worker service authorizes before it reads again. Summary reads for cancel and lookup skip the request entry. These reads do not start the agent or change its oplog.
 
 The agent lookup mode of an invocation session returns the stored output of a completed
 invocation (the method value or the tool result, with the component revision that produced it),

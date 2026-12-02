@@ -498,27 +498,22 @@ mod tests {
     ) -> anyhow::Result<
         Arc<dyn golem_worker_executor::storage::keyvalue::KeyValueStorage + Send + Sync>,
     > {
-        use golem_common::config::{DbPostgresConfig, DbSqliteConfig};
+        use golem_common::config::DbPostgresConfig;
         use golem_test_framework::components::rdb::DbInfo;
         use golem_worker_executor::services::golem_config::KeyValueStoragePostgresConfig;
+        use golem_worker_executor::storage::keyvalue::multi_sqlite::MultiSqliteKeyValueStorage;
         use golem_worker_executor::storage::keyvalue::postgres::PostgresKeyValueStorage;
-        use golem_worker_executor::storage::keyvalue::sqlite::SqliteKeyValueStorage;
 
-        // The schema and the database name that the test framework gives the worker executors.
+        // The PostgreSQL schema that the test framework gives the worker executors.
         const NAMESPACE: &str = "golem_worker_executor";
         match deps.rdb().info() {
-            DbInfo::Sqlite(path) => Ok(Arc::new(
-                SqliteKeyValueStorage::configured(&DbSqliteConfig {
-                    database: path
-                        .join(format!("{NAMESPACE}.db"))
-                        .to_string_lossy()
-                        .into_owned(),
-                    max_connections: 1,
-                    foreign_keys: true,
-                })
-                .await
-                .map_err(|error| anyhow!(error))?,
-            )),
+            // A SQLite state store keeps the key-values of the worker executors in one database
+            // per namespace under `kv-store` in the data directory.
+            DbInfo::Sqlite(path) => Ok(Arc::new(MultiSqliteKeyValueStorage::new(
+                &path.join("kv-store"),
+                1,
+                false,
+            ))),
             DbInfo::Postgres(postgres) => Ok(Arc::new(
                 PostgresKeyValueStorage::configured(&KeyValueStoragePostgresConfig {
                     postgres: DbPostgresConfig {

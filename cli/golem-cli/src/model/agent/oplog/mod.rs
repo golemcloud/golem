@@ -1648,7 +1648,7 @@ fn render_requester_lines(pad: &str, requester: &PublicCaller) -> Vec<String> {
 /// The role lines of a caller, its tokens, and the claims of its users when the entry holds them
 /// (only for a reader that asked for them). The claims of an immediate caller that is the same
 /// principal as the original one show once.
-fn render_caller_lines(pad: &str, caller: &PublicCaller) -> Vec<String> {
+pub(crate) fn render_caller_lines(pad: &str, caller: &PublicCaller) -> Vec<String> {
     let mut lines = vec![format!(
         "{pad}original caller:   {}",
         format_id(&caller.original)
