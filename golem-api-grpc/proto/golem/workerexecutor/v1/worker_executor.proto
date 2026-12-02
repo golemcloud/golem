@@ -727,6 +727,10 @@ message InvocationHandleRequest {
   golem.component.Caller caller = 4;
   golem.auth.AuthCtx auth_ctx = 5;
   InvocationHandleOperation operation = 6;
+  // The call tree of the awaiting code, set only by a trusted internal caller. An await on an
+  // invocation that has not started is refused when it would wait for an invocation of this
+  // call tree.
+  golem.worker.InvocationAncestors ancestors = 7;
 }
 
 message InvocationHandleSuccess {

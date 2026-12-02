@@ -1791,6 +1791,7 @@ mod tests {
                 caller: None,
                 auth_ctx: Some(AuthCtx::System.into()),
                 operation: operation as i32,
+                ancestors: None,
             };
             let error = proxy.invocation_handle(request.clone()).await.unwrap_err();
             if routing_error {

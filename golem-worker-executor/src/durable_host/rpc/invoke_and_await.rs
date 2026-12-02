@@ -590,6 +590,7 @@ impl Drop for PendingWithdrawal {
                 .invocation_handle(
                     &withdrawal.invocation_id,
                     &withdrawal.caller,
+                    &Default::default(),
                     InvocationHandleOperation::Cancel,
                     &withdrawal.auth_ctx,
                 )

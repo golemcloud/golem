@@ -262,6 +262,7 @@ async fn standalone_tool_owner_converges_and_recovers_without_repeating_effects(
             .clone()
             .invocation_handle(
                 golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleRequest {
+                    ancestors: Default::default(),
                     agent_id: Some(owned.agent_id.into()),
                     environment_id: Some(owned.environment_id.into()),
                     invocation_id: Some(call.invocation_id.0.into()),

@@ -31,6 +31,7 @@ impl Rpc for RemoteInvocationRpc {
         &self,
         invocation_id: &golem_common::model::OwnedInvocationId,
         caller: &Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
         operation: InvocationHandleOperation,
         auth: &AuthCtx,
     ) -> Result<InvocationHandleSuccess, WorkerExecutorError> {
@@ -45,6 +46,7 @@ impl Rpc for RemoteInvocationRpc {
                     caller: Some(caller.clone().into()),
                     auth_ctx: Some(auth.clone().into()),
                     operation: operation as i32,
+                    ancestors: Some(ancestors.into()),
                 },
             )
             .await

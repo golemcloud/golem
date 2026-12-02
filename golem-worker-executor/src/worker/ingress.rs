@@ -1708,6 +1708,37 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         })
     }
 
+    /// Whether an `await()` on the pending invocation `key` from the call tree `ancestors` would
+    /// wait for an invocation of that call tree on this agent
+    /// ([`super::invocation_loop::AdmissionPolicy::await_reenters`]).
+    pub(crate) async fn await_reenters(
+        &self,
+        key: &InvocationId,
+        ancestors: &golem_common::base_model::InvocationAncestors,
+    ) -> Result<bool, WorkerExecutorError> {
+        let ancestors_here = ancestors
+            .on(&self.owned_agent_id.agent_id)
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>();
+        let agent_work_runs = self.agent_work_runs();
+        let status = self.state_actor.try_status().await?;
+        if !super::invocation_loop::occupies(&ancestors_here, &status.running, agent_work_runs) {
+            return Ok(false);
+        }
+        let policy = super::invocation_loop::AdmissionPolicy::new(
+            self.deps.config().limits.max_running_invocations_per_agent,
+            self.invocation_overlap_at(status.component_revision)
+                .await?,
+        );
+        Ok(policy.await_reenters(
+            &status,
+            key,
+            &ancestors_here,
+            agent_work_runs,
+            Timestamp::now_utc(),
+        ))
+    }
+
     /// Whether the invocations of the agent overlap at `component_revision`.
     async fn invocation_overlap_at(
         &self,

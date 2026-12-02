@@ -21,6 +21,7 @@ use async_trait::async_trait;
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     InvocationHandleOperation, InvocationHandleSuccess,
 };
+use golem_common::base_model::InvocationAncestors;
 use golem_common::model::caller::Caller;
 use golem_common::model::oplog::PublicOplogEntry;
 use golem_common::model::{OplogIndex, OwnedInvocationId};
@@ -57,6 +58,7 @@ impl RpcDecorator for CountingCancels {
         inner: &dyn Rpc,
         invocation_id: &OwnedInvocationId,
         caller: &Caller,
+        ancestors: &InvocationAncestors,
         operation: InvocationHandleOperation,
         auth: &AuthCtx,
     ) -> Result<InvocationHandleSuccess, WorkerExecutorError> {
@@ -64,7 +66,7 @@ impl RpcDecorator for CountingCancels {
             self.0.send_modify(|count| *count += 1);
         }
         inner
-            .invocation_handle(invocation_id, caller, operation, auth)
+            .invocation_handle(invocation_id, caller, ancestors, operation, auth)
             .await
     }
 }

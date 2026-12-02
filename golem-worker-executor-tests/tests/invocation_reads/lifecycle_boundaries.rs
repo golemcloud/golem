@@ -327,7 +327,13 @@ async fn a_handle_in_another_real_environment_cannot_find_or_create_the_original
         );
         for operation in [Operation::Status, Operation::Await, Operation::Cancel] {
             let result = rpc
-                .invocation_handle(&handle, &caller, operation, &AuthCtx::System)
+                .invocation_handle(
+                    &handle,
+                    &caller,
+                    &Default::default(),
+                    operation,
+                    &AuthCtx::System,
+                )
                 .await;
             assert!(
                 matches!(result, Err(WorkerExecutorError::PermissionDenied { .. })),

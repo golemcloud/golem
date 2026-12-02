@@ -385,6 +385,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
         &self,
         invocation_id: &golem_common::model::OwnedInvocationId,
         caller: &Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
         operation: InvocationHandleOperation,
         auth: &AuthCtx,
     ) -> Result<InvocationHandleSuccess, WorkerExecutorError> {
@@ -404,10 +405,10 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
         );
         if self.shard_service().check_worker(&target.agent_id).is_err() {
             self.remote_rpc
-                .invocation_handle(invocation_id, caller, operation, auth)
+                .invocation_handle(invocation_id, caller, ancestors, operation, auth)
                 .await
         } else {
-            self.local_invocation_handle(&target, invocation_id, caller, operation, auth)
+            self.local_invocation_handle(&target, invocation_id, caller, ancestors, operation, auth)
                 .await
         }
     }

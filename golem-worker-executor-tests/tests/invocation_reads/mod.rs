@@ -164,6 +164,7 @@ pub(super) async fn handle_request(
         .client
         .clone()
         .invocation_handle(InvocationHandleRequest {
+            ancestors: Default::default(),
             agent_id: Some(target.agent_id.into()),
             environment_id: Some(target.environment_id.into()),
             invocation_id: Some(key.0.into()),

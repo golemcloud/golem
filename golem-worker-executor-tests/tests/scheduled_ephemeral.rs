@@ -210,6 +210,7 @@ impl Rpc for HoldFirstSchedule {
         &self,
         invocation_id: &golem_common::model::OwnedInvocationId,
         caller: &golem_common::model::caller::Caller,
+        ancestors: &golem_common::base_model::InvocationAncestors,
         operation: golem_api_grpc::proto::golem::workerexecutor::v1::InvocationHandleOperation,
         auth: &AuthCtx,
     ) -> Result<
@@ -217,7 +218,7 @@ impl Rpc for HoldFirstSchedule {
         golem_service_base::error::worker_executor::WorkerExecutorError,
     > {
         self.inner
-            .invocation_handle(invocation_id, caller, operation, auth)
+            .invocation_handle(invocation_id, caller, ancestors, operation, auth)
             .await
     }
 

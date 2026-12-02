@@ -1325,6 +1325,7 @@ async fn internal_invocation_handle_scheduled_rpc_cross_executor(
         caller: Some(Caller::entry(caller_principal).into()),
         auth_ctx: Some(auth.into()),
         operation: Operation::Status as i32,
+        ancestors: None,
     };
     assert!(request.invocation_id.is_some());
     let worker_service = deps.worker_service();
