@@ -505,6 +505,11 @@ async fn an_agent_of_another_environment_keeps_running_through_the_deletion(
         .start_agent(&fixture.component.id, agent_key!("Clock", name))
         .await?;
     assert!(fixture.healthcheck(name).await?);
+    // The call settles after its caller gets the result, and the status stays `Running` until then.
+    fixture
+        .executor
+        .wait_for_status(&agent, AgentStatus::Idle, STATUS_TIMEOUT)
+        .await?;
     let oplog_length = fixture.oplog(&agent).await.len();
 
     fixture.delete_environment(EnvironmentId::new()).await;
@@ -663,9 +668,14 @@ async fn stop_the_executor_of_a_running_agent(
         .executor
         .wait_for_status(&agent, AgentStatus::Running, STATUS_TIMEOUT)
         .await?;
-    // The call holds a clone of the executor. The executor stops when the last clone is dropped.
+    // The call holds a clone of the executor, so the test drops it before the executor stops.
     call.abort();
     let _ = call.await;
+    // The executor writes nothing more to the oplog after its invocation loops stop.
+    fixture
+        .executor
+        .shutdown_and_wait_for_invocation_loops()
+        .await?;
     let oplog_length = fixture.oplog(&agent).await.len();
     drop(fixture);
     Ok(StoredAgent {
