@@ -1,7 +1,8 @@
 ///|
+#derive(Debug)
 priv suberror SnapshotSaveError {
   SnapshotSaveError(String)
-} derive(Debug)
+}
 
 ///|
 /// The version 2 JSON envelope: {"version":2,"state":<state>}.
