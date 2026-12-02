@@ -21,29 +21,38 @@ use axum::routing::post;
 use golem_common::agent_key;
 use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::agent::AgentTypeName;
-use golem_common::model::agent::extraction::extract_component_metadata;
-use golem_common::model::agent_secret::{
-    AgentSecretId, AgentSecretRevision, CanonicalAgentSecretPath,
+use golem_common::model::agent::extraction::{
+    ExtractedComponentMetadata, extract_component_metadata,
 };
-use golem_common::model::component::{ComponentName, ComponentRevision};
+use golem_common::model::agent_secret::{
+    AgentSecretId, AgentSecretOwner, AgentSecretRevision, CanonicalAgentSecretPath,
+};
+use golem_common::model::component::{ComponentDto, ComponentId, ComponentName, ComponentRevision};
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::invocation_context::InvocationContextStack;
-use golem_common::model::oplog::{OplogIndex, PublicOplogEntry};
+use golem_common::model::oplog::payload::types::{SerializableToolError, SerializableToolRpcError};
+use golem_common::model::oplog::{OplogIndex, PublicOplogEntryAttribution};
 use golem_common::model::quota::{Reservation, ReserveResult, ResourceName};
 use golem_common::model::tool::{
-    SecretKeyScope, ToolBindingOwner, ToolDeploymentState, ToolFilesystemAccess, ToolName,
-    ToolProvisionConfig,
+    ConfigKeyScope, SecretKeyScope, ToolBindingOwner, ToolDeploymentState, ToolFilesystemAccess,
+    ToolName, ToolProvisionConfig,
 };
 use golem_common::model::tool_middleware::{
     CompiledToolMiddlewareChain, CompiledToolMiddlewareOccurrence, RegisteredToolMiddleware,
     ToolMiddlewareName, ToolMiddlewareSource,
 };
-use golem_common::model::{AgentInvocationResult, IdempotencyKey, OwnedAgentId};
-use golem_common::schema::tool::{ToolMiddleware, ToolMiddlewareScope};
-use golem_common::schema::{FromSchema, SchemaValue, TypedSchemaValue};
+use golem_common::model::{
+    AgentFingerprint, AgentId, AgentInvocationResult, IdempotencyKey, OwnedAgentId, PromiseId,
+};
+use golem_common::schema::tool::compatibility::{
+    ToolCompatibilityMode, compile_tool_compatibility,
+};
+use golem_common::schema::tool::{Tool, ToolMiddleware, ToolMiddlewareScope};
+use golem_common::schema::{FromSchema, SchemaGraph, SchemaType, SchemaValue, TypedSchemaValue};
 use golem_service_base::model::agent_secret::AgentSecret;
-use golem_test_framework::dsl::TestDsl;
+use golem_test_framework::dsl::{SETTLE_TIMEOUT, TestDsl, spin_until, within};
 use golem_test_framework::local_http::LocalHttpServer;
+use golem_test_framework::oplog::OplogView;
 use golem_worker_executor::services::quota::{LeaseInterest, QuotaService, UnlimitedQuotaService};
 use golem_worker_executor_test_utils::agent_deployments_service::TestEnvironmentStateService;
 use golem_worker_executor_test_utils::callers;
@@ -91,13 +100,25 @@ struct ValidationEvidence {
     stdout: Vec<u8>,
 }
 
+const MIDDLEWARE_WASM: &str = "golem_it_tool_runtime_bypass_middleware_release";
+const MIDDLEWARE_COMPONENT_NAME: &str = "golem-it:tool-runtime-bypass-middleware";
+const ENTITY_INVOKE: &str = "golem::entity::invoke";
+
+/// One `QuotaService::acquire` call.
+#[derive(Debug, Clone)]
+struct QuotaAcquisition {
+    environment_id: EnvironmentId,
+    resource: ResourceName,
+    amount: u64,
+}
+
 #[derive(Default)]
 struct RecordingQuotaService {
-    acquisitions: Mutex<Vec<(EnvironmentId, ResourceName, u64)>>,
+    acquisitions: Mutex<Vec<QuotaAcquisition>>,
 }
 
 impl RecordingQuotaService {
-    fn acquisitions(&self) -> Vec<(EnvironmentId, ResourceName, u64)> {
+    fn acquisitions(&self) -> Vec<QuotaAcquisition> {
         self.acquisitions.lock().unwrap().clone()
     }
 }
@@ -112,11 +133,11 @@ impl QuotaService for RecordingQuotaService {
         previous_credit: i64,
         previous_credit_at: Option<jiff::Timestamp>,
     ) -> LeaseInterest {
-        self.acquisitions.lock().unwrap().push((
+        self.acquisitions.lock().unwrap().push(QuotaAcquisition {
             environment_id,
-            resource_name.clone(),
-            expected_use,
-        ));
+            resource: resource_name.clone(),
+            amount: expected_use,
+        });
         UnlimitedQuotaService
             .acquire(
                 environment_id,
@@ -141,20 +162,71 @@ impl QuotaService for RecordingQuotaService {
 
 struct Fixture {
     executor: TestWorkerExecutor,
-    owner_component: golem_common::model::component::ComponentDto,
-    owner_id: golem_common::model::OwnedAgentId,
-    other_owner_id: golem_common::model::OwnedAgentId,
-    cross_environment_owner_id: golem_common::model::OwnedAgentId,
+    owner_component: ComponentDto,
+    owner_id: OwnedAgentId,
+    other_owner_id: OwnedAgentId,
+    cross_environment_owner_id: OwnedAgentId,
     account_id: AccountId,
     environment_id: EnvironmentId,
     other_environment_id: EnvironmentId,
-    fingerprint: golem_common::model::AgentFingerprint,
-    other_fingerprint: golem_common::model::AgentFingerprint,
-    cross_environment_fingerprint: golem_common::model::AgentFingerprint,
-    definitions: BTreeMap<ToolName, golem_common::schema::tool::Tool>,
+    fingerprint: AgentFingerprint,
+    other_fingerprint: AgentFingerprint,
+    cross_environment_fingerprint: AgentFingerprint,
+    definitions: BTreeMap<ToolName, Tool>,
     effects: Arc<Mutex<Vec<String>>>,
     quota: Arc<RecordingQuotaService>,
     _effect_server: LocalHttpServer,
+}
+
+/// The HTTP server that records the leaf effects of the provider and middleware tools.
+struct EffectServer {
+    port: u16,
+    server: LocalHttpServer,
+    effects: Arc<Mutex<Vec<String>>>,
+}
+
+/// The stored middleware component with the extracted metadata of the provider and of the
+/// middleware.
+struct MiddlewareChain {
+    component: ComponentDto,
+    provider_metadata: ExtractedComponentMetadata,
+    middleware_metadata: ExtractedComponentMetadata,
+}
+
+/// Stores the middleware component in the publisher environment, then extracts the metadata of
+/// `provider` and of the middleware.
+async fn store_middleware_chain(
+    executor: &TestWorkerExecutor,
+    deps: &WorkerExecutorTestDependencies,
+    publisher_environment_id: &EnvironmentId,
+    provider: &PrecompiledComponent,
+) -> anyhow::Result<MiddlewareChain> {
+    let component = executor
+        .component(publisher_environment_id, MIDDLEWARE_WASM)
+        .name(MIDDLEWARE_COMPONENT_NAME)
+        .store()
+        .await?;
+    let provider_metadata = extract_component_metadata(
+        &deps
+            .component_directory
+            .join(format!("{}.wasm", provider.wasm_name)),
+        false,
+        true,
+    )
+    .await?;
+    let middleware_metadata = extract_component_metadata(
+        &deps
+            .component_directory
+            .join(format!("{MIDDLEWARE_WASM}.wasm")),
+        false,
+        true,
+    )
+    .await?;
+    Ok(MiddlewareChain {
+        component,
+        provider_metadata,
+        middleware_metadata,
+    })
 }
 
 async fn fixture(
@@ -168,7 +240,11 @@ async fn fixture(
     let other_environment_id = EnvironmentId::new();
     let environment = Arc::new(TestEnvironmentStateService::default());
     let quota = Arc::new(RecordingQuotaService::default());
-    let (effect_port, effect_server, effects) = start_effect_server().await?;
+    let EffectServer {
+        port: effect_port,
+        server: effect_server,
+        effects,
+    } = start_effect_server().await?;
     for (environment_id, value) in [
         (publisher_environment_id, "publisher-secret"),
         (context.default_environment_id, "caller-one-secret"),
@@ -176,14 +252,12 @@ async fn fixture(
     ] {
         environment.set_agent_secret(AgentSecret {
             id: AgentSecretId::new(),
-            owner: golem_common::model::agent_secret::AgentSecretOwner::Environment,
+            owner: AgentSecretOwner::Environment,
             destinations: vec![],
             environment_id,
             path: CanonicalAgentSecretPath(vec!["contextSecret".to_string()]),
             revision: AgentSecretRevision::INITIAL,
-            secret_type: golem_common::schema::SchemaGraph::anonymous(
-                golem_common::schema::SchemaType::string(),
-            ),
+            secret_type: SchemaGraph::anonymous(SchemaType::string()),
             secret_value: Some(SchemaValue::String(value.to_string())),
         });
     }
@@ -209,30 +283,11 @@ async fn fixture(
         .component_dep(&other_environment_id, owner)
         .store()
         .await?;
-    let middleware_component = executor
-        .component(
-            &publisher_environment_id,
-            "golem_it_tool_runtime_bypass_middleware_release",
-        )
-        .name("golem-it:tool-runtime-bypass-middleware")
-        .store()
-        .await?;
-    let provider_metadata = extract_component_metadata(
-        &deps
-            .component_directory
-            .join(format!("{}.wasm", provider.wasm_name)),
-        false,
-        true,
-    )
-    .await?;
-    let middleware_metadata = extract_component_metadata(
-        &deps
-            .component_directory
-            .join("golem_it_tool_runtime_bypass_middleware_release.wasm"),
-        false,
-        true,
-    )
-    .await?;
+    let MiddlewareChain {
+        component: middleware_component,
+        provider_metadata,
+        middleware_metadata,
+    } = store_middleware_chain(&executor, deps, &publisher_environment_id, provider).await?;
     let definitions = provider_metadata
         .tools
         .iter()
@@ -374,30 +429,22 @@ async fn immediate_successor_overlap_and_calling_owner_context(
     assert_eq!(fixture.effects.lock().unwrap().len(), 3);
     let acquisitions = fixture.quota.acquisitions();
     assert_eq!(acquisitions.len(), 3);
-    assert!(
-        acquisitions
-            .iter()
-            .all(|(environment, resource, expected)| {
-                *environment == fixture.environment_id
-                    && resource.0 == "context-quota"
-                    && *expected == 7
-            })
-    );
+    assert!(acquisitions.iter().all(|acquisition| {
+        acquisition.environment_id == fixture.environment_id
+            && acquisition.resource.0 == "context-quota"
+            && acquisition.amount == 7
+    }));
 
     let oplog = fixture
         .executor
         .get_oplog(&fixture.owner_id, OplogIndex::INITIAL)
         .await?;
     let entity_names = oplog
-        .iter()
-        .filter_map(|entry| match &entry.entry {
-            PublicOplogEntry::Start(start) if start.function_name == "golem::entity::invoke" => {
-                match &entry.attribution {
-                    golem_common::model::oplog::PublicOplogEntryAttribution::Entity(entity) => {
-                        Some(entity.invocation.entity.name.clone())
-                    }
-                    _ => None,
-                }
+        .starts_of(ENTITY_INVOKE)
+        .into_iter()
+        .filter_map(|entry| match &entry.attribution {
+            PublicOplogEntryAttribution::Entity(entity) => {
+                Some(entity.invocation.entity.name.clone())
             }
             _ => None,
         })
@@ -466,13 +513,14 @@ async fn calling_owner_context_isolated_across_environments(
 
     let acquisitions = fixture.quota.acquisitions();
     assert_eq!(acquisitions.len(), 3);
-    assert_eq!(acquisitions[0].0, fixture.environment_id);
-    assert_eq!(acquisitions[1].0, fixture.other_environment_id);
-    assert_eq!(acquisitions[2].0, fixture.environment_id);
+    assert_eq!(acquisitions[0].environment_id, fixture.environment_id);
+    assert_eq!(acquisitions[1].environment_id, fixture.other_environment_id);
+    assert_eq!(acquisitions[2].environment_id, fixture.environment_id);
     assert!(
         acquisitions
             .iter()
-            .all(|(_, resource, expected)| resource.0 == "context-quota" && *expected == 7)
+            .all(|acquisition| acquisition.resource.0 == "context-quota"
+                && acquisition.amount == 7)
     );
     assert_eq!(leaf_effect_count(&fixture), 3);
     Ok(())
@@ -490,22 +538,16 @@ async fn underlying_handle_is_revoked_after_return_and_cannot_cross_invocations(
     let fixture = Arc::new(fixture(last_unique_id, deps, owner, provider).await?);
     let stale_fixture = fixture.clone();
     let stale = tokio::spawn(async move { invoke_chain(&stale_fixture, "stale", "stale").await });
-    let checkpoint = tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        loop {
-            if let Some(index) = fixture
-                .effects
-                .lock()
-                .unwrap()
-                .iter()
-                .find_map(|effect| effect.strip_prefix("stale-ready/")?.parse::<u64>().ok())
-            {
-                break index;
-            }
-            tokio::task::yield_now().await;
-        }
+    let checkpoint = spin_until(SETTLE_TIMEOUT, "stale handle checkpoint", || async {
+        Ok(fixture
+            .effects
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|effect| effect.strip_prefix("stale-ready/")?.parse::<u64>().ok())
+            .ok_or_else(|| "no stale-ready effect".to_string()))
     })
-    .await
-    .expect("stale handle checkpoint");
+    .await?;
 
     let fresh = invoke_chain_for(
         &fixture,
@@ -522,7 +564,7 @@ async fn underlying_handle_is_revoked_after_return_and_cannot_cross_invocations(
         .executor
         .complete_promise(
             &fixture.owner_id.environment_id,
-            &golem_common::model::PromiseId {
+            &PromiseId {
                 agent_id: fixture.owner_id.agent_id,
                 fingerprint: fixture.fingerprint,
                 oplog_idx: OplogIndex::from_u64(checkpoint),
@@ -530,10 +572,13 @@ async fn underlying_handle_is_revoked_after_return_and_cannot_cross_invocations(
             Vec::new(),
         )
         .await?;
-    let stale_error = tokio::time::timeout(std::time::Duration::from_secs(30), stale)
-        .await
-        .expect("stale operation settles after rejected use")?
-        .expect_err("post-return underlying handle unexpectedly remained active");
+    let stale_error = within(
+        SETTLE_TIMEOUT,
+        "stale operation settles after rejected use",
+        stale,
+    )
+    .await??
+    .expect_err("post-return underlying handle unexpectedly remained active");
     assert!(
         stale_error
             .to_string()
@@ -572,8 +617,8 @@ async fn universal_results_are_validated_and_valid_stream_transformation_survive
         assert!(
             matches!(
                 error,
-                golem_common::model::oplog::payload::types::SerializableToolRpcError::RemoteToolError(ref inner)
-                    if matches!(inner.as_ref(), golem_common::model::oplog::payload::types::SerializableToolError::InvalidResult(_))
+                SerializableToolRpcError::RemoteToolError(ref inner)
+                    if matches!(inner.as_ref(), SerializableToolError::InvalidResult(_))
             ),
             "{mode} did not produce invalid-result: {error:?}"
         );
@@ -611,18 +656,10 @@ async fn universal_results_are_validated_and_valid_stream_transformation_survive
         .executor
         .get_oplog(&fixture.owner_id, OplogIndex::INITIAL)
         .await?;
-    for start in oplog.iter().filter_map(|entry| match &entry.entry {
-        PublicOplogEntry::Start(start) if start.function_name == "golem::entity::invoke" => {
-            Some(entry.oplog_index)
-        }
-        _ => None,
-    }) {
+    for start in oplog.starts_of(ENTITY_INVOKE) {
+        let start = start.oplog_index;
         assert_eq!(
-            oplog
-                .iter()
-                .filter(|entry| matches!(&entry.entry, PublicOplogEntry::End(end) if end.start_index == start)
-                    || matches!(&entry.entry, PublicOplogEntry::Cancelled(cancelled) if cancelled.start_index == start))
-                .count(),
+            oplog.call(start).terminal_count(),
             1,
             "entity invocation {start} leaked after result validation"
         );
@@ -647,8 +684,8 @@ async fn invoke_chain(
 
 async fn invoke_chain_for(
     fixture: &Fixture,
-    owner_id: &golem_common::model::AgentId,
-    fingerprint: golem_common::model::AgentFingerprint,
+    owner_id: &AgentId,
+    fingerprint: AgentFingerprint,
     claimed: &str,
     mode: &str,
 ) -> anyhow::Result<ChainEvidence> {
@@ -716,8 +753,8 @@ async fn invoke_tool(
 
 async fn invoke_tool_for(
     fixture: &Fixture,
-    owner_id: &golem_common::model::AgentId,
-    fingerprint: golem_common::model::AgentFingerprint,
+    owner_id: &AgentId,
+    fingerprint: AgentFingerprint,
     name: &str,
     fields: Vec<SchemaValue>,
 ) -> anyhow::Result<AgentInvocationResult> {
@@ -755,14 +792,18 @@ async fn invoke_tool_for(
     Ok(output.result)
 }
 
-async fn start_effect_server() -> anyhow::Result<(u16, LocalHttpServer, Arc<Mutex<Vec<String>>>)> {
+async fn start_effect_server() -> anyhow::Result<EffectServer> {
     let effects = Arc::new(Mutex::new(Vec::new()));
     let app = Router::new()
         .route("/{*path}", post(record_effect))
         .with_state(effects.clone());
     let server = LocalHttpServer::serve(app).await?;
     let port = server.port();
-    Ok((port, server, effects))
+    Ok(EffectServer {
+        port,
+        server,
+        effects,
+    })
 }
 
 async fn record_effect(
@@ -777,15 +818,15 @@ async fn record_effect(
 /// read access to every config key.
 fn deployment_state(
     account_id: AccountId,
-    provider: &golem_common::model::component::ComponentDto,
-    definitions: Vec<golem_common::schema::tool::Tool>,
+    provider: &ComponentDto,
+    definitions: Vec<Tool>,
 ) -> ToolDeploymentState {
     ToolDeployment::new(account_id, provider)
         .account_email("e2@golem")
         .tools(definitions)
         .bound_to("ToolRuntimeBypassOwner")
         .provision_env([("OWNER_MARKER", "publisher-config"), ("EFFECT_PORT", "1")])
-        .config_keys_readable(golem_common::model::tool::ConfigKeyScope::All)
+        .config_keys_readable(ConfigKeyScope::All)
         .build()
 }
 
@@ -793,7 +834,7 @@ fn install_chain(
     deployment: &mut ToolDeploymentState,
     agent_type: &AgentTypeName,
     tool_name: &ToolName,
-    middleware_id: golem_common::model::component::ComponentId,
+    middleware_id: ComponentId,
     middleware_revision: ComponentRevision,
     definitions: &[ToolMiddleware],
     names: &[&str],
@@ -816,9 +857,7 @@ fn install_chain(
                     source: ToolMiddlewareSource::Component {
                         component_id: middleware_id,
                         component_revision: middleware_revision,
-                        component_name: ComponentName(
-                            "golem-it:tool-runtime-bypass-middleware".to_string(),
-                        ),
+                        component_name: ComponentName(MIDDLEWARE_COMPONENT_NAME.to_string()),
                     },
                     owner_account_id: account_id,
                     owner_account_email: email.clone(),
@@ -846,10 +885,10 @@ fn install_chain(
             };
             let next_effective_definition = effective.clone();
             let compatibility = expected_definition.as_ref().map(|expected| {
-                golem_common::schema::tool::compatibility::compile_tool_compatibility(
+                compile_tool_compatibility(
                     expected,
                     &next_effective_definition,
-                    golem_common::schema::tool::compatibility::ToolCompatibilityMode::StructuralSubtype,
+                    ToolCompatibilityMode::StructuralSubtype,
                 )
                 .expect("E2 middleware compatibility")
             });
@@ -863,7 +902,7 @@ fn install_chain(
                 ),
                 middleware,
                 provision: ToolProvisionConfig::default(),
-                config_keys_readable: golem_common::model::tool::ConfigKeyScope::All,
+                config_keys_readable: ConfigKeyScope::All,
                 secret_keys_readable: SecretKeyScope::All,
                 secret_keys_revealable: SecretKeyScope::All,
                 filesystem_access: ToolFilesystemAccess::Unset,
