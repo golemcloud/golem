@@ -23,13 +23,14 @@ import {
   awaitPromise,
   createPromise,
   defineAgent,
+  type InvocationContext,
   InvocationId,
   method,
   s,
   Uuid,
 } from '@golemcloud/golem-ts-sdk';
 import type { PromiseId } from 'golem:api/host@1.5.0';
-import { caller, invocationId } from 'golem:agent/invocation-context@2.0.0';
+import { invocationId } from 'golem:agent/invocation-context@2.0.0';
 import { getEnvironment } from 'wasi:cli/environment@0.3.0';
 
 export const OVERLAP_SCOPE_ENV = 'SCOPE_ENV';
@@ -63,16 +64,16 @@ function currentInvocation(): string {
     : `tool:${id.owner.val}`;
 }
 
-/** The immediate caller of the running invocation, as the host reports it. */
-function currentCaller(): string {
-  const immediate = caller().immediate;
-  return immediate.tag === 'agent' ? `agent:${immediate.val.agentType}` : immediate.tag;
+/** The immediate caller of the invocation that `ctx` belongs to, as the SDK reports it. */
+function callerOf(ctx: InvocationContext): string {
+  const immediate = ctx.caller.immediate;
+  return immediate.kind === 'agent' ? `agent:${immediate.agentType}` : immediate.kind;
 }
 
-function observe(): Observation {
+function observe(ctx: InvocationContext): Observation {
   return {
     invocationId: currentInvocation(),
-    caller: currentCaller(),
+    caller: callerOf(ctx),
     env: getEnvironment().find(([key]) => key === OVERLAP_SCOPE_ENV)?.[1] ?? '<absent>',
   };
 }
@@ -113,22 +114,22 @@ export const TsOverlapImpl = TsOverlap.implement({
     },
 
     // Arms a timer and returns at once. The timer callback waits for `release`, then observes.
-    armTimer({ release }) {
+    armTimer({ release }, ctx) {
       setTimeout(() => {
         void awaitPromise(release as unknown as PromiseId).then(() => {
-          this.observations.push(observe());
+          this.observations.push(observe(ctx));
         });
       }, 0);
       return currentInvocation();
     },
 
     // Arms the same timer as `armTimer`, but returns only after the callback observed.
-    async armAndAwaitTimer({ release }) {
+    async armAndAwaitTimer({ release }, ctx) {
       const armed = currentInvocation();
       const observation = await new Promise<Observation>((resolve) => {
         setTimeout(() => {
           void awaitPromise(release as unknown as PromiseId).then(() => {
-            const observation = observe();
+            const observation = observe(ctx);
             this.observations.push(observation);
             resolve(observation);
           });
@@ -137,8 +138,8 @@ export const TsOverlapImpl = TsOverlap.implement({
       return { armed, observation };
     },
 
-    observe() {
-      return observe();
+    observe(_input, ctx) {
+      return observe(ctx);
     },
 
     observations() {

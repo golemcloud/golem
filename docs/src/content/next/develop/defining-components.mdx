@@ -734,7 +734,7 @@ struct SharedCounterImpl {
 }
 ```
 
-The invocations of such an agent share one agent value in one instance. In TypeScript, the methods share the state that `init` returns, and the timers and promise callbacks that an invocation starts run as that invocation, also after it returned: they see its invocation ID, its caller and its cancellation signal. A scope card lent to the invocation authorizes them only until the invocation returns its result. In Rust, the methods take `&self`, and state that they change lives in `Cell`, `RefCell` or an async mutex; a `&mut self` method is a compile error. The other SDKs define serial agents only.
+The invocations of such an agent share one agent value in one instance. In TypeScript, the methods share the state that `init` returns. The timers and promise callbacks that an invocation starts run as that invocation, also after it returned, and its `ctx.caller` stays its own caller. A scope card lent to the invocation authorizes them only until the invocation returns its result. In Rust, the methods take `&self`, and state that they change lives in `Cell`, `RefCell` or an async mutex; a `&mut self` method is a compile error. The other SDKs define serial agents only.
 
 Invocations still do not run in parallel: one invocation runs until it waits (for a timer, a promise, an HTTP response, another agent, or a stream), and another invocation can start or continue only then. A new invocation starts where the running guest code blocks, so a loop that only yields or computes delays it. Golem records the order of these switches, so recovery replays the same order. Some behavior stays shared by the whole agent:
 
