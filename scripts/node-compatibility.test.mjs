@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { createHash } from 'node:crypto';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { loadCampaign, renderCampaign, admitCampaign, checkEmittedLinks, main } from './node-compatibility.mjs';
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -152,6 +153,26 @@ test('fixture render retains flaky/import denominators and is not release-admiss
   f.campaign.artifacts.reverse(); f.campaign.apis.reverse(); f.save();
   main(['export', f.manifest, right]);
   for (const file of ['report.json', 'report.md', 'report.mdx']) assert.deepEqual(fs.readFileSync(path.join(left, file)), fs.readFileSync(path.join(right, file)));
+  const published = fileURLToPath(new URL(`../docs/src/content/${path.basename(f.directory)}`, import.meta.url));
+  assert(!fs.existsSync(published));
+  t.after(() => fs.rmSync(published, { recursive: true, force: true }));
+  assert.throws(() => main(['export', f.manifest, published]), /contract fixtures cannot be published/);
+  assert(!fs.existsSync(published));
+});
+
+test('API anchors cannot take another generated section heading', t => {
+  const f = fixture(t);
+  f.campaign.apis.push({ ...f.campaign.apis[0], id: 'typescript--preinitialized--api-extra' });
+  const save = () => {
+    f.campaign.apiInventory = f.reference('api-inventory.json', f.campaign.apis.map(api => api.id));
+    f.save();
+  };
+  save();
+  assert.doesNotThrow(() => loadCampaign(f.manifest));
+  for (const id of ['typescript--preinitialized--api', 'limits-and-evidence']) {
+    f.campaign.apis.at(-1).id = id; save();
+    assert.throws(() => loadCampaign(f.manifest), /reserved chart anchor/);
+  }
 });
 
 test('missing pair, qualification, classifications and mismatched raw digests fail closed', t => {
@@ -322,9 +343,17 @@ test('runtime link consumer rejects stale versions, absent output and missing re
   assert.throws(() => checkEmittedLinks(campaign, file, html), /absent from runtime output/);
 });
 
-test('pending page has no chart totals and cannot enter release admission', t => {
+test('pending page has no chart totals and cannot enter release admission', async t => {
   const f = fixture(t);
   put(f.manifest, { schemaVersion: 1, status: 'pending', docsVersion: 'next', reason: 'Host qualification blocked.' });
   assert.doesNotMatch(renderCampaign(loadCampaign(f.manifest)), /\| Cases|\| Artifact/);
   assert.throws(() => admitCampaign(f.manifest, 'unused'), /requires a measured/);
+  const standalone = path.join(f.directory, 'standalone/scripts/node-compatibility.mjs');
+  fs.mkdirSync(path.dirname(standalone), { recursive: true });
+  fs.copyFileSync(fileURLToPath(new URL('./node-compatibility.mjs', import.meta.url)), standalone);
+  const { main: standaloneMain } = await import(pathToFileURL(standalone));
+  const output = path.join(f.directory, 'pending.mdx');
+  standaloneMain(['generate', f.manifest, output]);
+  standaloneMain(['check', f.manifest, output]);
+  assert.match(fs.readFileSync(output, 'utf8'), /## Qualification pending/);
 });

@@ -36,8 +36,11 @@ change the checked-in campaign. All figures come from the normalized attempts,
 not from the classification inventory. `contract-fixture` inputs carry a visible
 warning and cannot pass release admission. The tests generate synthetic evidence
 in temporary directories; they do not establish runtime or host qualification.
-`generate` and `check` reject fixtures for the checked-in manifest or docs content
-paths. Use an explicit temporary output or `export` to inspect a fixture.
+`generate`, `check` and `export` reject fixtures for the checked-in manifest or
+docs content paths. Use an explicit temporary destination to inspect a fixture.
+Non-pending validation uses the docs heading slugger, and rendered-link checks use
+its HTML parser; install those dependencies with `bun install --cwd docs --frozen-lockfile`.
+Pending-page generation and drift checks do not need docs dependencies.
 
 ## Input boundary
 

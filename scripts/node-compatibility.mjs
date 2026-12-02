@@ -5,7 +5,7 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-const { parse } = createRequire(new URL('../docs/package.json', import.meta.url))('parse5');
+const requireDocs = createRequire(new URL('../docs/package.json', import.meta.url));
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const outcomes = ['pass', 'fail', 'skip', 'timeout', 'blocked', 'not-run'];
 const roles = ['release-baseline', 'restored-lts'];
@@ -252,12 +252,15 @@ export function loadCampaign(manifestPath) {
   assert.deepEqual(campaign.apis.map(api => api.id).sort(), [...apiInventory].sort(), 'API inventory mismatch');
   for (const api of campaign.apis) {
     assert.match(api.id, /^[a-z][a-z0-9-]*$/);
-    assert(!['nodejs-compatibility', 'artifact-identities', 'limits-and-evidence', 'qualification-pending'].includes(api.id), 'reserved chart anchor');
     assert(['Supported', 'Partial', 'Adapted', 'Unavailable'].includes(api.status), 'unclassified API');
     text(api.reason); text(api.alternative);
     assert(Array.isArray(api.cases) && api.cases.length, 'missing API evidence references');
     for (const reference of api.cases) assert(rows.some(r => r.artifact === reference.artifact && r.profile === reference.profile && r.cases.some(c => c.id === reference.id)), 'unknown API evidence');
   }
+  const Slugger = requireDocs('github-slugger').default;
+  const slugger = new Slugger();
+  for (const [, heading] of renderCampaign({ ...campaign, rows, apis: [] }).matchAll(/^#{1,3} (.+)$/gm)) slugger.slug(heading);
+  for (const api of campaign.apis) assert.equal(slugger.slug(api.id), api.id, 'reserved chart anchor');
   const worker = campaign.apis.find(api => api.id === 'worker-threads');
   assert.equal(worker?.status, 'Partial', 'Workers must remain Partial');
   for (const limit of ['SharedArrayBuffer', 'DataCloneError', 'private heap', 'S8']) assert(worker.reason.includes(limit), 'missing Worker limitation');
@@ -340,6 +343,7 @@ export function checkEmittedLinks(campaign, emittedPath, htmlPath) {
     for (const attribute of node.attrs ?? []) if (attribute.name === 'id') anchors.push(attribute.value);
     for (const child of node.childNodes ?? []) visit(child);
   };
+  const { parse } = requireDocs('parse5');
   visit(parse(html));
   assert(Array.isArray(emitted.urls) && emitted.urls.length, 'missing emitted URLs');
   const captured = new Set(evidence.match(/https?:\/\/[^\s<>"'`\\]+/g) ?? []);
@@ -368,18 +372,19 @@ export function main(args) {
   }
   assert(['generate', 'check', 'export'].includes(operation), 'Usage: node-compatibility.mjs generate|check [campaign.json] [page.mdx] | export <campaign.json> <directory> | admit <campaign.json> <release.json> | links <campaign.json> <emitted.json> <rendered.html>');
   const campaign = loadCampaign(manifest);
+  if (operation === 'export') assert(target, 'export directory required');
+  const output = target ?? path.join(root, `docs/src/content/${campaign.docsVersion}/develop/nodejs-compatibility.mdx`);
+  const destination = path.resolve(output);
+  const content = path.join(root, 'docs/src/content');
+  if (path.resolve(manifest) === path.join(root, 'docs/compatibility/campaign.json') || destination === content || destination.startsWith(`${content}${path.sep}`)) {
+    assert.notEqual(campaign.status, 'contract-fixture', 'contract fixtures cannot be published');
+  }
   if (operation === 'export') {
-    assert(target, 'export directory required');
     fs.mkdirSync(target, { recursive: true });
     fs.writeFileSync(path.join(target, 'report.json'), json(campaign));
     fs.writeFileSync(path.join(target, 'report.md'), renderCampaign(campaign));
     fs.writeFileSync(path.join(target, 'report.mdx'), renderCampaign(campaign));
     return;
-  }
-  const output = target ?? path.join(root, `docs/src/content/${campaign.docsVersion}/develop/nodejs-compatibility.mdx`);
-  const content = path.join(root, 'docs/src/content');
-  if (path.resolve(manifest) === path.join(root, 'docs/compatibility/campaign.json') || path.resolve(output).startsWith(`${content}${path.sep}`)) {
-    assert.notEqual(campaign.status, 'contract-fixture', 'contract fixtures cannot be published');
   }
   const rendered = renderCampaign(campaign);
   if (operation === 'check') assert.equal(fs.readFileSync(output, 'utf8'), rendered, 'compatibility page drift; run generate');

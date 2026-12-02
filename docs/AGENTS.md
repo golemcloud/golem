@@ -67,7 +67,7 @@ For a typical monorepo workflow, prefer the `cargo make` wrappers (which set up 
 - `cargo make generate-docs-node-compatibility` — regenerates the Node.js compatibility page from `docs/compatibility/campaign.json` and sealed evidence. Do not hand-edit it; see `compatibility/README.md` for the pending-campaign boundary.
 - `cargo make check-docs-openapi` / `cargo make check-docs-skills` / `cargo make check-docs-node-compatibility` — CI drift detection (run by `unit-tests-and-checks`).
 
-The auto-generated content always targets the unreleased `next` version. Older versions are frozen snapshots. To target a different version explicitly, pass `--version <slug>` to either generator (e.g., `bun run openapi/gen-openapi.ts --version v1.5`).
+The OpenAPI and skills generators target the unreleased `next` version by default; pass `--version <slug>` to target another version (e.g., `bun run openapi/gen-openapi.ts --version v1.5`). The compatibility generator instead takes its version from `docsVersion` in `compatibility/campaign.json` and has no `--version` flag. Older versions are frozen snapshots.
 
 ## Writing Documentation
 
